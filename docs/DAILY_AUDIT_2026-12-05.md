@@ -12,7 +12,7 @@
 - Infrastructure: DEGRADED.
 - Data: PARTIAL.
 - Entries: NOT VERIFIED (MED-021).
-- Exits: CRITICAL. Re-read and byte-identical at `c17babc`: `backend/services/public_execution.py:2310` (skip when `emergency_exit_order_id` is set), `:2352` (stable client id per stop) and `backend/services/execution_safety.py:66` (24 h intent TTL).
+- Exits: CRITICAL. Re-read and byte-identical at `c17babc`: `backend/services/public_execution.py:2310` (skip when `emergency_exit_order_id` is set), `:2352` (stable client id per stop) and `backend/services/execution_safety.py:68` (24 h intent TTL).
 - Learning: NOT VERIFIED.
 - Reporting: NOT VERIFIED.
 
