@@ -16,6 +16,9 @@ DOCS = [
     {"id": "c", "status": "CLOSED", "qty": True, "ts": "2026-10-03T10:00:00Z", "nullable": [None]},
     {"id": "d", "qty": "2", "nullable": "value"},
     {"id": "e", "qty": 1.5, "status": "Ω", "nullable": []},
+    {"id": "f", "broker": {"account": ["public", "paper"]}, "status": ["WATCH"]},
+    {"id": "g", "broker": [{"account": "public"}], "status": {"nested": "OPEN"}},
+    {"id": "h", "status": ["OPEN", {"nested": "WATCH"}], "broker": {"account": None}},
 ]
 QUERIES = [
     {}, {"status": "OPEN"}, {"status": {"$in": ["OPEN", "WATCH"]}},
@@ -29,6 +32,10 @@ QUERIES = [
     {"$and": [{"status": "OPEN"}, {"qty": {"$gt": 0}}]},
     {"status": {"$regex": "OP"}}, {"status": {"$in": []}},
     {"status": "'; DROP TABLE cc_events; --"},
+    {"broker.account": {"$ne": "public"}},
+    {"broker.account": {"$in": ["public", "paper"]}},
+    {"broker.account": {"$nin": ["public"]}},
+    {"$or": [{"broker.account": "public"}, {"status": "CLOSED"}]},
 ]
 
 
@@ -52,6 +59,7 @@ async def test_real_postgres_reads_match_reference_and_release_pool(monkeypatch)
     pool = Pool()
     try:
         await connection.execute("create temp table cc_collection_snapshots(collection text, doc_key text, payload jsonb, primary key(collection,doc_key))")
+        await connection.execute("create index on pg_temp.cc_collection_snapshots using gin(payload jsonb_path_ops)")
         await connection.executemany("insert into pg_temp.cc_collection_snapshots values('test',$1,$2::jsonb)", [(d["id"], json.dumps(d)) for d in DOCS])
         monkeypatch.setattr(store, "_pool", pool)
         monkeypatch.setattr(store, "_schema_ready", True)
@@ -76,5 +84,24 @@ async def test_real_postgres_reads_match_reference_and_release_pool(monkeypatch)
             {"$group": {"_id": "all", "n": {"$sum": 1}, "low": {"$min": "$id"}, "high": {"$max": "$id"}}},
         ]).to_list(None)
         assert grouped == [{"_id": "all", "n": 101, "low": 0, "high": 100}]
+
+        # Preserve the shipped SQL contract even for unusual nested arrays.
+        # This optimization must not silently broaden execution-row matching.
+        special = [
+            {}, {"value": None}, {"value": "OPEN"}, {"value": ["OPEN"]},
+            {"value": [["OPEN"]]}, {"value": {"nested": "OPEN"}},
+            {"value": []}, {"value": ["OPEN", {"nested": "WATCH"}]},
+        ]
+        await connection.executemany("insert into pg_temp.cc_collection_snapshots values('special',$1,$2::jsonb)", [(str(i), json.dumps(d)) for i, d in enumerate(special)])
+        for operator in (None, "$ne", "$in", "$nin"):
+            original = "((payload #> '{value}') = '\"OPEN\"'::jsonb or (jsonb_typeof(payload #> '{value}') = 'array' and (payload #> '{value}') @> '[\"OPEN\"]'::jsonb))"
+            if operator in ("$ne", "$nin"):
+                original = f"not coalesce({original}, false)"
+            condition = "OPEN" if operator is None else {operator: ["OPEN"] if operator in ("$in", "$nin") else "OPEN"}
+            params = ["special"]
+            optimized, _ = store._sql_filter({"value": condition}, params)
+            before = await connection.fetch(f"select doc_key from pg_temp.cc_collection_snapshots where collection='special' and ({original}) order by doc_key")
+            after = await connection.fetch(f"select doc_key from pg_temp.cc_collection_snapshots where collection=$1 and ({optimized}) order by doc_key", *params)
+            assert before == after, operator
     finally:
         await connection.close()

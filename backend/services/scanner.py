@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -175,6 +176,16 @@ async def run_scan(
     run_sidecars: bool = True,
 ) -> dict[str, Any]:
     started = datetime.now(timezone.utc)
+    stage_started = time.monotonic()
+    stage_times: dict[str, float] = {}
+
+    async def timed(label: str, awaitable):
+        t0 = time.monotonic()
+        try:
+            return await awaitable
+        finally:
+            stage_times[label] = round(time.monotonic() - t0, 3)
+
     await log_activity(f"Scan started ({triggered_by})", "info")
 
     raw, gov, cong = await asyncio.gather(
@@ -429,7 +440,8 @@ async def run_scan(
     })
 
     # ─────────── AXIOM v3.2 — Post-scan intelligence pipeline ───────────
-    v32 = await _run_v32_pipeline(final)
+    stage_times["discovery_and_analysis"] = round(time.monotonic() - stage_started, 3)
+    v32 = await timed("v32_enrichment", _run_v32_pipeline(final))
     try:
         from . import trade_floor as _tf_regime
         regime_snapshot = await asyncio.wait_for(_tf_regime.regime_status(), timeout=8.0)
@@ -504,7 +516,7 @@ async def run_scan(
             "summary": {"total": len(final), "error": str(e)},
             "candidates": [],
         }
-    await db.scan_results.insert_one(dict(scan_doc))
+    await timed("core_snapshot_insert", db.scan_results.insert_one(dict(scan_doc)))
     try:
         from . import postgres_store
         await postgres_store.mirror_document("scan_results", scan_doc)
@@ -512,13 +524,13 @@ async def run_scan(
         pass
     # Record P&L tracking rows (one per ticker, signal & options)
     try:
-        await pnl_tracker.record_scan_picks(scan_doc)
+        await timed("core_performance_ledger", pnl_tracker.record_scan_picks(scan_doc))
     except Exception as e:
         logger.warning("P&L recording failed: %s", e)
     # Refresh combo stats with the latest live data so the Learning page
     # reflects every scan immediately
     try:
-        await learning_engine.refresh_combo_stats_live()
+        await timed("learning_display_refresh", learning_engine.refresh_combo_stats_live())
     except Exception as e:
         logger.warning("Live combo stats refresh failed: %s", e)
     # A standalone Core scan owns these sidecars.  The coordinated terminal
@@ -604,6 +616,8 @@ async def run_scan(
         "success",
     )
     scan_doc.pop("_id", None)
+    scan_doc["core_stage_times"] = stage_times
+    scan_doc["core_total_duration_sec"] = round(time.monotonic() - stage_started, 3)
     return scan_doc
 
 

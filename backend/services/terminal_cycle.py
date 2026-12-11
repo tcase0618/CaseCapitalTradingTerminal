@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -169,11 +170,11 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
     stage_times: dict[str, float] = {}
 
     async def timed(label: str, awaitable) -> Any:
-        t0 = _now()
+        t0 = time.monotonic()
         try:
             return await awaitable
         finally:
-            stage_times[label] = round((_now() - t0).total_seconds(), 2)
+            stage_times[label] = round(time.monotonic() - t0, 2)
 
     await log_activity(f"Full terminal scan started ({triggered_by})", "info")
     from . import accountant_research, candidate_ledger, lottery, options_desk, pharma, pm_brain, portfolio_manager, scanner, strategy_contracts, strategy_screeners
@@ -220,14 +221,14 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
     scan["accountant_research"] = accountant_payload
     try:
         from . import pnl_tracker
-        await pnl_tracker.record_scan_picks(
+        await timed("strategy_performance_ledger", pnl_tracker.record_scan_picks(
             {
                 "results": strategy_payload.get("candidates") or [],
                 "cycle_id": scan.get("cycle_id"),
                 "scan_finished_at": scan.get("finished_at"),
             },
             include_first_seen=False,
-        )
+        ))
     except Exception as exc:
         await log_activity(f"Strategy performance ledger failed: {exc.__class__.__name__}", "warning")
     # Keep the exact specialist output attached to this cycle. Reporting and
@@ -451,6 +452,9 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
             {"finished_at": scan.get("finished_at")},
             {"$set": {
                 "full_cycle_finished_at": _now().isoformat(),
+                "full_cycle_stage_times": dict(stage_times),
+                "core_stage_times": scan.get("core_stage_times") or {},
+                "core_total_duration_sec": scan.get("core_total_duration_sec"),
                 "cycle_id": scan["cycle_id"],
                 "lock_lost": lock_lost,
                 "strategy_payload": strategy_payload,

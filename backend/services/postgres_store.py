@@ -51,13 +51,23 @@ def _sql_filter_inner(query: dict[str, Any], params: list[Any]) -> tuple[str, bo
         params.append(value)
         return f"${len(params)}"
 
-    def equal(expression, expected):
+    def equal(expression, expected, parts):
         if expected is None:
             return f"({expression} is null or {expression} = 'null'::jsonb or {expression} @> '[null]'::jsonb)", True
         if isinstance(expected, str):
             scalar = bind(json.dumps(expected))
             array = bind(json.dumps([expected]))
-            return f"({expression} = {scalar}::jsonb or (jsonb_typeof({expression}) = 'array' and {expression} @> {array}::jsonb))", True
+            # Extracted-path comparisons cannot use the root payload GIN index.
+            # Add an indexable necessary condition, retaining the original exact
+            # comparison for array/nested-path semantics and negated predicates.
+            scalar_doc, array_doc = expected, [expected]
+            for part in reversed(parts):
+                scalar_doc, array_doc = {part: scalar_doc}, {part: array_doc}
+            scalar_root = bind(json.dumps(scalar_doc))
+            array_root = bind(json.dumps(array_doc))
+            indexed = f"(payload @> {scalar_root}::jsonb or payload @> {array_root}::jsonb)"
+            original = f"({expression} = {scalar}::jsonb or (jsonb_typeof({expression}) = 'array' and {expression} @> {array}::jsonb))"
+            return f"({indexed} and {original})", True
         return "true", False
 
     clauses, exact = [], True
@@ -71,10 +81,11 @@ def _sql_filter_inner(query: dict[str, Any], params: list[Any]) -> tuple[str, bo
         if key.startswith("$"):
             exact = False
             continue
-        path = bind(key.split("."))
+        parts = key.split(".")
+        path = bind(parts)
         expression = f"(payload #> {path}::text[])"
         if not isinstance(condition, dict) or not any(str(k).startswith("$") for k in condition):
-            sql, ok = equal(expression, condition)
+            sql, ok = equal(expression, condition, parts)
             clauses.append(sql)
             exact = exact and ok
             continue
@@ -83,13 +94,13 @@ def _sql_filter_inner(query: dict[str, Any], params: list[Any]) -> tuple[str, bo
             if operator == "$exists":
                 sql = f"{expression} is {'not ' if expected else ''}null"
             elif operator in {"$in", "$nin"}:
-                children = [equal(expression, value) for value in expected]
+                children = [equal(expression, value, parts) for value in expected]
                 ok = all(known for _, known in children)
                 sql = "(" + " or ".join(s for s, _ in children) + ")" if children else "false"
                 if operator == "$nin":
                     sql = f"not coalesce({sql}, false)" if ok else "true"
             elif operator == "$ne":
-                sql, ok = equal(expression, expected)
+                sql, ok = equal(expression, expected, parts)
                 sql = f"not coalesce({sql}, false)" if ok else "true"
             elif operator in {"$gt", "$gte", "$lt", "$lte"} and isinstance(expected, str):
                 symbol = {"$gt": ">", "$gte": ">=", "$lt": "<", "$lte": "<="}[operator]

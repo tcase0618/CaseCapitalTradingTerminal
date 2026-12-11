@@ -147,6 +147,35 @@ def test_sql_filter_never_negates_an_inexact_predicate():
     assert not exact and "true" in sql
 
 
+@pytest.mark.parametrize("field,value", [
+    ("observation_id", "new-observation"),
+    ("broker.account", "public"),
+    ("signal_combo", "RVOL|GAP/SURGE"),
+    ("odd\"key", "'; DROP TABLE cc_events; --"),
+])
+def test_string_equality_uses_root_index_without_dropping_exact_match(field, value):
+    import json
+    params = ["test"]
+    sql, exact = postgres_store._sql_filter({field: value}, params)
+    assert exact
+    assert "payload @>" in sql
+    assert "payload #>" in sql
+    assert "jsonb_typeof" in sql
+    assert value not in sql
+    scalar, array = value, [value]
+    for part in reversed(field.split(".")):
+        scalar, array = {part: scalar}, {part: array}
+    assert json.dumps(scalar) in params
+    assert json.dumps(array) in params
+
+
+def test_numeric_and_null_matching_do_not_gain_string_index_restrictions():
+    sql, exact = postgres_store._sql_filter({"qty": 1}, ["test"])
+    assert not exact and "payload @>" not in sql
+    sql, exact = postgres_store._sql_filter({"nullable": None}, ["test"])
+    assert exact and "payload @>" not in sql
+
+
 @pytest.mark.asyncio
 async def test_fallback_window_applies_after_matching_without_loading_collection(monkeypatch):
     collection = postgres_store.PostgresCollection("test")
