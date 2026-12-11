@@ -6,6 +6,7 @@ import { API } from "../config";
 import { CartesianGrid, Cell, Line, LineChart, Pie, PieChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { CrtShell, Card, Stat, tokens } from "./CrtShell";
 import { TradeJournalView } from "./TradeJournalPage";
+import EquityShadowLab from "./EquityShadowLab";
 
 const { accent, accent2, dim, muted, labelLight, hairline, cardBg } = tokens;
 
@@ -961,6 +962,7 @@ function PMLearningDisplay({ active, setActive }) {
       equityLearning={active === "EQUITIES" ? read.data : null}
       optionsLearning={active === "OPTIONS" ? read.data : null}
       unavailable={Boolean(read.error && !read.data)} />
+    {active === "EQUITIES" && <EquityShadowLab />}
   </div>;
 }
 

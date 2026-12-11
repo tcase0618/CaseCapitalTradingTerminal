@@ -472,6 +472,15 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
     except Exception as exc:
         await log_activity(f"Full terminal cycle persistence failed: {exc.__class__.__name__}", "warning")
 
+    # Post-execution research capture never feeds approval, sizing or orders.
+    try:
+        from . import equity_shadow_lab
+        scan["equity_shadow_lab"] = await asyncio.wait_for(
+            equity_shadow_lab.capture(pm_payload.get("recommendations") or [], cycle_id=str(scan["cycle_id"])),
+            timeout=3.0,
+        )
+    except Exception as exc:
+        scan["equity_shadow_lab"] = {"mode": "SHADOW_ONLY", "execution_effect": "none", "error_type": type(exc).__name__}
     finished = _now()
     duration = round((finished - started).total_seconds(), 2)
     summary = {
