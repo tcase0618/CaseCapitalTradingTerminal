@@ -172,8 +172,8 @@ def _minimum_thesis_hold_seconds() -> int:
 
 
 def _observed_hold_seconds(trade: dict[str, Any]) -> int | None:
-    entry = _utc_datetime(trade.get("filled_at") or trade.get("submitted_at"))
-    close = _utc_datetime(trade.get("closed_at"))
+    entry = _utc_datetime(trade.get("broker_entry_filled_at") or trade.get("filled_at") or trade.get("submitted_at"))
+    close = _utc_datetime(trade.get("broker_exit_filled_at") or trade.get("closed_at"))
     if not entry or not close:
         return None
     return max(0, int((close - entry).total_seconds()))
@@ -189,14 +189,15 @@ def _classify_trade_outcome(trade: dict[str, Any]) -> tuple[str | None, str | No
     if str(trade.get("status") or "").upper() != "CLOSED":
         return None, "position_open", False, False
     reason = str(trade.get("close_reason") or "").lower()
-    verified = bool(trade.get("broker_exit_verified"))
+    verified = bool(trade.get("broker_exit_verified")) and trade.get("accounting_verified") is not False
     realized = trade.get("realized_pl_pct")
     try:
         realized_pct = float(realized) if realized is not None else None
     except (TypeError, ValueError):
         realized_pct = None
     hold_seconds = _observed_hold_seconds(trade)
-    unconfirmed = bool(trade.get("broker_exit_unconfirmed")) or "position_absent" in reason or "unconfirmed" in reason
+    cash_verified = trade.get("accounting_verified") is True
+    unconfirmed = bool(trade.get("broker_exit_unconfirmed")) or (not cash_verified and ("position_absent" in reason or "unconfirmed" in reason))
     if unconfirmed or (hold_seconds is not None and hold_seconds < _minimum_thesis_hold_seconds()):
         return OUTCOME_EXECUTION_ANOMALY, "unconfirmed_or_too_short_to_measure_thesis", False, False
     if hold_seconds is None:
@@ -343,7 +344,7 @@ def _public_learning_record(trade: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         realized_pct = None
     closed = str(trade.get("status") or "").upper() == "CLOSED"
-    verified = bool(trade.get("broker_exit_verified")) and realized_pct is not None
+    verified = bool(trade.get("broker_exit_verified")) and realized_pct is not None and trade.get("accounting_verified") is not False
     strategy_id = attribution.get("strategy_id") or trade.get("strategy_id") or "UNATTRIBUTED"
     legacy_or_unattributed = strategy_id in {"UNATTRIBUTED", "LEGACY_UNATTRIBUTED"}
     outcome_class, outcome_reason, entry_learning_eligible, exit_learning_eligible = _classify_trade_outcome(trade)
@@ -361,8 +362,8 @@ def _public_learning_record(trade: dict[str, Any]) -> dict[str, Any]:
         "case_score": _num(trade.get("case_score")) or None,
         "strategy_confidence": _num(trade.get("strategy_confidence")) or None,
         "entry_price": _num(trade.get("filled_avg_price") or trade.get("limit_price")) or None,
-        "entry_at": trade.get("filled_at") or trade.get("submitted_at"),
-        "close_at": trade.get("closed_at"),
+        "entry_at": trade.get("broker_entry_filled_at") or trade.get("filled_at") or trade.get("submitted_at"),
+        "close_at": trade.get("broker_exit_filled_at") or trade.get("closed_at"),
         "hold_seconds": _observed_hold_seconds(trade),
         "status": str(trade.get("status") or "UNKNOWN").upper(),
         "realized_pnl": _num(trade.get("realized_pnl")) if verified else None,
@@ -979,134 +980,23 @@ async def _reconcile_closed_broker_history(
     activity history provides an exact quantity match, preventing fabricated
     realized P&L from entering learning.
     """
-    db = get_db()
-    rows = await db.tf_trades.find(
-        {"broker_base": BROKER_BASE, "status": "CLOSED"}, {"_id": 0},
-    ).to_list(500)
-    candidates = [row for row in rows if _num(row.get("realized_pnl")) == 0 and not row.get("broker_exit_verified")]
-    if not candidates:
-        return {"checked": 0, "verified": 0, "unmatched": 0}
-    # Some legacy rows populated filled_at only when a later reconciliation
-    # observed the position. Submitted_at is the safe lower bound for an exact
-    # broker-history match; a sell before it can never be attributed here.
-    starts = [_parse_history_start(row.get("submitted_at") or row.get("filled_at")) for row in candidates]
-    starts = [value for value in starts if value]
-    start = min(starts).isoformat().replace("+00:00", "Z") if starts else "2020-01-01T00:00:00Z"
+    from . import public_accounting
     try:
-        payload = await client.history(start=start, end=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), page_size=500)
+        result = await asyncio.wait_for(public_accounting.reconcile(client=client), timeout=20)
+        return {"checked": result.get("terminal_records_reviewed", 0), "verified": 0 if result.get("cached") else result.get("corrected", 0),
+                "ok": result.get("ok", False), "accounting_version": result.get("version"),
+                "match_counts": result.get("terminal_match_counts") or {}, "cached": result.get("cached", False)}
     except Exception as exc:
-        return {"checked": len(candidates), "verified": 0, "unmatched": len(candidates), "error": exc.__class__.__name__}
-    transactions = _history_transactions(payload)
-    verified = 0
-    for row in candidates:
-        entry_time = _parse_history_start(row.get("submitted_at") or row.get("filled_at"))
-        quantity = _qty(row)
-        if quantity <= 0:
-            quantity = _num(row.get("qty_total"))
-        sell = _matching_broker_sell(transactions, ticker=_symbol(row), quantity=quantity, after=entry_time)
-        if not sell:
-            continue
-        proceeds = _num(sell.get("netAmount"))
-        entry_cost = _num(row.get("notional")) or (_num(row.get("filled_avg_price")) * quantity)
-        if proceeds <= 0 or entry_cost <= 0:
-            continue
-        realized = round(proceeds - entry_cost, 4)
-        await db.tf_trades.update_one(
-            {"client_order_id": row.get("client_order_id"), "broker_base": BROKER_BASE},
-            {"$set": {
-                "broker_exit_verified": True,
-                "broker_exit_transaction_id": sell.get("id"),
-                "broker_exit_price": round(proceeds / quantity, 6),
-                "broker_exit_proceeds": proceeds,
-                "realized_pnl": realized,
-                "realized_pl_pct": round(realized / entry_cost * 100, 4),
-                "realized_pnl_source": "public_history_exact_quantity_match",
-                "last_synced_at": datetime.now(timezone.utc).isoformat(),
-            }},
-        )
-        verified += 1
-    return {"checked": len(candidates), "verified": verified, "unmatched": len(candidates) - verified}
+        # Accounting is observable but never suppresses an exit or invents P/L.
+        logger.warning("Public cash accounting unavailable: %s", type(exc).__name__)
+        return {"ok": False, "checked": 0, "verified": 0, "error": type(exc).__name__}
 
 
 async def _import_unattributed_closed_broker_history(
     client: public_api.PublicAPIClient,
 ) -> dict[str, Any]:
-    """Import complete broker round-trips with no terminal ledger record.
-
-    This repairs account-level performance reconciliation while retaining the
-    fact that the strategy is unknown.  It never assigns the trade to a scan,
-    lane, or PM decision, so learning cannot mistake an external/legacy trade
-    for evidence about a terminal strategy.
-    """
-    db = get_db()
-    rows = await db.tf_trades.find({"broker_base": BROKER_BASE}, {"_id": 0, "ticker": 1}).to_list(1000)
-    ledger_tickers = {_symbol(row) for row in rows}
-    try:
-        payload = await client.history(
-            start="2020-01-01T00:00:00Z",
-            end=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            page_size=500,
-        )
-    except Exception as exc:
-        return {"imported": 0, "error": exc.__class__.__name__}
-    transactions = sorted(_history_transactions(payload), key=lambda row: _history_timestamp(row) or datetime.min.replace(tzinfo=timezone.utc))
-    open_buys: dict[str, list[dict[str, Any]]] = {}
-    imported: list[str] = []
-    for row in transactions:
-        if str(row.get("type") or "").upper() != "TRADE":
-            continue
-        ticker = _symbol(row)
-        quantity = abs(_num(row.get("quantity")))
-        amount = _num(row.get("netAmount"))
-        if not ticker or quantity <= 0 or amount == 0:
-            continue
-        side = str(row.get("side") or "").upper()
-        if side == "BUY":
-            open_buys.setdefault(ticker, []).append(row)
-            continue
-        if side != "SELL" or ticker in ledger_tickers:
-            continue
-        candidates = open_buys.get(ticker) or []
-        buy = next((candidate for candidate in candidates if abs(abs(_num(candidate.get("quantity"))) - quantity) <= max(1e-5, quantity * 0.001)), None)
-        if not buy:
-            continue
-        buy_amount = abs(_num(buy.get("netAmount")))
-        if buy_amount <= 0 or amount <= 0:
-            continue
-        client_order_id = f"public-history-{str(buy.get('id') or ticker).lower()}"
-        await db.tf_trades.insert_one(stamped({
-            "client_order_id": client_order_id,
-            "broker_base": BROKER_BASE,
-            "ticker": ticker,
-            "instrument": "EQUITY",
-            "status": "CLOSED",
-            "fill_status": "EXIT_FILLED",
-            "qty_total": quantity,
-            "qty_remaining": 0.0,
-            "filled_avg_price": round(buy_amount / quantity, 6),
-            "filled_at": str(buy.get("timestamp") or ""),
-            "submitted_at": str(buy.get("timestamp") or ""),
-            "closed_at": str(row.get("timestamp") or ""),
-            "notional": buy_amount,
-            "allocation_usd": buy_amount,
-            "broker_imported": True,
-            "management_state": "BROKER_HISTORY_UNATTRIBUTED",
-            "strategy_id": None,
-            "screener_id": None,
-            "scanner_family": None,
-            "strategy_lanes": [],
-            "realized_pnl": round(amount - buy_amount, 4),
-            "realized_pl_pct": round((amount - buy_amount) / buy_amount * 100, 4),
-            "realized_pnl_source": "public_history_unattributed_round_trip",
-            "broker_exit_verified": True,
-            "broker_entry_transaction_id": buy.get("id"),
-            "broker_exit_transaction_id": row.get("id"),
-            "broker_exit_proceeds": amount,
-            "close_reason": "public_history_import",
-        }))
-        ledger_tickers.add(ticker)
-        imported.append(ticker)
-    return {"imported": len(imported), "tickers": imported}
+    """Compatibility entry point: unowned fills live in the accounting book."""
+    return {"imported": 0, "source": "public_accounting_lots", "unattributed_preserved": True}
 
 
 def _parse_history_start(value: Any) -> datetime | None:
@@ -2210,7 +2100,9 @@ async def reconcile() -> dict[str, Any]:
         order_updates += phase_updates["updates"]
         poll_errors += phase_updates["poll_errors"]
         history_reconciliation = await _reconcile_closed_broker_history(client)
-        history_import = await _import_unattributed_closed_broker_history(client)
+        # The canonical accounting book covers every broker fill, including
+        # unattributed ones, without importing duplicate operational positions.
+        history_import = {"imported": 0, "source": "public_accounting_lots", "unattributed_preserved": True}
         legacy_labeled = 0
         try:
             legacy_labeled = await label_legacy_unattributed_positions()

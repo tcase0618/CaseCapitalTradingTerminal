@@ -194,7 +194,8 @@ def _aggregate_forward(rows: list[dict[str, Any]]) -> dict[str, Any]:
 async def _trade_stats(limit: int) -> dict[str, Any]:
     db = get_db()
     trades = await db.tf_trades.find({}, {"_id": 0}).sort("submitted_at", -1).to_list(limit)
-    closed = [t for t in trades if str(t.get("status") or "").upper() in {"CLOSED", "FILLED_CLOSED", "EXITED"}]
+    closed = [t for t in trades if str(t.get("status") or "").upper() in {"CLOSED", "FILLED_CLOSED", "EXITED"}
+              and not (t.get("broker_base") == "public" and t.get("accounting_verified") is False)]
     pnl_vals: list[float] = []
     for t in closed:
         # Trade Floor records use realized_pct; retain legacy aliases for old

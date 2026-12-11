@@ -507,6 +507,20 @@ async def public_execution_analytics(limit: int = 500):
     return await public_execution.analytics(limit=limit)
 
 
+@api.get("/public/accounting")
+async def public_accounting_status():
+    """Posted-fill accounting only; no broker mutations or refresh on reads."""
+    from services import public_accounting
+    return await public_accounting.status()
+
+
+@api.get("/public/strategy-review")
+async def public_strategy_review_status():
+    """Research proposals and limitations; never modifies an active strategy."""
+    from services import public_accounting
+    return await public_accounting.strategy_review_status()
+
+
 @api.post("/robinhood/probe")
 async def robinhood_probe():
     """Run MCP tools/list only; no account mutation or order operation is attempted."""

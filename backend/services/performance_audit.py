@@ -54,7 +54,8 @@ async def overview(limit: int = 2000) -> dict[str, Any]:
     ]
     filled_equity = [row for row in tf_trades if _status(row) in {"FILLED", "CLOSED", "EXITED", "FILLED_CLOSED"}]
     filled_options = [row for row in option_trades if _status(row) in {"FILLED", "OPEN", "CLOSED"}]
-    equity_pct = [value for row in tf_trades if (value := _number(row.get("realized_pl_pct"))) is not None]
+    equity_pct = [value for row in tf_trades if not (row.get("broker_base") == "public" and row.get("accounting_verified") is False)
+                  and (value := _number(row.get("realized_pl_pct"))) is not None]
     option_dollars = [value for row in option_trades if (value := _number(row.get("realized_pnl"))) is not None]
 
     return {
