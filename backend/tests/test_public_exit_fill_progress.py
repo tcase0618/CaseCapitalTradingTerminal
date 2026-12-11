@@ -82,3 +82,42 @@ async def test_reconcile_partial_replay_and_terminal_exit(monkeypatch, terminal,
         assert trade["status"] == "OPEN"
         assert trade["emergency_exit_order_id"] is None
         assert trade["emergency_exit_previous_order_id"] == "exit"
+
+
+@pytest.mark.asyncio
+async def test_manual_and_ratchet_exit_share_one_intent_even_before_ledger_write(monkeypatch):
+    from datetime import datetime, timezone
+    trade = {"client_order_id": "entry", "ticker": "TEST", "qty_remaining": 1, "current_stop": 105}
+    class Cursor:
+        async def to_list(self, _limit): return [dict(trade)]
+    class Trades:
+        async def find_one(self, *_args): return dict(trade)
+        def find(self, *_args): return Cursor()
+        # Deliberately model a concurrent reader with the pre-submit row.
+        async def update_one(self, *_args): pass
+    submissions = []
+    claims = set()
+    async def claim(**kwargs):
+        key = kwargs["client_order_id"]
+        if key in claims: return {"ok": False, "reason": "duplicate_execution_intent"}
+        claims.add(key)
+        return {"ok": True}
+    class Client:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): pass
+        async def portfolio(self): return {"positions": [{"symbol": "TEST", "quantity": 1}]}
+        async def quotes(self, _symbols):
+            return {"quotes": [{"symbol": "TEST", "bid": 104, "ask": 104.1,
+                                "quoteTime": datetime.now(timezone.utc).isoformat()}]}
+        async def submit_equity_order(self, **kwargs):
+            submissions.append(kwargs)
+            return {"order": {"orderId": "one-exit"}}
+    monkeypatch.setattr(public_execution, "get_db", lambda: SimpleNamespace(tf_trades=Trades()))
+    monkeypatch.setattr(public_execution, "enabled", lambda: True)
+    monkeypatch.setattr(public_execution.public_api, "PublicAPIClient", lambda **_kwargs: Client())
+    monkeypatch.setattr(public_execution, "_public_session_now", lambda *_args: "CORE")
+    monkeypatch.setattr(public_execution.execution_safety, "claim_execution_intent", claim)
+    monkeypatch.setattr(public_execution.execution_safety, "mark_execution_intent", AsyncMock())
+    assert (await public_execution.submit_exit_to_cash("TEST"))["submitted"]
+    assert not (await public_execution.process_protective_exits())["submitted"]
+    assert len(submissions) == 1
