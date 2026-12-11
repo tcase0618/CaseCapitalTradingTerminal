@@ -2022,7 +2022,9 @@ async def reconcile() -> dict[str, Any]:
                         )
                 except Exception:
                     logger.exception("Lottery exit ledger failed for Public emergency order %s", emergency_id)
-            if emergency_status in {"CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}:
+            if emergency_status in {"CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"} or (
+                emergency_status == "FILLED" and _num(update.get("qty_remaining")) > 0
+            ):
                 update.update({"emergency_exit_previous_order_id": emergency_id,
                                "emergency_exit_order_id": None,
                                "emergency_exit_filled_qty": 0.0,
@@ -2502,7 +2504,8 @@ async def submit_exit_to_cash(ticker: str, *, reason: str = "pm_or_operator_exit
         quantity = _num(order_shape.get("quantity"))
         exit_limit = _num(exit_quote.get("limit_price"))
         client_id = execution_safety.stable_client_order_id(
-            "public_exit_to_cash", trade.get("client_order_id"), symbol, reason, prefix="public"
+            "public_exit_to_cash", trade.get("client_order_id"), symbol, reason,
+            trade.get("emergency_exit_previous_order_id"), prefix="public"
         )
         claim = await execution_safety.claim_execution_intent(
             scope="public_equity_exit",
