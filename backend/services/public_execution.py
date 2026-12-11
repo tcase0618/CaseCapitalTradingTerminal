@@ -493,7 +493,9 @@ async def _get_order_with_portfolio_fallback(
 def _qty(row: dict[str, Any]) -> float:
     # Trade-floor rows store the broker-confirmed holding in qty_remaining;
     # Public portfolio rows normally expose quantity/shares instead.
-    return _num(row.get("qty_remaining") or row.get("quantity") or row.get("qty") or row.get("shares"))
+    if row.get("qty_remaining") is not None:
+        return _num(row["qty_remaining"])
+    return _num(row.get("quantity") or row.get("qty") or row.get("shares"))
 
 
 def _quote_price(row: dict[str, Any]) -> float:
@@ -621,6 +623,25 @@ def _exit_quote_retry_config() -> tuple[int, float]:
     attempts = max(1, min(30, int(_num(os.getenv("PUBLIC_EXIT_QUOTE_REFRESH_ATTEMPTS", "30"), 30))))
     interval = max(0.0, min(5.0, _num(os.getenv("PUBLIC_EXIT_QUOTE_RETRY_SECONDS", "2"), 2.0)))
     return attempts, interval
+
+
+def _exit_fill_progress(trade: dict[str, Any], cumulative_qty: float, average_price: float, *, prefix: str) -> dict[str, float]:
+    """Convert cumulative broker fills to replay-safe incremental proceeds."""
+    prior_qty = _num(trade.get(f"{prefix}_filled_qty"))
+    prior_average = _num(trade.get(f"{prefix}_fill_price"))
+    if not all(math.isfinite(v) and v >= 0 for v in (cumulative_qty, average_price, prior_qty, prior_average)):
+        raise ValueError("invalid_public_exit_fill")
+    delta = max(0.0, cumulative_qty - prior_qty)
+    prior_proceeds = prior_qty * prior_average
+    proceeds = cumulative_qty * average_price
+    incremental_proceeds = proceeds - prior_proceeds if delta > 0 else 0.0
+    if delta > 0 and (average_price <= 0 or incremental_proceeds <= 0):
+        raise ValueError("invalid_public_exit_fill_proceeds")
+    total_qty = _num(trade.get("realized_exit_qty"), prior_qty) + delta
+    total_proceeds = _num(trade.get("realized_exit_proceeds"), prior_proceeds) + incremental_proceeds
+    return {"quantity": delta, "price": incremental_proceeds / delta if delta > 0 else 0.0,
+            "total_qty": total_qty, "total_proceeds": total_proceeds,
+            "average_price": total_proceeds / total_qty if total_qty > 0 else 0.0}
 
 
 def _cached_protective_exit_quote(trade: dict[str, Any]) -> dict[str, Any] | None:
@@ -1952,19 +1973,28 @@ async def reconcile() -> dict[str, Any]:
                 continue
             emergency_status = str(emergency.get("status") or emergency.get("orderStatus") or "").upper()
             update = {"emergency_exit_status": emergency_status, "last_order_status": emergency_status}
-            if emergency_status in {"FILLED", "PARTIALLY_FILLED"}:
+            if emergency_status in {"FILLED", "PARTIALLY_FILLED", "CANCELLED", "CANCELED", "EXPIRED"} and _num(emergency.get("filledQuantity") or emergency.get("filled_quantity")) > 0:
                 exit_reason = str(trade.get("emergency_exit_reason") or "public_emergency_limit_exit")
-                exit_qty = _num(emergency.get("filledQuantity") or emergency.get("filled_quantity"))
-                exit_price = _num(emergency.get("averagePrice") or emergency.get("average_price"))
+                cumulative_qty = _num(emergency.get("filledQuantity") or emergency.get("filled_quantity"))
+                average_price = _num(emergency.get("averagePrice") or emergency.get("average_price"))
+                try:
+                    progress = _exit_fill_progress(trade, cumulative_qty, average_price, prefix="emergency_exit")
+                except ValueError:
+                    poll_errors += 1
+                    continue
+                exit_qty, exit_price = progress["quantity"], progress["price"]
                 remaining = max(0.0, _qty(trade) - exit_qty)
                 update.update({
-                    "emergency_exit_filled_qty": exit_qty,
-                    "emergency_exit_fill_price": exit_price,
+                    "emergency_exit_filled_qty": cumulative_qty,
+                    "emergency_exit_fill_price": average_price,
+                    "realized_exit_qty": progress["total_qty"],
+                    "realized_exit_proceeds": progress["total_proceeds"],
                     "last_exit_synced_at": datetime.now(timezone.utc).isoformat(),
                 })
                 if remaining <= 0:
                     entry_price = _num(trade.get("filled_avg_price") or trade.get("limit_price"))
-                    realized_pnl = round((exit_price - entry_price) * exit_qty, 4) if entry_price > 0 else None
+                    exit_price = progress["average_price"]
+                    realized_pnl = round(progress["total_proceeds"] - entry_price * progress["total_qty"], 4) if entry_price > 0 else None
                     update.update({
                         "status": "CLOSED",
                         "fill_status": "EXIT_FILLED",
@@ -1982,15 +2012,21 @@ async def reconcile() -> dict[str, Any]:
                     update["qty_remaining"] = remaining
                 try:
                     from . import lottery
-                    await lottery.close_filled_lottery_entry(
-                        broker="public",
-                        entry_order_id=str(trade.get("public_order_id") or ""),
-                        exit_price=exit_price,
-                        exit_quantity=exit_qty,
-                        reason=f"{exit_reason}_filled",
-                    )
+                    if exit_qty > 0:
+                        await lottery.close_filled_lottery_entry(
+                            broker="public",
+                            entry_order_id=str(trade.get("public_order_id") or ""),
+                            exit_price=progress["price"],
+                            exit_quantity=exit_qty,
+                            reason=f"{exit_reason}_filled",
+                        )
                 except Exception:
                     logger.exception("Lottery exit ledger failed for Public emergency order %s", emergency_id)
+            if emergency_status in {"CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}:
+                update.update({"emergency_exit_previous_order_id": emergency_id,
+                               "emergency_exit_order_id": None,
+                               "emergency_exit_filled_qty": 0.0,
+                               "emergency_exit_fill_price": 0.0})
             await db.tf_trades.update_one(
                 {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
                 {"$set": update},
@@ -2012,15 +2048,22 @@ async def reconcile() -> dict[str, Any]:
                 poll_errors += 1
                 continue
             protective_status = str(protective.get("status") or protective.get("orderStatus") or "").upper()
-            if protective_status in {"FILLED", "PARTIALLY_FILLED"}:
+            if protective_status in {"FILLED", "PARTIALLY_FILLED", "CANCELLED", "CANCELED", "EXPIRED"} and _num(protective.get("filledQuantity") or protective.get("filled_quantity")) > 0:
                 cumulative_exit_qty = _num(protective.get("filledQuantity") or protective.get("filled_quantity"))
                 exit_price = _num(protective.get("averagePrice") or protective.get("average_price") or protective.get("limitPrice") or protective.get("limit_price"))
-                prior_exit_qty = _num(trade.get("protective_filled_qty"))
-                exit_qty = max(0.0, cumulative_exit_qty - prior_exit_qty)
+                try:
+                    progress = _exit_fill_progress(trade, cumulative_exit_qty, exit_price, prefix="protective")
+                except ValueError:
+                    poll_errors += 1
+                    continue
+                exit_qty = progress["quantity"]
                 if exit_qty <= 0 or exit_price <= 0:
                     await db.tf_trades.update_one(
                         {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
-                        {"$set": {"protective_order_status": protective_status, "last_order_status": protective_status}},
+                        {"$set": {"protective_order_status": protective_status, "last_order_status": protective_status,
+                                  **({"protective_order_id": None, "protective_filled_qty": 0.0,
+                                      "protective_fill_price": 0.0, "protective_rearm_required": True}
+                                     if protective_status in {"CANCELLED", "CANCELED", "EXPIRED"} else {})}},
                     )
                     order_updates += 1
                     continue
@@ -2029,12 +2072,15 @@ async def reconcile() -> dict[str, Any]:
                     "protective_order_status": protective_status,
                     "protective_filled_qty": cumulative_exit_qty,
                     "protective_fill_price": exit_price,
+                    "realized_exit_qty": progress["total_qty"],
+                    "realized_exit_proceeds": progress["total_proceeds"],
                     "last_order_status": protective_status,
                     "last_exit_synced_at": datetime.now(timezone.utc).isoformat(),
                 }
                 if remaining <= 0:
                     entry_price = _num(trade.get("filled_avg_price") or trade.get("limit_price"))
-                    realized_pnl = round((exit_price - entry_price) * exit_qty, 4) if entry_price > 0 else None
+                    exit_price = progress["average_price"]
+                    realized_pnl = round(progress["total_proceeds"] - entry_price * progress["total_qty"], 4) if entry_price > 0 else None
                     update.update({
                         "status": "CLOSED",
                         "fill_status": "EXIT_FILLED",
@@ -2060,19 +2106,21 @@ async def reconcile() -> dict[str, Any]:
                         await lottery.close_filled_lottery_entry(
                             broker="public",
                             entry_order_id=str(trade.get("public_order_id") or ""),
-                            exit_price=exit_price,
+                            exit_price=progress["price"],
                             exit_quantity=exit_qty,
                             reason="public_protective_stop_filled",
                         )
                     except Exception:
                         logger.exception("Lottery exit ledger failed for Public order %s", trade.get("public_order_id"))
                 order_updates += 1
-            elif protective_status in {"CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}:
+            if protective_status in {"CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}:
                 await db.tf_trades.update_one(
                     {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
                     {"$set": {
                         "protective_order_id": None,
                         "protective_order_qty": 0.0,
+                        "protective_filled_qty": 0.0,
+                        "protective_fill_price": 0.0,
                         "protective_order_status": protective_status,
                         "last_order_status": protective_status,
                         "protective_rearm_required": True,
@@ -2312,11 +2360,14 @@ async def process_protective_exits() -> dict[str, Any]:
                 # it with a full emergency close using stale local quantity.
                 continue
             ticker = _symbol(trade)
-            stop = _num(trade.get("pm_active_stop") or trade.get("current_stop"))
+            stop = max(_num(trade.get("pm_active_stop")), _num(trade.get("current_stop")))
             refreshed_quote = (refreshed.get("resolved") or {}).get(ticker) or {}
             exit_quote = refreshed_quote.get("execution_quote")
             cached = _cached_protective_exit_quote(trade)
-            if cached:
+            # A last-trade observation must never mask an executable bid.
+            # Among last-trade-only observations, retain the newest provider
+            # timestamp rather than replaying an older REST reversal.
+            if cached and (not exit_quote or exit_quote.get("price_basis") != "PUBLIC_FRESH_BID"):
                 live_age = safety.quote_age_seconds((exit_quote or {}).get("quote_time"))
                 cached_age = safety.quote_age_seconds(cached["quote_time"])
                 if not exit_quote or (live_age is not None and cached_age is not None and cached_age < live_age):
@@ -2349,7 +2400,7 @@ async def process_protective_exits() -> dict[str, Any]:
                 continue
             quantity = _num(order_shape.get("quantity"))
             trigger_stop = _num(trade.get("emergency_exit_trigger_stop")) or stop
-            client_id = execution_safety.stable_client_order_id("public_stop", trade.get("client_order_id"), ticker, trigger_stop, prefix="public")
+            client_id = execution_safety.stable_client_order_id("public_stop", trade.get("client_order_id"), ticker, trigger_stop, trade.get("emergency_exit_previous_order_id"), prefix="public")
             claim = await execution_safety.claim_execution_intent(scope="public_equity_exit", client_order_id=client_id, symbol=ticker, side="sell", metadata={"stop": stop})
             if not claim.get("ok"):
                 continue
@@ -2426,10 +2477,10 @@ async def submit_exit_to_cash(ticker: str, *, reason: str = "pm_or_operator_exit
         if broker_quantity <= 0:
             return {"submitted": False, "ticker": symbol, "reason": "public_broker_position_not_found"}
 
-        refreshed = await _refresh_exit_quotes(client, [symbol])
+        refreshed = await _refresh_exit_quotes(client, [symbol], emergency=True)
         refreshed_quote = (refreshed.get("resolved") or {}).get(symbol) or {}
         exit_quote = refreshed_quote.get("execution_quote")
-        price = _num((exit_quote or {}).get("mid"))
+        price = _num((exit_quote or {}).get("limit_price"))
         if price <= 0 or not exit_quote:
             unresolved = (refreshed.get("unresolved") or {}).get(symbol) or {}
             await _record_exit_quote_unavailable(
