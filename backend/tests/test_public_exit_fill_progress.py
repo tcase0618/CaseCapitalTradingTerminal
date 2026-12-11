@@ -32,8 +32,8 @@ def test_protective_partial_accounting_uses_cumulative_average_not_last_delta():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("terminal", ["FILLED", "CANCELED", "EXPIRED"])
-async def test_reconcile_partial_replay_and_terminal_exit(monkeypatch, terminal):
+@pytest.mark.parametrize("terminal,final_qty", [("FILLED", 1), ("FILLED", 0.7), ("CANCELED", 0.7), ("EXPIRED", 0.7)])
+async def test_reconcile_partial_replay_and_terminal_exit(monkeypatch, terminal, final_qty):
     trade = {"client_order_id": "entry", "public_order_id": "entry-order", "ticker": "TEST",
              "broker_base": "public", "status": "OPEN", "fill_status": "FILLED",
              "qty_remaining": 1.0, "filled_avg_price": 100, "filled_at": "2026-12-01T15:00:00Z",
@@ -71,9 +71,9 @@ async def test_reconcile_partial_replay_and_terminal_exit(monkeypatch, terminal)
     await public_execution.reconcile()
     assert trade["qty_remaining"] == 0.6
     assert close.await_count == 1
-    report.update(status=terminal, filledQuantity=1 if terminal == "FILLED" else 0.7, averagePrice=104)
+    report.update(status=terminal, filledQuantity=final_qty, averagePrice=104)
     await public_execution.reconcile()
-    if terminal == "FILLED":
+    if final_qty == 1:
         assert trade["qty_remaining"] == 0
         assert trade["realized_pnl"] == 4
         assert trade["status"] == "CLOSED"
