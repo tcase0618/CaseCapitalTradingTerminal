@@ -16,7 +16,9 @@ from services import trade_floor_learning
 ])
 async def test_automatic_public_stop_exit_uses_broker_quantity_and_session(monkeypatch, session, broker_quantity, pending, expected):
     trade = {"ticker": "TEST", "client_order_id": "entry-test", "qty_remaining": 3.0,
-             "current_stop": 3.0, "emergency_exit_order_id": "pending-sell" if pending else None}
+             "current_stop": 3.0, "emergency_exit_order_id": "pending-sell" if pending else None,
+             "pm_last_ratchet_reference": {"price": 4.0, "price_basis": "PUBLIC_FRESH_LAST_TRADE_LIMIT",
+                                             "timestamp": datetime.now(timezone.utc).isoformat()}}
     updates = []
     submissions = []
 
@@ -76,6 +78,7 @@ async def test_automatic_public_stop_exit_uses_broker_quantity_and_session(monke
 
 def test_public_trade_quantity_prefers_reconciled_remaining_quantity():
     assert public_execution._qty({"qty_remaining": 1.25, "quantity": 0.0}) == 1.25
+    assert public_execution._qty({"qty_remaining": 0, "quantity": 1.25}) == 0
 
 
 def test_public_trade_quantity_supports_portfolio_quantity():
@@ -552,7 +555,8 @@ def test_public_routing_stop_rejection_is_suppressed_not_retried():
 
 
 @pytest.mark.asyncio
-async def test_explicit_public_exit_uses_fresh_broker_quantity_and_reconciliation_fields(monkeypatch):
+@pytest.mark.parametrize("last_trade_only", [False, True])
+async def test_explicit_public_exit_uses_fresh_broker_quantity_and_reconciliation_fields(monkeypatch, last_trade_only):
     trade = {
         "client_order_id": "entry-flws-1",
         "broker_base": "public",
@@ -581,6 +585,9 @@ async def test_explicit_public_exit_uses_fresh_broker_quantity_and_reconciliatio
             return {"positions": [{"symbol": "FLWS", "quantity": 1.67597}]}
 
         async def quotes(self, _symbols):
+            if last_trade_only:
+                return {"quotes": [{"symbol": "FLWS", "last": 2.67,
+                                    "lastTimestamp": datetime.now(timezone.utc).isoformat()}]}
             return {"quotes": [{"symbol": "FLWS", "bid": 2.67, "ask": 2.69, "quoteTime": datetime.now(timezone.utc).isoformat()}]}
 
         async def submit_equity_order(self, **kwargs):
