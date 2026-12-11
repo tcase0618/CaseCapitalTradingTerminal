@@ -6,6 +6,7 @@ does not call Claude and does not execute trades.
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any
 
@@ -130,6 +131,9 @@ def _signals(row: dict[str, Any]) -> list[str]:
 
 def _is_lottery_row(row: dict[str, Any]) -> bool:
     """Detect Lottery evidence even after Core/strategy rows are merged."""
+    entry = row.get("entry_strategy") or {}
+    if isinstance(entry, dict) and entry.get("approved") and entry.get("family") in {"CORE", "LOTTERY", "PHARMA"}:
+        return entry["family"] == "LOTTERY"
     families = {
         str(row.get("scanner_family") or "").upper(),
         str((row.get("strategy_scanner") or {}).get("family") or "").upper(),
@@ -497,6 +501,8 @@ def evaluate_rows(
     mode: str = "BALANCED",
     profile_override: dict[str, Any] | None = None,
     regime: dict[str, Any] | None = None,
+    *,
+    _resolve_entry_strategy: bool = True,
 ) -> list[dict[str, Any]]:
     mode = (mode or "BALANCED").upper()
     out: list[dict[str, Any]] = []
@@ -570,6 +576,7 @@ def evaluate_rows(
             "triggers": list(row.get("triggers") or []),
             "target_source": row.get("target_source"),
             "target_is_proxy": bool(row.get("target_is_proxy")),
+            "day2_setup": row.get("day2_setup") or {},
             "signals": signals,
             "ratchet_plan": ratchet,
             "lifecycle_plan": lifecycle_plan,
@@ -588,6 +595,11 @@ def evaluate_rows(
             "reasons": reasons,
             "cautions": cautions,
         })
+        if _resolve_entry_strategy:
+            out[-1] = _resolve_day2_overlap(
+                row, out[-1], equity=equity, mode=mode,
+                profile_override=profile_override, regime=regime,
+            )
     # Lottery is the designated high-alpha sleeve. Once a Lottery row has
     # already cleared its own PM gates, give it priority within the account
     # deployment budget; this prevents generic higher scores from consuming
@@ -635,6 +647,49 @@ def evaluate_rows(
         remaining_deploy -= approved
         sector_used[sector] = sector_used.get(sector, 0.0) + approved
     return out
+
+
+def _resolve_day2_overlap(row, recommendation, *, equity, mode, profile_override, regime):
+    """An overlapping label cannot veto a separately approved equity thesis.
+
+    Re-evaluate original source rows, never the merged max score/union of
+    evidence. The normal outer portfolio/account caps still apply afterward.
+    """
+    sources = row.get("_entry_strategy_rows") or []
+    if not any(str((s.get("strategy_scanner") or {}).get("lane") or "").upper() == "DAY2_CONTINUATION"
+               or s.get("source_scan") == "lottery_day2_continuation" for s in sources):
+        return recommendation
+    decisions, approved = [], []
+    for source in sources:
+        scanner = source.get("strategy_scanner") or {}
+        family = str(scanner.get("family") or source.get("scanner_family") or "CORE").upper()
+        identity = str(scanner.get("screener_id") or source.get("source_scan") or "CORE")
+        lane = str(scanner.get("lane") or ("DAY2_CONTINUATION" if identity == "lottery_day2_continuation" else "CORE"))
+        if source.get("read_only") or scanner.get("read_only") or not scanner.get("pm_routable", source.get("pm_routable", True)):
+            continue
+        decision = evaluate_rows([source], equity=equity, mode=mode, profile_override=profile_override,
+                                 regime=regime, _resolve_entry_strategy=False)[0]
+        equity_route = family in {"CORE", "LOTTERY", "PHARMA"} and decision.get("preferred_route") != "OPTION"
+        qualifies = decision["action"] in {"STARTER", "ACCUMULATE"} and decision["allocation_usd"] > 0 and equity_route
+        identity_doc = {"strategy_id": identity, "screener_id": identity, "family": family,
+                        "lane": lane, "action": decision["action"], "pm_score": decision["pm_score"],
+                        "approved": qualifies, "equity_route": equity_route}
+        decisions.append(identity_doc)
+        if qualifies:
+            approved.append((identity_doc, decision))
+    alternatives = [(identity, decision) for identity, decision in approved
+                    if identity["lane"] != "DAY2_CONTINUATION" and identity["strategy_id"] != "lottery_day2_continuation"]
+    selected = max(alternatives, key=lambda pair: (pair[1]["pm_score"], pair[0]["strategy_id"])) if alternatives else None
+    if selected:
+        identity, decision = selected
+        # Use the selected thesis's own target, stop, score, sizing, signals
+        # and lifecycle, not the more flattering merged Day-2 contract.
+        recommendation = {**decision, "strategy_views": recommendation.get("strategy_views") or [],
+                          "scanner_sources": recommendation.get("scanner_sources") or [],
+                          "entry_strategy": identity,
+                          "entry_strategy_selection": "independently_approved_non_day2"}
+    recommendation["strategy_approvals"] = decisions
+    return recommendation
 
 
 def _summary(rows: list[dict[str, Any]], equity: float, mode: str, equity_source: str, regime: dict[str, Any]) -> dict[str, Any]:
@@ -861,6 +916,7 @@ def _merge_strategy_rows(core_rows: list[dict[str, Any]], strategy_rows: list[di
             "strategy_screeners": list(row.get("strategy_screeners") or []),
             "scanner_sources": list(row.get("scanner_sources") or ["core_scan"]),
             "strategy_views": list(row.get("strategy_views") or []),
+            "_entry_strategy_rows": [_entry_source_row(row)],
         }
     for row in strategy_rows or []:
         ticker = str(row.get("ticker") or "").strip().upper()
@@ -874,9 +930,11 @@ def _merge_strategy_rows(core_rows: list[dict[str, Any]], strategy_rows: list[di
                 "strategy_screeners": [scanner],
                 "scanner_sources": [screener_id],
                 "strategy_views": [_strategy_view(row, scanner)],
+                "_entry_strategy_rows": [_entry_source_row(row)],
             }
             continue
         base = merged[ticker]
+        base.setdefault("_entry_strategy_rows", []).append(_entry_source_row(row))
         base.setdefault("strategy_screeners", []).append(scanner)
         base.setdefault("strategy_views", []).append(_strategy_view(row, scanner))
         sources = list(base.get("scanner_sources") or [])
@@ -911,6 +969,11 @@ def _merge_strategy_rows(core_rows: list[dict[str, Any]], strategy_rows: list[di
             base["stop_loss"] = row.get("stop_loss")
         base["strategy_scanner_overlay"] = True
     return list(merged.values())
+
+
+def _entry_source_row(row):
+    return {key: deepcopy(value) for key, value in row.items()
+            if key not in {"raw_source", "_entry_strategy_rows", "strategy_views", "strategy_screeners", "scanner_sources"}}
 
 
 def _strategy_view(row: dict[str, Any], scanner: dict[str, Any]) -> dict[str, Any]:

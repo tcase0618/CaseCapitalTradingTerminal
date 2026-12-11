@@ -129,13 +129,30 @@ def _strategy_attribution(row: dict[str, Any]) -> dict[str, Any]:
     primary_lane = lottery_view.get("lane") if lottery_view else None
     if lottery_view and primary_lane and primary_lane not in lanes:
         lanes = [primary_lane, *lanes]
-    return {
+    result = {
         "strategy_id": primary_id or row.get("strategy_id") or source_scan or (view_screeners[0] if view_screeners else fallback_id),
         "screener_id": primary_id or row.get("screener_id") or source_scan or (view_screeners[0] if view_screeners else fallback_id),
         "scanner_family": primary_family,
         "strategy_is_lottery": bool(lottery_view) or primary_family == "LOTTERY",
         "strategy_lanes": list(dict.fromkeys(str(lane) for lane in lanes)) if isinstance(lanes, (list, tuple)) else ([str(lanes)] if lanes else []),
     }
+    entry = _independent_entry_strategy(row)
+    if entry:
+        result.update(strategy_id=entry["strategy_id"], screener_id=entry["screener_id"],
+                      scanner_family=entry["family"], strategy_is_lottery=entry["family"] == "LOTTERY",
+                      entry_strategy_lane=entry["lane"])
+    return result
+
+
+def _independent_entry_strategy(row):
+    entry = row.get("entry_strategy") or {}
+    if not isinstance(entry, dict) or not entry.get("approved") or not entry.get("equity_route"):
+        return None
+    if not all(isinstance(entry.get(key), str) and entry[key] for key in ("strategy_id", "screener_id", "family", "lane")):
+        return None
+    if entry.get("family") not in {"CORE", "LOTTERY", "PHARMA"} or entry.get("action") not in {"STARTER", "ACCUMULATE"}:
+        return None
+    return entry if any(isinstance(item, dict) and item == entry for item in row.get("strategy_approvals") or []) else None
 
 
 def _utc_datetime(value: Any) -> datetime | None:
@@ -205,6 +222,9 @@ def _day2_entry_gate(row: dict[str, Any]) -> tuple[bool, str | None]:
     attribution = _strategy_attribution(row)
     lanes = {str(value).upper() for value in attribution.get("strategy_lanes") or []}
     is_day2 = "DAY2_CONTINUATION" in lanes or str(attribution.get("strategy_id") or "").lower() == "lottery_day2_continuation"
+    entry = _independent_entry_strategy(row)
+    if entry:
+        is_day2 = entry["lane"] == "DAY2_CONTINUATION" or entry["strategy_id"] == "lottery_day2_continuation"
     if not is_day2:
         return True, None
     if os.getenv("LOTTERY_DAY2_LIVE_AUTOMATION_ENABLED", "false").strip().lower() not in {"1", "true", "yes", "on"}:
@@ -244,6 +264,7 @@ def _day2_observation(row: dict[str, Any], attribution: dict[str, Any]) -> dict[
         "captured_at": datetime.now(timezone.utc).isoformat(),
         "quality": "COMPLETE" if not missing else "PARTIAL" if len(missing) < len(values) else "UNAVAILABLE",
         "missing_fields": missing,
+        "sequence": dict(row.get("day2_setup") or {}),
     }
 
 
@@ -267,6 +288,8 @@ def _entry_decision_packet(
             "scanner_family": attribution.get("scanner_family"),
             "lanes": list(attribution.get("strategy_lanes") or []),
             "source_scan": row.get("source_scan"),
+            "entry_strategy": row.get("entry_strategy"),
+            "independent_approvals": list(row.get("strategy_approvals") or []),
         },
         "evidence": {
             "signals": list(row.get("signals") or []),

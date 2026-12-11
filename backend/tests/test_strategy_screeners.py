@@ -153,7 +153,8 @@ def test_lottery_requires_two_independent_signal_groups_and_classifies_lane():
     assert all(item["pm_routable"] and not item["read_only"] for item in built)
     assert all(item["signal_gate"] == "PASS_2_PLUS" for item in built)
     assert all(item["independent_signal_count"] == 2 for item in built)
-    assert any(item["strategy_scanner"]["lane"] == "DAY2_CONTINUATION" for item in built)
+    assert not any(item["strategy_scanner"]["lane"] == "DAY2_CONTINUATION" for item in built)
+    assert any(item["strategy_scanner"]["lane"] == "SUPERNOVA" for item in built)
 
 
 def test_lottery_signal_bands_cap_at_five_plus_without_changing_score():

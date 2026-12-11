@@ -68,6 +68,7 @@ def _observation_contract(row: dict[str, Any], *, cycle_id: str, observed_at: st
         "scanner_family": str(scanner.get("family") or row.get("scanner_family") or "CORE"),
         "strategy_lane": scanner.get("lane"),
         "strategy_version": scanner.get("version"),
+        "day2_setup": row.get("day2_setup") or {},
         "pm_routable": bool(row.get("pm_routable")),
         "read_only": bool(row.get("read_only")),
         "entry_price": row.get("price"),

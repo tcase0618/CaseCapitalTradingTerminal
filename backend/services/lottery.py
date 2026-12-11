@@ -68,7 +68,8 @@ def lottery_strategy_fits(row: dict[str, Any], groups: list[str] | None = None) 
     has_attention = "ATTENTION" in groups
     if has_catalyst:
         fits.append("CATALYST_RUNNER")
-    if has_momentum and (has_volume or has_rotation):
+    day2 = row.get("day2_setup") or {}
+    if has_momentum and (has_volume or has_rotation) and day2.get("qualified") is True and day2.get("version") == "day2-sequence-v1":
         fits.append("DAY2_CONTINUATION")
     if (has_volume and _num(components.get("rvol"), 0) >= 9) or _num(components.get("rotation"), 0) >= 6:
         if has_momentum or has_short or has_attention:
@@ -741,6 +742,9 @@ async def run_dedicated_lottery_scan(triggered_by: str = "operator") -> dict[str
     candidates = []
     for row in universe_rows:
         candidates.append(await _enrich_candidate(row, halted))
+    from . import day2_setup
+    await day2_setup.enrich(candidates)
+    candidates = [annotate_lottery_candidate(row) for row in candidates]
     candidates.sort(key=lambda r: (r.get("score") or 0), reverse=True)
 
     regime = await _latest_regime()

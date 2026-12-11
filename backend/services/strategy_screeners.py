@@ -208,6 +208,7 @@ def _base_row(
         "risk_plan_source": "explicit_row" if row.get("stop_loss") else "stop_engine_pending",
         "target_source": target_source,
         "target_is_proxy": target_source == "thesis_lane_proxy_pending_validation",
+        "day2_setup": row.get("day2_setup") or {},
         "read_only": bool(read_only),
         "raw_source": row,
     }
@@ -255,7 +256,8 @@ def _lottery_family_rows(rows: list[dict[str, Any]], learned_config: dict[str, A
         )
         signal_groups = row.get("signal_groups") or lottery_signal_groups(row)
         signal_count = len(signal_groups)
-        strategy_fits = row.get("strategy_fits") or lottery_strategy_fits(row, signal_groups)
+        # Recompute rather than trusting persisted pre-fix Day-2 labels.
+        strategy_fits = lottery_strategy_fits(row, signal_groups)
         has_confluence = signal_count >= 2
         eligible = has_confluence and (bool(row.get("eligible")) or (score >= 35 and evidence_score > 0))
         if not eligible:
