@@ -1270,6 +1270,19 @@ def start_scheduler():
         id="pm_policy_shadow_learning",
         replace_existing=True,
     )
+    async def _equity_shadow_lab_job():
+        try:
+            await _yield_to_protection_lane()
+            from . import equity_shadow_lab
+            await asyncio.wait_for(equity_shadow_lab.run(), timeout=90)
+        except Exception as exc:
+            logger.warning("Equity shadow research unavailable: %s", type(exc).__name__)
+
+    _scheduler.add_job(
+        _equity_shadow_lab_job,
+        CronTrigger(minute=40, timezone=ET),
+        id="equity_shadow_lab", replace_existing=True, max_instances=1, coalesce=True,
+    )
     # External prediction-market evidence is opt-in and research-only.  This
     # job refreshes only explicitly verified bindings and cannot place trades.
     async def _prediction_market_refresh():

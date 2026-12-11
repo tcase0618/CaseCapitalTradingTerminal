@@ -2738,6 +2738,13 @@ async def portfolio_manager_strategy_contracts_latest(limit: int = 200):
     return await strategy_contracts.latest(limit=max(1, min(int(limit or 200), 500)))
 
 
+@api.get("/portfolio_manager/equity-shadow/status")
+async def portfolio_manager_equity_shadow_status():
+    """Read-only calibrated evidence and per-strategy research scorecards."""
+    from services import equity_shadow_lab
+    return await equity_shadow_lab.latest()
+
+
 @api.get("/execution/funnel/latest")
 async def execution_funnel_latest(limit: int = 200):
     """Audited PM-to-broker state records; read-only endpoint."""
