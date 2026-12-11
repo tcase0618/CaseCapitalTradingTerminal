@@ -181,3 +181,11 @@ async def test_global_cash_mismatch_does_not_write_verified_profit():
     client=SimpleNamespace(history=AsyncMock(return_value={"transactions":round_trip()}),portfolio=AsyncMock(return_value=portfolio(99)),search_orders=AsyncMock(return_value={"orders":[]}))
     result=await a._refresh(client,db,"account","state",datetime.now(timezone.utc))
     assert not result["ok"] and not db.tf_trades.writes
+
+
+def test_direct_fill_is_not_a_verified_net_cash_outcome_before_posting():
+    from services.public_execution import _public_learning_record
+    row=trade(strategy_id="CORE",broker_exit_verified=True,accounting_verified=False,
+              accounting_match_status="AWAITING_POSTED_HISTORY",filled_at="2026-12-01T10:00:00Z")
+    result=_public_learning_record(row)
+    assert not result["outcome_verified"] and result["realized_pnl"] is None

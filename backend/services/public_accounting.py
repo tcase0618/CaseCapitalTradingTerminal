@@ -257,7 +257,7 @@ async def reconcile(client=None, *, force=False):
         cached = await db.bot_state.find_one({"_id": state_id}, {"_id": 0}) or {}
         now = datetime.now(timezone.utc)
         prior = stamp(cached.get("generated_at"))
-        if not force and prior and (now - prior).total_seconds() < 900:
+        if not force and cached.get("ok") and prior and (now - prior).total_seconds() < 900:
             return {**cached, "cached": True}
         lease = await advisory_locks.try_acquire(f"case-capital:public-accounting:{account_key}")
         if lease is None: return {"ok": False, "reason": "accounting_already_running"}

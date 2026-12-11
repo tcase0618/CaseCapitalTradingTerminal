@@ -972,6 +972,7 @@ def _matching_broker_sell(
 
 async def _reconcile_closed_broker_history(
     client: public_api.PublicAPIClient,
+    *, force: bool = False,
 ) -> dict[str, Any]:
     """Backfill only exact Public sell fills into closed terminal records.
 
@@ -982,7 +983,7 @@ async def _reconcile_closed_broker_history(
     """
     from . import public_accounting
     try:
-        result = await asyncio.wait_for(public_accounting.reconcile(client=client), timeout=20)
+        result = await asyncio.wait_for(public_accounting.reconcile(client=client, force=force), timeout=20)
         return {"checked": result.get("terminal_records_reviewed", 0), "verified": 0 if result.get("cached") else result.get("corrected", 0),
                 "ok": result.get("ok", False), "accounting_version": result.get("version"),
                 "match_counts": result.get("terminal_match_counts") or {}, "cached": result.get("cached", False)}
@@ -1918,6 +1919,8 @@ async def reconcile() -> dict[str, Any]:
                         "broker_exit_price": exit_price or None,
                         "broker_exit_filled_at": datetime.now(timezone.utc).isoformat(),
                         "broker_exit_source": "public_direct_emergency_order_fill",
+                        "accounting_verified": False,
+                        "accounting_match_status": "AWAITING_POSTED_HISTORY",
                         "realized_pnl": realized_pnl,
                         "realized_pl_pct": round((exit_price - entry_price) / entry_price * 100, 4) if entry_price > 0 else None,
                     })
@@ -2006,6 +2009,8 @@ async def reconcile() -> dict[str, Any]:
                         "broker_exit_price": exit_price or None,
                         "broker_exit_filled_at": datetime.now(timezone.utc).isoformat(),
                         "broker_exit_source": "public_direct_protective_order_fill",
+                        "accounting_verified": False,
+                        "accounting_match_status": "AWAITING_POSTED_HISTORY",
                         "realized_pnl": realized_pnl,
                         "realized_pl_pct": round((exit_price - entry_price) / entry_price * 100, 4) if entry_price > 0 else None,
                     })
@@ -2099,7 +2104,7 @@ async def reconcile() -> dict[str, Any]:
         phase_updates = await _reconcile_public_phase_exits(client, broker_orders)
         order_updates += phase_updates["updates"]
         poll_errors += phase_updates["poll_errors"]
-        history_reconciliation = await _reconcile_closed_broker_history(client)
+        history_reconciliation = await _reconcile_closed_broker_history(client, force=order_updates > 0 or closed > 0)
         # The canonical accounting book covers every broker fill, including
         # unattributed ones, without importing duplicate operational positions.
         history_import = {"imported": 0, "source": "public_accounting_lots", "unattributed_preserved": True}
