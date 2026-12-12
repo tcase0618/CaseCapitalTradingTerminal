@@ -447,7 +447,8 @@ def _ratchet_plan(
     }
 
 
-def _reasons(row: dict[str, Any], action: str, rr: float, upside: float, risk_score: float) -> tuple[list[str], list[str]]:
+def _reasons(row: dict[str, Any], action: str, rr: float, upside: float, risk_score: float,
+             *, score: float | None = None, profile: dict[str, Any] | None = None) -> tuple[list[str], list[str]]:
     sigs = _signals(row)
     reasons = []
     cautions = []
@@ -463,7 +464,15 @@ def _reasons(row: dict[str, Any], action: str, rr: float, upside: float, risk_sc
     if risk_score >= 70:
         cautions.append(f"risk score elevated at {risk_score:.1f}")
     if action == "WATCH":
-        cautions.append("score is not high enough for algorithmic sizing")
+        if score is None or not profile:
+            cautions.append("WATCH sizing cause unavailable; score, risk/reward and signal requirements need review")
+        else:
+            if score < profile["starter_score"]:
+                cautions.append("score is not high enough for algorithmic sizing")
+            if rr < profile["starter_rr"]:
+                cautions.append("risk/reward is below the current starter requirement")
+            if len(set(sigs)) < 2:
+                cautions.append("fewer than two signal types for starter sizing")
     if action == "REJECT":
         cautions.append("fails current portfolio-manager score threshold")
     earnings = row.get("earnings_summary") or {}
@@ -520,7 +529,7 @@ def evaluate_rows(
         score, breakdown = _pm_score(row, price, target, stop)
         risk_score = _num((row.get("risk") or {}).get("score"))
         action = _action(score, rr, len(set(_signals(row))), risk_score, row_profile)
-        reasons, cautions = _reasons(row, action, rr, upside, risk_score)
+        reasons, cautions = _reasons(row, action, rr, upside, risk_score, score=score, profile=row_profile)
         signals = _signals(row)
         action, regime_note = _regime_adjusted_action(action, score, rr, signals, row, regime, row_profile)
         if regime_note:

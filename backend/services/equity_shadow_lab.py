@@ -110,6 +110,11 @@ async def capture(rows: list[dict], *, cycle_id: str) -> dict:
     now = datetime.now(timezone.utc)
     db = get_db()
     report = await db.bot_state.find_one({"_id": "equity_shadow_lab"}, {"_id": 0}) or {}
+    from . import watch_policy_review
+    try:
+        watch_review = await asyncio.wait_for(watch_policy_review.latest(), timeout=0.5)
+    except Exception:
+        watch_review = {}
     count = 0
     for row in rows[:250]:
         ticker = str(row.get("ticker") or "").strip().upper()
@@ -126,6 +131,7 @@ async def capture(rows: list[dict], *, cycle_id: str) -> dict:
                    "overlap_calibration_at_observation": calibration_for(row, strategy, report, now, variant="overlap_adjusted"),
                    "lifecycle_plan": row.get("lifecycle_plan") or {}, "status": "PENDING_ENROLLMENT",
                    "research_only": True, "execution_effect": "none", "automatic_promotion": False}
+            doc['watch_policy_snapshot'] = watch_policy_review.snapshot(row,strategy,watch_review,now)
             await db.equity_shadow_observations.update_one({"_id": identity}, {"$setOnInsert": doc}, upsert=True)
             count += 1
     return {"mode": "SHADOW_ONLY", "observations_considered": count, "execution_effect": "none"}
@@ -296,7 +302,9 @@ def report(observations: list[dict], now: datetime) -> dict:
     from .strategy_lifecycle import CONTRACTS
     from .strategy_ideology import STRATEGIES
     strategies = sorted(set(CONTRACTS) | set(STRATEGIES) | {r["strategy_id"] for r in observations})
+    from .watch_policy_review import forward_cards
     return {"version": VERSION, "mode": "SHADOW_ONLY", "generated_at": now.isoformat(),
+            "watch_policy_forward_scorecards": forward_cards(independent),
             "execution_effect": "none", "automatic_promotion": False, "raw_observations": len(observations),
             "nonoverlapping_mature_episodes": len(independent), "minimum_calibration_bin_samples": MIN_BIN_SAMPLES,
             "calibration": calibration, "forward_calibration_evaluation": calibration_evaluation, "strategy_scorecards": cards,
@@ -352,6 +360,9 @@ async def run(*, limit: int = 60) -> dict:
                       "relative_strength": relative_strength(stock, spy, sessions, timestamp(row["observed_at"])),
                       "status": "ENROLLED", "experiment": {"horizons": list(HORIZONS), "cost_bps": list(COST_BPS),
                                                               "entry": "next_CORE_open_after_feature_enrollment", "no_live_promotion": True}}
+            if row.get('watch_policy_snapshot'):
+                from .watch_policy_review import decide
+                update['watch_policy_decision'] = decide(row['watch_policy_snapshot'],update['relative_strength'])
             await db.equity_shadow_observations.update_one({"_id": row["observation_id"], "status": "PENDING_ENROLLMENT"}, {"$set": update})
             continue
         outcomes = resolve(row, stock, spy, sessions, now)

@@ -2766,6 +2766,15 @@ async def portfolio_manager_forward_holds_status():
     return await forward_hold_study.latest()
 
 
+@api.get("/portfolio_manager/watch-review/status")
+async def portfolio_manager_watch_review_status():
+    """Historical WATCH outcomes and research-only threshold proposals."""
+    from services import watch_policy_review,equity_shadow_lab
+    review=await watch_policy_review.latest()
+    forward=await equity_shadow_lab.latest()
+    return {**review,'forward_scorecards':forward.get('watch_policy_forward_scorecards')or[]}
+
+
 @api.get("/execution/funnel/latest")
 async def execution_funnel_latest(limit: int = 200):
     """Audited PM-to-broker state records; read-only endpoint."""
