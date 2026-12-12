@@ -146,6 +146,7 @@ def configure_grader(monkeypatch, rows, fail=()):
     )
     monkeypatch.setattr(pnl_tracker, "_today_et", lambda: date(2026, 12, 12))
     calls = []
+    monkeypatch.setattr(pnl_tracker, "log_activity", AsyncMock())
 
     class Client:
         async def __aenter__(self):
@@ -316,3 +317,36 @@ def test_live_red_green_label_requires_a_verified_reclaim_not_just_close_locatio
     )
     row["red_green_setup"]["qualified"] = True
     assert "RED_GREEN" in lottery.lottery_strategy_fits(row, ["STRUCTURE", "MOMENTUM"])
+
+
+@pytest.mark.asyncio
+async def test_streamed_rotation_considers_late_rows_without_loading_full_payloads():
+    class Cursor:
+        def __aiter__(self):
+            async def stream():
+                for i in range(5000):
+                    yield {'ticker': f'X{i}', 'last_return_attempt_at': '2026-12-11'}
+                yield {'ticker': 'NEVER_ATTEMPTED'}
+            return stream()
+        async def to_list(self, _limit):
+            raise AssertionError('Must stream instead of materializing history')
+    rows = await pnl_tracker._fair_pending(Cursor(), 10)
+    assert len(rows) == 10
+    assert rows[0]['ticker'] == 'NEVER_ATTEMPTED'
+
+
+@pytest.mark.asyncio
+async def test_fresh_two_sided_quote_can_replace_a_stale_last_trade_mark(monkeypatch):
+    class Client:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def quotes(self, symbols):
+            return {'quotes': [{'symbol': 'ABC', 'lastPrice': 1, 'lastTimestamp': (NOW-timedelta(hours=2)).isoformat(),
+                    'bid': 10, 'ask': 10.2, 'bidTimestamp': NOW.isoformat(), 'askTimestamp': NOW.isoformat()}]}
+    monkeypatch.setattr(public_api, 'PublicAPIClient', Client)
+    rows = [{'ticker': 'ABC', 'price': 1}]
+    await evidence.refresh_marks(rows, now=NOW)
+    assert rows[0]['price'] == 10.1
+    assert rows[0]['price_source'] == 'public_quote_mid'
+    assert rows[0]['mark_refresh_status'] == 'VERIFIED_PUBLIC_MARK'

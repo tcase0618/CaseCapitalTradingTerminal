@@ -40,14 +40,17 @@ def analyze(discoveries, books, sessions, asof):
             ratio = book[future[0]["day"]]["open"] / entry
             if ratio > 4 or ratio < 0.25:
                 flags.append("SCAN_MARK_VS_NEXT_OPEN_PRICE_BASIS_REQUIRES_REVIEW")
-        previous = None
-        for s in future[:10]:
-            b = book.get(s["day"])
-            if not b:
-                continue
-            if previous and (b["open"] / previous > 4 or b["open"] / previous < 0.25):
-                flags.append("IN_WINDOW_PRICE_BASIS_REQUIRES_REVIEW")
-            previous = b["close"]
+        def window_flags(window):
+            result, previous = list(flags), None
+            for s in window:
+                b = book.get(s["day"])
+                if not b:
+                    result.append("MISSING_PRICE_PATH")
+                    continue
+                if previous and (b["open"] / previous > 4 or b["open"] / previous < .25):
+                    result.append("IN_WINDOW_PRICE_BASIS_REQUIRES_REVIEW")
+                previous = b["close"]
+            return sorted(set(result))
         for horizon in (1, 3, 5, 10):
             window = future[:horizon]
             if (
@@ -70,6 +73,7 @@ def analyze(discoveries, books, sessions, asof):
                 "next_open_entry": opening,
                 "scan_mark_net_pct": (close / entry - 1) * 100 - 1 if entry else None,
                 "next_open_net_pct": (close / opening - 1) * 100 - 1,
+                "basis_flags": window_flags(window),
             }
         mature = [
             s
@@ -82,7 +86,8 @@ def analyze(discoveries, books, sessions, asof):
             {
                 **row,
                 "entry_mark": entry,
-                "basis_flags": sorted(set(flags)),
+                "basis_flags": window_flags(future[:10]),
+                "latest_basis_flags": window_flags(mature),
                 "outcomes": outcomes,
                 "latest_close": latest_close,
                 "latest_close_at": latest["close"].isoformat() if latest else None,
@@ -111,7 +116,7 @@ def analyze(discoveries, books, sessions, asof):
                 unflagged = [
                     r["outcomes"][horizon][basis]
                     for r in rows
-                    if not r["basis_flags"]
+                    if not r["outcomes"][horizon].get("basis_flags")
                     and r["outcomes"][horizon].get(basis) is not None
                 ]
                 groups[basis] = {

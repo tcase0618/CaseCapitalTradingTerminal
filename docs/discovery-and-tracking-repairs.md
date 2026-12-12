@@ -51,6 +51,10 @@ includes ticker, date and screener. Conditional updates avoid overwriting a
 return already populated concurrently. Missing prices, duplicated history dates
 and suspicious price bases remain unavailable/review-required, not zero returns.
 These coarse continuity checks are not corporate-action adjustment certification.
+Ledger horizon returns are gross underlying-stock returns. The opportunity study
+applies its own explicit modeled cost haircut; neither is realized broker P&L.
+Due-record selection streams compact projections and retains a bounded working
+set rather than materializing tens of thousands of full raw-source packets.
 
 New immutable records retain quote timestamps (including price_timestamp), zero
 age readings, technical evidence and source provenance. Historical labels and
@@ -74,5 +78,7 @@ Aggregate raw scan-mark returns can be badly distorted by adjusted-price/raw-mar
 discrepancies; unflagged sensitivity and same-series next-open results must be
 read alongside coverage and individual dates. The inspected sample is not an
 untouched holdout and does not authorize live retuning.
+Each return horizon uses its own price-basis review window; a later discontinuity
+cannot silently exclude an earlier holding-period result.
 
 No historical minute archive is downloaded to or retained on the VPS.

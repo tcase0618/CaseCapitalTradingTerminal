@@ -282,6 +282,27 @@ def _public_close_book(payload):
     return {day: close for day, close in book.items() if day not in duplicates}
 
 
+async def _fair_pending(cursor, limit):
+    """Bound memory while rotating over every due record, not the first page."""
+    limit = max(1, min(int(limit), 2000))
+    selected = []
+    def key(row):
+        return (str(row.get("last_return_attempt_at") or ""), str(row.get("date") or row.get("observed_at") or ""),
+                str(row.get("ticker") or ""), str(row.get("screener_id") or row.get("observation_id") or "CORE"))
+    def retain(row):
+        selected.append(row)
+        if len(selected) >= limit*2:
+            selected.sort(key=key)
+            del selected[limit:]
+    if hasattr(cursor, "__aiter__"):
+        async for row in cursor:
+            retain(row)
+    else:
+        for row in await cursor.to_list(None):
+            retain(row)
+    return sorted(selected, key=key)[:limit]
+
+
 async def refresh_due_returns(*, batch_size: int = 250) -> dict[str, int]:
     """Find rows where 7/30/90d returns are due (per row date) and fetch them."""
     db = get_db()
@@ -314,16 +335,7 @@ async def refresh_due_returns(*, batch_size: int = 250) -> dict[str, int]:
             )
         },
     }
-    rows = await db.signal_performance.find(query, projection=fields).to_list(None)
-    rows.sort(
-        key=lambda r: (
-            str(r.get("last_return_attempt_at") or ""),
-            str(r.get("date") or ""),
-            str(r.get("ticker") or ""),
-            str(r.get("screener_id") or "CORE"),
-        )
-    )
-    rows = rows[: max(1, min(int(batch_size), 2000))]
+    rows = await _fair_pending(db.signal_performance.find(query, projection=fields), batch_size)
     if not rows:
         return counters
     books = {}
@@ -413,6 +425,7 @@ async def refresh_due_returns(*, batch_size: int = 250) -> dict[str, int]:
                         }
                     },
                 )
+    await log_activity(f"P&L refresh completed: {len(rows)} research records checked; {sum(counters.values())} Public horizon results written", "info", {"counters": counters, "batch_size": len(rows), "execution_effect": "none"})
     return counters
 
 
@@ -439,15 +452,10 @@ async def refresh_due_strategy_observations(limit: int = 2000) -> dict[str, int]
     db = get_db()
     horizons = (1, 3, 5, 7)
     counters = {f"r{horizon}": 0 for horizon in horizons}
-    rows = await db.strategy_observations.find(
-        {"$or": [{f"return_{horizon}d": None} for horizon in horizons]},
-        {"_id": 0},
-    ).to_list(None)
     today = _today_et()
-    rows = [row for row in rows if (observed := _observed_trading_date(row.get("observed_at")))
-            and any(row.get(f"return_{h}d") is None and add_trading_days(observed, h) < today for h in horizons)]
-    rows.sort(key=lambda row: (str(row.get("last_return_attempt_at") or ""), str(row.get("observation_id") or "")))
-    rows = rows[:max(1, min(int(limit), 2000))]
+    query = {"$or": [{f"return_{h}d": None, "observed_at": {"$lt": datetime.combine(add_trading_days(today, -h), datetime.min.time(), ZoneInfo("America/New_York")).astimezone(timezone.utc).isoformat()}} for h in horizons]}
+    fields = {"_id": 0, **{k: 1 for k in ("ticker", "observation_id", "observed_at", "entry_price", "return_1d", "return_3d", "return_5d", "return_7d", "last_return_attempt_at")}}
+    rows = await _fair_pending(db.strategy_observations.find(query, fields), limit)
     histories = {}
     for row in rows:
         ticker = str(row.get("ticker") or "").upper()

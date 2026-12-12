@@ -325,11 +325,18 @@ async def refresh_marks(rows, *, now=None):
             q = quotes.get(str(row.get("ticker") or "").upper(), {})
             at = timestamp(q.get("lastTimestamp") or q.get("timestamp"))
             px = number(q.get("lastPrice") or q.get("last"))
+            basis = "public_quote"
+            if not (px and at and timedelta(0) <= now - at <= timedelta(minutes=30)):
+                bid, ask = number(q.get("bid") or q.get("bidPrice")), number(q.get("ask") or q.get("askPrice"))
+                bid_at, ask_at = timestamp(q.get("bidTimestamp")), timestamp(q.get("askTimestamp"))
+                if bid and ask and ask >= bid and bid_at and ask_at and all(timedelta(0) <= now - t <= timedelta(minutes=30) for t in (bid_at, ask_at)):
+                    px, at, basis = (bid+ask)/2, min(bid_at, ask_at), "public_quote_mid"
             if px and at and timedelta(0) <= now - at <= timedelta(minutes=30):
                 row.update(
                     price=px,
                     price_timestamp=at.isoformat(),
-                    price_source="public_quote",
+                    price_source=basis,
+                    mark_refresh_status="VERIFIED_PUBLIC_MARK",
                     quote_age_seconds=(now - at).total_seconds(),
                 )
             else:

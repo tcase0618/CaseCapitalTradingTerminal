@@ -78,3 +78,13 @@ def test_large_price_basis_discrepancy_is_flagged():
         ]["unflagged_n"]
         == 0
     )
+
+
+def test_later_discontinuity_does_not_exclude_an_earlier_horizon():
+    rows, books, sessions, asof = dataset()
+    for s in sessions[6:]:
+        books['ABC'][s['day']] = {'open': 100, 'high': 120, 'low': 90, 'close': 110}
+    result = analyze(rows, books, sessions, asof)
+    assert not result['rows'][0]['outcomes']['5']['basis_flags']
+    assert result['rows'][0]['outcomes']['10']['basis_flags']
+    assert result['summary']['lottery_signal_confluence']['horizons']['5']['scan_mark_net_pct']['unflagged_n'] == 1

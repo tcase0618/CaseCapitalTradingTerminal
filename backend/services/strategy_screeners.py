@@ -540,6 +540,10 @@ async def _pharma_rows(scan_rows: list[dict[str, Any]], pharma_result: dict[str,
     from . import discovery_evidence
     rows = [dict(row) for row in rows]
     await discovery_evidence.refresh_marks(rows)
+    for row in rows:
+        if row.get("mark_refresh_status") != "VERIFIED_PUBLIC_MARK":
+            row["unverified_calendar_mark"] = row.get("price") or row.get("current_price") or row.get("last")
+            row.update(price=None, current_price=None, last=None)
     await discovery_evidence.enrich(rows)
     calendar_tickers = {_ticker(row.get("ticker")) for row in rows if _ticker(row.get("ticker"))}
     for row in rows:
