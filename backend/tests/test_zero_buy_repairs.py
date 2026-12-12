@@ -350,3 +350,16 @@ async def test_fresh_two_sided_quote_can_replace_a_stale_last_trade_mark(monkeyp
     assert rows[0]['price'] == 10.1
     assert rows[0]['price_source'] == 'public_quote_mid'
     assert rows[0]['mark_refresh_status'] == 'VERIFIED_PUBLIC_MARK'
+
+
+@pytest.mark.asyncio
+async def test_grading_health_has_a_direct_status_record():
+    from services import schedule_control
+    collection = Collection()
+    await pnl_tracker._record_return_refresh(SimpleNamespace(bot_state=collection), {'r7':2, 'r30':1, 'r90':0}, 4)
+    record = collection.rows[0]
+    assert record['_id'] == 'pnl_return_refresh'
+    assert record['horizons_written'] == 3
+    source = next(s for s in schedule_control.SOURCES if s.key == 'pnl_refresh')
+    assert source.collection == 'bot_state' and source.query == {'_id':'pnl_return_refresh'}
+    assert schedule_control._timestamp_from_doc(record,source.timestamp_fields) == record['completed_at']

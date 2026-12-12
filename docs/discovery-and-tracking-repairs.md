@@ -55,6 +55,8 @@ Ledger horizon returns are gross underlying-stock returns. The opportunity study
 applies its own explicit modeled cost haircut; neither is realized broker P&L.
 Due-record selection streams compact projections and retains a bounded working
 set rather than materializing tens of thousands of full raw-source packets.
+The scheduler reads a direct `pnl_return_refresh` status packet. It no longer
+uses an unsupported case-insensitive regex query over the full activity log.
 
 New immutable records retain quote timestamps (including price_timestamp), zero
 age readings, technical evidence and source provenance. Historical labels and

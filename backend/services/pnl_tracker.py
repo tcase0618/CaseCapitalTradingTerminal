@@ -303,6 +303,15 @@ async def _fair_pending(cursor, limit):
     return sorted(selected, key=key)[:limit]
 
 
+async def _record_return_refresh(db, counters, checked):
+    try:
+        await db.bot_state.update_one({"_id": "pnl_return_refresh"}, {"$set": {
+            "completed_at": _now().isoformat(), "records_checked": checked, "horizons_written": sum(counters.values()),
+            "counters": counters, "coverage": "BOUNDED_BATCH", "execution_effect": "none"}}, upsert=True)
+    except Exception as exc:
+        logger.warning("Return-grading status persistence failed: %s", type(exc).__name__)
+
+
 async def refresh_due_returns(*, batch_size: int = 250) -> dict[str, int]:
     """Find rows where 7/30/90d returns are due (per row date) and fetch them."""
     db = get_db()
@@ -337,6 +346,7 @@ async def refresh_due_returns(*, batch_size: int = 250) -> dict[str, int]:
     }
     rows = await _fair_pending(db.signal_performance.find(query, projection=fields), batch_size)
     if not rows:
+        await _record_return_refresh(db, counters, 0)
         return counters
     books = {}
     bounds = {}
@@ -425,6 +435,7 @@ async def refresh_due_returns(*, batch_size: int = 250) -> dict[str, int]:
                         }
                     },
                 )
+    await _record_return_refresh(db, counters, len(rows))
     await log_activity(f"P&L refresh completed: {len(rows)} research records checked; {sum(counters.values())} Public horizon results written", "info", {"counters": counters, "batch_size": len(rows), "execution_effect": "none"})
     return counters
 

@@ -49,7 +49,7 @@ SOURCES: tuple[ScheduleSource, ...] = (
     ScheduleSource("strategy_screeners", "Strategy Scanner Fan-Out", "SCANNER", "After every coordinated stock scan", 540, "strategy_screeners", ("generated_at", "created_at"), query={"_id": "latest"}, repair="refresh_strategy_screeners"),
     ScheduleSource("research_lab", "R&D Lab Snapshot", "RESEARCH", "Hourly", 90, "bot_state", ("snapshot_at", "created_at"), query={"_id": "research_lab_latest"}, repair="refresh_research_lab"),
     ScheduleSource("truth_review", "Truth Review Ledger", "TRUTH", "Weekly packet + watchdog ledger refresh", 720, "bot_state", ("generated_at", "created_at"), query={"_id": "truth_review_latest"}, repair="refresh_truth_review"),
-    ScheduleSource("pnl_refresh", "P&L / Return Tracker", "PERFORMANCE", "02:00 and 23:00 ET", 1560, "activity_log", ("ts", "created_at"), query={"message": {"$regex": "P&L refresh", "$options": "i"}}, sort=("ts", -1), repair="refresh_due_pnl_returns"),
+    ScheduleSource("pnl_refresh", "P&L / Return Tracker", "PERFORMANCE", "02:00 and 23:00 ET", 1560, "bot_state", ("completed_at",), query={"_id": "pnl_return_refresh"}, repair="refresh_due_pnl_returns"),
     ScheduleSource("data_quality", "QC Overview", "QUALITY", "Passive 30-second UI checks + watchdog events", 30, "data_quality_events", ("generated_at", "created_at"), query={"event_type": "quality_overview"}, sort=("created_at", -1), repair="force_qc_repull"),
 )
 
