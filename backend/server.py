@@ -2759,6 +2759,13 @@ async def portfolio_manager_equity_shadow_status():
     return await equity_shadow_lab.latest()
 
 
+@api.get("/portfolio_manager/forward-holds/status")
+async def portfolio_manager_forward_holds_status():
+    """Preregistered Day-2/Core comparisons and evidence progress; read only."""
+    from services import forward_hold_study
+    return await forward_hold_study.latest()
+
+
 @api.get("/execution/funnel/latest")
 async def execution_funnel_latest(limit: int = 200):
     """Audited PM-to-broker state records; read-only endpoint."""

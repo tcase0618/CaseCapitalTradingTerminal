@@ -1283,6 +1283,19 @@ def start_scheduler():
         CronTrigger(minute=40, timezone=ET),
         id="equity_shadow_lab", replace_existing=True, max_instances=1, coalesce=True,
     )
+    async def _forward_hold_study_job():
+        try:
+            await _yield_to_protection_lane()
+            from . import forward_hold_study
+            await asyncio.wait_for(forward_hold_study.run(), timeout=75)
+        except Exception as exc:
+            logger.warning("Forward holding study unavailable: %s", type(exc).__name__)
+
+    _scheduler.add_job(
+        _forward_hold_study_job,
+        CronTrigger(minute=50, timezone=ET),
+        id="forward_hold_study", replace_existing=True, max_instances=1, coalesce=True,
+    )
     # External prediction-market evidence is opt-in and research-only.  This
     # job refreshes only explicitly verified bindings and cannot place trades.
     async def _prediction_market_refresh():

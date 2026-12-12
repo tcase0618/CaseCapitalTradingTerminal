@@ -35,3 +35,15 @@ test("unavailable provider is not silently shown as a zero return", () => {
   expect(html).toContain("Shadow research unavailable");
   expect(html).not.toContain("0.00%");
 });
+
+test("forward progress shows sample targets but does not invent empty returns", () => {
+  useDisplayResource.mockReturnValue({ data: { registered_at: "2026-12-11T23:00:00Z", strategies: [{
+    strategy_id: "CORE", fully_paired_closed: 0, distinct_entry_days: 0, distinct_tickers: 0,
+    comparisons: {}, judgment: "COLLECTING_OR_INCONCLUSIVE", reasons: ["insufficient_samples"],
+  }] }, refresh: jest.fn() });
+  const html = renderToString(<EquityShadowLab />);
+  expect(html).toContain("Core · next open / 10 sessions");
+  expect(html).toContain("Collecting / inconclusive");
+  expect(html).toContain("Paired closes / 30");
+  expect(html).not.toContain("$0.00");
+});
