@@ -485,6 +485,14 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
         )
     except Exception as exc:
         scan["equity_shadow_lab"] = {"mode": "SHADOW_ONLY", "execution_effect": "none", "error_type": type(exc).__name__}
+    try:
+        from . import equity_shadow_lab
+        discovery_rows = list(scan.get("results") or []) + [row for row in (scan.get("strategy_payload") or {}).get("candidates") or []
+            if str(row.get("scanner_family") or "").upper() != "OPTIONS"]
+        scan["strategy_discovery_shadow"] = await asyncio.wait_for(
+            equity_shadow_lab.capture(discovery_rows, cycle_id=str(scan["cycle_id"]), origin="DISCOVERY"), timeout=3.0)
+    except Exception as exc:
+        scan["strategy_discovery_shadow"] = {"mode":"SHADOW_ONLY","execution_effect":"none","error_type":type(exc).__name__}
     finished = _now()
     duration = round((finished - started).total_seconds(), 2)
     summary = {

@@ -51,7 +51,7 @@ def _observation_id(*, cycle_id: str, ticker: str, screener_id: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
 
 
-def _observation_contract(row: dict[str, Any], *, cycle_id: str, observed_at: str) -> dict[str, Any]:
+def _observation_contract(row: dict[str, Any], *, cycle_id: str, observed_at: str, first_strategy_sighting=None) -> dict[str, Any]:
     """Immutable candidate evidence used by the episode/replay research path."""
     ticker = str(row.get("ticker") or "").upper()
     scanner = row.get("strategy_scanner") if isinstance(row.get("strategy_scanner"), dict) else {}
@@ -59,6 +59,7 @@ def _observation_contract(row: dict[str, Any], *, cycle_id: str, observed_at: st
     risk = row.get("risk") if isinstance(row.get("risk"), dict) else {}
     targets = row.get("targets") if isinstance(row.get("targets"), dict) else {}
     quote = row.get("quote") if isinstance(row.get("quote"), dict) else {}
+    from . import strategy_cohort_review
     return stamped({
         "observation_id": _observation_id(cycle_id=cycle_id, ticker=ticker, screener_id=screener_id),
         "cycle_id": cycle_id,
@@ -88,6 +89,7 @@ def _observation_contract(row: dict[str, Any], *, cycle_id: str, observed_at: st
         "discovery_evidence": row.get("discovery_evidence") or {},
         "red_green_setup": row.get("red_green_setup") or {},
         "raw_source": row.get("raw_source") or {},
+        "strategy_cohort_protocol": strategy_cohort_review.snapshot(row, screener_id, first_strategy_sighting=first_strategy_sighting),
     })
 
 
@@ -116,6 +118,10 @@ async def record_scan_picks(scan_doc: dict[str, Any], *, include_first_seen: boo
         today = _today_iso()
     cycle_id = str(scan_doc.get("cycle_id") or scan_doc.get("scan_finished_at") or scan_doc.get("finished_at") or observed_at)
     written = 0
+    try:
+        cohort_seed = await db.bot_state.find_one({"_id":"strategy_cohort_first_seen_seed"},{"_id":0}) or {}
+    except Exception:
+        cohort_seed = {}
     for r in scan_doc.get("results", []):
         ticker = r.get("ticker")
         if not ticker:
@@ -129,7 +135,18 @@ async def record_scan_picks(scan_doc: dict[str, Any], *, include_first_seen: boo
         # Preserve every frozen strategy decision. The daily signal ledger
         # below is useful for UI aggregation but too coarse for an episode
         # replay or a later policy comparison.
-        observation = _observation_contract(r, cycle_id=cycle_id, observed_at=observed_at)
+        first_sighting = None
+        if not screener_id.startswith("options_"):
+            try:
+                key = hashlib.sha256(f"{screener_id}|{str(ticker).upper()}".encode()).hexdigest()[:32]
+                claimed = await db.strategy_first_seen.update_one({"_id":key}, {"$setOnInsert":{
+                    "ticker":str(ticker).upper(),"strategy_id":screener_id,"first_observed_at":observed_at,
+                    "first_cycle_id":cycle_id,"research_only":True,"execution_effect":"none"}}, upsert=True)
+                if cohort_seed.get("complete") is True:
+                    first_sighting = bool(getattr(claimed,"upserted_id",None))
+            except Exception as exc:
+                logger.warning("Research first-sighting capture unavailable: %s",type(exc).__name__)
+        observation = _observation_contract(r, cycle_id=cycle_id, observed_at=observed_at, first_strategy_sighting=first_sighting)
         await db.strategy_observations.update_one(
             {"observation_id": observation["observation_id"]},
             {"$setOnInsert": observation},
@@ -461,11 +478,11 @@ async def refresh_due_strategy_observations(limit: int = 2000) -> dict[str, int]
     price. Missing historical prices remain unresolved rather than inferred.
     """
     db = get_db()
-    horizons = (1, 3, 5, 7)
+    horizons = (1, 3, 5, 7, 10)
     counters = {f"r{horizon}": 0 for horizon in horizons}
     today = _today_et()
     query = {"$or": [{f"return_{h}d": None, "observed_at": {"$lt": datetime.combine(add_trading_days(today, -h), datetime.min.time(), ZoneInfo("America/New_York")).astimezone(timezone.utc).isoformat()}} for h in horizons]}
-    fields = {"_id": 0, **{k: 1 for k in ("ticker", "observation_id", "observed_at", "entry_price", "return_1d", "return_3d", "return_5d", "return_7d", "last_return_attempt_at")}}
+    fields = {"_id": 0, **{k: 1 for k in ("ticker", "observation_id", "observed_at", "entry_price", "return_1d", "return_3d", "return_5d", "return_7d", "return_10d", "last_return_attempt_at")}}
     rows = await _fair_pending(db.strategy_observations.find(query, fields), limit)
     histories = {}
     for row in rows:

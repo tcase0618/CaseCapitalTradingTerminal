@@ -105,7 +105,7 @@ def calibration_for(row: dict, strategy: str, report: dict, now: datetime, *, va
             "warning": "Not a live recommendation or validated probability; forward evaluation required."}
 
 
-async def capture(rows: list[dict], *, cycle_id: str) -> dict:
+async def capture(rows: list[dict], *, cycle_id: str, origin: str = "PM") -> dict:
     """One frozen first sighting per ticker/strategy/UTC day, after live execution."""
     now = datetime.now(timezone.utc)
     db = get_db()
@@ -116,11 +116,17 @@ async def capture(rows: list[dict], *, cycle_id: str) -> dict:
     except Exception:
         watch_review = {}
     count = 0
-    for row in rows[:250]:
+    try:
+        cohort_seed = await db.bot_state.find_one({"_id":"strategy_cohort_first_seen_seed"},{"_id":0}) or {}
+    except Exception:
+        cohort_seed = {}
+    for row in rows[:2000]:
         ticker = str(row.get("ticker") or "").strip().upper()
         if not ticker or str(row.get("direction") or "BULLISH").upper() in {"BEARISH", "SHORT", "PUT"}:
             continue
         for strategy in strategy_ids(row):
+            if origin == "DISCOVERY" and strategy.startswith("options_"):
+                continue
             identity = hashlib.sha256(f"{VERSION}|{now.date()}|{strategy}|{ticker}".encode()).hexdigest()[:28]
             doc = {"_id": identity, "observation_id": identity, "version": VERSION, "ticker": ticker,
                    "strategy_id": strategy, "cycle_id": cycle_id, "observed_at": now.isoformat(),
@@ -131,10 +137,26 @@ async def capture(rows: list[dict], *, cycle_id: str) -> dict:
                    "overlap_calibration_at_observation": calibration_for(row, strategy, report, now, variant="overlap_adjusted"),
                    "lifecycle_plan": row.get("lifecycle_plan") or {}, "status": "PENDING_ENROLLMENT",
                    "research_only": True, "execution_effect": "none", "automatic_promotion": False}
+            from . import strategy_cohort_review
+            doc['origin'] = origin
+            first_sighting = None
+            if cohort_seed.get('complete') is True:
+                try:
+                    first_key = hashlib.sha256(f"{strategy}|{ticker}".encode()).hexdigest()[:32]
+                    first = await db.strategy_first_seen.find_one({'_id':first_key},{'_id':0}) or {}
+                    if first:
+                        first_sighting = first.get('first_cycle_id') == cycle_id
+                except Exception:
+                    pass
+            doc['scan_mark'] = number(row.get('price'))
+            doc['strategy_cohort_protocol'] = strategy_cohort_review.snapshot(row, strategy, first_strategy_sighting=first_sighting)
+            if origin == 'DISCOVERY':
+                doc['action'] = 'DISCOVERED_RESEARCH'
+                doc['score_scope'] = 'discovery_not_a_PM_approval'
             doc['watch_policy_snapshot'] = watch_policy_review.snapshot(row,strategy,watch_review,now)
             await db.equity_shadow_observations.update_one({"_id": identity}, {"$setOnInsert": doc}, upsert=True)
             count += 1
-    return {"mode": "SHADOW_ONLY", "observations_considered": count, "execution_effect": "none"}
+    return {"mode": "SHADOW_ONLY", "observations_considered": count, "execution_effect": "none", "origin": origin, "truncated_rows": max(0,len(rows)-2000)}
 
 
 def calendar_sessions(now: datetime) -> list[dict]:
@@ -303,8 +325,10 @@ def report(observations: list[dict], now: datetime) -> dict:
     from .strategy_ideology import STRATEGIES
     strategies = sorted(set(CONTRACTS) | set(STRATEGIES) | {r["strategy_id"] for r in observations})
     from .watch_policy_review import forward_cards
+    from .strategy_cohort_review import forward_cards as cohort_cards
     return {"version": VERSION, "mode": "SHADOW_ONLY", "generated_at": now.isoformat(),
             "watch_policy_forward_scorecards": forward_cards(independent),
+            "strategy_case_scorecards": cohort_cards(independent),
             "execution_effect": "none", "automatic_promotion": False, "raw_observations": len(observations),
             "nonoverlapping_mature_episodes": len(independent), "minimum_calibration_bin_samples": MIN_BIN_SAMPLES,
             "calibration": calibration, "forward_calibration_evaluation": calibration_evaluation, "strategy_scorecards": cards,
@@ -360,6 +384,16 @@ async def run(*, limit: int = 60) -> dict:
                       "relative_strength": relative_strength(stock, spy, sessions, timestamp(row["observed_at"])),
                       "status": "ENROLLED", "experiment": {"horizons": list(HORIZONS), "cost_bps": list(COST_BPS),
                                                               "entry": "next_CORE_open_after_feature_enrollment", "no_live_promotion": True}}
+            from . import strategy_cohort_review
+            prior_days = [s['day']for s in sessions if s['close'] < timestamp(row['observed_at'])][-6:]
+            features = {}
+            if len(prior_days)==6 and all(day in stock for day in prior_days):
+                features = {'prior_close':stock[prior_days[-1]]['close'],
+                            'prior5_return_pct':(stock[prior_days[-1]]['close']/stock[prior_days[0]]['close']-1)*100}
+            first_flag = (((row.get('strategy_cohort_protocol')or{}).get('first_rebound')or{}).get('conditions')or{}).get('first_retained_strategy_sighting')
+            update['strategy_cohort_enrollment_protocol'] = strategy_cohort_review.snapshot(
+                {'price':row.get('scan_mark'),'discovery_evidence':features},row['strategy_id'],first_strategy_sighting=first_flag)
+            update['strategy_cohort_enrollment_protocol']['feature_available_at'] = frozen_at.isoformat()
             if row.get('watch_policy_snapshot'):
                 from .watch_policy_review import decide
                 update['watch_policy_decision'] = decide(row['watch_policy_snapshot'],update['relative_strength'])

@@ -2775,6 +2775,13 @@ async def portfolio_manager_watch_review_status():
     return {**review,'forward_scorecards':forward.get('watch_policy_forward_scorecards')or[]}
 
 
+@api.get("/portfolio_manager/strategy-cohorts/status")
+async def portfolio_manager_strategy_cohorts_status():
+    """Per-strategy equity case studies; read-only, no live promotion."""
+    from services import strategy_cohort_review
+    return await strategy_cohort_review.latest()
+
+
 @api.get("/execution/funnel/latest")
 async def execution_funnel_latest(limit: int = 200):
     """Audited PM-to-broker state records; read-only endpoint."""

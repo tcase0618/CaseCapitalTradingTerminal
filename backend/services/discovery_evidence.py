@@ -90,6 +90,9 @@ def daily_evidence(payload, now, sessions):
         "prior_runner_events": events,
         "runner_definition": "completed_session_close_gain_at_least_20pct",
         "session_count": 20,
+        "prior_close": ordered[-1]["close"],
+        "prior5_return_pct": (ordered[-1]["close"] / ordered[-6]["close"] - 1)*100,
+        "prior20_return_pct": (ordered[-1]["close"] / ordered[0]["close"] - 1)*100,
     }
 
 
@@ -198,6 +201,7 @@ async def enrich(rows, *, include_intraday=False, now=None, budget_seconds=20):
                     packet.get("status") != "VERIFIED"
                     or packet.get("version") != VERSION
                     or packet.get("asof_session") != prior
+                    or "prior5_return_pct" not in packet
                 ):
                     packet = daily_evidence(
                         await asyncio.wait_for(client.bars(symbol, days=90), timeout=5),
