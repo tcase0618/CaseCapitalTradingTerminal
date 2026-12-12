@@ -293,6 +293,16 @@ async def _pharma_catalyst_shock_job():
         logger.exception("pharma catalyst shock job failed: %s", e)
 
 
+async def _sec_research_refresh_job():
+    """Refresh the read-only filings store; never submit orders or alerts."""
+    try:
+        await _yield_to_protection_lane()
+        from . import sec_filings
+        await asyncio.wait_for(sec_filings.poll_edgar_filings(notify=False), timeout=45)
+    except Exception as exc:
+        logger.warning("SEC research refresh unavailable: %s", type(exc).__name__)
+
+
 async def _pnl_refresh_job():
     """Nightly: fill signal and episode returns, refresh options proxy + actual,
     refresh lottery track-record settlements (live ask + expired settle)."""
@@ -601,6 +611,14 @@ def start_scheduler():
         IntervalTrigger(minutes=5),
         id="kronos_forecast_refresh_5m",
         replace_existing=True,
+    )
+    _scheduler.add_job(
+        _sec_research_refresh_job,
+        CronTrigger(day_of_week="mon-fri", hour="6-19", minute=15, timezone=ET),
+        id="sec_research_refresh_hourly",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
     )
     # 15-min options flow refresh - Mon-Fri 9:30 to 16:00 ET
     _scheduler.add_job(

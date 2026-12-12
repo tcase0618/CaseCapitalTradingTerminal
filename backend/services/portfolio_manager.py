@@ -586,6 +586,8 @@ def evaluate_rows(
             "target_source": row.get("target_source"),
             "target_is_proxy": bool(row.get("target_is_proxy")),
             "day2_setup": row.get("day2_setup") or {},
+            "discovery_evidence": row.get("discovery_evidence") or {},
+            "red_green_setup": row.get("red_green_setup") or {},
             "signals": signals,
             "ratchet_plan": ratchet,
             "lifecycle_plan": lifecycle_plan,

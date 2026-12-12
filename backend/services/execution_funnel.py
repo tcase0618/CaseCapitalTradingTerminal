@@ -27,7 +27,9 @@ def _ticker(value: Any) -> str:
 
 
 def _strategy_id(row: dict[str, Any]) -> str:
-    return str(row.get("source_scan") or row.get("strategy_id") or "CORE").strip().lower()
+    entry = row.get("entry_strategy") or {}
+    selected = entry.get("strategy_id") if isinstance(entry, dict) and entry.get("approved") is True else None
+    return str(selected or row.get("source_scan") or row.get("strategy_id") or "CORE").strip().lower()
 
 
 def _first_by_ticker(rows: Any) -> dict[str, dict[str, Any]]:
@@ -137,6 +139,10 @@ def build_cycle(
             "ticker": ticker,
             "strategy_id": strategy_id,
             "scanner_family": row.get("scanner_family"),
+            "entry_strategy": row.get("entry_strategy") or {},
+            "strategy_approvals": row.get("strategy_approvals") or [],
+            "strategy_views": row.get("strategy_views") or [],
+            "scanner_sources": row.get("scanner_sources") or [],
             "pm_action": action,
             "pm_score": row.get("pm_score"),
             "allocation_usd": row.get("allocation_usd"),

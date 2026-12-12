@@ -74,7 +74,8 @@ def lottery_strategy_fits(row: dict[str, Any], groups: list[str] | None = None) 
     if (has_volume and _num(components.get("rvol"), 0) >= 9) or _num(components.get("rotation"), 0) >= 6:
         if has_momentum or has_short or has_attention:
             fits.append("SUPERNOVA")
-    if _num(components.get("structure"), 0) >= 4 and (has_momentum or has_rotation):
+    reclaim = row.get("red_green_setup") or {}
+    if _num(components.get("structure"), 0) >= 4 and (has_momentum or has_rotation) and reclaim.get("qualified") is True and reclaim.get("version") == "public-discovery-evidence-v1":
         fits.append("RED_GREEN")
     if row.get("prior_runner_events") or "RUNNER" in " ".join(triggers) or _num(row.get("relative_volume"), 0) >= 8:
         fits.append("SERIAL_RUNNER")
@@ -92,6 +93,10 @@ def annotate_lottery_candidate(row: dict[str, Any]) -> dict[str, Any]:
     annotated["signal_band"] = f"{len(groups)} SIGNALS" if len(groups) < 5 else "5+ SIGNALS"
     annotated["signal_gate"] = "PASS_2_PLUS" if len(groups) >= 2 else "WATCH_1_SIGNAL"
     annotated["strategy_fits"] = lottery_strategy_fits(annotated, groups)
+    annotated["serial_runner_evidence"] = {
+        "basis": "verified_completed_session_history" if annotated.get("prior_runner_events") else "relative_volume_or_trigger_proxy",
+        "prior_runner_events": annotated.get("prior_runner_events") or [],
+    }
     return annotated
 FINVIZ_URL = (
     "https://finviz.com/screener.ashx?v=111"
@@ -734,6 +739,8 @@ async def run_dedicated_lottery_scan(triggered_by: str = "operator") -> dict[str
     # docket. Truncating by insertion order made source order decide which
     # candidates were scored and silently discarded later high-confluence names.
     universe_rows = await _attach_live_price_meta(list(by_ticker.values()))
+    from . import discovery_evidence
+    await discovery_evidence.enrich(universe_rows, include_intraday=True)
     universe_rows = sorted(
         universe_rows,
         key=lambda row: (_score_candidate(row, halted)["score"], row.get("relative_volume") or 0),

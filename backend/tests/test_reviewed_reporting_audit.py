@@ -91,17 +91,21 @@ async def test_outcome_waits_until_target_session_is_completed(monkeypatch):
     row = {'ticker': 'TEST', 'observation_id': 'o1', 'observed_at': '2026-10-07T14:00:00Z', 'entry_price': 100}
     collection = MemoryCollection([row])
     calls = []
-    async def close(ticker, day, **kwargs):
-        calls.append((day, kwargs))
-        return 101
+    from services import public_api
+    class Client:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def bars(self, ticker, days):
+            calls.append((ticker, days))
+            return {'bars': [{'timestamp': '2026-10-08', 'close': 101}]}
     monkeypatch.setattr(pnl_tracker, 'get_db', lambda: SimpleNamespace(strategy_observations=collection))
     monkeypatch.setattr(pnl_tracker, '_today_et', lambda: date(2026, 10, 8))
-    monkeypatch.setattr(pricer, 'get_close_on_date', close)
+    monkeypatch.setattr(public_api, 'PublicAPIClient', Client)
     result = await pnl_tracker.refresh_due_strategy_observations()
     assert result['r1'] == 0 and calls == []
     monkeypatch.setattr(pnl_tracker, '_today_et', lambda: date(2026, 10, 9))
     await pnl_tracker.refresh_due_strategy_observations()
-    assert row['return_1d_date'] == '2026-10-08' and calls[0][1] == {'exact': True}
+    assert row['return_1d_date'] == '2026-10-08' and calls == [('TEST', 366)]
 
 
 

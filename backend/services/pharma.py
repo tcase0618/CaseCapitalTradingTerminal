@@ -1398,9 +1398,18 @@ async def _cached_pdufa(force_refresh: bool = False) -> list[dict[str, Any]]:
             age = (_now() - datetime.fromisoformat(cache["fetched_at"])).total_seconds() / 3600
         except Exception:
             age = 9999
-        if age < PDUFA_CACHE_HOURS:
+        future_entries = [row for row in cache.get("entries") or []
+                          if str(row.get("pdufa_date") or "")[:10] >= _today_iso()]
+        if age < PDUFA_CACHE_HOURS and future_entries:
             return cache.get("entries") or []
     entries = await fetch_pdufa_calendar()
+    summary = _pdufa_source_summary(entries or [])
+    health = {"last_attempt_at": _now().isoformat(), "rows": len(entries or []),
+              "fallback_used": summary.get("fallback_used"), "source_errors": summary.get("source_errors"),
+              "authority": "RESEARCH_ONLY", "ok": bool(entries) and not summary.get("fallback_used", False)}
+    if health["ok"]:
+        health["last_success_at"] = health["last_attempt_at"]
+    await db.bot_state.update_one({"_id": "pharma_calendar_refresh"}, {"$set": health}, upsert=True)
     if entries:
         await db.pharma_pdufa_cache.update_one(
             {"_id": "calendar"},

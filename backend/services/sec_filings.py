@@ -249,7 +249,7 @@ def _explain_filing(filing: dict[str, Any]) -> dict[str, Any]:
 
 
 # ─────── Master pipeline ───────
-async def poll_edgar_filings() -> dict[str, Any]:
+async def poll_edgar_filings(*, notify: bool = True) -> dict[str, Any]:
     """Pull recent filings of all 5 surfaced types, attach tickers,
     significance, plain-language assessment, persist to PostgreSQL."""
     started = _now()
@@ -299,7 +299,7 @@ async def poll_edgar_filings() -> dict[str, Any]:
     )
 
     # Telegram: every activist 13D fires immediately
-    if activist_alerts:
+    if activist_alerts and notify:
         try:
             from . import telegram_service
             chat_id = os.environ.get("TELEGRAM_CHAT_ID")
@@ -314,7 +314,14 @@ async def poll_edgar_filings() -> dict[str, Any]:
                     await telegram_service.send_message(msg, chat_id=chat_id)
         except Exception as e:
             logger.warning("activist 13D telegram failed: %s", e)
-    return {"inserted": inserted, "duration_sec": duration, "activist_count": len(activist_alerts)}
+    fetched = sum(len(rows) for rows in raw_lists if isinstance(rows, list))
+    health = {"ok": bool(fetched and cik_map), "inserted": inserted, "fetched": fetched,
+              "duration_sec": duration, "activist_count": len(activist_alerts),
+              "last_attempt_at": _now().isoformat(), "authority": "RESEARCH_ONLY"}
+    if health["ok"]:
+        health["last_success_at"] = health["last_attempt_at"]
+    await db.bot_state.update_one({"_id": "sec_research_refresh"}, {"$set": health}, upsert=True)
+    return health
 
 
 async def recent_filings(days: int = 7, form: str | None = None,

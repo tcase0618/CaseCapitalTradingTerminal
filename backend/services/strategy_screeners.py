@@ -208,6 +208,8 @@ def _base_row(
         "risk_plan_source": "explicit_row" if row.get("stop_loss") else "stop_engine_pending",
         "target_source": target_source,
         "target_is_proxy": target_source == "thesis_lane_proxy_pending_validation",
+        "discovery_evidence": row.get("discovery_evidence") or {},
+        "red_green_setup": row.get("red_green_setup") or {},
         "day2_setup": row.get("day2_setup") or {},
         "read_only": bool(read_only),
         "raw_source": row,
@@ -525,16 +527,21 @@ async def _independent_options_rows(limit: int = 55) -> list[dict[str, Any]]:
     return out
 
 
-async def _pharma_rows(scan_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+async def _pharma_rows(scan_rows: list[dict[str, Any]], pharma_result: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     scan_tickers = {_ticker(r.get("ticker")) for r in scan_rows if _ticker(r.get("ticker"))}
     try:
         from . import pharma
 
-        payload = await pharma.get_pdufa_within_days(days=90)
+        payload = pharma_result if pharma_result is not None else await pharma.get_pdufa_within_days(days=90)
         rows = payload if isinstance(payload, list) else payload.get("results") or []
     except Exception:
         rows = []
+    from . import discovery_evidence
+    rows = [dict(row) for row in rows]
+    await discovery_evidence.refresh_marks(rows)
+    await discovery_evidence.enrich(rows)
+    calendar_tickers = {_ticker(row.get("ticker")) for row in rows if _ticker(row.get("ticker"))}
     for row in rows:
         ticker = _ticker(row.get("ticker"))
         if not ticker:
@@ -543,7 +550,7 @@ async def _pharma_rows(scan_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         notes = ["outside_core_scan"] if scan_tickers and ticker not in scan_tickers else []
         out.append(_base_row(row=row, screener_id="pharma_calendar", family="PHARMA", lane=str(row.get("event_type") or "FDA_CALENDAR"), score=score, notes=notes))
     for row in scan_rows:
-        if "PHARMA" in _text_blob(row) or "PDUFA" in _text_blob(row) or row.get("pharma"):
+        if _ticker(row.get("ticker")) in calendar_tickers or "PHARMA" in _text_blob(row) or "PDUFA" in _text_blob(row) or row.get("pharma"):
             out.append(_base_row(
                 row=row,
                 screener_id="pharma_core_overlap",
@@ -705,6 +712,7 @@ async def run_all(
     persist: bool = False,
     include_options_native: bool = True,
     lottery_result: dict[str, Any] | None = None,
+    pharma_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     db = get_db()
     if scan is None:
@@ -733,7 +741,7 @@ async def run_all(
     rows.extend(_lottery_family_rows(lottery_rows, learned_config=learned_config))
     if include_options_native:
         rows.extend(await _independent_options_rows())
-    rows.extend(await _pharma_rows(scan_rows))
+    rows.extend(await _pharma_rows(scan_rows, pharma_result=pharma_result) if pharma_result is not None else await _pharma_rows(scan_rows))
     rows.extend(await _earnings_rows(scan_rows))
     rows.extend(await _sec_rows())
     rows = _dedupe(rows)

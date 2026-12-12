@@ -135,6 +135,9 @@ def _strategy_attribution(row: dict[str, Any]) -> dict[str, Any]:
         "scanner_family": primary_family,
         "strategy_is_lottery": bool(lottery_view) or primary_family == "LOTTERY",
         "strategy_lanes": list(dict.fromkeys(str(lane) for lane in lanes)) if isinstance(lanes, (list, tuple)) else ([str(lanes)] if lanes else []),
+        "strategy_views": views,
+        "strategy_approvals": row.get("strategy_approvals") or [],
+        "scanner_sources": list(row.get("scanner_sources") or []),
     }
     entry = _independent_entry_strategy(row)
     if entry:

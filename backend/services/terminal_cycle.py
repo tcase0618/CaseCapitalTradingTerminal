@@ -204,7 +204,7 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
 
     strategy_payload = await timed(
         "strategy_screeners",
-        strategy_screeners.run_all(scan=scan, persist=True, lottery_result=lottery_result),
+        strategy_screeners.run_all(scan=scan, persist=True, lottery_result=lottery_result, pharma_result=pharma_result),
     )
     # THE ACCOUNTANT is a separately hosted SEC/XBRL research system.  Attach
     # only its compact, read-only evidence snapshot to this frozen scan packet.

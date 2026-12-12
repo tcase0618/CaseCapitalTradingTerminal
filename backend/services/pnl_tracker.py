@@ -72,8 +72,8 @@ def _observation_contract(row: dict[str, Any], *, cycle_id: str, observed_at: st
         "pm_routable": bool(row.get("pm_routable")),
         "read_only": bool(row.get("read_only")),
         "entry_price": row.get("price"),
-        "entry_quote_timestamp": row.get("quote_timestamp") or quote.get("timestamp") or quote.get("ts"),
-        "entry_quote_age_seconds": row.get("quote_age_seconds") or quote.get("age_seconds"),
+        "entry_quote_timestamp": row.get("price_timestamp") or row.get("quote_timestamp") or quote.get("timestamp") or quote.get("ts"),
+        "entry_quote_age_seconds": row.get("quote_age_seconds") if row.get("quote_age_seconds") is not None else quote.get("age_seconds"),
         "entry_price_source": row.get("price_source") or row.get("data_provider"),
         "signals": list(row.get("signals") or []),
         "signal_groups": list(row.get("signal_groups") or []),
@@ -85,6 +85,8 @@ def _observation_contract(row: dict[str, Any], *, cycle_id: str, observed_at: st
         "target_is_proxy": bool(row.get("target_is_proxy")),
         "stop": row.get("stop_loss") or risk.get("stop_loss") or row.get("stop"),
         "risk_plan_source": row.get("risk_plan_source"),
+        "discovery_evidence": row.get("discovery_evidence") or {},
+        "red_green_setup": row.get("red_green_setup") or {},
         "raw_source": row.get("raw_source") or {},
     })
 
@@ -262,64 +264,155 @@ async def record_scan_picks(scan_doc: dict[str, Any], *, include_first_seen: boo
 
 
 # ============== Daily refresh: fill 7/30/90d returns ==============
-async def refresh_due_returns() -> dict[str, int]:
+def _public_close_book(payload):
+    from .discovery_evidence import number
+    book, duplicates = {}, set()
+    for bar in payload.get("bars") or []:
+        day = str(bar.get("timestamp") or "")[:10]
+        close = number(bar.get("close"))
+        try:
+            date.fromisoformat(day)
+        except ValueError:
+            continue
+        if close is None:
+            continue
+        if day in book:
+            duplicates.add(day)
+        book[day] = close
+    return {day: close for day, close in book.items() if day not in duplicates}
+
+
+async def refresh_due_returns(*, batch_size: int = 250) -> dict[str, int]:
     """Find rows where 7/30/90d returns are due (per row date) and fetch them."""
     db = get_db()
-    now = _now()
     counters = {"r7": 0, "r30": 0, "r90": 0}
-
-    # We loop over recent rows that are missing at least one return
-    cursor = db.signal_performance.find({
+    today_et = _today_et()
+    # Select due horizons only. Rotate attempts across the entire due set;
+    # immature 90-session records must not starve newer seven-session rows.
+    query = {
         "$or": [
-            {"return_7d": None},
-            {"return_30d": None},
-            {"return_90d": None},
+            {
+                f"return_{h}d": None,
+                "date": {"$lt": add_trading_days(today_et, -h).isoformat()},
+            }
+            for h in (7, 30, 90)
         ]
-    }, projection={"_id": 0})
-    rows = await cursor.to_list(2000)
-
-    for r in rows:
-        try:
-            row_date = datetime.fromisoformat(r["date"]).replace(tzinfo=timezone.utc)
-        except Exception:
-            continue
-        today_et = _today_et()
-        row_calendar_date = row_date.date()
-        age_days = trading_days_between(row_calendar_date, today_et)
-        entry = r.get("entry_price")
-        if entry is None:
-            entry = await pricer.get_close_on_date(r["ticker"], row_calendar_date.isoformat())
-            if entry:
-                await db.signal_performance.update_one(
-                    {"ticker": r["ticker"], "date": r["date"], "screener_id": r.get("screener_id", "CORE")},
-                    {"$set": {"entry_price": entry}},
-                )
-        if not entry:
-            continue
-        updates: dict[str, Any] = {}
-        if age_days >= 7 and r.get("return_7d") is None:
-            target = add_trading_days(row_calendar_date, 7)
-            cur = await pricer.get_close_on_date(r["ticker"], target.isoformat(), exact=True) if target < today_et else None
-            if cur is not None:
-                updates["return_7d"] = round((cur - entry) / entry * 100.0, 2)
-                counters["r7"] += 1
-        if age_days >= 30 and r.get("return_30d") is None:
-            target = add_trading_days(row_calendar_date, 30)
-            cur = await pricer.get_close_on_date(r["ticker"], target.isoformat(), exact=True) if target < today_et else None
-            if cur is not None:
-                updates["return_30d"] = round((cur - entry) / entry * 100.0, 2)
-                counters["r30"] += 1
-        if age_days >= 90 and r.get("return_90d") is None:
-            target = add_trading_days(row_calendar_date, 90)
-            cur = await pricer.get_close_on_date(r["ticker"], target.isoformat(), exact=True) if target < today_et else None
-            if cur is not None:
-                updates["return_90d"] = round((cur - entry) / entry * 100.0, 2)
-                counters["r90"] += 1
-        if updates:
-            await db.signal_performance.update_one(
-                {"ticker": r["ticker"], "date": r["date"], "screener_id": r.get("screener_id", "CORE")},
-                {"$set": updates},
+    }
+    fields = {
+        "_id": 0,
+        **{
+            k: 1
+            for k in (
+                "ticker",
+                "date",
+                "screener_id",
+                "entry_price",
+                "return_7d",
+                "return_30d",
+                "return_90d",
+                "last_return_attempt_at",
             )
+        },
+    }
+    rows = await db.signal_performance.find(query, projection=fields).to_list(None)
+    rows.sort(
+        key=lambda r: (
+            str(r.get("last_return_attempt_at") or ""),
+            str(r.get("date") or ""),
+            str(r.get("ticker") or ""),
+            str(r.get("screener_id") or "CORE"),
+        )
+    )
+    rows = rows[: max(1, min(int(batch_size), 2000))]
+    if not rows:
+        return counters
+    books = {}
+    bounds = {}
+    from . import public_api
+
+    async with public_api.PublicAPIClient() as client:
+        for r in rows:
+            try:
+                row_date = datetime.fromisoformat(r["date"]).replace(
+                    tzinfo=timezone.utc
+                )
+            except Exception:
+                continue
+            row_calendar_date = row_date.date()
+            age_days = trading_days_between(row_calendar_date, today_et)
+            entry = r.get("entry_price")
+            identity = {
+                "ticker": r["ticker"],
+                "date": r["date"],
+                "screener_id": r.get("screener_id", "CORE"),
+            }
+            await db.signal_performance.update_one(
+                identity, {"$set": {"last_return_attempt_at": _now().isoformat()}}
+            )
+            try:
+                if r["ticker"] not in books:
+                    payload = await asyncio.wait_for(
+                        client.bars(r["ticker"], days=366), timeout=8
+                    )
+                    books[r["ticker"]] = _public_close_book(payload)
+                    from .discovery_evidence import number
+                    bounds[r["ticker"]] = {str(b.get("timestamp") or "")[:10]: (number(b.get("low")), number(b.get("high"))) for b in payload.get("bars") or []}
+                book = books[r["ticker"]]
+                # A missing original mark stays missing. A daily close is not the
+                # historical scan-time entry and must not silently replace it.
+                from .discovery_evidence import number
+
+                if number(entry) is None:
+                    await db.signal_performance.update_one(
+                        identity,
+                        {"$set": {"return_status": "ORIGINAL_ENTRY_MARK_MISSING"}},
+                    )
+                    continue
+                low, high = bounds.get(r["ticker"], {}).get(r["date"], (None, None))
+                if low is None or high is None or not low*.99 <= float(entry) <= high*1.01:
+                    await db.signal_performance.update_one(identity, {"$set": {"return_status": "ENTRY_MARK_PRICE_BASIS_REQUIRES_REVIEW"}})
+                    continue
+                for horizon in (7, 30, 90):
+                    field = f"return_{horizon}d"
+                    if age_days < horizon or r.get(field) is not None:
+                        continue
+                    target = add_trading_days(row_calendar_date, horizon)
+                    close = book.get(target.isoformat()) if target < today_et else None
+                    if close is not None:
+                        if not .25 <= close / float(entry) <= 4:
+                            await db.signal_performance.update_one(identity, {"$set": {"return_status": "PRICE_BASIS_REQUIRES_REVIEW"}})
+                            continue
+                        result = await db.signal_performance.update_one(
+                            {**identity, field: None, "entry_price": entry},
+                            {
+                                "$set": {
+                                    field: round((close / float(entry) - 1) * 100, 2),
+                                    f"return_{horizon}d_source": "Public_exact_session_close",
+                                    "return_status": "GRADED_AVAILABLE_HORIZONS",
+                                }
+                            },
+                        )
+                        if getattr(result, "matched_count", 1):
+                            counters[f"r{horizon}"] += 1
+                    else:
+                        await db.signal_performance.update_one(
+                            identity,
+                            {
+                                "$set": {
+                                    "return_status": "PUBLIC_TARGET_CLOSE_UNAVAILABLE"
+                                }
+                            },
+                        )
+            except Exception as exc:
+                books.setdefault(r["ticker"], {})
+                await db.signal_performance.update_one(
+                    identity,
+                    {
+                        "$set": {
+                            "return_status": f"PUBLIC_HISTORY_UNAVAILABLE:{type(exc).__name__}"
+                        }
+                    },
+                )
     return counters
 
 
@@ -349,12 +442,20 @@ async def refresh_due_strategy_observations(limit: int = 2000) -> dict[str, int]
     rows = await db.strategy_observations.find(
         {"$or": [{f"return_{horizon}d": None} for horizon in horizons]},
         {"_id": 0},
-    ).to_list(limit)
+    ).to_list(None)
     today = _today_et()
+    rows = [row for row in rows if (observed := _observed_trading_date(row.get("observed_at")))
+            and any(row.get(f"return_{h}d") is None and add_trading_days(observed, h) < today for h in horizons)]
+    rows.sort(key=lambda row: (str(row.get("last_return_attempt_at") or ""), str(row.get("observation_id") or "")))
+    rows = rows[:max(1, min(int(limit), 2000))]
+    histories = {}
     for row in rows:
         ticker = str(row.get("ticker") or "").upper()
         observation_id = row.get("observation_id")
         observed = _observed_trading_date(row.get("observed_at"))
+        if observation_id:
+            await db.strategy_observations.update_one({"observation_id": observation_id},
+                {"$set": {"last_return_attempt_at": _now().isoformat()}})
         try:
             entry = float(row.get("entry_price") or 0)
         except (TypeError, ValueError):
@@ -370,8 +471,19 @@ async def refresh_due_strategy_observations(limit: int = 2000) -> dict[str, int]
             target = add_trading_days(observed, horizon)
             if target >= today:
                 continue
-            close = await pricer.get_close_on_date(ticker, target.isoformat(), exact=True)
+            if ticker not in histories:
+                try:
+                    from . import public_api
+                    async with public_api.PublicAPIClient() as client:
+                        histories[ticker] = _public_close_book(await asyncio.wait_for(client.bars(ticker, days=366), timeout=8))
+                except Exception:
+                    histories[ticker] = {}
+            close = histories[ticker].get(target.isoformat())
             if close is None:
+                continue
+            if not .25 <= float(close) / entry <= 4:
+                await db.strategy_observations.update_one({"observation_id": observation_id},
+                    {"$set": {"return_status": "PRICE_BASIS_REQUIRES_REVIEW"}})
                 continue
             updates[key] = round((float(close) - entry) / entry * 100.0, 2)
             updates[f"return_{horizon}d_close"] = round(float(close), 4)
@@ -650,8 +762,6 @@ async def refresh_current_prices_only() -> dict[str, Any]:
         "tickers_missing": len(tickers) - len(valid),
         "source": pricer.source_label(),
     }
-
-
 
 
 async def daily_pnl_curve(days: int = 90) -> list[dict[str, Any]]:
