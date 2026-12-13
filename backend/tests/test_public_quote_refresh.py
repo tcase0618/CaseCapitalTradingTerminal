@@ -36,6 +36,17 @@ def test_missing_side_timestamp_cannot_use_generic_fresh_time():
     assert refresh.diagnose(quote)["provider_data_state"] == "PROVIDER_TIMESTAMP_UNVERIFIABLE"
 
 
+@pytest.mark.parametrize("transport", ["REST", "SDK"])
+def test_missing_both_public_side_times_cannot_use_fresh_last_trade(transport):
+    quote = row(lastTimestamp=datetime.now(timezone.utc).isoformat())
+    quote.pop("bidTimestamp")
+    quote.pop("askTimestamp")
+    normalized = {**public_api._sdk_quote_payload(quote), "quoteTransport": transport}
+    assert normalized["quoteTime"]
+    assert execution._execution_quote_timestamp(normalized) is None
+    assert not refresh.diagnose(normalized)["fresh"]
+
+
 def test_explicit_provider_failure_never_authorizes_an_order():
     result = refresh.diagnose(row(outcome="FAILURE"))
     assert not result["fresh"] and result["provider_data_state"] == "PROVIDER_REPORTED_FAILURE"

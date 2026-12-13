@@ -26,6 +26,32 @@ for fresh executable bid/ask data. Vendor recovery remains unverified.
 - Reports distinguish stale provider data, missing timestamps and invalid or
   wide markets. No freshness/spread threshold or ratchet rule was loosened.
 
+### Follow-up verification
+
+A newly minted token still returned the same old equity quotes. The configured
+account matched an authorized CASH account with BUY_AND_SELL permissions.
+A BTC control returned a current last-trade timestamp but missing side times;
+that is evidence the entire API transport is not frozen, not equity NBBO proof.
+
+Read-only hypothetical preflights (validateOrder=false, no placement) exposed
+two real broker restrictions: code 145 rejects conditional stops under the
+account's lit-exchange routing preference, and code 141 rejects overnight
+STOP_LIMIT orders because extended sessions allow limit orders only. A limit
+preflight also referenced a different market price from the stale quote.
+Preflight price hints are not executable quotes and cannot bypass freshness.
+
+Stop/ratchet logic remains enabled, but monitored floors must not be described
+as broker-accepted resting stops. Resolving the routing preference requires
+the account's supported settings flow or broker assistance. No undocumented
+settings endpoint is used and no preference was changed by this work.
+
+The final pre-submit quote check now uses the same bounded retry path as the
+initial check. Both missing Public side timestamps cannot fall back to a fresh
+last-trade timestamp. Scheduled scans now use the installed XNYS exchange
+calendar rather than depend on retired Alpaca credentials or network access.
+Weekend/holiday behavior is preserved; the calendar does not start new scans
+or change the authorized pilot window. Stops, floors and ratchets are unchanged.
+
 ## Rehearsal boundaries
 
 The offline lifecycle fixture uses the read-only account snapshot as initial

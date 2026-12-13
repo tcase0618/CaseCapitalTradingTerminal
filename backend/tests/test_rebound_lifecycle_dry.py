@@ -79,6 +79,8 @@ class Broker:
         self.history = [{"id": "deposit", "type": "MONEY_MOVEMENT", "subType": "DEPOSIT",
                          "netAmount": str(equity), "timestamp": (datetime.now(timezone.utc)-timedelta(days=1)).isoformat()}]
         self.stale_quotes_remaining = 0
+        self.quote_calls = 0
+        self.stale_on_quote_calls = set()
         if account_book:
             self.cash = account_book["cash_buying_power"]
             self.history[0]["netAmount"] = str(self.cash + sum(p["cost_basis"] for p in account_book["positions"]))
@@ -101,7 +103,8 @@ class Broker:
         body = json.loads(request.content) if request.content else {}
         self.wire.append({"method": request.method, "path": path, "body": body})
         if path.endswith("/quotes"):
-            age = timedelta(days=2) if self.stale_quotes_remaining else timedelta(0)
+            self.quote_calls += 1
+            age = timedelta(days=2) if self.stale_quotes_remaining or self.quote_calls in self.stale_on_quote_calls else timedelta(0)
             self.stale_quotes_remaining = max(0, self.stale_quotes_remaining-1)
             return httpx.Response(200, json={"quotes": [{"symbol": self.symbol, "bid": self.bid, "ask": self.ask,
                 "bidTimestamp": (datetime.now(timezone.utc)-age).isoformat(), "askTimestamp": (datetime.now(timezone.utc)-age).isoformat()}]})
@@ -299,6 +302,29 @@ async def test_actual_balance_does_not_make_persistently_stale_provider_quotes_t
         assert diagnostic["receipt_time_used_for_execution"] is False
         RESULTS.append({"strategy": sid, "session": session, "synthetic": True, "scenario": "provider_stays_stale",
                         "buy_orders": 0, "attempts": 2, "diagnostic": diagnostic})
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sid", STRATEGIES)
+@pytest.mark.parametrize("session", ["CORE", "TWENTY_FOUR_HOURS"])
+@pytest.mark.parametrize("recovers", [True, False])
+async def test_final_quote_recovers_only_with_actual_fresh_public_sides(monkeypatch, sid, session, recovers):
+    monkeypatch.setenv("EQUITY_SIZING_POLICY", "FIXED_6_CASH_ONLY")
+    monkeypatch.setenv("EXECUTION_FRESHNESS_RETRY_SECONDS", "0")
+    broker, db, http, plan = await setup(monkeypatch, sid, session)
+    try:
+        broker.stale_on_quote_calls = {2} if recovers else {2, 3}
+        result = await execution.execute_pm_equity(plan["recommendations"], cycle_id="dry-cycle")
+        assert len(result["executed"]) == int(recovers), result
+        assert len(broker.orders) == int(recovers)
+        assert broker.quote_calls == 3
+        if not recovers:
+            assert result["rejected"][0]["reason"] == "public_final_quote_stale_or_unverifiable"
+        RESULTS.append({"strategy": sid, "session": session, "synthetic": True,
+                        "scenario": "final_quote_retry_recovers" if recovers else "final_quote_retry_stays_stale",
+                        "buy_orders": int(recovers), "quote_requests": broker.quote_calls})
     finally:
         await http.aclose()
 

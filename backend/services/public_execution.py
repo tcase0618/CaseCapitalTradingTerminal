@@ -815,7 +815,7 @@ def _execution_quote_timestamp(row: dict[str, Any]) -> Any:
     """
     bid_time = row.get("bidTimestamp") or row.get("bid_timestamp")
     ask_time = row.get("askTimestamp") or row.get("ask_timestamp")
-    if bid_time or ask_time:
+    if bid_time or ask_time or row.get("quoteTransport") in {"REST", "SDK"}:
         if not (bid_time and ask_time):
             return None
         try:
@@ -1548,8 +1548,9 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
             # to move. Re-read the Public quote immediately before claiming
             # the order; do not silently submit against the earlier price.
             try:
-                final_rows = _quotes(await client.quotes([ticker]))
-                final_row = next((item for item in final_rows if _symbol(item) == ticker), final_rows[0] if final_rows else {})
+                final_refresh = await public_quote_refresh.fetch(client, [ticker])
+                final_rows = final_refresh["quotes"]
+                final_row = next((item for item in final_rows if _symbol(item) == ticker), {})
                 final_quote, final_quote_reason = _execution_quote(final_row, side="BUY")
                 final_price = _num((final_quote or {}).get("limit_price"))
                 final_fresh, final_age = safety.quote_is_fresh({"ts": _execution_quote_timestamp(final_row)})

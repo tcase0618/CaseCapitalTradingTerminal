@@ -109,37 +109,25 @@ def public_monitor_window_open(now: datetime | None = None) -> bool:
     return False
 
 
-async def _stock_scan_market_day_now() -> tuple[bool, str]:
-    now_et = datetime.now(ET)
+def _stock_scan_market_day(now: datetime) -> tuple[bool, str]:
+    """Use the exchange calendar, not a retired broker's credential/API health."""
+    now_et = now.astimezone(ET)
     if now_et.weekday() >= 5:
         return False, f"weekend ({now_et.strftime('%A')})"
 
-    key = os.environ.get("APCA_API_KEY_ID", "").strip()
-    secret = os.environ.get("APCA_API_SECRET_KEY", "").strip()
-    base = os.environ.get("APCA_API_BASE_URL", "https://paper-api.alpaca.markets").rstrip("/")
-    if base.endswith("/v2"):
-        base = base[:-3]
-    if not key or not secret:
-        return False, "market calendar unavailable; scheduled scan held"
-
     date_str = now_et.date().isoformat()
     try:
-        async with httpx.AsyncClient(timeout=4.0, headers={
-            "APCA-API-KEY-ID": key,
-            "APCA-API-SECRET-KEY": secret,
-        }) as client:
-            resp = await client.get(
-                f"{base}/v2/calendar",
-                params={"start": date_str, "end": date_str},
-            )
-            resp.raise_for_status()
-            sessions = resp.json() or []
-        if sessions:
+        from .discovery_evidence import sessions_for
+        if any(session["day"] == date_str for session in sessions_for(date_str)):
             return True, f"market session day ({date_str})"
         return False, f"market closed ({date_str})"
     except Exception as exc:
-        logger.warning("Alpaca market calendar check failed; scheduled scan held: %s", exc)
+        logger.warning("Local exchange calendar check failed; scheduled scan held: %s", exc)
         return False, f"market calendar check failed; scheduled scan held ({date_str})"
+
+
+async def _stock_scan_market_day_now() -> tuple[bool, str]:
+    return _stock_scan_market_day(datetime.now(ET))
 
 
 async def stock_scan_market_day_now() -> tuple[bool, str]:
