@@ -815,7 +815,8 @@ async def test_execution_freshness_keeps_newer_stale_public_quote(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_public_execution_uses_fresh_quote_and_submits_order(monkeypatch):
+@pytest.mark.parametrize("with_rebound_pilot", [False, True])
+async def test_public_execution_uses_fresh_quote_and_submits_order(monkeypatch, with_rebound_pilot):
     class FakeClient:
         def __init__(self):
             self.submitted = []
@@ -884,6 +885,19 @@ async def test_public_execution_uses_fresh_quote_and_submits_order(monkeypatch):
         "target_source": "thesis_lane_proxy_pending_validation",
         "ratchet_plan": {"enabled": True, "exit_policy": "STOP_RATCHET_ONLY"},
     })
+    if with_rebound_pilot:
+        from services import rebound_live_pilot
+        now = datetime.now(timezone.utc)
+        evidence = rebound_live_pilot.classify({
+            "ticker": "AAPL", "source_scan": "lottery_serial_runner", "price": 150.25,
+            "discovery_evidence": {"prior_close": 140, "prior5_return_pct": -15},
+        }, "cycle-1", "cycle-1")
+        pm_row["rebound_pilot"] = {
+            "pilot_id": rebound_live_pilot.PILOT_ID, "enabled": True,
+            "starts_at": (now - timedelta(hours=1)).isoformat(),
+            "ends_at": (now + timedelta(hours=1)).isoformat(),
+            "qualifying_evidence": [evidence],
+        }
     result = await public_execution.execute_pm_equity(
         [pm_row],
         cycle_id="cycle-1",
@@ -892,6 +906,11 @@ async def test_public_execution_uses_fresh_quote_and_submits_order(monkeypatch):
     assert len(result["executed"]) == 1
     assert result["rejected"] == []
     assert fake_client.submitted[0]["session"] == "CORE"
+    assert fake_trades.docs[0]["entry_session"] == "CORE"
+    assert fake_trades.docs[0]["entry_order_shape"] == {"amount": 6.0, "session": "CORE"}
+    assert bool(fake_trades.docs[0]["rebound_pilot"]) is with_rebound_pilot
+    if with_rebound_pilot:
+        assert fake_trades.docs[0]["rebound_pilot"]["qualifying_strategies"] == ["lottery_serial_runner"]
     assert fake_trades.docs[0]["strategy_id"] == "lottery_gap"
     assert fake_trades.docs[0]["screener_id"] == "lottery_gap"
     assert fake_trades.docs[0]["scanner_family"] == "LOTTERY"

@@ -2782,6 +2782,12 @@ async def portfolio_manager_strategy_cohorts_status():
     return await strategy_cohort_review.latest()
 
 
+@api.get("/portfolio_manager/rebound-pilot/status")
+async def portfolio_manager_rebound_pilot_status():
+    from services import rebound_live_pilot
+    return await rebound_live_pilot.latest()
+
+
 @api.get("/execution/funnel/latest")
 async def execution_funnel_latest(limit: int = 200):
     """Audited PM-to-broker state records; read-only endpoint."""

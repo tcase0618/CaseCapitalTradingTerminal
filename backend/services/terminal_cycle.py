@@ -297,6 +297,13 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
         lottery_summary["pm_actions"][action] = lottery_summary["pm_actions"].get(action, 0) + 1
         if action in {"ACCUMULATE", "STARTER"}:
             lottery_summary["pm_approved"] += 1
+    try:
+        from . import rebound_live_pilot
+        scan["rebound_live_pilot"] = await asyncio.wait_for(rebound_live_pilot.prepare(
+            strategy_payload.get("candidates") or [], pm_payload.get("recommendations") or [],
+            cycle_id=str(scan["cycle_id"])), timeout=3.0)
+    except Exception as exc:
+        scan["rebound_live_pilot"] = {"status": "CAPTURE_FAILED", "error_type": type(exc).__name__}
     # The Options Desk consumes this cycle's authoritative PM recommendations.
     # It selects and validates contracts, but must not recompute PM routing.
     options_payload = await timed(
@@ -371,6 +378,14 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
                     "executed": [],
                     "rejected": [],
                 }
+
+    try:
+        from . import rebound_live_pilot
+        await asyncio.wait_for(rebound_live_pilot.record_execution(
+            pm_payload.get("recommendations") or [], equity_execution,
+            cycle_id=str(scan["cycle_id"])), timeout=3.0)
+    except Exception as exc:
+        scan.setdefault("rebound_live_pilot", {})["execution_tracking_error"] = type(exc).__name__
 
     options_execution: dict[str, Any] = {"skipped": True, "reason": "ENABLE_OPTIONS_EXECUTION is off"}
     if options_desk.options_execution_enabled():

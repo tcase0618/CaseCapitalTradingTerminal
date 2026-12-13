@@ -1641,6 +1641,13 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
                 rejected.append({"ticker": ticker, "reason": shape_reason, "allocation_usd": amount, "limit_price": price})
                 continue
             protection_capability = _broker_protection_capability(order_shape, stop_price)
+            # Attribution must never interrupt persistence after broker submission.
+            from . import rebound_live_pilot
+            try:
+                pilot_packet = rebound_live_pilot.at_submission(row.get("rebound_pilot") or {}, price)
+            except Exception:
+                logger.exception("Rebound pilot attribution unavailable; order rules unchanged")
+                pilot_packet = {}
             client_id = execution_safety.stable_client_order_id("public_pm", cycle_id or "", ticker, amount, prefix="public")
             claim = await execution_safety.claim_execution_intent(scope="public_equity", client_order_id=client_id, symbol=ticker, side="buy", metadata={"amount": amount, "price": price, "cycle_id": cycle_id})
             if not claim.get("ok"):
@@ -1702,6 +1709,9 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
                 "lifecycle_plan": dict(row.get("lifecycle_plan") or {}),
                 "quote_source": quote_source,
                 "execution_quote": final_quote,
+                "rebound_pilot": pilot_packet,
+                "entry_session": str(order_shape["session"]),
+                "entry_order_shape": dict(order_shape),
                 "entry_decision": entry_decision,
                 "execution_target_mode": "RATCHET_ONLY_PROXY_TARGET" if proxy_target else "STRUCTURAL_TARGET",
                 "cycle_id": cycle_id, "status": "OPEN", "fill_status": "PENDING", "qty_remaining": 0.0,
@@ -1726,7 +1736,7 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
                 "strategy_attribution": attribution,
             }))
             await execution_safety.mark_execution_intent(client_id, "submitted", {"order_id": order_id, "broker": BROKER_BASE})
-            executed.append({"ticker": ticker, "allocation_usd": amount, "limit_price": price, "order_id": order_id, "quote_source": quote_source})
+            executed.append({"ticker": ticker, "allocation_usd": amount, "limit_price": price, "order_id": order_id, "quote_source": quote_source, "rebound_pilot": pilot_packet, "entry_session": str(order_shape["session"])})
             held.add(ticker)
             buying_power -= amount
     await log_activity("Public equity execution completed", "info", {"executed": len(executed), "rejected": len(rejected)})
