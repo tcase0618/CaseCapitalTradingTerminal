@@ -603,6 +603,8 @@ def _execution_quote(row: dict[str, Any], *, side: str, emergency: bool = False)
     exit uses the current bid so the terminal does not promise a protective
     sale at a price the market is not bidding.
     """
+    if row.get("outcome") and str(row["outcome"]).upper() != "SUCCESS":
+        return None, "public_quote_provider_reported_failure"
     bid, ask = _quote_sides(row)
     if not math.isfinite(bid) or not math.isfinite(ask) or bid <= 0 or ask <= 0 or ask < bid:
         return None, "public_execution_quote_requires_valid_bid_ask"
@@ -811,9 +813,6 @@ def _execution_quote_timestamp(row: dict[str, Any]) -> Any:
     Public supplies bid/ask timestamps, execution must use the older side.
     Legacy providers without side timestamps retain the generic fallback.
     """
-    direct = row.get("executableQuoteTime") or row.get("executable_quote_time")
-    if direct:
-        return direct
     bid_time = row.get("bidTimestamp") or row.get("bid_timestamp")
     ask_time = row.get("askTimestamp") or row.get("ask_timestamp")
     if bid_time or ask_time:
@@ -827,6 +826,9 @@ def _execution_quote_timestamp(row: dict[str, Any]) -> Any:
             return bid_time if bid_dt <= ask_dt else ask_time
         except (TypeError, ValueError):
             return None
+    direct = row.get("executableQuoteTime") or row.get("executable_quote_time")
+    if direct:
+        return direct
     return _quote_timestamp(row)
 
 
@@ -1307,96 +1309,12 @@ async def refresh_execution_freshness(pm_rows: list[dict[str, Any]]) -> dict[str
         and _symbol(row)
     ]
     tickers = sorted({_symbol(row) for row in approved})
-    attempts = max(1, min(3, int(_num(os.environ.get("EXECUTION_FRESHNESS_ATTEMPTS"), 2))))
-    retry_seconds = max(0.0, min(5.0, _num(os.environ.get("EXECUTION_FRESHNESS_RETRY_SECONDS"), 1.0)))
-    rows: dict[str, dict[str, Any]] = {
-        ticker: {"ticker": ticker, "fresh": False, "price": None, "age_seconds": None, "source": "unavailable"}
-        for ticker in tickers
-    }
-    pending = set(tickers)
-    errors: list[str] = []
-
     if not tickers:
         return {"checked_at": datetime.now(timezone.utc).isoformat(), "attempts": 0, "fresh": 0, "stale": 0, "rows": []}
-
+    from . import public_quote_refresh
     async with public_api.PublicAPIClient(use_sdk=False) as client:
-        for attempt in range(1, attempts + 1):
-            if not pending:
-                break
-            try:
-                payload = await client.quotes(sorted(pending))
-                by_symbol = {_symbol(row): row for row in _quotes(payload)}
-            except Exception as exc:
-                errors.append(f"public_quote_refresh:{exc.__class__.__name__}")
-                by_symbol = {}
-            for ticker in list(pending):
-                quote = by_symbol.get(ticker) or {}
-                quote_plan, quote_reason = _execution_quote(quote, side="BUY")
-                price = _num((quote_plan or {}).get("limit_price"))
-                fresh, age = safety.quote_is_fresh({"ts": _execution_quote_timestamp(quote)})
-                rows[ticker] = {
-                    "ticker": ticker,
-                    "fresh": bool(fresh and price > 0 and quote_plan),
-                    "price": price or None,
-                    "bid": (quote_plan or {}).get("bid"),
-                    "ask": (quote_plan or {}).get("ask"),
-                    "spread_bps": (quote_plan or {}).get("spread_bps"),
-                    "quote_reason": quote_reason,
-                    "age_seconds": age,
-                    "source": "public",
-                    "quote_time": _execution_quote_timestamp(quote),
-                    "attempt": attempt,
-                }
-                if fresh and price > 0 and quote_plan:
-                    pending.discard(ticker)
-            if pending and attempt < attempts and retry_seconds:
-                await asyncio.sleep(retry_seconds)
-
-    # Alpaca fallback prices remain diagnostic-only. A Public order must use a
-    # fresh two-sided Public quote, never another provider's reference mark.
-    if pending:
-        try:
-            from . import pricer
-            feeds = [os.environ.get("ALPACA_STOCK_FEED", "").strip() or None, "iex", None]
-            for ticker in list(pending):
-                for feed in dict.fromkeys(feeds):
-                    meta = await pricer._alpaca_trade_meta(ticker, feed=feed)
-                    if not meta:
-                        continue
-                    candidate = {
-                        "ticker": ticker,
-                        "fresh": False,
-                        "price": meta.get("price"),
-                        "age_seconds": meta.get("age_seconds"),
-                        "source": f"{meta.get('source') or 'alpaca'}_diagnostic_only",
-                        "quote_reason": "public_execution_requires_two_sided_public_quote",
-                        "quote_time": meta.get("provider_ts"),
-                        "attempt": attempts,
-                    }
-                    # Do not replace a newer stale Public quote with an older
-                    # Alpaca mark. The dashboard needs the newest observation
-                    # even when no provider is fresh enough for execution.
-                    prior_age = rows[ticker].get("age_seconds")
-                    candidate_age = candidate.get("age_seconds")
-                    if prior_age is None or (
-                        candidate_age is not None and candidate_age < prior_age
-                    ):
-                        rows[ticker] = candidate
-                    if meta.get("execution_eligible"):
-                        pending.discard(ticker)
-                        break
-        except Exception as exc:
-            errors.append(f"alpaca_quote_refresh:{exc.__class__.__name__}")
-
-    ordered = [rows[ticker] for ticker in tickers]
-    return {
-        "checked_at": datetime.now(timezone.utc).isoformat(),
-        "attempts": attempts,
-        "fresh": sum(1 for row in ordered if row.get("fresh")),
-        "stale": sum(1 for row in ordered if not row.get("fresh")),
-        "rows": ordered,
-        "errors": errors,
-    }
+        result = await public_quote_refresh.fetch(client, tickers)
+    return {key: value for key, value in result.items() if key != "quotes"}
 
 
 async def reconciliation_health(max_age_seconds: int = 900) -> dict[str, Any]:
@@ -1566,7 +1484,10 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
             return {"skipped": False, "reason": "public_halt_feed_unavailable", "executed": [], "rejected": [{"ticker": "", "reason": "public_halt_feed_unavailable"}], "rejection_reason_counts": {"public_halt_feed_unavailable": 1}}
         active_halts = {str(item.get("symbol") or "").upper() for item in halt_payload.get("halts") or [] if item.get("active")}
         held = {_symbol(row) for row in _positions(portfolio)}
-        quote_rows = _quotes(await client.quotes([_symbol(row) for row in approved]))
+        from . import public_quote_refresh
+        quote_refresh = await public_quote_refresh.fetch(client, [_symbol(row) for row in approved])
+        quote_rows = quote_refresh["quotes"]
+        quote_diagnostics = {item["ticker"]: item for item in quote_refresh["rows"]}
         quote_by_symbol = {_symbol(row): row for row in quote_rows}
         for row in approved:
             ticker = _symbol(row)
@@ -1597,6 +1518,7 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
                     "reason": entry_quote_reason or "public_execution_quote_stale_or_unverifiable",
                     "age_seconds": age,
                     "public_price": _quote_price(quote_row),
+                    "quote_diagnostic": quote_diagnostics.get(ticker),
                 })
                 continue
             stop_price = _stop_price(row)
@@ -1761,7 +1683,7 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
             held.add(ticker)
             buying_power -= amount
     await log_activity("Public equity execution completed", "info", {"executed": len(executed), "rejected": len(rejected)})
-    return {"skipped": False, "executed": executed, "rejected": rejected, "rejection_reason_counts": dict(Counter(item.get("reason", "unknown") for item in rejected))}
+    return {"skipped": False, "executed": executed, "rejected": rejected, "quote_refresh": {key:value for key,value in quote_refresh.items() if key != "quotes"}, "rejection_reason_counts": dict(Counter(item.get("reason", "unknown") for item in rejected))}
 
 
 async def reconcile() -> dict[str, Any]:

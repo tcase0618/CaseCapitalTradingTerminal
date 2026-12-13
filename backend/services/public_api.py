@@ -243,7 +243,7 @@ def _sdk_quote_payload(quote: Any, option_type: str | None = None) -> dict[str, 
         "gamma": greeks.get("gamma"),
         "theta": greeks.get("theta"),
         "vega": greeks.get("vega"),
-        "quoteTime": newest_timestamp,
+        "quoteTime": newest_timestamp or row.get("quoteTime") or row.get("quote_time") or row.get("timestamp") or row.get("updatedAt"),
         "executableQuoteTime": executable_quote_time,
     }
     if option_type:
@@ -449,14 +449,16 @@ class PublicAPIClient:
                 [OrderInstrument(symbol=symbol, type=InstrumentType.EQUITY) for symbol in values],
                 account_id=self.cfg.account_id,
             )
-            return {"quotes": [_sdk_quote_payload(quote) for quote in quotes]}
+            received = datetime.now(timezone.utc).isoformat()
+            return {"quotes": [{**_sdk_quote_payload(quote), "quoteReceivedAt": received, "quoteTransport": "SDK"} for quote in quotes]}
         payload = await self._post(
             f"/userapigateway/marketdata/{self._account()}/quotes",
             {"instruments": [{"symbol": symbol, "type": "EQUITY"} for symbol in values]},
         )
         rows = payload.get("quotes") or []
         if isinstance(rows, list):
-            payload["quotes"] = [_sdk_quote_payload(row) if isinstance(row, dict) else row for row in rows]
+            received = datetime.now(timezone.utc).isoformat()
+            payload["quotes"] = [{**_sdk_quote_payload(row), "quoteReceivedAt": received, "quoteTransport": "REST"} if isinstance(row, dict) else row for row in rows]
         return payload
 
     async def option_expirations(self, symbol: str) -> dict[str, Any]:

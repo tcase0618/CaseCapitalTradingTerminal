@@ -73,14 +73,25 @@ class Database:
 
 
 class Broker:
-    def __init__(self, symbol, price=2.0, equity=1000):
+    def __init__(self, symbol, price=2.0, equity=1000, account_book=None):
         self.symbol, self.bid, self.ask, self.cash = symbol, price, price, equity
         self.orders, self.positions, self.wire = {}, {}, []
         self.history = [{"id": "deposit", "type": "MONEY_MOVEMENT", "subType": "DEPOSIT",
                          "netAmount": str(equity), "timestamp": (datetime.now(timezone.utc)-timedelta(days=1)).isoformat()}]
+        self.stale_quotes_remaining = 0
+        if account_book:
+            self.cash = account_book["cash_buying_power"]
+            self.history[0]["netAmount"] = str(self.cash + sum(p["cost_basis"] for p in account_book["positions"]))
+            for p in account_book["positions"]:
+                ticker, qty, cost = p["ticker"], p["quantity"], p["cost_basis"]
+                self.positions[ticker] = {"qty": qty, "entry": cost/qty, "cost": cost, "mark": p["market_value"]/qty}
+                self.history.append({"id": "fixture-legacy-"+ticker, "type": "TRADE", "securityType": "EQUITY",
+                    "symbol": ticker, "side": "BUY", "quantity": str(qty), "netAmount": str(-cost),
+                    "principalAmount": str(-cost), "fees": "0", "timestamp": (datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()})
     def portfolio(self):
         positions = [{"instrument": {"symbol": s}, "quantity": p["qty"], "costBasis": {"unitCost": p["entry"], "totalCost": p["cost"]},
-                      "currentValue": p["qty"]*self.bid, "price": self.bid} for s, p in self.positions.items() if p["qty"] > 1e-8]
+                      "currentValue": round(p["qty"]*(p.get("mark") if s != self.symbol else self.bid), 2),
+                      "price": p.get("mark") if s != self.symbol else self.bid} for s, p in self.positions.items() if p["qty"] > 1e-8]
         return {"positions": positions, "orders": list(self.orders.values()),
                 "totalAccountValue": self.cash + sum(p["currentValue"] for p in positions),
                 "buyingPower": {"cashOnlyBuyingPower": self.cash}}
@@ -90,8 +101,10 @@ class Broker:
         body = json.loads(request.content) if request.content else {}
         self.wire.append({"method": request.method, "path": path, "body": body})
         if path.endswith("/quotes"):
+            age = timedelta(days=2) if self.stale_quotes_remaining else timedelta(0)
+            self.stale_quotes_remaining = max(0, self.stale_quotes_remaining-1)
             return httpx.Response(200, json={"quotes": [{"symbol": self.symbol, "bid": self.bid, "ask": self.ask,
-                "bidTimestamp": datetime.now(timezone.utc).isoformat(), "askTimestamp": datetime.now(timezone.utc).isoformat()}]})
+                "bidTimestamp": (datetime.now(timezone.utc)-age).isoformat(), "askTimestamp": (datetime.now(timezone.utc)-age).isoformat()}]})
         if path.endswith("/portfolio/v2"): return httpx.Response(200, json=self.portfolio())
         if path.endswith("/account"): return httpx.Response(200, json={"accounts": [{"accountId": "offline-account", "tradePermissions": "FULL"}]})
         if path.endswith("/history"): return httpx.Response(200, json={"transactions": self.history})
@@ -134,9 +147,14 @@ def save_report():
         Path(os.environ["REBOUND_DRY_REPORT"]).write_text(json.dumps(RESULTS, indent=2), encoding="utf-8")
 
 
-async def setup(monkeypatch, sid, session, equity=1000, price=2.0):
+async def setup(monkeypatch, sid, session, equity=None, price=2.0, account_book=None, regime=None):
+    if account_book is None and os.environ.get("REBOUND_DRY_ACTUAL_BOOK"):
+        account_book = json.loads(Path(os.environ["REBOUND_DRY_ACTUAL_BOOK"]).read_text())["portfolio"]
+    equity = account_book["equity"] if account_book else (1000 if equity is None else equity)
+    if account_book and not os.environ.get("EQUITY_SIZING_POLICY"):
+        monkeypatch.setenv("EQUITY_SIZING_POLICY", "FIXED_6_CASH_ONLY")
     symbol, lane = STRATEGIES[sid]
-    broker, db = Broker(symbol, price, equity), Database()
+    broker, db = Broker(symbol, price, equity, account_book), Database()
     now = datetime.now(timezone.utc)
     config = {"pilot_id": pilot.PILOT_ID, "enabled": True, "buying_policy_enabled": True,
               "buying_policy_version": policy.VERSION, "day2_rebounds_enabled": True,
@@ -149,7 +167,7 @@ async def setup(monkeypatch, sid, session, equity=1000, price=2.0):
     await db.strategy_first_seen.insert_one({"_id": key, "first_cycle_id": "dry-cycle"})
     for module in (db_module, pm, execution, policy, pilot, pm_ratchet, execution_safety, lottery, safety, pm_rules):
         monkeypatch.setattr(module, "get_db", lambda: db)
-    monkeypatch.setattr(trade_floor, "regime_status", AsyncMock(return_value={"status": "green", "halt_new_entries": False}))
+    monkeypatch.setattr(trade_floor, "regime_status", AsyncMock(return_value=regime or {"status": "green", "halt_new_entries": False}))
     monkeypatch.setattr(trading_halts, "fetch_halts", AsyncMock(return_value={"ok": True, "halts": []}))
     monkeypatch.setattr(execution, "_public_session_now", lambda *args, **kwargs: session)
     monkeypatch.setattr(advisory_locks, "try_acquire", AsyncMock(return_value=SimpleNamespace(release=AsyncMock())))
@@ -188,7 +206,11 @@ async def setup(monkeypatch, sid, session, equity=1000, price=2.0):
 @pytest.mark.parametrize("session", ["CORE", "TWENTY_FOUR_HOURS"])
 @pytest.mark.parametrize("peak_gain,floor_gain", [(6, 5), (11, 10), (21, 20), (41, 35), (101, 95), (201, 195), (0, -10)])
 async def test_complete_rebound_lifecycle(monkeypatch, sid, session, peak_gain, floor_gain):
-    broker, db, http, plan = await setup(monkeypatch, sid, session)
+    book = None
+    if os.environ.get("REBOUND_DRY_ACTUAL_BOOK"):
+        book = json.loads(Path(os.environ["REBOUND_DRY_ACTUAL_BOOK"]).read_text())["portfolio"]
+        monkeypatch.setenv("EQUITY_SIZING_POLICY", "FIXED_6_CASH_ONLY")
+    broker, db, http, plan = await setup(monkeypatch, sid, session, account_book=book)
     try:
         row = plan["recommendations"][0]
         assert row["action"] == "STARTER" and row["allocation_usd"] == 6
@@ -231,9 +253,70 @@ async def test_complete_rebound_lifecycle(monkeypatch, sid, session, peak_gain, 
         assert actual["realized_pnl"] == pytest.approx(expected)
         assert not actual["learning_eligible"]
         RESULTS.append({"strategy": sid, "session": session, "symbol": broker.symbol, "synthetic": True,
+            "account_inputs": {"equity": book["equity"], "cash": book["cash_buying_power"], "positions": book["position_count"]} if book else {"equity": 1000, "cash": 1000},
             "buy_payload": buy, "sell_payload": sell, "peak_gain_pct": peak_gain, "floor_gain_pct": floor_gain,
             "active_stop": floor, "reconcile_ok": True, "net_pnl_assumed_fills": actual["realized_pnl"],
             "fees_total": .02, "ratchet": ratchet["actions"], "wire_requests": len(broker.wire)})
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sid", STRATEGIES)
+@pytest.mark.parametrize("session", ["CORE", "TWENTY_FOUR_HOURS"])
+async def test_rebound_order_stage_recovers_initial_stale_quote_without_using_it(monkeypatch, sid, session):
+    monkeypatch.setenv("EQUITY_SIZING_POLICY", "FIXED_6_CASH_ONLY")
+    monkeypatch.setenv("EXECUTION_FRESHNESS_RETRY_SECONDS", "0")
+    book = json.loads(Path(os.environ["REBOUND_DRY_ACTUAL_BOOK"]).read_text())["portfolio"] if os.environ.get("REBOUND_DRY_ACTUAL_BOOK") else None
+    broker, db, http, plan = await setup(monkeypatch, sid, session, account_book=book)
+    try:
+        broker.stale_quotes_remaining = 1
+        result = await execution.execute_pm_equity(plan["recommendations"], cycle_id="dry-cycle")
+        assert result["quote_refresh"]["attempts"] == 2 and result["quote_refresh"]["fresh"] == 1
+        assert len(result["executed"]) == 1 and len(broker.orders) == 1
+        assert result["quote_refresh"]["rows"][0]["receipt_time_used_for_execution"] is False
+        RESULTS.append({"strategy": sid, "session": session, "synthetic": True, "scenario": "stale_then_fresh_recovery",
+                        "attempts": 2, "buy_orders": 1, "stale_price_used": False})
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sid", STRATEGIES)
+@pytest.mark.parametrize("session", ["CORE", "TWENTY_FOUR_HOURS"])
+async def test_actual_balance_does_not_make_persistently_stale_provider_quotes_tradable(monkeypatch, sid, session):
+    monkeypatch.setenv("EQUITY_SIZING_POLICY", "FIXED_6_CASH_ONLY")
+    monkeypatch.setenv("EXECUTION_FRESHNESS_RETRY_SECONDS", "0")
+    book = json.loads(Path(os.environ["REBOUND_DRY_ACTUAL_BOOK"]).read_text())["portfolio"] if os.environ.get("REBOUND_DRY_ACTUAL_BOOK") else None
+    broker, db, http, plan = await setup(monkeypatch, sid, session, account_book=book)
+    try:
+        broker.stale_quotes_remaining = 100
+        result = await execution.execute_pm_equity(plan["recommendations"], cycle_id="dry-cycle")
+        assert not result["executed"] and not broker.orders
+        assert result["quote_refresh"]["attempts"] == 2
+        diagnostic = result["rejected"][0]["quote_diagnostic"]
+        assert diagnostic["provider_data_state"] == "PROVIDER_STALE_BID_ASK"
+        assert diagnostic["receipt_time_used_for_execution"] is False
+        RESULTS.append({"strategy": sid, "session": session, "synthetic": True, "scenario": "provider_stays_stale",
+                        "buy_orders": 0, "attempts": 2, "diagnostic": diagnostic})
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sid", STRATEGIES)
+@pytest.mark.parametrize("session", ["CORE", "TWENTY_FOUR_HOURS"])
+async def test_actual_balance_does_not_bypass_last_recorded_downtrend_regime(monkeypatch, sid, session):
+    monkeypatch.setenv("EQUITY_SIZING_POLICY", "FIXED_6_CASH_ONLY")
+    book = json.loads(Path(os.environ["REBOUND_DRY_ACTUAL_BOOK"]).read_text())["portfolio"] if os.environ.get("REBOUND_DRY_ACTUAL_BOOK") else None
+    broker, db, http, plan = await setup(monkeypatch, sid, session, account_book=book,
+        regime={"status": "downtrend", "halt_new_entries": False})
+    try:
+        assert plan["recommendations"][0]["action"] in {"WATCH", "REJECT"}
+        assert not (await execution.execute_pm_equity(plan["recommendations"], cycle_id="dry-cycle"))["executed"]
+        assert not broker.orders
+        RESULTS.append({"strategy": sid, "session": session, "synthetic": True, "scenario": "last_observed_downtrend_low_score",
+                        "buy_orders": 0, "reason": plan["recommendations"][0].get("rebound_entry_review")})
     finally:
         await http.aclose()
 

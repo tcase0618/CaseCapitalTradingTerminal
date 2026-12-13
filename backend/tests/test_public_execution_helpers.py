@@ -772,7 +772,8 @@ async def test_execution_freshness_refreshes_approved_rows_before_execution(monk
         "ticker": "AAPL", "action": "STARTER", "allocation_usd": 6,
     }])
 
-    assert result["attempts"] == 2
+    assert result["attempts"] == 1
+    assert result["max_attempts"] == 2
     assert result["fresh"] == 1
     assert result["stale"] == 0
     assert result["rows"][0]["source"] == "public"
@@ -796,13 +797,7 @@ async def test_execution_freshness_keeps_newer_stale_public_quote(monkeypatch):
             }]}
 
     async def older_alpaca(*_args, **_kwargs):
-        return {
-            "price": 149.0,
-            "source": "alpaca_latest_trade_iex",
-            "provider_ts": (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat(),
-            "age_seconds": 600,
-            "execution_eligible": False,
-        }
+        raise AssertionError("The Public quote-refresh workflow must never use Alpaca")
 
     monkeypatch.setattr(public_execution.public_api, "PublicAPIClient", lambda **_kwargs: FakeClient())
     monkeypatch.setattr("services.pricer._alpaca_trade_meta", older_alpaca)
