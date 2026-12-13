@@ -32,7 +32,9 @@ async def candidates(rows, *, cycle_id, now=None):
             continue
         evidence = row.get("discovery_evidence") or {}
         captured = timestamp(evidence.get("observed_at"))
-        if evidence.get("status") != "VERIFIED" or evidence.get("source") != "Public_completed_daily_bars" or evidence.get("asof_session") != prior or captured is None or not 0 <= (now - captured).total_seconds() <= 1200:
+        # Completed history remains current until a newer exchange session
+        # closes. Quote freshness and approval age are separate controls.
+        if evidence.get("status") != "VERIFIED" or evidence.get("source") != "Public_completed_daily_bars" or evidence.get("asof_session") != prior or captured is None or captured > now:
             continue
         key = hashlib.sha256(f"{sid}|{ticker}".encode()).hexdigest()[:32]
         sources.append((key, ticker, row, sid))

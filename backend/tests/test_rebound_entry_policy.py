@@ -120,8 +120,10 @@ async def test_candidates_require_enabled_policy_current_verified_evidence_and_f
     for bad in [{**row, "read_only": True}, {**row, "pm_routable": False},
                 {**row, "discovery_evidence": {**row["discovery_evidence"], "status": "PRICE_BASIS_REQUIRES_REVIEW"}},
                 {**row, "discovery_evidence": {**row["discovery_evidence"], "asof_session": "2026-12-10"}},
-                {**row, "discovery_evidence": {**row["discovery_evidence"], "observed_at": (NOW-timedelta(hours=1)).isoformat()}}]:
+                {**row, "discovery_evidence": {**row["discovery_evidence"], "observed_at": (NOW+timedelta(hours=1)).isoformat()}}]:
         assert (await policy.candidates([bad], cycle_id="cycle", now=NOW))[0] == {}
+    cached = {**row, "discovery_evidence": {**row["discovery_evidence"], "observed_at": (NOW-timedelta(hours=48)).isoformat()}}
+    assert (await policy.candidates([cached], cycle_id="cycle", now=NOW))[0]["ABC"]
     assert (await policy.candidates([row], cycle_id="other-cycle", now=NOW))[0] == {}
     cfg["buying_policy_enabled"] = False
     assert (await policy.candidates([row], cycle_id="cycle", now=NOW))[0] == {}

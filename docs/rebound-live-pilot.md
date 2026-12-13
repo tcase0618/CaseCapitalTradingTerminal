@@ -52,8 +52,9 @@ be equated with the historical fifth-session closing-price returns.
 
 `rebound_entry_policy.candidates` loads the explicit operator enablement,
 completed first-seen seed and current-cycle source evidence before PM evaluates
-its portfolio. Public completed daily history must be verified, match the last
-completed exchange session and have been refreshed within twenty minutes.
+its portfolio. Public completed daily history must be verified and match the
+last completed exchange session. Cached completed history is not rejected merely
+because its retrieval timestamp is older than a live quote's freshness budget.
 The observed source must qualify for the frozen first-rebound definition.
 
 `portfolio_manager.evaluate_rows` can then replace a score-only WATCH/REJECT
