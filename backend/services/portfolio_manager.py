@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .db import get_db
-from . import strategy_lifecycle
+from . import strategy_lifecycle, equity_sizing
 
 DEFAULT_EQUITY = 1000.0
 MODE_PROFILES = {
@@ -259,7 +259,9 @@ def _case_confidence(row: dict[str, Any]) -> tuple[float, float]:
     return case_score, confidence
 
 
-def _sizing(action: str, score: float, price: float, stop: float, equity: float, profile: dict[str, Any], row: dict[str, Any] | None = None) -> dict[str, Any]:
+def _sizing(action: str, score: float, price: float, stop: float, equity: float, profile: dict[str, Any], row: dict[str, Any] | None = None, *, sizing_policy: str = equity_sizing.PROFILE) -> dict[str, Any]:
+    if sizing_policy == equity_sizing.FIXED and equity_sizing.equity_row(row or {}):
+        return equity_sizing.fixed_result(action, price, stop, equity)
     if action in {"WATCH", "REJECT"} or price <= 0:
         return {"allocation_usd": 0.0, "shares": 0.0, "risk_usd": 0.0, "position_pct": 0.0}
     max_position = equity * profile["max_position_pct"]
@@ -513,6 +515,7 @@ def evaluate_rows(
     *,
     _resolve_entry_strategy: bool = True,
     rebound_candidates: dict[str, list[dict[str, Any]]] | None = None,
+    sizing_policy: str = equity_sizing.PROFILE,
 ) -> list[dict[str, Any]]:
     mode = (mode or "BALANCED").upper()
     out: list[dict[str, Any]] = []
@@ -535,7 +538,7 @@ def evaluate_rows(
         action, regime_note = _regime_adjusted_action(action, score, rr, signals, row, regime, row_profile)
         if regime_note:
             cautions.append(regime_note)
-        sizing = _sizing(action, score, price, stop, equity, row_profile, row)
+        sizing = _sizing(action, score, price, stop, equity, row_profile, row, sizing_policy=sizing_policy)
         ratchet = _ratchet_plan(
             action,
             price,
@@ -554,6 +557,7 @@ def evaluate_rows(
             "pm_score": score,
             "score_breakdown": breakdown,
             "scoring_version": "pm_points_v1",
+            "sizing_policy": sizing_policy if equity_sizing.equity_row(row) else equity_sizing.PROFILE,
             "price_evidence": {
                 "source": row.get("price_source"),
                 "provider_timestamp": row.get("price_timestamp") or row.get("quote_time"),
@@ -611,6 +615,7 @@ def evaluate_rows(
             out[-1] = _resolve_day2_overlap(
                 row, out[-1], equity=equity, mode=mode,
                 profile_override=profile_override, regime=regime,
+                sizing_policy=sizing_policy,
             )
         if (rebound_candidates or {}).get(ticker) and out[-1]["action"] in {"WATCH", "REJECT"}:
             from . import rebound_entry_policy
@@ -623,7 +628,7 @@ def evaluate_rows(
                 c["packet"]["qualifying_strategies"][0]))
             for candidate in choices:
                 decision, reason = rebound_entry_policy.decision(candidate, equity=equity, mode=mode,
-                    profile_override=profile_override, regime=regime)
+                    profile_override=profile_override, regime=regime, sizing_policy=sizing_policy)
                 reviews.append({"strategy_id": candidate["packet"]["qualifying_strategies"][0], "reason": reason})
                 if decision is not None:
                     decision["rebound_entry_policy"]["baseline_merged_pm"] = original
@@ -650,6 +655,8 @@ def evaluate_rows(
     for row in out:
         if row["action"] not in {"ACCUMULATE", "STARTER"}:
             continue
+        if sizing_policy == equity_sizing.FIXED and equity_sizing.equity_row(row):
+            continue  # Actual Public holdings/cash constraints apply after this evaluator.
         desired = float(row["allocation_usd"] or 0)
         if desired <= 0:
             continue
@@ -681,7 +688,7 @@ def evaluate_rows(
     return out
 
 
-def _resolve_day2_overlap(row, recommendation, *, equity, mode, profile_override, regime):
+def _resolve_day2_overlap(row, recommendation, *, equity, mode, profile_override, regime, sizing_policy=equity_sizing.PROFILE):
     """An overlapping label cannot veto a separately approved equity thesis.
 
     Re-evaluate original source rows, never the merged max score/union of
@@ -700,7 +707,7 @@ def _resolve_day2_overlap(row, recommendation, *, equity, mode, profile_override
         if source.get("read_only") or scanner.get("read_only") or not scanner.get("pm_routable", source.get("pm_routable", True)):
             continue
         decision = evaluate_rows([source], equity=equity, mode=mode, profile_override=profile_override,
-                                 regime=regime, _resolve_entry_strategy=False)[0]
+                                 regime=regime, _resolve_entry_strategy=False, sizing_policy=sizing_policy)[0]
         equity_route = family in {"CORE", "LOTTERY", "PHARMA"} and decision.get("preferred_route") != "OPTION"
         qualifies = decision["action"] in {"STARTER", "ACCUMULATE"} and decision["allocation_usd"] > 0 and equity_route
         identity_doc = {"strategy_id": identity, "screener_id": identity, "family": family,
@@ -1199,6 +1206,7 @@ async def latest_portfolio_plan(
         ruleset = {"ruleset_id": "pm-default-v1", "name": "PM Default v1", "active": True}
         profile_override = {}
     profile = _profile_for(active_mode, profile_override)
+    sizing_policy = equity_sizing.live_policy() if not equity else equity_sizing.PROFILE
     rebound_candidates = {}
     rebound_policy_status = {"enabled": False}
     if not equity:
@@ -1209,7 +1217,7 @@ async def latest_portfolio_plan(
         except Exception as exc:
             rebound_policy_status = {"enabled": False, "reason": "entry_policy_unavailable", "error_type": type(exc).__name__}
     recommendations = evaluate_rows(rows, equity=equity_basis, mode=active_mode, profile_override=profile_override, regime=regime,
-                                    rebound_candidates=rebound_candidates)
+                                    rebound_candidates=rebound_candidates, sizing_policy=sizing_policy)
     equity_execution_context = _apply_equity_book_constraints(recommendations, equity_book) if not equity else {"applied": False, "reason": "manual_equity_override"}
     summary = _summary(recommendations, equity_basis, active_mode, equity_source, regime)
     summary["equity_execution_book"] = {
@@ -1220,6 +1228,7 @@ async def latest_portfolio_plan(
         "reason": equity_book.get("reason"),
     }
     summary["equity_execution_constraints"] = equity_execution_context
+    summary["equity_sizing"] = equity_sizing.status(sizing_policy)
     summary["rebound_entry_policy"] = {**rebound_policy_status,
         "new_policy_approvals": sum(bool(r.get("rebound_entry_policy")) and r["action"] in {"STARTER", "ACCUMULATE"} for r in recommendations)}
     if persist_history and scan and scan.get("finished_at"):
@@ -1278,10 +1287,11 @@ async def latest_portfolio_plan(
         "exposure": _exposure(recommendations),
         "recommendations": recommendations,
         "rules": {
-            "max_position_pct": profile["max_position_pct"],
-            "max_single_name_risk_pct": profile["max_single_name_risk_pct"],
-            "max_gross_deployment_pct": profile["max_gross_deployment_pct"],
-            "max_sector_deployment_pct": profile.get("max_sector_deployment_pct"),
+            "equity_sizing": equity_sizing.status(sizing_policy),
+            "max_position_pct": profile["max_position_pct"] if sizing_policy == equity_sizing.PROFILE else None,
+            "max_single_name_risk_pct": profile["max_single_name_risk_pct"] if sizing_policy == equity_sizing.PROFILE else None,
+            "max_gross_deployment_pct": profile["max_gross_deployment_pct"] if sizing_policy == equity_sizing.PROFILE else None,
+            "max_sector_deployment_pct": profile.get("max_sector_deployment_pct") if sizing_policy == equity_sizing.PROFILE else None,
             "regime_whitelist": {
                 "red": "starter sizing only for insider, contract, or PEAD anchors",
                 "downtrend": "anchored longs allowed; unanchored longs require raised score and RR",

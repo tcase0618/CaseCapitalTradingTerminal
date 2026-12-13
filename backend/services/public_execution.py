@@ -103,6 +103,11 @@ def _num(value: Any, default: float = 0.0) -> float:
 
 def _allocation(row: dict[str, Any]) -> float:
     value = _num(row.get("allocation_usd"))
+    if not math.isfinite(value) or value <= 0:
+        return 0.0
+    from . import equity_sizing
+    if equity_sizing.live_policy() == equity_sizing.FIXED:
+        return equity_sizing.ORDER_USD
     return min(ALLOCATIONS, key=lambda item: abs(item - value)) if value > 0 else 0.0
 
 
@@ -1725,6 +1730,7 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
                 "execution_quote": final_quote,
                 "rebound_pilot": pilot_packet,
                 "rebound_entry_policy": dict(row.get("rebound_entry_policy") or {}),
+                "equity_sizing_policy": row.get("sizing_policy"),
                 "entry_session": str(order_shape["session"]),
                 "entry_order_shape": dict(order_shape),
                 "entry_decision": entry_decision,

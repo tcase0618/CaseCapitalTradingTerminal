@@ -55,10 +55,11 @@ async def candidates(rows, *, cycle_id, now=None):
                      "entry_count_cap": None, "amount_usd": 6.0}
 
 
-def decision(candidate, *, equity, mode, profile_override, regime):
+def decision(candidate, *, equity, mode, profile_override, regime, sizing_policy="PROFILE_PERCENT"):
     """Replace score-only WATCH/REJECT, never a safety or portfolio decision."""
     from . import portfolio_manager as pm
     from . import public_execution, strategy_lifecycle
+    from . import equity_sizing
 
     source, packet = candidate["source"], candidate["packet"]
     scanner = source.get("strategy_scanner") or {}
@@ -85,12 +86,12 @@ def decision(candidate, *, equity, mode, profile_override, regime):
         return None, "rebound_regime_unavailable"
     source_decision = pm.evaluate_rows([source], equity=equity, mode=mode,
                                       profile_override=profile_override, regime=regime,
-                                      _resolve_entry_strategy=False)[0]
+                                      _resolve_entry_strategy=False, sizing_policy=sizing_policy)[0]
     if str(source_decision.get("preferred_route") or "").upper() == "OPTION":
         return None, "rebound_equity_route_not_authorized"
     profile, _ = pm._profile_for_row(mode, source, profile_override)
     downside = (price - stop) / price
-    if 6.0 > equity * profile["max_position_pct"] + 1e-8 or 6.0 * downside > equity * profile["max_single_name_risk_pct"] + 1e-8:
+    if sizing_policy != equity_sizing.FIXED and (6.0 > equity * profile["max_position_pct"] + 1e-8 or 6.0 * downside > equity * profile["max_single_name_risk_pct"] + 1e-8):
         return None, "rebound_single_name_risk_or_position_cap"
     action, reason = pm._regime_adjusted_action("STARTER", source_decision["pm_score"], source_decision["risk_reward"],
                                               source_decision["signals"], source, regime, profile)

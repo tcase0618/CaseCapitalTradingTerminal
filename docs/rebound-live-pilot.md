@@ -4,10 +4,11 @@ The initial attribution-only implementation is superseded by an explicit
 `rebound-entry-v2` buying policy inside the existing PM/Public execution flow.
 When separately enabled, it can approve a qualifying score-only WATCH/REJECT
 as a $6 STARTER without increasing the recorded PM score or requiring the old
-signal count. It is not a second executor. Existing portfolio/risk limits,
+signal count. It is not a second executor. Existing strategy-quality checks,
 cash checks, duplicate protection, regime controls, session legality,
 fresh quotes, stop validation and ratchet remain.
-No daily entry cap is added. Existing PM portfolio constraints remain.
+No daily entry cap is added. Live equity orders now use the separately
+authorized fixed-dollar policy described below instead of percentage sizing.
 
 Four source strategies: Lottery Day-2, Serial Runner, Supernova and Signal
 Confluence. A source qualifies only on its first retained strategy sighting,
@@ -62,10 +63,12 @@ The observed source must qualify for the frozen first-rebound definition.
 with a $6 STARTER based on a qualifying source's own stop, target, risk and
 signals. It never inflates PM scores or combines unrelated sources' evidence.
 Finite source risk below 75, explicit stop below price and target above price
-are required. The normal regime controls, individual risk/position,
-sector/gross deployment, actual Public holdings and cash constraints remain.
-If the portfolio has less than $6 room, the pilot stays WATCH instead of
-rounding a smaller constrained allocation back up. There is no daily count cap.
+are required. Normal regime controls, actual Public holdings and cash
+constraints remain. Under `EQUITY_SIZING_POLICY=FIXED_6_CASH_ONLY`, the live
+position-size, single-name stop-risk, sector and gross deployment percentage
+caps do not apply to equities. There is no daily count cap. The previous
+percentage behavior remains available only when explicitly evaluating research
+profiles; it is not a cap on this live fixed-dollar mode.
 Version 2 permits qualifying Day-2 rebounds under a dedicated pilot-only
 authorization. Only these explicitly approved rebound rows may replace the
 ordinary Day-2 shadow switch, score and signal-count requirements with the
@@ -89,3 +92,21 @@ fills cannot automatically train baseline entry/exit learning weights.
 Status reports distinguish new-policy trade records from ordinary-PM tagged
 trade records, and neither is counted as realized profit without verified
 closed fills and cost-basis accounting.
+
+## Fixed-dollar sizing across live equities
+
+The operator removed percentage sizing caps across all equity strategies,
+not just the pilot. The live PM and Public executor use a $6 budget for every
+approved equity order, independent of equity percentage, sector mix and modeled
+stop-risk percentage. This does not make every signal an approval: strategy
+entry criteria, regime, quote/liquidity, stop and route checks still apply.
+Options research and explicitly requested historical research retain their
+existing percentage-profile calculations. PM ruleset edits to those percentage
+fields cannot resize or restrict live orders while fixed-dollar mode is active.
+
+Actual available Public cash and holdings are rechecked. A $58.37 cash book can
+budget nine $6 entries before other broker requirements and fees, not unlimited
+dollars or borrowing. Positions are not sold by this configuration change.
+Stops, ratchets, fill reconciliation, exit availability and the operator kill
+switch are unchanged. PM/API output identifies the effective sizing policy and
+marks live percentage caps inactive instead of advertising obsolete limits.

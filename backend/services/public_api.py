@@ -153,11 +153,13 @@ def config() -> PublicAPIConfig:
 
 
 def safety_state(cfg: PublicAPIConfig | None = None) -> dict[str, Any]:
+    from . import equity_sizing
     cfg = cfg or config()
     live_allowed = bool(cfg.live_equity_enabled and not cfg.research_only)
     return {
         "enabled": cfg.enabled,
         "provider": "public_individual_api",
+        "equity_sizing": equity_sizing.status(),
         "api_base": cfg.api_base,
         "token_configured": bool(cfg.access_token),
         "secret_configured": bool(cfg.secret),
