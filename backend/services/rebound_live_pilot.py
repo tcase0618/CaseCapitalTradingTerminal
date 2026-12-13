@@ -83,6 +83,7 @@ async def prepare(rows, recommendations, *, cycle_id, now=None):
         if row and row.get("rebound_entry_policy"):
             packet["entry_policy"] = row["rebound_entry_policy"]["version"]
             packet["original_pm_action"] = (row["rebound_entry_policy"].get("baseline_merged_pm") or {}).get("action")
+            packet["day2_rebounds_enabled"] = config.get("day2_rebounds_enabled") is True
         key = hashlib.sha256(f"{PILOT_ID}|{cycle_id}|{ticker}".encode()).hexdigest()[:32]
         await db.rebound_live_opportunities.update_one({"_id": key}, {"$setOnInsert": {
             **packet, "ticker": ticker, "status": "SIGNAL_RECORDED",

@@ -143,31 +143,40 @@ async def test_final_rebound_condition_cycle_and_live_disable_rechecked(monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("session,enabled,risk_allowed,quote_price,expected", [
-    ("CORE", True, True, 3.18, 1),
-    ("TWENTY_FOUR_HOURS", True, True, 3.18, 1),
-    ("CORE", False, True, 3.18, 0),
-    ("CORE", True, False, 3.18, 0),
-    ("CORE", True, True, 3.1, 0),
+@pytest.mark.parametrize("session,enabled,risk_allowed,quote_price,expected,sid,day2_scope", [
+    ("CORE", True, True, 3.18, 1, "lottery_serial_runner", False),
+    ("TWENTY_FOUR_HOURS", True, True, 3.18, 1, "lottery_serial_runner", False),
+    ("CORE", False, True, 3.18, 0, "lottery_serial_runner", False),
+    ("CORE", True, False, 3.18, 0, "lottery_serial_runner", False),
+    ("CORE", True, True, 3.1, 0, "lottery_serial_runner", False),
+    ("CORE", True, True, 3.18, 1, "lottery_day2_continuation", True),
+    ("TWENTY_FOUR_HOURS", True, True, 3.18, 1, "lottery_day2_continuation", True),
+    ("CORE", True, True, 3.18, 0, "lottery_day2_continuation", False),
+    ("CORE", True, False, 3.18, 0, "lottery_day2_continuation", True),
+    ("CORE", True, True, 3.1, 0, "lottery_day2_continuation", True),
 ])
 async def test_real_pm_plan_to_executor_new_policy_buys_old_watch_and_keeps_safety(
-    monkeypatch, session, enabled, risk_allowed, quote_price, expected
+    monkeypatch, session, enabled, risk_allowed, quote_price, expected, sid, day2_scope
 ):
     from services import discovery_evidence, pm_rules, trade_floor, trading_halts
     now = datetime.now(timezone.utc)
-    row = source(price=3.18)
+    row = source(price=3.18, sid=sid)
+    monkeypatch.setenv("LOTTERY_DAY2_LIVE_AUTOMATION_ENABLED", "false")
     row["discovery_evidence"].update(observed_at=now.isoformat(), asof_session=[
         s["day"] for s in discovery_evidence.sessions_for(now.date().isoformat()) if s["close"] < now][-1])
     cfg = {**CONFIG, "starts_at": (now-timedelta(hours=1)).isoformat(),
-           "ends_at": (now+timedelta(hours=1)).isoformat(), "buying_policy_enabled": enabled}
-    key = hashlib.sha256(b"lottery_serial_runner|ABC").hexdigest()[:32]
+           "ends_at": (now+timedelta(hours=1)).isoformat(), "buying_policy_enabled": enabled,
+           "day2_rebounds_enabled": day2_scope}
+    key = hashlib.sha256(f"{sid}|ABC".encode()).hexdigest()[:32]
     async def state(query, projection):
         return cfg if query["_id"] == "rebound_live_pilot" else {"complete": True}
     insert = AsyncMock()
     db = SimpleNamespace(bot_state=SimpleNamespace(find_one=state),
         strategy_first_seen=SimpleNamespace(find=lambda *args: SimpleNamespace(to_list=AsyncMock(return_value=[{"_id": key, "first_cycle_id": "cycle"}]))),
+        rebound_live_opportunities=SimpleNamespace(update_one=AsyncMock()),
         tf_trades=SimpleNamespace(insert_one=insert))
     monkeypatch.setattr(policy, "get_db", lambda: db)
+    monkeypatch.setattr(pilot, "get_db", lambda: db)
     monkeypatch.setattr(pm, "get_db", lambda: db)
     monkeypatch.setattr(public_execution, "get_db", lambda: db)
     monkeypatch.setattr(pm, "_equity_book_context", AsyncMock(return_value={"broker": "public", "equity": 1000,
@@ -180,7 +189,9 @@ async def test_real_pm_plan_to_executor_new_policy_buys_old_watch_and_keeps_safe
     plan = await pm.latest_portfolio_plan(scan={"results": [], "cycle_id": "cycle", "finished_at": now.isoformat()},
         strategy_payload={"rows": [row]})
     recommendation = plan["recommendations"][0]
-    assert recommendation["action"] == ("STARTER" if enabled else baseline["action"])
+    policy_allowed = enabled and (sid != "lottery_day2_continuation" or day2_scope)
+    assert recommendation["action"] == ("STARTER" if policy_allowed else baseline["action"])
+    await pilot.prepare([row], plan["recommendations"], cycle_id="cycle", now=now)
     submitted = AsyncMock(return_value={"order": {"orderId": "order-1"}, "preflight": {"orderValue": 6}})
     class Client:
         async def __aenter__(self):
@@ -210,7 +221,8 @@ async def test_real_pm_plan_to_executor_new_policy_buys_old_watch_and_keeps_safe
         trade = insert.call_args.args[0]
         assert trade["rebound_entry_policy"]["version"] == policy.VERSION
         assert trade["rebound_entry_policy"]["baseline_merged_pm"]["action"] in {"WATCH", "REJECT"}
-        assert trade["rebound_pilot"]["qualifying_strategies"] == ["lottery_serial_runner"]
+        assert trade["rebound_pilot"]["qualifying_strategies"] == [sid]
+        assert trade["rebound_entry_policy"]["day2_rebound_authorized"] is (sid == "lottery_day2_continuation")
         assert trade["pm_ratchet_plan"]["enabled"] and trade["pm_ratchet_plan"]["no_capped_tp"]
         assert submitted.call_args.kwargs["session"] == session
         if session == "TWENTY_FOUR_HOURS":
@@ -219,6 +231,41 @@ async def test_real_pm_plan_to_executor_new_policy_buys_old_watch_and_keeps_safe
             assert submitted.call_args.kwargs["amount"] == 6
     if enabled and risk_allowed and quote_price < 3.15:
         assert result["rejected"][0]["reason"] == "rebound_conditions_no_longer_met"
+
+
+def day2_decision():
+    row = source(sid="lottery_day2_continuation")
+    choice = candidate(row)
+    choice["packet"]["day2_rebounds_enabled"] = True
+    return evaluate(row, {"ABC": [choice]})
+
+
+def test_day2_exception_is_scoped_and_does_not_enable_ordinary_day2(monkeypatch):
+    monkeypatch.setenv("LOTTERY_DAY2_LIVE_AUTOMATION_ENABLED", "false")
+    row = day2_decision()
+    assert row["action"] == "STARTER" and row["allocation_usd"] == 6
+    assert row["pm_score"] < 60  # The explicit rebound policy replaces this old statistical bar.
+    assert public_execution._day2_entry_gate(row) == (True, None)
+    for field in ("rebound_entry_policy", "rebound_pilot", "entry_strategy", "strategy_approvals"):
+        incomplete = deepcopy(row)
+        incomplete.pop(field)
+        assert public_execution._day2_entry_gate(incomplete)[0] is False
+    ordinary = deepcopy(row)
+    ordinary.pop("rebound_entry_policy")
+    assert public_execution._day2_entry_gate(ordinary) == (False, "lottery_day2_shadow_until_edge_proven")
+
+
+@pytest.mark.asyncio
+async def test_day2_authority_revoked_between_pm_and_submit_fails_closed(monkeypatch):
+    monkeypatch.setenv("LOTTERY_DAY2_LIVE_AUTOMATION_ENABLED", "false")
+    row = day2_decision()
+    cfg = {**CONFIG, "day2_rebounds_enabled": True}
+    monkeypatch.setattr(policy, "get_db", lambda: SimpleNamespace(bot_state=SimpleNamespace(find_one=AsyncMock(side_effect=lambda *args: cfg))))
+    assert (await policy.validate_submission(row, 10.6, cycle_id="cycle", now=NOW))[0]
+    cfg["day2_rebounds_enabled"] = False
+    assert await policy.validate_submission(row, 10.6, cycle_id="cycle", now=NOW) == (False, "day2_rebound_pilot_not_authorized")
+    cfg["day2_rebounds_enabled"] = "true"
+    assert not (await policy.validate_submission(row, 10.6, cycle_id="cycle", now=NOW))[0]
 
 
 def test_experimental_fills_do_not_train_baseline_weights_but_pnl_is_reportable():

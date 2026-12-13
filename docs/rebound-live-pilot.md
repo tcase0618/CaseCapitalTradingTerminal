@@ -1,11 +1,11 @@
 # Rebound live attribution pilot
 
 The initial attribution-only implementation is superseded by an explicit
-`rebound-entry-v1` buying policy inside the existing PM/Public execution flow.
+`rebound-entry-v2` buying policy inside the existing PM/Public execution flow.
 When separately enabled, it can approve a qualifying score-only WATCH/REJECT
 as a $6 STARTER without increasing the recorded PM score or requiring the old
 signal count. It is not a second executor. Existing portfolio/risk limits,
-cash checks, duplicate protection, regime/Day-2 controls, session legality,
+cash checks, duplicate protection, regime controls, session legality,
 fresh quotes, stop validation and ratchet remain.
 No daily entry cap is added. Existing PM portfolio constraints remain.
 
@@ -22,7 +22,8 @@ never changes whether the underlying PM order can execute.
 The operator-authorized pilot is enabled by a versioned bot_state record,
 `rebound_live_pilot`, with explicit UTC start/end timestamps. Missing/malformed
 configuration disables the policy, not normal orders. Buying also requires
-`buying_policy_enabled: true` and `buying_policy_version: rebound-entry-v1`.
+`buying_policy_enabled: true` and `buying_policy_version: rebound-entry-v2`.
+Day-2 participation additionally requires `day2_rebounds_enabled: true`.
 The initial
 Monday trading-day observation window includes Sunday evening overnight trading.
 Expiry ends new pilot enrollment, never protection of an existing position.
@@ -61,18 +62,23 @@ The observed source must qualify for the frozen first-rebound definition.
 with a $6 STARTER based on a qualifying source's own stop, target, risk and
 signals. It never inflates PM scores or combines unrelated sources' evidence.
 Finite source risk below 75, explicit stop below price and target above price
-are required. The normal regime and Day-2 controls, individual risk/position,
+are required. The normal regime controls, individual risk/position,
 sector/gross deployment, actual Public holdings and cash constraints remain.
 If the portfolio has less than $6 room, the pilot stays WATCH instead of
 rounding a smaller constrained allocation back up. There is no daily count cap.
-If only a Day-2 source qualifies but its existing Day-2 gate refuses it, it is
-still not purchased. A separately valid Serial/Supernova/Confluence source
-can authorize the rebound independently without borrowing Day-2 evidence.
+Version 2 permits qualifying Day-2 rebounds under a dedicated pilot-only
+authorization. Only these explicitly approved rebound rows may replace the
+ordinary Day-2 shadow switch, score and signal-count requirements with the
+rebound definition. Ordinary Day-2 trading remains subject to its old controls.
+A separately valid Serial/Supernova/Confluence source can also authorize the
+rebound independently without borrowing Day-2 evidence.
 
 Before claiming a buy intent, Public execution rechecks the policy's live
 configuration, explicit version, exact $6 STARTER allocation, cycle identity,
 twenty-minute approval age and the selected source's rebound at the final fresh
-quote. Policy authority failure rejects only that experimental entry. Existing
+quote. Day-2 entries also require the separately enabled Day-2 pilot flag on
+this final read; revoking it after PM approval prevents submission.
+Policy authority failure rejects only that experimental entry. Existing
 cash/permissions/reconciliation/halt/duplicate/order-shape and quote checks
 are not bypassed. Order submission and ratchet/exit management are shared with
 the ordinary executor, not copied into a separate unmonitored order path.

@@ -231,6 +231,9 @@ def _day2_entry_gate(row: dict[str, Any]) -> tuple[bool, str | None]:
         is_day2 = entry["lane"] == "DAY2_CONTINUATION" or entry["strategy_id"] == "lottery_day2_continuation"
     if not is_day2:
         return True, None
+    from . import rebound_entry_policy
+    if rebound_entry_policy.authorized_day2_rebound(row, entry):
+        return True, None
     if os.getenv("LOTTERY_DAY2_LIVE_AUTOMATION_ENABLED", "false").strip().lower() not in {"1", "true", "yes", "on"}:
         return False, "lottery_day2_shadow_until_edge_proven"
     groups = {str(value).upper() for value in row.get("signal_groups") or []}

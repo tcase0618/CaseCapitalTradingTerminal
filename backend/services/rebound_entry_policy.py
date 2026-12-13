@@ -7,7 +7,7 @@ from . import rebound_live_pilot as pilot
 from .db import get_db
 from .strategy_cohort_review import number
 
-VERSION = "rebound-entry-v1"
+VERSION = "rebound-entry-v2"
 
 
 async def candidates(rows, *, cycle_id, now=None):
@@ -49,6 +49,7 @@ async def candidates(rows, *, cycle_id, now=None):
         packet = {"pilot_id": pilot.PILOT_ID, "enabled": True, "starts_at": cfg["starts_at"], "ends_at": cfg["ends_at"],
                   "qualifying_strategies": [sid], "qualifying_evidence": [evidence], "cycle_id": cycle_id,
                   "entry_policy": VERSION, "classified_at": now.isoformat(), "entry_count_cap": None}
+        packet["day2_rebounds_enabled"] = cfg.get("day2_rebounds_enabled") is True
         grouped.setdefault(ticker, []).append({"source": row, "packet": packet})
     return grouped, {"enabled": True, "version": VERSION, "qualifying_tickers": len(grouped), "truncated": len(rows) > 2000,
                      "entry_count_cap": None, "amount_usd": 6.0}
@@ -106,7 +107,8 @@ def decision(candidate, *, equity, mode, profile_override, regime):
               "shares": round(6.0 / price, 8), "risk_usd": round(6.0 * downside, 4), "position_pct": 600.0 / equity,
               "entry_strategy": identity, "strategy_approvals": [identity], "entry_strategy_selection": VERSION,
               "rebound_pilot": {**packet, "original_pm_action": baseline["action"]},
-              "rebound_entry_policy": {"version": VERSION, "source_strategy_id": sid, "baseline_source_pm": baseline, "amount_usd": 6.0},
+              "rebound_entry_policy": {"version": VERSION, "source_strategy_id": sid, "baseline_source_pm": baseline, "amount_usd": 6.0,
+                                       "day2_rebound_authorized": sid == "lottery_day2_continuation" and packet.get("day2_rebounds_enabled") is True},
               "ratchet_plan": pm._ratchet_plan("STARTER", price, target, stop, source_decision["upside_pct"],
                                                 source_decision["risk_reward"], source_decision["signals"], no_capped_tp=True),
               "lifecycle_plan": strategy_lifecycle.plan_for(source, action="STARTER", regime=regime),
@@ -116,6 +118,31 @@ def decision(candidate, *, equity, mode, profile_override, regime):
     if not allowed:
         return None, why
     return result, None
+
+
+def authorized_day2_rebound(row, entry):
+    """Only the scoped rebound approval may replace ordinary Day-2 criteria.
+
+    Configuration/window/quote authority is re-read by validate_submission
+    before any order intent. A label alone never enables this exception.
+    """
+    authorization = row.get("rebound_entry_policy") or {}
+    packet = row.get("rebound_pilot") or {}
+    sid = "lottery_day2_continuation"
+    if not entry or entry.get("strategy_id") != sid or entry.get("approval_policy") != VERSION:
+        return False
+    if authorization.get("version") != VERSION or authorization.get("source_strategy_id") != sid or authorization.get("day2_rebound_authorized") is not True:
+        return False
+    if packet.get("pilot_id") != pilot.PILOT_ID or packet.get("day2_rebounds_enabled") is not True or row.get("action") != "STARTER" or number(row.get("allocation_usd")) != 6:
+        return False
+    for item in packet.get("qualifying_evidence") or []:
+        rebound = (item.get("protocol") or {}).get("first_rebound") or {}
+        conditions = rebound.get("conditions") or {}
+        prior5 = number(conditions.get("prior5_return_pct"))
+        previous, price = number(item.get("prior_close")), number(row.get("price"))
+        if item.get("strategy_id") == sid and rebound.get("matched") is True and conditions.get("first_retained_strategy_sighting") is True and prior5 is not None and prior5 <= -10 and previous is not None and previous > 0 and price is not None and price >= previous * 1.05:
+            return True
+    return False
 
 
 async def validate_submission(row, price, *, cycle_id, now=None):
@@ -128,6 +155,10 @@ async def validate_submission(row, price, *, cycle_id, now=None):
         return False, "rebound_requires_exact_6_usd_starter"
     if authorization.get("version") != VERSION or not pilot.active(cfg, now) or cfg.get("buying_policy_enabled") is not True or cfg.get("buying_policy_version") != VERSION:
         return False, "rebound_buying_policy_inactive"
+    if authorization.get("source_strategy_id") == "lottery_day2_continuation":
+        from .public_execution import _independent_entry_strategy
+        if cfg.get("day2_rebounds_enabled") is not True or not authorized_day2_rebound(row, _independent_entry_strategy(row)):
+            return False, "day2_rebound_pilot_not_authorized"
     if not cycle_id or packet.get("cycle_id") != cycle_id:
         return False, "rebound_source_cycle_mismatch"
     from .discovery_evidence import timestamp
