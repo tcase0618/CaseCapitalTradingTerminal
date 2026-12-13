@@ -1,0 +1,138 @@
+"""Explicit operator-authorized rebound approvals, separate from PM score rules."""
+
+import hashlib
+from datetime import datetime, timezone
+
+from . import rebound_live_pilot as pilot
+from .db import get_db
+from .strategy_cohort_review import number
+
+VERSION = "rebound-entry-v1"
+
+
+async def candidates(rows, *, cycle_id, now=None):
+    now = now or datetime.now(timezone.utc)
+    db = get_db()
+    cfg = await db.bot_state.find_one({"_id": "rebound_live_pilot"}, {"_id": 0}) or {}
+    if not pilot.active(cfg, now) or cfg.get("buying_policy_enabled") is not True or cfg.get("buying_policy_version") != VERSION:
+        return {}, {"enabled": False, "reason": "rebound_entry_policy_inactive"}
+    seed = await db.bot_state.find_one({"_id": "strategy_cohort_first_seen_seed"}, {"_id": 0}) or {}
+    if seed.get("complete") is not True:
+        return {}, {"enabled": True, "reason": "first_seen_history_unavailable"}
+    from .discovery_evidence import sessions_for, timestamp
+
+    completed = [s["day"] for s in sessions_for(now.date().isoformat()) if s["close"] < now]
+    prior = completed[-1] if completed else None
+    sources = []
+    for row in rows[:2000]:
+        scanner = row.get("strategy_scanner") or {}
+        sid = scanner.get("screener_id") or row.get("screener_id") or row.get("source_scan")
+        ticker = str(row.get("ticker") or "").upper().strip()
+        if sid not in pilot.STRATEGIES or not ticker or row.get("read_only") or scanner.get("read_only") or not row.get("pm_routable", scanner.get("pm_routable", False)):
+            continue
+        evidence = row.get("discovery_evidence") or {}
+        captured = timestamp(evidence.get("observed_at"))
+        if evidence.get("status") != "VERIFIED" or evidence.get("source") != "Public_completed_daily_bars" or evidence.get("asof_session") != prior or captured is None or not 0 <= (now - captured).total_seconds() <= 1200:
+            continue
+        key = hashlib.sha256(f"{sid}|{ticker}".encode()).hexdigest()[:32]
+        sources.append((key, ticker, row, sid))
+    keys = list({key for key, _, _, _ in sources})
+    seen = await db.strategy_first_seen.find({"_id": {"$in": keys}}, {"_id": 1, "first_cycle_id": 1}).to_list(2001) if keys else []
+    seen = {item["_id"]: item.get("first_cycle_id") for item in seen}
+    grouped = {}
+    for key, ticker, row, sid in sources:
+        evidence = pilot.classify(row, seen.get(key), cycle_id)
+        if not evidence or evidence["protocol"]["first_rebound"]["matched"] is not True:
+            continue
+        packet = {"pilot_id": pilot.PILOT_ID, "enabled": True, "starts_at": cfg["starts_at"], "ends_at": cfg["ends_at"],
+                  "qualifying_strategies": [sid], "qualifying_evidence": [evidence], "cycle_id": cycle_id,
+                  "entry_policy": VERSION, "classified_at": now.isoformat(), "entry_count_cap": None}
+        grouped.setdefault(ticker, []).append({"source": row, "packet": packet})
+    return grouped, {"enabled": True, "version": VERSION, "qualifying_tickers": len(grouped), "truncated": len(rows) > 2000,
+                     "entry_count_cap": None, "amount_usd": 6.0}
+
+
+def decision(candidate, *, equity, mode, profile_override, regime):
+    """Replace score-only WATCH/REJECT, never a safety or portfolio decision."""
+    from . import portfolio_manager as pm
+    from . import public_execution, strategy_lifecycle
+
+    source, packet = candidate["source"], candidate["packet"]
+    scanner = source.get("strategy_scanner") or {}
+    source_id = scanner.get("screener_id") or source.get("source_scan")
+    if source_id not in pilot.STRATEGIES or source.get("read_only") or scanner.get("read_only") or not source.get("pm_routable", scanner.get("pm_routable", False)):
+        return None, "rebound_source_not_authorized"
+    if str(source.get("direction") or "BULLISH").upper() != "BULLISH" or not any(
+        item.get("strategy_id") == source_id and (item.get("protocol") or {}).get("first_rebound", {}).get("matched") is True
+        for item in packet.get("qualifying_evidence") or []):
+        return None, "rebound_conditions_not_verified"
+    price = number(source.get("price"))
+    stop = number(source.get("stop_loss") or (source.get("risk") or {}).get("stop_loss"))
+    target = number(pm._target(source))
+    risk = number((source.get("risk") or {}).get("score"))
+    if price is None or stop is None or not 0 < stop < price or target is None or target <= price:
+        return None, "rebound_invalid_source_target_or_stop"
+    if risk is None or not 0 <= risk < 75:
+        return None, "rebound_source_risk_not_acceptable"
+    if not number(equity) or equity <= 0:
+        return None, "rebound_equity_unavailable"
+    if (regime or {}).get("halt_new_entries"):
+        return None, "rebound_regime_halts_new_entries"
+    if str((regime or {}).get("status") or "unknown").lower() not in {"green", "red", "downtrend"}:
+        return None, "rebound_regime_unavailable"
+    source_decision = pm.evaluate_rows([source], equity=equity, mode=mode,
+                                      profile_override=profile_override, regime=regime,
+                                      _resolve_entry_strategy=False)[0]
+    if str(source_decision.get("preferred_route") or "").upper() == "OPTION":
+        return None, "rebound_equity_route_not_authorized"
+    profile, _ = pm._profile_for_row(mode, source, profile_override)
+    downside = (price - stop) / price
+    if 6.0 > equity * profile["max_position_pct"] + 1e-8 or 6.0 * downside > equity * profile["max_single_name_risk_pct"] + 1e-8:
+        return None, "rebound_single_name_risk_or_position_cap"
+    action, reason = pm._regime_adjusted_action("STARTER", source_decision["pm_score"], source_decision["risk_reward"],
+                                              source_decision["signals"], source, regime, profile)
+    if action != "STARTER":
+        return None, reason or "rebound_regime_not_allowed"
+    sid = source_id
+    scanner = source.get("strategy_scanner") or {}
+    lane = scanner.get("lane") or ("DAY2_CONTINUATION" if sid == "lottery_day2_continuation" else sid.removeprefix("lottery_").upper())
+    identity = {"strategy_id": sid, "screener_id": sid, "family": "LOTTERY", "lane": lane,
+                "action": "STARTER", "approved": True, "equity_route": True,
+                "pm_score": source_decision["pm_score"], "approval_policy": VERSION}
+    baseline = {key: source_decision.get(key) for key in ("action", "pm_score", "risk_reward", "cautions", "reasons")}
+    result = {**source_decision, "action": "STARTER", "allocation_usd": 6.0,
+              "shares": round(6.0 / price, 8), "risk_usd": round(6.0 * downside, 4), "position_pct": 600.0 / equity,
+              "entry_strategy": identity, "strategy_approvals": [identity], "entry_strategy_selection": VERSION,
+              "rebound_pilot": {**packet, "original_pm_action": baseline["action"]},
+              "rebound_entry_policy": {"version": VERSION, "source_strategy_id": sid, "baseline_source_pm": baseline, "amount_usd": 6.0},
+              "ratchet_plan": pm._ratchet_plan("STARTER", price, target, stop, source_decision["upside_pct"],
+                                                source_decision["risk_reward"], source_decision["signals"], no_capped_tp=True),
+              "lifecycle_plan": strategy_lifecycle.plan_for(source, action="STARTER", regime=regime),
+              "reasons": [f"Explicit {VERSION} approval; old PM score/signal-count requirements replaced by frozen rebound conditions"],
+              "cautions": ["Experimental live entry policy; historical rebound profit is not a validated forecast"]}
+    allowed, why = public_execution._day2_entry_gate(result)
+    if not allowed:
+        return None, why
+    return result, None
+
+
+async def validate_submission(row, price, *, cycle_id, now=None):
+    """Revalidate just before the buy intent; a disabled pilot cannot keep buying."""
+    now = now or datetime.now(timezone.utc)
+    authorization = row.get("rebound_entry_policy") or {}
+    packet = row.get("rebound_pilot") or {}
+    cfg = await get_db().bot_state.find_one({"_id": "rebound_live_pilot"}, {"_id": 0}) or {}
+    if number(row.get("allocation_usd")) != 6.0 or row.get("action") != "STARTER":
+        return False, "rebound_requires_exact_6_usd_starter"
+    if authorization.get("version") != VERSION or not pilot.active(cfg, now) or cfg.get("buying_policy_enabled") is not True or cfg.get("buying_policy_version") != VERSION:
+        return False, "rebound_buying_policy_inactive"
+    if not cycle_id or packet.get("cycle_id") != cycle_id:
+        return False, "rebound_source_cycle_mismatch"
+    from .discovery_evidence import timestamp
+    classified = timestamp(packet.get("classified_at"))
+    if classified is None or not 0 <= (now - classified).total_seconds() <= 1200:
+        return False, "rebound_approval_expired"
+    final = pilot.at_submission(packet, price, now=now)
+    if authorization.get("source_strategy_id") not in final.get("qualifying_strategies", []):
+        return False, "rebound_conditions_no_longer_met"
+    return True, None

@@ -351,7 +351,8 @@ def _public_learning_record(trade: dict[str, Any]) -> dict[str, Any]:
     strategy_id = attribution.get("strategy_id") or trade.get("strategy_id") or "UNATTRIBUTED"
     legacy_or_unattributed = strategy_id in {"UNATTRIBUTED", "LEGACY_UNATTRIBUTED"}
     outcome_class, outcome_reason, entry_learning_eligible, exit_learning_eligible = _classify_trade_outcome(trade)
-    eligible = bool(verified and not legacy_or_unattributed and entry_learning_eligible)
+    experimental_rebound = bool(trade.get("rebound_entry_policy"))
+    eligible = bool(verified and not legacy_or_unattributed and entry_learning_eligible and not experimental_rebound)
     return {
         "learning_id": f"public-learning:{trade.get('client_order_id')}",
         "client_order_id": trade.get("client_order_id"),
@@ -375,9 +376,10 @@ def _public_learning_record(trade: dict[str, Any]) -> dict[str, Any]:
         "outcome_class": outcome_class,
         "outcome_reason": outcome_reason,
         "entry_learning_eligible": eligible,
-        "exit_learning_eligible": bool(verified and not legacy_or_unattributed and exit_learning_eligible),
+        "exit_learning_eligible": bool(verified and not legacy_or_unattributed and exit_learning_eligible and not experimental_rebound),
         "learning_eligible": eligible,
-        "learning_exclusion_reason": None if eligible else (
+        "rebound_entry_policy": dict(trade.get("rebound_entry_policy") or {}),
+        "learning_exclusion_reason": "experimental_rebound_separate_cohort" if experimental_rebound else None if eligible else (
             "strategy_unattributed_or_legacy" if legacy_or_unattributed else outcome_reason or ("broker_exit_not_verified" if closed else "position_open")
         ),
         "entry_decision": dict(trade.get("entry_decision") or {}),
@@ -1641,6 +1643,15 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
                 rejected.append({"ticker": ticker, "reason": shape_reason, "allocation_usd": amount, "limit_price": price})
                 continue
             protection_capability = _broker_protection_capability(order_shape, stop_price)
+            if row.get("rebound_entry_policy"):
+                from . import rebound_entry_policy
+                try:
+                    pilot_allowed, pilot_reason = await rebound_entry_policy.validate_submission(row, price, cycle_id=cycle_id)
+                except Exception:
+                    pilot_allowed, pilot_reason = False, "rebound_policy_authority_unavailable"
+                if not pilot_allowed:
+                    rejected.append({"ticker": ticker, "reason": pilot_reason})
+                    continue
             # Attribution must never interrupt persistence after broker submission.
             from . import rebound_live_pilot
             try:
@@ -1710,6 +1721,7 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
                 "quote_source": quote_source,
                 "execution_quote": final_quote,
                 "rebound_pilot": pilot_packet,
+                "rebound_entry_policy": dict(row.get("rebound_entry_policy") or {}),
                 "entry_session": str(order_shape["session"]),
                 "entry_order_shape": dict(order_shape),
                 "entry_decision": entry_decision,

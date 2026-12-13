@@ -512,6 +512,7 @@ def evaluate_rows(
     regime: dict[str, Any] | None = None,
     *,
     _resolve_entry_strategy: bool = True,
+    rebound_candidates: dict[str, list[dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     mode = (mode or "BALANCED").upper()
     out: list[dict[str, Any]] = []
@@ -611,6 +612,24 @@ def evaluate_rows(
                 row, out[-1], equity=equity, mode=mode,
                 profile_override=profile_override, regime=regime,
             )
+        if (rebound_candidates or {}).get(ticker) and out[-1]["action"] in {"WATCH", "REJECT"}:
+            from . import rebound_entry_policy
+            original = {key: out[-1].get(key) for key in ("action", "pm_score", "risk_reward", "cautions")}
+            reviews = []
+            # Prefer an independently eligible non-Day-2 source, never a union
+            # of signals or the most flattering merged target/stop.
+            choices = sorted(rebound_candidates[ticker], key=lambda c: (
+                c["packet"]["qualifying_strategies"][0] == "lottery_day2_continuation",
+                c["packet"]["qualifying_strategies"][0]))
+            for candidate in choices:
+                decision, reason = rebound_entry_policy.decision(candidate, equity=equity, mode=mode,
+                    profile_override=profile_override, regime=regime)
+                reviews.append({"strategy_id": candidate["packet"]["qualifying_strategies"][0], "reason": reason})
+                if decision is not None:
+                    decision["rebound_entry_policy"]["baseline_merged_pm"] = original
+                    out[-1] = decision
+                    break
+            out[-1]["rebound_entry_review"] = reviews
     # Lottery is the designated high-alpha sleeve. Once a Lottery row has
     # already cleared its own PM gates, give it priority within the account
     # deployment budget; this prevents generic higher scores from consuming
@@ -637,6 +656,8 @@ def evaluate_rows(
         sector = (row.get("sector") or "Unknown").title()
         sector_room = max(0.0, max_sector_deploy - sector_used.get(sector, 0.0))
         approved = min(desired, max(0.0, remaining_deploy), sector_room)
+        if row.get("rebound_entry_policy") and approved + 1e-8 < desired:
+            approved = 0.0  # Never round a constrained pilot allocation back up to $6.
         if approved <= 0:
             row["allocation_usd"] = 0.0
             row["shares"] = 0.0
@@ -1178,7 +1199,17 @@ async def latest_portfolio_plan(
         ruleset = {"ruleset_id": "pm-default-v1", "name": "PM Default v1", "active": True}
         profile_override = {}
     profile = _profile_for(active_mode, profile_override)
-    recommendations = evaluate_rows(rows, equity=equity_basis, mode=active_mode, profile_override=profile_override, regime=regime)
+    rebound_candidates = {}
+    rebound_policy_status = {"enabled": False}
+    if not equity:
+        try:
+            from . import rebound_entry_policy
+            rebound_candidates, rebound_policy_status = await asyncio.wait_for(
+                rebound_entry_policy.candidates(strategy_rows, cycle_id=str((scan or {}).get("cycle_id") or "")), timeout=3.0)
+        except Exception as exc:
+            rebound_policy_status = {"enabled": False, "reason": "entry_policy_unavailable", "error_type": type(exc).__name__}
+    recommendations = evaluate_rows(rows, equity=equity_basis, mode=active_mode, profile_override=profile_override, regime=regime,
+                                    rebound_candidates=rebound_candidates)
     equity_execution_context = _apply_equity_book_constraints(recommendations, equity_book) if not equity else {"applied": False, "reason": "manual_equity_override"}
     summary = _summary(recommendations, equity_basis, active_mode, equity_source, regime)
     summary["equity_execution_book"] = {
@@ -1189,6 +1220,8 @@ async def latest_portfolio_plan(
         "reason": equity_book.get("reason"),
     }
     summary["equity_execution_constraints"] = equity_execution_context
+    summary["rebound_entry_policy"] = {**rebound_policy_status,
+        "new_policy_approvals": sum(bool(r.get("rebound_entry_policy")) and r["action"] in {"STARTER", "ACCUMULATE"} for r in recommendations)}
     if persist_history and scan and scan.get("finished_at"):
         try:
             await db.portfolio_manager_history.update_one(

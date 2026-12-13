@@ -1,4 +1,4 @@
-"""Opt-in attribution for real PM-approved rebound orders, not an entry override."""
+"""Tracking for ordinary PM and explicitly authorized rebound-policy orders."""
 
 import hashlib
 from datetime import datetime, timezone
@@ -80,6 +80,9 @@ async def prepare(rows, recommendations, *, cycle_id, now=None):
                   "entry_policy": "EXISTING_PM_APPROVAL_REQUIRED", "allocation_policy": "EXISTING_PUBLIC_6_USD",
                   "entry_count_cap": None, "exit_policy": "EXISTING_RATCHET_UNCHANGED",
                   "session_policy": "EXISTING_BROKER_VALID_LIMIT_ORDERS_ALL_ELIGIBLE_SESSIONS"}
+        if row and row.get("rebound_entry_policy"):
+            packet["entry_policy"] = row["rebound_entry_policy"]["version"]
+            packet["original_pm_action"] = (row["rebound_entry_policy"].get("baseline_merged_pm") or {}).get("action")
         key = hashlib.sha256(f"{PILOT_ID}|{cycle_id}|{ticker}".encode()).hexdigest()[:32]
         await db.rebound_live_opportunities.update_one({"_id": key}, {"$setOnInsert": {
             **packet, "ticker": ticker, "status": "SIGNAL_RECORDED",
@@ -138,7 +141,7 @@ def verified_outcome(trade):
     record = _public_learning_record(trade)
     if not record["outcome_verified"] or record["status"] != "CLOSED" or trade.get("accounting_verified") is not True or number(trade.get("realized_pnl")) is None or number(trade.get("realized_pl_pct")) is None:
         record.update(realized_pnl=None, realized_pct=None, outcome_verified=False)
-    return {**record, "pilot": trade.get("rebound_pilot"),
+    return {**record, "pilot": trade.get("rebound_pilot"), "rebound_entry_policy": trade.get("rebound_entry_policy"),
             "entry_session": trade.get("entry_session"), "entry_order_shape": trade.get("entry_order_shape")}
 
 
@@ -159,6 +162,8 @@ async def latest():
                                "realized_pnl": sum(t["realized_pnl"] for t in closed) if closed else None}
     return {"config": config, "active_now": active(config, datetime.now(timezone.utc)),
             "opportunities": opportunities[:2000], "trade_outcomes": outcomes,
+            "new_entry_policy_trade_records": sum(bool(t.get("rebound_entry_policy")) for t in outcomes),
+            "ordinary_pm_trade_records": sum(not t.get("rebound_entry_policy") for t in outcomes),
             "by_order_session": by_session,
             "verified_closed_count": len(verified),
             "verified_realized_pnl": sum(t["realized_pnl"] for t in verified) if verified else None,
