@@ -18,7 +18,9 @@ def diagnose(row, *, received_at=None):
     state = "EXECUTABLE" if fresh and quote else "PROVIDER_STALE_BID_ASK" if age is not None and not fresh else "PROVIDER_TIMESTAMP_UNVERIFIABLE" if age is None else "INVALID_OR_WIDE_MARKET"
     if outcome and outcome != "SUCCESS": state = "PROVIDER_REPORTED_FAILURE"
     return {"fresh": bool(fresh and quote), "source": "public", "price": (quote or {}).get("limit_price"),
-            "bid": bid or None, "ask": ask or None, "spread_bps": (ask-bid)/mid*10000 if mid else None,
+            "bid": bid if math.isfinite(bid) and bid > 0 else None,
+            "ask": ask if math.isfinite(ask) and ask > 0 else None,
+            "spread_bps": (ask-bid)/mid*10000 if mid else None,
             "quote_time": provider_time, "age_seconds": age, "quote_reason": reason,
             "provider_data_state": state, "monitor_window_open": public_monitor_window_open(),
             "response_received_at": received_at, "receipt_time_used_for_execution": False}
@@ -27,9 +29,9 @@ def diagnose(row, *, received_at=None):
 async def fetch(client, symbols, *, attempts=None):
     from . import public_execution as execution
 
-    tickers = sorted({str(s).upper().strip() for s in symbols if str(s).strip()})
+    tickers = sorted({str(s).upper().strip() for s in symbols if s and str(s).strip()})
     limit = attempts if attempts is not None else execution._num(os.getenv("EXECUTION_FRESHNESS_ATTEMPTS"), 2)
-    limit = max(1, min(3, int(limit)))
+    limit = max(1, min(3, int(limit))) if math.isfinite(limit) else 2
     delay = max(0.0, min(5.0, execution._num(os.getenv("EXECUTION_FRESHNESS_RETRY_SECONDS"), .25)))
     timeout = max(1.0, min(20.0, execution._num(os.getenv("PUBLIC_EXECUTION_QUOTE_TIMEOUT_SECONDS"), 10)))
     raw, diagnostics, errors, pending = {}, {}, [], set(tickers)
@@ -37,17 +39,24 @@ async def fetch(client, symbols, *, attempts=None):
     for attempt in range(1, limit+1):
         if not pending: break
         used = attempt
+        request_error = None
         try:
             payload = await asyncio.wait_for(client.quotes(sorted(pending)), timeout=timeout)
-            by_symbol = {execution._symbol(row): row for row in execution._quotes(payload)}
+            by_symbol = {execution._symbol(row): row for row in execution._quotes(payload) if isinstance(row, dict)}
         except Exception as exc:
-            errors.append("public_quote_refresh:"+type(exc).__name__)
+            request_error = "public_quote_refresh:"+type(exc).__name__
+            errors.append(request_error)
             by_symbol = {}
         received = datetime.now(timezone.utc).isoformat()
         for ticker in sorted(pending):
             row = by_symbol.get(ticker) or {}
             raw[ticker] = row
             diagnostics[ticker] = {"ticker": ticker, "attempt": attempt, **diagnose(row, received_at=received)}
+            if not row:
+                diagnostics[ticker].update(
+                    provider_data_state="PROVIDER_REQUEST_FAILED" if request_error else "PROVIDER_QUOTE_MISSING",
+                    quote_reason=request_error or "public_quote_missing_for_symbol",
+                )
             if diagnostics[ticker]["fresh"]: pending.discard(ticker)
         if pending and attempt < limit and delay: await asyncio.sleep(delay)
     return {"quotes": [raw[t] for t in tickers if raw.get(t)], "rows": [diagnostics[t] for t in tickers],

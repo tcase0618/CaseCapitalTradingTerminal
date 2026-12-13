@@ -821,8 +821,10 @@ def _execution_quote_timestamp(row: dict[str, Any]) -> Any:
         try:
             bid_dt = datetime.fromisoformat(str(bid_time).replace("Z", "+00:00"))
             ask_dt = datetime.fromisoformat(str(ask_time).replace("Z", "+00:00"))
-            bid_dt = bid_dt if bid_dt.tzinfo else bid_dt.replace(tzinfo=timezone.utc)
-            ask_dt = ask_dt if ask_dt.tzinfo else ask_dt.replace(tzinfo=timezone.utc)
+            if bid_dt.tzinfo is None or ask_dt.tzinfo is None:
+                return None
+            if safety.quote_age_seconds(max(bid_dt, ask_dt)) is None:
+                return None
             return bid_time if bid_dt <= ask_dt else ask_time
         except (TypeError, ValueError):
             return None
@@ -1547,8 +1549,10 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
             # Quote and preflight calls can take long enough for a fast name
             # to move. Re-read the Public quote immediately before claiming
             # the order; do not silently submit against the earlier price.
+            final_diagnostic = None
             try:
                 final_refresh = await public_quote_refresh.fetch(client, [ticker])
+                final_diagnostic = next(iter(final_refresh["rows"]), None)
                 final_rows = final_refresh["quotes"]
                 final_row = next((item for item in final_rows if _symbol(item) == ticker), {})
                 final_quote, final_quote_reason = _execution_quote(final_row, side="BUY")
@@ -1557,7 +1561,7 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
             except Exception:
                 final_price, final_fresh, final_age, final_quote, final_quote_reason = 0.0, False, None, None, "public_final_quote_unavailable"
             if not final_fresh or final_price <= 0 or not final_quote:
-                rejected.append({"ticker": ticker, "reason": final_quote_reason or "public_final_quote_stale_or_unverifiable", "age_seconds": final_age})
+                rejected.append({"ticker": ticker, "reason": final_quote_reason or "public_final_quote_stale_or_unverifiable", "age_seconds": final_age, "quote_diagnostic": final_diagnostic})
                 continue
             if price > 0 and abs(final_price - price) / price > 0.01:
                 rejected.append({"ticker": ticker, "reason": "public_quote_changed_before_submit", "initial_price": price, "final_price": final_price})

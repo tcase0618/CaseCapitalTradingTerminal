@@ -29,6 +29,15 @@ def test_side_timestamps_override_an_incorrect_derived_fresh_timestamp():
     assert refresh.diagnose(quote)["fresh"] is False
 
 
+@pytest.mark.parametrize("side", ["bidTimestamp", "askTimestamp"])
+@pytest.mark.parametrize("invalid", ["future", "no_timezone"])
+def test_other_side_cannot_hide_an_unverifiable_timestamp(side, invalid):
+    stamp = datetime.now(timezone.utc)
+    quote = row(**{side: ((stamp + timedelta(minutes=2)) if invalid == "future" else stamp.replace(tzinfo=None)).isoformat()})
+    assert execution._execution_quote_timestamp(quote) is None
+    assert not refresh.diagnose(quote)["fresh"]
+
+
 def test_missing_side_timestamp_cannot_use_generic_fresh_time():
     quote = row(quoteTime=datetime.now(timezone.utc).isoformat())
     quote.pop("askTimestamp")
@@ -85,6 +94,23 @@ async def test_provider_errors_are_controlled_not_an_uncaught_cycle_crash(monkey
     client = SimpleNamespace(quotes=AsyncMock(side_effect=TimeoutError("not logged")))
     result = await refresh.fetch(client, ["ABC"], attempts=1)
     assert result["fresh"] == 0 and result["errors"] == ["public_quote_refresh:TimeoutError"]
+    assert result["rows"][0]["provider_data_state"] == "PROVIDER_REQUEST_FAILED"
+
+
+@pytest.mark.asyncio
+async def test_missing_symbol_is_distinct_from_stale_and_nonfinite_config_is_bounded(monkeypatch):
+    monkeypatch.setenv("EXECUTION_FRESHNESS_ATTEMPTS", "nan")
+    monkeypatch.setenv("EXECUTION_FRESHNESS_RETRY_SECONDS", "0")
+    client = SimpleNamespace(quotes=AsyncMock(return_value={"quotes": [None, row("OTHER")]}))
+    result = await refresh.fetch(client, ["ABC", None])
+    assert result["attempts"] == 2 and result["quotes"] == [] and result["errors"] == []
+    assert len(result["rows"]) == 1
+    assert result["rows"][0]["provider_data_state"] == "PROVIDER_QUOTE_MISSING"
+
+
+def test_nonfinite_sides_do_not_leak_into_diagnostics():
+    result = refresh.diagnose({**row(), "ask": "Infinity", "bid": "NaN"})
+    assert result["bid"] is None and result["ask"] is None and not result["fresh"]
 
 
 @pytest.mark.asyncio
