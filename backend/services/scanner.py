@@ -181,10 +181,12 @@ async def run_scan(
 
     async def timed(label: str, awaitable):
         t0 = time.monotonic()
+        logger.info("Core stage started trigger=%s stage=%s", triggered_by, label)
         try:
             return await awaitable
         finally:
             stage_times[label] = round(time.monotonic() - t0, 3)
+            logger.info("Core stage exited trigger=%s stage=%s seconds=%s", triggered_by, label, stage_times[label])
 
     await log_activity(f"Scan started ({triggered_by})", "info")
 
@@ -527,12 +529,12 @@ async def run_scan(
         await timed("core_performance_ledger", pnl_tracker.record_scan_picks(scan_doc))
     except Exception as e:
         logger.warning("P&L recording failed: %s", e)
-    # Refresh combo stats with the latest live data so the Learning page
-    # reflects every scan immediately
-    try:
-        await timed("learning_display_refresh", learning_engine.refresh_combo_stats_live())
-    except Exception as e:
-        logger.warning("Live combo stats refresh failed: %s", e)
+    # A coordinated scan must not wait for historical display analytics.
+    if run_sidecars:
+        try:
+            await timed("learning_display_refresh", learning_engine.refresh_combo_stats_live())
+        except Exception as e:
+            logger.warning("Live combo stats refresh failed: %s", e)
     # A standalone Core scan owns these sidecars.  The coordinated terminal
     # cycle runs its own named family stages, so launching them here would
     # duplicate provider work and create competing persisted snapshots.
