@@ -1020,7 +1020,16 @@ def start_scheduler():
             return
         from . import spread_watch
         try:
-            await asyncio.wait_for(spread_watch.check(), timeout=8)
+            now = datetime.now(timezone.utc)
+            # A watch retry must not take the scan lock just before a scheduled
+            # scan. Quote observations continue even in the reserved window.
+            scan_ids = {tag for tag, _, _ in STOCK_SCAN_CADENCE_ET}
+            scan_soon = any(
+                job.id in scan_ids and job.next_run_time
+                and 0 <= (job.next_run_time - now).total_seconds() < 120
+                for job in _scheduler.get_jobs()
+            )
+            await spread_watch.check(now=now, allow_submission=not scan_soon)
         except Exception as exc:
             logger.warning("Public spread watch skipped this minute: %s", type(exc).__name__)
 

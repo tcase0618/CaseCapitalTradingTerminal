@@ -1441,8 +1441,10 @@ async def protection_coverage() -> dict[str, Any]:
     }
 
 
-async def _submit_pm_entry(client, *, ticker, price, amount, buying_power, order_shape, client_id):
+async def _submit_pm_entry(client, *, ticker, price, amount, buying_power, order_shape, client_id, deadline=None):
     async def submit(shape, **extra):
+        if deadline is not None:
+            extra["placement_deadline"] = deadline
         return await client.submit_equity_order(
             symbol=ticker, side="BUY", amount=shape.get("amount"), quantity=shape.get("quantity"),
             limit_price=price, session=str(shape["session"]), client_order_id=client_id, **extra,
@@ -1473,7 +1475,8 @@ async def _submit_pm_entry(client, *, ticker, price, amount, buying_power, order
     return await submit(replacement, preflight_spend_cap=budget), replacement
 
 
-async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | None = None) -> dict[str, Any]:
+async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | None = None,
+                            watch_entry: dict[str, Any] | None = None) -> dict[str, Any]:
     """Submit only PM-approved equity rows, with Public preflight first."""
     if not enabled():
         return {"skipped": True, "reason": "public_live_equity_disabled", "executed": [], "rejected": []}
@@ -1519,6 +1522,12 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
             return {"skipped": False, "reason": "public_halt_feed_unavailable", "executed": [], "rejected": [{"ticker": "", "reason": "public_halt_feed_unavailable"}], "rejection_reason_counts": {"public_halt_feed_unavailable": 1}}
         active_halts = {str(item.get("symbol") or "").upper() for item in halt_payload.get("halts") or [] if item.get("active")}
         held = {_symbol(row) for row in _positions(portfolio)}
+        pending_buys = {
+            _symbol(row) for row in portfolio.get("orders") or []
+            if str(row.get("orderSide") or row.get("side") or "").upper() == "BUY"
+            and str(row.get("status") or row.get("orderStatus") or "").upper()
+            not in {"FILLED", "CANCELED", "CANCELLED", "REJECTED", "EXPIRED", "REPLACED"}
+        }
         from . import public_quote_refresh
         quote_refresh = await public_quote_refresh.fetch(client, [_symbol(row) for row in approved], recover_spread=True)
         quote_rows = quote_refresh["quotes"]
@@ -1576,6 +1585,9 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
             if ticker in held:
                 rejected.append({"ticker": ticker, "reason": "public_position_exists"})
                 continue
+            if ticker in pending_buys:
+                rejected.append({"ticker": ticker, "reason": "public_working_buy_exists"})
+                continue
             if amount > buying_power:
                 rejected.append({"ticker": ticker, "reason": "public_buying_power_insufficient", "required_usd": amount, "available_usd": buying_power})
                 continue
@@ -1600,6 +1612,12 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
                 rejected.append({"ticker": ticker, "reason": "public_quote_changed_before_submit", "initial_price": price, "final_price": final_price})
                 continue
             price = final_price
+            deadline = None
+            if watch_entry is not None:
+                deadline = watch_entry["deadline"]
+                if datetime.now(timezone.utc) >= deadline or not price <= watch_entry["ceiling"]:
+                    rejected.append({"ticker": ticker, "reason": "public_spread_watch_expired_or_above_ceiling"})
+                    continue
             if not (0 < stop_price < price):
                 rejected.append({"ticker": ticker, "reason": "public_final_stop_not_below_limit", "limit_price": price, "stop_price": stop_price})
                 continue
@@ -1634,7 +1652,7 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
             try:
                 result, order_shape = await _submit_pm_entry(
                     client, ticker=ticker, price=price, amount=amount, buying_power=buying_power,
-                    order_shape=order_shape, client_id=client_id,
+                    order_shape=order_shape, client_id=client_id, deadline=deadline,
                 )
             except Exception as exc:
                 amount_restricted = (
@@ -1696,6 +1714,7 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
                 "equity_sizing_policy": row.get("sizing_policy"),
                 "entry_session": str(order_shape["session"]),
                 "entry_order_shape": dict(order_shape),
+                "entry_trigger": "spread_watch" if watch_entry is not None else "full_scan",
                 "entry_decision": entry_decision,
                 "execution_target_mode": "RATCHET_ONLY_PROXY_TARGET" if proxy_target else "STRUCTURAL_TARGET",
                 "cycle_id": cycle_id, "status": "OPEN", "fill_status": "PENDING", "qty_remaining": 0.0,

@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -70,3 +70,15 @@ def test_lottery_dislocated_prior_high_cannot_inflate_target():
     assert strategy_screeners._thesis_target(source, "LOTTERY", "RED_GREEN", .3998) == (0, "prior_high_basis_requires_review")
     assert strategy_screeners._thesis_target({**source, "resistance": .55}, "LOTTERY", "RED_GREEN", .3998) == (.55, "source_resistance")
     assert strategy_screeners._thesis_target({**source, "prior_high": .82}, "LOTTERY", "RED_GREEN", .3998) == (.82, "source_prior_high")
+
+
+@pytest.mark.asyncio
+async def test_expired_watch_cannot_place_after_successful_preflight(monkeypatch):
+    client = public_api.PublicAPIClient(use_sdk=False)
+    order = AsyncMock()
+    monkeypatch.setattr(client, "preflight_single_leg", AsyncMock(return_value={"orderValue": "6"}))
+    monkeypatch.setattr(client, "place_order", order)
+    with pytest.raises(public_api.PublicAPIError, match="expired before placement"):
+        await client.submit_equity_order(symbol="TEST", side="BUY", amount=6, limit_price=1.12,
+                                         placement_deadline=datetime.now(timezone.utc) - timedelta(seconds=1))
+    order.assert_not_awaited()

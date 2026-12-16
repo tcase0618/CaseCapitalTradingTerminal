@@ -774,6 +774,7 @@ class PublicAPIClient:
         stop_loss: float | None = None,
         stop_loss_limit: float | None = None,
         preflight_spend_cap: float | None = None,
+        placement_deadline: datetime | None = None,
     ) -> dict[str, Any]:
         """Preflight, then submit one Public equity order.
 
@@ -823,6 +824,8 @@ class PublicAPIClient:
                 raise PublicAPIError("Public whole-share preflight returned no verifiable cash requirement") from exc
             if not all(value.is_finite() and 0 < value <= cap for value in required):
                 raise PublicAPIError("Public whole-share preflight exceeds the approved cash limit")
+        if placement_deadline is not None and datetime.now(timezone.utc) >= placement_deadline:
+            raise PublicAPIError("Public queued equity entry expired before placement")
         placed = await self.place_order(payload, account_id=account_id)
         return {"preflight": preflight, "order": placed, "payload": payload}
 

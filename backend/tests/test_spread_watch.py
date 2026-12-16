@@ -70,3 +70,39 @@ async def test_worker_bounded_recheck_and_expiry_never_submits(state, monkeypatc
     await watch.check(now=NOW + timedelta(minutes=16))
     assert fetch.await_count == 1
     client.submit_equity_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["current", "newer", "partial", "scan_busy", "observe_only", "intent_exists"])
+async def test_live_worker_only_dispatches_under_current_approval(state, monkeypatch, scenario):
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(watch, "_live_enabled", lambda: True)
+    await watch.capture(cycle_id="live-cycle", pm_rows=[pm("YES")], now=now,
+                        equity_execution={"rejected": [blocked("YES")]})
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    monkeypatch.setattr(watch.public_api, "PublicAPIClient", lambda **_: client)
+    monkeypatch.setattr(watch.public_quote_refresh, "fetch", AsyncMock(return_value={
+        "checked_at": now.isoformat(), "rows": [{"ticker": "YES", "fresh": True, "price": 9.90, "ask": 9.99}],
+    }))
+    get_db = watch.get_db
+    latest = {"cycle_id": "later" if scenario == "newer" else "live-cycle",
+              "full_cycle_finished_at": None if scenario == "partial" else now.isoformat(),
+              "pm_payload": {"recommendations": [pm("YES")]}}
+    monkeypatch.setattr(watch, "get_db", lambda: SimpleNamespace(
+        bot_state=get_db().bot_state, scan_results=SimpleNamespace(find_one=AsyncMock(return_value=latest))))
+    lease = SimpleNamespace(healthy=AsyncMock(return_value=True), release=AsyncMock())
+    monkeypatch.setattr(watch.advisory_locks, "try_acquire", AsyncMock(return_value=None if scenario == "scan_busy" else lease))
+    monkeypatch.setattr(watch.execution_safety, "claim_execution_intent",
+                        AsyncMock(return_value={"ok": scenario != "intent_exists"}))
+    execute = AsyncMock(return_value={"executed": [{"ticker": "YES", "order_id": "mock"}]})
+    monkeypatch.setattr(watch.public_execution, "execute_pm_equity", execute)
+    await watch.check(now=now, allow_submission=scenario != "observe_only")
+    if scenario == "current":
+        execute.assert_awaited_once_with([pm("YES")], cycle_id="live-cycle",
+                                         watch_entry={"deadline": now + watch.WINDOW, "ceiling": 10.0})
+        assert state[watch.RESULT_KEY]["rows"][0]["status"] == "SUBMITTED"
+        await watch.check(now=now + timedelta(seconds=30))
+        assert execute.await_count == 1
+    else:
+        execute.assert_not_awaited()
