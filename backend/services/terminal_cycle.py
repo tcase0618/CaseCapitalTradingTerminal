@@ -7,6 +7,7 @@ Telegram from the same cycle so scheduled runs do not lag manual Launch Control.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 from datetime import datetime, timezone
@@ -15,6 +16,7 @@ from typing import Any
 from .db import get_db, log_activity
 
 _FULL_SCAN_LOCK = asyncio.Lock()
+logger = logging.getLogger(__name__)
 
 _STALE_PUBLIC_ENTRY_REASONS = {
     "public_execution_quote_stale_or_unverifiable",
@@ -171,10 +173,12 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
 
     async def timed(label: str, awaitable) -> Any:
         t0 = time.monotonic()
+        logger.info("Full scan stage started trigger=%s stage=%s", triggered_by, label)
         try:
             return await awaitable
         finally:
             stage_times[label] = round(time.monotonic() - t0, 2)
+            logger.info("Full scan stage exited trigger=%s stage=%s seconds=%s", triggered_by, label, stage_times[label])
 
     await log_activity(f"Full terminal scan started ({triggered_by})", "info")
     from . import accountant_research, candidate_ledger, lottery, options_desk, pharma, pm_brain, portfolio_manager, scanner, strategy_contracts, strategy_screeners

@@ -480,6 +480,14 @@ class PostgresCollection:
         skipped = 0
         if limit == 0:
             return [], True
+        window = skip + limit if sort and limit is not None and limit > 0 else None
+
+        def trim_sorted():
+            for key, direction in reversed(sort or []):
+                documents.sort(key=lambda row: (_path_get(row, key) is None, _path_get(row, key)), reverse=direction < 0)
+            if window is not None:
+                del documents[window:]
+
         stream = self._iter_read(query)
         try:
             async for payload in stream:
@@ -487,10 +495,15 @@ class PostgresCollection:
                     skipped += 1
                     continue
                 documents.append(payload)
+                if window is not None and len(documents) >= window + READ_BATCH_SIZE:
+                    trim_sorted()
                 if not sort and limit is not None and len(documents) >= limit:
                     break
         finally:
             await stream.aclose()
+        if window is not None:
+            trim_sorted()
+            return documents[skip:], True
         # Unsorted fallback windows were applied after the final matcher.
         return documents, not bool(sort)
 

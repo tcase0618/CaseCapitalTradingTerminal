@@ -194,6 +194,22 @@ async def test_fallback_window_applies_after_matching_without_loading_collection
 
 
 @pytest.mark.asyncio
+async def test_sorted_fallback_window_matches_full_sort_with_stable_ties(monkeypatch):
+    collection = postgres_store.PostgresCollection("test")
+    rows = [{"rank": i % 13, "id": i} for i in range(2000)]
+
+    async def stream(query):
+        for row in rows:
+            yield row
+
+    monkeypatch.setattr(postgres_store, "_pool", object())
+    monkeypatch.setattr(postgres_store, "init_schema", _schema_ready)
+    monkeypatch.setattr(collection, "_iter_read", stream)
+    result = await collection.find({}).sort("rank", -1).skip(3).to_list(5)
+    assert result == sorted(rows, key=lambda row: row["rank"], reverse=True)[3:8]
+
+
+@pytest.mark.asyncio
 async def test_aggregate_pushes_leading_match_before_materialization():
     class Collection:
         async def _read(self, query):

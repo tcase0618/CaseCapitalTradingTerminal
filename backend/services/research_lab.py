@@ -195,8 +195,22 @@ def _experiment_score(samples: int, matured: int, win_rate: float | None, avg_re
 async def dashboard(limit_scans: int = 160) -> dict[str, Any]:
     db = get_db()
     qlib = _qlib_status()
-    scans = await db.scan_results.find({}, {"_id": 0}).sort("finished_at", -1).allow_disk_use(True).to_list(max(20, min(limit_scans, 400)))
-    latest_scan = scans[0] if scans else {}
+    limit = max(20, min(limit_scans, 400))
+    projection = {"_id": 0, "finished_at": 1, "created_at": 1, "results": 1}
+    # Replay bounded pages from one time window, not hundreds of full payloads.
+    latest_scan = await db.scan_results.find_one({}, {"_id": 0, "finished_at": 1, "created_at": 1}, sort=[("finished_at", -1)]) or {}
+    cutoff = latest_scan.get("finished_at")
+    query = {"finished_at": {"$lte": cutoff}} if cutoff else {}
+    scan_count = 0
+
+    async def iter_scans():
+        for offset in range(0, limit, 8):
+            size = min(8, limit - offset)
+            page = await db.scan_results.find(query, projection).sort("finished_at", -1).skip(offset).to_list(size)
+            for scan in page:
+                yield scan
+            if len(page) < size:
+                return
 
     signal_stats: dict[str, dict[str, Any]] = defaultdict(_bucket)
     action_stats: dict[str, dict[str, Any]] = defaultdict(_bucket)
@@ -207,7 +221,9 @@ async def dashboard(limit_scans: int = 160) -> dict[str, Any]:
     pending = 0
     latest_candidates: list[dict[str, Any]] = []
 
-    for scan_i, scan in enumerate(scans):
+    async for scan in iter_scans():
+        scan_i = scan_count
+        scan_count += 1
         date = _date_key(scan)
         rows = scan.get("results") or []
         if not date or not rows:
@@ -289,7 +305,7 @@ async def dashboard(limit_scans: int = 160) -> dict[str, Any]:
         "mode": "read_only_research",
         "qlib": qlib,
         "source_map": {
-            "scan_results": len(scans),
+            "scan_results": scan_count,
             "latest_scan_at": latest_scan.get("finished_at") or latest_scan.get("created_at"),
             "lse": lse_health,
             "edgartools": edgar_health,
