@@ -14,6 +14,7 @@ import time
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable
 
 import httpx
@@ -50,6 +51,18 @@ def _request_interval_seconds() -> float:
 
 class PublicAPIError(RuntimeError):
     """Transport, authentication, or schema error from Public."""
+
+
+class PublicHTTPError(PublicAPIError):
+    def __init__(self, response: httpx.Response):
+        super().__init__(f"Public API HTTP {response.status_code}: {response.text[:240]}")
+        self.status_code = response.status_code
+        self.order_phase = None
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {}
+        self.code = payload.get("code") if isinstance(payload, dict) else None
 
 
 class PublicTradingBlocked(PermissionError):
@@ -388,7 +401,7 @@ class PublicAPIClient:
     @staticmethod
     def _decode(response: httpx.Response) -> dict[str, Any]:
         if response.status_code >= 400:
-            raise PublicAPIError(f"Public API HTTP {response.status_code}: {response.text[:240]}")
+            raise PublicHTTPError(response)
         # Public's successful DELETE responses may be intentionally empty.
         # Treat any successful empty body as an acknowledgement so callers can
         # confirm the resulting order state instead of failing JSON parsing.
@@ -760,6 +773,7 @@ class PublicAPIClient:
         take_profit: float | None = None,
         stop_loss: float | None = None,
         stop_loss_limit: float | None = None,
+        preflight_spend_cap: float | None = None,
     ) -> dict[str, Any]:
         """Preflight, then submit one Public equity order.
 
@@ -783,7 +797,11 @@ class PublicAPIClient:
             stop_loss=stop_loss,
             stop_loss_limit=stop_loss_limit,
         )
-        preflight = await self.preflight_single_leg(payload, account_id=account_id)
+        try:
+            preflight = await self.preflight_single_leg(payload, account_id=account_id)
+        except PublicHTTPError as exc:
+            exc.order_phase = "preflight"
+            raise
         # Public communicates validation failures through HTTP errors. A
         # successful preflight returns economics rather than a required verdict.
         outcome = str(
@@ -797,6 +815,14 @@ class PublicAPIClient:
         economic_fields = {"orderValue", "estimatedCost", "buyingPowerRequirement", "estimatedQuantity"}
         if not outcome and not any(preflight.get(key) is not None for key in economic_fields):
             raise PublicAPIError("Public preflight returned no recognized validation or cost fields")
+        if preflight_spend_cap is not None:
+            try:
+                required = [Decimal(str(preflight[key])) for key in ("estimatedCost", "buyingPowerRequirement")]
+                cap = Decimal(str(preflight_spend_cap))
+            except (KeyError, InvalidOperation, ValueError) as exc:
+                raise PublicAPIError("Public whole-share preflight returned no verifiable cash requirement") from exc
+            if not all(value.is_finite() and 0 < value <= cap for value in required):
+                raise PublicAPIError("Public whole-share preflight exceeds the approved cash limit")
         placed = await self.place_order(payload, account_id=account_id)
         return {"preflight": preflight, "order": placed, "payload": payload}
 

@@ -7,6 +7,7 @@ import os
 import asyncio
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -1440,6 +1441,38 @@ async def protection_coverage() -> dict[str, Any]:
     }
 
 
+async def _submit_pm_entry(client, *, ticker, price, amount, buying_power, order_shape, client_id):
+    async def submit(shape, **extra):
+        return await client.submit_equity_order(
+            symbol=ticker, side="BUY", amount=shape.get("amount"), quantity=shape.get("quantity"),
+            limit_price=price, session=str(shape["session"]), client_order_id=client_id, **extra,
+        )
+
+    try:
+        return await submit(order_shape), order_shape
+    except public_api.PublicHTTPError as exc:
+        if not (order_shape.get("amount") is not None and order_shape["session"] == "CORE"
+                and exc.order_phase == "preflight" and exc.status_code == 400 and str(exc.code) == "125"):
+            raise
+        budget = min(amount, buying_power)
+        quantity = min(10_000, int(Decimal(str(budget)) // Decimal(str(price))))
+        if quantity < 1:
+            raise
+
+    # The amount order never reached placement. Revalidate the original
+    # limit and session rather than chasing the book or carrying a stale bid.
+    from . import public_quote_refresh
+
+    refresh = await public_quote_refresh.fetch(client, [ticker], attempts=1)
+    quote_row = next((row for row in refresh["quotes"] if _symbol(row) == ticker), {})
+    quote, _ = _execution_quote(quote_row, side="BUY")
+    fresh, _ = safety.quote_is_fresh({"ts": _execution_quote_timestamp(quote_row)})
+    if not fresh or not quote or quote["limit_price"] != price or _public_session_now() != "CORE":
+        raise public_api.PublicAPIError("Public whole-share fallback requires the original fresh limit in CORE")
+    replacement = {"quantity": quantity, "session": "CORE", "fallback": "amount_not_supported"}
+    return await submit(replacement, preflight_spend_cap=budget), replacement
+
+
 async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | None = None) -> dict[str, Any]:
     """Submit only PM-approved equity rows, with Public preflight first."""
     if not enabled():
@@ -1487,7 +1520,7 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
         active_halts = {str(item.get("symbol") or "").upper() for item in halt_payload.get("halts") or [] if item.get("active")}
         held = {_symbol(row) for row in _positions(portfolio)}
         from . import public_quote_refresh
-        quote_refresh = await public_quote_refresh.fetch(client, [_symbol(row) for row in approved])
+        quote_refresh = await public_quote_refresh.fetch(client, [_symbol(row) for row in approved], recover_spread=True)
         quote_rows = quote_refresh["quotes"]
         quote_diagnostics = {item["ticker"]: item for item in quote_refresh["rows"]}
         quote_by_symbol = {_symbol(row): row for row in quote_rows}
@@ -1577,7 +1610,6 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
             if not order_shape:
                 rejected.append({"ticker": ticker, "reason": shape_reason, "allocation_usd": amount, "limit_price": price})
                 continue
-            protection_capability = _broker_protection_capability(order_shape, stop_price)
             if row.get("rebound_entry_policy"):
                 from . import rebound_entry_policy
                 try:
@@ -1600,19 +1632,23 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
                 rejected.append({"ticker": ticker, "reason": claim.get("reason") or "duplicate_execution_intent"})
                 continue
             try:
-                result = await client.submit_equity_order(
-                    symbol=ticker,
-                    side="BUY",
-                    amount=order_shape.get("amount"),
-                    quantity=order_shape.get("quantity"),
-                    limit_price=price,
-                    session=str(order_shape["session"]),
-                    client_order_id=client_id,
+                result, order_shape = await _submit_pm_entry(
+                    client, ticker=ticker, price=price, amount=amount, buying_power=buying_power,
+                    order_shape=order_shape, client_id=client_id,
                 )
             except Exception as exc:
-                await execution_safety.mark_execution_intent(client_id, "broker_rejected", {"error": str(exc)[:220]})
-                rejected.append({"ticker": ticker, "reason": "public_preflight_or_submission_failed", "detail": str(exc)[:220]})
+                amount_restricted = (
+                    order_shape.get("amount") is not None
+                    and isinstance(exc, public_api.PublicHTTPError)
+                    and exc.status_code == 400
+                    and str(exc.code) == "125"
+                )
+                reason = "public_symbol_disallows_amount_orders" if amount_restricted else "public_preflight_or_submission_failed"
+                detail = str(exc)[:220]
+                await execution_safety.mark_execution_intent(client_id, "broker_rejected", {"error": detail, "reason": reason})
+                rejected.append({"ticker": ticker, "reason": reason, "detail": detail})
                 continue
+            protection_capability = _broker_protection_capability(order_shape, stop_price)
             order = result.get("order") or {}
             order_id = order.get("orderId") or order.get("id")
             if not order_id:
@@ -1684,7 +1720,7 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
                 "strategy_attribution": attribution,
             }))
             await execution_safety.mark_execution_intent(client_id, "submitted", {"order_id": order_id, "broker": BROKER_BASE})
-            executed.append({"ticker": ticker, "allocation_usd": amount, "limit_price": price, "order_id": order_id, "quote_source": quote_source, "rebound_pilot": pilot_packet, "entry_session": str(order_shape["session"])})
+            executed.append({"ticker": ticker, "allocation_usd": amount, "limit_price": price, "order_id": order_id, "quote_source": quote_source, "rebound_pilot": pilot_packet, "entry_session": str(order_shape["session"]), "entry_order_shape": dict(order_shape)})
             held.add(ticker)
             buying_power -= amount
     await log_activity("Public equity execution completed", "info", {"executed": len(executed), "rejected": len(rejected)})

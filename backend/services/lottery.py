@@ -740,12 +740,28 @@ async def run_dedicated_lottery_scan(triggered_by: str = "operator") -> dict[str
     # candidates were scored and silently discarded later high-confluence names.
     universe_rows = await _attach_live_price_meta(list(by_ticker.values()))
     from . import discovery_evidence
+    # Evidence collection is bounded. Give its first slots to stronger
+    # candidates, rather than to whichever Finviz source was merged first.
+    universe_rows.sort(key=lambda row: (-_score_candidate(row, halted)["score"], row["ticker"]))
     await discovery_evidence.enrich(universe_rows, include_intraday=True)
     universe_rows = sorted(
         universe_rows,
         key=lambda row: (_score_candidate(row, halted)["score"], row.get("relative_volume") or 0),
         reverse=True,
     )[:220]
+    # Separate a short daily-only retry from the shared intraday budget.
+    # Prioritize otherwise eligible rows with no completed-session evidence.
+    unfinished = []
+    for row in universe_rows:
+        if (row.get("discovery_evidence") or {}).get("status") != "COLLECTION_BUDGET_EXHAUSTED":
+            continue
+        scored = _score_candidate(row, halted)
+        groups = lottery_signal_groups(scored)
+        if len(groups) >= 2:
+            needs_structure = lottery_strategy_fits(scored, groups) == ["SIGNAL_CONFLUENCE"]
+            unfinished.append((not needs_structure, row))
+    unfinished.sort(key=lambda item: item[0])
+    await discovery_evidence.enrich([row for _, row in unfinished], budget_seconds=8)
     candidates = []
     for row in universe_rows:
         candidates.append(await _enrich_candidate(row, halted))

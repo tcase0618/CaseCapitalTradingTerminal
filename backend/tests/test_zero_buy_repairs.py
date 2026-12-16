@@ -126,6 +126,31 @@ class Collection:
         return SimpleNamespace(matched_count=0)
 
 
+@pytest.mark.asyncio
+async def test_daily_cache_is_attached_even_when_intraday_has_no_time(monkeypatch):
+    from services import db
+
+    sessions, payload = history()
+    cached = {"_id": "discovery_daily:GOOD", **evidence.daily_evidence(payload, NOW, sessions)}
+    monkeypatch.setattr(db, "get_db", lambda: SimpleNamespace(bot_state=Collection([cached])))
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        bars = AsyncMock(side_effect=AssertionError("daily cache should avoid a network request"))
+        intraday_bars = AsyncMock(side_effect=TimeoutError)
+
+    monkeypatch.setattr(public_api, "PublicAPIClient", Client)
+    rows = [{"ticker": "GOOD", "price": 10}, {"ticker": "MISSING", "price": 10}]
+    await evidence.enrich(rows, now=NOW, include_intraday=True, budget_seconds=0)
+    assert rows[0]["discovery_evidence"]["status"] == "VERIFIED"
+    assert rows[0]["prior_high"] == 12
+    assert rows[1]["discovery_evidence"]["status"] != "VERIFIED"
+
+
 def row(ticker="GOOD", **extra):
     return {
         "ticker": ticker,

@@ -192,22 +192,44 @@ async def enrich(rows, *, include_intraday=False, now=None, budget_seconds=20):
         if symbol:
             grouped.setdefault(symbol, []).append(row)
 
+    def attach_daily(group, packet):
+        for row in group:
+            row["discovery_evidence"] = packet
+            if packet.get("status") == "VERIFIED":
+                row["prior_runner_events"] = packet["prior_runner_events"]
+                price = number(row.get("price"))
+                if not row.get("prior_high") and price and packet["prior_high"] > price:
+                    row["prior_high"] = packet["prior_high"]
+                    row["structure_target_source"] = packet["source"]
+
+    # Attach cached daily evidence before scheduling per-symbol requests:
+    # otherwise an intraday request can keep a cache hit waiting behind it.
+    keys = {f"discovery_daily:{symbol}": symbol for symbol in grouped}
+    cached = {}
+    try:
+        docs = await asyncio.wait_for(
+            db.bot_state.find({"_id": {"$in": list(keys)}, "status": "VERIFIED", "version": VERSION,
+                               "asof_session": prior}).to_list(len(keys)), timeout=2,
+        ) if keys else []
+    except Exception:
+        docs = []
+    for packet in docs:
+        symbol = keys.get(packet.get("_id"))
+        if not symbol or not {"prior5_return_pct", "prior_high", "prior_runner_events"} <= packet.keys():
+            continue
+        cached[symbol] = {k: v for k, v in packet.items() if k != "_id"}
+        attach_daily(grouped[symbol], cached[symbol])
+
     async def one(symbol, group, client):
         async with sem:
             try:
-                key = f"discovery_daily:{symbol}"
-                packet = await db.bot_state.find_one({"_id": key}, {"_id": 0}) or {}
-                if (
-                    packet.get("status") != "VERIFIED"
-                    or packet.get("version") != VERSION
-                    or packet.get("asof_session") != prior
-                    or "prior5_return_pct" not in packet
-                ):
+                if symbol not in cached:
                     packet = daily_evidence(
                         await asyncio.wait_for(client.bars(symbol, days=90), timeout=5),
                         now,
                         sessions,
                     )
+                    attach_daily(group, packet)
                     if packet.get("status") == "VERIFIED":
                         # One rolling packet per symbol avoids unbounded cache growth.
                         await db.bot_state.update_one(
@@ -215,17 +237,6 @@ async def enrich(rows, *, include_intraday=False, now=None, budget_seconds=20):
                             {"$set": packet},
                             upsert=True,
                         )
-                for row in group:
-                    row["discovery_evidence"] = packet
-                    if packet.get("status") == "VERIFIED":
-                        row["prior_runner_events"] = packet["prior_runner_events"]
-                        if (
-                            not row.get("prior_high")
-                            and number(row.get("price"))
-                            and packet["prior_high"] > float(row["price"])
-                        ):
-                            row["prior_high"] = packet["prior_high"]
-                            row["structure_target_source"] = packet["source"]
                 if include_intraday:
                     raw = await asyncio.wait_for(
                         client.intraday_bars(symbol, trading_session="REGULAR_HOURS"),
@@ -268,11 +279,14 @@ async def enrich(rows, *, include_intraday=False, now=None, budget_seconds=20):
                         },
                     )
 
+    work = [(symbol, group) for symbol, group in grouped.items() if include_intraday or symbol not in cached]
     try:
+        if not work:
+            return rows
         async with public_api.PublicAPIClient() as client:
             tasks = [
                 asyncio.create_task(one(symbol, group, client))
-                for symbol, group in grouped.items()
+                for symbol, group in work
             ]
             if tasks:
                 _, pending = await asyncio.wait(tasks, timeout=budget_seconds)

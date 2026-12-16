@@ -182,6 +182,15 @@ def test_public_accepts_successful_empty_broker_response():
     assert public_api.PublicAPIClient._decode(httpx.Response(204)) == {}
 
 
+def test_public_error_preserves_structured_broker_code():
+    import httpx
+
+    with pytest.raises(public_api.PublicHTTPError) as exc:
+        public_api.PublicAPIClient._decode(httpx.Response(400, json={"code": 125, "message": "Amount orders are not allowed for symbol CWD."}))
+    assert exc.value.status_code == 400
+    assert exc.value.code == 125
+
+
 @pytest.mark.asyncio
 async def test_public_order_mutations_fail_closed_in_research_mode():
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(500))) as http:

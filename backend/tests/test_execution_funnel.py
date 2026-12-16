@@ -37,3 +37,22 @@ def test_order_submission_is_distinct_from_pm_approval_and_nonapproval():
     )
     states = {row["ticker"]: row["terminal_state"] for row in payload["events"]}
     assert states == {"BUY": "ORDER_SUBMITTED", "WATCH": "PM_NOT_APPROVED"}
+
+
+def test_strategy_counts_keep_discovery_separate_from_selected_order():
+    sid = "lottery_signal_confluence"
+    result = execution_funnel.build_cycle(
+        cycle_id="cycle-4", pm_recommendations=[_pm("ABC", source_scan=sid)],
+        discovery_rows=[
+            {"ticker": "ABC"}, {"ticker": "ABC"},
+            {"ticker": "ABC", "source_scan": sid, "pm_routable": True},
+            {"ticker": "XYZ", "source_scan": sid, "pm_routable": False},
+        ],
+        equity_execution={"rejected": [{"ticker": "ABC", "reason": "public_symbol_disallows_amount_orders"}]},
+        options_payload={}, options_execution={},
+    )
+    counts = result["summary"]["by_strategy"]
+    assert counts["core"]["discovered"] == 1
+    assert counts["core"]["pm_approved"] == 0
+    assert counts[sid] == {"discovered": 2, "routable": 1, "pm_decisions": 1, "pm_approved": 1,
+                           "submitted": 0, "blockers": {"public_symbol_disallows_amount_orders": 1}}

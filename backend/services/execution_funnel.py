@@ -7,7 +7,7 @@ per PM recommendation. It deliberately does not alter routing or execution.
 from __future__ import annotations
 
 import hashlib
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from typing import Any
 
@@ -71,6 +71,7 @@ def build_cycle(
     options_payload: dict[str, Any] | None,
     options_execution: dict[str, Any] | None,
     observed_at: str | None = None,
+    discovery_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Create a terminal state for every PM decision in a frozen cycle."""
     equity_execution = equity_execution or {}
@@ -81,6 +82,17 @@ def build_cycle(
     option_skipped = _first_by_ticker(options_execution.get("skipped"))
     tickets = _options_ticket_by_ticker(options_payload)
     events: list[dict[str, Any]] = []
+    discovered: dict[str, set[str]] = defaultdict(set)
+    routable: dict[str, set[str]] = defaultdict(set)
+    for row in discovery_rows or []:
+        ticker = _ticker(row)
+        if not ticker:
+            continue
+        scanner = row.get("strategy_scanner") or {}
+        sid = str(scanner.get("screener_id") or _strategy_id(row)).strip().lower()
+        discovered[sid].add(ticker)
+        if row.get("pm_routable", sid == "core") and not row.get("read_only"):
+            routable[sid].add(ticker)
 
     for row in pm_recommendations or []:
         ticker = _ticker(row)
@@ -159,6 +171,20 @@ def build_cycle(
 
     state_counts = Counter(str(event["terminal_state"]) for event in events)
     reason_counts = Counter(str(event["terminal_reason"]) for event in events if event.get("terminal_reason"))
+    by_strategy = {sid: {"discovered": len(symbols), "routable": len(routable[sid]),
+                         "pm_decisions": 0, "pm_approved": 0, "submitted": 0, "blockers": {}}
+                   for sid, symbols in sorted(discovered.items())}
+    for event in events:
+        stats = by_strategy.setdefault(event["strategy_id"], {
+            "discovered": None, "routable": None, "pm_decisions": 0, "pm_approved": 0, "submitted": 0, "blockers": {},
+        })
+        stats["pm_decisions"] += 1
+        if event["pm_action"] in _APPROVED:
+            stats["pm_approved"] += 1
+            stats["submitted"] += event["broker_state"] == "SUBMITTED"
+            if event["terminal_reason"]:
+                reason = event["terminal_reason"]
+                stats["blockers"][reason] = stats["blockers"].get(reason, 0) + 1
     return {
         "version": FUNNEL_VERSION,
         "cycle_id": cycle_id,
@@ -168,6 +194,7 @@ def build_cycle(
             "pm_approved": sum(1 for event in events if event["pm_action"] in _APPROVED),
             "state_counts": dict(state_counts),
             "reason_counts": dict(reason_counts),
+            "by_strategy": by_strategy,
         },
         "events": events,
     }

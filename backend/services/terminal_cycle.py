@@ -154,6 +154,7 @@ async def _persist_execution_funnel(
     options_payload: dict[str, Any],
     options_execution: dict[str, Any],
     observed_at: str | None,
+    discovery_rows: list[dict[str, Any]],
 ) -> dict[str, Any]:
     payload = funnel.build_cycle(
         cycle_id=cycle_id,
@@ -162,6 +163,7 @@ async def _persist_execution_funnel(
         options_payload=options_payload,
         options_execution=options_execution,
         observed_at=observed_at,
+        discovery_rows=discovery_rows,
     )
     await funnel.persist(payload)
     return payload
@@ -434,6 +436,7 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
             options_payload=options_payload,
             options_execution=options_execution,
             observed_at=scan.get("finished_at"),
+            discovery_rows=[*(scan.get("results") or []), *(strategy_payload.get("candidates") or [])],
         ),
     )
 
@@ -457,6 +460,17 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
         "options_skipped_sample": (options_execution.get("skipped") if isinstance(options_execution.get("skipped"), list) else [])[:8],
         "funnel": execution_funnel_payload.get("summary") or {},
     }
+    if not lock_lost:
+        try:
+            from . import spread_watch
+            scan["execution_summary"]["spread_watch"] = await asyncio.wait_for(
+                spread_watch.capture(cycle_id=str(scan["cycle_id"]), pm_rows=pm_payload.get("recommendations") or [],
+                                     equity_execution=equity_execution),
+                timeout=1.5,
+            )
+        except Exception as exc:
+            logger.warning("Spread-watch capture unavailable: %s", type(exc).__name__)
+            scan["execution_summary"]["spread_watch"] = {"mode": "SHADOW_ONLY", "error_type": type(exc).__name__}
     telegram_result: dict[str, Any] = {"skipped": True, "reason": "telegram_env_missing"}
     if os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID"):
         from . import telegram_events

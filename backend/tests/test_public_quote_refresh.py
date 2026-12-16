@@ -119,3 +119,22 @@ async def test_empty_symbols_do_not_call_broker():
     result = await refresh.fetch(client, [])
     assert result["attempts"] == 0 and result["rows"] == []
     client.quotes.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement,recovered", [(row(), True), (row(stale=True), False), (row(ask=2.20), False), ({}, False)])
+async def test_delayed_entry_recheck_requires_a_fresh_spread_inside_the_same_cap(monkeypatch, replacement, recovered):
+    monkeypatch.setenv("PUBLIC_MAX_EQUITY_SPREAD_BPS", "300")
+    sleep = AsyncMock()
+    monkeypatch.setattr(refresh.asyncio, "sleep", sleep)
+    replies = [{"quotes": [row("GOOD"), row(ask=2.24), row("STALE", stale=True)]},
+               {"quotes": [replacement]}]
+    client = SimpleNamespace(quotes=AsyncMock(side_effect=replies))
+    result = await refresh.fetch(client, ["ABC", "GOOD", "STALE"], attempts=1, recover_spread=True)
+    sleep.assert_awaited_once_with(1.5)
+    assert [call.args[0] for call in client.quotes.call_args_list] == [["ABC", "GOOD", "STALE"], ["ABC"]]
+    assert result["fresh"] == 1 + recovered
+    diag = result["rows"][0]
+    assert diag["spread_before_recheck_bps"] > diag["spread_cap_bps"] == 300
+    assert diag["spread_recovered"] is recovered
+    assert diag["fresh"] is recovered

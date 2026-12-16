@@ -1015,6 +1015,21 @@ def start_scheduler():
             logger.exception("Position management wrapper failed")
             await _send_position_monitor_failure([{"stage": "management_wrapper", "reason": exc.__class__.__name__}], "management")
 
+    async def _public_spread_watch():
+        if not public_monitor_window_open():
+            return
+        from . import spread_watch
+        try:
+            await asyncio.wait_for(spread_watch.check(), timeout=8)
+        except Exception as exc:
+            logger.warning("Public spread watch skipped this minute: %s", type(exc).__name__)
+
+    _scheduler.add_job(
+        _public_spread_watch,
+        IntervalTrigger(minutes=1, timezone=ET),
+        id="public_spread_watch", replace_existing=True, max_instances=1,
+        coalesce=True, misfire_grace_time=10,
+    )
     _scheduler.add_job(
         _position_monitor_with_snapshot,
         OrTrigger([

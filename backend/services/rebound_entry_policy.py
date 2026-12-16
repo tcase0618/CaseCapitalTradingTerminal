@@ -1,6 +1,7 @@
 """Explicit operator-authorized rebound approvals, separate from PM score rules."""
 
 import hashlib
+from collections import Counter
 from datetime import datetime, timezone
 
 from . import rebound_live_pilot as pilot
@@ -24,17 +25,23 @@ async def candidates(rows, *, cycle_id, now=None):
     completed = [s["day"] for s in sessions_for(now.date().isoformat()) if s["close"] < now]
     prior = completed[-1] if completed else None
     sources = []
+    by_strategy = {sid: Counter() for sid in sorted(pilot.STRATEGIES)}
     for row in rows[:2000]:
         scanner = row.get("strategy_scanner") or {}
         sid = scanner.get("screener_id") or row.get("screener_id") or row.get("source_scan")
         ticker = str(row.get("ticker") or "").upper().strip()
-        if sid not in pilot.STRATEGIES or not ticker or row.get("read_only") or scanner.get("read_only") or not row.get("pm_routable", scanner.get("pm_routable", False)):
+        if sid not in by_strategy or not ticker:
+            continue
+        by_strategy[sid]["discovered"] += 1
+        if row.get("read_only") or scanner.get("read_only") or not row.get("pm_routable", scanner.get("pm_routable", False)):
+            by_strategy[sid]["not_routable"] += 1
             continue
         evidence = row.get("discovery_evidence") or {}
         captured = timestamp(evidence.get("observed_at"))
         # Completed history remains current until a newer exchange session
         # closes. Quote freshness and approval age are separate controls.
         if evidence.get("status") != "VERIFIED" or evidence.get("source") != "Public_completed_daily_bars" or evidence.get("asof_session") != prior or captured is None or captured > now:
+            by_strategy[sid]["unverified_completed_history"] += 1
             continue
         key = hashlib.sha256(f"{sid}|{ticker}".encode()).hexdigest()[:32]
         sources.append((key, ticker, row, sid))
@@ -45,14 +52,25 @@ async def candidates(rows, *, cycle_id, now=None):
     for key, ticker, row, sid in sources:
         evidence = pilot.classify(row, seen.get(key), cycle_id)
         if not evidence or evidence["protocol"]["first_rebound"]["matched"] is not True:
+            if not evidence:
+                reason = "not_bullish_or_ineligible"
+            elif not seen.get(key):
+                reason = "first_sighting_unknown"
+            elif seen[key] != cycle_id:
+                reason = "not_first_sighting"
+            else:
+                reason = "rebound_conditions_not_met"
+            by_strategy[sid][reason] += 1
             continue
+        by_strategy[sid]["qualified"] += 1
         packet = {"pilot_id": pilot.PILOT_ID, "enabled": True, "starts_at": cfg["starts_at"], "ends_at": cfg["ends_at"],
                   "qualifying_strategies": [sid], "qualifying_evidence": [evidence], "cycle_id": cycle_id,
                   "entry_policy": VERSION, "classified_at": now.isoformat(), "entry_count_cap": None}
         packet["day2_rebounds_enabled"] = cfg.get("day2_rebounds_enabled") is True
         grouped.setdefault(ticker, []).append({"source": row, "packet": packet})
     return grouped, {"enabled": True, "version": VERSION, "qualifying_tickers": len(grouped), "truncated": len(rows) > 2000,
-                     "entry_count_cap": None, "amount_usd": 6.0}
+                     "entry_count_cap": None, "amount_usd": 6.0,
+                     "by_strategy": {sid: dict(counts) for sid, counts in by_strategy.items()}}
 
 
 def decision(candidate, *, equity, mode, profile_override, regime, sizing_policy="PROFILE_PERCENT"):

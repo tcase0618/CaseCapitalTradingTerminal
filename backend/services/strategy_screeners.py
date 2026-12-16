@@ -103,10 +103,17 @@ def _thesis_target(row: dict[str, Any], family: str, lane: str, px: float) -> tu
     supplied = _num(row.get("target_blended") or (row.get("targets") or {}).get("target_blended"), 0)
     if supplied > px:
         return round(supplied, 4), "source_thesis_target"
+    prior_close = _num((row.get("discovery_evidence") or {}).get("prior_close"), 0)
+    suspect_prior_high = False
     for key in ("measured_move_target", "prior_high", "entry_high", "target_high", "resistance"):
         value = _num(row.get(key) or (row.get("targets") or {}).get(key), 0)
         if value > px:
+            if family == "LOTTERY" and key == "prior_high" and prior_close > 0 and value >= 4 * max(px, prior_close):
+                suspect_prior_high = True
+                continue
             return round(value, 4), f"source_{key}"
+    if suspect_prior_high:
+        return 0.0, "prior_high_basis_requires_review"
     # Preserve a bounded lane-specific proxy for paper/advisory routing while
     # making the fallback explicit so it can be measured and retired.
     uplift = {
