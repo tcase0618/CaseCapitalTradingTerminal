@@ -148,9 +148,24 @@ async def stock_scan_market_day_now() -> tuple[bool, str]:
 
 
 async def _daily_scan_job(triggered_by: str = "scheduler"):
+    invoked = _now_iso()
+
+    async def receipt(status, reason=None, result=None):
+        result = result or {}
+        try:
+            await get_db().scheduler_runs.insert_one({
+                "_id": f"{triggered_by}:{invoked}", "job_id": triggered_by, "status": status,
+                "reason": reason, "invoked_at": invoked, "finished_at": _now_iso(),
+                "cycle_id": result.get("cycle_id"), "lock_lost": bool(result.get("lock_lost")),
+                "summary": result.get("summary"),
+            })
+        except Exception:
+            logger.exception("Unable to persist scheduled scan result")
+
     try:
         market_day, reason = await _stock_scan_market_day_now()
         if not market_day:
+            await receipt("SKIPPED", reason)
             await log_activity(f"Scheduled stock scan skipped: {reason}", "info")
             try:
                 from . import telegram_events
@@ -168,18 +183,11 @@ async def _daily_scan_job(triggered_by: str = "scheduler"):
             return
         from . import terminal_cycle
         result = await terminal_cycle.run_full_terminal_scan(triggered_by=triggered_by)
-        if result.get("skipped") or result.get("ok") is False:
+        if (result.get("skipped") or result.get("ok") is not True or result.get("lock_lost") is not False
+                or result.get("persisted") is not True or not result.get("full_cycle_finished_at")):
             reason = result.get("reason") or "full_terminal_cycle_incomplete"
             status = "SKIPPED" if result.get("skipped") else "DEGRADED"
-            try:
-                await get_db().scheduler_runs.insert_one({
-                    "job_id": triggered_by, "status": status, "reason": reason,
-                    "finished_at": datetime.now(timezone.utc).isoformat(),
-                    "cycle_id": result.get("cycle_id"), "lock_lost": bool(result.get("lock_lost")),
-                    "summary": result.get("summary"),
-                })
-            except Exception:
-                logger.exception("Unable to persist incomplete scheduled cycle")
+            await receipt(status, reason, result)
             await log_activity(f"Scheduled full terminal cycle {status.lower()}: {reason}", "warning", result)
             if reason != "full_terminal_scan_already_running":
                 try:
@@ -193,6 +201,7 @@ async def _daily_scan_job(triggered_by: str = "scheduler"):
                 except Exception:
                     logger.exception("Unable to emit incomplete scheduled cycle alert")
             return result
+        await receipt("COMPLETED", result=result)
         await log_activity(
             "Scheduled full terminal cycle complete",
             "info",
@@ -203,6 +212,7 @@ async def _daily_scan_job(triggered_by: str = "scheduler"):
             },
         )
     except Exception as e:
+        await receipt("ERROR", e.__class__.__name__)
         logger.exception("daily scan job failed: %s", e)
 
 

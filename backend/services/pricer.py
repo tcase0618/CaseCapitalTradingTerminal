@@ -21,6 +21,7 @@ Public API:
 """
 from __future__ import annotations
 import asyncio
+import math
 import logging
 import os
 from datetime import datetime, timedelta, timezone
@@ -184,7 +185,39 @@ async def _alpaca_quote(ticker: str) -> float | None:
     return float(meta["price"]) if meta and meta.get("price") else None
 
 
-async def live_price_meta(ticker: str, *, max_age_seconds: float | None = None) -> dict[str, Any]:
+def _equity_quote_index(rows, targets):
+    """Reject conflicting identities, duplicate observations and non-equities."""
+    result = {}
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        instrument = row.get("instrument") or {}
+        if not isinstance(instrument, dict) or instrument.get("type", "EQUITY") != "EQUITY":
+            continue
+        names = {str(v).strip().upper() for v in (instrument.get("symbol"), row.get("symbol"), row.get("ticker"), row.get("_response_key")) if v}
+        if len(names) != 1:
+            continue
+        symbol = names.pop()
+        if symbol in seen:
+            result.pop(symbol, None)
+        elif symbol in targets:
+            result[symbol] = row
+        seen.add(symbol)
+    return result
+
+
+def _quotes(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    if not isinstance(payload, dict) or payload.get("error"):
+        return []
+    rows = payload.get("quotes") or payload.get("results") or payload.get("data") or []
+    if isinstance(rows, dict):
+        return [{**row, "_response_key": key, "symbol": row.get("symbol") or key}
+                for key, row in rows.items() if isinstance(row, dict)]
+    return rows if isinstance(rows, list) else []
+
+
+async def live_price_meta(ticker: str, *, max_age_seconds: float | None = None, _batch=None) -> dict[str, Any]:
     """Prefer Public within the caller's freshness budget; retain stale diagnostics."""
     max_age = _live_price_max_age_seconds() if max_age_seconds is None else max(0.0, float(max_age_seconds))
     ticker = (ticker or "").upper().strip()
@@ -207,17 +240,16 @@ async def live_price_meta(ticker: str, *, max_age_seconds: float | None = None) 
     stale_public: dict[str, Any] | None = None
     if _public_configured():
         try:
-            from . import public_api
-            async with public_api.PublicAPIClient(use_sdk=False) as client:
-                payload = await client.quotes([ticker])
-            quote_rows = payload.get("quotes") or payload.get("results") or payload.get("data") or []
-            if isinstance(quote_rows, dict):
-                quote = quote_rows.get(ticker) or quote_rows.get(ticker.upper()) or quote_rows
-            else:
-                quote = next((row for row in quote_rows if isinstance(row, dict) and str(row.get("symbol") or row.get("ticker") or "").upper() == ticker), None)
-            quote = quote if isinstance(quote, dict) else {}
+            if _batch is None:
+                from . import public_api
+                async with public_api.PublicAPIClient(use_sdk=False) as client:
+                    payload = await client.quotes([ticker])
+                _batch = _equity_quote_index(_quotes(payload), {ticker})
+            quote = _batch.get(ticker, {})
+            if str(quote.get("outcome", "SUCCESS")).upper() != "SUCCESS":
+                quote = {}
             price = quote.get("lastPrice") or quote.get("last") or quote.get("price") or quote.get("close")
-            if price is not None and float(price) > 0:
+            if price is not None and math.isfinite(float(price)) and float(price) > 0:
                 # The displayed last price must use its own trade timestamp,
                 # not a newer bid/ask update or the local request time.
                 provider_ts = quote.get("lastTimestamp") or quote.get("updatedAt") or quote.get("timestamp")
@@ -327,16 +359,50 @@ async def batch_live_price_meta(
     This intentionally bypasses the 10-minute close cache so scheduled scans
     can detect whether the market-data evidence actually advanced.
     """
-    clean = list(dict.fromkeys(t.upper().strip() for t in tickers if t))
+    clean = list(dict.fromkeys(t.upper().strip() for t in tickers if isinstance(t, str) and t.strip()))
     if not clean:
         return {}
-    sem = asyncio.Semaphore(max(1, concurrency))
+    sem = asyncio.Semaphore(max(1, min(16, concurrency)))
+    batches = {}
+    errors = {}
+    grouped = len(clean) > 1 and _public_configured()
+    if grouped:
+        from . import public_api
+        try:
+            async with public_api.PublicAPIClient(use_sdk=False) as client:
+                for start in range(0, len(clean), 50):
+                    chunk = clean[start:start + 50]
+                    try:
+                        payload = await client.quotes(chunk)
+                        rows = _equity_quote_index(_quotes(payload), set(chunk))
+                        batches.update(rows)
+                        for t in chunk:
+                            if t not in rows:
+                                errors[t] = "missing_or_invalid_quote"
+                            elif str(rows[t].get("outcome", "SUCCESS")).upper() != "SUCCESS":
+                                errors[t] = "unsuccessful_quote"
+                    except Exception as exc:
+                        errors.update(dict.fromkeys(chunk, type(exc).__name__))
+                        if getattr(exc, "status_code", None) in (401, 403, 429):
+                            errors.update(dict.fromkeys(clean[start + 50:], "batch_stopped"))
+                            break
+                    await asyncio.sleep(0)
+        except Exception as exc:
+            errors.update({t: type(exc).__name__ for t in clean if t not in batches})
 
     async def _one(t: str) -> tuple[str, dict[str, Any]]:
         async with sem:
-            if max_age_seconds is None:
-                return t, await live_price_meta(t)
-            return t, await live_price_meta(t, max_age_seconds=max_age_seconds)
+            kwargs = {"max_age_seconds": max_age_seconds} if max_age_seconds is not None else {}
+            if grouped:
+                kwargs["_batch"] = batches
+            try:
+                meta = await live_price_meta(t, **kwargs)
+            except Exception as exc:
+                meta = {"ticker": t, "price": None, "source": "unavailable", "fresh": False,
+                        "execution_eligible": False, "warning": type(exc).__name__}
+            if t in errors:
+                meta = {**meta, "public_read_error": errors[t]}
+            return t, meta
 
     pairs = await asyncio.gather(*[_one(t) for t in clean])
     db = get_db()

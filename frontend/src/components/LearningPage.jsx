@@ -1,5 +1,5 @@
+import { guardedPost } from "./guardedPost";
 import { useMemo, useState } from "react";
-import axios from "axios";
 import { API } from "../config";
 import { toast } from "sonner";
 import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, ReferenceLine, CartesianGrid, Legend } from "recharts";
@@ -34,17 +34,16 @@ export default function LearningPage() {
     setRunning(true);
     toast("LEARNING CYCLE INITIATED");
     try {
-      const { data } = await axios.post(`${API}/learning/run`);
+      const { data } = await guardedPost(`${API}/learning/run`);
       if (data.skipped) toast(`SKIPPED — ${data.reason}`);
       else toast("SHADOW ANALYSIS COMPLETE - PROPOSALS ONLY; ACTIVE WEIGHTS UNCHANGED");
       refresh();
-    } catch { toast("LEARNING FAILED"); }
+    } catch (error) { toast(error.message); }
     setRunning(false);
   };
 
   const reset = async () => {
-    if (!window.confirm("Reset all weights to defaults?")) return;
-    await axios.post(`${API}/learning/reset`);
+    try { await guardedPost(`${API}/learning/reset`); } catch (error) { toast(error.message); return; }
     toast("WEIGHTS RESET");
     refresh();
   };

@@ -866,7 +866,7 @@ async def macro_overview():
 
 @api.post("/scan/run")
 async def run_scan_now():
-    scan = await scanner.run_scan(triggered_by="admin_dashboard")
+    scan = await scanner.run_scan(triggered_by="admin_dashboard", auto_execute=False)
     try:
         from services import candidate_ledger, lottery, strategy_screeners
 
@@ -1541,19 +1541,27 @@ async def scan_funnel_today():
     scans = await db.scan_results.find(
         {"finished_at": {"$gte": start, "$lt": end}},
         {"_id": 0, "finished_at": 1, "started_at": 1, "triggered_by": 1, "duration_sec": 1, "results": 1, "pre_filter_passed": 1},
-    ).sort("finished_at", 1).to_list(100)
+    ).sort("finished_at", 1).to_list(None)
     strategy_history = await db.strategy_screeners_history.find(
         {"generated_at": {"$gte": start, "$lt": end}},
         {"_id": 0, "generated_at": 1, "scan_finished_at": 1, "candidates": 1, "summary": 1},
-    ).sort("generated_at", 1).to_list(100)
+    ).sort("generated_at", 1).to_list(None)
     pm_history = await db.portfolio_manager_history.find(
         {"generated_at": {"$gte": start, "$lt": end}},
         {"_id": 0, "generated_at": 1, "scan_finished_at": 1, "recommendations": 1},
-    ).sort("generated_at", 1).to_list(100)
+    ).sort("generated_at", 1).to_list(None)
 
     def ticker(row: dict[str, Any]) -> str:
-        return str(row.get("ticker") or row.get("symbol") or row.get("underlying") or "").replace("$", "").upper()
+        if not isinstance(row, dict):
+            return ""
+        return str(row.get("ticker") or row.get("symbol") or row.get("underlying") or "").replace("$", "").strip().upper()
 
+    def covered(history, key):
+        return bool(history) and all(isinstance(doc.get(key), list) and all(ticker(row) for row in doc[key]) for doc in history)
+
+    core_known = covered(scans, "results")
+    strategy_known = covered(strategy_history, "candidates")
+    pm_known = covered(pm_history, "recommendations")
     core_tickers = {ticker(row) for scan in scans for row in (scan.get("results") or []) if ticker(row)}
     strategy_by_ticker: dict[str, dict[str, Any]] = {}
     family_counts: dict[str, int] = {}
@@ -1584,18 +1592,10 @@ async def scan_funnel_today():
         elif action == "REJECT":
             pm_counts["rejected"] += 1
 
-    execution_rows = await db.tf_trades.find(
-        {"submitted_at": {"$gte": start, "$lt": end}},
-        {"_id": 0, "ticker": 1, "instrument": 1, "status": 1, "order_id": 1},
-    ).to_list(500)
-    option_order_rows = await db.options_desk_orders.find(
-        {"submitted_at": {"$gte": start, "$lt": end}},
-        {"_id": 0, "ticker": 1, "symbol": 1, "status": 1, "order": 1},
-    ).to_list(500)
-    executed = len([row for row in execution_rows if row.get("order_id") or str(row.get("status") or "").upper() in {"OPEN", "SUBMITTED", "QUEUED"}])
-    executed += len([row for row in option_order_rows if row.get("order") or str(row.get("status") or "").lower() in {"submitted", "auto_submitted", "filled"}])
+    # Holdings, accepted orders and approved candidates cannot establish
+    # cycle-matched gate decisions or fills. Preserve nullable keys.
     approved = pm_counts["approved"]
-    gated = approved if approved and not execution_rows and not option_order_rows else len(execution_rows) + len(option_order_rows)
+    gated = executed = None
     scanned = len(core_tickers)
     strategy_tickers = {row["ticker"] for row in strategy_by_ticker.values()}
     routed = core_tickers | strategy_tickers
@@ -1604,6 +1604,16 @@ async def scan_funnel_today():
     return {
         "ok": True,
         "date_et": today.isoformat(),
+        "members": {
+            "core": sorted(core_tickers) if core_known else None,
+            "strategy": sorted(strategy_tickers) if strategy_known else None,
+            "routed": sorted(routed) if core_known and strategy_known else None,
+            "pm_approved": sorted(k for k, v in pm_latest.items() if str(v.get("action")).upper() in
+                                  {"ACCUMULATE", "STARTER"}) if pm_known else None,
+            "pm_watch": sorted(k for k, v in pm_latest.items() if str(v.get("action")).upper() == "WATCH") if pm_known else None,
+            "pm_rejected": sorted(k for k, v in pm_latest.items() if str(v.get("action")).upper() == "REJECT") if pm_known else None,
+            "gated": None, "executed": None,
+        },
         "scans": [{k: row.get(k) for k in ("finished_at", "started_at", "triggered_by", "duration_sec", "pre_filter_passed")} for row in scans],
         "counts": {
             "scanned": scanned,
@@ -1620,7 +1630,7 @@ async def scan_funnel_today():
         },
         "families": family_counts,
         "latest_scan_at": scans[-1].get("finished_at") if scans else None,
-        "latest_pm_at": pm_history[-1].get("generated_at") if pm_history else None,
+        "latest_pm_at": pm_history[-1].get("generated_at") if pm_known else None,
         "history_rows": {"core": len(scans), "strategy": len(strategy_history), "pm": len(pm_history)},
     }
 
@@ -1634,16 +1644,15 @@ async def scan_early_finding():
 
 
 @api.get("/scan/candidate_ledger")
-async def scan_candidate_ledger(rebuild: bool = True):
+async def scan_candidate_ledger():
     from services import candidate_ledger
-    return await candidate_ledger.latest(rebuild=rebuild)
+    return await candidate_ledger.latest(rebuild=False)
 
 
 @api.get("/scan/strategy_screeners")
-async def scan_strategy_screeners(persist: bool = True):
-    from services import strategy_screeners
-    scan = await scanner.latest_scan()
-    return await strategy_screeners.run_all(scan=scan, persist=persist)
+async def scan_strategy_screeners():
+    return await get_db().strategy_screeners.find_one({"_id": "latest"}, {"_id": 0}) or {
+        "ok": False, "status": "MISSING", "candidates": []}
 
 
 @api.get("/scan/tabs")
@@ -1947,14 +1956,35 @@ async def scan_replay_calendar(days: int = 90):
     days = max(7, min(int(days or 90), 366))
     et = ZoneInfo("America/New_York")
     cutoff = datetime.now(et).date() - timedelta(days=days - 1)
-    rows = await db.scan_results.find(
-        {"finished_at": {"$exists": True}},
-        {"_id": 0, "finished_at": 1, "triggered_by": 1, "universe_size": 1, "pre_filter_passed": 1, "results": 1, "scan_signature": 1},
-    ).sort("finished_at", 1).to_list(5000)
+    # Stream projected snapshots on PostgreSQL instead of loading the whole ledger.
+    read_history = getattr(db.scan_results, "stream_history", db.scan_results.find)
+    rows = read_history(
+        {},
+        {"_id": 0, "finished_at": 1, "triggered_by": 1, "universe_size": 1, "pre_filter_passed": 1, "results": 1, "scan_signature": 1,
+         "cycle_id": 1, "full_cycle_finished_at": 1, "error": 1, "skipped": 1, "lock_lost": 1},
+    )
 
-    seen_before: set[str] = set()
+    try:
+        import exchange_calendars as xcals
+        sessions = xcals.get_calendar("XNYS", start=str(cutoff - timedelta(days=30)),
+                                      end=str(datetime.now(et).date() + timedelta(days=2)))
+        dates = [str(day.date()) for day in sessions.schedule.index]
+    except Exception:
+        dates = []
+    prior = dict(zip(dates[1:], dates))
+    retained = {}
+    incomplete = set()
+    first_seen = {}
+    missing_time = 0
+
+    def count(value):
+        try:
+            return max(0, int(value))
+        except (ValueError, OverflowError, TypeError):
+            return 0
+
     by_day: dict[str, dict[str, Any]] = {}
-    for snapshot in rows:
+    async for snapshot in rows:
         raw_ts = snapshot.get("finished_at")
         try:
             dt = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
@@ -1962,14 +1992,22 @@ async def scan_replay_calendar(days: int = 90):
                 dt = dt.replace(tzinfo=timezone.utc)
             day = dt.astimezone(et).date()
         except Exception:
+            missing_time += 1
+            continue
+        results = snapshot.get("results")
+        if not isinstance(results, list) or any(not isinstance(r, dict) or not isinstance(r.get("ticker") or r.get("symbol"), str) or not (r.get("ticker") or r.get("symbol")).replace("$", "").strip() for r in results):
+            incomplete.add(day.isoformat())
             continue
         tickers = {
-            str(row.get("ticker") or row.get("symbol") or "").replace("$", "").upper()
+            str(row.get("ticker") or row.get("symbol") or "").replace("$", "").strip().upper()
             for row in (snapshot.get("results") or [])
             if str(row.get("ticker") or row.get("symbol") or "").strip()
         }
+        for ticker in tickers:
+            first_seen[ticker] = min(first_seen.get(ticker, day), day)
+        if day >= cutoff - timedelta(days=30):
+            retained.setdefault(day.isoformat(), set()).update(tickers)
         if day < cutoff:
-            seen_before.update(tickers)
             continue
         key = day.isoformat()
         bucket = by_day.setdefault(key, {
@@ -1977,28 +2015,34 @@ async def scan_replay_calendar(days: int = 90):
             "passed_tickers": set(), "new_tickers": set(),
             "triggers": [], "snapshots": [],
         })
-        fresh = tickers - seen_before
         bucket["scan_count"] += 1
-        bucket["universe_size"] = max(bucket["universe_size"], int(snapshot.get("universe_size") or 0))
+        bucket["universe_size"] = max(bucket["universe_size"], count(snapshot.get("universe_size") or 0))
         bucket["passed_tickers"].update(tickers)
-        bucket["new_tickers"].update(fresh)
-        if snapshot.get("triggered_by"):
+        if isinstance(snapshot.get("triggered_by"), str):
             bucket["triggers"].append(snapshot.get("triggered_by"))
         bucket["snapshots"].append({
             "finished_at": raw_ts,
             "triggered_by": snapshot.get("triggered_by"),
-            "passed": len(tickers),
-            "universe_size": int(snapshot.get("universe_size") or 0),
-            "pre_filter_passed": int(snapshot.get("pre_filter_passed") or 0),
+            "passed": len(tickers), "result_rows": len(results),
+            **{k: snapshot.get(k) for k in ("cycle_id", "full_cycle_finished_at", "error", "skipped", "lock_lost")},
+            "universe_size": count(snapshot.get("universe_size") or 0),
+            "pre_filter_passed": count(snapshot.get("pre_filter_passed") or 0),
             "scan_signature": snapshot.get("scan_signature"),
         })
-        seen_before.update(tickers)
 
     days_payload = []
     for key in sorted(by_day):
         bucket = by_day[key]
+        bucket["new_tickers"] = {symbol for symbol in bucket["passed_tickers"] if first_seen[symbol].isoformat() == key}
+        bucket["snapshots"].sort(key=lambda row: str(row["finished_at"]))
+        prev = prior.get(key)
+        comparable = prev in retained and prev not in incomplete and key not in incomplete
+        morning = [r for r in bucket["snapshots"] if r["triggered_by"] == "morning_scan"]
         days_payload.append({
-            "date": key,
+            "date": key, "previous_session": prev, "morning": morning,
+            "absent_previous": len(retained[key] - retained[prev]) if comparable else None,
+            "result_rows": sum(r["result_rows"] for r in bucket["snapshots"]),
+            "partial": key in incomplete,
             "scan_count": bucket["scan_count"],
             "universe_size": bucket["universe_size"],
             "passed_tickers": len(bucket["passed_tickers"]),
@@ -2007,7 +2051,21 @@ async def scan_replay_calendar(days: int = 90):
             "triggers": sorted(set(bucket["triggers"])),
             "snapshots": bucket["snapshots"],
         })
+    runs = []
+    async for run in db.scheduler_runs.find({"job_id": "morning_scan"}, {"_id": 0}):
+        try:
+            stamp = datetime.fromisoformat(str(run.get("invoked_at") or run.get("finished_at")).replace("Z", "+00:00"))
+            run_day = stamp.astimezone(et).date()
+        except (ValueError, TypeError):
+            continue
+        if run_day >= cutoff:
+            runs.append({"date": str(run_day), **{k: run.get(k) for k in (
+                "job_id", "invoked_at", "finished_at", "cycle_id", "status", "reason", "lock_lost")}})
     return {
+        "morning_runs": sorted(runs, key=lambda row: str(row.get("finished_at"))),
+        "missing_sessions": [d for d in dates if str(cutoff) <= d <= str(datetime.now(et).date()) and d not in retained] if dates else None,
+        "invalid_days": sorted(d for d in incomplete if d >= str(cutoff)),
+        "invalid_timestamps": missing_time,
         "ok": True,
         "source": "persisted_scan_results",
         "days": days,

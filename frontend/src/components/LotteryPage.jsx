@@ -1,3 +1,4 @@
+import { guardedPost } from "./guardedPost";
 import { useCallback, useEffect, useRef, useState } from "react";
 import axios from "axios";
 import { API } from "../config";
@@ -84,7 +85,7 @@ export default function LotteryPage() {
     if (!entry) return;
     const variant = window.prompt("Variant", "V1_DAY2_CONTINUATION") || "V1_DAY2_CONTINUATION";
     try {
-      const { data } = await axios.post(`${API}/lottery/ticket`, {
+      const { data } = await guardedPost(`${API}/lottery/ticket`, {
         ticker: candidate.ticker,
         entry_price: Number(entry),
         variant,
@@ -107,7 +108,7 @@ export default function LotteryPage() {
     const exit = window.prompt(`Exit price for ${ticket.ticker}?`, ticket.current_price || ticket.entry_price || "");
     if (!exit) return;
     try {
-      const { data } = await axios.post(`${API}/lottery/ticket/settle`, null, {
+      const { data } = await guardedPost(`${API}/lottery/ticket/settle`, null, {
         params: { ticket_id: ticket.ticket_id, exit_price: Number(exit), reason: "operator_settle" },
       });
       showToast(data.ok ? "ok" : "err", data.ok ? `${ticket.ticker} settled` : `Settle failed: ${data.reason}`);

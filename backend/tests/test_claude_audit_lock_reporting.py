@@ -151,3 +151,14 @@ def test_consolidated_report_visibly_flags_lost_execution_lock():
         pm_actions={'ACCUMULATE': 0, 'STARTER': 0, 'WATCH': 0, 'REJECT': 0},
         opt_summary={}, gate={}, qc={}, edge={}, blockers=0, execution_summary={})
     assert 'DEGRADED: execution lock lost' in text
+
+
+@pytest.mark.asyncio
+async def test_missing_saved_core_cannot_report_completed_cycle(cycle_case):
+    db, *_ = cycle_case
+    db.scan_results.rows.clear()
+    result = await terminal_cycle._run_full_terminal_scan("offline", cycle_lease=SimpleNamespace(
+        healthy=AsyncMock(return_value=True)))
+    assert not result["ok"] and not result["persisted"]
+    assert result["reason"] == "cycle_persistence_unverified"
+    assert result["full_cycle_finished_at"] is None

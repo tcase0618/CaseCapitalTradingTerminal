@@ -1,3 +1,5 @@
+import { toast } from "sonner";
+import { guardedPost } from "./guardedPost";
 import { isValidElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import useDisplayResource from "../hooks/useDisplayResource";
@@ -87,7 +89,7 @@ export default function QualityPage() {
     if (repulling) return;
     setRepulling(true);
     try {
-      const { data: fresh } = await axios.post(`${API}/data_quality/refresh`);
+      const { data: fresh } = await guardedPost(`${API}/data_quality/refresh`);
       setData(fresh);
       const [schedulerRows, eventRows] = await Promise.all([
         axios.get(`${API}/scheduler/overview`, { timeout: 8000 }).then(r => r.data).catch(() => null),
@@ -95,6 +97,8 @@ export default function QualityPage() {
       ]);
       setScheduler(schedulerRows);
       setEvents(eventRows.events || []);
+    } catch (error) {
+      toast(error.message);
     } finally {
       setRepulling(false);
     }
@@ -104,7 +108,7 @@ export default function QualityPage() {
     if (remediating) return;
     setRemediating(true);
     try {
-      const { data: result } = await axios.post(`${API}/data_quality/remediate`, null, { params: { limit: 18 } });
+      const { data: result } = await guardedPost(`${API}/data_quality/remediate`, null, { params: { limit: 18 } });
       setData(result.overview || result);
       const [schedulerRows, eventRows] = await Promise.all([
         axios.get(`${API}/scheduler/overview`, { timeout: 8000 }).then(r => r.data).catch(() => null),
@@ -112,6 +116,8 @@ export default function QualityPage() {
       ]);
       setScheduler(schedulerRows);
       setEvents(eventRows.events || []);
+    } catch (error) {
+      toast(error.message);
     } finally {
       setRemediating(false);
     }
@@ -121,9 +127,11 @@ export default function QualityPage() {
     if (watchdogRunning) return;
     setWatchdogRunning(true);
     try {
-      await axios.post(`${API}/scheduler/watchdog`, null, { params: { auto_fix: true, max_repairs: 8, critical_only: false } });
+      await guardedPost(`${API}/scheduler/watchdog`, null, { params: { auto_fix: true, max_repairs: 8, critical_only: false } });
       const { data: schedulerRows } = await axios.get(`${API}/scheduler/overview`, { timeout: 8000 });
       setScheduler(schedulerRows);
+    } catch (error) {
+      toast(error.message);
     } finally {
       setWatchdogRunning(false);
     }
@@ -133,9 +141,11 @@ export default function QualityPage() {
     if (!key || repairing) return;
     setRepairing(key);
     try {
-      await axios.post(`${API}/scheduler/repair/${encodeURIComponent(key)}`);
+      await guardedPost(`${API}/scheduler/repair/${encodeURIComponent(key)}`);
       const { data: schedulerRows } = await axios.get(`${API}/scheduler/overview`, { timeout: 8000 });
       setScheduler(schedulerRows);
+    } catch (error) {
+      toast(error.message);
     } finally {
       setRepairing("");
     }

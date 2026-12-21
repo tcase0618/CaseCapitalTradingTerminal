@@ -340,4 +340,4 @@ async def latest(*, rebuild: bool = True) -> dict[str, Any]:
     doc = await db.candidate_ledgers.find_one({"_id": "latest"}, {"_id": 0})
     if doc:
         return doc
-    return await build_from_scan(include_external=True, persist=True)
+    return {"ok": False, "status": "MISSING", "candidates": []}

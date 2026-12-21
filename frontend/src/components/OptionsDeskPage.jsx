@@ -1,3 +1,4 @@
+import { guardedPost } from "./guardedPost";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import axios from "axios";
 import useDisplayResource from "../hooks/useDisplayResource";
@@ -123,7 +124,7 @@ export default function OptionsDeskPage() {
     setBusy(true);
     setMessage("");
     try {
-      const r = await axios.post(`${API}/options_desk/candidates/refresh`);
+      const r = await guardedPost(`${API}/options_desk/candidates/refresh`);
       setCandidates(r.data);
       setSelected((deskRowsOnly(r.data?.candidates).filter(row => row.route !== "EQUITY"))[0] || null);
       setMessage("OPTIONS CANDIDATES REFRESHED");
@@ -139,9 +140,11 @@ export default function OptionsDeskPage() {
     setBusy(true);
     setMessage("");
     try {
-      const r = await axios.post(`${API}/options_desk/execute`, { candidate_id: selectedTicket.candidate_id });
+      const r = await guardedPost(`${API}/options_desk/execute`, { candidate_id: selectedTicket.candidate_id });
       setMessage(r.data.ok ? `ORDER SENT ${r.data.order?.symbol || selectedTicket.ticker}` : `BLOCKED: ${r.data.reason}`);
       await load();
+    } catch (error) {
+      setMessage(error.message);
     } finally {
       setBusy(false);
     }
@@ -151,10 +154,12 @@ export default function OptionsDeskPage() {
     setBusy(true);
     setMessage("");
     try {
-      const r = await axios.post(`${API}/options_desk/risk/check`);
+      const r = await guardedPost(`${API}/options_desk/risk/check`);
       setRisk(r.data);
       setMessage(`RISK CHECK: ${r.data.positions_checked || 0} POSITIONS / ${r.data.closed?.length || 0} CLOSED`);
       await load();
+    } catch (error) {
+      setMessage(error.message);
     } finally {
       setBusy(false);
     }
@@ -164,10 +169,12 @@ export default function OptionsDeskPage() {
     setBusy(true);
     setMessage("");
     try {
-      const r = await axios.post(`${API}/options_desk/sync`);
+      const r = await guardedPost(`${API}/options_desk/sync`);
       setRisk(r.data.risk);
       setMessage(`SYNC: ${r.data.fill?.upserted || 0} FILLS / ${r.data.risk?.positions_checked || 0} RISK CHECKS`);
       await load();
+    } catch (error) {
+      setMessage(error.message);
     } finally {
       setBusy(false);
     }
@@ -177,10 +184,12 @@ export default function OptionsDeskPage() {
     setBusy(true);
     setMessage("");
     try {
-      const r = await axios.post(`${API}/options_desk/tail/refresh`);
+      const r = await guardedPost(`${API}/options_desk/tail/refresh`);
       setTail(r.data);
       setSelectedTail(deskRowsOnly(r.data?.candidates)[0] || null);
       setMessage(`TAIL HUNTER REFRESHED: ${r.data.summary?.ready || 0} READY`);
+    } catch (error) {
+      setMessage(error.message);
     } finally {
       setBusy(false);
     }
@@ -191,9 +200,11 @@ export default function OptionsDeskPage() {
     setBusy(true);
     setMessage("");
     try {
-      const r = await axios.post(`${API}/options_desk/tail/execute`, { candidate_id: candidate.candidate_id });
+      const r = await guardedPost(`${API}/options_desk/tail/execute`, { candidate_id: candidate.candidate_id });
       setMessage(r.data.ok ? `TAIL ORDER SENT ${r.data.order?.symbol || candidate.ticker}` : `TAIL BLOCKED: ${r.data.reason}`);
       await load();
+    } catch (error) {
+      setMessage(error.message);
     } finally {
       setBusy(false);
     }
@@ -262,7 +273,7 @@ export default function OptionsDeskPage() {
           setBusy(true);
           setMessage("");
           try {
-            const r = await axios.post(`${API}/options_desk/leaps/refresh`);
+            const r = await guardedPost(`${API}/options_desk/leaps/refresh`);
             setLeaps(r.data);
             setMessage("LEAPS SLEEVE REFRESHED");
           } catch (e) {

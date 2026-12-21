@@ -1,10 +1,11 @@
+import { toast } from "sonner";
+import { guardedPost } from "./guardedPost";
 import { macroView } from "./CalendarEvidence";
 // Shared CRT shell — sidebar nav + page wrapper. Used by all sub-pages.
 // Refined Bloomberg terminal aesthetic: corner brackets, live system bar,
 // status dots, micro-animations.
 import { Link, useLocation } from "react-router-dom";
 import { useCallback, useEffect, useState } from "react";
-import axios from "axios";
 import useDisplayResource from "../hooks/useDisplayResource";
 import { prefetchPage } from "../lib/pageRegistry";
 import WorkspaceSearch from "./WorkspaceSearch";
@@ -289,14 +290,12 @@ function ExecutionControlStrip({ safety }) {
     : "--";
 
   const halt = async () => {
-    if (!window.confirm("Halt new execution for configured live and paper workflows?")) return;
-    await axios.post(`${API}/admin/halt`, null, { params: { reason: "operator_shell_halt" } });
+    try { await guardedPost(`${API}/admin/halt`, null, { params: { reason: "operator_shell_halt" } }); } catch (error) { toast(error.message); return; }
     await safety.refresh();
   };
 
   const resume = async () => {
-    if (!window.confirm("Resume execution for configured live and paper workflows?")) return;
-    await axios.post(`${API}/admin/resume`, null, { params: { reason: "operator_shell_resume" } });
+    try { await guardedPost(`${API}/admin/resume`, null, { params: { reason: "operator_shell_resume" } }); } catch (error) { toast(error.message); return; }
     await safety.refresh();
   };
 

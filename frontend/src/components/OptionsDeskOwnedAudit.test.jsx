@@ -111,14 +111,18 @@ test("partial failures are named instead of becoming successful empty orders", a
 });
 
 test("manual paper execution retains endpoint and candidate payload", async () => {
+  const confirm = jest.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValue(true);
   axios.post.mockResolvedValue({ data: { ok: true, order: { id: "paper-1" } } });
   await mount();
+  expect(axios.post).not.toHaveBeenCalled();
+  await click("MANUAL FIRE PAPER ORDER");
   expect(axios.post).not.toHaveBeenCalled();
   await click("MANUAL FIRE PAPER ORDER");
   expect(axios.post.mock.calls[0]).toEqual(["/api/options_desk/execute", { candidate_id: "candidate-1" }]);
   await click("TAIL HUNTER");
   await click("FIRE TAIL PAPER ORDER");
   expect(axios.post.mock.calls[1]).toEqual(["/api/options_desk/tail/execute", { candidate_id: "tail-1" }]);
+  confirm.mockRestore();
 });
 
 test("all active mount reads abort on unmount without mutation", async () => {

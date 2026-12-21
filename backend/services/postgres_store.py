@@ -311,6 +311,20 @@ class PostgresCollection:
     def __init__(self, name: str):
         self.name = name
 
+    async def stream_history(self, query, projection):
+        """Bound memory for read-only replay across the retained scan history."""
+        if not await init_schema() or _pool is None:
+            raise RuntimeError(_last_error or "Postgres is unavailable")
+        async with _pool.acquire() as conn, conn.transaction(readonly=True):
+            async for row in conn.cursor(
+                "SELECT payload FROM cc_collection_snapshots WHERE collection=$1", self.name, prefetch=8
+            ):
+                doc = row["payload"]
+                if isinstance(doc, str):
+                    doc = json.loads(doc)
+                if isinstance(doc, dict) and _matches(doc, query):
+                    yield _project(doc, projection)
+
     async def _read(
         self,
         query: dict[str, Any] | None = None,

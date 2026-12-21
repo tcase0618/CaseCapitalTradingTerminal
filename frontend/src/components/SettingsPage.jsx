@@ -1,5 +1,5 @@
+import { guardedPost } from "./guardedPost";
 import { useEffect, useState } from "react";
-import axios from "axios";
 import useDisplayResource from "../hooks/useDisplayResource";
 import { API, BACKEND_BASE_URL } from "../config";
 import { toast } from "sonner";
@@ -69,7 +69,7 @@ export default function SettingsPage() {
     setBackendRefreshing(true);
     toast("BACKEND LINK REFRESH INITIATED");
     try {
-      const { data } = await axios.post(`${API}/admin/backend_refresh`);
+      const { data } = await guardedPost(`${API}/admin/backend_refresh`);
       setStatus(data.status || {});
       setAdmin({
         integrations: data.integrations || [],
@@ -105,7 +105,7 @@ export default function SettingsPage() {
       });
       toast(result.ok ? `BACKEND BOOT OK - ${result.message}` : `BACKEND BOOT FAILED - ${result.message}`);
       try {
-        const { data } = await axios.post(`${API}/admin/backend_refresh`);
+        const { data } = await guardedPost(`${API}/admin/backend_refresh`);
         setStatus(data.status || {});
         setAdmin({
           integrations: data.integrations || [],
@@ -126,28 +126,27 @@ export default function SettingsPage() {
   const runLearning = async () => {
     toast("LEARNING CYCLE INITIATED");
     try {
-      const { data } = await axios.post(`${API}/learning/run`);
+      const { data } = await guardedPost(`${API}/learning/run`);
       toast(data.skipped ? `SKIPPED — ${data.reason}` : `COMPLETE — ${data.trades} TRADES`);
-    } catch { toast("LEARNING FAILED"); }
+    } catch (error) { toast(error.message); }
   };
   const resetWeights = async () => {
-    if (!window.confirm("Reset all weights to defaults?")) return;
-    await axios.post(`${API}/learning/reset`);
+    try { await guardedPost(`${API}/learning/reset`); } catch (error) { toast(error.message); return; }
     toast("WEIGHTS RESET");
   };
   const triggerPnl = async () => {
     toast("REFRESHING P&L RETURNS...");
     try {
-      const { data } = await axios.post(`${API}/pnl/refresh`);
+      const { data } = await guardedPost(`${API}/pnl/refresh`);
       toast(`P&L: ${data.signals_refreshed || 0} SIGNALS · ${data.options_rows_refreshed || 0} OPTIONS`);
-    } catch { toast("P&L REFRESH FAILED"); }
+    } catch (error) { toast(error.message); }
   };
   const seedBacktest = async () => {
     toast("SEEDING BACKTEST...");
     try {
-      const { data } = await axios.post(`${API}/backtest/seed`);
+      const { data } = await guardedPost(`${API}/backtest/seed`);
       toast(`SEEDED ${data.written || 0} ROWS`);
-    } catch { toast("BACKTEST SEED FAILED"); }
+    } catch (error) { toast(error.message); }
   };
 
   const copyDiagnostics = async () => {
@@ -175,7 +174,7 @@ export default function SettingsPage() {
     };
     toast(`TELEGRAM ${kind.toUpperCase()} DISPATCH`);
     try {
-      const { data } = await axios.post(`${API}${paths[kind]}`);
+      const { data } = await guardedPost(`${API}${paths[kind]}`);
       toast(data.sent ? "TELEGRAM SENT" : `TELEGRAM NOT SENT - ${data.deduped ? "DEDUPED" : data.reason || "NO CHANGE"}`);
       await loadSystem();
     } catch (e) {

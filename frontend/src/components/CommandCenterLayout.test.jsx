@@ -12,12 +12,12 @@ test("daily funnel never borrows latest-cycle counts for missing daily measureme
   const result = text(<ScanFunnel scanFunnel={{ counts: { executed: 0 } }} scan={{ results_count: 999 }} pmSummary={{ approved: 88, watch: 77, reject: 66 }} />);
   expect(result).toContain("SCANNED--");
   expect(result).toContain("PM APPROVED--");
-  expect(result).toContain("EXECUTED0");
+  expect(result).toContain("EXECUTED--");
   expect(result).not.toContain("999");
 });
 
 test("invalid daily counts remain unknown and diagram widths stay bounded", () => {
-  const html = renderToString(<ScanFunnel scanFunnel={{ counts: { scanned: -1, pm_approved: Infinity, pm_watch: 50, pm_rejected: 0, routed: 10 } }} />);
+  const html = renderToString(<ScanFunnel scanFunnel={{ ok:true, members:{routed:["A"],pm_watch:["A","B"]}, counts: { scanned: -1, pm_approved: Infinity, pm_watch: 50, pm_rejected: 0, routed: 10 } }} />);
   expect(html).not.toContain("NaN");
   expect(html).not.toContain("Infinity");
   expect(html).toContain("width:100%");

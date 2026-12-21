@@ -145,14 +145,17 @@ test("failed earnings read does not fabricate no earnings or provider source out
 });
 
 test("earnings manual PM and Telegram commands retain exact endpoint and parameters", async () => {
-  await mount(EarningsPage);
-  expect(axios.post).not.toHaveBeenCalled();
-  await click(button("ROUTE TO PM"));
-  await click(button("SEND TO TELEGRAM"));
-  expect(axios.post).toHaveBeenCalledWith(expect.stringContaining("/v32/earnings_pm/route"), null, { params: { week_offset: 0, min_score: 58 } });
-  expect(axios.post).toHaveBeenCalledWith(expect.stringContaining("/v32/earnings_divergences/dispatch"), null, { params: { week_offset: 0 } });
-  expect(host.textContent).toContain("PM ROUTED 2");
-  expect(host.textContent).toContain("SENT 3");
+  const confirm = jest.spyOn(window,"confirm").mockReturnValue(true);
+  try {
+    await mount(EarningsPage);
+    expect(axios.post).not.toHaveBeenCalled();
+    await click(button("ROUTE TO PM"));
+    await click(button("SEND TO TELEGRAM"));
+    expect(axios.post).toHaveBeenCalledWith(expect.stringContaining("/v32/earnings_pm/route"), null, { params: { week_offset: 0, min_score: 58 } });
+    expect(axios.post).toHaveBeenCalledWith(expect.stringContaining("/v32/earnings_divergences/dispatch"), null, { params: { week_offset: 0 } });
+    expect(host.textContent).toContain("PM ROUTED 2");
+    expect(host.textContent).toContain("SENT 3");
+  } finally { confirm.mockRestore(); }
 });
 
 test("earnings failed new week clears a previously loaded board", async () => {
@@ -167,15 +170,18 @@ test("earnings failed new week clears a previously loaded board", async () => {
 });
 
 test("late manual route result is not attributed to a different earnings week", async () => {
-  const response = deferred();
-  axios.post.mockReturnValue(response.promise);
-  await mount(EarningsPage);
-  await click(button("ROUTE TO PM"));
-  await click(button("NEXT WEEK"));
-  await act(async () => response.resolve({ data: { ok: true, routed: 7 } }));
-  expect(host.textContent).not.toContain("PM ROUTED 7");
-  expect(host.textContent).toContain("NOT ROUTED");
-  expect(axios.post).toHaveBeenCalledWith(expect.stringContaining("/v32/earnings_pm/route"), null, { params: { week_offset: 0, min_score: 58 } });
+  const confirm = jest.spyOn(window,"confirm").mockReturnValue(true);
+  try {
+    const response = deferred();
+    axios.post.mockReturnValue(response.promise);
+    await mount(EarningsPage);
+    await click(button("ROUTE TO PM"));
+    await click(button("NEXT WEEK"));
+    await act(async () => response.resolve({ data: { ok: true, routed: 7 } }));
+    expect(host.textContent).not.toContain("PM ROUTED 7");
+    expect(host.textContent).toContain("NOT ROUTED");
+    expect(axios.post).toHaveBeenCalledWith(expect.stringContaining("/v32/earnings_pm/route"), null, { params: { week_offset: 0, min_score: 58 } });
+  } finally { confirm.mockRestore(); }
 });
 
 test("audit partial events guard null entries, bad dates and absent payloads", async () => {

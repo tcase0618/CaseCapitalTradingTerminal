@@ -1,3 +1,5 @@
+import { guardedPost } from "./guardedPost";
+import ScanEvidence, { completed } from "./ScanEvidence";
 import { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import { Link } from "react-router-dom";
 import axios from "axios";
@@ -263,13 +265,13 @@ export default function Dashboard() {
     setScanning(true);
     toast("SCAN INITIATED");
     try {
-      const { data } = await axios.post(`${API}/scan/run`);
+      const { data } = await guardedPost(`${API}/scan/run`);
       setScan(data);
       toast(`SCAN COMPLETE — ${data.results?.length || 0} TARGETS`);
       refresh(true);
     } catch (e) {
       const detail = e?.response?.data?.detail || e?.message || "request failed";
-      toast(`SCAN FAILED - ${detail}`);
+      toast(`SCAN NOT CONFIRMED - ${detail}`);
     }
     setScanning(false);
   };
@@ -277,11 +279,11 @@ export default function Dashboard() {
   const dispatch = async () => {
     setDispatching(true);
     try {
-      const { data } = await axios.post(`${API}/scan/dispatch`);
+      const { data } = await guardedPost(`${API}/scan/dispatch`);
       toast(`DISPATCHED — ${data.messages_sent}/${data.messages_built} MSG · ${(data.char_counts || []).join("/")} CHARS`);
     } catch (e) {
       const detail = e?.response?.data?.detail || e?.message || "request failed";
-      toast(`DISPATCH FAILED - ${detail}`);
+      toast(`DISPATCH NOT CONFIRMED - ${detail}`);
     }
     setDispatching(false);
   };
@@ -480,7 +482,8 @@ export default function Dashboard() {
             stat={scannerNewStats[scannerView] || { count: 0, tickers: [], total: scannerTabCounts[scannerView] || 0 }}
           />}
 
-          {scannerView === "calendar" && <ScannerSnapshotCalendar data={replayCalendar} />}
+          <ScanEvidence scan={displayError ? null : scan} />
+          {scannerView === "calendar" && <ScannerSnapshotCalendar data={displayError ? null : replayCalendar} />}
 
           {scannerView !== "core" && scannerView !== "calendar" && (
             <ScannerSubtabPanel
@@ -843,9 +846,9 @@ function ScannerNewStockGraphic({ view, stat }) {
 }
 
 function ScannerSnapshotCalendar({ data }) {
-  const days = data?.calendar || [];
+  const days = data?.ok===true&&Array.isArray(data.calendar)?data.calendar.filter(d=>typeof d?.date==="string"):[];
   const byDate = Object.fromEntries(days.map(day => [day.date, day]));
-  const end = data?.date_end ? new Date(`${data.date_end}T12:00:00`) : new Date();
+  const end = Number.isFinite(Date.parse(data?.date_end)) ? new Date(`${data.date_end}T12:00:00`) : new Date();
   const start = new Date(end);
   start.setDate(start.getDate() - 41);
   const cells = [];
@@ -866,7 +869,13 @@ function ScannerSnapshotCalendar({ data }) {
         </div>
         <div style={{ color: muted, fontSize: 9 }}>{data?.date_start || "—"} → {data?.date_end || "—"}</div>
       </div>
-      {!data ? <div style={{ color: muted, padding: 24, textAlign: "center" }}>LOADING SNAPSHOT CALENDAR...</div> : (
+      <details><summary>Saved evidence · {days.length||"Unknown"} dates</summary>
+      Missing sessions {Array.isArray(data?.missing_sessions)?data.missing_sessions.join(", ")||"none reported":"Unknown"} · Invalid times {data?.invalid_timestamps??"Unknown"}
+      {Array.isArray(data?.morning_runs)&&data.morning_runs.map((r,i)=><div key={i}>Morning invocation · {[r?.invoked_at,r?.cycle_id,r?.status,r?.reason,r?.lock_lost&&"LOCK LOST"].filter(Boolean).join(" · ")}</div>)}
+      {days.map(d=><div key={d.date}>{d.date} · Unique final {d.passed_tickers??"—"} · {d.partial===false?"First in retained history "+(d.new_tickers??"—")+" · Absent vs "+(d.previous_session||"unknown")+" "+(d.previous_session?d.absent_previous??"—":"—"):"Partial · novelty unknown"}
+      {Array.isArray(d.snapshots)&&d.snapshots.map((r,i)=><div key={i}>{[r?.triggered_by,r?.finished_at,r?.cycle_id,r?.lock_lost?"LOCK LOST":r?.error||r?.skipped?"Failed or skipped":completed(r)?"Completed "+r.full_cycle_finished_at:"Core only"].join(" · ")}</div>)}</div>)}
+      </details>
+      {!data ? <div style={{ color: muted, padding: 24, textAlign: "center" }}>SNAPSHOT CALENDAR UNAVAILABLE</div> : (
         <>
           <div className="workspace-calendar-weekdays" style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: 5, color: dim, fontSize: 9, letterSpacing: "0.08em", marginBottom: 6 }}>
             {["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"].map(day => <span key={day}>{day}</span>)}
@@ -875,17 +884,17 @@ function ScannerSnapshotCalendar({ data }) {
             {cells.map(cell => {
               const day = cell.day;
               const active = Boolean(day);
-              const color = day?.new_tickers ? "#5eead4" : day?.scan_count ? accent : dim;
+              const color = day?.scan_count ? accent : dim;
               return (
-                <div key={cell.date} title={day ? `${day.date}: ${day.scan_count} scans, ${day.universe_size} swept, ${day.new_tickers} new` : cell.date} style={{
+                <div key={cell.date} title={day ? `${day.date}: ${day.scan_count} scans, ${day.universe_size} swept` : cell.date} style={{
                   minHeight: 82, padding: 7, border: `0.5px solid ${active ? `${color}55` : "rgba(255,255,255,0.04)"}`,
                   background: active ? `linear-gradient(145deg, ${color}12, transparent)` : "transparent", opacity: active ? 1 : 0.5,
                 }}>
                   <div style={{ color: active ? labelLight : dim, fontSize: 9, textAlign: "right" }}>{cell.date.slice(8)}</div>
                   {day && <div style={{ display: "grid", gap: 4, marginTop: 8, textAlign: "center" }}>
-                    <strong style={{ color, fontSize: 16 }}>{day.new_tickers}</strong>
-                    <small style={{ color: muted, fontSize: 8 }}>NEW</small>
-                    <small style={{ color: labelLight, fontSize: 8 }}>{day.universe_size.toLocaleString()} SWEPT</small>
+                    <strong style={{ color, fontSize: 16 }}>{day.scan_count}</strong>
+                    <small style={{ color: muted, fontSize: 8 }}>SCANS</small>
+                    <small style={{ color: labelLight, fontSize: 8 }}>{day.universe_size?.toLocaleString()??"—"} SWEPT</small>
                     <small style={{ color: muted, fontSize: 8 }}>{day.scan_count} SCAN{day.scan_count === 1 ? "" : "S"}</small>
                   </div>}
                 </div>
@@ -893,9 +902,9 @@ function ScannerSnapshotCalendar({ data }) {
             })}
           </div>
           <div style={{ display: "flex", gap: 18, flexWrap: "wrap", marginTop: 12, color: muted, fontSize: 9, letterSpacing: "0.08em" }}>
-            <span>DAY TOTALS ARE UNIQUE WITHIN EACH DATE</span>
-            <span>FOUND = PASSED SCAN RESULTS</span>
-            <span>NEW = FIRST APPEARANCE IN STORED HISTORY</span>
+            <span>SAVED CORES ONLY</span>
+            <span>MISSING SESSIONS UNKNOWN</span>
+            <span>STORED SCANS · MEMBERSHIP COVERAGE UNKNOWN</span>
           </div>
         </>
       )}

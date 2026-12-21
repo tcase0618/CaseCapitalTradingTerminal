@@ -1,3 +1,5 @@
+import { toast } from "sonner";
+import { guardedPost } from "./guardedPost";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import useDisplayResource from "../hooks/useDisplayResource";
@@ -1451,7 +1453,7 @@ function PMRulesView({ rulesets, refresh }) {
   const createTighter = async () => {
     setSaving(true);
     try {
-      await axios.post(`${API}/portfolio_manager/rulesets`, {
+      await guardedPost(`${API}/portfolio_manager/rulesets`, {
         name: "Tighter Starter Risk",
         description: "Sandbox ruleset: smaller gross exposure, higher starter R/R, lower single-name risk.",
         activate: false,
@@ -1465,6 +1467,8 @@ function PMRulesView({ rulesets, refresh }) {
         },
       });
       refresh();
+    } catch (error) {
+      toast(error.message);
     } finally {
       setSaving(false);
     }
@@ -1486,13 +1490,15 @@ function PMRulesView({ rulesets, refresh }) {
       ].forEach(k => {
         if (draft[k] !== "" && Number.isFinite(Number(draft[k]))) fields[k] = Number(draft[k]);
       });
-      await axios.post(`${API}/portfolio_manager/rulesets`, {
+      await guardedPost(`${API}/portfolio_manager/rulesets`, {
         name: draft.name,
         description: draft.description,
         activate: activateNow,
         mode_overrides: { [mode]: fields },
       });
       refresh();
+    } catch (error) {
+      toast(error.message);
     } finally {
       setSaving(false);
     }
@@ -1522,8 +1528,10 @@ function PMRulesView({ rulesets, refresh }) {
   const activate = async (rulesetId) => {
     setSaving(true);
     try {
-      await axios.post(`${API}/portfolio_manager/rulesets/${rulesetId}/activate`);
+      await guardedPost(`${API}/portfolio_manager/rulesets/${rulesetId}/activate`);
       refresh();
+    } catch (error) {
+      toast(error.message);
     } finally {
       setSaving(false);
     }

@@ -2,7 +2,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server.node";
 import { MemoryRouter } from "react-router-dom";
-import { PositionHeat, ScanFunnel, buildCommandPositions, positionReturnPct } from "./CommandCenterPage";
+import { completeBook, PositionHeat, ScanFunnel, buildCommandPositions, positionReturnPct } from "./CommandCenterPage";
 import WorkspaceSearch from "./WorkspaceSearch";
 import { pages } from "../lib/pageRegistry";
 
@@ -27,9 +27,9 @@ test("funnel never substitutes held positions or PM approvals for executed/gated
   expect(doc.body.textContent).toContain("EXECUTED--");
 });
 
-test("funnel preserves measured zero executions", () => {
+test("funnel rejects zero without membership coverage", () => {
   const html = render(<ScanFunnel scanFunnel={{ counts: { executed: 0, gated: 0 } }} pmSummary={{}} livePositions={holdings} />);
-  expect(new DOMParser().parseFromString(html, "text/html").body.textContent).toContain("EXECUTED0");
+  expect(new DOMParser().parseFromString(html, "text/html").body.textContent).toContain("EXECUTED--");
 });
 
 test("full book totals include positions beyond the first page", () => {
@@ -79,4 +79,29 @@ test("search presents a navigation dialog, not order commands", () => {
   expect(html).not.toContain("HALT");
   expect(html).not.toContain("RESUME");
   expect(html).not.toContain("BUY");
+});
+
+test("Public holdings never borrow a paper stop or risk rating", () => {
+  const paper = { live_alpaca: [{ symbol: "ABC", current_stop: 30, below_stop: true }] };
+  const positions = buildCommandPositions(paper, { equities: { broker: "public", positions: [{ symbol: "ABC", asset_class: "public_equity", unrealized_plpc: 2 }] } });
+  expect(positions[0].current_stop).toBeNull();
+  const html = render(<PositionHeat positions={positions} />);
+  expect(html).toContain("UNVERIFIED");
+  expect(html).toContain("UNKNOWN");
+  expect(buildCommandPositions(paper, { ok: false })).toEqual([]);
+});
+
+test("only fresh complete holdings support full book totals", () => {
+  const now = Date.now();
+  const empty = { positions: [], position_count: 0 };
+  const book = { ok: true, snapshot_at: new Date(now).toISOString(), equities: empty, options: empty };
+  expect(completeBook(book, now)).toBe(true);
+  expect(completeBook(book, now + 180001)).toBe(false);
+  expect(completeBook({ ...book, options: null }, now)).toBe(false);
+  expect(completeBook({ ...book, ok: false }, now)).toBe(false);
+});
+
+test("explicit empty membership is measured zero", () => {
+  const html = render(<ScanFunnel scanFunnel={{ ok: true, counts: {}, members: { executed: [] } }} />);
+  expect(new DOMParser().parseFromString(html, "text/html").body.textContent).toContain("EXECUTED0");
 });

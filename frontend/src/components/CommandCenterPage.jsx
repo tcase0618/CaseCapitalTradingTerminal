@@ -1,8 +1,10 @@
+import { guardedPost } from "./guardedPost";
+import ScanEvidence, { cycleResult } from "./ScanEvidence";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, Search, RefreshCw } from "lucide-react";
 import { displayResource } from "../hooks/useDisplayResource";
 import { Link } from "react-router-dom";
-import axios from "axios";
+
 import { API } from "../config";
 import { toast } from "sonner";
 import { CrtShell, tokens } from "./CrtShell";
@@ -32,10 +34,7 @@ const scanCommands = [
     label: "Full Terminal Scan",
     endpoint: "/scan/full_terminal",
     method: "post",
-    complete: d => {
-      const s = d.summary || {};
-      return `${s.core_results || 0} core / ${s.strategy_candidates || 0} strategy / ${s.options_candidates || 0} options / ${s.pm_routable || 0} PM`;
-    },
+    complete: d => cycleResult(d).detail,
   },
   { id: "main", label: "Full Signal Scan", endpoint: "/scan/run", method: "post", complete: d => `${d.results?.length || 0} targets` },
   { id: "gov", label: "Gov Contracts Scan", endpoint: "/scan/gov", method: "post", complete: d => `${d.results?.length || 0} contract plays` },
@@ -109,6 +108,7 @@ function missionState(loading, ok, readyLabel, blockedLabel) {
 }
 
 function riskLevel(pos) {
+  if (pos?.unverified) return { label: "UNKNOWN", color: muted };
   if (pos?.below_stop) return { label: "STOP", color: "#f87171" };
   if (pos?.instrument === "OPTION") {
     const plpc = positionReturnPct(pos);
@@ -133,6 +133,7 @@ function riskLevel(pos) {
 }
 
 function stopDistanceLabel(pos) {
+  if (pos?.unverified) return "UNVERIFIED";
   if (pos?.instrument === "OPTION") {
     const plpc = positionReturnPct(pos);
     return plpc == null ? "OPT MARK" : `${plpc >= 0 ? "+" : ""}${plpc.toFixed(2)}% P/L`;
@@ -172,17 +173,31 @@ function optionRoot(symbol) {
   return m ? m[1] : String(symbol || "").toUpperCase();
 }
 
+export function completeBook(monitor, now = Date.now()) {
+  const stamp = monitor?.snapshot_at;
+  const age = now - Date.parse(stamp);
+  return monitor?.ok === true && typeof stamp === "string" && /(?:Z|[+-]\d\d:\d\d)$/.test(stamp)
+    && age >= 0 && age <= 180000 && !monitor.protection_unverified
+    && [monitor.equities, monitor.options].every(section =>
+      Array.isArray(section?.positions) && section.position_count === section.positions.length
+      && section.positions.every(row => typeof row?.symbol === "string" && row.symbol.trim()));
+}
+
 export function buildCommandPositions(tradeFloor, monitor) {
-  const equityStops = new Map(
-    (tradeFloor?.live_alpaca || []).map(p => [String(p.symbol || p.ticker || "").toUpperCase(), p]),
-  );
-  const equities = ((Array.isArray(monitor?.equities?.positions) ? monitor.equities.positions : tradeFloor?.live_alpaca) || [])
+  if (monitor?.ok === false) return [];
+  const paper = monitor?.equities?.broker === "alpaca";
+  const stops = paper && Array.isArray(tradeFloor?.live_alpaca) ? tradeFloor.live_alpaca : [];
+  const equities = (Array.isArray(monitor?.equities?.positions) ? monitor.equities.positions : [])
+    .filter(p => p && (p.symbol || p.ticker))
     .map(p => {
       const symbol = String(p.symbol || p.ticker || "").toUpperCase();
-      const stopRow = equityStops.get(symbol) || {};
+      const matches = stops.filter(row => String(row?.symbol || row?.ticker || "").toUpperCase() === symbol);
+      const unverified = !paper || p.asset_class === "public_equity" || matches.length !== 1;
+      const stopRow = unverified ? {} : matches[0];
       return {
         ...stopRow,
         ...p,
+        ...(unverified ? { current_stop: null, dist_to_stop_pct: null, below_stop: null, unverified: true } : {}),
         symbol,
         display_symbol: symbol,
         route_symbol: symbol,
@@ -190,7 +205,7 @@ export function buildCommandPositions(tradeFloor, monitor) {
         position_kind: "EQ",
       };
     });
-  const options = (monitor?.options?.positions || []).map(p => {
+  const options = (Array.isArray(monitor?.options?.positions) ? monitor.options.positions : []).filter(p => p?.symbol).map(p => {
     const symbol = String(p.symbol || "").toUpperCase();
     const root = optionRoot(symbol);
     return {
@@ -289,11 +304,14 @@ export default function CommandCenterPage() {
     const read = (path, setter) => {
       const resource = displayResource(`${API}${path}`, 20000);
       const cached = resource.getSnapshot();
-      if (cached.data != null && mounted.current) setter(cached.data);
+      if (!cached.error && cached.data != null && mounted.current) setter(cached.data);
       const promise = !force && cached.updatedAt && Date.now() - cached.updatedAt < 20000 ? Promise.resolve() : resource.refresh(force);
       return promise.then(() => {
         const state = resource.getSnapshot();
-        if (state.error) throw state.error;
+        if (state.error) {
+          if (mounted.current && (setter === setPositionMonitor || setter === setTradeFloor || setter === setScan || setter === setScanFunnel)) setter(null);
+          throw state.error;
+        }
         if (state.updatedAt) timestamps.push(state.updatedAt);
         if (mounted.current) setter(state.data);
       });
@@ -322,7 +340,8 @@ export default function CommandCenterPage() {
       const resource = displayResource(`${API}${path}`, 20000);
       const applySnapshot = () => {
         const state = resource.getSnapshot();
-        if (mounted.current && state.data != null) setter(state.data);
+        if (mounted.current && state.error && (setter === setPositionMonitor || setter === setTradeFloor || setter === setScan || setter === setScanFunnel)) setter(null);
+        else if (mounted.current && state.data != null) setter(state.data);
       };
       const off = resource.subscribe(applySnapshot, 20000);
       applySnapshot();
@@ -339,11 +358,16 @@ export default function CommandCenterPage() {
     () => buildCommandPositions(tradeFloor, positionMonitor),
     [tradeFloor, positionMonitor],
   );
-  const portfolioLoaded = Array.isArray(positionMonitor?.equities?.positions) || Array.isArray(tradeFloor?.live_alpaca);
+  const [clock, setClock] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setClock(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const portfolioLoaded = completeBook(positionMonitor, Math.max(clock, Date.now()));
   const portfolioTotals = useMemo(() => ({
-    marketValue: knownTotal(livePositions, "market_value"),
-    unrealizedPl: knownTotal(livePositions, "unrealized_pl"),
-  }), [livePositions]);
+    marketValue: knownTotal(portfolioLoaded ? livePositions : null, "market_value"),
+    unrealizedPl: knownTotal(portfolioLoaded ? livePositions : null, "unrealized_pl"),
+  }), [livePositions, portfolioLoaded]);
   const integrations = admin?.integrations || [];
   const pmSummary = pm?.summary || {};
   const account = health?.alpaca?.account || {};
@@ -359,10 +383,12 @@ export default function CommandCenterPage() {
   }, [scan]);
 
   const runCommand = async (cmd) => {
+    if (runningRef.current) return;
+    runningRef.current = cmd.id;
     setRunning(cmd.id);
     toast(`${cmd.label.toUpperCase()} INITIATED`);
     try {
-      const { data } = await axios[cmd.method](`${API}${cmd.endpoint}`);
+      const { data } = await guardedPost(`${API}${cmd.endpoint}`);
       if (cmd.validate && !cmd.validate(data)) {
         throw new Error(cmd.failure ? cmd.failure(data) : "command validation failed");
       }
@@ -375,8 +401,9 @@ export default function CommandCenterPage() {
       const detail = e?.response?.data?.detail || e?.message || "failed";
       const item = { id: cmd.id, label: cmd.label, detail, at: new Date().toISOString(), ok: false };
       setCompleted(prev => [item, ...prev.filter(x => x.id !== cmd.id)].slice(0, 8));
-      toast(`${cmd.label.toUpperCase()} FAILED - ${detail}`);
+      toast(`${cmd.label.toUpperCase()} NOT CONFIRMED - ${detail}`);
     } finally {
+      runningRef.current = null;
       setRunning(null);
     }
   };
@@ -386,7 +413,7 @@ export default function CommandCenterPage() {
     setBackendRefreshing(true);
     toast("BACKEND REFRESH INITIATED");
     try {
-      const { data } = await axios.post(`${API}/admin/backend_refresh`);
+      const { data } = await guardedPost(`${API}/admin/backend_refresh`);
       setStatus(data.status || null);
       setHealth(data.health || null);
       setAdmin({
@@ -444,10 +471,12 @@ export default function CommandCenterPage() {
       </div>
       <div className={`command-control-grid command-center-grid workspace-view-${workspaceView}`} style={commandGrid}>
         <OpsPanel title="SCAN FUNNEL" sub="TODAY" action={<button data-testid="backend-refresh-command-center" onClick={refreshBackend} disabled={backendRefreshing} style={tinyButton(accent2)}>{backendRefreshing ? "SYNC" : "REFRESH"}</button>}>
+          <ScanEvidence scan={scan} />
           <ScanFunnel scan={scan} scanFunnel={scanFunnel} pmSummary={pmSummary} gateDecision={gateDecision} livePositions={livePositions} />
         </OpsPanel>
 
         <OpsPanel title="LIVE POSITIONS RISK HEAT" action={<Link to="/trade-floor" style={tinyLink}>RISK VIEW</Link>}>
+          {!portfolioLoaded && <div role="status">Holdings snapshot incomplete or stale. Totals unverified.</div>}
           <PositionHeat positions={livePositions} loaded={portfolioLoaded} />
         </OpsPanel>
 
@@ -525,21 +554,19 @@ function OpsPanel({ title, sub, action, live = false, wide = false, children }) 
   );
 }
 
+function membership(d,key){
+ const rows=d?.members?.[key];
+ return d?.ok===true&&Array.isArray(rows)&&rows.every(x=>typeof x==="string"&&x.trim())?new Set(rows).size:null;
+}
 export function ScanFunnel({ scan, scanFunnel, pmSummary, gateDecision, livePositions }) {
   if (!scanFunnel?.counts) return <div><div className="workspace-funnel-stats" style={funnelStats}>{["SCANNED", "PM APPROVED", "GATED", "EXECUTED"].map(label => <FunnelStat key={label} label={label} value="--" color={muted} />)}</div><Empty text="Daily terminal funnel not loaded." /></div>;
-  const counts = scanFunnel?.counts || {};
-  // Daily counts must not borrow latest-snapshot PM or holdings statistics.
-  const count = key => {
-    const value = finiteValue(counts[key]);
-    return value != null && value >= 0 ? value : null;
-  };
+  const count = key => membership(scanFunnel,key==="scanned"?"core":key);
   const scanned = count("scanned");
   const watch = count("pm_watch");
   const rejected = count("pm_rejected");
   const approved = count("pm_approved");
-  const reviewed = knownSum(approved, watch, rejected);
   const routed = count("routed");
-  const unclassified = count("unclassified") ?? (routed != null && reviewed != null && routed >= reviewed ? routed - reviewed : null);
+  const unclassified = null;
   const gated = count("gated");
   const executed = count("executed");
   const bars = [
@@ -556,6 +583,8 @@ export function ScanFunnel({ scan, scanFunnel, pmSummary, gateDecision, livePosi
         <FunnelStat label="GATED" value={gated} color={accent} />
         <FunnelStat label="EXECUTED" value={executed} color="#4ade80" />
       </div>
+      <div>ET {String(scanFunnel.date_et || "Unknown")} · Latest core {String(scanFunnel.latest_scan_at || "Unknown")} · PM {String(scanFunnel.latest_pm_at || "Unknown")}</div>
+      <div>Unique core tickers · Combined membership is a union. Gate, order and fill coverage unknown.</div>
       <div style={funnelWave} aria-hidden="true">
         {[8, 32, 62, 88].map((left, i) => <span key={left} style={{ ...funnelMarker, left: `${left}%`, background: i < 2 ? accent2 : i === 2 ? accent : "#4ade80" }} />)}
       </div>
@@ -654,7 +683,7 @@ export function PositionHeat({ positions = [], loaded = true }) {
             <span>{fmtQty(p.qty ?? p.quantity)}</span>
             <span>{fmtMoney2(p.market_value).replace("+", "")}</span>
             <span style={{ color: pl == null ? muted : pl >= 0 ? "#4ade80" : "#f87171" }}>{fmtMoney2(pl)}</span>
-            <span title={p.current_stop ? `Stop $${Number(p.current_stop).toFixed(2)}` : "No stop ledger record"} style={{ color: stopDistanceColor(p) }}>{stopDistanceLabel(p)}</span>
+            <span title={p.unverified ? "No verified stop for this broker holding" : p.current_stop ? `Stop $${Number(p.current_stop).toFixed(2)}` : "No stop ledger record"} style={{ color: stopDistanceColor(p) }}>{stopDistanceLabel(p)}</span>
             <span style={{ ...riskBadge, background: `${risk.color}cc`, color: "#06100b" }}>{risk.label}</span>
           </Link>
         );

@@ -1,3 +1,4 @@
+import { guardedPost } from "./guardedPost";
 import { WeekCoverage, earningsEvidence } from "./CalendarEvidence";
 import { useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
@@ -110,7 +111,7 @@ export default function EarningsPage() {
     setDispatching(true);
     setDispatchStatus("");
     try {
-      const res = await axios.post(`${API}/v32/earnings_divergences/dispatch`, null, { params: { week_offset: weekOffset } });
+      const res = await guardedPost(`${API}/v32/earnings_divergences/dispatch`, null, { params: { week_offset: weekOffset } });
       if (weekRef.current === weekOffset) setDispatchStatus(res.data?.ok ? `SENT ${res.data.divergence_count ?? "-"}` : "SEND FAILED");
     } catch {
       if (weekRef.current === weekOffset) setDispatchStatus("SEND FAILED");
@@ -123,7 +124,7 @@ export default function EarningsPage() {
     setRouting(true);
     setRouteStatus("");
     try {
-      const res = await axios.post(`${API}/v32/earnings_pm/route`, null, { params: { week_offset: weekOffset, min_score: 58 } });
+      const res = await guardedPost(`${API}/v32/earnings_pm/route`, null, { params: { week_offset: weekOffset, min_score: 58 } });
       if (weekRef.current === weekOffset) setRouteStatus(res.data?.ok ? `PM ROUTED ${res.data.routed ?? "-"}` : "PM ROUTE FAILED");
     } catch {
       if (weekRef.current === weekOffset) setRouteStatus("PM ROUTE FAILED");
