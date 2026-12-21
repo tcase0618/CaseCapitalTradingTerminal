@@ -587,7 +587,8 @@ async function checkBackend(setBackend, setBootChecks, isDesktop = false) {
     ? ["http://127.0.0.1:8001", "http://localhost:8001"]
     : [];
   const bases = [
-    BACKEND_BASE_URL,
+    // Same-origin browser builds have no configured base; probe the page origin.
+    BACKEND_BASE_URL || browserBase,
     isLocalBackendBase(BACKEND_BASE_URL) ? browserBase : "",
     ...localBases,
   ].filter(Boolean);
