@@ -873,29 +873,74 @@ async def get_history(ticker: str, days: int = 120,
 
 async def get_history_range(ticker: str, from_iso: str, to_iso: str,
                               force: bool = False) -> dict[str, float]:
-    """Daily closes between two ISO dates. Bypasses TTL cache when from/to is custom."""
+    """Completed regular-session closes in an exact historical date range.
+
+    Public's period is relative to *today*, not to the requested end date.
+    Incomplete source windows must not masquerade as full historical data.
+    Return an empty result if neither source covers all completed sessions.
+    """
     ticker = (ticker or "").upper().strip()
     if not ticker:
         return {}
+    try:
+        from zoneinfo import ZoneInfo
+        import exchange_calendars
+        start = datetime.fromisoformat(from_iso).date()
+        end = datetime.fromisoformat(to_iso).date()
+        now = _now()
+        today = now.astimezone(ZoneInfo("America/New_York")).date()
+        end = min(end, today)
+        if start > end:
+            return {}
+        calendar = exchange_calendars.get_calendar(
+            "XNYS", start=(start - timedelta(days=7)).isoformat(),
+            end=(end + timedelta(days=7)).isoformat(),
+        )
+        expected = {
+            day.date().isoformat() for day in calendar.sessions_in_range(start.isoformat(), end.isoformat())
+            if calendar.session_close(day).to_pydatetime() <= now
+        }
+    except Exception as exc:
+        logger.warning("historical range calendar unavailable for %s: %s", ticker, exc.__class__.__name__)
+        return {}
+    if not expected:
+        return {}
+    def covered(rows):
+        closes = {}
+        for day, value in rows.items():
+            try:
+                value = float(value)
+            except (ValueError, TypeError):
+                continue
+            if day in expected and math.isfinite(value) and value > 0:
+                closes[day] = value
+        return dict(sorted(closes.items())) if set(closes) == expected else {}
     if _public_configured():
         try:
             from . import public_api
-            start = datetime.fromisoformat(from_iso).date()
-            end = datetime.fromisoformat(to_iso).date()
             async with public_api.PublicAPIClient() as client:
-                payload = await client.bars(ticker, days=max(1, (end - start).days + 10))
+                payload = await client.bars(ticker, days=max(1, (today - start).days + 10))
             closes = {}
+            conflicts = set()
             for bar in payload.get("bars") or []:
                 timestamp = bar.get("timestamp") or bar.get("time")
-                close = bar.get("close") or bar.get("c")
+                close = bar.get("close") if bar.get("close") is not None else bar.get("c")
                 day = str(timestamp)[:10] if timestamp else ""
-                if day and close is not None and from_iso <= day <= to_iso:
-                    closes[day] = float(close)
-            if closes:
-                return closes
+                if day in expected and close is not None:
+                    if day in closes and closes[day] != close:
+                        conflicts.add(day)
+                    closes[day] = close
+            for day in conflicts:
+                closes.pop(day, None)
+            complete = covered(closes)
+            if complete:
+                return complete
+            logger.debug("Public historical range incomplete %s: expected %d, received %d", ticker, len(expected), len(closes))
         except Exception as exc:
             logger.debug("public history range %s failed; falling back: %s", ticker, exc)
-    return await _massive_range(ticker, from_iso, to_iso)
+    # Existing configured fallback only. Never fill missing days from a current
+    # quote or blend sources to fabricate a complete historical series.
+    return covered(await _massive_range(ticker, start.isoformat(), end.isoformat()))
 
 
 async def get_close_on_date(ticker: str, date_iso: str, *, exact: bool = False) -> float | None:

@@ -450,7 +450,72 @@ class PostgresCollection:
                         if op == "$push" or item not in arr: arr.append(item)
                     _path_set(existing, key, arr)
 
-    async def _persist_updated(self, existing: dict[str, Any], update: dict[str, Any], *, inserted: bool) -> PostgresResult:
+    async def _persist_trade_locked(self, existing, update, *, query=None) -> PostgresResult:
+        """Serialize existing trade-row updates; reapply against the locked row.
+
+        The JSONB compatibility layer previously read and replaced a whole
+        document, allowing delayed reconciliation to erase a concurrent
+        ratchet maximum. Scope this transaction to existing tf_trades rows.
+        It never claims a missing or no-longer-matching row was updated.
+        """
+        global _last_error
+        if not await init_schema() or _pool is None:
+            raise RuntimeError(_last_error or "Postgres trade update failed")
+        key = doc_key(self.name, existing)
+        try:
+            async with _pool.acquire() as conn, conn.transaction():
+                row = await conn.fetchrow(
+                    "select payload from cc_collection_snapshots where collection=$1 and doc_key=$2 for update",
+                    self.name, key,
+                )
+                if row is None:
+                    return PostgresResult(matched_count=0, modified_count=0, upserted_id=None)
+                latest = row["payload"]
+                if isinstance(latest, str):
+                    latest = json.loads(latest)
+                if not isinstance(latest, dict) or not _matches(latest, query):
+                    return PostgresResult(matched_count=0, modified_count=0, upserted_id=None)
+                if doc_key(self.name, latest) != key:
+                    raise RuntimeError("Trade row identity changed")
+                updated = copy.deepcopy(latest)
+                self._apply_update(updated, update, inserted=False)
+                # For the SAME Public trade, protection is monotonic. Do not
+                # let a stale reconciliation $set or $unset lower/erase it.
+                if str(latest.get("broker_base") or "").lower() == "public" and latest.get("client_order_id"):
+                    if updated.get("client_order_id") != latest.get("client_order_id") or updated.get("broker_base") != latest.get("broker_base"):
+                        raise RuntimeError("Public trade identity changed")
+                    for field in ("current_stop", "pm_active_stop", "peak_price_since_entry", "pm_ratchet_level"):
+                        old, new = latest.get(field), updated.get(field)
+                        def valid(v):
+                            return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                        if valid(old) and (not valid(new) or new < old):
+                            updated[field] = old
+                if doc_key(self.name, updated) != key:
+                    raise RuntimeError("Trade natural key changed")
+                if latest == updated:
+                    return PostgresResult(matched_count=1, modified_count=0, upserted_id=None)
+                clean = normalize_json(updated)
+                raw = json.dumps(clean, default=_json_default)
+                status = await conn.execute(
+                    "update cc_collection_snapshots set payload=$3::jsonb, updated_at=now() where collection=$1 and doc_key=$2",
+                    self.name, key, raw,
+                )
+                if status != "UPDATE 1":
+                    raise RuntimeError("Trade row update was not acknowledged")
+                if _record_update_event(self.name, latest, updated):
+                    await conn.execute(
+                        "insert into cc_events(collection, natural_key, event_type, source, occurred_at, payload) values($1,$2,$3,$4,$5,$6::jsonb)",
+                        self.name, key, "upsert", "case-capital", occurred_at(updated), raw,
+                    )
+            _last_error = None
+            return PostgresResult(matched_count=1, modified_count=1, upserted_id=None)
+        except Exception as exc:
+            _last_error = str(exc)[:500]
+            raise RuntimeError(_last_error) from exc
+
+    async def _persist_updated(self, existing: dict[str, Any], update: dict[str, Any], *, inserted: bool, query=None) -> PostgresResult:
+        if self.name == "tf_trades" and not inserted:
+            return await self._persist_trade_locked(existing, update, query=query)
         original = copy.deepcopy(existing)
         self._apply_update(existing, update, inserted=inserted)
         if existing == original:
@@ -468,7 +533,7 @@ class PostgresCollection:
                 return PostgresResult(matched_count=0, modified_count=0, upserted_id=None)
             existing = {k: v for k, v in query.items() if not k.startswith("$") and not isinstance(v, dict)}
             inserted = True
-        return await self._persist_updated(existing, update, inserted=inserted)
+        return await self._persist_updated(existing, update, inserted=inserted, query=query)
 
     async def update_many(self, query: dict[str, Any], update: dict[str, Any], upsert: bool = False, **kwargs: Any) -> PostgresResult:
         rows, _ = await self._read(query)
@@ -476,7 +541,7 @@ class PostgresCollection:
             return await self.update_one(query, update, upsert=True)
         modified = 0
         for row in rows:
-            result = await self._persist_updated(row, update, inserted=False)
+            result = await self._persist_updated(row, update, inserted=False, query=query)
             modified += result.modified_count
         return PostgresResult(matched_count=len(rows), modified_count=modified)
 

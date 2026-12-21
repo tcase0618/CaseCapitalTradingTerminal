@@ -832,7 +832,7 @@ async def test_public_execution_uses_fresh_quote_and_submits_order(monkeypatch, 
             return None
 
         async def portfolio(self):
-            return {"positions": [], "buyingPower": {"cashOnlyBuyingPower": "12.00"}}
+            return {"positions": [], "totalAccountValue": "100.00", "buyingPower": {"cashOnlyBuyingPower": "12.00"}}
 
         async def accounts(self):
             return {"accounts": [{"accountId": "acct-1", "tradePermissions": "BUY_AND_SELL"}]}
@@ -860,6 +860,8 @@ async def test_public_execution_uses_fresh_quote_and_submits_order(monkeypatch, 
     monkeypatch.setattr(public_execution, "enabled", lambda: True)
     monkeypatch.setattr(public_execution, "reconciliation_health", lambda: _healthy())
     monkeypatch.setattr(public_execution.execution_safety, "add_risk_allowed", lambda _scope: _allowed())
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(public_execution.safety, "check_daily_loss", AsyncMock(return_value={"ok": True, "tripped": False}))
     monkeypatch.setattr(public_execution.execution_safety, "claim_execution_intent", lambda **_kwargs: _claimed())
     monkeypatch.setattr(public_execution.execution_safety, "mark_execution_intent", lambda *_args, **_kwargs: _marked())
     monkeypatch.setattr(public_execution, "get_db", lambda: SimpleNamespace(tf_trades=fake_trades))

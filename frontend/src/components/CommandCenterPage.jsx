@@ -1,3 +1,4 @@
+import PublicProtection from "./PublicProtection";
 import { guardedPost } from "./guardedPost";
 import ScanEvidence, { cycleResult } from "./ScanEvidence";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -459,6 +460,7 @@ export default function CommandCenterPage() {
         ]}
       />
 
+      <PublicProtection />
       <section className="workspace-overview" aria-label="Portfolio overview">
         <div><span>HELD POSITIONS</span><strong>{portfolioLoaded ? livePositions.length : "--"}</strong><small>Equities + paper options</small></div>
         <div><span>MARKET VALUE</span><strong>{!portfolioLoaded ? "--" : fmtMoney2(portfolioTotals.marketValue).replace("+", "")}</strong><small>Combined display, not deployable cash</small></div>

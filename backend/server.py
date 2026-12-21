@@ -401,6 +401,12 @@ async def position_monitor_latest():
     return {"ok": False, "status": "MISSING", "snapshot_at": None, "totals": None, "equities": {}, "options": {}}
 
 
+@api.get("/position_monitor/public_protection")
+async def saved_public_protection():
+    from services import saved_protection
+    return await saved_protection.latest()
+
+
 @api.get("/position_monitor/history")
 async def position_monitor_history(limit: int = 96):
     db = get_db()

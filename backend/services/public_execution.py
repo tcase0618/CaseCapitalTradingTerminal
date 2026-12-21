@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import asyncio
+import copy
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -1277,7 +1278,32 @@ def _cash_buying_power(payload: dict[str, Any]) -> float | None:
     return None
 
 
+_portfolio_state_inflight: dict[str, asyncio.Task] = {}
+
+
 async def portfolio_state() -> dict[str, Any]:
+    """Coalesce simultaneous read-only account snapshots; never cache a stale one.
+
+    Execution still obtains its own dispatch-time portfolio directly from
+    the client. Each display/monitor consumer gets an independent copy.
+    """
+    if not enabled():
+        return {"ok": False, "reason": "public_live_equity_disabled", "broker": BROKER_BASE}
+    account_id = str(public_api.config().account_id or "")
+    if not account_id:
+        return {"ok": False, "reason": "public_account_identity_unavailable", "broker": BROKER_BASE}
+    task = _portfolio_state_inflight.get(account_id)
+    if task is None or task.done():
+        task = asyncio.create_task(_read_portfolio_state())
+        _portfolio_state_inflight[account_id] = task
+        def remove(completed):
+            if _portfolio_state_inflight.get(account_id) is completed:
+                _portfolio_state_inflight.pop(account_id, None)
+        task.add_done_callback(remove)
+    return copy.deepcopy(await asyncio.shield(task))
+
+
+async def _read_portfolio_state() -> dict[str, Any]:
     """Return the live Public equity book in a PM-safe normalized shape.
 
     Portfolio construction must use the same broker book that will receive an
@@ -1291,6 +1317,13 @@ async def portfolio_state() -> dict[str, Any]:
             payload = await client.portfolio()
     except Exception as exc:
         return {"ok": False, "reason": f"public_portfolio_unavailable:{exc.__class__.__name__}", "broker": BROKER_BASE}
+
+    if not isinstance(payload, dict):
+        return {"ok": False, "reason": "public_portfolio_payload_invalid", "broker": BROKER_BASE}
+    raw_positions = payload.get("positions") if "positions" in payload else payload.get("holdings")
+    raw_orders = payload.get("orders")
+    if not isinstance(raw_positions, list) or not isinstance(raw_orders, list) or any(not isinstance(r, dict) or not _symbol(r) for r in raw_positions) or any(not isinstance(r, dict) for r in raw_orders):
+        return {"ok": False, "reason": "public_portfolio_membership_unverified", "broker": BROKER_BASE}
 
     positions: list[dict[str, Any]] = []
     for raw in _positions(payload):
@@ -1325,7 +1358,10 @@ async def portfolio_state() -> dict[str, Any]:
             "symbol": _symbol(order),
             "side": order.get("side"),
             "type": order.get("orderType") or order.get("type"),
-            "qty": order.get("quantity") or order.get("filledQuantity"),
+            "qty": order.get("quantity"),
+            "filled_quantity": order.get("filledQuantity"),
+            "remaining_quantity": order.get("remainingQuantity"),
+            "stop_price": order.get("stopPrice") or order.get("stop_price"),
             "notional": order.get("amount") or order.get("orderValue"),
             "limit_price": order.get("limitPrice") or order.get("limit_price"),
             "status": status,
@@ -1333,13 +1369,15 @@ async def portfolio_state() -> dict[str, Any]:
         })
     total_value = _num(payload.get("totalAccountValue") or payload.get("total_account_value"))
     cash = _cash_buying_power(payload)
-    if total_value <= 0:
+    equity_verified = bool(math.isfinite(total_value) and total_value > 0)
+    if not equity_verified:
         total_value = (cash or 0.0) + sum(_num(position.get("market_value")) for position in positions)
     return {
         "ok": bool(total_value > 0 and cash is not None),
         "reason": None if total_value > 0 and cash is not None else "public_portfolio_incomplete",
         "broker": BROKER_BASE,
         "equity": round(total_value, 2),
+        "equity_verified": equity_verified,
         "cash_buying_power": round(cash, 2) if cash is not None else None,
         "positions": positions,
         "position_count": len(positions),
@@ -1651,6 +1689,10 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
         allowed, permission_reason = _account_allows_buys(account, account_id)
         if not allowed:
             reason = permission_reason or "public_account_buy_permission_unavailable"
+            return {"skipped": False, "reason": reason, "executed": [], "rejected": [{"ticker": "", "reason": reason}]}
+        breaker = await safety.check_daily_loss({"equity": _num(portfolio.get("totalAccountValue") or portfolio.get("total_account_value")), "broker": "public"}, source="public_equity_entry", broker="public")
+        if not breaker.get("ok") or breaker.get("tripped"):
+            reason = breaker.get("reason") or ("public_daily_loss_breaker" if breaker.get("tripped") else "public_daily_loss_unverified")
             return {"skipped": False, "reason": reason, "executed": [], "rejected": [{"ticker": "", "reason": reason}]}
         buying_power = _cash_buying_power(portfolio)
         if buying_power is None:
