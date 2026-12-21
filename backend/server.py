@@ -278,6 +278,16 @@ async def auth_preview(payload: AuthPreviewRequest | None = None, request: Reque
     }
 
 
+def _independent_session_secret() -> bool:
+    secret = os.environ.get("TERMINAL_SESSION_SECRET", "").strip()
+    return len(secret) >= 32 and secret != _operator_hash()
+
+
+def _telegram_webhook_wanted() -> bool:
+    enabled = os.environ.get("TELEGRAM_WEBHOOK_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+    return bool(enabled and os.environ.get("TELEGRAM_BOT_TOKEN"))
+
+
 @api.get("/admin/config/validation")
 async def admin_config_validation():
     """Expose deployment safety checks without returning secrets."""
@@ -292,6 +302,11 @@ async def admin_config_validation():
         {"key": "options_execution_explicit", "ok": not cloud or "ENABLE_OPTIONS_EXECUTION" in os.environ, "severity": "high"},
         {"key": "indicative_execution_scoped", "ok": not (options_enabled and os.environ.get("OPTIONS_ALLOW_INDICATIVE_EXECUTION", "false").lower() in {"1", "true", "yes", "on"} and "paper-api.alpaca.markets" not in os.environ.get("OPTIONS_APCA_API_BASE_URL", "").lower()), "severity": "critical"},
         {"key": "operator_secret", "ok": not cloud or bool(_operator_hash()), "severity": "critical"},
+        # Without its own secret, session tokens are signed with the access-code
+        # hash, so one leaked token lets an attacker brute-force the code offline.
+        {"key": "session_secret_independent", "ok": not cloud or _independent_session_secret(), "severity": "high"},
+        {"key": "public_base_url_https", "ok": not cloud or urlparse(os.environ.get("PUBLIC_BASE_URL", "")).scheme.lower() == "https", "severity": "high"},
+        {"key": "telegram_webhook_secret", "ok": not _telegram_webhook_wanted() or bool(os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()), "severity": "high"},
     ]
     return {"ok": all(item["ok"] for item in checks), "cloud": cloud, "checks": checks}
 
