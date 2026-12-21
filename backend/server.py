@@ -1625,6 +1625,14 @@ async def scan_funnel_today():
     }
 
 
+@api.get("/scan/early_finding")
+async def scan_early_finding():
+    from services import early_finding, postgres_store
+    if not postgres_store.schema_ready():
+        raise HTTPException(status_code=503, detail="Scan storage unavailable")
+    return await early_finding.read(get_db())
+
+
 @api.get("/scan/candidate_ledger")
 async def scan_candidate_ledger(rebuild: bool = True):
     from services import candidate_ledger

@@ -14,9 +14,9 @@ jest.mock("react-router-dom", () => ({ MemoryRouter: ({ children }) => <>{childr
 const render = element => renderToString(<MemoryRouter>{element}</MemoryRouter>);
 const holdings = Array.from({ length: 15 }, (_, index) => ({ symbol: `STOCK${index}`, market_value: 10, unrealized_pl: 1, qty: 1, instrument: "EQUITY" }));
 
-test("all 23 workspaces are independently loadable with unique paths", () => {
-  expect(pages).toHaveLength(23);
-  expect(new Set(pages.map(page => page.path)).size).toBe(23);
+test("all 24 workspaces are independently loadable with unique paths", () => {
+  expect(pages).toHaveLength(24);
+  expect(new Set(pages.map(page => page.path)).size).toBe(24);
   expect(pages.every(page => typeof page.load === "function")).toBe(true);
 });
 
