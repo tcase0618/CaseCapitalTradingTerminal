@@ -134,7 +134,7 @@ def _retryable_read_response(response: httpx.Response) -> bool:
     if response.status_code != 400:
         return False
     body = response.text.lower()
-    return "upstream response" in body and any(code in body for code in ("408", "502", "503", "504", "gateway time-out", "gateway timeout"))
+    return "upstream response" in body or "gateway time-out" in body or "gateway timeout" in body
 
 
 async def _apply_transient_read_backoff(attempt: int) -> None:
@@ -395,7 +395,8 @@ class PublicAPIClient:
         # monitor opens several short-lived clients, so per-client retries
         # create a thundering herd after a Public 429.
         refreshed = False
-        for attempt in range(3):
+        placement = method.upper() == "POST" and path.rstrip("/").endswith("/order")
+        for attempt in range(1 if placement else 3):
             await _wait_for_request_slot()
             if dispatch_check:
                 dispatch_check()
@@ -413,13 +414,17 @@ class PublicAPIClient:
                     await _apply_transient_read_backoff(attempt)
                     continue
                 raise PublicAPIError(f"Public API transport failure: {exc.__class__.__name__}") from exc
-            if dispatch_check and _retryable_read_response(response):
+            if placement and _retryable_read_response(response):
+                if response.status_code == 429:
+                    await _apply_rate_limit_backoff(response, attempt)
                 # Wrapped upstream 400/5xx/429 may be an ambiguous placement.
                 raise PublicHTTPError(response)
-            if dispatch_check and response.status_code in {400, 401, 403, 422}:
+            if placement and response.status_code in {400, 401, 403, 422}:
                 if "not allowed on lit exchanges" in response.text.lower() or '"code":145' in response.text.replace(" ", ""):
                     raise PublicRejected("Public stop not allowed on lit exchanges")
                 raise PublicRejected(f"Public order rejected HTTP {response.status_code}")
+            if placement:
+                return self._decode(response)
             if response.status_code == 401 and not refreshed:
                 refreshed = True
                 await self._refresh_access_token()
@@ -800,7 +805,7 @@ class PublicAPIClient:
             mutation=True,
         )
 
-    async def _validated_placement(self, payload, account_id, quote_time, before_place=None):
+    async def _validated_placement(self, payload, account_id, quote_time, before_place=None, placement_deadline=None):
         if self.cfg.research_only or not self.cfg.live_equity_enabled:
             raise PublicTradingBlocked("Public equity order blocked by configuration")
         account = self._account(account_id)
@@ -854,9 +859,13 @@ class PublicAPIClient:
                 await before_place(payload, account)
             except Exception as exc:
                 raise PublicTradingBlocked("Public emergency exit dispatch receipt not durable") from exc
+        def verify_dispatch():
+            _check_dispatch(payload, quote_time)
+            if placement_deadline is not None and datetime.now(timezone.utc) >= placement_deadline:
+                raise PublicRefreshRequired("Public placement deadline elapsed in queue")
         placed = await self._request(
             "POST", f"/userapigateway/trading/{account}/order", payload=payload, mutation=True,
-            dispatch_check=lambda: _check_dispatch(payload, quote_time),
+            dispatch_check=verify_dispatch,
         )
         if not isinstance(placed, dict) or placed.get("orderId") != payload["orderId"]:
             raise PublicAPIError("Public placement unconfirmed, reconcile submitted UUID")

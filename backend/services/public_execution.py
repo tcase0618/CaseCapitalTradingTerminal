@@ -1886,6 +1886,37 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
     return {"skipped": False, "executed": executed, "rejected": rejected, "rejection_reason_counts": dict(Counter(item.get("reason", "unknown") for item in rejected))}
 
 
+def _exit_retry_root(trade, ticker):
+    return trade.get("emergency_exit_retry_root") or execution_safety.stable_client_order_id(
+        "public_exit", trade.get("client_order_id"), ticker,
+        trade.get("emergency_exit_previous_order_id"), prefix="public",
+    )
+
+
+def _exit_terminal_receipt(trade, update, key, order_id, status):
+    receipt = {"key": key, "order_id": order_id, "status": status}
+    root, attempt = trade.get("emergency_exit_retry_root"), trade.get("emergency_exit_retry_attempt")
+    residual = _num(update.get("qty_remaining", _qty(trade)))
+    if (isinstance(root, str) and root and isinstance(attempt, int) and not isinstance(attempt, bool)
+            and 0 <= attempt < 3 and residual > 0
+            and status in {"FILLED", "CANCELLED", "CANCELED", "EXPIRED"}):
+        expected = root if attempt == 0 else execution_safety.stable_client_order_id(root, "retry", attempt, prefix="public")
+        if key == expected:
+            receipt.update(retry_root=root, retry_attempt=attempt,
+                           retry_at=(datetime.now(timezone.utc) + timedelta(seconds=(60, 120, 240)[attempt])).isoformat())
+    return receipt
+
+
+def _exit_retry_permitted(prior, root, attempt, key):
+    if prior.get("status") in {"exit_preflight_rejected", "exit_broker_rejected"}:
+        return True
+    details = prior.get("details") or {}
+    return (prior.get("status") == "exit_reconciled"
+            and details.get("retry_root") == root and details.get("retry_attempt") == attempt
+            and details.get("order_id") == _public_order_uuid(key)
+            and details.get("status") in {"FILLED", "CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"})
+
+
 def _exit_intent_expected(key, ticker, status):
     return {"client_order_id": key, "scope": "public_equity_exit",
             "symbol": ticker, "side": "sell", **status}
@@ -1905,8 +1936,13 @@ async def _finish_emergency_reconciliation(db, row):
             or order_id not in {row.get("emergency_exit_order_id"), row.get("emergency_exit_previous_order_id")}
             or receipt.get("status") not in {"FILLED", "CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}):
         raise RuntimeError("Emergency reconciliation receipt mismatch")
+    details = {"order_id": order_id, "status": receipt.get("status")}
+    if (receipt.get("retry_root") and receipt.get("retry_root") == row.get("emergency_exit_retry_root")
+            and receipt.get("retry_attempt") == row.get("emergency_exit_retry_attempt")
+            and receipt.get("retry_at")):
+        details.update(retry_root=receipt["retry_root"], retry_attempt=receipt["retry_attempt"], retry_at=receipt["retry_at"])
     await execution_safety.mark_execution_intent(
-        key, "exit_reconciled", {"order_id": order_id, "status": receipt.get("status")},
+        key, "exit_reconciled", details,
         expected=_exit_intent_expected(key, _symbol(row), {
             "$or": [
                 {"status": "exit_outcome_unknown", "details.expected_order_id": order_id},
@@ -2206,7 +2242,8 @@ async def reconcile() -> dict[str, Any]:
                 query.update(emergency_exit_order_id=emergency_id,
                              emergency_exit_filled_qty=trade.get("emergency_exit_filled_qty"))
                 if terminal_exit:
-                    update["emergency_exit_reconcile_pending"] = {"key": recovery_key, "order_id": emergency_id, "status": emergency_status}
+                    update["emergency_exit_reconcile_pending"] = _exit_terminal_receipt(
+                        trade, update, recovery_key, emergency_id, emergency_status)
             persisted = await db.tf_trades.update_one(query, {"$set": update})
             if recovery_key and getattr(persisted, "matched_count", 0) != 1:
                 poll_errors += 1
@@ -2541,19 +2578,28 @@ def _exit_account_fingerprint(account: str) -> str:
     return hashlib.sha256(("public-exit-account:" + account).encode()).hexdigest()
 
 
-async def _persist_exit_dispatch(db, trade, key, payload, account):
+async def _persist_exit_dispatch(db, trade, key, payload, account, attempt=0):
     """Save the exact Public UUID/body before dispatch; never reconstruct it later."""
     expected = _public_order_uuid(key)
+    root = trade.get("emergency_exit_retry_root") or (_exit_retry_root(trade, _symbol(trade)) if attempt else key)
+    expected_key = root if not attempt else execution_safety.stable_client_order_id(root, "retry", attempt, prefix="public")
+    if key != expected_key or not 0 <= attempt <= 3:
+        raise RuntimeError("Public exit retry budget identity mismatch")
     if payload.get("orderId") != expected:
         raise RuntimeError("Public recovery payload identity mismatch")
     result = await db.tf_trades.update_one(
         {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE,
-         "status": "OPEN", "emergency_exit_order_id": None},
+         "status": "OPEN", "emergency_exit_order_id": None,
+         "emergency_exit_reconcile_pending": None,
+         "emergency_exit_retry_root": trade.get("emergency_exit_retry_root"),
+         "emergency_exit_previous_order_id": trade.get("emergency_exit_previous_order_id")},
         {"$set": {
             "emergency_exit_order_id": expected,
             "emergency_exit_status": "OUTCOME_UNKNOWN",
             "emergency_exit_recovery": True,
             "emergency_exit_recovery_key": key,
+            "emergency_exit_retry_root": root,
+            "emergency_exit_retry_attempt": attempt,
             "emergency_exit_order_qty": float(payload["quantity"]),
             "emergency_exit_replay_payload": copy.deepcopy(payload),
             "emergency_exit_replay_account": _exit_account_fingerprint(account),
@@ -2670,7 +2716,8 @@ async def _recover_unknown_exit(client, db, trade, quote):
             return "public_exit_recovery_quote_or_session_changed"
         # Preserve T-Dot's stricter account/instrument/validated preflight
         # and final session/quote dispatch gate. Exact body, exact UUID.
-        placed = (await client._validated_placement(payload, account, quote.get("quote_time"))).get("order") or {}
+        placed = (await client._validated_placement(payload, account, quote.get("quote_time"),
+            placement_deadline=at + timedelta(seconds=120))).get("order") or {}
         if str(placed.get("orderId") or placed.get("id") or "") != expected:
             return "public_exit_recovery_response_unverified"
         # Preserve the unknown intent until actual broker reconciliation. An
@@ -2695,10 +2742,7 @@ _public_order_uuid = public_api.PublicAPIClient._order_id
 
 
 async def _claim_monitored_exit(trade, ticker, metadata):
-    root = execution_safety.stable_client_order_id(
-        "public_exit", trade.get("client_order_id"), ticker,
-        trade.get("emergency_exit_previous_order_id"), prefix="public",
-    )
+    root = _exit_retry_root(trade, ticker)
     client_id = root
     for attempt in range(len(_EXIT_BACKOFF) + 1):
         claim = await execution_safety.claim_execution_intent(
@@ -2708,7 +2752,7 @@ async def _claim_monitored_exit(trade, ticker, metadata):
         if claim.get("ok"):
             return client_id, attempt, None
         prior = claim.get("existing") or {}
-        if prior.get("status") not in {"exit_preflight_rejected", "exit_broker_rejected"}:
+        if not _exit_retry_permitted(prior, root, attempt, client_id):
             # Includes legacy broker_rejected (also used for transport errors),
             # in-flight workers and crashes between placement and ledger write.
             return client_id, attempt, "exit_intent_unresolved_check_broker"
@@ -2868,7 +2912,7 @@ async def process_protective_exits() -> dict[str, Any]:
                 async def record_dispatch(payload, account):
                     nonlocal dispatch_recorded, durability_failed
                     try:
-                        await _persist_exit_dispatch(db, trade, client_id, payload, account)
+                        await _persist_exit_dispatch(db, trade, client_id, payload, account, attempt)
                     except Exception:
                         durability_failed = True
                         raise

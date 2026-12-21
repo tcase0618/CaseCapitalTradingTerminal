@@ -56,7 +56,7 @@ class Broker:
         self.search_orders = AsyncMock(return_value={"orders":[]})
         self.preflight_single_leg = AsyncMock(return_value={"orderValue": 21})
         self.place_order = AsyncMock(return_value={"orderId":UUID})
-        async def validated(payload,account,quote_time):
+        async def validated(payload,account,quote_time,placement_deadline=None):
             await self.preflight_single_leg(payload,account_id=account)
             if self.preflight_single_leg.return_value.get("outcome")=="REJECTED":
                 raise a.PublicPreflightRejected("test rejection")
@@ -165,6 +165,8 @@ async def test_terminal_receipt_survives_interrupted_intent_release(monkeypatch)
 def test_wrapped_400_is_not_definite_rejection():
     assert not http_error(400,"invalid quantity").transport_ambiguous
     assert http_error(400,"upstream response 504").transport_ambiguous
+    assert http_error(400,"upstream response 429").transport_ambiguous
+    assert http_error(400,"upstream response 500").transport_ambiguous
     assert http_error(500).transport_ambiguous
 
 
@@ -445,3 +447,131 @@ async def test_monitor_cannot_dispatch_or_clear_receipt_on_missing_intent(monkey
     assert not again["ok"] and not again["submitted"]
     b.place_order.assert_not_awaited()
     assert claim.await_count==1
+
+@pytest.mark.asyncio
+async def test_terminal_cancellation_budget_cannot_reset_when_previous_order_id_changes(monkeypatch):
+    b,t,db,q=fixture(monkeypatch)
+    t.update(emergency_exit_order_id=None,emergency_exit_recovery_key=None,
+             emergency_exit_replay_payload=None,emergency_exit_status=None)
+    root=e._exit_retry_root(t,"TEST")
+    seen={}
+    async def claim(*,client_order_id,**kwargs):
+        if client_order_id in seen: return {"ok":False,"existing":seen[client_order_id]}
+        seen[client_order_id]={"status":"claimed"}
+        return {"ok":True}
+    monkeypatch.setattr(e.execution_safety,"claim_execution_intent",claim)
+    async def next_attempt():
+        key,attempt,blocked=await e._claim_monitored_exit(t,"TEST",{"stop":7})
+        return (None if blocked else key,attempt)
+    ids=[]
+    for i in range(4):
+        key,attempt=await next_attempt()
+        assert key and attempt==i and key not in ids
+        ids.append(key)
+        t.update(emergency_exit_retry_root=root,emergency_exit_retry_attempt=i,
+                 emergency_exit_previous_order_id=e._public_order_uuid(key))
+        receipt=e._exit_terminal_receipt(t,{"qty_remaining":3},key,e._public_order_uuid(key),"CANCELLED")
+        t.update(emergency_exit_recovery_key=key, emergency_exit_order_id=None,
+                 emergency_exit_reconcile_pending=receipt)
+        db.execution_intents.row={"_id":f"intent:{key}", "client_order_id":key,
+            "scope":"public_equity_exit","symbol":"TEST","side":"sell","status":"exit_outcome_unknown",
+            "details":{"expected_order_id":receipt["order_id"]}}
+        await e._finish_emergency_reconciliation(db,copy.deepcopy(t))
+        assert t["emergency_exit_retry_root"]==root and t["emergency_exit_recovery_key"] is None
+        seen[key]=copy.deepcopy(db.execution_intents.row)
+        assert seen[key]["status"]=="exit_reconciled"
+        if i < 3:
+            assert receipt["retry_root"]==root and receipt["retry_attempt"]==i
+            assert seen[key]["details"]["retry_at"]==receipt["retry_at"]
+            assert (await next_attempt())[0] is None
+            seen[key]["details"]["retry_at"]=(datetime.now(timezone.utc)-timedelta(seconds=1)).isoformat()
+        else:
+            assert "retry_at" not in receipt and "retry_at" not in seen[key]["details"]
+    assert (await next_attempt())[0] is None
+    assert len(seen)==4  # No fifth UUID, even though previous order ID changed four times.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,body", [(429,"rate limit"),(401,"expired token"),(400,"upstream response 429"),(400,"upstream response 500"),(500,"server error")])
+async def test_one_actual_placement_post_even_for_rate_limit_auth_or_wrapped_errors(monkeypatch,status,body):
+    cfg=a.PublicAPIConfig(enabled=True,api_base="https://mock.invalid",secret="fake",
+        access_token="fake",account_id=ACCOUNT,research_only=False,live_equity_enabled=True,
+        max_account_usd=100,max_order_usd=10,timeout_seconds=2)
+    seen=[]
+    async def transport(request):
+        seen.append(request)
+        return httpx.Response(status,text=body)
+    monkeypatch.setattr(a,"_wait_for_request_slot",AsyncMock())
+    monkeypatch.setattr(a,"_apply_rate_limit_backoff",AsyncMock())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        async with a.PublicAPIClient(cfg,http,use_sdk=False) as c:
+            with pytest.raises(a.PublicAPIError):
+                await c._request("POST",f"/userapigateway/trading/{ACCOUNT}/order",payload={"orderId":UUID},mutation=True,dispatch_check=lambda:None)
+    assert len(seen)==1 and seen[0].method=="POST"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario",["stale","rollover","deadline"])
+async def test_actual_transport_checks_session_quote_and_replay_deadline_after_slot_wait(monkeypatch,scenario):
+    from services import public_sessions, safety
+    cfg=a.PublicAPIConfig(enabled=True,api_base="https://mock.invalid",secret="fake",
+        access_token="fake",account_id=ACCOUNT,research_only=False,live_equity_enabled=True,
+        max_account_usd=100,max_order_usd=10,timeout_seconds=2)
+    seen=[]
+    current={"session":"CORE","fresh":True}
+    monkeypatch.setattr(public_sessions,"session_now",lambda *args:current["session"])
+    monkeypatch.setattr(safety,"quote_is_fresh",lambda *args:(current["fresh"],0))
+    async def slot():
+        if scenario=="stale": current["fresh"]=False
+        elif scenario=="rollover": current["session"]="EXTENDED"
+    monkeypatch.setattr(a,"_wait_for_request_slot",slot)
+    payload=a.PublicAPIClient._equity_order_payload(symbol="TEST",side="SELL",quantity=3,limit_price=7,session="CORE",order_id=KEY)
+    q=datetime.now(timezone.utc).isoformat()
+    future=datetime.now(timezone.utc)+timedelta(seconds=30)
+    deadline=datetime.now(timezone.utc)-timedelta(seconds=1) if scenario=="deadline" else future
+    async def transport(request):
+        seen.append(request)
+        return httpx.Response(200,json={"orderId":UUID})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        async with a.PublicAPIClient(cfg,http,use_sdk=False) as c:
+            with pytest.raises(a.PublicTradingBlocked):
+                # The actual _validated_placement final dispatch gate runs in _request.
+                def check():
+                    a._check_dispatch(payload,q)
+                    if datetime.now(timezone.utc)>=deadline:
+                        raise a.PublicRefreshRequired("deadline")
+                await c._request("POST",f"/userapigateway/trading/{ACCOUNT}/order",payload=payload,mutation=True,dispatch_check=check)
+    assert not seen
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["stale", "rollover"])
+async def test_validated_placement_stops_after_preflight_when_queue_changes(monkeypatch,scenario):
+    from services import public_sessions,safety
+    import json
+    cfg=a.PublicAPIConfig(enabled=True,api_base="https://mock.invalid",secret="fake",
+        access_token="fake",account_id=ACCOUNT,research_only=False,live_equity_enabled=True,
+        max_account_usd=100,max_order_usd=10,timeout_seconds=2)
+    seen=[]
+    current={"session":"CORE","fresh":True}
+    monkeypatch.setattr(public_sessions,"session_now",lambda *args:current["session"])
+    monkeypatch.setattr(safety,"quote_is_fresh",lambda *args:(current["fresh"],0))
+    async def slot():
+        if seen and "preflight" in seen[-1]:
+            if scenario=="stale":current["fresh"]=False
+            else:current["session"]="EXTENDED"
+    monkeypatch.setattr(a,"_wait_for_request_slot",slot)
+    async def transport(request):
+        seen.append(request.url.path)
+        if request.url.path.endswith("/account"):
+            return httpx.Response(200,json={"accounts":[{"accountId":ACCOUNT,"tradePermissions":"BUY_AND_SELL"}]})
+        if "/instrument/" in request.url.path or "/instruments/" in request.url.path:
+            return httpx.Response(200,json={"instrument":{"symbol":"TEST","type":"EQUITY"},"trading":"BUY_AND_SELL"})
+        if "preflight" in request.url.path:
+            return httpx.Response(200,json={"instrument":{"symbol":"TEST","type":"EQUITY"},"orderValue":21})
+        raise AssertionError("Placement POST escaped queue gate")
+    payload=a.PublicAPIClient._equity_order_payload(symbol="TEST",side="SELL",quantity=3,limit_price=7,session="CORE",order_id=KEY)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
+        async with a.PublicAPIClient(cfg,http,use_sdk=False) as c:
+            with pytest.raises(a.PublicRefreshRequired):
+                await c._validated_placement(payload,ACCOUNT,datetime.now(timezone.utc).isoformat())
+    assert len(seen)==3 and "preflight" in seen[-1]

@@ -188,6 +188,9 @@ async def test_timeout_adopts_exact_order_and_accounts_only_incremental_fills(ri
         assert r.trade["qty_remaining"] == pytest.approx(.3)
         r.place.side_effect = lambda payload: {"orderId": payload["orderId"]}
         await exits.process_protective_exits()
+        assert r.place.await_count == 1  # Verified terminal cancellation retains original retry backoff.
+        r.now += timedelta(seconds=60)
+        await exits.process_protective_exits()
         payload = r.place.await_args.args[0]
         assert payload["orderId"] != key and float(payload["quantity"]) == .3
 
