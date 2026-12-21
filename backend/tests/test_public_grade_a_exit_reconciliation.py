@@ -31,6 +31,19 @@ class Trades:
         return SimpleNamespace(matched_count=1)
 
 
+class Intents:
+    def __init__(self):
+        self.row = {"_id": f"intent:{KEY}", "client_order_id": KEY,
+                    "scope": "public_equity_exit", "symbol": "TEST", "side": "sell",
+                    "status": "exit_outcome_unknown", "details": {"expected_order_id": UUID}}
+    async def update_one(self, query, update):
+        from services.postgres_store import _matches, PostgresCollection
+        if self.row is None or not _matches(self.row, query):
+            return SimpleNamespace(matched_count=0)
+        PostgresCollection._apply_update(self.row, update, inserted=False)
+        return SimpleNamespace(matched_count=1)
+
+
 class Broker:
     _equity_order_payload = staticmethod(a.PublicAPIClient._equity_order_payload)
     def __init__(self):
@@ -64,7 +77,8 @@ def fixture(monkeypatch):
         "emergency_exit_dispatch_at":(datetime.now(timezone.utc)-timedelta(seconds=15)).isoformat(),
         "emergency_exit_replay_attempted_at":None,
     }
-    db = SimpleNamespace(tf_trades=Trades(trade))
+    db = SimpleNamespace(tf_trades=Trades(trade), execution_intents=Intents())
+    monkeypatch.setattr(e.execution_safety, "get_db", lambda: db)
     quote = {"price_basis":"PUBLIC_FRESH_BID","bid":7.25,"quote_time":datetime.now(timezone.utc).isoformat()}
     monkeypatch.setattr(e,"_public_session_now",lambda: "CORE")
     return broker,trade,db,quote
@@ -74,7 +88,7 @@ def fixture(monkeypatch):
 async def test_exact_same_body_uuid_once_even_concurrent(monkeypatch):
     b,t,db,q = fixture(monkeypatch)
     original=copy.deepcopy(t["emergency_exit_replay_payload"])
-    assert original is not None, (result, b.submit_equity_order.await_args)
+    assert original is not None
     stale=copy.deepcopy(t)
     assert await e._recover_unknown_exit(b,db,stale,q) == "public_exit_identical_replay_acknowledged"
     b.place_order.assert_awaited_once_with(original,account_id=ACCOUNT)
@@ -274,7 +288,9 @@ async def test_actual_reconcile_partial_terminal_and_mismatched_position(monkeyp
     assert result["ok"] and t["qty_remaining"]==2
     assert t["emergency_exit_order_id"] is None and t["emergency_exit_recovery_key"] is None
     assert close.await_count==1
-    mark.assert_awaited_once_with(KEY,"exit_reconciled",{"order_id":UUID,"status":"CANCELLED"})
+    mark.assert_awaited_once()
+    assert mark.await_args.args == (KEY,"exit_reconciled",{"order_id":UUID,"status":"CANCELLED"})
+    assert mark.await_args.kwargs["expected"]["scope"] == "public_equity_exit"
 
 
 @pytest.mark.asyncio
@@ -320,3 +336,112 @@ async def test_monitor_timeout_recovers_only_original_uuid(monkeypatch):
     assert b.submit_equity_order.await_count==1 and claim.await_count==1
     await e.process_protective_exits()
     assert b.place_order.await_count==1 and claim.await_count==1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_or_wrong", ["missing", "wrong_scope", "wrong_symbol", "wrong_side", "not_claimed"])
+async def test_pre_dispatch_intent_cas_blocks_missing_wrong_or_stale_intent(monkeypatch, missing_or_wrong):
+    b,t,db,q=fixture(monkeypatch)
+    t["emergency_exit_order_id"]=None
+    db.execution_intents.row["status"]="claimed"
+    if missing_or_wrong=="missing": db.execution_intents.row=None
+    elif missing_or_wrong=="wrong_scope": db.execution_intents.row["scope"]="public_equity"
+    elif missing_or_wrong=="wrong_symbol": db.execution_intents.row["symbol"]="OTHER"
+    elif missing_or_wrong=="wrong_side": db.execution_intents.row["side"]="buy"
+    else: db.execution_intents.row["status"]="exit_reconciled"
+    with pytest.raises(RuntimeError, match="not durably acknowledged"):
+        await e._persist_exit_dispatch(db, copy.deepcopy(t), KEY, t["emergency_exit_replay_payload"], ACCOUNT)
+    # Receipt remains present and unknown for operator reconciliation.
+    assert t["emergency_exit_order_id"]==UUID
+    b.place_order.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_checks_intent_and_locks_expiry(monkeypatch):
+    b,t,db,q=fixture(monkeypatch)
+    t["emergency_exit_order_id"]=None
+    db.execution_intents.row.update(status="claimed",expires_at="2026-12-22T00:00:00+00:00")
+    await e._persist_exit_dispatch(db, copy.deepcopy(t), KEY, t["emergency_exit_replay_payload"], ACCOUNT)
+    assert db.execution_intents.row["status"]=="exit_outcome_unknown"
+    assert "expires_at" not in db.execution_intents.row
+    assert db.execution_intents.row["details"]["expected_order_id"]==UUID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["missing", "wrong_order", "terminal"])
+async def test_replay_requires_matching_unresolved_intent(monkeypatch,case):
+    b,t,db,q=fixture(monkeypatch)
+    if case=="missing": db.execution_intents.row=None
+    elif case=="wrong_order": db.execution_intents.row["details"]["expected_order_id"]="other"
+    else: db.execution_intents.row["status"]="exit_reconciled"
+    assert await e._recover_unknown_exit(b,db,copy.deepcopy(t),q)=="public_exit_recovery_still_unknown"
+    b.place_order.assert_not_awaited()
+    assert t["emergency_exit_order_id"]==UUID and t["emergency_exit_recovery_key"]==KEY
+
+
+@pytest.mark.asyncio
+async def test_receipt_not_released_when_intent_missing_then_idempotent_recovery(monkeypatch):
+    b,t,db,q=fixture(monkeypatch)
+    t["emergency_exit_reconcile_pending"]={"key":KEY,"order_id":UUID,"status":"CANCELLED"}
+    original=copy.deepcopy(db.execution_intents.row)
+    db.execution_intents.row=None
+    with pytest.raises(RuntimeError, match="not durably acknowledged"):
+        await e._finish_emergency_reconciliation(db,copy.deepcopy(t))
+    assert t["emergency_exit_reconcile_pending"] is not None
+    db.execution_intents.row=original
+    # Simulate process interruption after exact intent transition but before
+    # clearing the trade receipt.
+    update=db.tf_trades.update_one
+    db.tf_trades.update_one=AsyncMock(side_effect=RuntimeError("simulated crash"))
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        await e._finish_emergency_reconciliation(db,copy.deepcopy(t))
+    assert db.execution_intents.row["status"]=="exit_reconciled"
+    db.tf_trades.update_one=update
+    await e._finish_emergency_reconciliation(db,copy.deepcopy(t))
+    assert t["emergency_exit_recovery_key"] is None
+
+@pytest.mark.asyncio
+async def test_monitor_cannot_dispatch_or_clear_receipt_on_missing_intent(monkeypatch):
+    b,t,db,q=fixture(monkeypatch)
+    t.update(emergency_exit_order_id=None,emergency_exit_recovery_key=None,
+             emergency_exit_replay_payload=None,emergency_exit_status=None,emergency_exit_recovery=False,
+             current_stop=8,pm_active_stop=8,fill_status="FILLED")
+    db.execution_intents.row=None
+    class Cursor:
+        async def to_list(self,_limit):return [copy.deepcopy(t)]
+    class MonitorTrades(Trades):
+        def find(self,*args):return Cursor()
+    db.tf_trades=MonitorTrades(t)
+    class Client:
+        _order_id=staticmethod(e._public_order_uuid)
+        def __init__(self,**kwargs):pass
+        async def __aenter__(self):return b
+        async def __aexit__(self,*args):pass
+    async def submit(**kwargs):
+        payload=b._equity_order_payload(symbol=kwargs["symbol"],side=kwargs["side"],
+            quantity=kwargs["quantity"],limit_price=kwargs["limit_price"],
+            session=kwargs["session"],order_id=kwargs["client_order_id"])
+        try:
+            await kwargs["before_place"](payload,ACCOUNT)
+        except Exception as exc:
+            exc.order_phase="preflight"
+            raise
+        return {"order":await b.place_order(payload,account_id=ACCOUNT)}
+    b.submit_equity_order=AsyncMock(side_effect=submit)
+    monkeypatch.setattr(e,"get_db",lambda:db)
+    monkeypatch.setattr(e,"enabled",lambda:True)
+    monkeypatch.setattr(e.public_api,"PublicAPIClient",Client)
+    monkeypatch.setattr(e,"_refresh_exit_quotes",AsyncMock(return_value={"resolved":{"TEST":{"execution_quote":q}}}))
+    q.update(reference_price=7.25,limit_price=7)
+    claim=AsyncMock(return_value=(KEY,0,None))
+    monkeypatch.setattr(e,"_claim_monitored_exit",claim)
+    result=await e.process_protective_exits()
+    assert not result["ok"] and not result["submitted"]
+    assert result["errors"][0]["reason"]=="public_exit_dispatch_durability_unverified"
+    assert t["emergency_exit_order_id"]==UUID and t["emergency_exit_status"]=="OUTCOME_UNKNOWN"
+    assert t["emergency_exit_replay_payload"] is not None
+    t["emergency_exit_dispatch_at"]=(datetime.now(timezone.utc)-timedelta(seconds=15)).isoformat()
+    again=await e.process_protective_exits()
+    assert not again["ok"] and not again["submitted"]
+    b.place_order.assert_not_awaited()
+    assert claim.await_count==1

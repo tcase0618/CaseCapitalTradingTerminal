@@ -1,0 +1,1282 @@
+diff --git a/backend/services/execution_safety.py b/backend/services/execution_safety.py
+index 67d34f6..59dc17f 100644
+--- a/backend/services/execution_safety.py
++++ b/backend/services/execution_safety.py
+@@ -134,8 +134,18 @@ async def claim_execution_intent(
+         }
+ 
+ 
+-async def mark_execution_intent(client_order_id: str | None, status: str, details: dict[str, Any] | None = None) -> None:
++async def mark_execution_intent(
++    client_order_id: str | None, status: str, details: dict[str, Any] | None = None,
++    *, expected: dict[str, Any] | None = None,
++) -> None:
++    """Mark an intent; a supplied expected state requires an acknowledged CAS.
++
++    Legacy reporting callers need not prove a transition. Broker exit dispatch
++    and reconciliation must pass an exact scope, symbol, side and prior state.
++    """
+     if not client_order_id:
++        if expected is not None:
++            raise RuntimeError("Execution intent identity missing")
+         return
+     db = get_db()
+     if status == "refresh_required":
+@@ -144,10 +154,13 @@ async def mark_execution_intent(client_order_id: str | None, status: str, detail
+     update = {"$set": {"status": status, "updated_at": _now().isoformat(), "details": details or {}}}
+     if status in {"placement_unknown", "exit_outcome_unknown"}:
+         update["$unset"] = {"expires_at": ""}
+-    await db.execution_intents.update_one(
+-        {"_id": f"intent:{client_order_id}"},
+-        update,
+-    )
++    query = {"_id": f"intent:{client_order_id}"}
++    if expected is not None:
++        # The original key cannot be overridden by caller-provided predicates.
++        query = {"$and": [query, expected]}
++    result = await db.execution_intents.update_one(query, update)
++    if expected is not None and getattr(result, "matched_count", None) != 1:
++        raise RuntimeError("Execution intent transition not durably acknowledged")
+ 
+ 
+ async def add_risk_allowed(scope: str) -> tuple[bool, dict[str, Any]]:
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+index d03c4cb..8e9fca6 100644
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -601,13 +601,12 @@ class PostgresCollection:
+                         if op == "$push" or item not in arr: arr.append(item)
+                     _path_set(existing, key, arr)
+ 
+-    async def _persist_trade_locked(self, existing, update, *, query=None) -> PostgresResult:
+-        """Serialize existing trade-row updates; reapply against the locked row.
++    async def _persist_existing_locked(self, existing, update, *, query=None) -> PostgresResult:
++        """Serialize trade and execution-intent updates against the locked row.
+ 
+-        The JSONB compatibility layer previously read and replaced a whole
+-        document, allowing delayed reconciliation to erase a concurrent
+-        ratchet maximum. Scope this transaction to existing tf_trades rows.
+-        It never claims a missing or no-longer-matching row was updated.
++        CAS predicates must be reevaluated after acquiring the row lock. A
++        deleted, replaced or concurrently transitioned record is not a match.
++        Trade protection retains the existing monotonic ratchet guarantee.
+         """
+         global _last_error
+         if not await init_schema() or _pool is None:
+@@ -632,7 +631,7 @@ class PostgresCollection:
+                 self._apply_update(updated, update, inserted=False)
+                 # For the SAME Public trade, protection is monotonic. Do not
+                 # let a stale reconciliation $set or $unset lower/erase it.
+-                if str(latest.get("broker_base") or "").lower() == "public" and latest.get("client_order_id"):
++                if self.name == "tf_trades" and str(latest.get("broker_base") or "").lower() == "public" and latest.get("client_order_id"):
+                     if updated.get("client_order_id") != latest.get("client_order_id") or updated.get("broker_base") != latest.get("broker_base"):
+                         raise RuntimeError("Public trade identity changed")
+                     for field in ("current_stop", "pm_active_stop", "peak_price_since_entry", "pm_ratchet_level"):
+@@ -641,8 +640,14 @@ class PostgresCollection:
+                             return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                         if valid(old) and (not valid(new) or new < old):
+                             updated[field] = old
++                if self.name == "execution_intents" and any(
++                    updated.get(field) != latest.get(field)
++                    for field in ("_id", "client_order_id", "scope", "symbol", "side")
++                    if latest.get(field) is not None
++                ):
++                    raise RuntimeError("Execution intent identity changed")
+                 if doc_key(self.name, updated) != key:
+-                    raise RuntimeError("Trade natural key changed")
++                    raise RuntimeError("Locked row natural key changed")
+                 if latest == updated:
+                     return PostgresResult(matched_count=1, modified_count=0, upserted_id=None)
+                 clean = normalize_json(updated)
+@@ -665,8 +670,8 @@ class PostgresCollection:
+             raise RuntimeError(_last_error) from exc
+ 
+     async def _persist_updated(self, existing: dict[str, Any], update: dict[str, Any], *, inserted: bool, query=None) -> PostgresResult:
+-        if self.name == "tf_trades" and not inserted:
+-            return await self._persist_trade_locked(existing, update, query=query)
++        if self.name in {"tf_trades", "execution_intents"} and not inserted:
++            return await self._persist_existing_locked(existing, update, query=query)
+         original = copy.deepcopy(existing)
+         self._apply_update(existing, update, inserted=inserted)
+         if existing == original:
+diff --git a/backend/services/public_api.py b/backend/services/public_api.py
+index 34ae031..31a7ada 100644
+--- a/backend/services/public_api.py
++++ b/backend/services/public_api.py
+@@ -59,6 +59,7 @@ class PublicHTTPError(PublicAPIError):
+         super().__init__(f"Public API HTTP {response.status_code}: {response.text[:240]}")
+         self.status_code = response.status_code
+         self.order_phase = None
++        self.transport_ambiguous = _retryable_read_response(response)
+         try:
+             payload = response.json()
+         except ValueError:
+@@ -797,6 +798,7 @@ class PublicAPIClient:
+         stop_loss_limit: float | None = None,
+         preflight_spend_cap: float | None = None,
+         placement_deadline: datetime | None = None,
++        before_place: Any = None,
+     ) -> dict[str, Any]:
+         """Preflight, then submit one Public equity order.
+ 
+@@ -834,10 +836,14 @@ class PublicAPIClient:
+             or ""
+         ).upper()
+         if outcome and outcome not in {"SUCCESS", "VALID", "OK"}:
+-            raise PublicAPIError(f"Public preflight rejected order: {outcome}")
++            exc = PublicAPIError(f"Public preflight rejected order: {outcome}")
++            exc.order_phase = "preflight"
++            raise exc
+         economic_fields = {"orderValue", "estimatedCost", "buyingPowerRequirement", "estimatedQuantity"}
+         if not outcome and not any(preflight.get(key) is not None for key in economic_fields):
+-            raise PublicAPIError("Public preflight returned no recognized validation or cost fields")
++            exc = PublicAPIError("Public preflight returned no recognized validation or cost fields")
++            exc.order_phase = "preflight"
++            raise exc
+         if preflight_spend_cap is not None:
+             try:
+                 required = [Decimal(str(preflight[key])) for key in ("estimatedCost", "buyingPowerRequirement")]
+@@ -851,6 +857,14 @@ class PublicAPIClient:
+         if placement_deadline is not None and datetime.now(timezone.utc) >= placement_deadline:
+             raise PublicAPIError("Public queued equity entry expired before placement")
+         _check_dispatch(payload)
++        if before_place is not None:
++            # The safety exit may require a durable receipt of the exact
++            # broker payload/account before any placement can occur.
++            try:
++                await before_place(payload, self._account(account_id))
++            except Exception as exc:
++                exc.order_phase = "preflight"
++                raise
+         try:
+             placed = await self.place_order(payload, account_id=account_id)
+         except Exception as exc:
+diff --git a/backend/services/public_execution.py b/backend/services/public_execution.py
+index 743cafa..2ea1256 100644
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -1896,6 +1896,45 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
+     return {"skipped": False, "executed": executed, "rejected": rejected, "quote_refresh": {key:value for key,value in quote_refresh.items() if key != "quotes"}, "rejection_reason_counts": dict(Counter(item.get("reason", "unknown") for item in rejected))}
+ 
+ 
++def _exit_intent_expected(key, ticker, status):
++    return {"client_order_id": key, "scope": "public_equity_exit",
++            "symbol": ticker, "side": "sell", **status}
++
++
++class _ExitDispatchDurabilityError(RuntimeError):
++    """Do not reinterpret an unacknowledged durability write as rejection."""
++
++
++async def _finish_emergency_reconciliation(db, row):
++    """Finish a previously persisted exact-order terminal receipt idempotently."""
++    receipt = row.get("emergency_exit_reconcile_pending")
++    if not isinstance(receipt, dict):
++        return
++    key, order_id = receipt.get("key"), receipt.get("order_id")
++    if (not key or not order_id or key != row.get("emergency_exit_recovery_key")
++            or order_id not in {row.get("emergency_exit_order_id"), row.get("emergency_exit_previous_order_id")}
++            or receipt.get("status") not in {"FILLED", "CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}):
++        raise RuntimeError("Emergency reconciliation receipt mismatch")
++    await execution_safety.mark_execution_intent(
++        key, "exit_reconciled", {"order_id": order_id, "status": receipt.get("status")},
++        expected=_exit_intent_expected(key, _symbol(row), {
++            "$or": [
++                {"status": "exit_outcome_unknown", "details.expected_order_id": order_id},
++                {"status": "exit_reconciled", "details.order_id": order_id,
++                 "details.status": receipt.get("status")},
++            ]
++        }),
++    )
++    result = await db.tf_trades.update_one(
++        {"client_order_id": row.get("client_order_id"), "broker_base": BROKER_BASE,
++         "emergency_exit_recovery_key": key, "emergency_exit_reconcile_pending.order_id": order_id},
++        {"$set": {"emergency_exit_reconcile_pending": None, "emergency_exit_recovery_key": None,
++                  "emergency_exit_replay_payload": None}},
++    )
++    if getattr(result, "matched_count", 0) != 1:
++        raise RuntimeError("Emergency reconciliation receipt changed")
++
++
+ async def reconcile() -> dict[str, Any]:
+     if not enabled():
+         return {"skipped": True, "reason": "public_live_equity_disabled"}
+@@ -1910,6 +1949,19 @@ async def reconcile() -> dict[str, Any]:
+         pending = await db.tf_trades.find({"broker_base": BROKER_BASE, "status": "OPEN", "public_order_id": {"$exists": True}}, {"_id": 0}).to_list(500)
+         order_updates = 0
+         poll_errors = 0
++        # Query includes CLOSED rows: a DB failure after persisting a fill but
++        # before releasing its intent must remain recoverable next pass.
++        pending_receipts = await db.tf_trades.find(
++            {"broker_base": BROKER_BASE, "emergency_exit_reconcile_pending": {"$exists": True, "$ne": None}},
++            {"_id": 0},
++        ).to_list(500)
++        for row in pending_receipts:
++            if not row.get("emergency_exit_reconcile_pending"):
++                continue
++            try:
++                await _finish_emergency_reconciliation(db, row)
++            except Exception:
++                poll_errors += 1
+         for trade in pending:
+             ticker = _symbol(trade)
+             if not _needs_entry_order_poll(trade):
+@@ -2076,8 +2128,32 @@ async def reconcile() -> dict[str, Any]:
+                 poll_errors += 1
+                 continue
+             emergency_status = str(emergency.get("status") or emergency.get("orderStatus") or "").upper()
++            recovery_key = trade.get("emergency_exit_recovery_key")
++            if recovery_key and (
++                str(emergency.get("orderId") or emergency.get("id") or "") != emergency_id
++                or _symbol(emergency) != _symbol(trade)
++                or str(emergency.get("side") or emergency.get("orderSide") or "").upper() != "SELL"
++            ):
++                poll_errors += 1
++                continue
+             update = {"emergency_exit_status": emergency_status, "last_order_status": emergency_status}
+-            if emergency_status in {"FILLED", "PARTIALLY_FILLED", "CANCELLED", "CANCELED", "EXPIRED"} and _num(emergency.get("filledQuantity") or emergency.get("filled_quantity")) > 0:
++            terminal_exit = emergency_status in {"FILLED", "CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}
++            if recovery_key and (terminal_exit or emergency_status == "PARTIALLY_FILLED"):
++                raw_filled = emergency.get("filledQuantity", emergency.get("filled_quantity"))
++                try:
++                    filled = float(raw_filled)
++                    ordered = float(trade.get("emergency_exit_order_qty"))
++                    prior_filled = float(trade.get("emergency_exit_filled_qty") or 0)
++                    if (not all(math.isfinite(v) for v in (filled, ordered, prior_filled))
++                            or ordered <= 0 or not prior_filled <= filled <= ordered
++                            or (emergency_status == "FILLED" and not math.isclose(filled, ordered, rel_tol=0, abs_tol=1e-8))
++                            or (filled > 0 and _num(emergency.get("averagePrice") or emergency.get("average_price")) <= 0)):
++                        raise ValueError("Unverified emergency fill")
++                except (TypeError, ValueError):
++                    poll_errors += 1
++                    continue
++            lottery_fill = None
++            if emergency_status in {"FILLED", "PARTIALLY_FILLED", "CANCELLED", "CANCELED", "EXPIRED", "REJECTED", "FAILED"} and _num(emergency.get("filledQuantity") or emergency.get("filled_quantity")) > 0:
+                 exit_reason = str(trade.get("emergency_exit_reason") or "public_emergency_limit_exit")
+                 cumulative_qty = _num(emergency.get("filledQuantity") or emergency.get("filled_quantity"))
+                 average_price = _num(emergency.get("averagePrice") or emergency.get("average_price"))
+@@ -2116,18 +2192,23 @@ async def reconcile() -> dict[str, Any]:
+                     })
+                 else:
+                     update["qty_remaining"] = remaining
+-                try:
+-                    from . import lottery
+-                    if exit_qty > 0:
+-                        await lottery.close_filled_lottery_entry(
+-                            broker="public",
+-                            entry_order_id=str(trade.get("public_order_id") or ""),
+-                            exit_price=progress["price"],
+-                            exit_quantity=exit_qty,
+-                            reason=f"{exit_reason}_filled",
+-                        )
+-                except Exception:
+-                    logger.exception("Lottery exit ledger failed for Public emergency order %s", emergency_id)
++                if exit_qty > 0:
++                    lottery_fill = (progress["price"], exit_qty, f"{exit_reason}_filled")
++            if recovery_key and terminal_exit:
++                # A terminal status alone does not establish remaining shares.
++                # Require a usable portfolio response and matching remaining qty.
++                remaining_expected = _num(update.get("qty_remaining", _qty(trade)))
++                broker_remaining = _qty(live_positions.get(_symbol(trade)) or {})
++                if (not isinstance(portfolio_snapshot.get("positions"), list)
++                        or not isinstance(portfolio_snapshot.get("orders"), list)
++                        or (trade.get("emergency_exit_replay_account") and
++                            _exit_account_fingerprint(str(portfolio_snapshot.get("accountId") or "")) != trade["emergency_exit_replay_account"])
++                        or not math.isclose(remaining_expected, broker_remaining, rel_tol=0, abs_tol=1e-8)
++                        or any(not isinstance(o, dict) or not _symbol(o) or _symbol(o) == _symbol(trade)
++                               for o in portfolio_snapshot["orders"])):
++                    poll_errors += 1
++                    # Do not clear the ID or unlock the intent on mismatching evidence.
++                    continue
+             if emergency_status in {"CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"} or (
+                 emergency_status == "FILLED" and _num(update.get("qty_remaining")) > 0
+             ):
+@@ -2135,13 +2216,33 @@ async def reconcile() -> dict[str, Any]:
+                                "emergency_exit_order_id": None,
+                                "emergency_exit_filled_qty": 0.0,
+                                "emergency_exit_fill_price": 0.0})
+-            await db.tf_trades.update_one(
+-                {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
+-                {"$set": update},
+-            )
+-            if trade.get("emergency_exit_recovery_key") and emergency_status in {"FILLED", "CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}:
+-                await execution_safety.mark_execution_intent(trade["emergency_exit_recovery_key"], "exit_reconciled",
+-                    {"order_id": emergency_id, "status": emergency_status})
++            trade_query = {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE}
++            if recovery_key:
++                trade_query["emergency_exit_order_id"] = emergency_id
++                trade_query["emergency_exit_filled_qty"] = trade.get("emergency_exit_filled_qty")
++                if terminal_exit:
++                    update["emergency_exit_reconcile_pending"] = {
++                        "key": recovery_key, "order_id": emergency_id, "status": emergency_status,
++                    }
++            persisted = await db.tf_trades.update_one(trade_query, {"$set": update})
++            if recovery_key and getattr(persisted, "matched_count", 0) != 1:
++                poll_errors += 1
++                continue
++            if recovery_key and terminal_exit:
++                try:
++                    await _finish_emergency_reconciliation(db, {**trade, **update})
++                except Exception:
++                    poll_errors += 1
++            if lottery_fill:
++                try:
++                    from . import lottery
++                    fill_price, fill_qty, reason = lottery_fill
++                    await lottery.close_filled_lottery_entry(
++                        broker="public", entry_order_id=str(trade.get("public_order_id") or ""),
++                        exit_price=fill_price, exit_quantity=fill_qty, reason=reason,
++                    )
++                except Exception:
++                    logger.exception("Lottery exit ledger failed for Public emergency order %s", emergency_id)
+             order_updates += 1
+         protective_trades = await db.tf_trades.find(
+             {"broker_base": BROKER_BASE, "status": "OPEN", "protective_order_id": {"$exists": True, "$ne": None}},
+@@ -2277,6 +2378,10 @@ async def reconcile() -> dict[str, Any]:
+         updated = closed = 0
+         for trade in rows:
+             ticker = _symbol(trade)
++            if trade.get("emergency_exit_recovery_key") and trade.get("emergency_exit_order_id"):
++                # Emergency fill accounting owns remaining quantity while this
++                # intent is unresolved; avoid a stale snapshot subtracting twice.
++                continue
+             position = positions.get(ticker)
+             if position:
+                 qty = _qty(position)
+@@ -2475,6 +2580,172 @@ async def process_public_phase_exits() -> dict[str, Any]:
+     }
+ 
+ 
++def _exit_account_fingerprint(account: str) -> str:
++    import hashlib
++    return hashlib.sha256(("public-exit-account:" + account).encode()).hexdigest()
++
++
++def _definite_exit_rejection(exc: Exception) -> bool:
++    return (
++        isinstance(exc, public_api.PublicHTTPError)
++        and exc.status_code == 400
++        and not getattr(exc, "transport_ambiguous", False)
++    )
++
++
++async def _persist_exit_dispatch(db, trade, key, payload, account):
++    """Save the exact Public UUID/body before dispatch; never reconstruct it later."""
++    expected = _public_order_uuid(key)
++    if payload.get("orderId") != expected:
++        raise RuntimeError("Public recovery payload identity mismatch")
++    result = await db.tf_trades.update_one(
++        {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE,
++         "status": "OPEN", "emergency_exit_order_id": None},
++        {"$set": {
++            "emergency_exit_order_id": expected,
++            "emergency_exit_status": "OUTCOME_UNKNOWN",
++            "emergency_exit_recovery_key": key,
++            "emergency_exit_order_qty": float(payload["quantity"]),
++            "emergency_exit_replay_payload": copy.deepcopy(payload),
++            "emergency_exit_replay_account": _exit_account_fingerprint(account),
++            "emergency_exit_dispatch_at": datetime.now(timezone.utc).isoformat(),
++            "emergency_exit_replay_attempted_at": None,
++        }},
++    )
++    if getattr(result, "matched_count", 0) != 1:
++        raise RuntimeError("Public emergency exit dispatch receipt not durable")
++    # If the process is killed between durable receipt and broker dispatch,
++    # this key remains locked, and only an identical UUID/body can recover.
++    await execution_safety.mark_execution_intent(
++        key, "exit_outcome_unknown", {"expected_order_id": expected, "phase": "dispatch_recorded"},
++        expected=_exit_intent_expected(key, _symbol(trade), {"status": "claimed"}),
++    )
++
++
++async def _recover_unknown_exit(client, db, trade, quote):
++    """One bounded same-ID replay, never a fresh UUID based on absence alone.
++
++    An uncertain response is not a rejection. Public documents idempotence
++    for the identical body/UUID/account. Legacy unknowns without the original
++    request, stale quotes, mismatched quantity or ambiguous evidence remain
++    blocked, visibly requiring operator reconciliation.
++    """
++    expected = str(trade.get("emergency_exit_order_id") or "")
++    key = trade.get("emergency_exit_recovery_key")
++    payload = trade.get("emergency_exit_replay_payload")
++    ticker = _symbol(trade)
++    if not key or not isinstance(payload, dict) or trade.get("emergency_exit_replay_attempted_at"):
++        return "public_exit_reconciliation_required"
++    try:
++        at = datetime.fromisoformat(str(trade.get("emergency_exit_dispatch_at")).replace("Z", "+00:00"))
++        if at.tzinfo is None:
++            raise ValueError("naive timestamp")
++        age = (datetime.now(timezone.utc) - at).total_seconds()
++        account = client._account()
++        quantity = float(payload.get("quantity"))
++        price = float(payload.get("limitPrice"))
++        canonical = client._equity_order_payload(
++            symbol=ticker, side="SELL", quantity=quantity, limit_price=price,
++            session=str(payload.get("equityMarketSession")), order_id=key,
++        )
++    except (AttributeError, TypeError, ValueError, public_api.PublicAPIError):
++        return "public_exit_recovery_payload_unverified"
++    if (
++        not 10 <= age <= 120
++        or expected != _public_order_uuid(key)
++        or payload != canonical
++        or _exit_account_fingerprint(account) != trade.get("emergency_exit_replay_account")
++        or payload.get("equityMarketSession") != _public_session_now()
++        or not math.isclose(quantity, _qty(trade), rel_tol=0, abs_tol=1e-8)
++        or not quote or quote.get("price_basis") != "PUBLIC_FRESH_BID"
++        or _num(quote.get("bid")) < price
++        or not safety.quote_is_fresh({"ts": quote.get("quote_time")})[0]
++    ):
++        return "public_exit_recovery_not_safe_to_replay"
++    # Direct lookup and both read-side feeds must have usable evidence.
++    # 404 by itself is not proof an asynchronously accepted order is absent.
++    try:
++        await client.get_order(expected, account_id=account)
++        return "public_exit_broker_order_found"
++    except public_api.PublicHTTPError as exc:
++        if exc.status_code != 404:
++            return "public_exit_order_lookup_unverified"
++    except Exception:
++        return "public_exit_order_lookup_unverified"
++    try:
++        snapshot = await client.portfolio(account_id=account)
++        if snapshot.get("accountId") != account or not isinstance(snapshot.get("positions"), list) or not isinstance(snapshot.get("orders"), list):
++            return "public_exit_recovery_portfolio_unverified"
++        holdings = [r for r in snapshot["positions"] if isinstance(r, dict) and _symbol(r) == ticker]
++        if (len(holdings) != 1 or (holdings[0].get("instrument") or {}).get("type") != "EQUITY"
++                or not math.isclose(_qty(holdings[0]), quantity, rel_tol=0, abs_tol=1e-8)):
++            return "public_exit_recovery_quantity_changed"
++        for row in snapshot["orders"]:
++            if not isinstance(row, dict) or not _symbol(row) or _symbol(row) == ticker:
++                return "public_exit_recovery_competing_or_unverified_order"
++        history = await client.search_orders(
++            created_after=(at - timedelta(minutes=1)).isoformat(),
++            created_before=datetime.now(timezone.utc).isoformat(),
++            symbols=[ticker], account_id=account,
++        )
++        recent = history.get("orders")
++        if not isinstance(recent, list) or len(recent) >= 500:
++            return "public_exit_recovery_history_unverified"
++        terminal = {"FILLED", "CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}
++        for row in recent:
++            if not isinstance(row, dict) or not (row.get("orderId") or row.get("id")):
++                return "public_exit_recovery_history_unverified"
++            if str(row.get("orderId") or row.get("id")) == expected:
++                return "public_exit_broker_order_found"
++            if _symbol(row) != ticker or str(row.get("status") or "").upper() not in terminal:
++                return "public_exit_recovery_competing_or_unverified_order"
++        # Claim the one replay on this exact trade row. Public also deduplicates
++        # the identical original UUID, including a concurrent original response.
++        result = await db.tf_trades.update_one(
++            {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE,
++             "status": "OPEN", "emergency_exit_order_id": expected,
++             "emergency_exit_recovery_key": key, "emergency_exit_replay_attempted_at": None},
++            {"$set": {"emergency_exit_replay_attempted_at": datetime.now(timezone.utc).isoformat()}},
++        )
++        if getattr(result, "matched_count", 0) != 1:
++            return "public_exit_recovery_already_claimed"
++        # The dispatch receipt alone is insufficient: require the same
++        # unexpired-by-design, unresolved intent identity before placement.
++        await execution_safety.mark_execution_intent(
++            key, "exit_outcome_unknown", {"expected_order_id": expected, "phase": "replay_claimed"},
++            expected=_exit_intent_expected(key, ticker, {
++                "status": "exit_outcome_unknown", "details.expected_order_id": expected,
++            }),
++        )
++        preflight = await client.preflight_single_leg(payload, account_id=account)
++        outcome = str(preflight.get("outcome") or preflight.get("status") or preflight.get("result") or "").upper()
++        if (outcome and outcome not in {"SUCCESS", "VALID", "OK"}) or (
++            not outcome and not any(preflight.get(k) is not None for k in ("orderValue", "estimatedCost", "buyingPowerRequirement", "estimatedQuantity"))
++        ):
++            return "public_exit_recovery_preflight_unverified"
++        if (not safety.quote_is_fresh({"ts": quote.get("quote_time")})[0]
++                or _public_session_now() != payload["equityMarketSession"]
++                or (datetime.now(timezone.utc) - at).total_seconds() > 120):
++            return "public_exit_recovery_quote_or_session_changed"
++        public_api._check_dispatch(payload)
++        placed = await client.place_order(payload, account_id=account)
++        if str(placed.get("orderId") or placed.get("id") or "") != expected:
++            return "public_exit_recovery_response_unverified"
++        # Preserve the unknown intent until actual broker reconciliation. An
++        # asynchronous place acknowledgment is not a fill or working stop.
++        ack = await db.tf_trades.update_one(
++            {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE,
++             "status": "OPEN", "emergency_exit_order_id": expected,
++             "emergency_exit_recovery_key": key, "emergency_exit_status": "OUTCOME_UNKNOWN"},
++            {"$set": {"emergency_exit_status": "REPLAY_ACK_PENDING_RECONCILIATION"}},
++        )
++        if getattr(ack, "matched_count", None) != 1:
++            return "public_exit_recovery_ack_not_durable"
++        return "public_exit_identical_replay_acknowledged"
++    except Exception:
++        return "public_exit_recovery_still_unknown"
++
++
+ async def _claim_ratchet_exit(trade, ticker, stop):
+     root = execution_safety.stable_client_order_id("public_exit", trade.get("client_order_id"),
+         ticker, trade.get("emergency_exit_previous_order_id"), prefix="public")
+@@ -2487,7 +2758,7 @@ async def _claim_ratchet_exit(trade, ticker, stop):
+         if claim.get("ok"):
+             return key, index
+         previous = claim.get("existing") or {}
+-        if previous.get("status") != "exit_preflight_rejected":
++        if previous.get("status") not in {"exit_preflight_rejected", "exit_broker_rejected"}:
+             return None, index
+         try:
+             retry_at = datetime.fromisoformat(str((previous.get("details") or {}).get("retry_at")).replace("Z", "+00:00"))
+@@ -2521,11 +2792,21 @@ async def process_protective_exits() -> dict[str, Any]:
+         refreshed = await _refresh_exit_quotes(client, [_symbol(row) for row in rows], emergency=True, max_attempts=1)
+         broker_positions = None
+         for trade in rows:
++            ticker = _symbol(trade)
++            if trade.get("emergency_exit_reconcile_pending"):
++                deferred.append({"ticker": ticker, "reason": "public_exit_terminal_receipt_pending", "breach_known": True})
++                continue
++            if (trade.get("emergency_exit_order_id") and trade.get("emergency_exit_recovery_key")
++                    and trade.get("emergency_exit_status") in {"OUTCOME_UNKNOWN", "REPLAY_ACK_PENDING_RECONCILIATION"}):
++                quote = ((refreshed.get("resolved") or {}).get(ticker) or {}).get("execution_quote")
++                reason = await _recover_unknown_exit(client, db, trade, quote)
++                deferred.append({"ticker": ticker, "reason": reason, "breach_known": True})
++                continue
+             if trade.get("public_phase_order_id") or trade.get("emergency_exit_order_id"):
+-                # A phase trim is already working at the broker. Do not race
+-                # it with a full emergency close using stale local quantity.
++                # A broker order is already working: never race it with a fresh sell.
++                if trade.get("emergency_exit_recovery_key"):
++                    deferred.append({"ticker": ticker, "reason": "public_exit_broker_reconciliation_pending", "breach_known": True})
+                 continue
+-            ticker = _symbol(trade)
+             stop = max(_num(trade.get("pm_active_stop")), _num(trade.get("current_stop")))
+             refreshed_quote = (refreshed.get("resolved") or {}).get(ticker) or {}
+             exit_quote = refreshed_quote.get("execution_quote")
+@@ -2609,13 +2890,43 @@ async def process_protective_exits() -> dict[str, Any]:
+             trigger_stop = _num(trade.get("emergency_exit_trigger_stop")) or stop
+             client_id, attempt = await _claim_ratchet_exit(trade, ticker, stop)
+             if not client_id:
++                deferred.append({"ticker": ticker, "reason": "public_exit_claim_blocked", "breach_known": True})
+                 continue
++            dispatch_recorded = False
+             try:
++                if attempt:
++                    try:
++                        retry_snapshot = await client.portfolio()
++                    except Exception as exc:
++                        exc.order_phase = "preflight"
++                        raise
++                    if (not isinstance(retry_snapshot.get("positions"), list)
++                            or not isinstance(retry_snapshot.get("orders"), list)
++                            or any(not isinstance(o, dict) or not _symbol(o) or _symbol(o) == ticker
++                                   for o in retry_snapshot["orders"])):
++                        exc = public_api.PublicAPIError("Public exit retry requires broker order evidence")
++                        exc.order_phase = "preflight"
++                        raise exc
++                    matching = [p for p in retry_snapshot["positions"] if isinstance(p, dict) and _symbol(p) == ticker]
++                    if len(matching) != 1 or not math.isclose(_qty(matching[0]), broker_quantity, rel_tol=0, abs_tol=1e-8):
++                        exc = public_api.PublicAPIError("Public exit retry position changed")
++                        exc.order_phase = "preflight"
++                        raise exc
+                 # A conditional order is rejected by the current broker
+                 # routing profile. Submit a plainly labelled, fresh-quote
+                 # limit close instead; it can still remain unfilled, which is
+                 # why the position stays reconciled until broker confirmation.
+                 exit_limit = _num(exit_quote.get("limit_price"))
++                async def record_dispatch(payload, account):
++                    nonlocal dispatch_recorded
++                    try:
++                        await _persist_exit_dispatch(db, trade, client_id, payload, account)
++                    except Exception as exc:
++                        # No transport occurred from this callback. Another
++                        # worker may own the receipt; never clear it or release
++                        # its intent as an ordinary preflight rejection.
++                        raise _ExitDispatchDurabilityError("Public exit durability unverified") from exc
++                    dispatch_recorded = True
+                 result = await client.submit_equity_order(
+                     symbol=ticker,
+                     side="SELL",
+@@ -2624,36 +2935,65 @@ async def process_protective_exits() -> dict[str, Any]:
+                     time_in_force="DAY",
+                     session=str(order_shape["session"]),
+                     client_order_id=client_id,
++                    before_place=record_dispatch,
+                 )
+                 order = result.get("order") or {}
+                 order_id = order.get("orderId") or order.get("id")
+-                if not order_id:
+-                    raise RuntimeError("Public protective order response missing order id")
+-                await db.tf_trades.update_one(
+-                    {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
++                if not order_id or (dispatch_recorded and str(order_id) != _public_order_uuid(client_id)):
++                    raise RuntimeError("Public protective order response missing or mismatched order id")
++                query = {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE}
++                if dispatch_recorded:
++                    query.update(status="OPEN", emergency_exit_order_id=str(order_id), emergency_exit_status="OUTCOME_UNKNOWN")
++                ack = await db.tf_trades.update_one(
++                    query,
+                     {"$set": {"emergency_exit_order_id": order_id, "emergency_exit_order_qty": quantity, "emergency_exit_status": "SUBMITTED", "emergency_exit_limit": exit_limit, "emergency_exit_quote": exit_quote, "emergency_exit_preflight": result.get("preflight"), "emergency_exit_session": order_shape["session"], "emergency_exit_shape_note": shape_note}},
+                 )
++                if dispatch_recorded and getattr(ack, "matched_count", None) != 1:
++                    raise _ExitDispatchDurabilityError("Public exit acknowledgment not durable")
+                 submitted.append({"ticker": ticker, "order_id": order_id, "stop": stop, "limit_price": exit_limit, "price_basis": exit_quote.get("price_basis"), "order_type": "EMERGENCY_LIMIT_EXIT"})
+-                await execution_safety.mark_execution_intent(client_id, "submitted", {"order_id": order_id})
++                # Actual dispatch already owns an uncertain intent; leave it
++                # locked until a terminal broker receipt, even if ack arrives.
++                if not dispatch_recorded:
++                    await execution_safety.mark_execution_intent(client_id, "submitted", {"order_id": order_id})
+             except Exception as exc:
++                if isinstance(exc, _ExitDispatchDurabilityError):
++                    errors.append({"ticker": ticker, "reason": "public_exit_dispatch_durability_unverified"})
++                    continue
+                 preflight = getattr(exc, "order_phase", None) == "preflight"
+-                definite = preflight or (
+-                    isinstance(exc, public_api.PublicHTTPError) and exc.status_code == 400)
++                definite = preflight or _definite_exit_rejection(exc)
+                 expected = _public_order_uuid(client_id)
+                 details = {"error": str(exc)[:220], "expected_order_id": expected}
+-                if preflight and attempt < 3:
++                if definite and attempt < 3:
+                     details["retry_at"] = (datetime.now(timezone.utc) + timedelta(seconds=(60, 120, 240)[attempt])).isoformat()
+-                await execution_safety.mark_execution_intent(client_id, "exit_preflight_rejected" if preflight else ("broker_rejected" if definite else "exit_outcome_unknown"), details)
+-                if not definite:
++                if definite:
++                    # Clear only this exact rejected request, not a concurrent
++                    # or previously accepted exit. Keep the original root key
++                    # so the next bounded claim observes the backoff.
++                    cleared = await db.tf_trades.update_one(
++                        {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE,
++                         "status": "OPEN", "emergency_exit_order_id": expected,
++                         "emergency_exit_replay_attempted_at": None, "emergency_exit_status": "OUTCOME_UNKNOWN"},
++                        {"$set": {"emergency_exit_order_id": None, "emergency_exit_recovery_key": None,
++                                  "emergency_exit_status": "REJECTED", "emergency_exit_replay_payload": None}},
++                    )
++                    if dispatch_recorded and getattr(cleared, "matched_count", 0) != 1:
++                        errors.append({"ticker": ticker, "reason": "public_exit_rejection_raced_reconciliation"})
++                        continue
++                # The durable dispatch already marked the intent unknown.
++                # Never overwrite a later reconciled receipt with stale error.
++                if definite or not dispatch_recorded:
++                    await execution_safety.mark_execution_intent(client_id, "exit_preflight_rejected" if preflight else ("exit_broker_rejected" if definite else "exit_outcome_unknown"), details)
++                if not definite and not dispatch_recorded:
+                     await db.tf_trades.update_one(
+-                        {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
++                        {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE,
++                         "status": "OPEN", "emergency_exit_order_id": None},
+                         {"$set": {"emergency_exit_order_id": expected, "emergency_exit_order_qty": quantity,
+                                   "emergency_exit_recovery_key": client_id, "emergency_exit_status": "OUTCOME_UNKNOWN"}},
+                     )
+                 errors.append({"ticker": ticker, "reason": f"emergency_exit_submit_failed:{exc.__class__.__name__}"})
+     return {
+         "skipped": False,
+-        "ok": not errors,
++        "ok": not errors and not any(row.get("breach_known") for row in deferred),
+         "checked": len(rows),
+         "submitted": submitted,
+         "errors": errors,
+diff --git a/backend/tests/test_postgres_exit_intent_cas.py b/backend/tests/test_postgres_exit_intent_cas.py
+new file mode 100644
+index 0000000..3426c5f
+--- /dev/null
++++ b/backend/tests/test_postgres_exit_intent_cas.py
+@@ -0,0 +1,114 @@
++"""Intent CAS must recheck the real locked row. No live broker or VPS access."""
++import asyncio
++import copy
++import json
++import os
++from urllib.parse import urlparse
++from uuid import uuid4
++
++import pytest
++from services import execution_safety as guard, postgres_store as pg
++
++KEY = "public-isolated-test"
++ORDER = "synthetic-original-order"
++ROW = {"_id": f"intent:{KEY}", "client_order_id": KEY, "scope": "public_equity_exit",
++       "symbol": "TEST", "side": "sell", "status": "claimed", "expires_at": "2027-01-01"}
++EXPECTED = {"client_order_id": KEY, "scope": "public_equity_exit", "symbol": "TEST",
++            "side": "sell", "status": "claimed"}
++
++
++class FakePool:
++    """Transaction checkpoint imitates stale initial reads; not an actual DB."""
++    def __init__(self, row):
++        self.row=copy.deepcopy(row)
++        self.lock=asyncio.Lock()
++    def acquire(self):
++        return self
++    async def __aenter__(self):
++        return self
++    async def __aexit__(self,*args):
++        pass
++    def transaction(self):
++        return self.lock
++    async def fetchrow(self, sql, *args):
++        assert "for update" in sql.lower() and self.lock.locked()
++        assert args==("execution_intents", ROW["_id"])
++        return {"payload":copy.deepcopy(self.row)} if self.row else None
++    async def execute(self, sql, *args):
++        assert self.lock.locked()
++        if "update cc_collection_snapshots" in sql:
++            self.row=json.loads(args[2])
++            return "UPDATE 1"
++        assert "insert into cc_events" in sql
++        return "INSERT 0 1"
++
++
++@pytest.mark.asyncio
++async def test_stale_intent_cas_and_deleted_row_do_not_ack(monkeypatch):
++    p=FakePool(ROW)
++    monkeypatch.setattr(pg,"_pool",p)
++    async def ready(): return True
++    monkeypatch.setattr(pg,"init_schema",ready)
++    c=pg.PostgresCollection("execution_intents")
++    async def stale(_): return copy.deepcopy(ROW)
++    monkeypatch.setattr(c,"find_one",stale)
++    a,b=await asyncio.gather(c.update_one(EXPECTED,{"$set":{"status":"exit_outcome_unknown"}}),
++                             c.update_one(EXPECTED,{"$set":{"status":"exit_outcome_unknown"}}))
++    assert sorted([a.matched_count,b.matched_count])==[0,1]
++    p.row=None
++    assert (await c.update_one(EXPECTED,{"$set":{"status":"claimed"}})).matched_count==0
++
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_real_isolated_postgres_concurrent_intent_cas(monkeypatch):
++    """Run ONLY with an explicitly named disposable localhost *_pytest database."""
++    dsn=os.getenv("CCTT_ISOLATED_PG_TEST_DSN")
++    if not dsn:
++        pytest.skip("CCTT_ISOLATED_PG_TEST_DSN unavailable; no actual Postgres claim")
++    u=urlparse(dsn)
++    if u.hostname not in {"localhost", "127.0.0.1", "::1"} or not u.path.endswith("_pytest"):
++        pytest.fail("Test requires disposable localhost database named *_pytest")
++    asyncpg=pytest.importorskip("asyncpg")
++    schema="exit_cas_"+uuid4().hex
++    admin=await asyncpg.connect(dsn)
++    pool=None
++    try:
++        await admin.execute(f'create schema "{schema}"')
++        await admin.execute(f'create table "{schema}".cc_collection_snapshots(collection text,doc_key text,payload jsonb,updated_at timestamptz default now(),primary key(collection,doc_key))')
++        await admin.execute(f'create table "{schema}".cc_events(collection text,natural_key text,event_type text,source text,occurred_at timestamptz,payload jsonb)')
++        await admin.execute(f'insert into "{schema}".cc_collection_snapshots(collection,doc_key,payload) values($1,$2,$3::jsonb)',"execution_intents",ROW["_id"],json.dumps(ROW))
++        pool=await asyncpg.create_pool(dsn,min_size=2,max_size=4,server_settings={"search_path":schema})
++        monkeypatch.setattr(pg,"_pool",pool)
++        monkeypatch.setattr(pg,"_schema_ready",True)
++        c=pg.PostgresCollection("execution_intents")
++        monkeypatch.setattr(guard,"get_db",lambda: type("DB",(),{"execution_intents":c})())
++        gate=asyncio.Barrier(2)
++        real_find=c.find_one
++        async def stale_both(query):
++            row=await real_find(query)
++            await gate.wait()
++            return row
++        monkeypatch.setattr(c,"find_one",stale_both)
++        async def transition():
++            try:
++                await guard.mark_execution_intent(KEY,"exit_outcome_unknown",{"expected_order_id":ORDER},expected=EXPECTED)
++                return True
++            except RuntimeError as e:
++                assert "not durably acknowledged" in str(e)
++                return False
++        results=await asyncio.wait_for(asyncio.gather(transition(),transition()),timeout=15)
++        assert sorted(results)==[False,True]
++        monkeypatch.setattr(c,"find_one",real_find)
++        row=await real_find({"_id":ROW["_id"]})
++        assert row["status"]=="exit_outcome_unknown" and row["details"]["expected_order_id"]==ORDER
++        assert "expires_at" not in row
++        await admin.execute(f'delete from "{schema}".cc_collection_snapshots where collection=$1 and doc_key=$2',"execution_intents",ROW["_id"])
++        with pytest.raises(RuntimeError,match="not durably acknowledged"):
++            await guard.mark_execution_intent(KEY,"exit_outcome_unknown",{"expected_order_id":ORDER},expected=EXPECTED)
++        assert await real_find({"_id":ROW["_id"]}) is None
++    finally:
++        if pool is not None:
++            await pool.close()
++        await admin.execute(f'drop schema if exists "{schema}" cascade')
++        await admin.close()
+diff --git a/backend/tests/test_public_execution_helpers.py b/backend/tests/test_public_execution_helpers.py
+index 3d50295..7655b9b 100644
+--- a/backend/tests/test_public_execution_helpers.py
++++ b/backend/tests/test_public_execution_helpers.py
+@@ -66,7 +66,7 @@ async def test_automatic_public_stop_exit_uses_broker_quantity_and_session(monke
+ 
+     result = await public_execution.process_protective_exits()
+ 
+-    assert result["ok"] is True
++    assert result["ok"] is (expected is not None or pending)
+     if expected is None:
+         assert submissions == []
+     else:
+diff --git a/backend/tests/test_public_grade_a_exit_reconciliation.py b/backend/tests/test_public_grade_a_exit_reconciliation.py
+new file mode 100644
+index 0000000..76d3380
+--- /dev/null
++++ b/backend/tests/test_public_grade_a_exit_reconciliation.py
+@@ -0,0 +1,432 @@
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import copy
++import httpx
++import pytest
++
++from services import public_execution as e, public_api as a
++
++KEY = "public-verified-test-only"
++ACCOUNT = "mock-account"
++UUID = e._public_order_uuid(KEY)
++
++
++def http_error(code, text="order unavailable"):
++    return a.PublicHTTPError(httpx.Response(code, text=text))
++
++
++class Trades:
++    def __init__(self, trade):
++        self.trade = trade
++    async def update_one(self, query, update):
++        for key, val in query.items():
++            if key == "emergency_exit_reconcile_pending.order_id":
++                actual = (self.trade.get("emergency_exit_reconcile_pending") or {}).get("order_id")
++            else:
++                actual = self.trade.get(key)
++            if actual != val:
++                return SimpleNamespace(matched_count=0)
++        self.trade.update(copy.deepcopy(update["$set"]))
++        return SimpleNamespace(matched_count=1)
++
++
++class Intents:
++    def __init__(self):
++        self.row = {"_id": f"intent:{KEY}", "client_order_id": KEY,
++                    "scope": "public_equity_exit", "symbol": "TEST", "side": "sell",
++                    "status": "exit_outcome_unknown", "details": {"expected_order_id": UUID}}
++    async def update_one(self, query, update):
++        from services.postgres_store import _matches, PostgresCollection
++        if self.row is None or not _matches(self.row, query):
++            return SimpleNamespace(matched_count=0)
++        PostgresCollection._apply_update(self.row, update, inserted=False)
++        return SimpleNamespace(matched_count=1)
++
++
++class Broker:
++    _equity_order_payload = staticmethod(a.PublicAPIClient._equity_order_payload)
++    def __init__(self):
++        self.get_order = AsyncMock(side_effect=http_error(404))
++        self.portfolio = AsyncMock(return_value={
++            "accountId": ACCOUNT,
++            "positions": [{"instrument":{"type":"EQUITY","symbol":"TEST"},"quantity":"3"}],
++            "orders": [],
++        })
++        self.search_orders = AsyncMock(return_value={"orders":[]})
++        self.preflight_single_leg = AsyncMock(return_value={"orderValue": 21})
++        self.place_order = AsyncMock(return_value={"orderId":UUID})
++    def _account(self):
++        return ACCOUNT
++
++
++def fixture(monkeypatch):
++    broker = Broker()
++    trade = {
++        "ticker":"TEST","client_order_id":"entry","broker_base":"public","status":"OPEN",
++        "qty_remaining":3.0,"emergency_exit_order_id":UUID,
++        "emergency_exit_recovery_key":KEY,"emergency_exit_status":"OUTCOME_UNKNOWN",
++        "emergency_exit_replay_account":e._exit_account_fingerprint(ACCOUNT),
++        "emergency_exit_replay_payload":broker._equity_order_payload(symbol="TEST",side="SELL",quantity=3,limit_price=7,session="CORE",order_id=KEY),
++        "emergency_exit_dispatch_at":(datetime.now(timezone.utc)-timedelta(seconds=15)).isoformat(),
++        "emergency_exit_replay_attempted_at":None,
++    }
++    db = SimpleNamespace(tf_trades=Trades(trade), execution_intents=Intents())
++    monkeypatch.setattr(e.execution_safety, "get_db", lambda: db)
++    quote = {"price_basis":"PUBLIC_FRESH_BID","bid":7.25,"quote_time":datetime.now(timezone.utc).isoformat()}
++    monkeypatch.setattr(e,"_public_session_now",lambda: "CORE")
++    return broker,trade,db,quote
++
++
++@pytest.mark.asyncio
++async def test_exact_same_body_uuid_once_even_concurrent(monkeypatch):
++    b,t,db,q = fixture(monkeypatch)
++    original=copy.deepcopy(t["emergency_exit_replay_payload"])
++    assert original is not None
++    stale=copy.deepcopy(t)
++    assert await e._recover_unknown_exit(b,db,stale,q) == "public_exit_identical_replay_acknowledged"
++    b.place_order.assert_awaited_once_with(original,account_id=ACCOUNT)
++    assert t["emergency_exit_status"] == "REPLAY_ACK_PENDING_RECONCILIATION"
++    assert await e._recover_unknown_exit(b,db,stale,q) == "public_exit_recovery_already_claimed"
++    assert b.place_order.await_count == 1
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("scenario",[
++    "accepted","timeout","wrapped400","different_account","missing_orders","changed_qty",
++    "competing_order","seen_history","history_unavailable","history_cap","stale_quote",
++    "different_session","too_old","tampered_body","no_body","bid_below_limit","invalid_preflight",
++    "replay_timeout",
++])
++async def test_unknown_does_not_create_new_order_or_clear_lock(monkeypatch,scenario):
++    b,t,db,q=fixture(monkeypatch)
++    if scenario=="accepted":b.get_order.side_effect=None;b.get_order.return_value={"orderId":UUID,"status":"NEW"}
++    elif scenario=="timeout":b.get_order.side_effect=TimeoutError()
++    elif scenario=="wrapped400":b.get_order.side_effect=http_error(400,"upstream response 504")
++    elif scenario=="different_account":b.portfolio.return_value["accountId"]="other"
++    elif scenario=="missing_orders":del b.portfolio.return_value["orders"]
++    elif scenario=="changed_qty":b.portfolio.return_value["positions"][0]["quantity"]="2"
++    elif scenario=="competing_order":b.portfolio.return_value["orders"]=[{"instrument":{"symbol":"TEST"}}]
++    elif scenario=="seen_history":b.search_orders.return_value={"orders":[{"orderId":UUID,"instrument":{"symbol":"TEST"},"status":"FILLED"}]}
++    elif scenario=="history_unavailable":b.search_orders.side_effect=TimeoutError()
++    elif scenario=="history_cap":b.search_orders.return_value={"orders":[{}]*500}
++    elif scenario=="stale_quote":q["quote_time"]=(datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()
++    elif scenario=="different_session":monkeypatch.setattr(e,"_public_session_now",lambda:"EXTENDED")
++    elif scenario=="too_old":t["emergency_exit_dispatch_at"]=(datetime.now(timezone.utc)-timedelta(minutes=10)).isoformat()
++    elif scenario=="tampered_body":t["emergency_exit_replay_payload"]["orderSide"]="BUY"
++    elif scenario=="no_body":del t["emergency_exit_replay_payload"]
++    elif scenario=="bid_below_limit":q["bid"]=6
++    elif scenario=="invalid_preflight":b.preflight_single_leg.return_value={"outcome":"REJECTED"}
++    elif scenario=="replay_timeout":b.place_order.side_effect=TimeoutError()
++    result=await e._recover_unknown_exit(b,db,copy.deepcopy(t),q)
++    assert result != "public_exit_identical_replay_acknowledged"
++    assert t["emergency_exit_order_id"]==UUID and t["emergency_exit_recovery_key"]==KEY
++    if scenario=="replay_timeout":
++        assert b.place_order.await_count==1
++        assert await e._recover_unknown_exit(b,db,copy.deepcopy(t),q)=="public_exit_reconciliation_required"
++    else:b.place_order.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_dispatch_requires_durable_receipt_before_broker(monkeypatch):
++    b,t,db,q=fixture(monkeypatch)
++    t["emergency_exit_order_id"]=None
++    mark=AsyncMock();monkeypatch.setattr(e.execution_safety,"mark_execution_intent",mark)
++    body=t["emergency_exit_replay_payload"]
++    await e._persist_exit_dispatch(db,copy.deepcopy(t),KEY,body,ACCOUNT)
++    assert t["emergency_exit_order_id"]==UUID
++    assert t["emergency_exit_status"]=="OUTCOME_UNKNOWN"
++    mark.assert_awaited_once()
++    with pytest.raises(RuntimeError,match="not durable"):
++        await e._persist_exit_dispatch(db,copy.deepcopy(t),KEY,body,ACCOUNT)
++
++
++@pytest.mark.asyncio
++async def test_terminal_receipt_survives_interrupted_intent_release(monkeypatch):
++    b,t,db,q=fixture(monkeypatch)
++    t["emergency_exit_reconcile_pending"]={"key":KEY,"order_id":UUID,"status":"CANCELLED"}
++    mark=AsyncMock(side_effect=RuntimeError("db temporarily unavailable"))
++    monkeypatch.setattr(e.execution_safety,"mark_execution_intent",mark)
++    with pytest.raises(RuntimeError):
++        await e._finish_emergency_reconciliation(db,copy.deepcopy(t))
++    assert t["emergency_exit_reconcile_pending"] is not None
++    mark.side_effect=None
++    await e._finish_emergency_reconciliation(db,copy.deepcopy(t))
++    assert t["emergency_exit_reconcile_pending"] is None
++    assert t["emergency_exit_recovery_key"] is None
++
++
++def test_wrapped_400_is_not_definite_rejection():
++    assert e._definite_exit_rejection(http_error(400,"invalid quantity"))
++    assert not e._definite_exit_rejection(http_error(400,"upstream response 504"))
++    assert not e._definite_exit_rejection(http_error(500))
++    assert not e._definite_exit_rejection(TimeoutError())
++
++
++@pytest.mark.asyncio
++async def test_broker_rejected_backoff_then_one_new_claim(monkeypatch):
++    expired=(datetime.now(timezone.utc)-timedelta(seconds=1)).isoformat()
++    future=(datetime.now(timezone.utc)+timedelta(seconds=30)).isoformat()
++    claim=AsyncMock(return_value={"ok":False,"existing":{"status":"exit_broker_rejected","details":{"retry_at":future}}})
++    monkeypatch.setattr(e.execution_safety,"claim_execution_intent",claim)
++    assert await e._claim_ratchet_exit({"client_order_id":"entry"},"TEST",7)==(None,0)
++    assert claim.await_count==1
++    claim.reset_mock()
++    claim.side_effect=[{"ok":False,"existing":{"status":"exit_broker_rejected","details":{"retry_at":expired}}},{"ok":True}]
++    key,attempt=await e._claim_ratchet_exit({"client_order_id":"entry"},"TEST",7)
++    assert key and attempt==1
++
++
++@pytest.mark.asyncio
++async def test_adapter_persists_exact_body_before_mock_transport_dispatch(monkeypatch):
++    import json
++    order_seen=[]
++    recorded=[]
++    cfg=a.PublicAPIConfig(enabled=True,api_base="https://mock.invalid",secret="fake",
++        access_token="fake",account_id=ACCOUNT,research_only=False,live_equity_enabled=True,
++        max_account_usd=100,max_order_usd=10,timeout_seconds=2)
++    async def transport(request):
++        body=json.loads(request.content)
++        if "preflight" in request.url.path:return httpx.Response(200,json={"orderValue":21})
++        assert recorded and recorded[-1]==body
++        order_seen.append(body)
++        raise httpx.ReadTimeout("synthetic timeout")
++    async def record(body,account):
++        assert account==ACCOUNT
++        recorded.append(copy.deepcopy(body))
++    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
++        async with a.PublicAPIClient(cfg,http,use_sdk=False) as c:
++            with pytest.raises(a.PublicAPIError, match="ReadTimeout"):
++                await c.submit_equity_order(symbol="TEST",side="SELL",quantity=3,
++                    limit_price=7,client_order_id=KEY,before_place=record)
++    assert len(recorded)==len(order_seen)==1
++    assert recorded[0]["orderId"]==UUID
++
++
++@pytest.mark.asyncio
++async def test_adapter_durable_failure_never_dispatches(monkeypatch):
++    cfg=a.PublicAPIConfig(enabled=True,api_base="https://mock.invalid",secret="fake",
++        access_token="fake",account_id=ACCOUNT,research_only=False,live_equity_enabled=True,
++        max_account_usd=100,max_order_usd=10,timeout_seconds=2)
++    paths=[]
++    async def transport(request):
++        paths.append(request.url.path)
++        return httpx.Response(200,json={"orderValue":21})
++    async def record(*args):
++        raise RuntimeError("synthetic db failure")
++    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
++        async with a.PublicAPIClient(cfg,http,use_sdk=False) as c:
++            with pytest.raises(RuntimeError) as caught:
++                await c.submit_equity_order(symbol="TEST",side="SELL",quantity=3,
++                    limit_price=7,client_order_id=KEY,before_place=record)
++    assert getattr(caught.value,"order_phase")=="preflight"
++    assert len(paths)==1 and "preflight" in paths[0]
++
++
++@pytest.mark.asyncio
++async def test_actual_reconcile_partial_terminal_and_mismatched_position(monkeypatch):
++    b,t,db,q=fixture(monkeypatch)
++    t.update(fill_status="FILLED",filled_avg_price=10,emergency_exit_order_qty=3,public_order_id="entry-order")
++    b.portfolio.return_value["positions"][0]["quantity"]="2"
++    report={"orderId":UUID,"instrument":{"symbol":"TEST","type":"EQUITY"},"side":"SELL",
++            "status":"PARTIALLY_FILLED","filledQuantity":"1","averagePrice":"7"}
++    class Cursor:
++        def __init__(self,rows):self.rows=rows
++        async def to_list(self,_limit):return [copy.deepcopy(r) for r in self.rows]
++    class ReconcileTrades(Trades):
++        def find(self,q,*args):
++            if "emergency_exit_reconcile_pending" in q:
++                return Cursor([t] if t.get("emergency_exit_reconcile_pending") else [])
++            if "emergency_exit_order_id" in q:
++                return Cursor([t] if t.get("emergency_exit_order_id") and t["status"]=="OPEN" else [])
++            if q.get("status")=="OPEN" and len(q)==2:
++                return Cursor([t] if t["status"]=="OPEN" else [])
++            return Cursor([])
++    db.tf_trades=ReconcileTrades(t);db.bot_state=SimpleNamespace(update_one=AsyncMock())
++    class Client(Broker):
++        async def __aenter__(self):return b
++        async def __aexit__(self,*args):pass
++    monkeypatch.setattr(e,"get_db",lambda:db)
++    monkeypatch.setattr(e,"enabled",lambda:True)
++    monkeypatch.setattr(e.public_api,"PublicAPIClient",lambda **kwargs:Client())
++    monkeypatch.setattr(e,"_broker_orders_with_search",AsyncMock(return_value=({},{})))
++    monkeypatch.setattr(e,"_get_order_with_portfolio_fallback",AsyncMock(side_effect=lambda *_:copy.deepcopy(report)))
++    for name,value in [("_import_unmanaged_broker_positions",0),("_reconcile_closed_broker_history",{}),
++        ("label_legacy_unattributed_positions",0),("sync_public_learning_ledger",{}),
++        ("_reconcile_public_phase_exits",{"updates":0,"poll_errors":0})]:
++        monkeypatch.setattr(e,name,AsyncMock(return_value=value))
++    mark=AsyncMock();monkeypatch.setattr(e.execution_safety,"mark_execution_intent",mark)
++    from services import lottery
++    close=AsyncMock();monkeypatch.setattr(lottery,"close_filled_lottery_entry",close)
++    await e.reconcile()
++    assert t["qty_remaining"]==2 and t["emergency_exit_order_id"]==UUID
++    await e.reconcile()
++    assert t["qty_remaining"]==2 and close.await_count==1
++    mark.assert_not_awaited()
++    report.update(status="CANCELLED")
++    b.portfolio.return_value["positions"][0]["quantity"]="1" # inconsistent with matched fill
++    result=await e.reconcile()
++    assert not result["ok"] and t["emergency_exit_order_id"]==UUID
++    mark.assert_not_awaited()
++    b.portfolio.return_value["positions"][0]["quantity"]="2"
++    result=await e.reconcile()
++    assert result["ok"] and t["qty_remaining"]==2
++    assert t["emergency_exit_order_id"] is None and t["emergency_exit_recovery_key"] is None
++    assert close.await_count==1
++    mark.assert_awaited_once()
++    assert mark.await_args.args == (KEY,"exit_reconciled",{"order_id":UUID,"status":"CANCELLED"})
++    assert mark.await_args.kwargs["expected"]["scope"] == "public_equity_exit"
++
++
++@pytest.mark.asyncio
++async def test_monitor_timeout_recovers_only_original_uuid(monkeypatch):
++    b,t,db,q=fixture(monkeypatch)
++    t.update(emergency_exit_order_id=None,emergency_exit_recovery_key=None,
++             emergency_exit_replay_payload=None,emergency_exit_status=None,
++             current_stop=8,pm_active_stop=8,fill_status="FILLED")
++    class Cursor:
++        async def to_list(self,_limit):return [copy.deepcopy(t)]
++    class MonitorTrades(Trades):
++        def find(self,*args):return Cursor()
++    db.tf_trades=MonitorTrades(t)
++    class Client:
++        _order_id = staticmethod(e._public_order_uuid)
++        def __init__(self, **kwargs):pass
++        async def __aenter__(self):return b
++        async def __aexit__(self,*args):pass
++    async def submit(**kwargs):
++        payload=b._equity_order_payload(symbol=kwargs["symbol"],side=kwargs["side"],
++            quantity=kwargs["quantity"],limit_price=kwargs["limit_price"],
++            session=kwargs["session"],order_id=kwargs["client_order_id"])
++        await kwargs["before_place"](payload,ACCOUNT)
++        raise a.PublicAPIError("synthetic read timeout")
++    b.submit_equity_order=AsyncMock(side_effect=submit)
++    monkeypatch.setattr(e,"get_db",lambda:db)
++    monkeypatch.setattr(e,"enabled",lambda:True)
++    monkeypatch.setattr(e.public_api,"PublicAPIClient",Client)
++    monkeypatch.setattr(e,"_refresh_exit_quotes",AsyncMock(return_value={"resolved":{"TEST":{"execution_quote":q}}}))
++    q.update(reference_price=7.25,limit_price=7)
++    claim=AsyncMock(return_value=(KEY,0))
++    monkeypatch.setattr(e,"_claim_ratchet_exit",claim)
++    monkeypatch.setattr(e.execution_safety,"mark_execution_intent",AsyncMock())
++    result=await e.process_protective_exits()
++    assert not result["ok"] and t["emergency_exit_order_id"]==UUID
++    assert t["emergency_exit_status"]=="OUTCOME_UNKNOWN"
++    original=copy.deepcopy(t["emergency_exit_replay_payload"])
++    assert original is not None, (result, b.submit_equity_order.await_args)
++    t["emergency_exit_dispatch_at"]=(datetime.now(timezone.utc)-timedelta(seconds=15)).isoformat()
++    again=await e.process_protective_exits()
++    assert not again["ok"]
++    b.place_order.assert_awaited_once_with(original,account_id=ACCOUNT)
++    assert b.submit_equity_order.await_count==1 and claim.await_count==1
++    await e.process_protective_exits()
++    assert b.place_order.await_count==1 and claim.await_count==1
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("missing_or_wrong", ["missing", "wrong_scope", "wrong_symbol", "wrong_side", "not_claimed"])
++async def test_pre_dispatch_intent_cas_blocks_missing_wrong_or_stale_intent(monkeypatch, missing_or_wrong):
++    b,t,db,q=fixture(monkeypatch)
++    t["emergency_exit_order_id"]=None
++    db.execution_intents.row["status"]="claimed"
++    if missing_or_wrong=="missing": db.execution_intents.row=None
++    elif missing_or_wrong=="wrong_scope": db.execution_intents.row["scope"]="public_equity"
++    elif missing_or_wrong=="wrong_symbol": db.execution_intents.row["symbol"]="OTHER"
++    elif missing_or_wrong=="wrong_side": db.execution_intents.row["side"]="buy"
++    else: db.execution_intents.row["status"]="exit_reconciled"
++    with pytest.raises(RuntimeError, match="not durably acknowledged"):
++        await e._persist_exit_dispatch(db, copy.deepcopy(t), KEY, t["emergency_exit_replay_payload"], ACCOUNT)
++    # Receipt remains present and unknown for operator reconciliation.
++    assert t["emergency_exit_order_id"]==UUID
++    b.place_order.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_dispatch_checks_intent_and_locks_expiry(monkeypatch):
++    b,t,db,q=fixture(monkeypatch)
++    t["emergency_exit_order_id"]=None
++    db.execution_intents.row.update(status="claimed",expires_at="2026-12-22T00:00:00+00:00")
++    await e._persist_exit_dispatch(db, copy.deepcopy(t), KEY, t["emergency_exit_replay_payload"], ACCOUNT)
++    assert db.execution_intents.row["status"]=="exit_outcome_unknown"
++    assert "expires_at" not in db.execution_intents.row
++    assert db.execution_intents.row["details"]["expected_order_id"]==UUID
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("case", ["missing", "wrong_order", "terminal"])
++async def test_replay_requires_matching_unresolved_intent(monkeypatch,case):
++    b,t,db,q=fixture(monkeypatch)
++    if case=="missing": db.execution_intents.row=None
++    elif case=="wrong_order": db.execution_intents.row["details"]["expected_order_id"]="other"
++    else: db.execution_intents.row["status"]="exit_reconciled"
++    assert await e._recover_unknown_exit(b,db,copy.deepcopy(t),q)=="public_exit_recovery_still_unknown"
++    b.place_order.assert_not_awaited()
++    assert t["emergency_exit_order_id"]==UUID and t["emergency_exit_recovery_key"]==KEY
++
++
++@pytest.mark.asyncio
++async def test_receipt_not_released_when_intent_missing_then_idempotent_recovery(monkeypatch):
++    b,t,db,q=fixture(monkeypatch)
++    t["emergency_exit_reconcile_pending"]={"key":KEY,"order_id":UUID,"status":"CANCELLED"}
++    original=copy.deepcopy(db.execution_intents.row)
++    db.execution_intents.row=None
++    with pytest.raises(RuntimeError, match="not durably acknowledged"):
++        await e._finish_emergency_reconciliation(db,copy.deepcopy(t))
++    assert t["emergency_exit_reconcile_pending"] is not None
++    db.execution_intents.row=original
++    # Simulate process interruption after exact intent transition but before
++    # clearing the trade receipt.
++    update=db.tf_trades.update_one
++    db.tf_trades.update_one=AsyncMock(side_effect=RuntimeError("simulated crash"))
++    with pytest.raises(RuntimeError, match="simulated crash"):
++        await e._finish_emergency_reconciliation(db,copy.deepcopy(t))
++    assert db.execution_intents.row["status"]=="exit_reconciled"
++    db.tf_trades.update_one=update
++    await e._finish_emergency_reconciliation(db,copy.deepcopy(t))
++    assert t["emergency_exit_recovery_key"] is None
++
++@pytest.mark.asyncio
++async def test_monitor_cannot_dispatch_or_clear_receipt_on_missing_intent(monkeypatch):
++    b,t,db,q=fixture(monkeypatch)
++    t.update(emergency_exit_order_id=None,emergency_exit_recovery_key=None,
++             emergency_exit_replay_payload=None,emergency_exit_status=None,
++             current_stop=8,pm_active_stop=8,fill_status="FILLED")
++    db.execution_intents.row=None
++    class Cursor:
++        async def to_list(self,_limit):return [copy.deepcopy(t)]
++    class MonitorTrades(Trades):
++        def find(self,*args):return Cursor()
++    db.tf_trades=MonitorTrades(t)
++    class Client:
++        _order_id=staticmethod(e._public_order_uuid)
++        def __init__(self,**kwargs):pass
++        async def __aenter__(self):return b
++        async def __aexit__(self,*args):pass
++    async def submit(**kwargs):
++        payload=b._equity_order_payload(symbol=kwargs["symbol"],side=kwargs["side"],
++            quantity=kwargs["quantity"],limit_price=kwargs["limit_price"],
++            session=kwargs["session"],order_id=kwargs["client_order_id"])
++        try:
++            await kwargs["before_place"](payload,ACCOUNT)
++        except Exception as exc:
++            exc.order_phase="preflight"
++            raise
++        return {"order":await b.place_order(payload,account_id=ACCOUNT)}
++    b.submit_equity_order=AsyncMock(side_effect=submit)
++    monkeypatch.setattr(e,"get_db",lambda:db)
++    monkeypatch.setattr(e,"enabled",lambda:True)
++    monkeypatch.setattr(e.public_api,"PublicAPIClient",Client)
++    monkeypatch.setattr(e,"_refresh_exit_quotes",AsyncMock(return_value={"resolved":{"TEST":{"execution_quote":q}}}))
++    q.update(reference_price=7.25,limit_price=7)
++    claim=AsyncMock(return_value=(KEY,0))
++    monkeypatch.setattr(e,"_claim_ratchet_exit",claim)
++    result=await e.process_protective_exits()
++    assert not result["ok"] and not result["submitted"]
++    assert result["errors"][0]["reason"]=="public_exit_dispatch_durability_unverified"
++    assert t["emergency_exit_order_id"]==UUID and t["emergency_exit_status"]=="OUTCOME_UNKNOWN"
++    assert t["emergency_exit_replay_payload"] is not None
++    t["emergency_exit_dispatch_at"]=(datetime.now(timezone.utc)-timedelta(seconds=15)).isoformat()
++    again=await e.process_protective_exits()
++    assert not again["ok"] and not again["submitted"]
++    b.place_order.assert_not_awaited()
++    assert claim.await_count==1
+diff --git a/backend/tests/test_rebound_lifecycle_dry.py b/backend/tests/test_rebound_lifecycle_dry.py
+index 21b3b17..8791297 100644
+--- a/backend/tests/test_rebound_lifecycle_dry.py
++++ b/backend/tests/test_rebound_lifecycle_dry.py
+@@ -48,7 +48,7 @@ class Collection:
+         row = next((r for r in self.rows if postgres_store._matches(r, query)), None)
+         inserted = row is None
+         if inserted:
+-            if not upsert: return SimpleNamespace(upserted_id=None, modified_count=0)
++            if not upsert: return SimpleNamespace(upserted_id=None, matched_count=0, modified_count=0)
+             row = {k: v for k, v in query.items() if not k.startswith("$") and not isinstance(v, dict)}
+             self.rows.append(row)
+         for key, value in update.get("$set", {}).items(): postgres_store._path_set(row, key, deepcopy(value))
+@@ -59,7 +59,8 @@ class Collection:
+             postgres_store._path_set(row, key, max(old, value) if old is not None else value)
+         for key, value in update.get("$inc", {}).items():
+             postgres_store._path_set(row, key, (postgres_store._path_get(row, key) or 0) + value)
+-        return SimpleNamespace(upserted_id=row.get("_id", "new") if inserted else None, modified_count=1)
++        for key in update.get("$unset", {}): row.pop(key, None)
++        return SimpleNamespace(upserted_id=row.get("_id", "new") if inserted else None, matched_count=0 if inserted else 1, modified_count=1)
+     async def update_many(self, query, update):
+         ids = [deepcopy(r) for r in self.rows if postgres_store._matches(r, query)]
+         for row in ids: await self.update_one(row, update)
+@@ -91,10 +92,11 @@ class Broker:
+                     "symbol": ticker, "side": "BUY", "quantity": str(qty), "netAmount": str(-cost),
+                     "principalAmount": str(-cost), "fees": "0", "timestamp": (datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()})
+     def portfolio(self):
+-        positions = [{"instrument": {"symbol": s}, "quantity": p["qty"], "costBasis": {"unitCost": p["entry"], "totalCost": p["cost"]},
++        positions = [{"instrument": {"symbol": s, "type": "EQUITY"}, "quantity": p["qty"], "costBasis": {"unitCost": p["entry"], "totalCost": p["cost"]},
+                       "currentValue": round(p["qty"]*(p.get("mark") if s != self.symbol else self.bid), 2),
+                       "price": p.get("mark") if s != self.symbol else self.bid} for s, p in self.positions.items() if p["qty"] > 1e-8]
+-        return {"positions": positions, "orders": list(self.orders.values()),
++        return {"accountId": "offline-account", "positions": positions,
++                "orders": [o for o in self.orders.values() if o["status"] not in {"FILLED", "CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}],
+                 "totalAccountValue": self.cash + sum(p["currentValue"] for p in positions),
+                 "buyingPower": {"cashOnlyBuyingPower": self.cash}}
+     def handle(self, request):

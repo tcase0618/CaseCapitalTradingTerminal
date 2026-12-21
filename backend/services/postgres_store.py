@@ -450,13 +450,12 @@ class PostgresCollection:
                         if op == "$push" or item not in arr: arr.append(item)
                     _path_set(existing, key, arr)
 
-    async def _persist_trade_locked(self, existing, update, *, query=None) -> PostgresResult:
-        """Serialize existing trade-row updates; reapply against the locked row.
+    async def _persist_existing_locked(self, existing, update, *, query=None) -> PostgresResult:
+        """Serialize trade and execution-intent updates against the locked row.
 
-        The JSONB compatibility layer previously read and replaced a whole
-        document, allowing delayed reconciliation to erase a concurrent
-        ratchet maximum. Scope this transaction to existing tf_trades rows.
-        It never claims a missing or no-longer-matching row was updated.
+        CAS predicates must be reevaluated after acquiring the row lock. A
+        deleted, replaced or concurrently transitioned record is not a match.
+        Trade protection retains the existing monotonic ratchet guarantee.
         """
         global _last_error
         if not await init_schema() or _pool is None:
@@ -481,7 +480,7 @@ class PostgresCollection:
                 self._apply_update(updated, update, inserted=False)
                 # For the SAME Public trade, protection is monotonic. Do not
                 # let a stale reconciliation $set or $unset lower/erase it.
-                if str(latest.get("broker_base") or "").lower() == "public" and latest.get("client_order_id"):
+                if self.name == "tf_trades" and str(latest.get("broker_base") or "").lower() == "public" and latest.get("client_order_id"):
                     if updated.get("client_order_id") != latest.get("client_order_id") or updated.get("broker_base") != latest.get("broker_base"):
                         raise RuntimeError("Public trade identity changed")
                     for field in ("current_stop", "pm_active_stop", "peak_price_since_entry", "pm_ratchet_level"):
@@ -490,8 +489,14 @@ class PostgresCollection:
                             return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
                         if valid(old) and (not valid(new) or new < old):
                             updated[field] = old
+                if self.name == "execution_intents" and any(
+                    updated.get(field) != latest.get(field)
+                    for field in ("_id", "client_order_id", "scope", "symbol", "side")
+                    if latest.get(field) is not None
+                ):
+                    raise RuntimeError("Execution intent identity changed")
                 if doc_key(self.name, updated) != key:
-                    raise RuntimeError("Trade natural key changed")
+                    raise RuntimeError("Locked row natural key changed")
                 if latest == updated:
                     return PostgresResult(matched_count=1, modified_count=0, upserted_id=None)
                 clean = normalize_json(updated)
@@ -514,8 +519,8 @@ class PostgresCollection:
             raise RuntimeError(_last_error) from exc
 
     async def _persist_updated(self, existing: dict[str, Any], update: dict[str, Any], *, inserted: bool, query=None) -> PostgresResult:
-        if self.name == "tf_trades" and not inserted:
-            return await self._persist_trade_locked(existing, update, query=query)
+        if self.name in {"tf_trades", "execution_intents"} and not inserted:
+            return await self._persist_existing_locked(existing, update, query=query)
         original = copy.deepcopy(existing)
         self._apply_update(existing, update, inserted=inserted)
         if existing == original:

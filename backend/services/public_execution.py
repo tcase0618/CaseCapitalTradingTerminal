@@ -1886,6 +1886,15 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
     return {"skipped": False, "executed": executed, "rejected": rejected, "rejection_reason_counts": dict(Counter(item.get("reason", "unknown") for item in rejected))}
 
 
+def _exit_intent_expected(key, ticker, status):
+    return {"client_order_id": key, "scope": "public_equity_exit",
+            "symbol": ticker, "side": "sell", **status}
+
+
+class _ExitDispatchDurabilityError(RuntimeError):
+    """Do not reinterpret an unacknowledged durability write as rejection."""
+
+
 async def _finish_emergency_reconciliation(db, row):
     """Finish a previously persisted exact-order terminal receipt idempotently."""
     receipt = row.get("emergency_exit_reconcile_pending")
@@ -1897,7 +1906,14 @@ async def _finish_emergency_reconciliation(db, row):
             or receipt.get("status") not in {"FILLED", "CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}):
         raise RuntimeError("Emergency reconciliation receipt mismatch")
     await execution_safety.mark_execution_intent(
-        key, "exit_reconciled", {"order_id": order_id, "status": receipt.get("status")}
+        key, "exit_reconciled", {"order_id": order_id, "status": receipt.get("status")},
+        expected=_exit_intent_expected(key, _symbol(row), {
+            "$or": [
+                {"status": "exit_outcome_unknown", "details.expected_order_id": order_id},
+                {"status": "exit_reconciled", "details.order_id": order_id,
+                 "details.status": receipt.get("status")},
+            ]
+        }),
     )
     result = await db.tf_trades.update_one(
         {"client_order_id": row.get("client_order_id"), "broker_base": BROKER_BASE,
@@ -2550,7 +2566,8 @@ async def _persist_exit_dispatch(db, trade, key, payload, account):
     # If the process is killed between durable receipt and broker dispatch,
     # this key remains locked, and only an identical UUID/body can recover.
     await execution_safety.mark_execution_intent(
-        key, "exit_outcome_unknown", {"expected_order_id": expected, "phase": "dispatch_recorded"}
+        key, "exit_outcome_unknown", {"expected_order_id": expected, "phase": "dispatch_recorded"},
+        expected=_exit_intent_expected(key, _symbol(trade), {"status": "claimed"}),
     )
 
 
@@ -2641,6 +2658,12 @@ async def _recover_unknown_exit(client, db, trade, quote):
         )
         if getattr(result, "matched_count", 0) != 1:
             return "public_exit_recovery_already_claimed"
+        await execution_safety.mark_execution_intent(
+            key, "exit_outcome_unknown", {"expected_order_id": expected, "phase": "replay_claimed"},
+            expected=_exit_intent_expected(key, ticker, {
+                "status": "exit_outcome_unknown", "details.expected_order_id": expected,
+            }),
+        )
         if (not safety.quote_is_fresh({"ts": quote.get("quote_time")})[0]
                 or _public_session_now() != payload["equityMarketSession"]
                 or (datetime.now(timezone.utc) - at).total_seconds() > 120):
@@ -2652,11 +2675,14 @@ async def _recover_unknown_exit(client, db, trade, quote):
             return "public_exit_recovery_response_unverified"
         # Preserve the unknown intent until actual broker reconciliation. An
         # asynchronous place acknowledgment is not a fill or working stop.
-        await db.tf_trades.update_one(
+        ack = await db.tf_trades.update_one(
             {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE,
-             "status": "OPEN", "emergency_exit_order_id": expected},
+             "status": "OPEN", "emergency_exit_order_id": expected,
+             "emergency_exit_recovery_key": key, "emergency_exit_status": "OUTCOME_UNKNOWN"},
             {"$set": {"emergency_exit_status": "REPLAY_ACK_PENDING_RECONCILIATION"}},
         )
+        if getattr(ack, "matched_count", None) != 1:
+            return "public_exit_recovery_ack_not_durable"
         return "public_exit_identical_replay_acknowledged"
     except Exception:
         return "public_exit_recovery_still_unknown"
@@ -2820,6 +2846,7 @@ async def process_protective_exits() -> dict[str, Any]:
                 continue
             placement_returned = False
             dispatch_recorded = False
+            durability_failed = False
             try:
                 if attempt:
                     try:
@@ -2839,8 +2866,12 @@ async def process_protective_exits() -> dict[str, Any]:
                 # why the position stays reconciled until broker confirmation.
                 exit_limit = _num(exit_quote.get("limit_price"))
                 async def record_dispatch(payload, account):
-                    nonlocal dispatch_recorded
-                    await _persist_exit_dispatch(db, trade, client_id, payload, account)
+                    nonlocal dispatch_recorded, durability_failed
+                    try:
+                        await _persist_exit_dispatch(db, trade, client_id, payload, account)
+                    except Exception:
+                        durability_failed = True
+                        raise
                     dispatch_recorded = True
                 result = await client.submit_equity_order(
                     symbol=ticker,
@@ -2861,16 +2892,21 @@ async def process_protective_exits() -> dict[str, Any]:
                 query = {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE}
                 if dispatch_recorded:
                     query.update(status="OPEN", emergency_exit_order_id=str(order_id), emergency_exit_status="OUTCOME_UNKNOWN")
-                await db.tf_trades.update_one(
+                ack = await db.tf_trades.update_one(
                     query,
                     {"$set": {"emergency_exit_order_id": order_id, "emergency_exit_order_qty": quantity, "emergency_exit_status": "SUBMITTED", "emergency_exit_limit": exit_limit, "emergency_exit_quote": exit_quote, "emergency_exit_preflight": result.get("preflight"), "emergency_exit_session": order_shape["session"], "emergency_exit_shape_note": shape_note}},
                 )
+                if dispatch_recorded and getattr(ack, "matched_count", None) != 1:
+                    raise _ExitDispatchDurabilityError("Public exit acknowledgment not durable")
                 if shape_note:
                     deferred.append({"ticker": ticker, "reason": shape_note, "breach_known": True, "remaining_if_filled": round(broker_quantity - quantity, 8)})
                 submitted.append({"ticker": ticker, "order_id": order_id, "stop": stop, "limit_price": exit_limit, "price_basis": exit_quote.get("price_basis"), "order_type": "EMERGENCY_LIMIT_EXIT"})
                 if not dispatch_recorded:
                     await execution_safety.mark_execution_intent(client_id, "submitted", {"order_id": order_id})
             except Exception as exc:
+                if durability_failed or isinstance(exc, _ExitDispatchDurabilityError):
+                    errors.append({"ticker": ticker, "reason": "public_exit_dispatch_durability_unverified"})
+                    continue
                 if dispatch_recorded and not placement_returned and isinstance(exc, (public_api.PublicTradingBlocked, public_api.PublicRejected)):
                     cleared = await db.tf_trades.update_one(
                         {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE,
