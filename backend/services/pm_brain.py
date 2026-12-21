@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .db import get_db, stamped
+from .entry_evidence import retained_reported_metrics, setup_packet
 
 
 def _now() -> str:
@@ -92,6 +93,12 @@ def build_observation(row: dict[str, Any], *, cycle_id: str, observed_at: str, p
         "pre_execution_action": row.get("pre_execution_action"),
         "pm_score": score,
         "scoring_version": row.get("scoring_version"),
+        "strategy_screener_version": row.get("strategy_screener_version"),
+        "strategy_ruleset_version": row.get("strategy_ruleset_version"),
+        "source_scan": row.get("source_scan"),
+        "thesis_id": row.get("thesis_id"),
+        "red_green_setup": setup_packet(row.get("red_green_setup")),
+        "reported_metrics": retained_reported_metrics(row.get("reported_metrics")),
         "score_breakdown": row.get("score_breakdown") or {},
         "price_evidence": row.get("price_evidence") or {"status": "UNVERIFIED_MARK"},
         "regime": row.get("regime"),
@@ -182,6 +189,17 @@ async def record_pm_cycle(pm_payload: dict[str, Any], *, cycle_id: str, observed
                 "allocation_usd": observation["allocation_usd"],
                 "reason_codes": observation["change_reasons"],
                 "evidence_ref": observation_id,
+                # Freeze the contemporaneous lane/mark contract alongside the
+                # original action. Existing decisions are never backfilled.
+                "thesis_id": observation["thesis_id"],
+                "scoring_version": observation["scoring_version"],
+                "strategy_screener_version": observation["strategy_screener_version"],
+                "strategy_ruleset_version": observation["strategy_ruleset_version"],
+                "source_scan": observation["source_scan"],
+                "pre_execution_action": observation["pre_execution_action"],
+                "price_evidence": observation["price_evidence"],
+                "red_green_setup": observation["red_green_setup"],
+                "reported_metrics": observation["reported_metrics"],
                 "execution_blocker": observation["execution_blocker"],
             })},
             upsert=True,

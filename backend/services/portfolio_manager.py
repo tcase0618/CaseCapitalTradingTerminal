@@ -494,6 +494,8 @@ def evaluate_rows(
     profile_override: dict[str, Any] | None = None,
     regime: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
+    from .entry_evidence import reported_metrics
+
     mode = (mode or "BALANCED").upper()
     out: list[dict[str, Any]] = []
     for row in rows:
@@ -541,6 +543,10 @@ def evaluate_rows(
             "pm_score": score,
             "score_breakdown": breakdown,
             "scoring_version": "pm_points_v1",
+            "strategy_screener_version": (row.get("strategy_scanner") or {}).get("version"),
+            "strategy_ruleset_version": row.get("strategy_ruleset_version"),
+            "red_green_setup": row.get("red_green_setup"),
+            "reported_metrics": reported_metrics(row),
             "thesis_id": thesis_id(row), "entry_blockers": blockers,
             "price_evidence": {
                 "source": row.get("price_source"),

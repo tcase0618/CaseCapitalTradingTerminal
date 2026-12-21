@@ -145,6 +145,12 @@ def build_cycle(
             "terminal_reason": reason,
             "broker_state": broker_state,
             "equity_result": equity_submitted.get(ticker) or equity_rejected.get(ticker),
+            "entry_shadow_check": (equity_execution.get("entry_shadow_checks") or {}).get(ticker),
+            "entry_shadow_status": (
+                (equity_execution["entry_shadow_checks"][ticker].get("capture_status") or "UNKNOWN")
+                if ticker in (equity_execution.get("entry_shadow_checks") or {})
+                else "FINAL_QUOTE_STAGE_NOT_OBSERVED"
+            ),
             "options_ticket": ticket,
             "options_result": option_submitted.get(ticker) or option_skipped.get(ticker),
             "execution_effect": "none",

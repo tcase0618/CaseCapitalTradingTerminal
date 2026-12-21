@@ -1015,6 +1015,8 @@ async def test_public_reconcile_replaces_protective_stop_after_partial_fill(monk
         "protective_order_qty": 1.0,
         "pm_active_stop": 9.0,
         "current_stop": 9.0,
+        "entry_evidence": {"schema_version": public_execution.entry_evidence.VERSION},
+        "entry_submission_evidence": {"client_order_id": "public-entry-1", "broker_order_id": "entry-1"},
     }
     fake_client = FakeClient()
     fake_trades = FakeCollection([trade])
@@ -1028,6 +1030,13 @@ async def test_public_reconcile_replaces_protective_stop_after_partial_fill(monk
     result = await public_execution.reconcile()
 
     assert result["ok"] is True
+    receipts = [patch["$set"]["entry_fill_evidence"] for _, patch in fake_trades.updates
+                if "entry_fill_evidence" in patch.get("$set", {})]
+    assert receipts and receipts[0]["client_order_id"] == "public-entry-1"
+    assert receipts[0]["broker_order_id"] == "entry-1"
+    assert receipts[0]["cumulative_quantity"] == 2
+    assert receipts[0]["cumulative_average_price"] == 10
+    assert receipts[0]["individual_fill_allocations_status"].startswith("UNKNOWN")
     if session != "CORE":
         assert fake_client.cancelled == fake_client.submitted == []
         return

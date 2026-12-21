@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from decimal import Decimal
 from .public_sessions import early_close_entry_hold, session_now as _public_session_now
-from . import execution_safety, public_api, safety
+from . import entry_evidence, execution_safety, public_api, safety
 from .db import get_db, log_activity, stamped
 
 logger = logging.getLogger(__name__)
@@ -1659,6 +1659,7 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
     approved = [row for row in pm_rows if str(row.get("action") or "").upper() in {"ACCUMULATE", "STARTER"} and _allocation(row) > 0]
     executed: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
+    shadow_checks: dict[str, Any] = {}
     # Reject conflicting approvals before any broker or order operation.
     counts = Counter(_symbol(row) for row in approved)
     for row in approved:
@@ -1764,6 +1765,13 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
             if amount > buying_power:
                 rejected.append({"ticker": ticker, "reason": "public_buying_power_insufficient", "required_usd": amount, "available_usd": buying_power})
                 continue
+            # Research-only exact decision lookup happens before the existing
+            # final quote, so it cannot delay submission after the final quote.
+            # Missing source evidence is not a new approval or a new veto.
+            try:
+                reference = await entry_evidence.read_reference(get_db(), cycle_id, ticker)
+            except Exception as exc:
+                reference = {"status": "UNKNOWN", "reason": f"pm_reference_unavailable:{type(exc).__name__}", "exact": None, "first_retained": None}
             # Quote and preflight calls can take long enough for a fast name
             # to move. Re-read the Public quote immediately before claiming
             # the order; do not silently submit against the earlier price.
@@ -1775,6 +1783,18 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
                 final_fresh, final_age = safety.quote_is_fresh({"ts": _execution_quote_timestamp(final_row)})
             except Exception:
                 final_price, final_fresh, final_age, final_quote, final_quote_reason = 0.0, False, None, None, "public_final_quote_unavailable"
+            try:
+                shadow = entry_evidence.build_packet(
+                    row, cycle_id=cycle_id, ticker=ticker, reference=reference,
+                    initial=entry_evidence.quote_snapshot(entry_quote, fresh=fresh, age_seconds=age),
+                    final=entry_evidence.quote_snapshot(final_quote, fresh=final_fresh, age_seconds=final_age),
+                )
+            except Exception as exc:
+                logger.warning("Public entry shadow capture unavailable for %s: %s", ticker, type(exc).__name__)
+                shadow = {"schema_version": entry_evidence.VERSION, "research_only": True,
+                          "execution_effect": "NONE", "cycle_id": cycle_id, "ticker": ticker,
+                          "capture_status": "UNKNOWN", "reason": f"capture_failed:{type(exc).__name__}"}
+            shadow_checks[ticker] = shadow
             if not final_fresh or final_price <= 0 or not final_quote:
                 rejected.append({"ticker": ticker, "reason": final_quote_reason or "public_final_quote_stale_or_unverifiable", "age_seconds": final_age})
                 continue
@@ -1794,7 +1814,11 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
                 continue
             protection_capability = _broker_protection_capability(order_shape, stop_price)
             client_id = execution_safety.stable_client_order_id("public_pm", cycle_id or "", ticker, amount, prefix="public")
-            claim = await execution_safety.claim_execution_intent(scope="public_equity", client_order_id=client_id, symbol=ticker, side="buy", metadata={"amount": amount, "price": price, "cycle_id": cycle_id})
+            # The deterministic key identifies the upcoming intent, but it
+            # does not itself certify claim success or broker placement.
+            shadow["intent_link"] = {"client_order_id": client_id, "intent_id": f"intent:{client_id}",
+                                     "status": "DERIVED_KEY_NOT_CLAIM_PROOF"}
+            claim = await execution_safety.claim_execution_intent(scope="public_equity", client_order_id=client_id, symbol=ticker, side="buy", metadata={"amount": amount, "price": price, "cycle_id": cycle_id, "entry_evidence": shadow})
             if not claim.get("ok"):
                 rejected.append({"ticker": ticker, "reason": claim.get("reason") or "duplicate_execution_intent"})
                 continue
@@ -1856,6 +1880,19 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
                 "quote_source": quote_source,
                 "execution_quote": final_quote,
                 "entry_decision": entry_decision,
+                "entry_evidence": shadow,
+                "entry_submission_evidence": {
+                    "schema_version": entry_evidence.VERSION,
+                    "client_order_id": client_id, "broker_order_id": str(order_id),
+                    "receipt_observed_at": datetime.now(timezone.utc).isoformat(),
+                    "status": "BROKER_ORDER_ID_RETURNED_NOT_FILL_CONFIRMATION",
+                },
+                "entry_fill_evidence": {
+                    "schema_version": entry_evidence.VERSION,
+                    "client_order_id": client_id, "broker_order_id": str(order_id),
+                    "value_status": "PENDING_BROKER_RECONCILIATION",
+                    "individual_fill_allocations_status": "UNKNOWN",
+                },
                 "execution_target_mode": "RATCHET_ONLY_PROXY_TARGET" if proxy_target else "STRUCTURAL_TARGET",
                 "cycle_id": cycle_id, "status": "OPEN", "fill_status": "PENDING", "qty_remaining": 0.0,
                 "current_stop": stop_price, "pm_active_stop": stop_price,
@@ -1883,7 +1920,7 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
             held.add(ticker)
             buying_power -= amount
     await log_activity("Public equity execution completed", "info", {"executed": len(executed), "rejected": len(rejected)})
-    return {"skipped": False, "executed": executed, "rejected": rejected, "rejection_reason_counts": dict(Counter(item.get("reason", "unknown") for item in rejected))}
+    return {"skipped": False, "executed": executed, "rejected": rejected, "rejection_reason_counts": dict(Counter(item.get("reason", "unknown") for item in rejected)), "entry_shadow_checks": shadow_checks}
 
 
 def _exit_retry_root(trade, ticker):
@@ -1959,6 +1996,20 @@ async def _finish_emergency_reconciliation(db, row):
     )
     if getattr(result, "matched_count", 0) != 1:
         raise RuntimeError("Emergency reconciliation receipt changed")
+
+
+def _attach_entry_fill_evidence(update, trade, order):
+    # Integrate into the existing trade snapshot update, never a second order
+    # or DB operation. Observational failures cannot interrupt protection.
+    try:
+        receipt = entry_evidence.fill_evidence(trade, order)
+        if receipt is not None:
+            update["entry_fill_evidence"] = receipt
+    except Exception as exc:
+        packet = trade.get("entry_evidence")
+        if isinstance(packet, dict) and packet.get("schema_version") == entry_evidence.VERSION:
+            update["entry_fill_evidence_capture_error"] = f"UNKNOWN:{type(exc).__name__}"
+        logger.warning("Public entry receipt capture unavailable: %s", type(exc).__name__)
 
 
 async def reconcile() -> dict[str, Any]:
@@ -2039,6 +2090,7 @@ async def reconcile() -> dict[str, Any]:
                 filled_qty = _num(order.get("filledQuantity") or order.get("filled_quantity"))
                 fill_time = trade.get("filled_at") or order.get("updatedAt") or order.get("updated_at") or datetime.now(timezone.utc).isoformat()
                 update = {"fill_status": status, "qty_total": filled_qty, "qty_remaining": filled_qty, "filled_avg_price": _num(order.get("averagePrice") or order.get("average_price")), "filled_at": fill_time, "last_order_status": status}
+                _attach_entry_fill_evidence(update, trade, order)
                 stop = max(_num(trade.get("pm_active_stop")), _num(trade.get("current_stop")))
                 protective_id = trade.get("protective_order_id")
                 protective_qty = _num(trade.get("protective_order_qty"))
@@ -2128,7 +2180,11 @@ async def reconcile() -> dict[str, Any]:
                         logger.exception("Lottery fill ledger failed for Public order %s", trade.get("public_order_id"))
                 order_updates += 1
             elif status in {"CANCELLED", "REJECTED", "EXPIRED", "FAILED"}:
-                await db.tf_trades.update_one({"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE}, {"$set": {"status": "CLOSED", "fill_status": status, "qty_remaining": 0.0, "closed_at": datetime.now(timezone.utc).isoformat(), "close_reason": f"public_order_{status.lower()}", "last_order_status": status}})
+                update = {"status": "CLOSED", "fill_status": status, "qty_remaining": 0.0, "closed_at": datetime.now(timezone.utc).isoformat(), "close_reason": f"public_order_{status.lower()}", "last_order_status": status}
+                # A terminal receipt may include an earlier partial fill.
+                # Record it observationally without changing legacy lifecycle rules.
+                _attach_entry_fill_evidence(update, trade, order)
+                await db.tf_trades.update_one({"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE}, {"$set": update})
                 order_updates += 1
 
         # An emergency exit is a distinct Public order. Poll and record it

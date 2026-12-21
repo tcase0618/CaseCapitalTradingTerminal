@@ -171,6 +171,8 @@ def _base_row(
         "discovery_provider_at": row.get("discovery_provider_at"),
         "discovery_session": row.get("discovery_session"),
         "discovery_event": row.get("discovery_event"),
+        # Observational only; legacy T-Dot scans have no qualified setup packet.
+        "red_green_setup": row.get("red_green_setup"),
         "signal_score": round(score / 10.0, 2),
         "trade_score": round(score / 2.5, 2),
         "learning_score": row.get("learning_score") or 0,
