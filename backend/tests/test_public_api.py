@@ -113,16 +113,16 @@ def test_public_equity_order_payload_is_deterministic_and_not_market():
     payload = public_api.PublicAPIClient._equity_order_payload(
         symbol="aapl",
         side="buy",
-        amount=4,
+        amount=6,
         limit_price=150.25,
         order_id="cc-aapl-cycle-1",
     )
     assert payload["orderId"] == public_api.PublicAPIClient._equity_order_payload(
-        symbol="AAPL", side="BUY", amount=4, limit_price=150.25, order_id="cc-aapl-cycle-1"
+        symbol="AAPL", side="BUY", amount=6, limit_price=150.25, order_id="cc-aapl-cycle-1"
     )["orderId"]
     assert payload["instrument"] == {"symbol": "AAPL", "type": "EQUITY"}
     assert payload["orderType"] == "LIMIT"
-    assert payload["amount"] == "4.00"
+    assert payload["amount"] == "6.00"
     assert payload["limitPrice"] == "150.25"
     assert payload["useMargin"] is False
     assert "quantity" not in payload
@@ -187,54 +187,71 @@ async def test_public_order_mutations_fail_closed_in_research_mode():
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(500))) as http:
         async with public_api.PublicAPIClient(_cfg(), http) as client:
             with pytest.raises(public_api.PublicTradingBlocked):
-                await client.place_order({"orderId": "x"})
+                await client.submit_equity_order(symbol="TEST", side="BUY", quantity=1, limit_price=2)
 
 
 @pytest.mark.asyncio
-async def test_public_equity_submit_preflights_before_placing():
+@pytest.mark.parametrize("session", ["CORE", "EXTENDED", "TWENTY_FOUR_HOURS"])
+@pytest.mark.parametrize("side", ["BUY", "SELL"])
+@pytest.mark.parametrize("scenario", ["ok", "restricted", "disabled", "cost_only", "changed", "stale", "wrong_id", "timeout", "rejected", "overnight_ineligible"])
+async def test_public_validated_placement(monkeypatch, session, side, scenario):
     seen = []
+    clock = [session]
+    monkeypatch.setattr(public_api.public_sessions, "session_now", lambda: clock[0])
+    monkeypatch.setattr(public_api, "_wait_for_request_slot", _no_wait)
+    instrument = {"symbol": "TEST", "type": "EQUITY"}
+    overnight_block = scenario == "overnight_ineligible" and session == "TWENTY_FOUR_HOURS"
 
-    async def handler(request: httpx.Request) -> httpx.Response:
-        seen.append((request.method, request.url.path))
-        if request.url.path.endswith("/preflight/single-leg"):
-            return httpx.Response(200, json={"outcome": "SUCCESS", "estimatedCost": "4.00"})
-        if request.url.path.endswith("/order"):
-            return httpx.Response(200, json={"orderId": "public-order-1"})
-        return httpx.Response(404)
+    async def handler(request):
+        seen.append(request.url.path.split("/")[-1])
+        if seen[-1] == "account":
+            permission = "RESTRICTED_NO_TRADING" if scenario == "restricted" else "BUY_AND_SELL"
+            return httpx.Response(200, json={"accounts": [{"accountId": "acct-1", "tradePermissions": permission}]})
+        if request.method == "GET":
+            return httpx.Response(200, json={"instrument": instrument, "trading": "DISABLED" if scenario == "disabled" else "BUY_AND_SELL"})
+        body = json.loads(request.content)
+        assert body["equityMarketSession"] == session
+        assert body["orderSide"] == side and body["quantity"] == "3"
+        assert body["orderType"] == "LIMIT" and body["expiration"] == {"timeInForce": "DAY"}
+        if seen[-1] == "single-leg":
+            assert body["validateOrder"] is True
+            if overnight_block:
+                return httpx.Response(400, json={"error": "unsupported session"})
+            if scenario == "changed":
+                clock[0] = "CLOSED"
+            if scenario == "stale":
+                monkeypatch.setattr(public_api.safety, "quote_is_fresh", lambda _: (False, 300))
+            if scenario == "cost_only":
+                return httpx.Response(200, json={"orderValue": "6"})
+            return httpx.Response(200, json={"instrument": instrument, "orderValue": "6"})
+        assert "validateOrder" not in body
+        if scenario == "timeout":
+            return httpx.Response(504)
+        if scenario == "rejected":
+            return httpx.Response(422)
+        return httpx.Response(200, json={"orderId": "wrong" if scenario == "wrong_id" else body["orderId"]})
 
     cfg = _cfg(research_only=False, live_equity_enabled=True)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         async with public_api.PublicAPIClient(cfg, http) as client:
-            result = await client.submit_equity_order(
-                symbol="AAPL", side="BUY", amount=4, limit_price=150.25,
-                client_order_id="cc-public-aapl-1",
-            )
-    assert result["order"]["orderId"] == "public-order-1"
-    assert seen == [
-        ("POST", "/userapigateway/trading/acct-1/preflight/single-leg"),
-        ("POST", "/userapigateway/trading/acct-1/order"),
-    ]
+            order = client.submit_equity_order(symbol="TEST", side=side, quantity=3, limit_price=2,
+                                               session=session, quote_time=datetime.now(timezone.utc), client_order_id="stable")
+            if overnight_block or scenario in {"restricted", "disabled", "cost_only", "changed", "stale"}:
+                with pytest.raises(public_api.PublicTradingBlocked):
+                    await order
+                assert "order" not in seen
+                return
+            if scenario in {"wrong_id", "timeout", "rejected"}:
+                with pytest.raises(public_api.PublicAPIError) as exc:
+                    await order
+                assert public_api.failure_state(exc.value) == ("broker_rejected" if scenario == "rejected" else "placement_unknown")
+            else:
+                assert (await order)["order"]["orderId"] == client._order_id("stable")
+            assert seen == ["account", "EQUITY", "single-leg", "order"]
 
 
-@pytest.mark.asyncio
-async def test_public_equity_submit_accepts_documented_preflight_shape():
-    seen = []
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request.url.path)
-        if request.url.path.endswith("/preflight/single-leg"):
-            return httpx.Response(200, json={"estimatedCost": "4.00", "orderValue": "4.00"})
-        return httpx.Response(200, json={"orderId": "order-1"})
-
-    cfg = _cfg(research_only=False, live_equity_enabled=True)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        async with public_api.PublicAPIClient(cfg, http) as client:
-            result = await client.submit_equity_order(
-                symbol="AAPL", side="BUY", amount=4, limit_price=150.25,
-                client_order_id="cc-public-aapl-documented-preflight",
-            )
-    assert result["order"]["orderId"] == "order-1"
-    assert seen == ["/userapigateway/trading/acct-1/preflight/single-leg", "/userapigateway/trading/acct-1/order"]
+async def _no_wait():
+    pass
 
 
 @pytest.mark.asyncio
@@ -418,20 +435,3 @@ async def test_public_read_path_retries_wrapped_upstream_gateway_timeout(monkeyp
             result = await client.portfolio()
     assert result == {"positions": []}
     assert calls == 2
-
-
-@pytest.mark.asyncio
-async def test_public_mutation_does_not_retry_transient_gateway_response():
-    calls = 0
-
-    async def handler(_request: httpx.Request) -> httpx.Response:
-        nonlocal calls
-        calls += 1
-        return httpx.Response(504, json={"message": "gateway timeout"})
-
-    cfg = _cfg(research_only=False, live_equity_enabled=True)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        async with public_api.PublicAPIClient(cfg, http) as client:
-            with pytest.raises(public_api.PublicAPIError, match="HTTP 504"):
-                await client.place_order({"orderId": "no-retry"})
-    assert calls == 1

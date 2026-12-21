@@ -113,10 +113,7 @@ def _holding_score(position: dict[str, Any], recommendation: dict[str, Any] | No
     path_quality = _clamp(50.0 + (pnl or 0.0) * 3.0) if pnl is not None else 45.0
     stop = _holding_stop(position, trade)
     price = _num(position.get("current_price") or position.get("price") or position.get("last_price") or position.get("lastPrice"))
-    broker_protected = bool(
-        (trade or {}).get("protective_order_id")
-        and str((trade or {}).get("protective_order_status") or "").upper() == "SUBMITTED"
-    )
+    broker_protected = public_execution._verified_native_stop(trade or {})
     terminal_monitored, monitor_age = public_execution._verified_monitored_exit(trade or {})
     if stop <= 0 or price <= 0:
         risk_state, risk_quality = "UNVERIFIED", 25.0

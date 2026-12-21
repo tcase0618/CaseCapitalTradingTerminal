@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+from . import safety, public_sessions
 import os
 import random
 import time
@@ -54,6 +56,31 @@ class PublicAPIError(RuntimeError):
 
 class PublicTradingBlocked(PermissionError):
     """Raised before a Public order mutation can be sent."""
+
+
+class PublicRefreshRequired(PublicTradingBlocked):
+    """No placement attempted. A new quote and session are required."""
+
+
+class PublicRejected(PublicAPIError):
+    """Definitive order rejection."""
+
+
+def failure_state(exc: Exception) -> str:
+    if isinstance(exc, PublicRefreshRequired):
+        return "refresh_required"
+    if isinstance(exc, PublicTradingBlocked):
+        return "preflight_blocked"
+    if isinstance(exc, PublicRejected):
+        return "broker_rejected"
+    return "placement_unknown"
+
+
+def _check_dispatch(payload, quote_time):
+    if public_sessions.session_now() != payload["equityMarketSession"]:
+        raise PublicRefreshRequired("Public session changed or unavailable")
+    if payload["orderType"] != "STOP_LIMIT" and not safety.quote_is_fresh({"ts": quote_time})[0]:
+        raise PublicRefreshRequired("Public quote stale or unverifiable")
 
 
 async def _wait_for_request_slot() -> None:
@@ -342,6 +369,7 @@ class PublicAPIClient:
         payload: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
         mutation: bool = False,
+        dispatch_check=None,
     ) -> dict[str, Any]:
         """Send an authenticated request and refresh once after a 401.
 
@@ -356,6 +384,8 @@ class PublicAPIClient:
         refreshed = False
         for attempt in range(3):
             await _wait_for_request_slot()
+            if dispatch_check:
+                dispatch_check()
             client = self._mutation_client() if mutation else self._client()
             request = getattr(client, method.lower())
             kwargs: dict[str, Any] = {"headers": _auth_headers(self.cfg)}
@@ -370,6 +400,10 @@ class PublicAPIClient:
                     await _apply_transient_read_backoff(attempt)
                     continue
                 raise PublicAPIError(f"Public API transport failure: {exc.__class__.__name__}") from exc
+            if dispatch_check and response.status_code in {400, 401, 403, 422, 429}:
+                if "not allowed on lit exchanges" in response.text.lower() or '"code":145' in response.text.replace(" ", ""):
+                    raise PublicRejected("Public stop not allowed on lit exchanges")
+                raise PublicRejected(f"Public order rejected HTTP {response.status_code}")
             if response.status_code == 401 and not refreshed:
                 refreshed = True
                 await self._refresh_access_token()
@@ -662,6 +696,23 @@ class PublicAPIClient:
             raise PublicAPIError(f"Unsupported Public equity market session: {session}")
         if market_session != "CORE" and tif != "DAY":
             raise PublicAPIError("Public extended and 24-hour equity orders require DAY time-in-force")
+        if side.upper() not in {"BUY", "SELL"} or not symbol.strip():
+            raise PublicAPIError("Invalid Public side or symbol")
+        if limit_price is None or any(not math.isfinite(v) or v <= 0 for v in
+                                      (amount, quantity, limit_price, stop_price, take_profit, stop_loss, stop_loss_limit) if v is not None):
+            raise PublicAPIError("Positive finite size and limit required")
+        whole = quantity is not None and float(quantity).is_integer()
+        if market_session != "CORE" and (not whole or quantity > 10000 or stop_price is not None or
+                                         expiration_time is not None or any(v is not None for v in (take_profit, stop_loss, stop_loss_limit))):
+            raise PublicAPIError("Public non-CORE requires simple whole-share DAY limit (maximum 10000)")
+        if amount is not None and amount < 5:
+            raise PublicAPIError("Public fractional buy requires at least $5")
+        if amount is not None and (side.upper() != "BUY" or round(amount, 2) != amount):
+            raise PublicAPIError("Public amount requires a cent-denominated BUY")
+        if quantity is not None and (round(quantity, 8) != quantity or (not whole and side.upper() == "BUY")):
+            raise PublicAPIError("Invalid Public quantity")
+        if stop_price is not None and (not whole or side.upper() != "SELL"):
+            raise PublicAPIError("Public protective stop requires whole-share SELL")
         expiration: dict[str, str] = {"timeInForce": tif}
         if tif == "GTD":
             if not expiration_time:
@@ -677,13 +728,15 @@ class PublicAPIClient:
             # above $1. Formatting to two decimals silently changes penny-
             # stock limits and stops, so retain the correct tick size here.
             precision = 4 if value < 1 else 2
+            if round(value, precision) != value:
+                raise PublicAPIError("Public price is off tick")
             return f"{value:.{precision}f}"
 
         normalized_order_class = str(order_class or "SIMPLE").upper()
         if normalized_order_class not in {"SIMPLE", "BRACKET", "OCO", "OTO"}:
             raise PublicAPIError(f"Unsupported Public order class: {order_class}")
         if normalized_order_class != "SIMPLE":
-            if amount is not None or quantity is None:
+            if not whole:
                 raise PublicAPIError("Public bracket orders require whole-share quantity, not amount")
             if market_session != "CORE":
                 raise PublicAPIError("Public bracket orders require the CORE market session")
@@ -727,16 +780,63 @@ class PublicAPIClient:
         return await self._request(
             "POST",
             f"/userapigateway/trading/{account}/preflight/single-leg",
-            payload=payload,
+            payload={**{key: value for key, value in payload.items() if key != "orderId"}, "validateOrder": True},
             mutation=True,
         )
 
-    async def place_order(self, payload: dict[str, Any], account_id: str | None = None) -> dict[str, Any]:
-        cfg = self.cfg
-        if cfg.research_only or not cfg.live_equity_enabled:
+    async def _validated_placement(self, payload, account_id, quote_time):
+        if self.cfg.research_only or not self.cfg.live_equity_enabled:
             raise PublicTradingBlocked("Public equity order blocked by configuration")
         account = self._account(account_id)
-        return await self._request("POST", f"/userapigateway/trading/{account}/order", payload=payload, mutation=True)
+        instrument = payload["instrument"]
+        try:
+            _check_dispatch(payload, quote_time)
+            accounts = (await self.accounts()).get("accounts") or []
+            allowed = {"BUY_AND_SELL", "RESTRICTED_SETTLED_FUNDS_ONLY"}
+            if payload["orderSide"] == "SELL":
+                allowed.add("RESTRICTED_CLOSE_ONLY")
+            matches = [row for row in accounts if row.get("accountId") == account]
+            if len(matches) != 1 or matches[0].get("tradePermissions") not in allowed:
+                raise PublicTradingBlocked("Public account permission unavailable")
+            asset = await self.instruments(instrument["symbol"])
+            permissions = {"BUY_AND_SELL"}
+            if payload["orderSide"] == "SELL":
+                permissions.add("LIQUIDATION_ONLY")
+            fractional = "amount" in payload or not float(payload["quantity"]).is_integer()
+            if (asset.get("instrument") != instrument or asset.get("trading") not in permissions
+                    or (fractional and asset.get("fractionalTrading") not in permissions)):
+                raise PublicTradingBlocked("Public instrument permission unavailable")
+            # Public exposes no separate overnight flag in Instrument. The
+            # exact session, side and account must pass validated preflight.
+            check = await self.preflight_single_leg(payload, account_id=account)
+            value = float(check.get("orderValue", 0))
+            if (check.get("instrument") != instrument or not math.isfinite(value) or value <= 0
+                    or any(check.get(k) for k in ("error", "errors", "validationErrors"))
+                    or any(k in check and check[k] is not True for k in ("valid", "isValid", "success"))
+                    or any(k in check and str(check[k]).upper() not in {"SUCCESS", "VALID", "OK"}
+                           for k in ("outcome", "status", "result"))
+                    or check.get("equityMarketSession", payload["equityMarketSession"]) != payload["equityMarketSession"]):
+                raise PublicTradingBlocked("Public validated preflight missing or inconsistent")
+        except PublicTradingBlocked:
+            raise
+        except Exception as exc:
+            if "not allowed on lit exchanges" in str(exc).lower() or '"code":145' in str(exc).replace(" ", ""):
+                raise PublicTradingBlocked("Public stop not allowed on lit exchanges") from exc
+            raise PublicTradingBlocked("Public instrument or account validation failed") from exc
+        placed = await self._request(
+            "POST", f"/userapigateway/trading/{account}/order", payload=payload, mutation=True,
+            dispatch_check=lambda: _check_dispatch(payload, quote_time),
+        )
+        if not isinstance(placed, dict) or placed.get("orderId") != payload["orderId"]:
+            raise PublicAPIError("Public placement unconfirmed, reconcile submitted UUID")
+        if str(placed.get("status") or placed.get("orderStatus")).upper() in {"FAILED", "REJECTED"}:
+            raise PublicRejected("Public placement rejected")
+        if any(k in placed and str(placed[k]).upper() not in {"NEW", "PENDING", "SUBMITTED", "FILLED", "PARTIALLY_FILLED"}
+               for k in ("status", "orderStatus")):
+            raise PublicAPIError("Public placement status unrecognized")
+        if placed.get("error") or placed.get("errors") or placed.get("success") is False:
+            raise PublicAPIError("Public placement response inconsistent")
+        return {"preflight": check, "order": placed, "payload": payload}
 
     async def submit_equity_order(
         self,
@@ -751,6 +851,7 @@ class PublicAPIClient:
         expiration_time: datetime | str | None = None,
         session: str = "CORE",
         client_order_id: str | None = None,
+        quote_time: Any = None,
         account_id: str | None = None,
         order_class: str = "SIMPLE",
         take_profit: float | None = None,
@@ -763,38 +864,26 @@ class PublicAPIClient:
         responses lets the caller persist the preflight evidence beside the
         submission and then poll ``get_order`` using the returned order id.
         """
-        payload = self._equity_order_payload(
-            symbol=symbol,
-            side=side,
-            amount=amount,
-            quantity=quantity,
-            limit_price=limit_price,
-            stop_price=stop_price,
-            time_in_force=time_in_force,
-            expiration_time=expiration_time,
-            session=session,
-            order_id=client_order_id,
-            order_class=order_class,
-            take_profit=take_profit,
-            stop_loss=stop_loss,
-            stop_loss_limit=stop_loss_limit,
-        )
-        preflight = await self.preflight_single_leg(payload, account_id=account_id)
-        # Public communicates validation failures through HTTP errors. A
-        # successful preflight returns economics rather than a required verdict.
-        outcome = str(
-            preflight.get("outcome")
-            or preflight.get("status")
-            or preflight.get("result")
-            or ""
-        ).upper()
-        if outcome and outcome not in {"SUCCESS", "VALID", "OK"}:
-            raise PublicAPIError(f"Public preflight rejected order: {outcome}")
-        economic_fields = {"orderValue", "estimatedCost", "buyingPowerRequirement", "estimatedQuantity"}
-        if not outcome and not any(preflight.get(key) is not None for key in economic_fields):
-            raise PublicAPIError("Public preflight returned no recognized validation or cost fields")
-        placed = await self.place_order(payload, account_id=account_id)
-        return {"preflight": preflight, "order": placed, "payload": payload}
+        try:
+            payload = self._equity_order_payload(
+                symbol=symbol,
+                side=side,
+                amount=amount,
+                quantity=quantity,
+                limit_price=limit_price,
+                stop_price=stop_price,
+                time_in_force=time_in_force,
+                expiration_time=expiration_time,
+                session=session,
+                order_id=client_order_id,
+                order_class=order_class,
+                take_profit=take_profit,
+                stop_loss=stop_loss,
+                stop_loss_limit=stop_loss_limit,
+            )
+        except PublicAPIError as exc:
+            raise PublicTradingBlocked(str(exc)) from exc
+        return await self._validated_placement(payload, account_id, quote_time)
 
     async def get_order(self, order_id: str, account_id: str | None = None) -> dict[str, Any]:
         account = self._account(account_id)

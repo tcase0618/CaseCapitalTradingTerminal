@@ -70,6 +70,13 @@ async def claim_execution_intent(
 ) -> dict[str, Any]:
     """Atomically claim one logical order intent before broker submission."""
     db = get_db()
+    if scope.startswith("public_equity"):
+        unresolved = await db.execution_intents.find_one({
+            "scope": {"$in": ["public_equity", "public_equity_exit", "public_equity_rebalance_exit"]},
+            "symbol": str(symbol or "").upper(), "status": "placement_unknown",
+        }, {"_id": 0, "client_order_id": 1})
+        if unresolved:
+            return {"ok": False, "reason": "public_placement_requires_reconciliation"}
     now = _now()
     doc = stamped({
         "_id": f"intent:{client_order_id}",
@@ -130,9 +137,21 @@ async def claim_execution_intent(
 async def mark_execution_intent(client_order_id: str | None, status: str, details: dict[str, Any] | None = None) -> None:
     if not client_order_id:
         return
+    if status == "refresh_required":
+        # Only the claimant may release a never-dispatched order. A later
+        # monitor pass competes for the same unique ID with a fresh quote.
+        await get_db().execution_intents.delete_one({
+            "_id": f"intent:{client_order_id}", "status": "claimed",
+            "scope": {"$in": ["public_equity", "public_equity_exit", "public_equity_rebalance_exit"]},
+        })
+        return
+    update = {"$set": {"status": status, "updated_at": _now().isoformat(), "details": details or {}}}
+    if status == "placement_unknown":
+        # A TTL deletion could allow a second exit before reconciliation.
+        update["$unset"] = {"expires_at": ""}
     await get_db().execution_intents.update_one(
         {"_id": f"intent:{client_order_id}"},
-        {"$set": {"status": status, "updated_at": _now().isoformat(), "details": details or {}}},
+        update,
     )
 
 

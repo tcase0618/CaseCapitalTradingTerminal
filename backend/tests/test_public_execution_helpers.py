@@ -10,6 +10,8 @@ from services import trade_floor_learning
 @pytest.mark.asyncio
 @pytest.mark.parametrize("session,broker_quantity,pending,expected", [
     ("CORE", 1.67597, False, 1.67597),
+    ("EXTENDED", 3, False, 3),
+    ("CLOSED", 3, False, None),
     ("TWENTY_FOUR_HOURS", 1.67597, False, 1.0),
     ("TWENTY_FOUR_HOURS", 0.67597, False, None),
     ("CORE", 1.67597, True, None),
@@ -66,7 +68,7 @@ async def test_automatic_public_stop_exit_uses_broker_quantity_and_session(monke
 
     result = await public_execution.process_protective_exits()
 
-    assert result["ok"] is True
+    assert result["ok"] is (pending or expected == broker_quantity)
     if expected is None:
         assert submissions == []
     else:
@@ -223,6 +225,7 @@ def test_verified_monitored_exit_requires_recent_active_ratchet(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_protection_coverage_counts_recent_terminal_monitored_exit(monkeypatch):
+    monkeypatch.setattr(public_execution, "_public_session_now", lambda: "EXTENDED")
     now = datetime.now(timezone.utc)
 
     class Cursor:
@@ -381,8 +384,8 @@ def test_public_protective_order_terms_follow_broker_session_contract():
     core = public_execution._protective_order_terms(datetime(2026, 9, 14, 15, tzinfo=timezone.utc))
     assert core["time_in_force"] == "GTD"
     assert core["session"] == "CORE"
-    overnight = public_execution._protective_order_terms(datetime(2026, 9, 14, 1, tzinfo=timezone.utc))
-    assert overnight == {"time_in_force": "DAY", "expiration_time": None, "session": "TWENTY_FOUR_HOURS"}
+    with pytest.raises(public_execution.public_api.PublicTradingBlocked):
+        public_execution._protective_order_terms(datetime(2026, 9, 14, 1, tzinfo=timezone.utc))
 
 
 def test_public_buying_power_prefers_buying_power_over_cash():
@@ -480,8 +483,9 @@ async def test_public_execution_analytics_reports_slippage_protection_and_strate
     monkeypatch.setattr(public_execution, "get_db", lambda: SimpleNamespace(tf_trades=FakeCollection()))
     result = await public_execution.analytics()
     assert result["filled_records"] == 1
-    assert result["protected_filled_records"] == 1
-    assert result["protection_coverage_pct"] == 100.0
+    # An asynchronous submission has no verified working status yet.
+    assert result["protected_filled_records"] == 0
+    assert result["protection_coverage_pct"] == 0.0
     assert result["slippage_bps"]["avg"] == 50.0
     assert result["arrival_mid_slippage_bps"]["avg"] == 29.94
     assert result["preflight_estimated_fees_usd"] == {"n": 1, "total": 0.03, "avg": 0.03}
@@ -556,7 +560,8 @@ def test_public_routing_stop_rejection_is_suppressed_not_retried():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("last_trade_only", [False, True])
-async def test_explicit_public_exit_uses_fresh_broker_quantity_and_reconciliation_fields(monkeypatch, last_trade_only):
+@pytest.mark.parametrize("session,qty", [("CORE", 1.67597), ("EXTENDED", 3), ("TWENTY_FOUR_HOURS", 3)])
+async def test_explicit_public_exit_uses_fresh_broker_quantity_and_reconciliation_fields(monkeypatch, last_trade_only, session, qty):
     trade = {
         "client_order_id": "entry-flws-1",
         "broker_base": "public",
@@ -582,7 +587,7 @@ async def test_explicit_public_exit_uses_fresh_broker_quantity_and_reconciliatio
             return None
 
         async def portfolio(self):
-            return {"positions": [{"symbol": "FLWS", "quantity": 1.67597}]}
+            return {"positions": [{"symbol": "FLWS", "quantity": qty}]}
 
         async def quotes(self, _symbols):
             if last_trade_only:
@@ -607,14 +612,14 @@ async def test_explicit_public_exit_uses_fresh_broker_quantity_and_reconciliatio
     monkeypatch.setattr(public_execution.public_api, "PublicAPIClient", lambda **_kwargs: client)
     monkeypatch.setattr(public_execution.execution_safety, "claim_execution_intent", claim)
     monkeypatch.setattr(public_execution.execution_safety, "mark_execution_intent", marked)
-    monkeypatch.setattr(public_execution, "_public_session_now", lambda *_args: "CORE")
+    monkeypatch.setattr(public_execution, "_public_session_now", lambda *_args: session)
 
     result = await public_execution.submit_exit_to_cash("FLWS", reason="operator_forced_exit")
 
     assert result["submitted"] is True
     assert result["order_id"] == "forced-exit-1"
-    assert client.submitted["quantity"] == 1.67597
-    assert client.submitted["session"] == "CORE"
+    assert client.submitted["quantity"] == qty
+    assert client.submitted["session"] == session
     assert updates[0]["emergency_exit_order_id"] == "forced-exit-1"
     assert updates[0]["emergency_exit_reason"] == "operator_forced_exit"
 
@@ -814,7 +819,8 @@ async def test_execution_freshness_keeps_newer_stale_public_quote(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_public_execution_uses_fresh_quote_and_submits_order(monkeypatch):
+@pytest.mark.parametrize("session,price", [("CORE", 150.2), ("EXTENDED", 2), ("EXTENDED", 10), ("TWENTY_FOUR_HOURS", 2)])
+async def test_public_execution_uses_fresh_quote_and_submits_order(monkeypatch, session, price):
     class FakeClient:
         def __init__(self):
             self.submitted = []
@@ -829,10 +835,10 @@ async def test_public_execution_uses_fresh_quote_and_submits_order(monkeypatch):
             return {"positions": [], "buyingPower": {"cashOnlyBuyingPower": "12.00"}}
 
         async def accounts(self):
-            return {"accounts": [{"accountId": "acct-1", "tradePermissions": "FULL"}]}
+            return {"accounts": [{"accountId": "acct-1", "tradePermissions": "BUY_AND_SELL"}]}
 
         async def quotes(self, symbols):
-            row = {"symbol": "AAPL", "bid": 150.15, "ask": 150.25, "quoteTime": datetime.now(timezone.utc).isoformat()}
+            row = {"symbol": "AAPL", "bid": price, "ask": price, "quoteTime": datetime.now(timezone.utc).isoformat()}
             return {"quotes": [row]}
 
         async def submit_equity_order(self, **kwargs):
@@ -858,7 +864,7 @@ async def test_public_execution_uses_fresh_quote_and_submits_order(monkeypatch):
     monkeypatch.setattr(public_execution.execution_safety, "mark_execution_intent", lambda *_args, **_kwargs: _marked())
     monkeypatch.setattr(public_execution, "get_db", lambda: SimpleNamespace(tf_trades=fake_trades))
     monkeypatch.setattr(public_execution, "log_activity", _marked)
-    monkeypatch.setattr(public_execution, "_public_session_now", lambda: "CORE")
+    monkeypatch.setattr(public_execution, "_public_session_now", lambda: session)
     monkeypatch.setattr("services.trading_halts.fetch_halts", lambda: _clear_halts())
     monkeypatch.setenv("LOTTERY_DAY2_LIVE_AUTOMATION_ENABLED", "true")
     monkeypatch.setenv("LOTTERY_DAY2_MIN_PM_SCORE", "60")
@@ -883,11 +889,21 @@ async def test_public_execution_uses_fresh_quote_and_submits_order(monkeypatch):
         "target_source": "thesis_lane_proxy_pending_validation",
         "ratchet_plan": {"enabled": True, "exit_policy": "STOP_RATCHET_ONLY"},
     })
+    if session != "CORE":
+        pm_row.update(price=price, stop=price * 0.95, stop_loss=price * 0.95, stop_price=price * 0.95)
     result = await public_execution.execute_pm_equity(
         [pm_row],
         cycle_id="cycle-1",
     )
 
+    if session != "CORE":
+        if price == 10:
+            assert not fake_client.submitted
+            assert result["rejected"][0]["reason"] == "public_extended_requires_whole_share_within_allocation"
+        else:
+            assert fake_client.submitted[0]["quantity"] == 3
+            assert fake_client.submitted[0]["session"] == session
+        return
     assert len(result["executed"]) == 1
     assert result["rejected"] == []
     assert fake_client.submitted[0]["session"] == "CORE"
@@ -983,7 +999,8 @@ def test_public_learning_accepts_only_verified_measured_thesis_outcome():
 
 
 @pytest.mark.asyncio
-async def test_public_reconcile_replaces_protective_stop_after_partial_fill(monkeypatch):
+@pytest.mark.parametrize("session", ["CORE", "EXTENDED", "TWENTY_FOUR_HOURS"])
+async def test_public_reconcile_replaces_protective_stop_after_partial_fill(monkeypatch, session):
     class Cursor:
         def __init__(self, rows):
             self.rows = rows
@@ -1003,6 +1020,8 @@ async def test_public_reconcile_replaces_protective_stop_after_partial_fill(monk
             return None
 
         async def get_order(self, _order_id):
+            if _order_id == "old-stop":
+                return {"status": "CANCELED", "filledQuantity": 0}
             return {"status": "PARTIALLY_FILLED", "filledQuantity": 2, "averagePrice": 10.0}
 
         async def cancel_order(self, order_id):
@@ -1052,15 +1071,18 @@ async def test_public_reconcile_replaces_protective_stop_after_partial_fill(monk
     monkeypatch.setattr(public_execution.execution_safety, "claim_execution_intent", lambda **_kwargs: _claimed())
     monkeypatch.setattr(public_execution.execution_safety, "mark_execution_intent", lambda *_args, **_kwargs: _marked())
     monkeypatch.setattr(public_execution, "get_db", lambda: SimpleNamespace(tf_trades=fake_trades, bot_state=FakeState()))
-    monkeypatch.setattr(public_execution, "_public_session_now", lambda *_args: "TWENTY_FOUR_HOURS")
+    monkeypatch.setattr(public_execution, "_public_session_now", lambda *_args: session)
 
     result = await public_execution.reconcile()
 
     assert result["ok"] is True
+    if session != "CORE":
+        assert fake_client.cancelled == fake_client.submitted == []
+        return
     assert fake_client.cancelled == ["old-stop"]
     assert len(fake_client.submitted) == 1
     assert fake_client.submitted[0]["quantity"] == 2
-    assert fake_client.submitted[0]["session"] == "TWENTY_FOUR_HOURS"
+    assert fake_client.submitted[0]["session"] == "CORE"
 
 
 async def _allowed():

@@ -68,7 +68,8 @@ def test_deep_loss_without_a_current_thesis_is_an_exit_review():
     assert "no current PM thesis" in score["reasons"][-1]
 
 
-def test_holding_score_distinguishes_verified_terminal_monitor_from_broker_stop():
+def test_holding_score_distinguishes_verified_terminal_monitor_from_broker_stop(monkeypatch):
+    monkeypatch.setattr(pm_portfolio.public_execution, "_public_session_now", lambda: "EXTENDED")
     score = pm_portfolio._holding_score(
         {"ticker": "MON", "market_value": 10, "unrealized_pct": 1.0, "lastPrice": 10},
         {"ticker": "MON", "pm_score": 60, "case_score": 60},

@@ -185,7 +185,10 @@ def build_rebalance_plan(pm_payload: dict[str, Any], positions: list[dict[str, A
 
 async def _open_protective_tickers() -> set[str]:
     rows = await get_db().tf_trades.find(
-        {"broker_base": BROKER_BASE, "status": "OPEN", "protective_order_id": {"$exists": True, "$ne": None}},
+        {"broker_base": BROKER_BASE, "status": "OPEN", "$or": [
+            {key: {"$exists": True, "$ne": None}} for key in
+            ("protective_order_id", "emergency_exit_order_id", "public_phase_order_id", "emergency_exit_triggered_at")
+        ]},
         {"_id": 0, "ticker": 1},
     ).to_list(500)
     return {_ticker(row) for row in rows if _ticker(row)}
@@ -304,7 +307,7 @@ async def run_rebalance_cycle() -> dict[str, Any]:
                 skipped.append({"ticker": ticker, "reason": f"intent_{str(intent.get('status')).lower()}"})
                 continue
             quote_rows = public_execution._quotes(await client.quotes([ticker]))
-            quote = next((row for row in quote_rows if _ticker(row) == ticker), quote_rows[0] if quote_rows else {})
+            quote = next((row for row in quote_rows if _ticker(row) == ticker), {})
             sell_quote, quote_reason = public_execution._execution_quote(quote, side="SELL")
             price = _num((sell_quote or {}).get("limit_price"))
             fresh, age = safety.quote_is_fresh({"ts": public_execution._execution_quote_timestamp(quote)})
@@ -316,13 +319,13 @@ async def run_rebalance_cycle() -> dict[str, Any]:
                 skipped.append({"ticker": ticker, "reason": shape_note or "public_rebalance_exit_shape_unavailable"})
                 continue
             sell_quantity = _num(order_shape.get("quantity"))
-            client_id = execution_safety.stable_client_order_id("public_rebalance_sell", intent.get("intent_id"), ticker, sell_quantity, round(price, 4), prefix="public")
+            client_id = execution_safety.stable_client_order_id("public_rebalance_sell", intent.get("intent_id"), ticker, prefix="public")
             claim = await execution_safety.claim_execution_intent(scope="public_equity_rebalance_exit", client_order_id=client_id, symbol=ticker, side="sell", metadata={"intent_id": intent.get("intent_id"), "reason": action["reason"]})
             if not claim.get("ok"):
                 skipped.append({"ticker": ticker, "reason": claim.get("reason") or "duplicate_execution_intent"})
                 continue
             try:
-                result = await client.submit_equity_order(symbol=ticker, side="SELL", quantity=sell_quantity, limit_price=price, time_in_force="DAY", session=str(order_shape["session"]), client_order_id=client_id)
+                result = await client.submit_equity_order(symbol=ticker, side="SELL", quantity=sell_quantity, limit_price=price, quote_time=sell_quote["quote_time"], time_in_force="DAY", session=str(order_shape["session"]), client_order_id=client_id)
                 order = result.get("order") or {}
                 order_id = order.get("orderId") or order.get("id")
                 if not order_id:
@@ -331,6 +334,7 @@ async def run_rebalance_cycle() -> dict[str, Any]:
                 await execution_safety.mark_execution_intent(client_id, "submitted", {"order_id": order_id, "broker": BROKER_BASE})
                 submitted.append({"ticker": ticker, "order_id": order_id, "replacement": action["replacement"], "reason": action["reason"]})
             except Exception as exc:
-                await execution_safety.mark_execution_intent(client_id, "broker_rejected", {"error": str(exc)[:220]})
-                skipped.append({"ticker": ticker, "reason": "public_rebalance_sell_failed", "detail": str(exc)[:220]})
+                failure = public_api.failure_state(exc)
+                await execution_safety.mark_execution_intent(client_id, failure, {"error": exc.__class__.__name__})
+                skipped.append({"ticker": ticker, "reason": failure})
     return {"skipped": False, "plan": plan, "reconciled": reconciled, "submitted": submitted, "skipped_actions": skipped}
