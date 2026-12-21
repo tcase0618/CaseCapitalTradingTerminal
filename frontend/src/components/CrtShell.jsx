@@ -1,3 +1,4 @@
+import { macroView } from "./CalendarEvidence";
 // Shared CRT shell — sidebar nav + page wrapper. Used by all sub-pages.
 // Refined Bloomberg terminal aesthetic: corner brackets, live system bar,
 // status dots, micro-animations.
@@ -152,7 +153,7 @@ function timeUntilEvent(event) {
 
 function useNextMacroEvent() {
   const { data, error } = useDisplayResource(`${API}/v32/macro?days_ahead=14`, 300000);
-  return error ? null : data?.next_event || data?.events?.find(event => event.days_until >= 0) || null;
+  return macroView(data,!!error).next;
 }
 
 function useClock() {

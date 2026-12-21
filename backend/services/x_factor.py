@@ -61,6 +61,9 @@ _yahoo_trending: tuple[datetime, set[str]] | None = None
 _barchart_unusual: tuple[datetime, set[str]] | None = None
 
 
+from .provider_review import shared_read
+
+@shared_read
 async def yahoo_trending_set() -> set[str]:
     global _yahoo_trending
     if _yahoo_trending and (_now() - _yahoo_trending[0]).total_seconds() < TRENDING_TTL:
@@ -84,6 +87,7 @@ async def yahoo_trending_set() -> set[str]:
         return _yahoo_trending[1] if _yahoo_trending else set()
 
 
+@shared_read
 async def barchart_unusual_set() -> set[str]:
     global _barchart_unusual
     if _barchart_unusual and (_now() - _barchart_unusual[0]).total_seconds() < BARCHART_TTL:
@@ -103,6 +107,7 @@ async def barchart_unusual_set() -> set[str]:
 
 
 # ────────────────────── Per-ticker fetchers ──────────────────────
+@shared_read
 async def fetch_stocktwits(ticker: str) -> dict[str, Any] | None:
     """Fetch StockTwits sentiment. StockTwits is Cloudflare-fronted and
     blocks plain httpx via TLS fingerprinting, so we use curl_cffi to
@@ -149,6 +154,7 @@ async def fetch_stocktwits(ticker: str) -> dict[str, Any] | None:
     }
 
 
+@shared_read
 async def fetch_news_velocity(ticker: str) -> int:
     """Count articles published in the last NEWS_WINDOW_HR via Yahoo RSS."""
     try:
@@ -178,6 +184,7 @@ async def fetch_news_velocity(ticker: str) -> int:
     return n
 
 
+@shared_read
 async def fetch_reddit_mentions(ticker: str) -> int:
     """Sum mention counts across REDDIT_SUBS.
       • If REDDIT_CLIENT_ID + REDDIT_CLIENT_SECRET env vars are set, use the
@@ -264,6 +271,7 @@ async def _fetch_reddit_oauth(ticker: str, client_id: str, client_secret: str) -
     return total
 
 
+@shared_read
 async def fetch_google_trends(ticker: str) -> dict[str, Any] | None:
     """Broader terms — ticker + sector keyword 'stock'. Less false negatives
     when the bare ticker is too generic (e.g. 'F' = Ford = ambiguous)."""

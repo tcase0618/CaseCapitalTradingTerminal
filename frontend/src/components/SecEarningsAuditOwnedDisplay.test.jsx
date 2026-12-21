@@ -140,7 +140,7 @@ test("failed earnings read does not fabricate no earnings or provider source out
   axios.get.mockRejectedValue(new Error("offline"));
   await mount(EarningsPage);
   expect(host.textContent).toContain("Earnings unavailable for the selected week");
-  expect(host.textContent).not.toContain("NO EARNINGS THIS WEEK");
+  expect(host.textContent).not.toContain("NO CALENDAR ROWS RETURNED");
   expect(host.textContent).not.toContain("returned no rows");
 });
 
@@ -163,7 +163,7 @@ test("earnings failed new week clears a previously loaded board", async () => {
   await click(button("NEXT WEEK"));
   expect(host.querySelector('[data-testid="earnings-OLD"]')).toBeNull();
   expect(host.textContent).toContain("Earnings unavailable");
-  expect(host.textContent).not.toContain("NO EARNINGS THIS WEEK");
+  expect(host.textContent).not.toContain("NO CALENDAR ROWS RETURNED");
 });
 
 test("late manual route result is not attributed to a different earnings week", async () => {
@@ -191,4 +191,22 @@ test("earnings explicit zero observations remain zero rather than missing", asyn
   await mount(EarningsPage);
   expect(host.querySelector('[data-testid="earnings-ZERO"]').textContent).toContain("+0.0%");
   expect(host.textContent).toContain("LSE DEGRADED");
+});
+
+test("weekly evidence distinguishes agreement, date conflicts, reviewed dates and unknown times",async()=>{
+ const base={earnings_date:"2026-12-23",am_pm:"AM",date_status:"estimated",time_status:"scheduled"};
+ const coverage={providers:{Nasdaq:{"2026-12-23":"observed"},FMP:{"2026-12-23":"failed"}}};
+ const board=[{...base,ticker:"TEST",corroborated:true,conflicting_dates:["2026-12-24"]},
+   {...base,ticker:"PROOF",date_status:"confirmed",time_status:"unknown",confirmation_urls:["https://example.invalid/release"]},
+   {...base,ticker:"EST"}];
+ axios.get.mockImplementation(async url=>({data:url.includes("earnings_week")?{by_day:{WEDNESDAY:board},total:3,earnings_divergences:[],calendar_coverage:coverage}: {}}));
+ await mount(EarningsPage);
+ const row=t=>host.querySelector('[data-testid="earnings-'+t+'"]').textContent;
+ expect(row("TEST")).toContain("Corroborated provider date · unconfirmed");
+ expect(row("TEST")).toContain("Conflicting dates 2026-12-24");
+ expect(row("PROOF")).toContain("Confirmed date");
+ expect(row("PROOF")).toContain("Time unknown");
+ expect(row("EST")).toContain("Provider estimate");
+ expect(host.textContent).toContain("Partial coverage");
+ expect(host.textContent).toContain("Requested week · Coverage unknown");
 });

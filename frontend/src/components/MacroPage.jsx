@@ -1,3 +1,4 @@
+import { useCalendarClock, macroView, MacroCoverage, timed } from "./CalendarEvidence";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import { API } from "../config";
@@ -7,8 +8,10 @@ const { accent, accent2, dim, muted, labelLight, hairline, cardBg } = tokens;
 const rowsOf = value => Array.isArray(value) ? value.filter(row => row && typeof row === "object") : [];
 
 export default function MacroPage() {
+  useCalendarClock();
   const [active, setActive] = useState("WORLD");
   const [data, setData] = useState(null);
+  const [calendarFailed,setCalendarFailed]=useState(false);
   const [eventsData, setEventsData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
@@ -30,6 +33,7 @@ export default function MacroPage() {
         setData(overviewRes.value.data);
         setActive(prev => prev === "EVENTS" || rowsOf(overviewRes.value.data?.regions).some(r => r.key === prev) ? prev : "WORLD");
       }
+      setCalendarFailed(eventsRes.status==="rejected");
       if (eventsRes.status === "fulfilled") setEventsData(eventsRes.value.data);
       setError(overviewRes.status === "rejected" || eventsRes.status === "rejected");
     } finally {
@@ -46,8 +50,8 @@ export default function MacroPage() {
     categories: rowsOf(region.categories).map(category => ({ ...category, label: String(category.label || category.key || "UNKNOWN"), indicators: rowsOf(category.indicators).map(row => ({ ...row, bias: String(row.bias || "missing"), freshness: String(row.freshness || "unknown"), unit: String(row.unit || "") })) })),
   })), [data]);
   const current = regions.find(r => r.key === active) || regions[0] || null;
-  const eventRows = useMemo(() => rowsOf(eventsData?.events), [eventsData]);
-  const nextEvent = eventsData?.next_event || eventRows.find(e => Number(e.hours_until) >= 0);
+  const calendar=macroView(eventsData,calendarFailed);
+  const {events:eventRows,next:nextEvent}=calendar;
   const totals = useMemo(() => {
     const rows = regions.flatMap(r => r.categories || []).flatMap(c => c.indicators || []);
     return {
@@ -64,10 +68,11 @@ export default function MacroPage() {
       title="MACRO COMMAND"
       headerRight={<button onClick={load} disabled={loading} style={buttonStyle(accent2)}>{loading ? "SYNCING" : "SYNC MACRO DATA"}</button>}
     >
+      <MacroCoverage data={eventsData} failed={calendarFailed}/>
       {error && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>Macro refresh incomplete. Available prior data is retained; unavailable feeds are not empty results.</div>}
       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 20, flexWrap: "wrap" }}>
         <Stat label="DATA MODEL" value={data?.ok ? "AVAILABLE" : loading ? "LOADING" : "UNAVAILABLE"} sub="FRED + WORLD BANK + LSE" color={data?.ok ? "#4ade80" : muted} accentBar />
-        <Stat label="EVENTS" value={eventRows.length} sub={(eventsData?.macro_source || "FOREX FACTORY").toUpperCase()} color={eventsData?.source?.fresh ? "#4ade80" : "#fbbf24"} />
+        <Stat label="EVENTS" value={calendar.active?eventRows.length:"—"} sub={(eventsData?.macro_source || "FOREX FACTORY").toUpperCase()} color={calendar.fresh ? "#4ade80" : "#fbbf24"} />
         <Stat label="FRESH" value={totals.fresh} sub={`/ ${totals.total} INDICATORS`} color="#4ade80" />
         <Stat label="WATCH" value={totals.watch} sub="2-3Y OLD" color="#fbbf24" />
         <Stat label="STALE" value={totals.stale} sub="NOT USED AS BULLISH" color="#f87171" />
@@ -91,7 +96,7 @@ export default function MacroPage() {
 
       {active === "EVENTS" ? (
         <MacroEventsView
-          data={eventsData}
+          data={eventsData} calendar={calendar}
           rows={eventRows}
           nextEvent={nextEvent}
           loading={loading}
@@ -219,7 +224,7 @@ function MacroTable({ rows }) {
   );
 }
 
-function MacroEventsView({ data, rows, nextEvent, loading, refresh }) {
+function MacroEventsView({ calendar, data, rows, nextEvent, loading, refresh }) {
   const counts = useMemo(() => ({
     high: rows.filter(r => String(r.impact).toLowerCase() === "high").length,
     medium: rows.filter(r => String(r.impact).toLowerCase() === "medium").length,
@@ -265,14 +270,14 @@ function MacroEventsView({ data, rows, nextEvent, loading, refresh }) {
               </div>
             </>
           ) : (
-            <div style={{ color: muted, padding: 24 }}>{loading ? "Loading ForexFactory events..." : "No U.S. ForexFactory events in the selected window."}</div>
+            <div style={{ color: muted, padding: 24 }}>{loading ? "Loading ForexFactory events..." : calendar.fresh&&!rows.length?"No rows returned within feed coverage.":"Next timed event unknown."}</div>
           )}
         </Card>
 
-        <Card title="EVENT SOURCE QUALITY" accentColor={data?.source?.fresh ? "#4ade80" : "#fbbf24"}>
+        <Card title="EVENT SOURCE QUALITY" accentColor={calendar.fresh ? "#4ade80" : "#fbbf24"}>
           <div style={{ display: "grid", gap: 10 }}>
             <MiniBox label="SOURCE" value={(data?.source?.meta?.source || "ForexFactory/FairEconomy XML").toUpperCase()} color={accent2} />
-            <MiniBox label="STATUS" value={data?.source?.fresh ? "FRESH" : "WATCH"} color={data?.source?.fresh ? "#4ade80" : "#fbbf24"} />
+            <MiniBox label="STATUS" value={String(calendar.status).toUpperCase()} color={calendar.fresh ? "#4ade80" : "#fbbf24"} />
             <MiniBox label="AGE" value={data?.source?.age_minutes != null ? `${data.source.age_minutes}M` : "-"} color={labelLight} />
             <button onClick={refresh} disabled={loading} style={buttonStyle(accent2)}>{loading ? "SYNCING" : "REFRESH EVENTS"}</button>
           </div>
@@ -280,10 +285,10 @@ function MacroEventsView({ data, rows, nextEvent, loading, refresh }) {
       </div>
 
       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 18, flexWrap: "wrap" }}>
-        <Stat label="HIGH IMPACT" value={counts.high} sub="RED FOLDER" color="#f87171" accentBar />
-        <Stat label="MEDIUM" value={counts.medium} sub="ORANGE FOLDER" color="#fb923c" />
-        <Stat label="LOW" value={counts.low} sub="LOWER PRIORITY" color="#fbbf24" />
-        <Stat label="IMMINENT" value={counts.imminent} sub="WITHIN 48H" color={counts.imminent ? "#f87171" : "#4ade80"} />
+        <Stat label="HIGH IMPACT" value={!calendar.fresh?"—":counts.high} sub="RED FOLDER" color="#f87171" accentBar />
+        <Stat label="MEDIUM" value={!calendar.fresh?"—":counts.medium} sub="ORANGE FOLDER" color="#fb923c" />
+        <Stat label="LOW" value={!calendar.fresh?"—":counts.low} sub="LOWER PRIORITY" color="#fbbf24" />
+        <Stat label="IMMINENT" value={!calendar.warnings?"—":counts.imminent} sub="WITHIN 48H" color={!calendar.warnings?muted:counts.imminent ? "#f87171" : "#4ade80"} />
       </div>
 
       <div style={{ display: "grid", gap: 18 }}>
@@ -308,7 +313,7 @@ function MacroEventsTable({ rows }) {
         <tbody>
           {rows.map((row, idx) => (
             <tr key={`${row.datetime_et || row.date}-${row.name}-${idx}`} style={{ borderTop: hairline }}>
-              <td style={{ ...td, color: labelLight, fontWeight: 900 }}>{row.time_et || "-"}</td>
+              <td style={{ ...td, color: labelLight, fontWeight: 900 }}>{timed(row)?row.time_et || "—":"TBA"}</td>
               <td style={{ ...td, color: labelLight, fontWeight: 900 }}>{row.name || "U.S. macro event"}</td>
               <td style={{ ...td, color: accent2, fontWeight: 900 }}>{row.tag || "USD"}</td>
               <td style={{ ...td, color: impactColor(row.impact), fontWeight: 900 }}>{(row.impact || "-").toUpperCase()}</td>
@@ -325,7 +330,7 @@ function MacroEventsTable({ rows }) {
 }
 
 function timeUntilEvent(event) {
-  if (!event?.datetime_et) return null;
+  if (!timed(event)) return null;
   const target = new Date(event.datetime_et);
   const diffMs = target.getTime() - Date.now();
   if (!Number.isFinite(diffMs) || diffMs < 0) return "DUE";

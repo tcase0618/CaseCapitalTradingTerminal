@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 from bs4 import BeautifulSoup
 from .finviz_discovery import ScreenRows, fresh, fetch_page, grid_rows
+from .provider_review import shared_read
 
 logger = logging.getLogger(__name__)
 
@@ -245,6 +246,7 @@ async def fetch_finviz_high_short_interest(min_pct: float = 10.0, limit: int = 3
 
 
 # ---------- Yahoo Finance: upcoming earnings ----------
+@shared_read
 async def fetch_finviz_upcoming_earnings(days: str = "nextweek", limit: int = 300) -> list[dict[str, Any]]:
     """Use Finviz earnings filter (earningsdate_nextweek/nextdays5/...).
     Complements Yahoo for breadth."""
@@ -288,6 +290,7 @@ async def fetch_finviz_upcoming_earnings(days: str = "nextweek", limit: int = 30
     return out
 
 
+@shared_read
 async def fetch_yahoo_upcoming_earnings(days_ahead: int = 14, limit: int = 500) -> list[dict[str, Any]]:
     """Scrape Yahoo earnings calendar across `days_ahead` days. Paginates each
     day with offset/size params."""
