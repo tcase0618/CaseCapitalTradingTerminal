@@ -2818,7 +2818,15 @@ async def process_protective_exits() -> dict[str, Any]:
         # below receives the rapid one-minute retry window.
         refreshed = await _refresh_exit_quotes(client, [_symbol(row) for row in rows], emergency=True, max_attempts=1)
         broker_positions = None
+        ownership_counts = Counter(_symbol(row) for row in rows)
         for trade in rows:
+            # Public holdings are account-level by instrument. Two local
+            # owners cannot each authorize a full-position sell against the
+            # same broker quantity. Reconcile ownership before dispatch.
+            owner_symbol = _symbol(trade)
+            if not owner_symbol or ownership_counts[owner_symbol] != 1:
+                errors.append({"ticker": owner_symbol, "reason": "public_exit_position_ownership_ambiguous"})
+                continue
             if trade.get("emergency_exit_reconcile_pending"):
                 deferred.append({"ticker": _symbol(trade), "reason": "public_exit_terminal_receipt_pending", "breach_known": True})
                 continue
@@ -2984,115 +2992,19 @@ async def process_protective_exits() -> dict[str, Any]:
 
 
 async def submit_exit_to_cash(ticker: str, *, reason: str = "pm_or_operator_exit") -> dict[str, Any]:
-    """Submit one fully reconciled Public limit exit from broker truth.
+    """Fail closed for the dormant, un-routed explicit exit helper.
 
-    This is deliberately narrow: it is for an explicit PM or operator decision
-    to flatten one existing position. It never infers a sell from a stale local
-    ledger row, never uses a market order, and records the broker order in the
-    established exit fields so ``reconcile`` owns confirmation and closure.
+    No scheduler or HTTP endpoint calls this helper. Its old implementation
+    could use a second exit UUID or bypass the ratchet's durable receipt.
+    Keep the compatibility signature; do not allow another placement owner
+    until an explicit exit workflow shares the verified monitor's atomic
+    per-position dispatch and reconciliation protocol.
     """
     symbol = str(ticker or "").upper().strip()
     if not symbol:
         return {"submitted": False, "reason": "public_exit_ticker_required"}
-    if not enabled():
-        return {"submitted": False, "ticker": symbol, "reason": "public_live_equity_disabled"}
-
-    db = get_db()
-    trade = await db.tf_trades.find_one(
-        {"broker_base": BROKER_BASE, "status": "OPEN", "fill_status": "FILLED", "$or": [{"ticker": symbol}, {"symbol": symbol}]},
-        {"_id": 0},
-    )
-    if not trade:
-        return {"submitted": False, "ticker": symbol, "reason": "public_open_trade_ledger_missing"}
-    if trade.get("protective_order_id") or trade.get("protective_order_status") == "PLACEMENT_UNKNOWN" or trade.get("emergency_exit_order_id") or trade.get("public_phase_order_id"):
-        return {"submitted": False, "ticker": symbol, "reason": "public_exit_order_already_active"}
-
-    async with public_api.PublicAPIClient(use_sdk=False) as client:
-        portfolio = await client.portfolio()
-        broker_position = next((row for row in _positions(portfolio) if _symbol(row) == symbol), None)
-        broker_quantity = _qty(broker_position or {})
-        if broker_quantity <= 0:
-            return {"submitted": False, "ticker": symbol, "reason": "public_broker_position_not_found"}
-
-        refreshed = await _refresh_exit_quotes(client, [symbol], emergency=True)
-        refreshed_quote = (refreshed.get("resolved") or {}).get(symbol) or {}
-        exit_quote = refreshed_quote.get("execution_quote")
-        price = _num((exit_quote or {}).get("limit_price"))
-        if price <= 0 or not exit_quote:
-            unresolved = (refreshed.get("unresolved") or {}).get(symbol) or {}
-            await _record_exit_quote_unavailable(
-                trade,
-                ticker=symbol,
-                reason=unresolved.get("reason") or "public_exit_quote_stale_or_unverifiable",
-                quote_refresh=refreshed,
-            )
-            return {
-                "submitted": False,
-                "ticker": symbol,
-                "reason": unresolved.get("reason") or "public_exit_quote_stale_or_unverifiable",
-                "age_seconds": unresolved.get("age_seconds"),
-                "quote_refresh_attempts": refreshed.get("attempts"),
-            }
-        if trade.get("emergency_exit_previous_order_id"):
-            broker_quantity = min(broker_quantity, _qty(trade))
-        order_shape, shape_note = _exit_order_shape(broker_quantity)
-        if not order_shape:
-            return {"submitted": False, "ticker": symbol, "reason": shape_note or "public_exit_shape_unavailable"}
-        quantity = _num(order_shape.get("quantity"))
-        exit_limit = _num(exit_quote.get("limit_price"))
-        client_id, attempt, blocked = await _claim_monitored_exit(
-            trade, symbol, {"reason": reason, "broker_quantity": broker_quantity, "limit_price": exit_limit},
-        )
-        if blocked:
-            return {"submitted": False, "ticker": symbol, "reason": blocked, "client_order_id": client_id}
-        placement_returned = False
-        try:
-            result = await client.submit_equity_order(
-                symbol=symbol,
-                side="SELL",
-                quantity=quantity,
-                limit_price=exit_limit,
-                quote_time=exit_quote.get("quote_time"),
-                time_in_force="DAY",
-                session=str(order_shape["session"]),
-                client_order_id=client_id,
-            )
-            placement_returned = True
-            order = result.get("order") or {}
-            order_id = order.get("orderId") or order.get("id")
-            if not order_id:
-                raise RuntimeError("Public exit response missing order id")
-            await db.tf_trades.update_one(
-                {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
-                {"$set": {
-                    "emergency_exit_order_id": order_id,
-                    "emergency_exit_order_qty": quantity,
-                    "emergency_exit_status": "SUBMITTED",
-                    "emergency_exit_limit": exit_limit,
-                    "emergency_exit_quote": exit_quote,
-                    "emergency_exit_preflight": result.get("preflight"),
-                    "emergency_exit_reason": reason,
-                    "emergency_exit_session": order_shape["session"],
-                    "emergency_exit_shape_note": shape_note,
-                }},
-            )
-            await execution_safety.mark_execution_intent(client_id, "submitted", {"order_id": order_id, "broker": BROKER_BASE})
-            return {
-                "submitted": True,
-                "ticker": symbol,
-                "order_id": order_id,
-                "quantity": quantity,
-                "limit_price": exit_limit,
-                "session": order_shape["session"],
-                "shape_note": shape_note,
-                "remaining_if_filled": round(broker_quantity - quantity, 8),
-                "reason": reason,
-            }
-        except Exception as exc:
-            failure = await _exit_failure(
-                db, trade, client_id, attempt, quantity, exc, placement_returned=placement_returned,
-            )
-            return {"submitted": False, "ticker": symbol, "reason": failure, "client_order_id": client_id}
+    return {"submitted": False, "ticker": symbol,
+            "reason": "public_explicit_exit_helper_disabled_pending_shared_receipt"}
 
 
 async def analytics(limit: int = 500) -> dict[str, Any]:

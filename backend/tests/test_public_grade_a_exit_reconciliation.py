@@ -575,3 +575,83 @@ async def test_validated_placement_stops_after_preflight_when_queue_changes(monk
             with pytest.raises(a.PublicRefreshRequired):
                 await c._validated_placement(payload,ACCOUNT,datetime.now(timezone.utc).isoformat())
     assert len(seen)==3 and "preflight" in seen[-1]
+
+@pytest.mark.asyncio
+async def test_concurrent_monitor_retry_and_dormant_helper_have_one_real_receipt(monkeypatch):
+    import asyncio
+    b,t,db,q=fixture(monkeypatch)
+    next_key=e.execution_safety.stable_client_order_id(KEY,"retry",1,prefix="public")
+    next_order=e._public_order_uuid(next_key)
+    t.update(emergency_exit_order_id=None,emergency_exit_recovery_key=None,
+        emergency_exit_replay_payload=None,emergency_exit_status="CANCELLED",
+        emergency_exit_retry_root=KEY,emergency_exit_retry_attempt=0,
+        emergency_exit_previous_order_id=UUID, emergency_exit_reconcile_pending=None,
+        emergency_exit_recovery=False,current_stop=8,pm_active_stop=8,fill_status="FILLED")
+    db.execution_intents.row={"_id":f"intent:{next_key}","client_order_id":next_key,
+        "scope":"public_equity_exit","symbol":"TEST","side":"sell","status":"claimed"}
+    class Cursor:
+        async def to_list(self,_limit):return [copy.deepcopy(t)]
+    class MonitorTrades(Trades):
+        def find(self,*args):return Cursor()
+        async def find_one(self,*args):return copy.deepcopy(t)
+    db.tf_trades=MonitorTrades(t)
+    class Client:
+        _order_id=staticmethod(e._public_order_uuid)
+        def __init__(self,**kwargs):pass
+        async def __aenter__(self):return b
+        async def __aexit__(self,*args):pass
+    placed=[]
+    async def submit(**kwargs):
+        payload=b._equity_order_payload(symbol=kwargs["symbol"],side=kwargs["side"],
+            quantity=kwargs["quantity"],limit_price=kwargs["limit_price"],
+            session=kwargs["session"],order_id=kwargs["client_order_id"])
+        await asyncio.sleep(0)
+        await kwargs["before_place"](payload,ACCOUNT)
+        assert t["emergency_exit_order_id"]==next_order
+        assert db.execution_intents.row["status"]=="exit_outcome_unknown"
+        placed.append(copy.deepcopy(payload))
+        return {"order":{"orderId":next_order}}
+    b.submit_equity_order=AsyncMock(side_effect=submit)
+    monkeypatch.setattr(e,"get_db",lambda:db)
+    monkeypatch.setattr(e,"enabled",lambda:True)
+    monkeypatch.setattr(e.public_api,"PublicAPIClient",Client)
+    q.update(reference_price=7.25,limit_price=7)
+    monkeypatch.setattr(e,"_refresh_exit_quotes",AsyncMock(return_value={"resolved":{"TEST":{"execution_quote":q}}}))
+    claim=AsyncMock(return_value=(next_key,1,None))
+    monkeypatch.setattr(e,"_claim_monitored_exit",claim)
+    automatic,manual=await asyncio.gather(e.process_protective_exits(),e.submit_exit_to_cash("TEST"))
+    assert len(automatic["submitted"])==1,automatic
+    assert not manual["submitted"] and "helper_disabled" in manual["reason"]
+    assert len(placed)==1 and placed[0]["orderId"]==next_order
+    assert claim.await_count==1 and b.submit_equity_order.await_count==1
+    assert t["emergency_exit_order_id"]==next_order and t["emergency_exit_recovery_key"]==next_key
+    assert t["emergency_exit_retry_root"]==KEY and t["emergency_exit_retry_attempt"]==1
+    assert t["emergency_exit_replay_payload"]==placed[0]
+    assert db.execution_intents.row["details"]["expected_order_id"]==next_order
+
+@pytest.mark.asyncio
+async def test_duplicate_local_owners_of_one_public_holding_block_monitor_dispatch(monkeypatch):
+    b,t,db,q=fixture(monkeypatch)
+    t.update(emergency_exit_order_id=None,emergency_exit_recovery_key=None,
+             emergency_exit_recovery=False, current_stop=8,pm_active_stop=8,fill_status="FILLED")
+    class Cursor:
+        async def to_list(self,_limit):
+            return [copy.deepcopy(t), {**copy.deepcopy(t),"client_order_id":"second-entry"}]
+    class MonitorTrades(Trades):
+        def find(self,*args):return Cursor()
+    db.tf_trades=MonitorTrades(t)
+    class Client:
+        def __init__(self,**kwargs):pass
+        async def __aenter__(self):return b
+        async def __aexit__(self,*args):pass
+    b.submit_equity_order=AsyncMock()
+    monkeypatch.setattr(e,"get_db",lambda:db)
+    monkeypatch.setattr(e,"enabled",lambda:True)
+    monkeypatch.setattr(e.public_api,"PublicAPIClient",Client)
+    q.update(reference_price=7.25,limit_price=7)
+    monkeypatch.setattr(e,"_refresh_exit_quotes",AsyncMock(return_value={"resolved":{"TEST":{"execution_quote":q}}}))
+    result=await e.process_protective_exits()
+    assert not result["ok"] and result["checked"]==2 and not result["submitted"]
+    assert all(x["reason"]=="public_exit_position_ownership_ambiguous" for x in result["errors"])
+    b.submit_equity_order.assert_not_awaited()
+    b.place_order.assert_not_awaited()

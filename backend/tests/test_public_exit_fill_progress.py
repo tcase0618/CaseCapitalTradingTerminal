@@ -118,6 +118,9 @@ async def test_manual_and_ratchet_exit_share_one_intent_even_before_ledger_write
     monkeypatch.setattr(public_execution, "_public_session_now", lambda *_args: "CORE")
     monkeypatch.setattr(public_execution.execution_safety, "claim_execution_intent", claim)
     monkeypatch.setattr(public_execution.execution_safety, "mark_execution_intent", AsyncMock())
-    assert (await public_execution.submit_exit_to_cash("TEST"))["submitted"]
-    assert not (await public_execution.process_protective_exits())["submitted"]
+    manual=await public_execution.submit_exit_to_cash("TEST")
+    assert not manual["submitted"]
+    assert manual["reason"]=="public_explicit_exit_helper_disabled_pending_shared_receipt"
+    assert not submissions
+    assert (await public_execution.process_protective_exits())["submitted"]
     assert len(submissions) == 1

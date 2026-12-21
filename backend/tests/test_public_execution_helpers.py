@@ -562,66 +562,13 @@ def test_public_routing_stop_rejection_is_suppressed_not_retried():
 @pytest.mark.parametrize("last_trade_only", [False, True])
 @pytest.mark.parametrize("session,qty", [("CORE", 1.67597), ("EXTENDED", 3), ("TWENTY_FOUR_HOURS", 3)])
 async def test_explicit_public_exit_uses_fresh_broker_quantity_and_reconciliation_fields(monkeypatch, last_trade_only, session, qty):
-    trade = {
-        "client_order_id": "entry-flws-1",
-        "broker_base": "public",
-        "ticker": "FLWS",
-        "status": "OPEN",
-        "fill_status": "FILLED",
-        "qty_remaining": 1.0,
-    }
-    updates = []
-
-    class Trades:
-        async def find_one(self, *_args, **_kwargs):
-            return dict(trade)
-
-        async def update_one(self, _query, update):
-            updates.append(update["$set"])
-
-    class Client:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            return None
-
-        async def portfolio(self):
-            return {"positions": [{"symbol": "FLWS", "quantity": qty}]}
-
-        async def quotes(self, _symbols):
-            if last_trade_only:
-                return {"quotes": [{"symbol": "FLWS", "last": 2.67,
-                                    "lastTimestamp": datetime.now(timezone.utc).isoformat()}]}
-            return {"quotes": [{"symbol": "FLWS", "bid": 2.67, "ask": 2.69, "quoteTime": datetime.now(timezone.utc).isoformat()}]}
-
-        async def submit_equity_order(self, **kwargs):
-            self.submitted = kwargs
-            return {"preflight": {"estimatedCost": 4.5}, "order": {"orderId": "forced-exit-1"}}
-
-    client = Client()
-
-    async def claim(**_kwargs):
-        return {"ok": True}
-
-    async def marked(*_args, **_kwargs):
-        return None
-
-    monkeypatch.setattr(public_execution, "enabled", lambda: True)
-    monkeypatch.setattr(public_execution, "get_db", lambda: SimpleNamespace(tf_trades=Trades()))
-    monkeypatch.setattr(public_execution.public_api, "PublicAPIClient", lambda **_kwargs: client)
-    monkeypatch.setattr(public_execution.execution_safety, "claim_execution_intent", claim)
-    monkeypatch.setattr(public_execution.execution_safety, "mark_execution_intent", marked)
-    monkeypatch.setattr(public_execution, "_public_session_now", lambda *_args: session)
-
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Dormant explicit route reached database or broker")
+    monkeypatch.setattr(public_execution, "get_db", unexpected)
+    monkeypatch.setattr(public_execution.public_api, "PublicAPIClient", unexpected)
     result = await public_execution.submit_exit_to_cash("FLWS", reason="operator_forced_exit")
-
-    assert result["submitted"] is True
-    assert result["order_id"] == "forced-exit-1"
-    assert client.submitted["quantity"] == qty
-    assert client.submitted["session"] == session
-    assert updates[0]["emergency_exit_order_id"] == "forced-exit-1"
-    assert updates[0]["emergency_exit_reason"] == "operator_forced_exit"
+    assert result == {"submitted": False, "ticker": "FLWS",
+                      "reason": "public_explicit_exit_helper_disabled_pending_shared_receipt"}
 
 
 @pytest.mark.asyncio
