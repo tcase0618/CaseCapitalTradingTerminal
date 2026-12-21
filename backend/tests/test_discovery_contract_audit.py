@@ -15,6 +15,8 @@ def candidate(**overrides):
         "discovery_fetched_at": "2026-11-18T14:30:00+00:00",
         "price_timestamp": "2026-11-18T14:30:01+00:00",
         "price_source": "offline_fixture", "quote_age_seconds": 2,
+        "risk": {"score": 55}, "spread_pct": 0.2, "failed_breakout_today": False,
+        "reverse_split_30d": False, "dilution": {"active": False},
         **overrides,
     }
 
@@ -93,8 +95,9 @@ def test_strategy_counts_are_lane_rows_but_pm_deduplicates_ticker():
     summary = strategy_screeners._summary(rows)
     assert summary["total"] == len(rows)
     merged = portfolio_manager._merge_strategy_rows([], rows)
-    assert len(merged) == 1
-    assert len(merged[0]["strategy_views"]) == len(rows)
+    decisions = portfolio_manager.evaluate_rows(merged)
+    assert len(decisions) == 1
+    assert len(decisions[0]["lane_decisions"]) == len(rows)
     assert len(set(merged[0]["signals"])) == rows[0]["independent_signal_count"]
 
 
@@ -111,21 +114,22 @@ def test_standalone_lottery_provenance_survives_strategy_and_pm():
     assert pm["provenance"]["sources"] == ["finviz_lottery_relvol"]
 
 
-def test_pm_core_price_fallback_keeps_matching_quote_metadata():
+def test_pm_core_never_borrows_specialist_price():
     specialist = qualified_rows()[0]
     core = {"ticker": "TEST", "price": None, "signals": []}
     merged = portfolio_manager._merge_strategy_rows([core], [specialist])[0]
-    assert merged["price"] == specialist["price"]
-    assert merged.get("price_timestamp") == specialist["price_timestamp"]
-    assert merged.get("price_source") == specialist["price_source"]
+    assert merged["price"] is None
+    assert not merged.get("price_timestamp") and not merged.get("price_source")
 
 
-def test_pm_core_overlay_preserves_lottery_discovery_contract():
+def test_pm_core_keeps_separate_lottery_discovery_contract():
     specialist = qualified_rows()[0]
     core = {"ticker": "TEST", "price": 5, "signals": ["insider_cluster_buy"]}
     merged = portfolio_manager._merge_strategy_rows([core], [specialist])[0]
     pm = portfolio_manager.evaluate_rows([merged])[0]
     assert pm["price"] == 5
+    assert not pm["signal_groups"] and not pm["provenance"]
+    pm = portfolio_manager.evaluate_rows([specialist])[0]
     assert pm["independent_signal_count"] == specialist["independent_signal_count"]
     assert pm["signal_groups"] == specialist["signal_groups"]
     assert pm["provenance"]["sources"] == specialist["provenance"]["sources"]
@@ -142,7 +146,8 @@ def test_pm_core_evidence_signals_do_not_hide_specialist_groups():
     core = {"ticker": "TEST", "price": 5, "signals": ["insider_cluster_buy"],
             "evidence_signals": ["insider_cluster_buy"]}
     merged = portfolio_manager._merge_strategy_rows([core], [specialist])[0]
-    assert set(specialist["evidence_signals"]) <= set(portfolio_manager._signals(merged))
+    assert portfolio_manager._signals(merged) == ["insider_cluster_buy"]
+    assert portfolio_manager._signals(specialist) == sorted(specialist["evidence_signals"])
 
 
 def test_quote_enrichment_does_not_invent_provider_timestamp(monkeypatch):
@@ -182,6 +187,7 @@ def test_cycle_lottery_result_is_consumed_without_reading_mutable_current(monkey
         monkeypatch.setattr(strategy_screeners, name, no_rows)
     monkeypatch.setattr(lottery, "latest_dedicated_lottery", no_rows)
     monkeypatch.setattr(stop_engine, "compute_stop", stop)
+    monkeypatch.setattr(finviz_discovery, "fresh", lambda row: True)
     scored = lottery.annotate_lottery_candidate(lottery._score_candidate(candidate(target_blended=6), set()))
     payload = asyncio.run(strategy_screeners.run_all(
         scan={"finished_at": "fixture-cycle", "results": []}, persist=False,

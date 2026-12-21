@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .db import get_db, stamped
-from .finviz_discovery import merge_observations
+from .finviz_discovery import fresh, merge_observations
 from . import strategy_ideology
 
 SCREENER_VERSION = "strategy-screeners-v1.1-options-badges"
@@ -168,6 +168,9 @@ def _base_row(
         "price_age_seconds": row.get("quote_age_seconds"),
         "discovery_parse_mode": row.get("finviz_parse_mode"),
         "discovery_fetched_at": row.get("discovery_fetched_at"),
+        "discovery_provider_at": row.get("discovery_provider_at"),
+        "discovery_session": row.get("discovery_session"),
+        "discovery_event": row.get("discovery_event"),
         "signal_score": round(score / 10.0, 2),
         "trade_score": round(score / 2.5, 2),
         "learning_score": row.get("learning_score") or 0,
@@ -182,7 +185,7 @@ def _base_row(
         "targets": {"target_blended": target} if target > 0 else {},
         "stop_loss": stop if stop > 0 else None,
         "risk": {
-            "score": _num((row.get("risk") or {}).get("score"), 35.0 if family != "LOTTERY" else 55.0),
+            "score": (row.get("risk") or {}).get("score"),
             "stop_loss": stop if stop > 0 else None,
             "level": row.get("risk_level") or ("HIGH" if family == "LOTTERY" else "MED"),
         },
@@ -305,7 +308,7 @@ async def _independent_options_rows(limit: int = 55) -> list[dict[str, Any]]:
     This intentionally does not read the Core Scan. Core can still reach PM on
     its own, but the Options scanner has to discover its own names.
     """
-    by_ticker: dict[str, dict[str, Any]] = {}
+    by_lane = {}
 
     def add(
         ticker: Any,
@@ -320,9 +323,10 @@ async def _independent_options_rows(limit: int = 55) -> list[dict[str, Any]]:
         t = _ticker(ticker)
         if not t:
             return
-        existing = by_ticker.get(t) or {"ticker": t, "signals": [], "evidence_signals": [], "sources": [], "option_lanes": [], "option_screeners": []}
+        key = (t, lane, screener_id)
+        existing = by_lane.get(key) or {"ticker": t, "signals": [], "evidence_signals": [], "sources": [], "option_lanes": [], "option_screeners": []}
         merged_signals = list(dict.fromkeys([*(existing.get("evidence_signals") or []), *(signals or [])]))
-        by_ticker[t] = {
+        by_lane[key] = {
             **merge_observations(existing, row or {}),
             "ticker": t,
             "source": source,
@@ -347,6 +351,8 @@ async def _independent_options_rows(limit: int = 55) -> list[dict[str, Any]]:
                 continue
             source, spec, rows = result
             for row in rows:
+                if not fresh(row):
+                    continue
                 change = abs(_num(row.get("change_pct") or row.get("change"), 0))
                 rel_vol = _num(row.get("relative_volume") or row.get("rel_volume"), 0)
                 volume = _num(row.get("volume"), 0)
@@ -368,6 +374,8 @@ async def _independent_options_rows(limit: int = 55) -> list[dict[str, Any]]:
 
         high_short = await scrapers.fetch_finviz_high_short_interest(min_pct=10.0, limit=35)
         for row in high_short:
+            if not fresh(row):
+                continue
             short_pct = _num(row.get("short_float_pct"), 10)
             add(
                 row.get("ticker"),
@@ -415,12 +423,12 @@ async def _independent_options_rows(limit: int = 55) -> list[dict[str, Any]]:
     except Exception:
         pass
 
-    rows = sorted(by_ticker.values(), key=lambda row: (-_num(row.get("score")), str(row["ticker"])))[:limit]
+    rows = sorted(by_lane.values(), key=lambda row: (-_num(row.get("score")), str(row["ticker"])))[:limit]
     try:
         from . import pricer
 
         prices = await pricer.batch_live_price_meta(
-            [r["ticker"] for r in rows], concurrency=8, max_age_seconds=_quote_age_limit_seconds(),
+            list(dict.fromkeys(r["ticker"] for r in rows)), concurrency=8, max_age_seconds=_quote_age_limit_seconds(),
         )
         for row in rows:
             meta = prices.get(row["ticker"]) or {}
@@ -779,6 +787,13 @@ async def run_all(
         return row
 
     rows = list(await asyncio.gather(*(enrich_stop(row) for row in rows)))
+    from .portfolio_manager import entry_blockers
+    for row in rows:
+        if row.get("pm_routable"):
+            blockers = entry_blockers(row)
+            if blockers:
+                row["entry_blockers"] = blockers
+                row["pm_routable"] = row["strategy_scanner"]["pm_routable"] = False
     payload = stamped({
         "ok": True,
         "version": SCREENER_VERSION,

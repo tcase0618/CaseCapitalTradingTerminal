@@ -1600,8 +1600,14 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
     approved = [row for row in pm_rows if str(row.get("action") or "").upper() in {"ACCUMULATE", "STARTER"} and _allocation(row) > 0]
     executed: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
+    # Reject conflicting approvals before any broker or order operation.
+    counts = Counter(_symbol(row) for row in approved)
+    for row in approved:
+        if counts[_symbol(row)] > 1 or row.get("entry_blockers"):
+            rejected.append({"ticker": _symbol(row), "reason": "ambiguous_or_blocked_thesis"})
+    approved = [row for row in approved if counts[_symbol(row)] == 1 and not row.get("entry_blockers")]
     if not approved:
-        return {"skipped": False, "reason": "no_pm_equity_approvals", "executed": [], "rejected": []}
+        return {"skipped": False, "reason": "no_pm_equity_approvals", "executed": [], "rejected": rejected}
     async with public_api.PublicAPIClient(use_sdk=False) as client:
         health = await reconciliation_health()
         if not health.get("entry_ok", health.get("ok")):

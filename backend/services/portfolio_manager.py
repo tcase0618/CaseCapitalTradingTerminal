@@ -6,6 +6,9 @@ does not call Claude and does not execute trades.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import math
 from datetime import datetime, timezone
 from typing import Any
 
@@ -129,18 +132,11 @@ def _signals(row: dict[str, Any]) -> list[str]:
 
 
 def _is_lottery_row(row: dict[str, Any]) -> bool:
-    """Detect Lottery evidence even after Core/strategy rows are merged."""
-    families = {
+    """Display views never determine the risk profile of another thesis."""
+    return "LOTTERY" in {
         str(row.get("scanner_family") or "").upper(),
         str((row.get("strategy_scanner") or {}).get("family") or "").upper(),
     }
-    for scanner in row.get("strategy_screeners") or []:
-        if isinstance(scanner, dict):
-            families.add(str(scanner.get("family") or "").upper())
-    for view in row.get("strategy_views") or []:
-        if isinstance(view, dict):
-            families.add(str(view.get("family") or "").upper())
-    return "LOTTERY" in families
 
 
 def _target(row: dict[str, Any]) -> float:
@@ -157,7 +153,7 @@ def _stop(row: dict[str, Any], price: float) -> float:
     stop = _num(row.get("stop_loss"))
     if stop > 0:
         return stop
-    risk = row.get("risk") or {}
+    risk = row.get("risk") if isinstance(row.get("risk"), dict) else {}
     risk_stop = _num(risk.get("stop_loss"))
     if risk_stop > 0:
         return risk_stop
@@ -188,7 +184,7 @@ def _pm_score(row: dict[str, Any], price: float, target: float, stop: float) -> 
     trade_score = _num(row.get("trade_score"))
     learning_score = _num(row.get("learning_score"))
     squeeze_score = _num((row.get("squeeze") or {}).get("score"))
-    risk_score = _num((row.get("risk") or {}).get("score"))
+    risk_score = _risk_score(row)
     strategy_case = row.get("strategy_case") or {}
     case_score = _num(row.get("case_score") or strategy_case.get("case_score"))
     confidence = _num(row.get("strategy_confidence") or strategy_case.get("confidence"))
@@ -205,7 +201,7 @@ def _pm_score(row: dict[str, Any], price: float, target: float, stop: float) -> 
     case_component = min(10.0, case_score * 0.10) if case_score else 0.0
     confidence_component = min(6.0, confidence * 6.0) if confidence else 0.0
     low_confidence_penalty = max(0.0, (0.45 - confidence) * 12.0) if confidence else 2.0
-    penalty = min(25.0, risk_score * 0.12)
+    penalty = 25.0 if risk_score is None else min(25.0, risk_score * 0.12)
     score = (
         signal_component
         + trade_component
@@ -512,13 +508,20 @@ def evaluate_rows(
         downside = _downside_pct(price, stop)
         rr = _rr(upside, downside)
         score, breakdown = _pm_score(row, price, target, stop)
-        risk_score = _num((row.get("risk") or {}).get("score"))
+        risk_score = _risk_score(row)
+        blockers = entry_blockers(row)
+        if risk_score is None:
+            risk_score = 100.0
         action = _action(score, rr, len(set(_signals(row))), risk_score, row_profile)
         reasons, cautions = _reasons(row, action, rr, upside, risk_score)
         signals = _signals(row)
         action, regime_note = _regime_adjusted_action(action, score, rr, signals, row, regime, row_profile)
         if regime_note:
             cautions.append(regime_note)
+        if blockers:
+            cautions.extend(blockers)
+            if action in {"ACCUMULATE", "STARTER"}:
+                action = "WATCH"
         sizing = _sizing(action, score, price, stop, equity, row_profile, row)
         ratchet = _ratchet_plan(
             action,
@@ -538,6 +541,7 @@ def evaluate_rows(
             "pm_score": score,
             "score_breakdown": breakdown,
             "scoring_version": "pm_points_v1",
+            "thesis_id": thesis_id(row), "entry_blockers": blockers,
             "price_evidence": {
                 "source": row.get("price_source"),
                 "provider_timestamp": row.get("price_timestamp") or row.get("quote_time"),
@@ -593,11 +597,21 @@ def evaluate_rows(
     # deployment budget; this prevents generic higher scores from consuming
     # all cash before the specialist sleeve is considered.
     out.sort(key=lambda r: (
+        r["action"] in {"ACCUMULATE", "STARTER"},
         _is_lottery_row(r),
         r["action"] == "ACCUMULATE",
         r["action"] == "STARTER",
         r["pm_score"],
     ), reverse=True)
+    # Allocate exactly once. Preserve losing opinions for display only.
+    winners = {}
+    for decision in out:
+        winner = winners.setdefault(decision["ticker"], decision)
+        winner.setdefault("lane_decisions", []).append({
+            k: decision.get(k) for k in ("thesis_id", "source_scan", "strategy_profile", "pm_score",
+                                         "action", "target_source", "entry_blockers")
+        })
+    out = list(winners.values())
     # The outer cap remains the broad PM account cap. Per-sleeve caps are
     # enforced during sizing, while this pass prevents the merged docket from
     # exceeding the account-wide deployment limit.
@@ -850,67 +864,61 @@ def _opportunity_cost_review(recommendations: list[dict[str, Any]], positions: l
 
 
 def _merge_strategy_rows(core_rows: list[dict[str, Any]], strategy_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One PM row per ticker, with Core rows kept as the base when present."""
-    merged: dict[str, dict[str, Any]] = {}
-    for row in core_rows or []:
-        ticker = str(row.get("ticker") or "").strip().upper()
-        if not ticker:
-            continue
-        merged[ticker] = {
-            **row,
-            "strategy_screeners": list(row.get("strategy_screeners") or []),
-            "scanner_sources": list(row.get("scanner_sources") or ["core_scan"]),
-            "strategy_views": list(row.get("strategy_views") or []),
-        }
-    for row in strategy_rows or []:
-        ticker = str(row.get("ticker") or "").strip().upper()
-        if not ticker:
+    """Keep full lane inputs independent until after qualification."""
+    lanes = []
+    for row in [*(core_rows or []), *(strategy_rows or [])]:
+        if not str(row.get("ticker") or "").strip():
             continue
         scanner = row.get("strategy_scanner") or {}
-        screener_id = str(scanner.get("screener_id") or row.get("source_scan") or "strategy_screener")
-        if ticker not in merged:
-            merged[ticker] = {
-                **row,
-                "strategy_screeners": [scanner],
-                "scanner_sources": [screener_id],
-                "strategy_views": [_strategy_view(row, scanner)],
-            }
-            continue
-        base = merged[ticker]
-        base.setdefault("strategy_screeners", []).append(scanner)
-        base.setdefault("strategy_views", []).append(_strategy_view(row, scanner))
-        sources = list(base.get("scanner_sources") or [])
-        if screener_id not in sources:
-            sources.append(screener_id)
-        base["scanner_sources"] = sources
-        combined_evidence = list(dict.fromkeys([*(_signals(base)), *(_signals(row))]))
-        base["signals"] = combined_evidence
-        base["evidence_signals"] = combined_evidence
-        for key in ('signal_groups', 'strategy_fits'):
-            base[key] = list(dict.fromkeys([*(base.get(key) or []), *(row.get(key) or [])]))
-        if base.get('signal_groups'):
-            base['independent_signal_count'] = len(base['signal_groups'])
-        if not base.get('provenance') and row.get('provenance'):
-            base['provenance'] = dict(row['provenance'])
-        base["signal_score"] = max(_num(base.get("signal_score")), _num(row.get("signal_score")))
-        base["trade_score"] = max(_num(base.get("trade_score")), _num(row.get("trade_score")))
-        incoming_case = row.get("strategy_case") or {}
-        base_case = base.get("strategy_case") or {}
-        if _num(incoming_case.get("case_score")) > _num(base_case.get("case_score")):
-            base["strategy_case"] = incoming_case
-            base["case_score"] = incoming_case.get("case_score")
-            base["strategy_confidence"] = incoming_case.get("confidence")
-        if not base.get("price") and row.get("price"):
-            base["price"] = row.get("price")
-            for key in ('price_source', 'price_timestamp', 'price_age_seconds', 'quote_age_seconds', 'price_fresh', 'price_meta'):
-                base[key] = row.get(key)
-        if not base.get("sector") and row.get("sector"):
-            base["sector"] = row.get("sector")
-        base["targets"] = base.get("targets") or row.get("targets") or {}
-        if not base.get("stop_loss") and row.get("stop_loss"):
-            base["stop_loss"] = row.get("stop_loss")
-        base["strategy_scanner_overlay"] = True
-    return list(merged.values())
+        source = scanner.get("screener_id") or row.get("source_scan") or "core_scan"
+        lanes.append({
+            **row, "scanner_sources": [source],
+            "strategy_screeners": [scanner] if scanner else [],
+            "strategy_views": [_strategy_view(row, scanner)] if scanner else [],
+        })
+    return lanes
+
+
+def thesis_id(row):
+    fields = ("ticker", "strategy_scanner", "scanner_family", "source_scan", "price",
+              "price_timestamp", "signals", "evidence_signals", "signal_score", "trade_score",
+              "learning_score", "squeeze", "strategy_case", "case_score", "strategy_confidence",
+              "targets", "target_high", "target_blended", "target_source", "target_is_proxy",
+              "risk", "stop_loss", "entry_blockers", "pm_routable", "read_only", "raw_source")
+    data = json.dumps({k: row.get(k) for k in fields}, sort_keys=True, default=str)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def _risk_score(row):
+    risk = row.get("risk")
+    value = risk.get("score") if isinstance(risk, dict) else None
+    score = _num(value, -1)
+    return score if not isinstance(value, bool) and math.isfinite(score) and 0 <= score <= 100 else None
+
+
+def entry_blockers(row):
+    issues = list(row.get("entry_blockers") or [])
+    if _risk_score(row) is None:
+        issues.append("unknown_risk")
+    if row.get("target_is_proxy") or str(row.get("target_source")).endswith("pending_validation"):
+        issues.append("unverified_target")
+    if row.get("read_only") or row.get("pm_routable") is False:
+        issues.append("advisory_only")
+    raw = row.get("raw_source") or row
+    if raw.get("discovery_query") or raw.get("discovery_fetched_at"):
+        from .finviz_discovery import fresh
+        if not fresh(raw):
+            issues.append("unverified_discovery")
+    risk = row.get("risk") if isinstance(row.get("risk"), dict) else {}
+    stop = _num(row.get("stop_loss") or risk.get("stop_loss"))
+    if row.get("strategy_scanner") and not 0 < stop < _num(row.get("price")):
+        issues.append("unknown_stop")
+    if row.get("strategy_scanner") and not row.get("target_source"):
+        issues.append("unknown_target_basis")
+    if _is_lottery_row(row):
+        from .lottery import risk_gaps
+        issues.extend(risk_gaps(row.get("raw_source") or row))
+    return sorted(set(issues))
 
 
 def _strategy_view(row: dict[str, Any], scanner: dict[str, Any]) -> dict[str, Any]:
@@ -1161,7 +1169,7 @@ async def latest_portfolio_plan(
         "input_rows": {
             "core": len(core_rows),
             "strategy_pm": len(strategy_rows),
-            "merged": len(rows),
+            "merged": len(recommendations),
             "case_court_active_routing": False,
             "sec_bearish_veto_enabled": False,
         },

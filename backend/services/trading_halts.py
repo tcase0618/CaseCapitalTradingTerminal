@@ -80,6 +80,8 @@ async def fetch_halts() -> dict[str, Any]:
     text = response.text.lstrip("\ufeff")
     root = ET.fromstring(text)
     channel = root.find("channel")
+    if channel is None:
+        return {"ok": False, "source": HALT_RSS_URL, "reason": "missing_channel", "halts": []}
     pub_date = channel.findtext("pubDate") if channel is not None else None
     items = channel.findall("item") if channel is not None else []
     halts: list[dict[str, Any]] = []
