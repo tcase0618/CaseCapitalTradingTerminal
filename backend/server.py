@@ -2135,11 +2135,14 @@ async def analyze(ticker: str):
 # ---------- Telegram webhook ----------
 @api.post("/telegram/webhook")
 async def telegram_webhook(req: Request, bg: BackgroundTasks):
+    # This route is exempt from operator auth, so the shared secret is the
+    # only thing proving a request came from Telegram. Fail closed without it.
     webhook_secret = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()
-    if webhook_secret:
-        provided = req.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-        if not hmac.compare_digest(provided, webhook_secret):
-            raise HTTPException(status_code=403, detail="invalid telegram webhook secret")
+    if not webhook_secret:
+        raise HTTPException(status_code=403, detail="telegram webhook secret not configured")
+    provided = req.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not hmac.compare_digest(provided.encode("utf-8"), webhook_secret.encode("utf-8")):
+        raise HTTPException(status_code=403, detail="invalid telegram webhook secret")
     try:
         update = await req.json()
     except Exception:

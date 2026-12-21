@@ -38,6 +38,10 @@ def base_url():
 def api_client():
     s = requests.Session()
     s.headers.update({"Content-Type": "application/json"})
+    # The webhook rejects updates without Telegram's shared secret.
+    webhook_secret = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()
+    if webhook_secret:
+        s.headers.update({"X-Telegram-Bot-Api-Secret-Token": webhook_secret})
     code = os.environ.get("API_TEST_ACCESS_CODE") or os.environ.get("TERMINAL_ACCESS_CODE")
     if BASE_URL and code:
         try:

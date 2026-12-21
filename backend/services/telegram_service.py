@@ -8,6 +8,7 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import pytz
@@ -221,15 +222,28 @@ async def send_message(text: str, chat_id: str | None = None, parse_mode: str = 
         return False
 
 
+_WEBHOOK_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+
+
+def _valid_webhook_secret(secret: str) -> bool:
+    # Telegram's setWebhook secret_token alphabet and length limit.
+    return bool(secret and _WEBHOOK_SECRET_RE.fullmatch(secret))
+
+
 async def register_webhook(public_base_url: str) -> dict[str, Any]:
     if not _has_token():
         return {"ok": False, "reason": "no token"}
     url = f"{public_base_url.rstrip('/')}/api/telegram/webhook"
+    # Never register a webhook Telegram cannot authenticate: the endpoint
+    # rejects every update without the shared secret, so registering one
+    # without it would only silence the bot.
+    webhook_secret = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()
+    if not _valid_webhook_secret(webhook_secret):
+        return {"ok": False, "reason": "TELEGRAM_WEBHOOK_SECRET missing or invalid (1-256 chars of A-Z a-z 0-9 _ -)"}
+    if urlparse(public_base_url).scheme.lower() != "https":
+        return {"ok": False, "reason": "PUBLIC_BASE_URL must be https for a Telegram webhook"}
     try:
-        payload = {"url": url, "drop_pending_updates": True}
-        webhook_secret = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()
-        if webhook_secret:
-            payload["secret_token"] = webhook_secret
+        payload = {"url": url, "drop_pending_updates": True, "secret_token": webhook_secret}
         async with httpx.AsyncClient(timeout=20.0) as client:
             r = await client.post(_api_url("setWebhook"), json=payload)
         data = r.json()
