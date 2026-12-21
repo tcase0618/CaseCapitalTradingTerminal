@@ -18,7 +18,7 @@ from typing import Any
 import httpx
 
 from .db import get_db, log_activity, stamped
-from .finviz_discovery import fetch_page, grid_rows, merge_observations
+from .finviz_discovery import ScreenRows, fresh, transition, fetch_page, grid_rows, merge_observations
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +75,7 @@ def lottery_strategy_fits(row: dict[str, Any], groups: list[str] | None = None) 
             fits.append("SUPERNOVA")
     if _num(components.get("structure"), 0) >= 4 and (has_momentum or has_rotation):
         fits.append("RED_GREEN")
-    if row.get("prior_runner_events") or "RUNNER" in " ".join(triggers) or _num(row.get("relative_volume"), 0) >= 8:
+    if _num(row.get("relative_volume"), 0) >= 8:
         fits.append("SERIAL_RUNNER")
     if not fits and len(groups) >= 2:
         fits.append("SIGNAL_CONFLUENCE")
@@ -226,14 +226,18 @@ async def _account_equity() -> float:
         return 0.0
 
 
-async def _halted_symbols() -> set[str]:
+async def _halted_symbols() -> set[str] | None:
     try:
         from . import trading_halts
 
         payload = await trading_halts.fetch_halts()
+        if payload.get("ok") is not True or not isinstance(payload.get("halts"), list):
+            return None
+        if any(not h.get("symbol") or type(h.get("active")) is not bool for h in payload["halts"]):
+            return None
         return {str(h.get("symbol") or "").upper() for h in payload.get("halts", []) if h.get("active")}
     except Exception:
-        return set()
+        return None
 
 
 async def _dilution_flag(ticker: str) -> dict[str, Any]:
@@ -275,7 +279,23 @@ def _catalyst_score(row: dict[str, Any]) -> tuple[float, list[str]]:
     return score, chips
 
 
-def _score_candidate(row: dict[str, Any], halted: set[str]) -> dict[str, Any]:
+def risk_gaps(row):
+    gaps = []
+    if row.get("halt_status") != "CLEAR":
+        gaps.append("halt")
+    value = row.get("spread_pct", row.get("spread"))
+    spread = _num(value, -1)
+    if not math.isfinite(spread) or spread < 0 or isinstance(value, bool) or str(value).strip().startswith(("<", ">", "~")):
+        gaps.append("spread")
+    for key in ("reverse_split_30d", "failed_breakout_today"):
+        if type(row.get(key)) is not bool:
+            gaps.append(key)
+    if not isinstance(row.get("dilution"), dict) or type(row["dilution"].get("active")) is not bool:
+        gaps.append("dilution")
+    return gaps
+
+
+def _score_candidate(row: dict[str, Any], halted: set[str] | None) -> dict[str, Any]:
     ticker = _clean_ticker(row.get("ticker"))
     price = _num(row.get("price") or row.get("last") or row.get("current_price"), 0)
     raw_change = next((row[key] for key in ('change_pct', 'day_change_pct', 'change') if row.get(key) is not None), None)
@@ -329,16 +349,19 @@ def _score_candidate(row: dict[str, Any], halted: set[str]) -> dict[str, Any]:
     if close_position is not None:
         structure_score = _component_score(close_position, [(0.85, 10), (0.70, 7), (0.55, 4)])
 
-    spread_pct = _num(row.get("spread_pct") or row.get("spread"), 0)
-    penalties: list[dict[str, Any]] = []
-    if spread_pct > 1:
-        penalties.append({"key": "spread", "label": "Spread >1%", "points": 10})
-    if ticker in halted:
-        penalties.append({"key": "halt", "label": "Active halt", "points": 15})
-    if row.get("failed_breakout_today"):
-        penalties.append({"key": "failed_breakout", "label": "Failed breakout", "points": 5})
-    if row.get("reverse_split_30d"):
-        penalties.append({"key": "reverse_split", "label": "Reverse split <30d", "points": 10})
+    status = "UNKNOWN" if halted is None else "HALTED" if ticker in halted else "CLEAR"
+    gaps = risk_gaps({**row, "halt_status": status})
+    penalties = []
+    # Reserve the full existing deduction while a check is unavailable.
+    for key, field, adverse, points, label in (
+        ("spread", "spread", _num(row.get("spread_pct", row.get("spread")), 0) > 1, 10, "Spread >1%"),
+        ("halt", "halt", status == "HALTED", 15, "Active halt"),
+        ("failed_breakout", "failed_breakout_today", row.get("failed_breakout_today"), 5, "Failed breakout"),
+        ("reverse_split", "reverse_split_30d", row.get("reverse_split_30d"), 10, "Reverse split <30d"),
+        ("dilution", "dilution", "dilution" not in gaps and row["dilution"]["active"], 25, "Offering/ATM shelf"),
+    ):
+        if adverse or field in gaps:
+            penalties.append({"key": key if adverse else "unknown_" + key, "label": label if adverse else f"Unknown {field}", "points": points})
 
     components = {
         "gap_surge": round(gap_surge, 1),
@@ -381,7 +404,7 @@ def _score_candidate(row: dict[str, Any], halted: set[str]) -> dict[str, Any]:
         "float_proxy": int(float_proxy) if float_proxy else None,
         "float_confidence": float_label,
         "rotation": round(rotation, 2) if rotation else None,
-        "spread_pct": round(spread_pct, 2) if spread_pct else None,
+        "spread_pct": None if "spread" in gaps else _num(row.get("spread_pct", row.get("spread"))),
         "quote_age_seconds": row.get("quote_age_seconds"),
         "score": round(score, 1),
         "tier": tier_for(score),
@@ -392,7 +415,8 @@ def _score_candidate(row: dict[str, Any], halted: set[str]) -> dict[str, Any]:
         "source": row.get("source") or "scanner_or_lottery_universe",
         "sources": row.get("sources") or [row.get("source") or "scanner_or_lottery_universe"],
         "rubric_version": LL_RUBRIC_VERSION,
-        "eligible": score >= 60 and ticker not in halted,
+        "halt_status": status, "entry_blockers": gaps,
+        "eligible": score >= 60 and not gaps,
     }
 
 
@@ -501,10 +525,12 @@ async def _fetch_finviz_url(url: str, source: str, *, limit: int = 180) -> list[
 
     try:
         async with httpx.AsyncClient(timeout=18.0, headers=headers, follow_redirects=True) as client:
-            pages = []
+            rows = ScreenRows(url)
+            seen = set()
             page_keys: set[tuple[str, ...]] = set()
             for page_start in range(1, limit + 1, 20):
                 page_url = f"{url}&r={page_start}&cc_refresh={cache_buster}"
+                rows.receipt["attempted"] += 1
                 response = await fetch_page(client, page_url)
                 if response.status_code != 200:
                     break
@@ -514,58 +540,59 @@ async def _fetch_finviz_url(url: str, source: str, *, limit: int = 180) -> list[
                     break
                 if keys:
                     page_keys.add(keys)
-                pages.append(response.text)
-                if page_start > 1 and not any(marker in response.text for marker in ("screener-link-primary", "quote.ashx", 'data-row-key')):
+                soup = BeautifulSoup(response.text, "html.parser")
+                meta = rows.observe(response, soup, page_start)
+                if rows.receipt["exhausted"]:
                     break
-        seen: set[str] = set()
-        rows: list[dict[str, Any]] = []
-        for html in pages:
-            soup = BeautifulSoup(html, "html.parser")
-            for parsed in grid_rows(soup, source):
-                ticker = parsed['ticker']
-                if ticker in seen:
-                    continue
-                seen.add(ticker)
-                rows.append(parsed)
-                if len(rows) >= limit:
-                    return rows
-            for table_row in soup.select("table.screener_table tr, table#screener-table tr, tr.styled-row"):
-                cells = [cell.get_text(" ", strip=True) for cell in table_row.find_all("td")]
-                table = table_row.find_parent("table")
-                header_row = table.find("tr") if table else None
-                headers = [cell.get_text(" ", strip=True) for cell in header_row.find_all("th")] if header_row else None
-                parsed = _finviz_row_from_cells(cells, source, headers=headers)
-                if not parsed or parsed["ticker"] in seen:
-                    continue
-                seen.add(parsed["ticker"])
-                rows.append(parsed)
-                if len(rows) >= limit:
-                    return rows
-            for anchor in soup.find_all("a", href=True):
-                href = anchor.get("href") or ""
-                parsed = httpx.URL(href)
-                if parsed.path not in {"/quote", "/stock", "/quote.ashx", "/stock.ashx", "quote", "stock", "quote.ashx", "stock.ashx"}:
-                    continue
-                match = re.search(r"(?:[?&]t=)([A-Za-z][A-Za-z.\-]{0,7})", href)
-                if not match:
-                    continue
-                ticker = _clean_ticker(match.group(1))
-                label = anchor.get_text(" ", strip=True).upper()
-                if not ticker or ticker in seen or ticker not in label or not re.fullmatch(r"[A-Z]{1,5}(?:-[A-Z]{1,2})?", ticker):
-                    continue
-                if not anchor.find_parent('tr') and not anchor.find_parent(class_='fv-table_row'):
-                    continue
-                seen.add(ticker)
-                rows.append({
-                    "ticker": ticker,
-                    "company": ticker,
-                    "sector": "-",
-                    "source": source,
-                    "signals": ["FINVIZ_UNIVERSE"],
-                    "finviz_parse_mode": "ticker_only_fallback",
-                })
-                if len(rows) >= limit:
-                    return rows
+                before = len(rows)
+                for parsed in grid_rows(soup, source):
+                    ticker = parsed['ticker']
+                    if ticker in seen:
+                        continue
+                    seen.add(ticker)
+                    rows.append({**parsed, **meta})
+                    if len(rows) >= limit:
+                        return rows
+                for table_row in soup.select("table.screener_table tr, table#screener-table tr, tr.styled-row"):
+                    cells = [cell.get_text(" ", strip=True) for cell in table_row.find_all("td")]
+                    table = table_row.find_parent("table")
+                    header_row = table.find("tr") if table else None
+                    headers = [cell.get_text(" ", strip=True) for cell in header_row.find_all("th")] if header_row else None
+                    parsed = _finviz_row_from_cells(cells, source, headers=headers)
+                    if not parsed or parsed["ticker"] in seen:
+                        continue
+                    seen.add(parsed["ticker"])
+                    rows.append({**parsed, **meta})
+                    if len(rows) >= limit:
+                        return rows
+                for anchor in soup.find_all("a", href=True):
+                    href = anchor.get("href") or ""
+                    parsed = httpx.URL(href)
+                    if parsed.path not in {"/quote", "/stock", "/quote.ashx", "/stock.ashx", "quote", "stock", "quote.ashx", "stock.ashx"}:
+                        continue
+                    match = re.search(r"(?:[?&]t=)([A-Za-z][A-Za-z.\-]{0,7})", href)
+                    if not match:
+                        continue
+                    ticker = _clean_ticker(match.group(1))
+                    label = anchor.get_text(" ", strip=True).upper()
+                    if not ticker or ticker in seen or ticker not in label or not re.fullmatch(r"[A-Z]{1,5}(?:-[A-Z]{1,2})?", ticker):
+                        continue
+                    if not anchor.find_parent('tr') and not anchor.find_parent(class_='fv-table_row'):
+                        continue
+                    seen.add(ticker)
+                    rows.append({
+                        **meta,
+                        "ticker": ticker,
+                        "company": ticker,
+                        "sector": "-",
+                        "source": source,
+                        "signals": ["FINVIZ_UNIVERSE"],
+                        "finviz_parse_mode": "ticker_only_fallback",
+                    })
+                    if len(rows) >= limit:
+                        return rows
+                if len(rows) == before:
+                    break
         return rows
     except Exception as exc:
         logger.warning("Lottery League %s failed: %s", source, exc)
@@ -573,9 +600,12 @@ async def _fetch_finviz_url(url: str, source: str, *, limit: int = 180) -> list[
 
 
 async def _finviz_candidates() -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
+    rows = ScreenRows("lottery")
+    rows.receipts = []
     for source, url in FINVIZ_BROAD_UNIVERSE_SCREENS.items():
-        rows.extend(await _fetch_finviz_url(url, source, limit=160))
+        batch = await _fetch_finviz_url(url, source, limit=160)
+        rows.receipts.append(getattr(batch, "receipt", {}))
+        rows.extend(batch)
     return rows
 
 
@@ -587,7 +617,8 @@ async def _short_interest_candidates() -> list[dict[str, Any]]:
     except Exception as exc:
         logger.warning("Lottery League high-short universe failed: %s", exc)
         return []
-    out: list[dict[str, Any]] = []
+    out = ScreenRows("high_short")
+    out.receipt = getattr(rows, "receipt", {})
     for row in rows:
         ticker = _clean_ticker(row.get("ticker"))
         if not ticker:
@@ -695,19 +726,12 @@ async def _latest_scan_rows() -> list[dict[str, Any]]:
     return rows
 
 
-async def _enrich_candidate(candidate: dict[str, Any], halted: set[str]) -> dict[str, Any]:
-    scored = _score_candidate(candidate, halted)
-    dilution = await _dilution_flag(scored["ticker"])
-    scored["dilution"] = dilution
-    if dilution.get("active"):
-        scored["penalties"].append({"key": "dilution", "label": "Offering/ATM shelf", "points": 25})
-        scored["score"] = max(0, round(scored["score"] - 25, 1))
-        scored["tier"] = tier_for(scored["score"])
-        scored["eligible"] = scored["score"] >= 60 and scored["ticker"] not in halted
-    if scored["ticker"] in halted:
-        scored["halt_status"] = "HALTED"
-    else:
-        scored["halt_status"] = "CLEAR"
+async def _enrich_candidate(candidate: dict[str, Any], halted: set[str] | None) -> dict[str, Any]:
+    try:
+        dilution = await _dilution_flag(candidate["ticker"])
+    except Exception:
+        dilution = {"active": None, "label": "UNKNOWN"}
+    scored = _score_candidate({**candidate, "dilution": dilution}, halted)
     return annotate_lottery_candidate(scored)
 
 
@@ -720,7 +744,20 @@ async def run_dedicated_lottery_scan(triggered_by: str = "operator") -> dict[str
     attention = await _attention_candidates()
     catalysts = await _pharma_catalyst_candidates()
     by_ticker: dict[str, dict[str, Any]] = {}
-    for row in finviz + high_short + attention + catalysts:
+    receipts = [*getattr(finviz, "receipts", []), getattr(high_short, "receipt", {})]
+    now = _now()
+    complete = len(receipts) == len(FINVIZ_BROAD_UNIVERSE_SCREENS) + 1 and all(
+        r.get("complete") and all(fresh(page, now) for page in r["pages"]) for r in receipts)
+    previous = await db.ll_scans.find_one({"_id": "current"}, {"discovery_state": 1}) or {}
+    observations = sorted((row for row in finviz + high_short if fresh(row, now)),
+                          key=lambda row: datetime.fromisoformat(row["discovery_provider_at"]))
+    state, events = transition(previous.get("discovery_state", {}), observations, complete, now)
+    confirmed = [
+        dict(row, discovery_event=events[row["ticker"]]) for row in observations
+        if row["ticker"] in events and datetime.fromisoformat(row["discovery_provider_at"]) ==
+        datetime.fromisoformat(state[row["ticker"]]["at"])
+    ]
+    for row in confirmed + attention + catalysts:
         ticker = _clean_ticker(row.get("ticker"))
         if not ticker:
             continue
@@ -758,7 +795,11 @@ async def run_dedicated_lottery_scan(triggered_by: str = "operator") -> dict[str
             "latest_scan": 0,
             "deduped": len(candidates),
         },
+        "discovery_state": state,
         "discovery_health": {
+            "finviz_complete": complete, "receipts": receipts,
+            "events": dict(Counter(events.values())),
+            "unverified": len(finviz) + len(high_short) - len(observations),
             "metric_complete": sum(row.get("volume") is not None and row.get("change_pct") is not None for row in universe_rows),
             "metric_incomplete": sum(row.get("volume") is None or row.get("change_pct") is None for row in universe_rows),
             "parse_modes": dict(Counter(row.get("finviz_parse_mode", "non_finviz") for row in universe_rows)),
@@ -769,7 +810,7 @@ async def run_dedicated_lottery_scan(triggered_by: str = "operator") -> dict[str
     await db.ll_scans.insert_one(doc)
     await db.ll_scans.update_one({"_id": "current"}, {"$set": {k: v for k, v in doc.items() if k != "_id"}}, upsert=True)
     await log_activity(f"Lottery League scan: {len(candidates)} candidates", "info")
-    return {"ok": True, "count": len(candidates), "candidates": candidates, "scan": {k: v for k, v in doc.items() if k != "_id"}}
+    return {"ok": True, "finviz_complete": complete, "count": len(candidates), "candidates": candidates, "scan": {k: v for k, v in doc.items() if k != "_id"}}
 
 
 async def latest_dedicated_lottery() -> list[dict[str, Any]]:

@@ -2,7 +2,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE_PATH || 'playwright')
 const fs = require('node:fs');
 const path = require('node:path');
 
-const routes = ['/', '/scanner', '/lottery', '/pharma', '/portfolio-manager', '/trade-floor', '/options-desk', '/performance', '/learning', '/tf-engine', '/intel', '/contracts', '/sec', '/earnings', '/georisk', '/macro', '/kronos', '/case-court', '/audit-logs', '/quality', '/truth-review', '/settings', '/ticker/AAA'];
+const routes = ['/', '/scanner', '/early-finding', '/lottery', '/pharma', '/portfolio-manager', '/trade-floor', '/options-desk', '/performance', '/learning', '/tf-engine', '/intel', '/contracts', '/sec', '/earnings', '/georisk', '/macro', '/kronos', '/case-court', '/audit-logs', '/quality', '/truth-review', '/settings', '/ticker/AAA'];
 const tabs = {
   '/lottery': ['LIVE TICKETS', 'TRUTH BOARD', 'LEARNING ENGINE', 'VARIANT BOOK', 'METHODOLOGY'],
   '/portfolio-manager': ['TOTAL', 'EQUITIES', 'OPTIONS', 'P/L CALENDAR', 'LEARNING', 'EQUITIES', 'OPTIONS', 'BACKTEST', 'EQUITIES', 'OPTIONS', 'TRADE JOURNAL', 'GRAVEYARD', 'ALT UNIVERSE', 'EVIDENCE', 'DNA', 'CAPSULES', 'OPTIONS', 'EQUITIES'],

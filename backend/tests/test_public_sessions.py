@@ -25,6 +25,9 @@ def test_public_et_calendar(stamp, expected):
     exit_shape, _ = public_execution._exit_order_shape(3, now=now)
     if expected in {"UNKNOWN", "CLOSED"}:
         assert entry is exit_shape is None
+    elif stamp in {"11-27 13:00", "12-24 13:00", "12-24 16:59"}:
+        assert entry is None and reason == "public_early_close_entry_hold"
+        assert exit_shape == {"quantity": 3, "session": "EXTENDED"}
     elif expected != "CORE":
         assert entry == exit_shape == {"quantity": 3, "session": expected}
         assert "whole_share" in public_execution._entry_order_shape(6, 10, now=now)[1]
@@ -80,3 +83,13 @@ async def test_unknown_placement_blocks_new_public_id_and_refresh_does_not(monke
 def test_allocation_never_rounds_up():
     assert public_execution._allocation({"allocation_usd": 5.99}) == 4
     assert public_execution._allocation({"allocation_usd": 1.99}) == 0
+
+
+def test_entry_hold_is_rechecked_at_dispatch(monkeypatch):
+    from datetime import timezone
+    monkeypatch.setattr(public_sessions, "session_now", lambda: "EXTENDED")
+    monkeypatch.setattr(public_sessions, "early_close_entry_hold", lambda: True)
+    payload = {"equityMarketSession": "EXTENDED", "orderType": "LIMIT", "orderSide": "BUY"}
+    with pytest.raises(public_api.PublicTradingBlocked, match="early-close"):
+        public_api._check_dispatch(payload, datetime.now(timezone.utc))
+    public_api._check_dispatch({**payload, "orderSide": "SELL"}, datetime.now(timezone.utc))

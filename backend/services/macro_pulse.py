@@ -136,14 +136,14 @@ def _parse_forex_factory_datetime(date_text: str | None, time_text: str | None) 
         return None
     raw_time = (time_text or "").strip().lower()
     if not raw_time or raw_time in {"all day", "tentative"} or raw_time.startswith("day "):
-        return datetime(d.year, d.month, d.day, 9, 30, tzinfo=ET)
+        return None
     try:
         parsed = datetime.strptime(raw_time, "%I:%M%p").time()
     except Exception:
         try:
             parsed = datetime.strptime(raw_time, "%H:%M").time()
         except Exception:
-            return datetime(d.year, d.month, d.day, 9, 30, tzinfo=ET)
+            return None
     # Fair Economy/ForexFactory XML event times are UTC.
     utc_dt = datetime(d.year, d.month, d.day, parsed.hour, parsed.minute, tzinfo=UTC)
     return utc_dt.astimezone(ET)
@@ -153,17 +153,41 @@ def _parse_forex_factory_us_events(xml_text: str, *, now_utc: datetime, days_ahe
     root = XmlTree.fromstring(xml_text)
     end_utc = now_utc + timedelta(days=days_ahead)
     events: list[dict[str, Any]] = []
-    for event in root.findall(".//event"):
+    if root.tag.lower() not in {"weeklyevents", "events"}:
+        raise ValueError("unexpected calendar root")
+    boundary = _week_end(now_utc).date()
+    has_current_day = False
+    for event in root:
+        if event.tag != "event" or not _event_text(event, "country"):
+            raise ValueError("invalid event")
         country = (_event_text(event, "country") or "").upper()
+        feed_date = datetime.strptime(_event_text(event, "date") or "", "%m-%d-%Y").date()
+        if boundary - timedelta(days=7) <= feed_date < boundary:
+            has_current_day = True
         if country != "USD":
             continue
         dt_et = _parse_forex_factory_datetime(_event_text(event, "date"), _event_text(event, "time"))
         if not dt_et:
+            raw = (_event_text(event, "time") or "").strip().lower()
+            if raw not in {"", "all day", "tentative", "tba", "tbd"} and not raw.startswith("day "):
+                raise ValueError("invalid event time")
+            day = feed_date
+            if now_utc.astimezone(ET).date() <= day <= end_utc.astimezone(ET).date():
+                title = _event_text(event, "title")
+                if not title:
+                    raise ValueError("missing title")
+                events.append(dict(date=str(day), name=title, country=country,
+                                   tag=_macro_tag_from_title(title), source="ForexFactory/FairEconomy XML",
+                                   time_et=None, datetime_et=None, hours_until=None, days_until=None,
+                                   time_status="unknown", is_imminent=False,
+                                   **{k: _event_text(event, k) for k in ("forecast", "actual", "previous", "impact")}))
             continue
         dt_utc = dt_et.astimezone(UTC)
         if dt_utc < now_utc or dt_utc > end_utc:
             continue
-        title = _event_text(event, "title") or "U.S. macro event"
+        title = _event_text(event, "title")
+        if not title:
+            raise ValueError("missing title")
         tag = _macro_tag_from_title(title)
         impact_model = _macro_impact_model(tag)
         diff = dt_utc - now_utc
@@ -186,7 +210,9 @@ def _parse_forex_factory_us_events(xml_text: str, *, now_utc: datetime, days_ahe
             "boosts_sectors": impact_model["boosts_sectors"],
             "is_imminent": diff.total_seconds() <= 48 * 3600,
         })
-    events.sort(key=lambda row: (row["hours_until"], row["tag"], row["name"]))
+    if len(root) and not has_current_day:
+        raise ValueError("out-of-week calendar")
+    events.sort(key=lambda row: (row["hours_until"] is None, row["hours_until"], row["tag"], row["name"]))
     return events
 
 
@@ -271,81 +297,93 @@ async def _fetch_release_dates(days_ahead: int = 14) -> list[dict[str, Any]]:
     return data.get("release_dates") or []
 
 
-async def upcoming_events(days_ahead: int = 14, force: bool = False) -> list[dict[str, Any]]:
-    """Upcoming U.S. macro releases, sorted by countdown.
+def _week_end(now):
+    local = now.astimezone(ET)
+    return (local + timedelta(days=7 - (local.weekday() + 1) % 7)).replace(
+        hour=0, minute=0, second=0, microsecond=0)
 
-    This path is intentionally ForexFactory-only because it drives the terminal
-    top bar countdown.
-    """
-    db = get_db()
-    if not force:
-        cached = await db.macro_cache.find_one({"_id": "events"}, {"_id": 0})
-        if cached:
-            try:
-                source = cached.get("source")
-                if source not in {"forex_factory", "fred_fallback"}:
-                    raise ValueError("legacy macro cache missing source marker")
-                ts = datetime.fromisoformat(cached["fetched_at"])
-                if ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=UTC)
-                ttl_minutes = FOREX_FACTORY_CACHE_TTL_MIN if source == "forex_factory" else CACHE_TTL_HR * 60
-                if (_now() - ts) <= timedelta(minutes=ttl_minutes):
-                    return cached.get("events") or []
-            except Exception:
-                pass
 
-    ok = True
+def _status(doc, now):
+    meta = doc.get("meta") or {}
+    stamp = doc.get("fetched_at")
     try:
-        events, meta = await _fetch_forex_factory_us_events(days_ahead=days_ahead)
-    except Exception as exc:
-        logger.warning("ForexFactory macro fetch failed; no fallback used for countdown: %s", exc)
-        events = []
-        ok = False
-        meta = {
-            "source": "ForexFactory/FairEconomy XML",
-            "source_url": FOREX_FACTORY_THIS_WEEK,
-            "country_filter": "USD",
-            "error": str(exc)[:220],
-        }
-    await db.macro_cache.update_one(
-        {"_id": "events"},
-        {"$set": {"events": events, "fetched_at": _now().isoformat(), "source": "forex_factory", "meta": meta}},
-        upsert=True,
-    )
-    await log_activity(
-        f"Macro Pulse refreshed from ForexFactory/FairEconomy - {len(events)} USD events",
-        "info" if ok else "warn",
-    )
-    return events
+        ts = datetime.fromisoformat(stamp)
+        age = (now - ts).total_seconds() / 60
+        valid = (doc.get("source") == "forex_factory" and isinstance(doc.get("events"), list)
+                 and not meta.get("error") and age >= 0 and doc.get("coverage_end") is not None)
+        current = valid and now < _week_end(ts)
+    except (TypeError, ValueError):
+        valid = current = False
+        age = None
+    error = doc.get("last_error") or meta.get("error")
+    fresh = bool(current and age <= FOREX_FACTORY_CACHE_TTL_MIN and not error)
+    return dict(source=doc.get("source", "none"), meta=meta, fresh=fresh,
+                status="failed" if error else "missing" if not valid else "stale" if not fresh
+                else "fresh" if doc["events"] else "empty",
+                last_error=error, attempted_at=doc.get("attempted_at"),
+                fetched_at=stamp if valid else None, age_minutes=age if valid else None,
+                events_count=len(doc["events"]) if valid else None,
+                coverage_end=doc.get("coverage_end") if valid else None,
+                same_week=current, coverage_scope="this_week_only")
 
 
-async def source_status() -> dict[str, Any]:
-    db = get_db()
-    cached = await db.macro_cache.find_one({"_id": "events"}, {"_id": 0})
-    if not cached:
-        return {"source": "none", "fresh": False, "events_count": 0}
-    fetched_at = cached.get("fetched_at")
-    age_minutes = None
-    fresh = False
+async def calendar_read(days_ahead=14, force=False):
+    cache = get_db().macro_cache
+    doc = await cache.find_one({"_id": "events"}, {"_id": 0}) or {}
+    now = _now()
+    status = _status(doc, now)
     try:
-        ts = datetime.fromisoformat(fetched_at)
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=UTC)
-        age_minutes = round((_now() - ts).total_seconds() / 60, 1)
-        ttl_minutes = FOREX_FACTORY_CACHE_TTL_MIN if cached.get("source") == "forex_factory" else CACHE_TTL_HR * 60
-        fresh = age_minutes <= ttl_minutes
-    except Exception:
-        pass
-    return {
-        "source": cached.get("source") or "unknown",
-        "fresh": fresh,
-        "age_minutes": age_minutes,
-        "events_count": len(cached.get("events") or []),
-        "meta": cached.get("meta") or {},
-    }
+        retry_age = (now - datetime.fromisoformat(doc["attempted_at"])).total_seconds()
+        cooling = status["last_error"] and 0 <= retry_age < 60
+    except (KeyError, ValueError, TypeError):
+        cooling = False
+    if force or (not status["fresh"] and not cooling):
+        update = {"attempted_at": now.isoformat(), "source": "forex_factory"}
+        try:
+            events, meta = await _fetch_forex_factory_us_events(days_ahead=8)
+            update.update(events=events, meta=meta, fetched_at=meta["fetched_at"], last_error=None,
+                          coverage_end=_week_end(now).isoformat())
+        except Exception as exc:
+            update["last_error"] = type(exc).__name__
+        await cache.update_one({"_id": "events"}, {"$set": update}, upsert=True)
+        doc = {**doc, **update}
+        status = _status(doc, now := _now())
+    end = now + timedelta(days=days_ahead)
+    status["requested_through"] = end.isoformat()
+    status["window_covered"] = bool(status["fresh"] and end < _week_end(now))
+    rows = []
+    for original in doc.get("events") or [] if status["same_week"] else []:
+        row = dict(original)
+        if row.get("datetime_et"):
+            dt = datetime.fromisoformat(row["datetime_et"])
+            if not now <= dt <= end or dt >= _week_end(now):
+                continue
+            delta = dt - now
+            row.update(hours_until=round(delta.total_seconds()/3600, 2), days_until=delta.days,
+                       is_imminent=delta <= timedelta(hours=48))
+        elif not str(now.astimezone(ET).date()) <= row["date"] <= str(end.astimezone(ET).date()):
+            continue
+        if not status["fresh"]:
+            row.update(is_imminent=False, hours_until=None, days_until=None)
+        rows.append(row)
+    status["warning_coverage"] = ("unknown" if not status["fresh"] else
+                                  "partial" if days_ahead < 2 or now + timedelta(hours=48) >= _week_end(now)
+                                  or any(not r.get("datetime_et") for r in rows) else "feed_window")
+    return rows, status
 
 
-async def imminent_warnings() -> list[dict[str, Any]]:
+async def upcoming_events(days_ahead: int = 14, force: bool = False):
+    rows, status = await calendar_read(days_ahead, force)
+    # Preserve the existing failure behavior for strategy consumers.
+    return rows if status["fresh"] else []
+
+
+async def source_status():
+    cached = await get_db().macro_cache.find_one({"_id": "events"}, {"_id": 0})
+    return _status(cached or {}, _now())
+
+
+async def imminent_warnings():
     events = await upcoming_events()
     return [e for e in events if e.get("is_imminent") and e.get("warns_sectors")]
 

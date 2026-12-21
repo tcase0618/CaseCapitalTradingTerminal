@@ -58,6 +58,10 @@ class PublicTradingBlocked(PermissionError):
     """Raised before a Public order mutation can be sent."""
 
 
+class PublicPreflightRejected(PublicTradingBlocked):
+    """An explicit preflight rejection before dispatch."""
+
+
 class PublicRefreshRequired(PublicTradingBlocked):
     """No placement attempted. A new quote and session are required."""
 
@@ -79,6 +83,8 @@ def failure_state(exc: Exception) -> str:
 def _check_dispatch(payload, quote_time):
     if public_sessions.session_now() != payload["equityMarketSession"]:
         raise PublicRefreshRequired("Public session changed or unavailable")
+    if payload["orderSide"] == "BUY" and public_sessions.early_close_entry_hold():
+        raise PublicTradingBlocked("Public early-close entry hold")
     if payload["orderType"] != "STOP_LIMIT" and not safety.quote_is_fresh({"ts": quote_time})[0]:
         raise PublicRefreshRequired("Public quote stale or unverifiable")
 
@@ -808,7 +814,17 @@ class PublicAPIClient:
                 raise PublicTradingBlocked("Public instrument permission unavailable")
             # Public exposes no separate overnight flag in Instrument. The
             # exact session, side and account must pass validated preflight.
-            check = await self.preflight_single_leg(payload, account_id=account)
+            try:
+                check = await self.preflight_single_leg(payload, account_id=account)
+            except PublicAPIError as exc:
+                if str(exc).startswith(("Public API HTTP 400:", "Public API HTTP 422:")):
+                    if "not allowed on lit exchanges" in str(exc).lower() or '"code":145' in str(exc).replace(" ", ""):
+                        raise PublicPreflightRejected("Public stop not allowed on lit exchanges") from exc
+                    raise PublicPreflightRejected("Public rejected the preflight request") from exc
+                raise
+            if any(str(check.get(k)).upper() in {"REJECTED", "INVALID"} for k in ("outcome", "status", "result")):
+                raise PublicPreflightRejected("Public preflight rejected")
+
             value = float(check.get("orderValue", 0))
             if (check.get("instrument") != instrument or not math.isfinite(value) or value <= 0
                     or any(check.get(k) for k in ("error", "errors", "validationErrors"))

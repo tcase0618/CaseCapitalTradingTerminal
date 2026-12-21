@@ -1116,8 +1116,15 @@ async def evaluate_and_execute(
         pm_rows = list(pm_rows)
     pm_by_ticker = {r["ticker"]: r for r in pm_rows}
 
+    attempted = set()
     for row in execution_rows:
-        ticker = (row.get("ticker") or "").upper()
+        ticker = (row.get("ticker") or "").strip().upper()
+        approval = pm_by_ticker.get(ticker) or {}
+        if approval.get("thesis_id") and approval["thesis_id"] != portfolio_manager.thesis_id(row):
+            continue
+        if ticker in attempted:
+            continue
+        attempted.add(ticker)
         if not ticker:
             continue
         if only_tickers and ticker not in only_tickers:
@@ -1152,6 +1159,13 @@ async def evaluate_and_execute(
                 "pm_action": (pm_row or {}).get("action"),
                 "pm_score": (pm_row or {}).get("pm_score"),
             })
+            continue
+        if (not pm_row.get("thesis_id") and (row.get("strategy_scanner") or
+                sum(str(r.get("ticker")).strip().upper() == ticker for r in execution_rows) > 1)):
+            rejected.append({"ticker": ticker, "reason": "PM_THESIS_UNBOUND"})
+            continue
+        if portfolio_manager.entry_blockers(row):
+            rejected.append({"ticker": ticker, "reason": "PM_EVIDENCE_INCOMPLETE"})
             continue
         _sig = row.get("signals") or {}
         _sig_list = list(_sig.keys()) if isinstance(_sig, dict) else list(_sig)

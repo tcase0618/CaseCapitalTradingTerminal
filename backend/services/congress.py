@@ -116,6 +116,10 @@ async def fetch_recent_buys(days: int = 30) -> list[dict[str, Any]]:
     """Returns recent congressional purchases enriched with committee match."""
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).date()
     out: list[dict[str, Any]] = []
+    # Curated examples are not a live disclosure feed.
+    import os
+    if os.getenv("CONGRESS_FIXTURE_REPLAY", "false").lower() != "true":
+        return []
     for r in _CURATED:
         if "Purchase" not in r.get("tx_type", ""):
             continue

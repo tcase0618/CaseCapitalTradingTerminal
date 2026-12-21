@@ -1,3 +1,4 @@
+import { macroView } from "./CalendarEvidence";
 // Shared CRT shell — sidebar nav + page wrapper. Used by all sub-pages.
 // Refined Bloomberg terminal aesthetic: corner brackets, live system bar,
 // status dots, micro-animations.
@@ -56,6 +57,7 @@ const NAV = [
   { to: "/earnings",    label: "EARNINGS",    icon: "▤", group: "CORE" },
   { to: "/lottery",     label: "LOTTERY",     icon: "◈", group: "TRADE FLOOR" },
   { to: "/pharma",      label: "PHARMA",      icon: "🧬", group: "CORE" },
+  { to: "/early-finding", label: "EARLY FINDING", icon: "EF", group: "CORE" },
   { to: "/trade-floor", label: "TRADE FLOOR", icon: "⚡", group: "TRADE FLOOR" },
   { to: "/options-desk", label: "OPTIONS DESK", icon: "OD", group: "TRADE FLOOR" },
   { to: "/kronos",      label: "KRONOS",      icon: "KR", group: "ANALYSIS" },
@@ -151,7 +153,7 @@ function timeUntilEvent(event) {
 
 function useNextMacroEvent() {
   const { data, error } = useDisplayResource(`${API}/v32/macro?days_ahead=14`, 300000);
-  return error ? null : data?.next_event || data?.events?.find(event => event.days_until >= 0) || null;
+  return macroView(data,!!error).next;
 }
 
 function useClock() {
@@ -447,11 +449,24 @@ function newsStripItem(color) {
   };
 }
 
-export function CrtShell({ title, children, headerRight = null }) {
-  const loc = useLocation();
+export function CrtShell(props) {
+  // Also isolate the lazy-loading fallback on direct navigation.
+  const { pathname } = useLocation();
+  if (pathname.replace(/\/+$/, "").toLowerCase() === "/early-finding") {
+    return <ShellFrame {...props} researchOnly alerts={{}} safety={{}} />;
+  }
+  return <ConnectedShell {...props} />;
+}
+
+function ConnectedShell(props) {
   const nextMacro = useNextMacroEvent();
   const alerts = useLiveAlertCounts();
   const safety = useSafetyFrame();
+  return <ShellFrame {...props} nextMacro={nextMacro} alerts={alerts} safety={safety} />;
+}
+
+function ShellFrame({ title, children, headerRight = null, nextMacro, alerts, safety, researchOnly }) {
+  const loc = useLocation();
   const [isMobile, setIsMobile] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -655,7 +670,7 @@ export function CrtShell({ title, children, headerRight = null }) {
               paddingLeft: 4, fontWeight: 700,
             }}>{"// SYSTEM HEALTH"}</div>
             <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 10 }}>
-              <StatusRow label={safety.error ? "DISPLAY DEGRADED" : safety.loading ? "CONNECTING" : "STATUS LOADED"} color={safety.error ? "#fbbf24" : muted} />
+              <StatusRow label={researchOnly ? "RESEARCH ONLY" : safety.error ? "DISPLAY DEGRADED" : safety.loading ? "CONNECTING" : "STATUS LOADED"} color={safety.error ? "#fbbf24" : muted} />
               <StatusRow label={`GATE: ${safety.gate?.decision || "UNKNOWN"}`} color={["PASS", "ALLOW"].includes(safety.gate?.decision) ? "#4ade80" : muted} />
             </div>
           </div>
@@ -677,9 +692,11 @@ export function CrtShell({ title, children, headerRight = null }) {
         <main className="terminal-main" style={{ overflowY: "auto", height: "100vh", display: "flex", flexDirection: "column" }}>
           {/* Sticky system bar */}
           <div className="terminal-sticky-bars" style={{ position: "sticky", top: 0, zIndex: 20 }}>
+            {!researchOnly && <>
             <SystemBar safety={safety} />
             <ExecutionControlStrip safety={safety} />
             {!focusMode && <NewsTapes />}
+            </>}
           </div>
 
           {/* Page header */}
@@ -731,7 +748,7 @@ export function CrtShell({ title, children, headerRight = null }) {
             </div>
             <div className="terminal-page-actions fade-in fade-in-1" style={{ display: "flex", alignItems: "center", gap: 10 }}>
               <button type="button" className="workspace-icon-button" title="Find workspace or company (Ctrl+K)" aria-label="Search workspaces" onClick={() => setSearchOpen(true)}><Search size={16} /></button>
-              <button type="button" className="workspace-icon-button" title={focusMode ? "Show news tapes" : "Focus view"} aria-label={focusMode ? "Show news tapes" : "Focus view"} aria-pressed={focusMode} onClick={() => setFocusMode(value => { localStorage.setItem("cc-focus-mode", String(!value)); return !value; })}>{focusMode ? <EyeOff size={16} /> : <Eye size={16} />}</button>
+              {!researchOnly && <button type="button" className="workspace-icon-button" title={focusMode ? "Show news tapes" : "Focus view"} aria-label={focusMode ? "Show news tapes" : "Focus view"} aria-pressed={focusMode} onClick={() => setFocusMode(value => { localStorage.setItem("cc-focus-mode", String(!value)); return !value; })}>{focusMode ? <EyeOff size={16} /> : <Eye size={16} />}</button>}
               <button
                 data-testid="global-refresh-tab"
                 title="Refresh this terminal page"

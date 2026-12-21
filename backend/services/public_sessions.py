@@ -37,3 +37,16 @@ def session_now(now: datetime | None = None) -> str:
         return "EXTENDED" if local < closed + timedelta(hours=4) else "CLOSED"
     except Exception:
         return "UNKNOWN"
+
+
+def early_close_entry_hold(now: datetime | None = None) -> bool:
+    """Keep post-close holiday trading available only to risk-reducing orders."""
+    local = (now or datetime.now(timezone.utc)).astimezone(ET)
+    if not 13 <= local.hour < 20:
+        return False
+    try:
+        cal = exchange(local.year)
+        key = local.date().isoformat()
+        return cal.is_session(key) and cal.session_close(key).astimezone(ET).hour == 13
+    except Exception:
+        return True

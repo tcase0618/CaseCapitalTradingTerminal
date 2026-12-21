@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .db import get_db, log_activity
+from .finviz_discovery import share_pages_in_cycle
 
 _FULL_SCAN_LOCK = asyncio.Lock()
 
@@ -164,6 +165,7 @@ async def _persist_execution_funnel(
     return payload
 
 
+@share_pages_in_cycle
 async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_lease=None) -> dict[str, Any]:
     started = _now()
     stage_times: dict[str, float] = {}
@@ -290,7 +292,7 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
     pm_payload["pm_brain"] = pm_brain_result
     for pm in pm_payload.get("recommendations") or []:
         ticker = str(pm.get("ticker") or "").upper()
-        if ticker not in lottery_tickers:
+        if ticker not in lottery_tickers or pm.get("scanner_family") != "LOTTERY":
             continue
         action = str(pm.get("action") or "MISSING").upper()
         lottery_summary["pm_actions"][action] = lottery_summary["pm_actions"].get(action, 0) + 1

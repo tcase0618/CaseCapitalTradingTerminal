@@ -90,7 +90,7 @@ def test_scored_lottery_keeps_raw_evidence_for_final_classification(monkeypatch)
         return {'active': False}
     monkeypatch.setattr(lottery, '_dilution_flag', dilution)
     final = asyncio.run(lottery._enrich_candidate(first, set()))
-    assert final['score'] == first['score']
+    assert final['score'] == first['score'] + 25  # confirmed absence clears dilution reserve
     assert final['float_proxy'] == 3000000
     assert 'SERIAL_RUNNER' in final['strategy_fits']
 
@@ -152,6 +152,7 @@ def test_readonly_pm_uses_cycle_payload_without_rewriting_history(monkeypatch):
 
 
 def test_options_cap_ranks_evidence_instead_of_first_source(monkeypatch):
+    monkeypatch.setattr(strategy_screeners, "fresh", lambda row: True)
     async def fetch(url, source, limit):
         if 'momentum' in source:
             return [{'ticker':'LOW','price':4,'volume':500000}]

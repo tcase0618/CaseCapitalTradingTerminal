@@ -871,6 +871,9 @@ async def test_public_execution_uses_fresh_quote_and_submits_order(monkeypatch, 
 
     pm_row = portfolio_manager.evaluate_rows([{
         "ticker": "AAPL",
+        "risk": {"score": 55}, "spread_pct": 0.1, "halt_status": "CLEAR",
+        "reverse_split_30d": False, "failed_breakout_today": False,
+        "dilution": {"active": False},
         "price": 150.25,
         "target_blended": 180,
         "stop_loss": 140,

@@ -180,9 +180,14 @@ def test_lottery_signal_bands_cap_at_five_plus_without_changing_score():
     assert annotated["score"] == 52
 
 
+QUALIFIED = {"risk": {"score": 55}, "halt_status": "CLEAR", "spread_pct": 0.1,
+             "failed_breakout_today": False, "reverse_split_30d": False,
+             "dilution": {"active": False}, "target_blended": 16, "stop_loss": 9}
+
+
 def test_lottery_pm_profile_allows_bounded_starter_for_qualified_setup():
     row = strategy_screeners._base_row(
-        row={
+        row={**QUALIFIED,
             "ticker": "LOTTO",
             "price": 10,
             "signals": ["GAP_SURGE", "RVOL", "ROTATION"],
@@ -204,7 +209,7 @@ def test_lottery_pm_profile_allows_bounded_starter_for_qualified_setup():
 
 def test_lottery_ratchet_has_no_capped_take_profit():
     row = strategy_screeners._base_row(
-        row={"ticker": "LOTTO", "price": 10, "signals": ["GAP_SURGE", "RVOL", "ROTATION"]},
+        row={**QUALIFIED, "ticker": "LOTTO", "price": 10, "signals": ["GAP_SURGE", "RVOL", "ROTATION"]},
         screener_id="lottery_supernova",
         family="LOTTERY",
         lane="SUPERNOVA",
@@ -225,7 +230,7 @@ def test_lottery_ratchet_has_no_capped_take_profit():
 
 def test_day2_continuation_gets_tactical_shadow_lifecycle_not_generic_hold():
     row = strategy_screeners._base_row(
-        row={"ticker": "DAY2", "price": 10, "signals": ["GAP_SURGE", "RVOL", "ROTATION"]},
+        row={**QUALIFIED, "ticker": "DAY2", "price": 10, "signals": ["GAP_SURGE", "RVOL", "ROTATION"]},
         screener_id="lottery_day2_continuation",
         family="LOTTERY",
         lane="DAY2_CONTINUATION",
@@ -253,10 +258,10 @@ def test_lifecycle_contracts_keep_intraday_red_green_out_of_overnight_assumption
     assert plan["overnight_allowed"] is False
 
 
-def test_merged_core_lottery_row_uses_lottery_profile():
+def test_core_does_not_inherit_lottery_profile():
     core = [{"ticker": "MIX", "price": 10, "signals": ["CORE_SIGNAL"], "risk": {"score": 30}}]
     lottery = strategy_screeners._base_row(
-        row={"ticker": "MIX", "price": 10, "signals": ["RVOL", "ROTATION"]},
+        row={**QUALIFIED, "ticker": "MIX", "price": 10, "signals": ["RVOL", "ROTATION"]},
         screener_id="lottery_day2_continuation",
         family="LOTTERY",
         lane="DAY2_CONTINUATION",
@@ -266,12 +271,12 @@ def test_merged_core_lottery_row_uses_lottery_profile():
     merged = portfolio_manager._merge_strategy_rows(core, [lottery])[0]
     result = portfolio_manager.evaluate_rows([merged], equity=1000, mode="BALANCED", regime={"status": "green"})[0]
 
-    assert result["strategy_profile"] == "LOTTERY_BALANCED"
+    assert result["strategy_profile"] == "CORE_BALANCED"
 
 
 def test_lottery_profile_does_not_bypass_unknown_regime():
     row = strategy_screeners._base_row(
-        row={"ticker": "LOTTO", "price": 10, "signals": ["GAP_SURGE", "RVOL", "ROTATION"]},
+        row={**QUALIFIED, "ticker": "LOTTO", "price": 10, "signals": ["GAP_SURGE", "RVOL", "ROTATION"]},
         screener_id="lottery_supernova",
         family="LOTTERY",
         lane="SUPERNOVA",
@@ -287,7 +292,7 @@ def test_lottery_profile_does_not_bypass_unknown_regime():
 
 def test_qualified_lottery_rows_get_budget_priority_over_generic_rows():
     lottery = strategy_screeners._base_row(
-        row={"ticker": "LOTTO", "price": 10, "signals": ["GAP_SURGE", "RVOL", "ROTATION"]},
+        row={**QUALIFIED, "ticker": "LOTTO", "price": 10, "signals": ["GAP_SURGE", "RVOL", "ROTATION"]},
         screener_id="lottery_supernova",
         family="LOTTERY",
         lane="SUPERNOVA",
@@ -405,7 +410,7 @@ def test_summary_separates_pm_and_read_only_families():
     assert summary["by_read_only_family"] == {"EARNINGS": 1}
 
 
-def test_pm_merge_preserves_core_and_adds_strategy_signals():
+def test_pm_keeps_strategy_signals_out_of_core():
     core = [{
         "ticker": "LDOS",
         "price": 100,
@@ -425,16 +430,17 @@ def test_pm_merge_preserves_core_and_adds_strategy_signals():
 
     merged = portfolio_manager._merge_strategy_rows(core, strategy)
 
-    assert len(merged) == 1
+    assert len(merged) == 2
     assert merged[0]["ticker"] == "LDOS"
     assert merged[0]["price"] == 100
     assert "CORE_SIGNAL" in merged[0]["signals"]
-    assert "LOTTERY_SIGNAL" in merged[0]["signals"]
-    assert "lottery_supernova" in merged[0]["scanner_sources"]
-    assert merged[0]["case_score"] == strategy[0]["case_score"]
-    assert merged[0]["strategy_confidence"] == strategy[0]["strategy_confidence"]
-    assert merged[0]["strategy_views"][0]["screener_id"] == "lottery_supernova"
-    assert merged[0]["strategy_views"][0]["case_score"] == strategy[0]["case_score"]
+    assert "LOTTERY_SIGNAL" not in merged[0]["signals"]
+    assert "LOTTERY_SIGNAL" in merged[1]["signals"]
+    assert "lottery_supernova" in merged[1]["scanner_sources"]
+    assert merged[1]["case_score"] == strategy[0]["case_score"]
+    assert merged[1]["strategy_confidence"] == strategy[0]["strategy_confidence"]
+    assert merged[1]["strategy_views"][0]["screener_id"] == "lottery_supernova"
+    assert merged[1]["strategy_views"][0]["case_score"] == strategy[0]["case_score"]
 
 
 def test_pm_merge_keeps_all_strategy_views_for_one_ticker():
@@ -457,8 +463,8 @@ def test_pm_merge_keeps_all_strategy_views_for_one_ticker():
 
     merged = portfolio_manager._merge_strategy_rows([], rows)
 
-    assert len(merged) == 1
-    assert {v["screener_id"] for v in merged[0]["strategy_views"]} == {
+    assert len(portfolio_manager.evaluate_rows(merged)) == 1
+    assert {v["screener_id"] for lane in merged for v in lane["strategy_views"]} == {
         "lottery_day2_continuation", "lottery_supernova",
     }
 
@@ -503,8 +509,13 @@ def test_dedicated_lottery_scan_does_not_merge_latest_core_scan(monkeypatch):
     async def fake_halted():
         return set()
 
+    from datetime import datetime, timezone
+    now = datetime(2026, 11, 18, 15, tzinfo=timezone.utc)
+    monkeypatch.setattr(lottery, "_now", lambda: now)
+
     async def fake_finviz():
-        return [{"ticker": "LTRY", "price": 4, "change_pct": 18, "volume": 2_500_000, "relative_volume": 7}]
+        return [{"discovery_provider_at": now.isoformat(), "discovery_fetched_at": now.isoformat(),
+                 "discovery_session": "2026-11-18:REGULAR", "ticker": "LTRY", "price": 4, "change_pct": 18, "volume": 2_500_000, "relative_volume": 7}]
 
     async def fake_latest_scan_rows():
         raise AssertionError("dedicated lottery scanner must not read latest core scan rows")
@@ -516,6 +527,9 @@ def test_dedicated_lottery_scan_does_not_merge_latest_core_scan(monkeypatch):
         return {"status": "green"}
 
     class Collection:
+        async def find_one(self, *args):
+            return None
+
         async def insert_one(self, doc):
             return None
 
@@ -620,6 +634,8 @@ def test_strategy_run_uses_attached_lottery_result(monkeypatch):
 def test_independent_options_rows_do_not_use_core_scan(monkeypatch):
     async def fake_batch_live_price_meta(tickers, concurrency=8, max_age_seconds=None):
         return {t: {"price": 10.0, "age_seconds": 1, "source": "test_live"} for t in tickers}
+
+    monkeypatch.setattr(strategy_screeners, "fresh", lambda row: True)
 
     async def fake_high_short(min_pct=10.0, limit=35):
         return [{"ticker": "OPTA", "short_float_pct": 22, "source": "FINVIZ_HIGH_SHORT"}]

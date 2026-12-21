@@ -1398,13 +1398,13 @@ async def v32_sentiment(ticker: str):
 @api.get("/v32/macro")
 async def v32_macro(days_ahead: int = 14):
     from services import macro_pulse
-    events = await macro_pulse.upcoming_events(days_ahead=days_ahead)
-    source = await macro_pulse.source_status()
+    events, source = await macro_pulse.calendar_read(days_ahead)
     return {
-        "events": events,
-        "next_event": next((e for e in events if e.get("hours_until", -1) >= 0), None),
+        "events": events if source["fresh"] else [],
+        "last_good_events": [] if source["fresh"] else events,
+        "next_event": next((e for e in events if source["fresh"] and e.get("hours_until") is not None), None),
         "imminent_warnings": [
-            e for e in events if e.get("is_imminent") and e.get("warns_sectors")
+            e for e in events if source["fresh"] and e.get("is_imminent") and e.get("warns_sectors")
         ],
         "source": source,
         "macro_source": source.get("source"),
@@ -1623,6 +1623,14 @@ async def scan_funnel_today():
         "latest_pm_at": pm_history[-1].get("generated_at") if pm_history else None,
         "history_rows": {"core": len(scans), "strategy": len(strategy_history), "pm": len(pm_history)},
     }
+
+
+@api.get("/scan/early_finding")
+async def scan_early_finding():
+    from services import early_finding, postgres_store
+    if not postgres_store.schema_ready():
+        raise HTTPException(status_code=503, detail="Scan storage unavailable")
+    return await early_finding.read(get_db())
 
 
 @api.get("/scan/candidate_ledger")

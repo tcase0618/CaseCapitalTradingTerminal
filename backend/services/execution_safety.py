@@ -73,11 +73,14 @@ async def claim_execution_intent(
     if scope.startswith("public_equity"):
         unresolved = await db.execution_intents.find_one({
             "scope": {"$in": ["public_equity", "public_equity_exit", "public_equity_rebalance_exit"]},
-            "symbol": str(symbol or "").upper(), "status": "placement_unknown",
+            "symbol": str(symbol or "").upper(), "status": {"$in": ["placement_unknown", "exit_outcome_unknown"]},
         }, {"_id": 0, "client_order_id": 1})
         if unresolved:
             return {"ok": False, "reason": "public_placement_requires_reconciliation"}
     now = _now()
+    # Monitored Public exits share an immutable claim across manual and
+    # automatic workers. Expiry cannot establish whether a sell was placed.
+    durable = scope == "public_equity_exit" and (metadata or {}).get("monitored_exit") is True
     doc = stamped({
         "_id": f"intent:{client_order_id}",
         "scope": scope,
@@ -86,7 +89,7 @@ async def claim_execution_intent(
         "side": str(side or "").lower(),
         "status": "claimed",
         "claimed_at": now.isoformat(),
-        "expires_at": now + timedelta(seconds=ttl_seconds),
+        **({} if durable else {"expires_at": now + timedelta(seconds=ttl_seconds)}),
         "metadata": metadata or {},
     })
     try:
@@ -95,7 +98,7 @@ async def claim_execution_intent(
             existing = await db.execution_intents.find_one({"_id": doc["_id"]}, {"_id": 0})
             if (
                 existing
-                and _expired(existing.get("expires_at"), now=now)
+                and not durable and _expired(existing.get("expires_at"), now=now)
                 and existing.get("status") in {"claimed", "broker_rejected", "broker_response_invalid", "expired"}
             ):
                 await db.execution_intents.update_one(
@@ -117,7 +120,7 @@ async def claim_execution_intent(
         existing = await db.execution_intents.find_one({"_id": doc["_id"]}, {"_id": 0})
         if (
             existing
-            and _expired(existing.get("expires_at"), now=now)
+            and not durable and _expired(existing.get("expires_at"), now=now)
             and existing.get("status") in {"claimed", "broker_rejected", "broker_response_invalid", "expired"}
         ):
             await db.execution_intents.update_one(

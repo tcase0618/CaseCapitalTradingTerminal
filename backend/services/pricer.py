@@ -35,7 +35,8 @@ logger = logging.getLogger(__name__)
 MASSIVE_KEY = os.environ.get("MASSIVE_API_KEY", "").strip()
 MASSIVE_BASE = "https://api.polygon.io"
 
-FINNHUB_KEY = os.environ.get("FINNHUB_API_KEY", "").strip()
+FINNHUB_KEY = (os.environ.get("FINNHUB_API_KEY", "").strip()
+               if os.getenv("FINNHUB_PRICE_FALLBACK", "true").lower() not in {"false", "off", "0"} else "")
 FINNHUB_BASE = "https://finnhub.io/api/v1"
 FINNHUB_RATE_PER_MIN = 60  # free tier hard limit
 

@@ -715,6 +715,11 @@ async def init_pool() -> bool:
         return False
 
 
+def schema_ready() -> bool:
+    """Check startup state without initializing the pool or running DDL."""
+    return _schema_ready and _pool is not None
+
+
 async def init_schema() -> bool:
     global _schema_ready, _last_error
     if _schema_ready:

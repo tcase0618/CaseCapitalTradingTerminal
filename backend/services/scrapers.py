@@ -9,7 +9,8 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
-from .finviz_discovery import fetch_page, grid_rows
+from .finviz_discovery import ScreenRows, fresh, fetch_page, grid_rows
+from .provider_review import shared_read
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +135,7 @@ async def fetch_finviz_high_short_interest(min_pct: float = 10.0, limit: int = 3
         "https://finviz.com/screener.ashx?"
         "v=131&f=sh_short_o10,sh_avgvol_o100&o=-shortinterestshare"
     )
-    out: list[dict[str, Any]] = []
+    out = ScreenRows(base)
     seen: set[str] = set()
     membership_bound = {"operator": ">", "value": 10.0, "source_filter": "sh_short_o10"}
     try:
@@ -142,6 +143,7 @@ async def fetch_finviz_high_short_interest(min_pct: float = 10.0, limit: int = 3
         refresh = int(datetime.now(timezone.utc).timestamp() * 1000)
         async with httpx.AsyncClient(headers=headers, timeout=TIMEOUT, follow_redirects=True) as client:
             for page_start in range(1, limit + 1, 20):
+                out.receipt["attempted"] += 1
                 url = f"{base}&r={page_start}&cc_refresh={refresh}"
                 # 1 retry on transient failure
                 resp_text = None
@@ -157,6 +159,9 @@ async def fetch_finviz_high_short_interest(min_pct: float = 10.0, limit: int = 3
                 if not resp_text:
                     break
                 soup = _soup(resp_text)
+                meta = out.observe(r, soup, page_start)
+                if out.receipt["exhausted"]:
+                    break
                 added = 0
                 for row in grid_rows(soup, 'FINVIZ_HIGH_SHORT'):
                     t = row['ticker']
@@ -167,7 +172,7 @@ async def fetch_finviz_high_short_interest(min_pct: float = 10.0, limit: int = 3
                     if (short_pct is None and min_pct > 10.0) or (short_pct is not None and short_pct < min_pct):
                         continue
                     row['short_float_membership_bound'] = dict(membership_bound)
-                    out.append(row)
+                    out.append({**row, **meta})
                     added += 1
                     if len(out) >= limit:
                         return out
@@ -216,6 +221,7 @@ async def fetch_finviz_high_short_interest(min_pct: float = 10.0, limit: int = 3
                         else None
                     )
                     out.append({
+                        **meta,
                         "ticker": t,
                         "company": cells[2] if len(cells) > 2 else t,
                         "sector": cells[3] if len(cells) > 3 else "-",
@@ -240,6 +246,7 @@ async def fetch_finviz_high_short_interest(min_pct: float = 10.0, limit: int = 3
 
 
 # ---------- Yahoo Finance: upcoming earnings ----------
+@shared_read
 async def fetch_finviz_upcoming_earnings(days: str = "nextweek", limit: int = 300) -> list[dict[str, Any]]:
     """Use Finviz earnings filter (earningsdate_nextweek/nextdays5/...).
     Complements Yahoo for breadth."""
@@ -247,12 +254,13 @@ async def fetch_finviz_upcoming_earnings(days: str = "nextweek", limit: int = 30
         "https://finviz.com/screener.ashx?"
         f"v=152&f=earningsdate_{days}&o=earningsdate&c=0,1,68"
     )
-    out: list[dict[str, Any]] = []
+    out = ScreenRows(base)
     seen: set[str] = set()
     try:
         headers = {**HEADERS, "Cache-Control": "no-cache, no-store", "Pragma": "no-cache"}
         async with httpx.AsyncClient(headers=headers, timeout=TIMEOUT, follow_redirects=True) as client:
             for page_start in range(1, limit + 1, 20):
+                out.receipt["attempted"] += 1
                 url = f"{base}&r={page_start}&cc_refresh={int(datetime.now(timezone.utc).timestamp() * 1000)}"
                 try:
                     r = await fetch_page(client, url)
@@ -261,13 +269,16 @@ async def fetch_finviz_upcoming_earnings(days: str = "nextweek", limit: int = 30
                 except Exception:
                     break
                 soup = _soup(r.text)
+                meta = out.observe(r, soup, page_start)
+                if out.receipt["exhausted"]:
+                    break
                 added = 0
                 for a in soup.find_all("a", href=True):
                     t = _finviz_anchor_ticker(a)
                     if not t or t in seen:
                         continue
                     seen.add(t)
-                    out.append({"ticker": t, "earnings_date": days, "source": "FINVIZ_EARNINGS"})
+                    out.append({**meta, "ticker": t, "earnings_date": days, "source": "FINVIZ_EARNINGS"})
                     added += 1
                     if len(out) >= limit:
                         return out
@@ -279,6 +290,7 @@ async def fetch_finviz_upcoming_earnings(days: str = "nextweek", limit: int = 30
     return out
 
 
+@shared_read
 async def fetch_yahoo_upcoming_earnings(days_ahead: int = 14, limit: int = 500) -> list[dict[str, Any]]:
     """Scrape Yahoo earnings calendar across `days_ahead` days. Paginates each
     day with offset/size params."""
@@ -431,7 +443,7 @@ async def collect_all_signals() -> dict[str, Any]:
         a = await fetch_finviz_high_short_interest()
         b = await fetch_finviz_upcoming_earnings(days="nextweek")
         c = await fetch_finviz_upcoming_earnings(days="thismonth")
-        return a, b, c
+        return tuple([r for r in rows if fresh(r)] for rows in (a, b, c))
 
     insiders, yh_earn, fv = await asyncio.gather(
         fetch_openinsider_cluster_buys(),

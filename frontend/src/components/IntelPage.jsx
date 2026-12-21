@@ -1,3 +1,4 @@
+import { useCalendarClock, macroView, MacroCoverage, timed } from "./CalendarEvidence";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import axios from "axios";
@@ -153,6 +154,7 @@ function sourceLabel(source) {
 }
 
 export default function IntelPage() {
+  useCalendarClock();
   const [payloads, setPayloads] = useState(null);
   const [loading, setLoading] = useState(true);
   const [lane, setLane] = useState("all");
@@ -374,7 +376,8 @@ export default function IntelPage() {
 
   const top = intel[0] || null;
   const fusionLoaded = [[payloads?.scan, "results"], [payloads?.pm, "recommendations"], [payloads?.tradeFloor, "db_positions"], [payloads?.conviction, "top3"], [payloads?.darkHorse, "alerts"], [payloads?.xFactor, "alerts"], [payloads?.discoveries, "discoveries"], [payloads?.sec, "filings"], [payloads?.contracts, "contracts"]].some(([payload, key]) => feedCount(payload, key) != null);
-  const macroEvents = asArray(payloads?.macro, "events");
+  const macro=macroView(payloads?.macro,failedFeeds.includes("macro"));
+  const macroEvents=macro.events;
   const imminent = asArray(payloads?.macro, "imminent_warnings");
   const pmSummary = payloads?.pm?.summary || {};
   const scanFinished = payloads?.scan?.finished_at || payloads?.scan?.created_at;
@@ -469,7 +472,7 @@ export default function IntelPage() {
         <Stat label="TRADE FLOOR" value={feedCount(payloads?.tradeFloor, "db_positions") ?? "-"} sub="ACTIVE POSITIONS" color="#a78bfa" />
         <Stat label="CATALYSTS" value={fusionLoaded ? catalystTape.length : "-"} sub="SEC / CONTRACT / TAPE" color="#fb923c" />
         <Stat label="DARK POOL" value={darkPoolSummary.prints ?? "-"} sub="FINRA PROXY PRINTS" color={darkPoolSummary.prints ? "#f59e0b" : muted} />
-        <Stat label="MACRO WARNINGS" value={feedCount(payloads?.macro, "imminent_warnings") ?? "-"} sub="<48H" color={imminent.length ? "#f87171" : muted} />
+        <Stat label="MACRO WARNINGS" value={macro.warnings?feedCount(payloads?.macro, "imminent_warnings") ?? "-":"—"} sub="<48H" color={imminent.length ? "#f87171" : muted} />
       </div>
 
       <section style={commandDeck}>
@@ -513,7 +516,7 @@ export default function IntelPage() {
           <BriefLine label="PM MODE" value={pmSummary.mode || payloads?.pm?.mode || "-"} color={accent2} />
           <BriefLine label="EQUITY BASIS" value={money(pmSummary.equity_basis)} color={accent} />
           <BriefLine label="LATEST SCAN" value={shortDate(scanFinished)} />
-          <BriefLine label="NEXT MACRO" value={macroEvents[0]?.tag || (feedCount(payloads?.macro, "events") == null ? "unavailable" : "none")} color={macroEvents[0]?.is_imminent ? "#fb923c" : labelLight} />
+          <BriefLine label="NEXT MACRO" value={macro.next?.tag || "Unknown"} color={macro.next?.is_imminent ? "#fb923c" : labelLight} />
         </div>
       </section>
 
@@ -790,10 +793,10 @@ export default function IntelPage() {
             <BriefLine label="CLAUDE CALLS" value={num(payloads?.scan?.claude_calls_made)} color={payloads?.scan?.claude_calls_made ? "#fb923c" : muted} />
             <BriefLine label="PM RISK" value={money(pmSummary.planned_risk)} color="#f87171" />
             <div style={{ borderTop: hairline, paddingTop: 10 }}>
-              <div style={eyebrow}>UPCOMING MACRO</div>
+              <div style={eyebrow}>UPCOMING MACRO</div><MacroCoverage data={payloads?.macro} failed={failedFeeds.includes("macro")}/>
               {macroEvents.slice(0, 5).map(event => (
                 <div key={`${event.tag}-${event.date}`} style={{ display: "flex", gap: 10, padding: "8px 0", borderBottom: hairline }}>
-                  <span style={{ color: event.is_imminent ? "#fb923c" : accent, minWidth: 54 }}>{event.days_until}D</span>
+                  <span style={{ color: event.is_imminent ? "#fb923c" : accent, minWidth: 54 }}>{timed(event)&&Number.isFinite(event.days_until)?event.days_until+"D":"TBA"}</span>
                   <span style={{ color: labelLight, flex: 1 }}>{event.tag} - {event.name}</span>
                 </div>
               ))}
