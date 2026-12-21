@@ -54,6 +54,13 @@ class PublicAPIError(RuntimeError):
     """Transport, authentication, or schema error from Public."""
 
 
+class PublicHTTPError(PublicAPIError):
+    def __init__(self, response: httpx.Response):
+        super().__init__(f"Public API HTTP {response.status_code}: {response.text[:240]}")
+        self.status_code = response.status_code
+        self.transport_ambiguous = _retryable_read_response(response)
+
+
 class PublicTradingBlocked(PermissionError):
     """Raised before a Public order mutation can be sent."""
 
@@ -406,7 +413,10 @@ class PublicAPIClient:
                     await _apply_transient_read_backoff(attempt)
                     continue
                 raise PublicAPIError(f"Public API transport failure: {exc.__class__.__name__}") from exc
-            if dispatch_check and response.status_code in {400, 401, 403, 422, 429}:
+            if dispatch_check and _retryable_read_response(response):
+                # Wrapped upstream 400/5xx/429 may be an ambiguous placement.
+                raise PublicHTTPError(response)
+            if dispatch_check and response.status_code in {400, 401, 403, 422}:
                 if "not allowed on lit exchanges" in response.text.lower() or '"code":145' in response.text.replace(" ", ""):
                     raise PublicRejected("Public stop not allowed on lit exchanges")
                 raise PublicRejected(f"Public order rejected HTTP {response.status_code}")
@@ -426,7 +436,7 @@ class PublicAPIClient:
     @staticmethod
     def _decode(response: httpx.Response) -> dict[str, Any]:
         if response.status_code >= 400:
-            raise PublicAPIError(f"Public API HTTP {response.status_code}: {response.text[:240]}")
+            raise PublicHTTPError(response)
         # Public's successful DELETE responses may be intentionally empty.
         # Treat any successful empty body as an acknowledgement so callers can
         # confirm the resulting order state instead of failing JSON parsing.
@@ -790,7 +800,7 @@ class PublicAPIClient:
             mutation=True,
         )
 
-    async def _validated_placement(self, payload, account_id, quote_time):
+    async def _validated_placement(self, payload, account_id, quote_time, before_place=None):
         if self.cfg.research_only or not self.cfg.live_equity_enabled:
             raise PublicTradingBlocked("Public equity order blocked by configuration")
         account = self._account(account_id)
@@ -839,6 +849,11 @@ class PublicAPIClient:
             if "not allowed on lit exchanges" in str(exc).lower() or '"code":145' in str(exc).replace(" ", ""):
                 raise PublicTradingBlocked("Public stop not allowed on lit exchanges") from exc
             raise PublicTradingBlocked("Public instrument or account validation failed") from exc
+        if before_place is not None:
+            try:
+                await before_place(payload, account)
+            except Exception as exc:
+                raise PublicTradingBlocked("Public emergency exit dispatch receipt not durable") from exc
         placed = await self._request(
             "POST", f"/userapigateway/trading/{account}/order", payload=payload, mutation=True,
             dispatch_check=lambda: _check_dispatch(payload, quote_time),
@@ -873,6 +888,7 @@ class PublicAPIClient:
         take_profit: float | None = None,
         stop_loss: float | None = None,
         stop_loss_limit: float | None = None,
+        before_place: Any = None,
     ) -> dict[str, Any]:
         """Preflight, then submit one Public equity order.
 
@@ -899,7 +915,7 @@ class PublicAPIClient:
             )
         except PublicAPIError as exc:
             raise PublicTradingBlocked(str(exc)) from exc
-        return await self._validated_placement(payload, account_id, quote_time)
+        return await self._validated_placement(payload, account_id, quote_time, before_place=before_place)
 
     async def get_order(self, order_id: str, account_id: str | None = None) -> dict[str, Any]:
         account = self._account(account_id)

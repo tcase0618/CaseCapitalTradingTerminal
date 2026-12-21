@@ -1886,6 +1886,29 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
     return {"skipped": False, "executed": executed, "rejected": rejected, "rejection_reason_counts": dict(Counter(item.get("reason", "unknown") for item in rejected))}
 
 
+async def _finish_emergency_reconciliation(db, row):
+    """Finish a previously persisted exact-order terminal receipt idempotently."""
+    receipt = row.get("emergency_exit_reconcile_pending")
+    if not isinstance(receipt, dict):
+        return
+    key, order_id = receipt.get("key"), receipt.get("order_id")
+    if (not key or not order_id or key != row.get("emergency_exit_recovery_key")
+            or order_id not in {row.get("emergency_exit_order_id"), row.get("emergency_exit_previous_order_id")}
+            or receipt.get("status") not in {"FILLED", "CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}):
+        raise RuntimeError("Emergency reconciliation receipt mismatch")
+    await execution_safety.mark_execution_intent(
+        key, "exit_reconciled", {"order_id": order_id, "status": receipt.get("status")}
+    )
+    result = await db.tf_trades.update_one(
+        {"client_order_id": row.get("client_order_id"), "broker_base": BROKER_BASE,
+         "emergency_exit_recovery_key": key, "emergency_exit_reconcile_pending.order_id": order_id},
+        {"$set": {"emergency_exit_reconcile_pending": None, "emergency_exit_recovery_key": None,
+                  "emergency_exit_replay_payload": None, "emergency_exit_recovery": False}},
+    )
+    if getattr(result, "matched_count", 0) != 1:
+        raise RuntimeError("Emergency reconciliation receipt changed")
+
+
 async def reconcile() -> dict[str, Any]:
     if not enabled():
         return {"skipped": True, "reason": "public_live_equity_disabled"}
@@ -1899,6 +1922,16 @@ async def reconcile() -> dict[str, Any]:
         pending = await db.tf_trades.find({"broker_base": BROKER_BASE, "status": "OPEN", "public_order_id": {"$exists": True}}, {"_id": 0}).to_list(500)
         order_updates = 0
         poll_errors = 0
+        pending_receipts = await db.tf_trades.find(
+            {"broker_base": BROKER_BASE, "emergency_exit_reconcile_pending": {"$exists": True, "$ne": None}},
+            {"_id": 0},
+        ).to_list(500)
+        for row in pending_receipts:
+            if row.get("emergency_exit_reconcile_pending"):
+                try:
+                    await _finish_emergency_reconciliation(db, row)
+                except Exception:
+                    poll_errors += 1
         for trade in pending:
             ticker = _symbol(trade)
             # An entry fill is not remaining inventory after an exit. Avoid
@@ -2067,7 +2100,8 @@ async def reconcile() -> dict[str, Any]:
             emergency_status = str(emergency.get("status") or emergency.get("orderStatus") or "").upper()
             raw_qty = emergency.get("filledQuantity", emergency.get("filled_quantity"))
             cumulative_qty = _num(raw_qty, -1)
-            if trade.get("emergency_exit_recovery"):
+            recovery_key = trade.get("emergency_exit_recovery_key")
+            if trade.get("emergency_exit_recovery") or recovery_key:
                 # A missing order, a lookup error, or a terminal label without
                 # cumulative fill evidence cannot release an uncertain sell.
                 if (str(emergency.get("orderId") or emergency.get("id")) != emergency_id
@@ -2085,6 +2119,8 @@ async def reconcile() -> dict[str, Any]:
                     continue
             update = {"emergency_exit_status": emergency_status, "last_order_status": emergency_status}
             terminal = emergency_status in {"CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}
+            terminal_exit = terminal or emergency_status == "FILLED"
+            lottery_fill = None
             if (terminal or emergency_status in {"FILLED", "PARTIALLY_FILLED"}) and cumulative_qty > 0:
                 exit_reason = str(trade.get("emergency_exit_reason") or "public_emergency_limit_exit")
                 average_price = _num(emergency.get("averagePrice") or emergency.get("average_price"))
@@ -2123,21 +2159,21 @@ async def reconcile() -> dict[str, Any]:
                     update["qty_remaining"] = round(remaining, 8)
                     if emergency_status == "FILLED" and trade.get("emergency_exit_shape_note"):
                         update["emergency_exit_triggered_at"] = trade.get("emergency_exit_triggered_at") or datetime.now(timezone.utc).isoformat()
-                try:
-                    from . import lottery
-                    if exit_qty > 0:
-                        await lottery.close_filled_lottery_entry(
-                            broker="public",
-                            entry_order_id=str(trade.get("public_order_id") or ""),
-                            exit_price=progress["price"],
-                            exit_quantity=exit_qty,
-                            reason=f"{exit_reason}_filled",
-                        )
-                except Exception:
-                    logger.exception("Lottery exit ledger failed for Public emergency order %s", emergency_id)
-            recovered = bool(trade.get("emergency_exit_recovery"))
-            if recovered and (terminal or emergency_status == "FILLED"):
-                update.update({"emergency_exit_recovery": False, "emergency_exit_recovery_key": None})
+                if exit_qty > 0:
+                    lottery_fill = (progress["price"], exit_qty, f"{exit_reason}_filled")
+            if recovery_key and terminal_exit:
+                # Confirm remaining quantity in the account snapshot before
+                # releasing the uncertain order key.
+                expected_remaining = _num(update.get("qty_remaining", _qty(trade)))
+                live_remaining = _qty(next((p for p in _positions(portfolio_snapshot) if _symbol(p) == _symbol(trade)), {}))
+                if (not isinstance(portfolio_snapshot.get("positions"), list)
+                        or not isinstance(portfolio_snapshot.get("orders"), list)
+                        or (trade.get("emergency_exit_replay_account") and
+                            _exit_account_fingerprint(str(portfolio_snapshot.get("accountId") or "")) != trade["emergency_exit_replay_account"])
+                        or not math.isclose(expected_remaining, live_remaining, rel_tol=0, abs_tol=1e-8)
+                        or any(not isinstance(o, dict) or not _symbol(o) or _symbol(o) == _symbol(trade) for o in portfolio_snapshot["orders"])):
+                    poll_errors += 1
+                    continue
             if emergency_status in {"REJECTED", "FAILED", "UNKNOWN"}:
                 # Preserve the ID for operator reconciliation. Do not issue
                 # another sell with a new UUID on the next monitor pass.
@@ -2149,15 +2185,29 @@ async def reconcile() -> dict[str, Any]:
                                "emergency_exit_order_id": None,
                                "emergency_exit_filled_qty": 0.0,
                                "emergency_exit_fill_price": 0.0})
-            await db.tf_trades.update_one(
-                {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
-                {"$set": update},
-            )
-            if trade.get("emergency_exit_recovery") and (terminal or emergency_status == "FILLED"):
-                await execution_safety.mark_execution_intent(
-                    trade.get("emergency_exit_recovery_key"), "exit_reconciled",
-                    {"order_id": emergency_id, "status": emergency_status, "filled_qty": cumulative_qty},
-                )
+            query = {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE}
+            if recovery_key:
+                query.update(emergency_exit_order_id=emergency_id,
+                             emergency_exit_filled_qty=trade.get("emergency_exit_filled_qty"))
+                if terminal_exit:
+                    update["emergency_exit_reconcile_pending"] = {"key": recovery_key, "order_id": emergency_id, "status": emergency_status}
+            persisted = await db.tf_trades.update_one(query, {"$set": update})
+            if recovery_key and getattr(persisted, "matched_count", 0) != 1:
+                poll_errors += 1
+                continue
+            if recovery_key and terminal_exit:
+                try:
+                    await _finish_emergency_reconciliation(db, {**trade, **update})
+                except Exception:
+                    poll_errors += 1
+            if lottery_fill:
+                try:
+                    from . import lottery
+                    fill_price, fill_qty, reason = lottery_fill
+                    await lottery.close_filled_lottery_entry(broker="public", entry_order_id=str(trade.get("public_order_id") or ""),
+                        exit_price=fill_price, exit_quantity=fill_qty, reason=reason)
+                except Exception:
+                    logger.exception("Lottery exit ledger failed for Public emergency order %s", emergency_id)
             order_updates += 1
         protective_trades = await db.tf_trades.find(
             {"broker_base": BROKER_BASE, "status": "OPEN", "protective_order_id": {"$exists": True, "$ne": None}},
@@ -2470,6 +2520,148 @@ async def process_public_phase_exits() -> dict[str, Any]:
     }
 
 
+def _exit_account_fingerprint(account: str) -> str:
+    import hashlib
+    return hashlib.sha256(("public-exit-account:" + account).encode()).hexdigest()
+
+
+async def _persist_exit_dispatch(db, trade, key, payload, account):
+    """Save the exact Public UUID/body before dispatch; never reconstruct it later."""
+    expected = _public_order_uuid(key)
+    if payload.get("orderId") != expected:
+        raise RuntimeError("Public recovery payload identity mismatch")
+    result = await db.tf_trades.update_one(
+        {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE,
+         "status": "OPEN", "emergency_exit_order_id": None},
+        {"$set": {
+            "emergency_exit_order_id": expected,
+            "emergency_exit_status": "OUTCOME_UNKNOWN",
+            "emergency_exit_recovery": True,
+            "emergency_exit_recovery_key": key,
+            "emergency_exit_order_qty": float(payload["quantity"]),
+            "emergency_exit_replay_payload": copy.deepcopy(payload),
+            "emergency_exit_replay_account": _exit_account_fingerprint(account),
+            "emergency_exit_dispatch_at": datetime.now(timezone.utc).isoformat(),
+            "emergency_exit_replay_attempted_at": None,
+        }},
+    )
+    if getattr(result, "matched_count", 0) != 1:
+        raise RuntimeError("Public emergency exit dispatch receipt not durable")
+    # If the process is killed between durable receipt and broker dispatch,
+    # this key remains locked, and only an identical UUID/body can recover.
+    await execution_safety.mark_execution_intent(
+        key, "exit_outcome_unknown", {"expected_order_id": expected, "phase": "dispatch_recorded"}
+    )
+
+
+async def _recover_unknown_exit(client, db, trade, quote):
+    """One bounded same-ID replay, never a fresh UUID based on absence alone.
+
+    An uncertain response is not a rejection. Public documents idempotence
+    for the identical body/UUID/account. Legacy unknowns without the original
+    request, stale quotes, mismatched quantity or ambiguous evidence remain
+    blocked, visibly requiring operator reconciliation.
+    """
+    expected = str(trade.get("emergency_exit_order_id") or "")
+    key = trade.get("emergency_exit_recovery_key")
+    payload = trade.get("emergency_exit_replay_payload")
+    ticker = _symbol(trade)
+    if not key or not isinstance(payload, dict) or trade.get("emergency_exit_replay_attempted_at"):
+        return "public_exit_reconciliation_required"
+    try:
+        at = datetime.fromisoformat(str(trade.get("emergency_exit_dispatch_at")).replace("Z", "+00:00"))
+        if at.tzinfo is None:
+            raise ValueError("naive timestamp")
+        age = (datetime.now(timezone.utc) - at).total_seconds()
+        account = client._account()
+        quantity = float(payload.get("quantity"))
+        price = float(payload.get("limitPrice"))
+        canonical = client._equity_order_payload(
+            symbol=ticker, side="SELL", quantity=quantity, limit_price=price,
+            session=str(payload.get("equityMarketSession")), order_id=key,
+        )
+    except (AttributeError, TypeError, ValueError, public_api.PublicAPIError):
+        return "public_exit_recovery_payload_unverified"
+    if (
+        not 10 <= age <= 120
+        or expected != _public_order_uuid(key)
+        or payload != canonical
+        or _exit_account_fingerprint(account) != trade.get("emergency_exit_replay_account")
+        or payload.get("equityMarketSession") != _public_session_now()
+        or not math.isclose(quantity, _qty(trade), rel_tol=0, abs_tol=1e-8)
+        or not quote or quote.get("price_basis") != "PUBLIC_FRESH_BID"
+        or _num(quote.get("bid")) < price
+        or not safety.quote_is_fresh({"ts": quote.get("quote_time")})[0]
+    ):
+        return "public_exit_recovery_not_safe_to_replay"
+    # Direct lookup and both read-side feeds must have usable evidence.
+    # 404 by itself is not proof an asynchronously accepted order is absent.
+    try:
+        await client.get_order(expected, account_id=account)
+        return "public_exit_broker_order_found"
+    except public_api.PublicHTTPError as exc:
+        if exc.status_code != 404:
+            return "public_exit_order_lookup_unverified"
+    except Exception:
+        return "public_exit_order_lookup_unverified"
+    try:
+        snapshot = await client.portfolio(account_id=account)
+        if snapshot.get("accountId") != account or not isinstance(snapshot.get("positions"), list) or not isinstance(snapshot.get("orders"), list):
+            return "public_exit_recovery_portfolio_unverified"
+        holdings = [r for r in snapshot["positions"] if isinstance(r, dict) and _symbol(r) == ticker]
+        if (len(holdings) != 1 or (holdings[0].get("instrument") or {}).get("type") != "EQUITY"
+                or not math.isclose(_qty(holdings[0]), quantity, rel_tol=0, abs_tol=1e-8)):
+            return "public_exit_recovery_quantity_changed"
+        for row in snapshot["orders"]:
+            if not isinstance(row, dict) or not _symbol(row) or _symbol(row) == ticker:
+                return "public_exit_recovery_competing_or_unverified_order"
+        history = await client.search_orders(
+            created_after=(at - timedelta(minutes=1)).isoformat(),
+            created_before=datetime.now(timezone.utc).isoformat(),
+            symbols=[ticker], account_id=account,
+        )
+        recent = history.get("orders")
+        if not isinstance(recent, list) or len(recent) >= 500:
+            return "public_exit_recovery_history_unverified"
+        terminal = {"FILLED", "CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}
+        for row in recent:
+            if not isinstance(row, dict) or not (row.get("orderId") or row.get("id")):
+                return "public_exit_recovery_history_unverified"
+            if str(row.get("orderId") or row.get("id")) == expected:
+                return "public_exit_broker_order_found"
+            if _symbol(row) != ticker or str(row.get("status") or "").upper() not in terminal:
+                return "public_exit_recovery_competing_or_unverified_order"
+        # Claim the one replay on this exact trade row. Public also deduplicates
+        # the identical original UUID, including a concurrent original response.
+        result = await db.tf_trades.update_one(
+            {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE,
+             "status": "OPEN", "emergency_exit_order_id": expected,
+             "emergency_exit_recovery_key": key, "emergency_exit_replay_attempted_at": None},
+            {"$set": {"emergency_exit_replay_attempted_at": datetime.now(timezone.utc).isoformat()}},
+        )
+        if getattr(result, "matched_count", 0) != 1:
+            return "public_exit_recovery_already_claimed"
+        if (not safety.quote_is_fresh({"ts": quote.get("quote_time")})[0]
+                or _public_session_now() != payload["equityMarketSession"]
+                or (datetime.now(timezone.utc) - at).total_seconds() > 120):
+            return "public_exit_recovery_quote_or_session_changed"
+        # Preserve T-Dot's stricter account/instrument/validated preflight
+        # and final session/quote dispatch gate. Exact body, exact UUID.
+        placed = (await client._validated_placement(payload, account, quote.get("quote_time"))).get("order") or {}
+        if str(placed.get("orderId") or placed.get("id") or "") != expected:
+            return "public_exit_recovery_response_unverified"
+        # Preserve the unknown intent until actual broker reconciliation. An
+        # asynchronous place acknowledgment is not a fill or working stop.
+        await db.tf_trades.update_one(
+            {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE,
+             "status": "OPEN", "emergency_exit_order_id": expected},
+            {"$set": {"emergency_exit_status": "REPLAY_ACK_PENDING_RECONCILIATION"}},
+        )
+        return "public_exit_identical_replay_acknowledged"
+    except Exception:
+        return "public_exit_recovery_still_unknown"
+
+
 # Follow only proven non-submissions. Each retry competes for a fresh unique
 # insert, never a read/update lease takeover. Preserve the original first key.
 _EXIT_BACKOFF = (60, 120, 240)
@@ -2490,7 +2682,7 @@ async def _claim_monitored_exit(trade, ticker, metadata):
         if claim.get("ok"):
             return client_id, attempt, None
         prior = claim.get("existing") or {}
-        if prior.get("status") != "exit_preflight_rejected":
+        if prior.get("status") not in {"exit_preflight_rejected", "exit_broker_rejected"}:
             # Includes legacy broker_rejected (also used for transport errors),
             # in-flight workers and crashes between placement and ledger write.
             return client_id, attempt, "exit_intent_unresolved_check_broker"
@@ -2503,14 +2695,15 @@ async def _claim_monitored_exit(trade, ticker, metadata):
 
 
 async def _exit_failure(db, trade, client_id, attempt, quantity, exc, *, placement_returned):
-    rejected = isinstance(exc, (public_api.PublicPreflightRejected, public_api.PublicRefreshRequired))
+    rejected = isinstance(exc, (public_api.PublicPreflightRejected, public_api.PublicRefreshRequired, public_api.PublicRejected))
     details = {"error_type": type(exc).__name__}
     if rejected and not placement_returned:
         if attempt < len(_EXIT_BACKOFF):
             retry = datetime.now(timezone.utc) + timedelta(seconds=_EXIT_BACKOFF[attempt])
             details["retry_at"] = retry.isoformat()
-        await execution_safety.mark_execution_intent(client_id, "exit_preflight_rejected", details)
-        return "exit_preflight_rejected" if attempt < len(_EXIT_BACKOFF) else "exit_retry_limit_operator_required"
+        state = "exit_broker_rejected" if isinstance(exc, public_api.PublicRejected) else "exit_preflight_rejected"
+        await execution_safety.mark_execution_intent(client_id, state, details)
+        return state if attempt < len(_EXIT_BACKOFF) else "exit_retry_limit_operator_required"
 
     if not placement_returned and isinstance(exc, (public_api.PublicTradingBlocked, public_api.PublicRejected)):
         failure = public_api.failure_state(exc)
@@ -2556,9 +2749,16 @@ async def process_protective_exits() -> dict[str, Any]:
         refreshed = await _refresh_exit_quotes(client, [_symbol(row) for row in rows], emergency=True, max_attempts=1)
         broker_positions = None
         for trade in rows:
+            if trade.get("emergency_exit_reconcile_pending"):
+                deferred.append({"ticker": _symbol(trade), "reason": "public_exit_terminal_receipt_pending", "breach_known": True})
+                continue
             if trade.get("emergency_exit_recovery"):
-                errors.append({"ticker": _symbol(trade), "reason": "exit_reconciliation_required",
-                               "order_id": trade.get("emergency_exit_order_id")})
+                quote = ((refreshed.get("resolved") or {}).get(_symbol(trade)) or {}).get("execution_quote")
+                if trade.get("emergency_exit_status") in {"OUTCOME_UNKNOWN", "REPLAY_ACK_PENDING_RECONCILIATION"}:
+                    reason = await _recover_unknown_exit(client, db, trade, quote)
+                else:
+                    reason = "exit_reconciliation_required"
+                errors.append({"ticker": _symbol(trade), "reason": reason, "order_id": trade.get("emergency_exit_order_id")})
                 continue
             if trade.get("public_phase_order_id") or trade.get("emergency_exit_order_id"):
                 if trade.get("emergency_exit_status") in {"REJECTED", "FAILED", "UNKNOWN"} or trade.get("emergency_exit_shape_note"):
@@ -2619,12 +2819,29 @@ async def process_protective_exits() -> dict[str, Any]:
                 errors.append({"ticker": ticker, "reason": blocked, "client_order_id": client_id})
                 continue
             placement_returned = False
+            dispatch_recorded = False
             try:
+                if attempt:
+                    try:
+                        retry_snapshot = await client.portfolio()
+                    except Exception as exc:
+                        raise public_api.PublicPreflightRejected("Public exit retry portfolio unavailable") from exc
+                    if (not isinstance(retry_snapshot.get("positions"), list)
+                            or not isinstance(retry_snapshot.get("orders"), list)
+                            or any(not isinstance(o, dict) or not _symbol(o) or _symbol(o) == ticker for o in retry_snapshot["orders"])):
+                        raise public_api.PublicPreflightRejected("Public exit retry requires broker order evidence")
+                    matching = [p for p in retry_snapshot["positions"] if isinstance(p, dict) and _symbol(p) == ticker]
+                    if len(matching) != 1 or not math.isclose(_qty(matching[0]), broker_quantity, rel_tol=0, abs_tol=1e-8):
+                        raise public_api.PublicPreflightRejected("Public exit retry position changed")
                 # A conditional order is rejected by the current broker
                 # routing profile. Submit a plainly labelled, fresh-quote
                 # limit close instead; it can still remain unfilled, which is
                 # why the position stays reconciled until broker confirmation.
                 exit_limit = _num(exit_quote.get("limit_price"))
+                async def record_dispatch(payload, account):
+                    nonlocal dispatch_recorded
+                    await _persist_exit_dispatch(db, trade, client_id, payload, account)
+                    dispatch_recorded = True
                 result = await client.submit_equity_order(
                     symbol=ticker,
                     side="SELL",
@@ -2634,24 +2851,43 @@ async def process_protective_exits() -> dict[str, Any]:
                     time_in_force="DAY",
                     session=str(order_shape["session"]),
                     client_order_id=client_id,
+                    before_place=record_dispatch,
                 )
                 placement_returned = True
                 order = result.get("order") or {}
                 order_id = order.get("orderId") or order.get("id")
-                if not order_id:
-                    raise RuntimeError("Public protective order response missing order id")
+                if not order_id or (dispatch_recorded and str(order_id) != _public_order_uuid(client_id)):
+                    raise RuntimeError("Public protective order response missing or mismatched order id")
+                query = {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE}
+                if dispatch_recorded:
+                    query.update(status="OPEN", emergency_exit_order_id=str(order_id), emergency_exit_status="OUTCOME_UNKNOWN")
                 await db.tf_trades.update_one(
-                    {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
+                    query,
                     {"$set": {"emergency_exit_order_id": order_id, "emergency_exit_order_qty": quantity, "emergency_exit_status": "SUBMITTED", "emergency_exit_limit": exit_limit, "emergency_exit_quote": exit_quote, "emergency_exit_preflight": result.get("preflight"), "emergency_exit_session": order_shape["session"], "emergency_exit_shape_note": shape_note}},
                 )
                 if shape_note:
                     deferred.append({"ticker": ticker, "reason": shape_note, "breach_known": True, "remaining_if_filled": round(broker_quantity - quantity, 8)})
                 submitted.append({"ticker": ticker, "order_id": order_id, "stop": stop, "limit_price": exit_limit, "price_basis": exit_quote.get("price_basis"), "order_type": "EMERGENCY_LIMIT_EXIT"})
-                await execution_safety.mark_execution_intent(client_id, "submitted", {"order_id": order_id})
+                if not dispatch_recorded:
+                    await execution_safety.mark_execution_intent(client_id, "submitted", {"order_id": order_id})
             except Exception as exc:
-                failure = await _exit_failure(
-                    db, trade, client_id, attempt, quantity, exc, placement_returned=placement_returned,
-                )
+                if dispatch_recorded and not placement_returned and isinstance(exc, (public_api.PublicTradingBlocked, public_api.PublicRejected)):
+                    cleared = await db.tf_trades.update_one(
+                        {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE,
+                         "status": "OPEN", "emergency_exit_order_id": _public_order_uuid(client_id),
+                         "emergency_exit_replay_attempted_at": None, "emergency_exit_status": "OUTCOME_UNKNOWN"},
+                        {"$set": {"emergency_exit_order_id": None, "emergency_exit_recovery_key": None,
+                                  "emergency_exit_recovery": False, "emergency_exit_replay_payload": None,
+                                  "emergency_exit_status": "REJECTED"}},
+                    )
+                    if getattr(cleared, "matched_count", 0) != 1:
+                        errors.append({"ticker": ticker, "reason": "public_exit_rejection_raced_reconciliation"})
+                        continue
+                if dispatch_recorded and not isinstance(exc, (public_api.PublicTradingBlocked, public_api.PublicRejected)):
+                    failure = "exit_outcome_unknown_check_broker"
+                else:
+                    failure = await _exit_failure(db, trade, client_id, attempt, quantity, exc,
+                        placement_returned=placement_returned)
                 errors.append({"ticker": ticker, "reason": failure, "client_order_id": client_id})
     return {
         "skipped": False,

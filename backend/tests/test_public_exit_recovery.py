@@ -88,7 +88,7 @@ def rig(monkeypatch):
     monkeypatch.setattr(client, "instruments", AsyncMock(return_value={"instrument": instrument, "trading": "BUY_AND_SELL", "fractionalTrading": "BUY_AND_SELL"}))
     r.quotes = AsyncMock(side_effect=lambda _: {"quotes": [
         dict(symbol="TEST", bid=r.bid, ask=r.bid + .1, quoteTime=r.now.isoformat())]})
-    r.portfolio = AsyncMock(side_effect=lambda: {"positions": [{"symbol": "TEST", "quantity": r.qty}] if r.qty else []})
+    r.portfolio = AsyncMock(side_effect=lambda **kwargs: {"accountId": "acct", "positions": [{"instrument": {"symbol": "TEST", "type": "EQUITY"}, "quantity": r.qty}] if r.qty else [], "orders": []})
     for name, mock in [("quotes", r.quotes), ("portfolio", r.portfolio), ("get_order", r.lookup),
                        ("preflight_single_leg", r.preflight)]:
         monkeypatch.setattr(client, name, mock)
@@ -172,11 +172,13 @@ async def test_timeout_adopts_exact_order_and_accounts_only_incremental_fills(ri
     await exits.reconcile()
     await exits.process_protective_exits()
     r.report.update(status="PARTIALLY_FILLED", filledQuantity=.4, averagePrice=110)
+    r.qty = .6
     await exits.reconcile()
     await exits.reconcile()
     assert r.trade["qty_remaining"] == .6 and r.trade["realized_exit_proceeds"] == 44
     assert r.place.await_count == 1
     r.report.update(status=terminal, filledQuantity=1 if terminal == "FILLED" else .7, averagePrice=104)
+    r.qty = 0 if terminal == "FILLED" else .3
     await exits.reconcile()
     assert next(iter(r.docs.values()))["status"] == "exit_reconciled"
     if terminal == "FILLED":
