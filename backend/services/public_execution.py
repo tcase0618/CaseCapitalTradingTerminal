@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import asyncio
+import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -24,6 +25,7 @@ PUBLIC_PHASE2_CLOSE_PCT = 0.30
 PUBLIC_PHASE2_MULTIPLIER = 1.50
 PUBLIC_PHASE3_TRAIL_PCT = 0.50
 PUBLIC_DEFAULT_MAX_EQUITY_SPREAD_BPS = 300.0
+FORWARD_STOP_POLICY = "CORE_BROKER_STOP_LIMIT_V1"
 
 OUTCOME_THESIS_WIN = "THESIS_WIN"
 OUTCOME_THESIS_LOSS = "THESIS_LOSS"
@@ -1098,14 +1100,16 @@ def _public_session_now(now: datetime | None = None) -> str:
 def _entry_order_shape(amount: float, price: float, *, now: datetime | None = None) -> tuple[dict[str, float | str] | None, str | None]:
     """Build only broker-valid equity order shapes for the current session."""
     session = _public_session_now(now) if now is not None else _public_session_now()
+    if not all(math.isfinite(v) and v > 0 for v in (amount, price)):
+        return None, "public_invalid_entry_amount_or_limit"
+    quantity = min(10_000, int(Decimal(str(amount)) // Decimal(str(price))))
+    if quantity > 0:
+        return {"quantity": quantity, "session": session}, None
     if session == "CORE":
         if amount < PUBLIC_MIN_FRACTIONAL_NOTIONAL_USD:
             return None, "public_core_fractional_minimum_5_usd"
         return {"amount": amount, "session": session}, None
-    quantity = int(amount // price) if price > 0 else 0
-    if quantity < 1:
-        return None, "public_24h_requires_whole_share_within_allocation"
-    return {"quantity": float(quantity), "session": session}, None
+    return None, "public_24h_requires_whole_share_within_allocation"
 
 
 def _exit_order_shape(quantity: float, *, now: datetime | None = None) -> tuple[dict[str, float | str] | None, str | None]:
@@ -1130,7 +1134,7 @@ def _exit_order_shape(quantity: float, *, now: datetime | None = None) -> tuple[
     return {"quantity": float(whole_shares), "session": session}, reason
 
 
-def _protective_order_terms(now: datetime | None = None) -> dict[str, Any]:
+def _protective_order_terms(now: datetime | None = None, *, core_only: bool = False) -> dict[str, Any]:
     """Build a broker-valid stop order for the current Public session.
 
     Public permits extended and 24-hour equity sessions only with DAY time in
@@ -1138,7 +1142,7 @@ def _protective_order_terms(now: datetime | None = None) -> dict[str, Any]:
     24-hour session is rejected by the broker.  The monitor detects terminal
     DAY-order states and re-arms an eligible stop on later cycles.
     """
-    session = _public_session_now(now)
+    session = "CORE" if core_only else _public_session_now(now)
     if session == "CORE":
         return {
             "time_in_force": "GTD",
@@ -1146,6 +1150,87 @@ def _protective_order_terms(now: datetime | None = None) -> dict[str, Any]:
             "session": "CORE",
         }
     return {"time_in_force": "DAY", "expiration_time": None, "session": session}
+
+
+_WORKING_STOP = {"NEW", "OPEN", "WORKING", "ACCEPTED"}
+_STOP_TERMINAL = {"CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}
+
+
+def _broker_stop_quantity(held: float) -> int:
+    """Public accepts stop orders for the whole-share portion only."""
+    return min(10_000, math.floor(held)) if math.isfinite(held) and held > 0 else 0
+
+
+async def _advance_forward_stop(client, trade, order, *, now=None):
+    """Tighten a confirmed working broker order; never cancel it ourselves."""
+    if trade.get("entry_protection_policy") != FORWARD_STOP_POLICY:
+        return {}
+    now = now or datetime.now(timezone.utc)
+    pending = trade.get("protective_replace_pending") or {}
+    if pending:
+        # Keep the old identity until the broker confirms the replacement.
+        try:
+            new_order = await client.get_order(pending["request_id"])
+        except public_api.PublicAPIError:
+            return {}
+        status = str(new_order.get("status") or new_order.get("orderStatus") or "").upper()
+        if status in _STOP_TERMINAL:
+            return {"protective_replace_pending": None, "protective_replace_status": status,
+                    "protective_replace_rejected_stop": pending["stop"]}
+        if (status in _WORKING_STOP | {"FILLED", "PARTIALLY_FILLED"}
+                and _num(new_order.get("stopPrice")) == pending["stop"]
+                and abs(_num(new_order.get("quantity")) - pending["quantity"]) <= 1e-8):
+            return {"protective_order_id": pending["request_id"], "protective_replace_pending": None,
+                    "protective_order_status": status, "protective_stop_price": pending["stop"],
+                    "protective_order_qty": pending["quantity"],
+                    "protective_uncovered_qty": round(max(0, _qty(trade) - pending["quantity"]), 8),
+                    "protective_replace_status": "CONFIRMED", "protective_order_verified_at": now.isoformat()}
+        return {}
+    status = str(order.get("status") or order.get("orderStatus") or "").upper()
+    stop = max(_num(trade.get("pm_active_stop")), _num(trade.get("current_stop")))
+    stop = round(stop, 4 if stop < 1 else 2)
+    old = _num(order.get("stopPrice"))
+    expiry = order.get("expiration")
+    quantity = _num(order.get("quantity"))
+    remaining = _broker_stop_quantity(_qty(trade))
+    reference = _cached_protective_exit_quote(trade)
+    more_shares = remaining > quantity + 1e-8
+    if (_public_session_now(now) != "CORE" or status not in _WORKING_STOP
+            or str(order.get("type") or order.get("orderType") or "").upper() != "STOP_LIMIT"
+            or trade.get("emergency_exit_triggered_at") or trade.get("emergency_exit_order_id")
+            or trade.get("public_phase_order_id") or _num(order.get("filledQuantity")) > 0
+            or _num(trade.get("protective_replace_rejected_stop")) == stop
+            or old <= 0 or stop < old or (stop == old and not more_shares)
+            or not reference or stop >= reference["reference_price"]
+            or not isinstance(expiry, dict) or expiry.get("timeInForce") not in {"DAY", "GTD"}
+            or quantity <= 0 or remaining < quantity - 1e-8):
+        return {}
+
+    order_id = str(trade["protective_order_id"])
+    request_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"casecapital:protective-replace:{order_id}:{stop}:{remaining}"))
+    db = get_db()
+    selector = {"client_order_id": trade["client_order_id"], "broker_base": BROKER_BASE}
+    details = {"request_id": request_id, "stop": stop, "quantity": remaining}
+    await db.tf_trades.update_one(selector, {"$set": {"protective_replace_pending": details}})
+    try:
+        limit = stop * 0.99
+        response = await client.replace_order({
+            "orderId": order_id, "requestId": request_id, "orderType": "STOP_LIMIT",
+            "expiration": expiry, "quantity": format(Decimal(str(remaining)).normalize(), "f"),
+            "stopPrice": f"{stop:.{4 if stop < 1 else 2}f}",
+            "limitPrice": f"{limit:.{4 if limit < 1 else 2}f}",
+        })
+        returned = response.get("orderId")
+        if returned and str(returned) != order_id:
+            details["request_id"] = str(returned)
+        return {"protective_replace_pending": details, "protective_replace_status": "AWAITING_BROKER"}
+    except public_api.PublicHTTPError as exc:
+        if exc.status_code == 400:
+            return {"protective_replace_pending": None, "protective_replace_status": "BROKER_REJECTED",
+                    "protective_replace_error": str(exc)[:220], "protective_replace_rejected_stop": stop}
+        return {"protective_replace_status": "OUTCOME_UNKNOWN"}
+    except Exception:
+        return {"protective_replace_status": "OUTCOME_UNKNOWN"}
 
 
 def _public_phase_plan(entry: float, target: float, *, no_capped_tp: bool, proxy_target: bool) -> dict[str, Any]:
@@ -1392,13 +1477,23 @@ async def protection_coverage() -> dict[str, Any]:
             "pm_last_ratchet_check": 1,
             "protection_state": 1,
             "qty_remaining": 1,
+            "entry_protection_policy": 1,
+            "protective_order_verified_at": 1,
+            "protective_order_qty": 1,
         },
     ).to_list(500)
     unprotected = []
     broker_protected = 0
     monitored_protected = 0
     for row in rows:
-        if row.get("protective_order_id") and str(row.get("protective_order_status") or "").upper() == "SUBMITTED":
+        status = str(row.get("protective_order_status") or "").upper()
+        forward = row.get("entry_protection_policy") == FORWARD_STOP_POLICY
+        verified = status in _WORKING_STOP and abs(_num(row.get("protective_order_qty")) - _qty(row)) <= 1e-8
+        if row.get("protective_order_id") and (
+            (not forward and status == "SUBMITTED")
+            or (forward and verified and _public_session_now() == "CORE"
+                and safety.quote_is_fresh({"ts": row.get("protective_order_verified_at")})[0])
+        ):
             broker_protected += 1
             continue
         monitored, monitor_age = _verified_monitored_exit(row)
@@ -1450,8 +1545,26 @@ async def _submit_pm_entry(client, *, ticker, price, amount, buying_power, order
             limit_price=price, session=str(shape["session"]), client_order_id=client_id, **extra,
         )
 
+    from . import public_quote_refresh
+
+    async def verify_original_limit(session):
+        refresh = await public_quote_refresh.fetch(client, [ticker], attempts=1)
+        quote_row = next((row for row in refresh["quotes"] if _symbol(row) == ticker), {})
+        quote, _ = _execution_quote(quote_row, side="BUY")
+        fresh, _ = safety.quote_is_fresh({"ts": _execution_quote_timestamp(quote_row)})
+        if not fresh or not quote or quote["limit_price"] != price or _public_session_now() != session:
+            raise public_api.PublicAPIError(f"Public whole-share fallback requires the original fresh limit in {session}")
+
     try:
-        return await submit(order_shape), order_shape
+        spend_check = {"preflight_spend_cap": min(amount, buying_power)} if order_shape.get("quantity") else {}
+        return await submit(order_shape, **spend_check), order_shape
+    except public_api.PublicPreflightBudgetExceeded:
+        quantity = int(order_shape.get("quantity") or 0)
+        if quantity <= 1:
+            raise
+        await verify_original_limit(order_shape["session"])
+        smaller = {**order_shape, "quantity": quantity - 1, "fallback": "leave_room_for_fees"}
+        return await submit(smaller, **spend_check), smaller
     except public_api.PublicHTTPError as exc:
         if not (order_shape.get("amount") is not None and order_shape["session"] == "CORE"
                 and exc.order_phase == "preflight" and exc.status_code == 400 and str(exc.code) == "125"):
@@ -1463,14 +1576,7 @@ async def _submit_pm_entry(client, *, ticker, price, amount, buying_power, order
 
     # The amount order never reached placement. Revalidate the original
     # limit and session rather than chasing the book or carrying a stale bid.
-    from . import public_quote_refresh
-
-    refresh = await public_quote_refresh.fetch(client, [ticker], attempts=1)
-    quote_row = next((row for row in refresh["quotes"] if _symbol(row) == ticker), {})
-    quote, _ = _execution_quote(quote_row, side="BUY")
-    fresh, _ = safety.quote_is_fresh({"ts": _execution_quote_timestamp(quote_row)})
-    if not fresh or not quote or quote["limit_price"] != price or _public_session_now() != "CORE":
-        raise public_api.PublicAPIError("Public whole-share fallback requires the original fresh limit in CORE")
+    await verify_original_limit("CORE")
     replacement = {"quantity": quantity, "session": "CORE", "fallback": "amount_not_supported"}
     return await submit(replacement, preflight_spend_cap=budget), replacement
 
@@ -1714,6 +1820,8 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
                 "equity_sizing_policy": row.get("sizing_policy"),
                 "entry_session": str(order_shape["session"]),
                 "entry_order_shape": dict(order_shape),
+                "entry_protection_policy": FORWARD_STOP_POLICY,
+                "overnight_exit_policy": "TERMINAL_RATCHET_TRIGGER_24H_LIMIT",
                 "entry_trigger": "spread_watch" if watch_entry is not None else "full_scan",
                 "entry_decision": entry_decision,
                 "execution_target_mode": "RATCHET_ONLY_PROXY_TARGET" if proxy_target else "STRUCTURAL_TARGET",
@@ -1752,6 +1860,7 @@ async def reconcile() -> dict[str, Any]:
     db = get_db()
     async with public_api.PublicAPIClient(use_sdk=False) as client:
         portfolio_snapshot = await client.portfolio()
+        live_positions = {_symbol(row): row for row in _positions(portfolio_snapshot)}
         broker_orders, broker_order_reconciliation = await _broker_orders_with_search(client, portfolio_snapshot)
         # Keep polling filled entries as well as pending entries.  DAY
         # protective stops can expire outside core hours and must be re-armed
@@ -1813,9 +1922,26 @@ async def reconcile() -> dict[str, Any]:
                 stop = _num(trade.get("pm_active_stop") or trade.get("current_stop"))
                 protective_id = trade.get("protective_order_id")
                 protective_qty = _num(trade.get("protective_order_qty"))
+                forward = trade.get("entry_protection_policy") == FORWARD_STOP_POLICY
+                stop_qty = filled_qty
                 needs_protective = filled_qty > 0 and stop > 0 and (
                     not protective_id or abs(protective_qty - filled_qty) > 1e-8
                 )
+                if forward:
+                    # Don't re-create a stop after an exit has started or
+                    # request a stop in a session that only accepts limits.
+                    if trade.get("filled_at") and trade.get("realized_exit_qty"):
+                        update["qty_remaining"] = min(_qty(trade), filled_qty)
+                    confirmed_qty = min(_num(update["qty_remaining"]), _qty(live_positions.get(ticker) or {}))
+                    stop_qty = _broker_stop_quantity(confirmed_qty)
+                    stop = max(stop, _num(trade.get("current_stop")))
+                    needs_protective = (
+                        stop_qty > 0 and stop > 0 and not protective_id
+                        and not trade.get("emergency_exit_triggered_at") and not trade.get("emergency_exit_order_id")
+                        and not trade.get("public_phase_order_id") and not trade.get("protective_replace_pending")
+                    )
+                    if 0 < confirmed_qty < 1 and not protective_id:
+                        update["protective_order_status"] = "FRACTIONAL_STOP_UNSUPPORTED"
                 if filled_qty > 0 and stop > 0 and _routing_rejects_stop(trade):
                     update.update({
                         "protection_state": "MONITORED_EXIT_ONLY",
@@ -1833,7 +1959,10 @@ async def reconcile() -> dict[str, Any]:
                             await db.tf_trades.update_one({"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE}, {"$set": update})
                             order_updates += 1
                             continue
-                    stop_client_id = execution_safety.stable_client_order_id("public_protective", trade.get("client_order_id"), ticker, stop, filled_qty, prefix="public")
+                    stop_key = ("public_protective", trade.get("client_order_id"), ticker, stop, stop_qty)
+                    if forward and trade.get("protective_previous_order_id"):
+                        stop_key += (trade["protective_previous_order_id"],)
+                    stop_client_id = execution_safety.stable_client_order_id(*stop_key, prefix="public")
                     stop_claim = await execution_safety.claim_execution_intent(
                         scope="public_equity_exit",
                         client_order_id=stop_client_id,
@@ -1846,19 +1975,22 @@ async def reconcile() -> dict[str, Any]:
                             protective = await client.submit_equity_order(
                                 symbol=ticker,
                                 side="SELL",
-                                quantity=filled_qty,
+                                quantity=stop_qty,
                                 stop_price=stop,
                                 limit_price=round(stop * 0.99, 4 if stop < 1 else 2),
-                                **_protective_order_terms(),
+                                **_protective_order_terms(core_only=forward),
                                 client_order_id=stop_client_id,
                             )
                             protective_order = protective.get("order") or {}
                             protective_id = protective_order.get("orderId") or protective_order.get("id")
                             if not protective_id:
                                 raise RuntimeError("Public protective order response missing order id")
-                            update.update({"protective_order_id": protective_id, "protective_order_qty": filled_qty, "protective_order_status": "SUBMITTED", "protective_order_preflight": protective.get("preflight")})
+                            update.update({"protective_order_id": protective_id, "protective_order_qty": stop_qty, "protective_order_status": "SUBMITTED", "protective_order_preflight": protective.get("preflight")})
                             update["protective_order_type"] = "STOP_LIMIT"
                             update["protective_order_gap_risk"] = "STOP_LIMIT_MAY_NOT_FILL_BELOW_LIMIT"
+                            if forward:
+                                update["protective_order_session"] = "CORE"
+                                update["protective_uncovered_qty"] = round(max(0, confirmed_qty - stop_qty), 8)
                             await execution_safety.mark_execution_intent(stop_client_id, "submitted", {"order_id": protective_id, "broker": BROKER_BASE})
                         except Exception as exc:
                             update.update({"protective_order_status": "FAILED", "protective_order_error": str(exc)[:220]})
@@ -1972,6 +2104,15 @@ async def reconcile() -> dict[str, Any]:
         ).to_list(500)
         for trade in protective_trades:
             protective_id = trade.get("protective_order_id")
+            if trade.get("protective_replace_pending"):
+                changed = await _advance_forward_stop(client, trade, {})
+                if changed:
+                    await db.tf_trades.update_one(
+                        {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
+                        {"$set": changed},
+                    )
+                    trade = {**trade, **changed}
+                    protective_id = trade.get("protective_order_id")
             try:
                 protective = await _get_order_with_portfolio_fallback(
                     client,
@@ -1982,6 +2123,14 @@ async def reconcile() -> dict[str, Any]:
                 poll_errors += 1
                 continue
             protective_status = str(protective.get("status") or protective.get("orderStatus") or "").upper()
+            if trade.get("entry_protection_policy") == FORWARD_STOP_POLICY and protective_status in _WORKING_STOP:
+                changed = await _advance_forward_stop(client, trade, protective)
+                changed.update(protective_order_status=protective_status,
+                               protective_order_verified_at=datetime.now(timezone.utc).isoformat())
+                await db.tf_trades.update_one(
+                    {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
+                    {"$set": changed},
+                )
             if protective_status in {"FILLED", "PARTIALLY_FILLED", "CANCELLED", "CANCELED", "EXPIRED"} and _num(protective.get("filledQuantity") or protective.get("filled_quantity")) > 0:
                 cumulative_exit_qty = _num(protective.get("filledQuantity") or protective.get("filled_quantity"))
                 exit_price = _num(protective.get("averagePrice") or protective.get("average_price") or protective.get("limitPrice") or protective.get("limit_price"))
@@ -2032,6 +2181,10 @@ async def reconcile() -> dict[str, Any]:
                     })
                 else:
                     update["qty_remaining"] = remaining
+                    if trade.get("entry_protection_policy") == FORWARD_STOP_POLICY and protective_status == "FILLED":
+                        update.update(protective_order_id=None, protective_previous_order_id=protective_id,
+                                      protective_order_qty=0.0, protective_uncovered_qty=remaining,
+                                      protective_filled_qty=0.0, protective_fill_price=0.0)
                 await db.tf_trades.update_one(
                     {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
                     {"$set": update},
@@ -2054,6 +2207,7 @@ async def reconcile() -> dict[str, Any]:
                     {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
                     {"$set": {
                         "protective_order_id": None,
+                        "protective_previous_order_id": protective_id,
                         "protective_order_qty": 0.0,
                         "protective_filled_qty": 0.0,
                         "protective_fill_price": 0.0,
@@ -2066,7 +2220,7 @@ async def reconcile() -> dict[str, Any]:
         # ``portfolio_snapshot`` is the broker-truth snapshot for this entire
         # reconciliation pass. Re-fetching it here doubled account traffic and
         # made one monitor pass vulnerable to a second transient outage.
-        positions = {_symbol(row): row for row in _positions(portfolio_snapshot)}
+        positions = live_positions
         imported = await _import_unmanaged_broker_positions(positions)
         rows = await db.tf_trades.find({"broker_base": BROKER_BASE, "status": "OPEN"}, {"_id": 0}).to_list(500)
         updated = closed = 0
@@ -2324,7 +2478,7 @@ async def process_protective_exits() -> dict[str, Any]:
             if not already_triggered:
                 await db.tf_trades.update_one(
                     {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
-                    {"$set": {"emergency_exit_triggered_at": datetime.now(timezone.utc).isoformat(), "emergency_exit_trigger_stop": stop, "emergency_exit_trigger_price": current, "emergency_exit_trigger_basis": exit_quote.get("price_basis")}},
+                    {"$set": {"emergency_exit_triggered_at": datetime.now(timezone.utc).isoformat(), "emergency_exit_trigger_stop": stop, "emergency_exit_trigger_price": current, "emergency_exit_trigger_basis": exit_quote.get("price_basis"), "emergency_exit_trigger_session": _public_session_now()}},
                 )
             if broker_positions is None:
                 broker_positions = {
@@ -2335,6 +2489,47 @@ async def process_protective_exits() -> dict[str, Any]:
             order_shape, shape_note = _exit_order_shape(broker_quantity)
             if not order_shape:
                 deferred.append({"ticker": ticker, "reason": shape_note, "breach_known": True, "stop": stop, "reference_price": current})
+                continue
+            if trade.get("entry_protection_policy") == FORWARD_STOP_POLICY and trade.get("protective_order_id"):
+                # A CORE stop may still reserve shares overnight. Retire only
+                # this trade's confirmed, unfilled stop after a real breach.
+                # Submit no limit on this pass; re-read position and quote.
+                if trade.get("protective_replace_pending"):
+                    deferred.append({"ticker": ticker, "reason": "public_protective_replacement_pending"})
+                    continue
+                protective_id = str(trade["protective_order_id"])
+                try:
+                    protective = await client.get_order(protective_id)
+                    status = str(protective.get("status") or protective.get("orderStatus") or "").upper()
+                    if _num(protective.get("filledQuantity")) > 0 or status not in _WORKING_STOP:
+                        continue
+                    broker_stop = _num(protective.get("stopPrice"))
+                    if order_shape["session"] == "CORE" and broker_stop >= round(stop, 4 if stop < 1 else 2):
+                        continue
+                    if shape_note or not safety.quote_is_fresh({"ts": exit_quote.get("quote_time")})[0]:
+                        deferred.append({"ticker": ticker, "reason": "public_protective_handoff_requires_fresh_full_exit"})
+                        continue
+                    preflight_payload = client._equity_order_payload(
+                        symbol=ticker, side="SELL", quantity=_num(order_shape["quantity"]),
+                        limit_price=_num(exit_quote["limit_price"]), session=str(order_shape["session"]),
+                    )
+                    preflight = await client.preflight_single_leg({**preflight_payload, "validateOrder": True})
+                    if _num(preflight.get("orderValue") or preflight.get("estimatedProceeds")) <= 0:
+                        deferred.append({"ticker": ticker, "reason": "public_protective_handoff_preflight_unverified"})
+                        continue
+                    await client.cancel_order(protective_id)
+                    confirmed = await client.get_order(protective_id)
+                    if (str(confirmed.get("status") or confirmed.get("orderStatus") or "").upper()
+                            not in {"CANCELLED", "CANCELED"} or _num(confirmed.get("filledQuantity")) > 0):
+                        continue
+                    await db.tf_trades.update_one(
+                        {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
+                        {"$set": {"protective_order_id": None, "protective_order_qty": 0,
+                                  "protective_order_status": "CANCELLED_FOR_BREACHED_STOP_LIMIT_EXIT"}},
+                    )
+                    deferred.append({"ticker": ticker, "reason": "public_breached_stop_handoff_recheck_pending"})
+                except Exception as exc:
+                    errors.append({"ticker": ticker, "reason": f"public_protective_handoff_failed:{exc.__class__.__name__}"})
                 continue
             quantity = _num(order_shape.get("quantity"))
             trigger_stop = _num(trade.get("emergency_exit_trigger_stop")) or stop

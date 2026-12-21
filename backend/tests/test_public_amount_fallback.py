@@ -82,3 +82,74 @@ async def test_expired_watch_cannot_place_after_successful_preflight(monkeypatch
         await client.submit_equity_order(symbol="TEST", side="BUY", amount=6, limit_price=1.12,
                                          placement_deadline=datetime.now(timezone.utc) - timedelta(seconds=1))
     order.assert_not_awaited()
+
+
+@pytest.mark.parametrize("budget,price,expected", [(6, .30, 20), (6, 1.12, 5), (4, 2, 2), (2, 1, 2)])
+def test_core_prefers_max_whole_shares_within_budget(budget, price, expected):
+    core = datetime(2026, 12, 18, 15, tzinfo=timezone.utc)
+    shape, reason = public_execution._entry_order_shape(budget, price, now=core)
+    assert reason is None
+    assert shape == {"quantity": expected, "session": "CORE"}
+
+
+@pytest.mark.parametrize("held,expected", [(28.0, 28), (3.52941, 3), (1.1811, 1), (.6, 0)])
+def test_broker_stop_covers_only_whole_share_portion(held, expected):
+    assert public_execution._broker_stop_quantity(held) == expected
+
+
+@pytest.mark.asyncio
+async def test_forward_stop_replaces_only_upward_and_waits_for_broker(monkeypatch):
+    now = datetime(2026, 12, 18, 15, tzinfo=timezone.utc)
+    db = SimpleNamespace(tf_trades=SimpleNamespace(update_one=AsyncMock()))
+    monkeypatch.setattr(public_execution, "get_db", lambda: db)
+    monkeypatch.setattr(public_execution, "_cached_protective_exit_quote", lambda _: {"reference_price": 12})
+    replace = AsyncMock(side_effect=lambda payload: {"orderId": payload["requestId"]})
+    get_order = AsyncMock()
+    client = SimpleNamespace(replace_order=replace, get_order=get_order)
+    trade = {"client_order_id": "entry", "protective_order_id": "old", "qty_remaining": 2,
+             "current_stop": 11, "entry_protection_policy": public_execution.FORWARD_STOP_POLICY}
+    old = {"status": "NEW", "type": "STOP_LIMIT", "stopPrice": "10.00", "quantity": "2",
+           "expiration": {"timeInForce": "GTD", "expirationTime": "2027-01-18T20:00:00Z"}}
+    assert await public_execution._advance_forward_stop(client, {**trade, "current_stop": 9}, old, now=now) == {}
+    pending = await public_execution._advance_forward_stop(client, trade, old, now=now)
+    assert pending["protective_replace_status"] == "AWAITING_BROKER"
+    assert "protective_order_id" not in pending
+    request_id = pending["protective_replace_pending"]["request_id"]
+    get_order.return_value = {"status": "PENDING_REPLACE", "stopPrice": "11.00"}
+    assert await public_execution._advance_forward_stop(client, {**trade, **pending}, old, now=now) == {}
+    get_order.return_value = {"status": "NEW", "stopPrice": "11.00", "quantity": "2"}
+    result = await public_execution._advance_forward_stop(client, {**trade, **pending}, old, now=now)
+    assert result["protective_order_id"] == request_id
+    assert result["protective_replace_pending"] is None
+    replace.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_overnight_breach_does_not_stack_exit_on_existing_core_stop(monkeypatch, confirmed):
+    stamp = datetime.now(timezone.utc).isoformat()
+    trade = {"ticker": "TEST", "client_order_id": "entry", "protective_order_id": "core-stop",
+             "qty_remaining": 2, "current_stop": 5, "entry_protection_policy": public_execution.FORWARD_STOP_POLICY}
+    update = AsyncMock()
+    db = SimpleNamespace(tf_trades=SimpleNamespace(
+        find=lambda *_: SimpleNamespace(to_list=AsyncMock(return_value=[trade])), update_one=update))
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    client.portfolio.return_value = {"positions": [{"symbol": "TEST", "quantity": 2}]}
+    client._equity_order_payload = lambda **kw: kw
+    client.preflight_single_leg.return_value = {"orderValue": "9.60"}
+    client.get_order.side_effect = [{"status": "NEW", "stopPrice": "4.75"},
+                                    {"status": "CANCELLED" if confirmed else "PENDING_CANCEL"}]
+    monkeypatch.setattr(public_execution, "enabled", lambda: True)
+    monkeypatch.setattr(public_execution, "_public_session_now", lambda: "TWENTY_FOUR_HOURS")
+    monkeypatch.setattr(public_execution, "get_db", lambda: db)
+    monkeypatch.setattr(public_api, "PublicAPIClient", lambda **_: client)
+    monkeypatch.setattr(public_execution, "_refresh_exit_quotes", AsyncMock(return_value={"resolved": {
+        "TEST": {"execution_quote": {"bid": 4.8, "reference_price": 4.8, "limit_price": 4.8,
+                                     "quote_time": stamp, "price_basis": "PUBLIC_FRESH_BID"}},
+    }}))
+    result = await public_execution.process_protective_exits()
+    assert not result["submitted"]
+    client.cancel_order.assert_awaited_once_with("core-stop")
+    client.submit_equity_order.assert_not_awaited()
+    assert any("protective_order_id" in c.args[1]["$set"] for c in update.call_args_list) == confirmed

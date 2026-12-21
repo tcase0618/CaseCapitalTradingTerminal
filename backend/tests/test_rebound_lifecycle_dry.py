@@ -113,14 +113,19 @@ class Broker:
         if path.endswith("/history"): return httpx.Response(200, json={"transactions": self.history})
         if path.endswith("/order/search"): return httpx.Response(200, json={"orders": list(self.orders.values())})
         if path.endswith("/preflight/single-leg"):
-            if body.get("stopPrice"):
+            if body.get("stopPrice") and not getattr(self, "allow_stops", False):
                 return httpx.Response(400, json={"message": "not allowed on lit exchanges", "code": 145})
             amount = float(body.get("amount") or float(body.get("quantity", 0))*float(body.get("limitPrice", 0)))
             return httpx.Response(200, json={"orderValue": amount, "estimatedCost": amount+.01,
                                              "buyingPowerRequirement": amount+.01, "estimatedFees": .01})
         if path.endswith("/order") and request.method == "POST":
-            assert body["orderType"] == "LIMIT" and body["useMargin"] is False
-            assert body["expiration"]["timeInForce"] == "DAY"
+            assert body["useMargin"] is False
+            if body["orderType"] == "STOP_LIMIT":
+                assert getattr(self, "allow_stops", False)
+                assert body["equityMarketSession"] == "CORE"
+                assert body["expiration"]["timeInForce"] == "GTD"
+            else:
+                assert body["orderType"] == "LIMIT" and body["expiration"]["timeInForce"] == "DAY"
             self.orders[body["orderId"]] = {**body, "status": "NEW", "side": body["orderSide"],
                                             "createdAt": datetime.now(timezone.utc).isoformat()}
             return httpx.Response(200, json={"orderId": body["orderId"]})
@@ -225,7 +230,7 @@ async def test_complete_rebound_lifecycle(monkeypatch, sid, session, peak_gain, 
         broker.fill(trade["public_order_id"])
         filled = await execution.reconcile()
         assert filled["ok"], filled
-        assert trade["fill_status"] == "FILLED" and trade["qty_remaining"] == 3
+        assert trade["fill_status"] == "FILLED" and trade["qty_remaining"] == 2
         assert trade["filled_avg_price"] == 2
         # Production account routing refuses conditional stops; exercise that
         # explicit monitored-exit fallback rather than inventing a resting stop.
@@ -245,14 +250,14 @@ async def test_complete_rebound_lifecycle(monkeypatch, sid, session, peak_gain, 
         assert not (await execution.process_protective_exits())["submitted"]
         exit_id = trade["emergency_exit_order_id"]
         sell = deepcopy(broker.orders[exit_id])
-        assert sell["orderSide"] == "SELL" and float(sell["quantity"]) == 3
+        assert sell["orderSide"] == "SELL" and float(sell["quantity"]) == 2
         broker.fill(exit_id)
         closed = await execution.reconcile()
         assert closed["ok"], closed
         assert trade["status"] == "CLOSED" and trade["qty_remaining"] == 0
         assert trade["accounting_verified"] is True
         actual = pilot.verified_outcome(trade)
-        expected = round(3*floor-.01-6.01, 4)
+        expected = round(2*floor-.01-4.01, 4)
         assert actual["realized_pnl"] == pytest.approx(expected)
         assert not actual["learning_eligible"]
         RESULTS.append({"strategy": sid, "session": session, "symbol": broker.symbol, "synthetic": True,
@@ -260,6 +265,31 @@ async def test_complete_rebound_lifecycle(monkeypatch, sid, session, peak_gain, 
             "buy_payload": buy, "sell_payload": sell, "peak_gain_pct": peak_gain, "floor_gain_pct": floor_gain,
             "active_stop": floor, "reconcile_ok": True, "net_pnl_assumed_fills": actual["realized_pnl"],
             "fees_total": .02, "ratchet": ratchet["actions"], "wire_requests": len(broker.wire)})
+    finally:
+        await http.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session", ["CORE", "TWENTY_FOUR_HOURS"])
+async def test_new_whole_share_fill_gets_one_core_broker_stop(monkeypatch, session):
+    broker, db, http, plan = await setup(monkeypatch, "lottery_serial_runner", session)
+    broker.allow_stops = True
+    try:
+        result = await execution.execute_pm_equity(plan["recommendations"], cycle_id="dry-cycle")
+        assert len(result["executed"]) == 1
+        trade = db.tf_trades.rows[0]
+        assert len(broker.orders) == 1  # No protective sell before entry fills.
+        broker.fill(trade["public_order_id"])
+        assert (await execution.reconcile())["ok"]
+        stop = broker.orders[trade["protective_order_id"]]
+        assert stop["orderType"] == "STOP_LIMIT"
+        assert trade["protective_order_session"] == "CORE"
+        assert trade["overnight_exit_policy"] == "TERMINAL_RATCHET_TRIGGER_24H_LIMIT"
+        assert float(stop["quantity"]) == 2
+        assert float(stop["stopPrice"]) == pytest.approx(trade["current_stop"])
+        assert (await execution.reconcile())["ok"]
+        assert len(broker.orders) == 2
+        assert trade["protective_order_verified_at"]
     finally:
         await http.aclose()
 
@@ -319,7 +349,7 @@ async def test_final_quote_recovers_only_with_actual_fresh_public_sides(monkeypa
         result = await execution.execute_pm_equity(plan["recommendations"], cycle_id="dry-cycle")
         assert len(result["executed"]) == int(recovers), result
         assert len(broker.orders) == int(recovers)
-        assert broker.quote_calls == 3
+        assert broker.quote_calls == 3 + int(recovers)
         if not recovers:
             assert result["rejected"][0]["reason"] == "public_final_quote_stale_or_unverifiable"
         RESULTS.append({"strategy": sid, "session": session, "synthetic": True,

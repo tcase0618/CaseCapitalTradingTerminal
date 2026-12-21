@@ -225,10 +225,7 @@ async def test_real_pm_plan_to_executor_new_policy_buys_old_watch_and_keeps_safe
         assert trade["rebound_entry_policy"]["day2_rebound_authorized"] is (sid == "lottery_day2_continuation")
         assert trade["pm_ratchet_plan"]["enabled"] and trade["pm_ratchet_plan"]["no_capped_tp"]
         assert submitted.call_args.kwargs["session"] == session
-        if session == "TWENTY_FOUR_HOURS":
-            assert submitted.call_args.kwargs["quantity"] == 1 and submitted.call_args.kwargs["amount"] is None
-        else:
-            assert submitted.call_args.kwargs["amount"] == 6
+        assert submitted.call_args.kwargs["quantity"] == 1 and submitted.call_args.kwargs["amount"] is None
     if enabled and risk_allowed and quote_price < 3.15:
         assert result["rejected"][0]["reason"] == "rebound_conditions_no_longer_met"
 

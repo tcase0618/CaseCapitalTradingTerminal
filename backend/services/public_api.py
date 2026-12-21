@@ -69,6 +69,10 @@ class PublicTradingBlocked(PermissionError):
     """Raised before a Public order mutation can be sent."""
 
 
+class PublicPreflightBudgetExceeded(PublicAPIError):
+    """A definite preflight-only rejection; nothing was placed."""
+
+
 async def _wait_for_request_slot() -> None:
     """Reserve a shared REST slot and honor any broker-imposed cooldown."""
     global _NEXT_REQUEST_AT
@@ -822,8 +826,10 @@ class PublicAPIClient:
                 cap = Decimal(str(preflight_spend_cap))
             except (KeyError, InvalidOperation, ValueError) as exc:
                 raise PublicAPIError("Public whole-share preflight returned no verifiable cash requirement") from exc
-            if not all(value.is_finite() and 0 < value <= cap for value in required):
-                raise PublicAPIError("Public whole-share preflight exceeds the approved cash limit")
+            if not all(value.is_finite() and value > 0 for value in required):
+                raise PublicAPIError("Public whole-share preflight returned invalid cash requirements")
+            if max(required) > cap:
+                raise PublicPreflightBudgetExceeded("Public whole-share preflight exceeds the approved cash limit")
         if placement_deadline is not None and datetime.now(timezone.utc) >= placement_deadline:
             raise PublicAPIError("Public queued equity entry expired before placement")
         placed = await self.place_order(payload, account_id=account_id)
