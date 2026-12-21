@@ -31,12 +31,12 @@ beforeEach(() => {
 afterEach(async () => { await act(async () => root.unmount()); container.remove(); jest.restoreAllMocks(); });
 const key = async (target, value, shiftKey = false) => act(async () => target.dispatchEvent(new KeyboardEvent("keydown", { key: value, shiftKey, bubbles: true })));
 
-test("compact navigation retains all 22 workspace names and refresh is labelled", async () => {
+test("compact navigation retains all 23 workspace names and refresh is labelled", async () => {
   window.innerWidth = 1200;
   localStorage.setItem("cc-compact-nav", "true");
   await act(async () => root.render(<CrtShell title="Scanner">Content</CrtShell>));
   const links = container.querySelectorAll("nav[aria-label='Workspaces'] a");
-  expect(links).toHaveLength(22);
+  expect(links).toHaveLength(23);
   expect(Array.from(links).every(link => link.getAttribute("aria-label"))).toBe(true);
   expect(container.querySelector('[aria-current="page"]').getAttribute("href")).toBe("/scanner");
   expect(container.querySelector('[data-testid="global-refresh-tab"]').getAttribute("aria-label")).toBeTruthy();

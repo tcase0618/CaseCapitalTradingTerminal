@@ -93,3 +93,31 @@ async def _next(values):
 
 async def _noop_async(**_kwargs):
     return None
+
+def test_stream_rejects_mismatched_callback_and_quote_symbols():
+    row={"instrument":{"symbol":"MSFT"},"bid":10,"ask":11}
+    class Quote:
+        def model_dump(self,**kwargs):return row
+    s,q=public_price_stream._stream_quote_payload(SimpleNamespace(instrument=SimpleNamespace(symbol="AAPL"),new_quote=Quote()))
+    assert s=="" and q=={}
+
+def test_stream_uses_oldest_side_and_keeps_last_separate():
+    from services import public_execution
+    class Quote:
+        def model_dump(self,**kwargs):
+            return {"instrument":{"symbol":"AAPL"},"bid":10,"ask":10.1,"last":10.05}
+        bid_timestamp="2026-12-20T10:00:00Z"
+        ask_timestamp="2026-12-20T10:01:00Z"
+        last_timestamp="2026-12-20T10:02:00Z"
+    s,q=public_price_stream._stream_quote_payload(SimpleNamespace(instrument=SimpleNamespace(symbol="AAPL"),new_quote=Quote()))
+    assert s=="AAPL"
+    assert public_execution._execution_quote_timestamp(q) in {"2026-12-20T10:00:00+00:00", "2026-12-20T10:00:00Z"}
+    assert q["lastTimestamp"]=="2026-12-20T10:02:00Z"
+
+def test_no_bid_time_never_borrows_last_time():
+    from services import public_execution
+    class Quote:
+        def model_dump(self,**kwargs):
+            return {"instrument":{"symbol":"AAPL"},"bid":10,"ask":10.1,"last":10.05,"lastTimestamp":"2026-12-20T10:02:00Z"}
+    s,q=public_price_stream._stream_quote_payload(SimpleNamespace(instrument=SimpleNamespace(symbol="AAPL"),new_quote=Quote()))
+    assert s=="AAPL" and public_execution._execution_quote_timestamp(q) is None

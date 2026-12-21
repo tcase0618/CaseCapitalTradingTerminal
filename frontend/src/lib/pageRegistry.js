@@ -4,6 +4,7 @@ import { lazy } from "react";
 const definitions = [
   ["/", "Command Center", "Operations", () => import("../components/CommandCenterPage")],
   ["/scanner", "Scanner", "Discovery", () => import("../components/Dashboard")],
+  ["/early-finding", "Early Finding", "Discovery", () => import("../components/EarlyFindingPage")],
   ["/lottery", "Lottery", "Discovery", () => import("../components/LotteryPage")],
   ["/pharma", "Pharma", "Discovery", () => import("../components/PharmaPage")],
   ["/portfolio-manager", "Portfolio Manager", "Operations", () => import("../components/PortfolioManagerPage")],

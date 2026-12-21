@@ -25,7 +25,7 @@ import logging
 import math
 import os
 from datetime import datetime, timedelta, timezone, date
-from typing import Any
+from typing import Any, TypedDict
 
 import httpx
 
@@ -133,7 +133,7 @@ async def _primary_post_earnings_reaction(ticker: str, earnings_date: str | None
     AM reports compare report-day close to prior close. PM reports compare the
     next trading-day close to report-day close.
     """
-    if not earnings_date:
+    if not earnings_date or am_pm not in ("AM", "PM"):
         return {"status": "unknown", "reaction_pct": None, "reaction_label": "UNKNOWN"}
     try:
         report_date = datetime.fromisoformat(earnings_date).date()
@@ -655,6 +655,9 @@ async def _nasdaq_earnings_for_week(start: date, end: date) -> list[dict[str, An
                         "source": "Nasdaq earnings calendar",
                         "company_name": row.get("name"),
                         "report_time": row.get("time"),
+                        "source_timestamp": row.get("updatedAt"),
+                        "fiscal_date_ending": row.get("fiscalDateEnding"),
+                        "fiscal_period": row.get("fiscalQuarterEnding"),
                         "eps_forecast": row.get("epsForecast"),
                         "estimates_count": row.get("noOfEsts"),
                         "last_year_eps": row.get("lastYearEPS"),
@@ -721,53 +724,125 @@ async def _alpha_vantage_earnings_for_week(start: date, end: date) -> list[dict[
     return out
 
 
-async def _earnings_calendar_for_week(start: date, end: date) -> list[dict[str, Any]]:
-    """Returns reporting tickers for a Monday-Friday window."""
-    # Yahoo is intentionally not a calendar authority. Its intermittent
-    # failures created noisy scans after the legacy provider was removed.
-    source_counts = {"Nasdaq earnings calendar": 0, "Alpha Vantage earnings calendar": 0}
-    out: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
+from .provider_review import normalize, shared_read
+
+
+async def _fmp_calendar(start, end):
+    from . import finance_toolkit_source as fmp
+    if os.getenv("FMP_CALENDAR_ENABLED", "false").lower() != "true":
+        return []
+    key = fmp._api_key()
+    if not key:
+        return []
+    async with httpx.AsyncClient(timeout=6) as client:
+        response = await client.get(f"{fmp.base_url()}/stable/earnings-calendar",
+                                    params={"from": str(start), "to": str(end), "apikey": key})
+        if response.status_code != 200:
+            return []
+        rows = response.json()
+    if not isinstance(rows, list):
+        return []
+    return [dict(ticker=r.get("symbol"), earnings_date=r.get("date"), source="FMP earnings calendar",
+                 eps_forecast=r.get("epsEstimated"), fiscal_date_ending=r.get("fiscalDateEnding"),
+                 source_timestamp=r.get("lastUpdated"), report_time=r.get("time"))
+            for r in rows if isinstance(r, dict) and str(start) <= str(r.get("date")) <= str(end)]
+
+
+class CalendarRows(list):
+    """Keep coverage with its request, including concurrent week reads."""
+
+
+class ReleaseReceipt(TypedDict):
+    ticker: str
+    company_name: str
+    fiscal_date_ending: str
+    earnings_date: str
+    authority: str
+    published_at: str
+    verified: bool
+    url: str
+    report_time: str | None
+
+
+async def _release_receipts(start: date, end: date) -> tuple[list[ReleaseReceipt], str]:
+    """Read only operator-reviewed releases. No inference from a call or forecast."""
+    from urllib.parse import urlsplit
     try:
-        nasdaq_rows, alpha_rows = await asyncio.gather(
-            asyncio.wait_for(_nasdaq_earnings_for_week(start, end), timeout=float(os.getenv("EARNINGS_NASDAQ_TIMEOUT_SEC", "18"))),
-            asyncio.wait_for(_alpha_vantage_earnings_for_week(start, end), timeout=float(os.getenv("EARNINGS_ALPHA_TIMEOUT_SEC", "6"))),
-            return_exceptions=True,
-        )
-    except Exception as e:
-        logger.warning("earnings calendar source fanout failed: %s", e)
-        nasdaq_rows, alpha_rows = [], []
-
-    if isinstance(nasdaq_rows, Exception):
-        logger.warning("Nasdaq earnings calendar timed out/failed: %s", nasdaq_rows)
-        nasdaq_rows = []
-    if isinstance(alpha_rows, Exception):
-        logger.warning("Alpha Vantage earnings calendar timed out/failed: %s", alpha_rows)
-        alpha_rows = []
-
-    for source_rows in (nasdaq_rows or [], alpha_rows or []):
-        for r in source_rows:
-            source = r.get("source") or "Unknown earnings calendar"
-            key = (r["ticker"], r["earnings_date"])
-            source_counts[source] = source_counts.get(source, 0) + 1
-            if key not in seen:
-                r["sources"] = [source]
-                out.append(r)
-                seen.add(key)
+        docs = await get_db().earnings_release_receipts.find(
+            {"verified": True, "kind": "earnings_release",
+             "earnings_date": {"$gte": str(start), "$lte": str(end)}}, {"_id": 0}).to_list(None)
+    except Exception:
+        return [], "unavailable"
+    evidence = []
+    for doc in docs:
+        try:
+            url = urlsplit(doc["url"])
+            host = url.hostname
+            authority = doc["authority"]
+            stamp = datetime.fromisoformat(doc["published_at"].replace("Z", "+00:00"))
+            date.fromisoformat(doc["fiscal_date_ending"])
+            if (doc.get("kind") != "earnings_release" or doc.get("verified") is not True
+                    or not stamp.tzinfo or stamp > _now() or not doc.get("reviewed_by")
+                    or url.scheme != "https" or not host or not url.path.strip("/")
+                    or not doc.get("company_name") or not doc.get("ticker")):
                 continue
-            for existing in out:
-                if (existing.get("ticker"), existing.get("earnings_date")) == key:
-                    existing_sources = existing.setdefault("sources", [existing.get("source")])
-                    if source not in existing_sources:
-                        existing_sources.append(source)
-                    for field in ("company_name", "eps_forecast", "currency", "fiscal_date_ending",
-                                  "report_time", "estimates_count", "last_year_eps", "market_cap_calendar"):
-                        if existing.get(field) in (None, "") and r.get(field) not in (None, ""):
-                            existing[field] = r[field]
-                    existing["source"] = " + ".join(existing_sources)
-                    break
-    setattr(_earnings_calendar_for_week, "last_source_counts", source_counts)
+            if authority == "SEC":
+                if host not in {"www.sec.gov", "sec.gov"} or not url.path.startswith("/Archives/edgar/data/"):
+                    continue
+            elif authority != "issuer" or host != doc.get("reviewed_issuer_host"):
+                continue
+            evidence.append({**doc, "report_time": doc.get("release_time")})
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+    return evidence, "reviewed" if evidence else "missing"
+
+
+@shared_read
+async def _earnings_calendar_for_week(start: date, end: date) -> list[dict[str, Any]]:
+    *groups, receipts = await asyncio.gather(
+        asyncio.wait_for(_nasdaq_earnings_for_week(start, end), float(os.getenv("EARNINGS_NASDAQ_TIMEOUT_SEC", "18"))),
+        asyncio.wait_for(_fmp_calendar(start, end), 7),
+        asyncio.wait_for(_alpha_vantage_earnings_for_week(start, end), float(os.getenv("EARNINGS_ALPHA_TIMEOUT_SEC", "6"))),
+        _release_receipts(start, end), return_exceptions=True)
+    evidence, receipt_status = receipts if isinstance(receipts, tuple) else ([], "unavailable")
+    days = [str(start + timedelta(days=n)) for n in range((end-start).days+1)]
+    rows, coverage, counts = [], {}, {}
+    for name, group in zip(("Nasdaq", "FMP", "Alpha Vantage"), groups):
+        valid = [r for r in group if isinstance(r, dict) and r.get("ticker")
+                 and r.get("earnings_date") in days] if isinstance(group, list) else []
+        coverage[name] = {day: ("observed" if any(r["earnings_date"] == day for r in valid)
+                                else "missing" if isinstance(group, list) else "failed") for day in days}
+        for r in valid:
+            source = r.get("source") or "unknown"
+            counts[source] = counts.get(source, 0) + 1
+            rows.append(r)
+    out = CalendarRows()
+    out.counts = counts
+    out.coverage = {"providers": coverage, "receipts": receipt_status}
+    for row in normalize(rows):
+        ticker, day = row["ticker"], row["earnings_date"]
+        matches = [r for r in rows if str(r["ticker"]).strip().upper() == ticker and r["earnings_date"] == day]
+        period = row.get("fiscal_date_ending")
+        company = str(row.get("company_name") or "").strip().casefold()
+        proof = [a for a in evidence if company and str(a["company_name"]).strip().casefold() == company]
+        companies = {str(m["company_name"]).strip().casefold() for m in matches if m.get("company_name")}
+        periods = {m["fiscal_date_ending"] for m in matches if m.get("fiscal_date_ending")}
+        ambiguous = len(companies) > 1 or len(periods) > 1
+        if proof and not ambiguous:
+            row = normalize(matches, proof)[0]
+        conflicts = sorted({r["earnings_date"] for r in rows
+                            if str(r["ticker"]).strip().upper() == ticker and r["earnings_date"] != day
+                            and ((period and r.get("fiscal_date_ending") == period)
+                                 or (row.get("fiscal_period") and r.get("fiscal_period") == row["fiscal_period"]))})
+        row.update(conflicting_dates=conflicts, identity_conflict=ambiguous,
+                   corroborated=not ambiguous and len(row["sources"]) > 1)
+        out.append(row)
     return out
+
+
+def _provenance(item):
+    return {k: item.get(k) for k in ("date_status", "time_status", "calendar_evidence", "confirmation_urls", "corroborated", "conflicting_dates", "identity_conflict",
+                                     "fiscal_date_ending", "fiscal_period", "source_timestamp")}
 
 
 def _calendar_only_row(item: dict[str, Any], scan_tickers: set[str] | None = None) -> dict[str, Any]:
@@ -775,7 +850,8 @@ def _calendar_only_row(item: dict[str, Any], scan_tickers: set[str] | None = Non
     return {
         "ticker": ticker,
         "earnings_date": item.get("earnings_date"),
-        "am_pm": None,
+        **_provenance(item),
+        "am_pm": item.get("am_pm"),
         "calendar_source": item.get("source"),
         "calendar_sources": item.get("sources") or [item.get("source")],
         "company_name": item.get("company_name"),
@@ -822,13 +898,14 @@ async def calendar_only_week(scan_tickers: set[str] | None = None,
     monday = base_monday + timedelta(days=7 * int(week_offset or 0))
     friday = monday + timedelta(days=4)
     calendar = await _earnings_calendar_for_week(monday, friday)
+    requested_coverage = getattr(calendar, "coverage", None)
     if not calendar and int(week_offset or 0) == 0:
         monday = monday + timedelta(days=7)
         friday = monday + timedelta(days=4)
         calendar = await _earnings_calendar_for_week(monday, friday)
 
     raw_calendar_total = len(calendar)
-    source_counts = getattr(_earnings_calendar_for_week, "last_source_counts", {})
+    source_counts = getattr(calendar, "counts", {})
     balanced_calendar: list[dict[str, Any]] = []
     per_date_items: dict[str, list[dict[str, Any]]] = {}
     for item in calendar:
@@ -853,6 +930,8 @@ async def calendar_only_week(scan_tickers: set[str] | None = None,
         "raw_calendar_total": raw_calendar_total,
         "enriched_total": 0,
         "calendar_limited": raw_calendar_total > len(rows),
+        "calendar_coverage": getattr(calendar, "coverage", None),
+        "requested_week_coverage": requested_coverage,
         "calendar_source_counts": source_counts,
         "calendar_sources": [k for k, v in source_counts.items() if v],
         "earnings_divergences": [],
@@ -877,12 +956,13 @@ async def current_week_with_probability(scan_tickers: set[str] | None = None,
     friday = monday + timedelta(days=4)
 
     calendar = await _earnings_calendar_for_week(monday, friday)
+    requested_coverage = getattr(calendar, "coverage", None)
     if not calendar:
         monday = monday + timedelta(days=7)
         friday = monday + timedelta(days=4)
         calendar = await _earnings_calendar_for_week(monday, friday)
     if not calendar:
-        source_counts = getattr(_earnings_calendar_for_week, "last_source_counts", {})
+        source_counts = getattr(calendar, "counts", {})
         return {
             "week_of": monday.isoformat(),
             "week_end": friday.isoformat(),
@@ -892,12 +972,14 @@ async def current_week_with_probability(scan_tickers: set[str] | None = None,
             "raw_calendar_total": 0,
             "enriched_total": 0,
             "calendar_limited": False,
+            "calendar_coverage": getattr(calendar, "coverage", None),
+            "requested_week_coverage": requested_coverage,
             "calendar_source_counts": source_counts,
             "calendar_sources": [k for k, v in source_counts.items() if v],
             "feature_version": EARNINGS_FEATURE_VERSION,
         }
     raw_calendar_total = len(calendar)
-    source_counts = getattr(_earnings_calendar_for_week, "last_source_counts", {})
+    source_counts = getattr(calendar, "counts", {})
     balanced: list[dict[str, Any]] = []
     per_date: dict[str, list[dict[str, Any]]] = {}
     for item in calendar:
@@ -925,23 +1007,11 @@ async def current_week_with_probability(scan_tickers: set[str] | None = None,
                 _primary_news_synopsis(t),
             )
             # AM/PM flag
-            ts = fund.get("earnings_time")
-            am_pm = None
-            if ts:
-                try:
-                    h = datetime.fromtimestamp(ts, tz=timezone.utc).hour
-                    am_pm = "AM" if h < 14 else "PM"
-                except Exception:
-                    pass
-            if not am_pm and item.get("report_time"):
-                report_time = str(item.get("report_time") or "").lower()
-                if "before" in report_time or "pre" in report_time or "morning" in report_time:
-                    am_pm = "AM"
-                elif "after" in report_time or "post" in report_time or "time not supplied" not in report_time:
-                    am_pm = "PM" if "after" in report_time or "post" in report_time else None
+            am_pm = item.get("am_pm")
             row = {
                 "ticker": t,
                 "earnings_date": item["earnings_date"],
+                **_provenance(item),
                 "am_pm": am_pm,
                 "calendar_source": item.get("source"),
                 "calendar_sources": item.get("sources") or [item.get("source")],
@@ -1018,6 +1088,8 @@ async def current_week_with_probability(scan_tickers: set[str] | None = None,
         "raw_calendar_total": raw_calendar_total,
         "enriched_total": len(rows),
         "calendar_limited": raw_calendar_total > len(rows),
+        "calendar_coverage": getattr(calendar, "coverage", None),
+        "requested_week_coverage": requested_coverage,
         "calendar_source_counts": source_counts,
         "calendar_sources": [k for k, v in source_counts.items() if v],
         "earnings_divergences": divergences[:12],

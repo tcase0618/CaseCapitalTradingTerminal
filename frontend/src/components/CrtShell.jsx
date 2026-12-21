@@ -65,6 +65,7 @@ const NAV = [
   { to: "/earnings",    label: "EARNINGS",    icon: "▤", group: "CORE" },
   { to: "/lottery",     label: "LOTTERY",     icon: "◈", group: "TRADE FLOOR" },
   { to: "/pharma",      label: "PHARMA",      icon: "🧬", group: "CORE" },
+  { to: "/early-finding", label: "EARLY FINDING", icon: "EF", group: "CORE" },
   { to: "/trade-floor", label: "TRADE FLOOR", icon: "⚡", group: "TRADE FLOOR" },
   { to: "/options-desk", label: "OPTIONS DESK", icon: "OD", group: "TRADE FLOOR" },
   { to: "/kronos",      label: "KRONOS",      icon: "KR", group: "ANALYSIS" },

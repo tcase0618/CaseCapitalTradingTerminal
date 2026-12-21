@@ -1,3 +1,4 @@
+import { WeekCoverage, earningsEvidence } from "./CalendarEvidence";
 import { useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import { API } from "../config";
@@ -158,7 +159,7 @@ export default function EarningsPage() {
 
       <div className="earnings-stat-strip" style={{ display: "flex", background: tokens.cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
         <Stat label="WEEK OF" value={typeof data?.week_of === "string" ? data.week_of.slice(5) : "-"} sub={typeof data?.week_end === "string" ? data.week_end.slice(5) : ""} accentBar />
-        <Stat label="ENRICHED PRINTS" value={total ?? "-"} sub={data?.calendar_limited ? `${data.raw_calendar_total ?? "-"} RAW` : data ? "REPORTED BOARD" : "PENDING"} color={accent} />
+        <Stat label="DISPLAYED ROWS" value={total ?? "-"} sub={data?.calendar_limited ? `${data.raw_calendar_total ?? "-"} RAW` : data ? "REPORTED BOARD" : "PENDING"} color={accent} />
         <Stat label="TRADEABLE" value={data ? tradeable : "-"} color="#4ade80" />
         <Stat label="AVOID ZONE" value={data ? avoid : "-"} color="#f87171" />
         <Stat label="UNDERPRICED IV" value={data ? underpriced : "-"} color={accent2} />
@@ -166,6 +167,7 @@ export default function EarningsPage() {
         <Stat label="DIVERGENCES" value={validNumber(data?.earnings_divergence_count) ? data.earnings_divergence_count : "-"} color="#fb923c" />
       </div>
 
+      <WeekCoverage data={data}/>
       <div style={sourceStrip}>
         <span>SOURCES: {sourceSummaryWithLse || "NO LIVE SOURCE ROWS"}</span>
         <span>CACHE: {data?.cache_status || "PENDING"}{data?.cache_age_minutes != null ? ` | ${data.cache_age_minutes}M OLD` : ""}</span>
@@ -179,9 +181,9 @@ export default function EarningsPage() {
       )}
 
       {!loading && !error && !incomplete && !data?.refresh_error && total === 0 && (
-        <Card title="NO EARNINGS THIS WEEK">
+        <Card title="NO CALENDAR ROWS RETURNED">
           <div style={{ color: muted, padding: 20 }}>
-            No reporting tickers found for the current Monday-Friday window.
+            The displayed feed returned no rows. Coverage may be incomplete.
             <div style={{ marginTop: 12, color: dim, fontSize: 12 }}>
               Source checks: {sourceSummary || "No source counts reported."}
             </div>
@@ -196,7 +198,7 @@ export default function EarningsPage() {
               <button key={`${r.ticker}-${r.earnings_date}-top`} onClick={() => setSelected(r)}
                 className="corner-brackets" style={setupCardStyle(r)}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                  <span style={{ color: muted, fontSize: 9, letterSpacing: "0.16em" }}>#{i + 1} | {r.am_pm || "TBD"}</span>
+                  <span style={{ color: muted, fontSize: 9, letterSpacing: "0.16em" }}>#{i + 1} | {earningsEvidence(r)}</span>
                   <span style={{ color: ratingColor(r.earnings_setup_rating), fontSize: 9, fontWeight: 900 }}>
                     {r.earnings_setup_rating || "UNKNOWN"}
                   </span>
@@ -229,14 +231,14 @@ export default function EarningsPage() {
           return (
             <div key={day} style={{ marginBottom: 18 }}>
               <div style={{ color: dim, fontSize: 10, letterSpacing: "0.16em", marginBottom: 8 }}>
-                {day} | {rows.length} REPORTING
+                {day} | {rows.length} CALENDAR ROWS
               </div>
               <div className="earnings-table-wrap" style={{ width: "100%", overflowX: "auto" }}>
                 <table className="earnings-table" style={earningsTable}>
                   <thead>
                     <tr style={{ color: dim, letterSpacing: "0.08em", textAlign: "left" }}>
                       <th style={{ ...th, width: "10%" }}>TICKER</th>
-                      <th style={{ ...th, width: "8%" }}>WHEN</th>
+                      <th style={{ ...th, width: "22%" }}>DATE / TIME EVIDENCE</th>
                       <th style={{ ...th, width: "13%" }}>SETUP</th>
                       <th style={{ ...th, width: "10%" }}>BEAT</th>
                       <th style={{ ...th, width: "15%" }}>MOVE</th>
@@ -252,7 +254,7 @@ export default function EarningsPage() {
                         className="row-hover" style={{ borderTop: hairline }}>
                         <td style={{ ...td, color: accent, fontWeight: 900 }}>${r.ticker}</td>
                         <td style={{ ...td, color: r.am_pm === "AM" ? "#fb923c" : "#60a5fa", fontWeight: 800 }}>
-                          {r.am_pm || "TBD"}
+                          {r.earnings_date || "Unknown date"} · {earningsEvidence(r)}
                         </td>
                         <td style={{ ...td, color: ratingColor(r.earnings_setup_rating), fontWeight: 900 }}>
                           {fmt0(r.earnings_setup_score)} | {shortRating(r.earnings_setup_rating)}
@@ -339,7 +341,7 @@ export default function EarningsPage() {
                 <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center" }}>
                   <div>
                     <div style={{ color: accent, fontWeight: 900 }}>${r.ticker}</div>
-                    <div style={{ color: muted, fontSize: 10 }}>{r.earnings_date} | {r.am_pm || "TBD"}</div>
+                    <div style={{ color: muted, fontSize: 10 }}>{r.earnings_date} | {earningsEvidence(r)}</div>
                   </div>
                   <div style={{ color: reactionColor(r.post_earnings_reaction?.reaction_pct), fontWeight: 900, fontSize: 18 }}>
                     {pct(r.post_earnings_reaction?.reaction_pct)}
@@ -400,7 +402,7 @@ function BattleCard({ row, onClose }) {
         <div style={{ display: "flex", justifyContent: "space-between", gap: 16, alignItems: "start" }}>
           <div>
             <div style={{ color: dim, fontSize: 11, letterSpacing: "0.16em" }}>
-              EARNINGS BATTLE CARD | {row.earnings_date} | {row.am_pm || "TBD"}
+              EARNINGS BATTLE CARD | {row.earnings_date} | {earningsEvidence(row)}
             </div>
             <div style={{ color: accent, fontSize: 42, fontWeight: 900, marginTop: 4 }}>${row.ticker}</div>
             <div style={{ color: muted, fontSize: 12 }}>{row.sector || "-"} | {row.industry || "-"}</div>
@@ -516,7 +518,7 @@ const td = {
 };
 const earningsTable = {
   width: "100%",
-  minWidth: 720,
+  minWidth: 960,
   tableLayout: "fixed",
   borderCollapse: "collapse",
   fontSize: 11,

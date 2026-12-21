@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import random
 import time
@@ -71,6 +72,13 @@ class PublicTradingBlocked(PermissionError):
 
 class PublicPreflightBudgetExceeded(PublicAPIError):
     """A definite preflight-only rejection; nothing was placed."""
+
+
+def _check_dispatch(payload, now=None):
+    from . import public_sessions
+    session = public_sessions.session_now(now) if now is not None else public_sessions.session_now()
+    if payload.get("orderSide") == "BUY" and session == "EXTENDED" and public_sessions.early_close_entry_hold(now):
+        raise PublicTradingBlocked("Public early-close entry hold")
 
 
 async def _wait_for_request_slot() -> None:
@@ -683,6 +691,16 @@ class PublicAPIClient:
             raise PublicAPIError(f"Unsupported Public equity market session: {session}")
         if market_session != "CORE" and tif != "DAY":
             raise PublicAPIError("Public extended and 24-hour equity orders require DAY time-in-force")
+        if side.upper() not in {"BUY", "SELL"} or not symbol.strip():
+            raise PublicAPIError("Invalid Public side or symbol")
+        if any(not math.isfinite(v) or v <= 0 for v in (amount, quantity, limit_price, stop_price, take_profit, stop_loss, stop_loss_limit) if v is not None):
+            raise PublicAPIError("Positive finite size and prices required")
+        if market_session != "CORE" and (
+            quantity is None or not float(quantity).is_integer() or quantity > 10000
+            or limit_price is None or stop_price is not None or expiration_time is not None
+            or any(v is not None for v in (take_profit, stop_loss, stop_loss_limit))
+        ):
+            raise PublicAPIError("Public non-CORE requires simple whole-share DAY limit")
         expiration: dict[str, str] = {"timeInForce": tif}
         if tif == "GTD":
             if not expiration_time:
@@ -804,7 +822,7 @@ class PublicAPIClient:
         )
         try:
             preflight = await self.preflight_single_leg(payload, account_id=account_id)
-        except PublicHTTPError as exc:
+        except Exception as exc:
             exc.order_phase = "preflight"
             raise
         # Public communicates validation failures through HTTP errors. A
@@ -832,7 +850,12 @@ class PublicAPIClient:
                 raise PublicPreflightBudgetExceeded("Public whole-share preflight exceeds the approved cash limit")
         if placement_deadline is not None and datetime.now(timezone.utc) >= placement_deadline:
             raise PublicAPIError("Public queued equity entry expired before placement")
-        placed = await self.place_order(payload, account_id=account_id)
+        _check_dispatch(payload)
+        try:
+            placed = await self.place_order(payload, account_id=account_id)
+        except Exception as exc:
+            exc.order_phase = "placement"
+            raise
         return {"preflight": preflight, "order": placed, "payload": payload}
 
     async def get_order(self, order_id: str, account_id: str | None = None) -> dict[str, Any]:

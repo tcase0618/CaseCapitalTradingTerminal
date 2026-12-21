@@ -1,0 +1,10 @@
+import React from "react";
+import {renderToString as renderToStaticMarkup} from "react-dom/server.node";
+import {ProtectionEvidence} from "./PublicProtection";
+jest.mock("../hooks/useDisplayResource", () => ({ __esModule: true, default: jest.fn() }));
+jest.mock("./CrtShell", () => ({ Card: ({ title, children }) => <section>{title}{children}</section>, tokens: {} }));
+const now=Date.parse("2026-12-20T15:00:00Z");
+const data={ok:true,status:"SAVED_EVIDENCE",observed_at:"2026-12-20T14:59:00Z",count:1,rows:[{ticker:"VBIO",status:"MONITORED_ONLY",ledger_stop:1.35,peak:1.8}]};
+test("shows monitored status separate from native price",()=>{const h=renderToStaticMarkup(<ProtectionEvidence data={data} now={now}/>);expect(h).toContain("MONITORED ONLY");expect(h.replace(/<!-- -->/g,"")).toContain("Ledger stop 1.35");expect(h.replace(/<!-- -->/g,"")).toContain("Observed native stop UNKNOWN");});
+test("stale or unavailable evidence isn't called empty",()=>{const h=renderToStaticMarkup(<ProtectionEvidence data={data} now={now+3600000}/>);expect(h).toContain("UNVERIFIED");expect(h).not.toContain("VBIO");});
+test("only fresh explicit empty state is empty",()=>{const h=renderToStaticMarkup(<ProtectionEvidence data={{...data,rows:[],count:0}} now={now}/>);expect(h).toContain("Verified empty saved broker snapshot");});

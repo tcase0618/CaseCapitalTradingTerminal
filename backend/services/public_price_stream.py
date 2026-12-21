@@ -100,18 +100,34 @@ def _stream_quote_payload(change: Any) -> tuple[str, dict[str, Any]]:
     if quote is None:
         return symbol, {}
     row = public_api._sdk_quote_payload(quote)
-    symbol = symbol or str(row.get("symbol") or row.get("ticker") or "").upper().strip()
-    # SDK callback quotes are typed objects. Preserve a direct timestamp
-    # fallback so a version-specific serialization alias cannot make every
-    # callback look stale.
-    if not row.get("quoteTime"):
-        for name in ("ask_timestamp", "bid_timestamp", "last_timestamp"):
-            value = getattr(quote, name, None)
+    quoted_symbol = str(row.get("symbol") or row.get("ticker") or "").upper().strip()
+    if symbol and quoted_symbol and symbol != quoted_symbol:
+        return "", {}
+    symbol = symbol or quoted_symbol
+    # Preserve each source side's timestamp. A fresh last or ask must never
+    # be used as the timestamp for a missing bid.
+    for alias, attr in (("askTimestamp", "ask_timestamp"), ("bidTimestamp", "bid_timestamp"), ("lastTimestamp", "last_timestamp")):
+        if not row.get(alias):
+            value = getattr(quote, attr, None) or row.get(attr)
             if value:
-                row["quoteTime"] = value.isoformat() if hasattr(value, "isoformat") else str(value)
-                break
+                row[alias] = value.isoformat() if hasattr(value, "isoformat") else str(value)
+    row["executableQuoteTime"] = None
+    row.pop("executable_quote_time", None)
+    row["quoteTime"] = None
+    row.pop("quote_time", None)
+    # Stream timestamps must establish the two-sided quote itself. The
+    # protective price policy may separately use a fresh last-trade limit.
+    try:
+        bid, ask = [datetime.fromisoformat(str(row[k]).replace("Z", "+00:00")) for k in ("bidTimestamp", "askTimestamp")]
+        if bid.tzinfo is not None and ask.tzinfo is not None:
+            row["executableQuoteTime"] = (bid if bid <= ask else ask).isoformat()
+            row["quoteTime"] = row["executableQuoteTime"]
+    except (KeyError, TypeError, ValueError):
+        # Missing/malformed side evidence is not a fresh quote.
+        row.pop("executable_quote_time", None)
     row.update({"ticker": symbol, "symbol": symbol})
     return symbol, row
+
 
 
 def _record_invalid(symbol: str, row: dict[str, Any]) -> None:
@@ -162,7 +178,7 @@ async def _run_subscription(symbols: list[str]) -> None:
     async def on_price_change(change: Any) -> None:
         try:
             symbol, row = _stream_quote_payload(change)
-            if not symbol:
+            if not symbol or symbol not in symbols:
                 _record_invalid(symbol, row)
                 await _persist_callback_telemetry()
                 return

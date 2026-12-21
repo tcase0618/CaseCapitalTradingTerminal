@@ -71,6 +71,13 @@ async def claim_execution_intent(
     """Atomically claim one logical order intent before broker submission."""
     db = get_db()
     now = _now()
+    if scope in {"public_equity", "public_equity_exit"}:
+        unresolved = await db.execution_intents.find_one({
+            "scope": scope, "symbol": str(symbol or "").upper(), "side": str(side or "").lower(),
+            "status": {"$in": ["placement_unknown", "exit_outcome_unknown"]},
+        }, {"_id": 0})
+        if unresolved:
+            return {"ok": False, "reason": "public_placement_requires_reconciliation", "existing": unresolved}
     doc = stamped({
         "_id": f"intent:{client_order_id}",
         "scope": scope,
@@ -130,9 +137,16 @@ async def claim_execution_intent(
 async def mark_execution_intent(client_order_id: str | None, status: str, details: dict[str, Any] | None = None) -> None:
     if not client_order_id:
         return
-    await get_db().execution_intents.update_one(
+    db = get_db()
+    if status == "refresh_required":
+        await db.execution_intents.delete_one({"_id": f"intent:{client_order_id}", "status": "claimed"})
+        return
+    update = {"$set": {"status": status, "updated_at": _now().isoformat(), "details": details or {}}}
+    if status in {"placement_unknown", "exit_outcome_unknown"}:
+        update["$unset"] = {"expires_at": ""}
+    await db.execution_intents.update_one(
         {"_id": f"intent:{client_order_id}"},
-        {"$set": {"status": status, "updated_at": _now().isoformat(), "details": details or {}}},
+        update,
     )
 
 

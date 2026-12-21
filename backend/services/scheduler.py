@@ -401,10 +401,16 @@ async def persist_live_position_snapshot(triggered_by: str = "scheduler_15m", ma
     option_orders = options_orders_payload.get("orders") or []
     options_account = options_account_payload.get("account") if options_account_payload.get("ok") else {}
 
-    public_equity = await public_execution.portfolio_state() if public_execution.enabled() else {"ok": False}
+    public_requested = public_execution.enabled()
+    public_equity = await public_execution.portfolio_state() if public_requested else {"ok": False}
+    public_unverified = public_requested and not public_equity.get("ok")
     public_equity_positions = public_equity.get("positions") or [] if public_equity.get("ok") else []
     public_equity_orders = public_equity.get("open_orders") or [] if public_equity.get("ok") else []
-    use_public_equities = bool(public_equity.get("ok"))
+    # Public is authoritative when enabled. A failed Public read cannot
+    # silently substitute Alpaca paper holdings.
+    use_public_equities = public_requested
+    options_verified = bool(options_positions_payload.get("ok") and options_orders_payload.get("ok") and options_account_payload.get("ok") and isinstance(options_positions_payload.get("positions"), list) and isinstance(options_orders_payload.get("orders"), list))
+    snapshot_verified = not public_unverified and options_verified and (public_requested or bool(equity_account))
     active_equity_positions = public_equity_positions if use_public_equities else equity_positions
     active_equity_orders = public_equity_orders if use_public_equities else equity_orders
     active_equity_unrealized = (
@@ -422,6 +428,9 @@ async def persist_live_position_snapshot(triggered_by: str = "scheduler_15m", ma
 
     snapshot = stamped({
         "snapshot_at": _now_iso(),
+        "ok": snapshot_verified,
+        "status": "OBSERVED" if snapshot_verified else "UNVERIFIED",
+        "protection_unverified": bool(public_unverified),
         "triggered_by": triggered_by,
         "cadence_minutes": 5 if "5m" in triggered_by else 15,
         "management": management or {},
@@ -430,20 +439,21 @@ async def persist_live_position_snapshot(triggered_by: str = "scheduler_15m", ma
             "open_orders": len(active_equity_orders) + len(option_orders),
             "market_value": round(active_equity_market_value + options_market_value, 2),
             "unrealized_pl": round(active_equity_unrealized + options_unrealized, 2),
-        },
+        } if snapshot_verified else None,
         "equities": {
+            "status": "UNVERIFIED" if public_unverified else "OBSERVED",
             "broker": "public" if use_public_equities else "alpaca",
             "account": {
-                "status": "ACTIVE" if use_public_equities else (equity_account or {}).get("status"),
+                "status": "UNVERIFIED" if public_unverified else ("ACTIVE" if use_public_equities else (equity_account or {}).get("status")),
                 "equity": public_equity.get("equity") if use_public_equities else (equity_account or {}).get("equity"),
                 "cash": public_equity.get("cash_buying_power") if use_public_equities else (equity_account or {}).get("cash"),
                 "buying_power": public_equity.get("cash_buying_power") if use_public_equities else (equity_account or {}).get("buying_power"),
-                "trading_blocked": False if use_public_equities else (equity_account or {}).get("trading_blocked"),
+                "trading_blocked": None if public_unverified else (False if use_public_equities else (equity_account or {}).get("trading_blocked")),
             },
-            "position_count": len(active_equity_positions),
-            "open_order_count": len(active_equity_orders),
-            "market_value": round(active_equity_market_value, 2),
-            "unrealized_pl": round(active_equity_unrealized, 2),
+            "position_count": None if public_unverified else len(active_equity_positions),
+            "open_order_count": None if public_unverified else len(active_equity_orders),
+            "market_value": None if public_unverified else round(active_equity_market_value, 2),
+            "unrealized_pl": None if public_unverified else round(active_equity_unrealized, 2),
             "positions": [_compact_public_position(p) for p in public_equity_positions] if use_public_equities else [_compact_position(p) for p in equity_positions],
             "open_orders": public_equity_orders if use_public_equities else [
                 {
@@ -504,7 +514,8 @@ async def persist_live_position_snapshot(triggered_by: str = "scheduler_15m", ma
         upsert=True,
     )
     return {
-        "ok": True,
+        "ok": snapshot_verified,
+        "status": snapshot["status"],
         "snapshot_at": snapshot["snapshot_at"],
         "cadence_minutes": snapshot["cadence_minutes"],
         "totals": snapshot["totals"],
@@ -988,11 +999,12 @@ def start_scheduler():
                 }},
                 upsert=True,
             )
+            totals = snapshot.get("totals") or {}
             await log_activity(
-                f"Live position snapshot: {snapshot['totals']['positions']} positions, "
-                f"{snapshot['totals']['open_orders']} open orders, "
-                f"unrealized={snapshot['totals']['unrealized_pl']}",
-                "info",
+                f"Live position snapshot: {totals.get('positions', 'UNKNOWN')} positions, "
+                f"{totals.get('open_orders', 'UNKNOWN')} open orders, "
+                f"unrealized={totals.get('unrealized_pl', 'UNKNOWN')}",
+                "info" if snapshot.get("ok") else "warning",
                 snapshot,
             )
         except Exception as e:
@@ -1115,12 +1127,12 @@ def start_scheduler():
             snapshot = await persist_live_position_snapshot(triggered_by="scheduler_execution_authority_5m")
             risk = await options_desk.monitor_open_positions(enforce_hard_stop=False)
             await log_activity(
-                f"Execution authority refresh: {snapshot['totals']['positions']} positions, "
+                f"Execution authority refresh: {(snapshot.get('totals') or {}).get('positions', 'UNKNOWN')} positions, "
                 f"{risk.get('positions_checked', 0)} option risk marks",
                 "warn" if risk.get("errors") else "info",
                 {
                     "snapshot_at": snapshot.get("snapshot_at"),
-                    "positions": snapshot.get("totals", {}).get("positions"),
+                    "positions": (snapshot.get("totals") or {}).get("positions"),
                     "options_checked": risk.get("positions_checked", 0),
                     "errors": risk.get("errors", []),
                 },

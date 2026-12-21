@@ -480,11 +480,15 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
     # scanner.run_scan persists its core document before the specialist/PM
     # stages exist. Update that same document so the latest scan is a complete,
     # replayable decision record rather than a misleading core-only snapshot.
+    full_cycle_finished_at = _now().isoformat()
+    persisted = False
     try:
-        await get_db().scan_results.update_one(
+        if not scan.get("finished_at"):
+            raise ValueError("missing core timestamp")
+        write = await get_db().scan_results.update_one(
             {"finished_at": scan.get("finished_at")},
             {"$set": {
-                "full_cycle_finished_at": _now().isoformat(),
+                "full_cycle_finished_at": full_cycle_finished_at,
                 "full_cycle_stage_times": dict(stage_times),
                 "core_stage_times": scan.get("core_stage_times") or {},
                 "core_total_duration_sec": scan.get("core_total_duration_sec"),
@@ -506,6 +510,7 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
                 "telegram_report_variant": scan.get("telegram_report_variant"),
             }},
         )
+        persisted = getattr(write, "matched_count", None) == 1
     except Exception as exc:
         await log_activity(f"Full terminal cycle persistence failed: {exc.__class__.__name__}", "warning")
 
@@ -547,12 +552,14 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
         "pharma_rows": len(pharma_result.get("results") or []) if isinstance(pharma_result, dict) else None,
         "pharma_shocks": pharma_shock_result.get("candidate_count") if isinstance(pharma_shock_result, dict) else None,
     }
-    await log_activity("Full terminal scan degraded" if lock_lost else "Full terminal scan completed",
-                       "warning" if lock_lost else "info", {"duration_sec": duration, "stage_times": stage_times, "summary": summary, "lock_lost": lock_lost})
+    await log_activity("Full terminal scan degraded" if lock_lost or not persisted else "Full terminal scan completed",
+                       "warning" if lock_lost or not persisted else "info", {"duration_sec": duration, "stage_times": stage_times, "summary": summary, "lock_lost": lock_lost})
     return {
-        "ok": not lock_lost,
+        "ok": not lock_lost and persisted,
+        "persisted": persisted,
+        "full_cycle_finished_at": full_cycle_finished_at if persisted else None,
         "lock_lost": lock_lost,
-        "reason": "full_terminal_scan_lock_lost" if lock_lost else None,
+        "reason": "full_terminal_scan_lock_lost" if lock_lost else (None if persisted else "cycle_persistence_unverified"),
         "cycle_id": scan["cycle_id"],
         "triggered_by": triggered_by,
         "started_at": started.isoformat(),

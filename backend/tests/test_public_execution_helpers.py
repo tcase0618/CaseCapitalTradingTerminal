@@ -224,6 +224,7 @@ def test_verified_monitored_exit_requires_recent_active_ratchet(monkeypatch):
 @pytest.mark.asyncio
 async def test_protection_coverage_counts_recent_terminal_monitored_exit(monkeypatch):
     now = datetime.now(timezone.utc)
+    monkeypatch.setattr(public_execution, "_public_session_now", lambda: "CORE")
 
     class Cursor:
         async def to_list(self, _limit):

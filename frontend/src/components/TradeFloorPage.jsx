@@ -1,3 +1,4 @@
+import PublicProtection from "./PublicProtection";
 import { useCallback, useEffect, useRef, useState } from "react";
 import axios from "axios";
 import { API } from "../config";
@@ -81,6 +82,7 @@ export default function TradeFloorPage() {
 
   return (
     <CrtShell title="TRADE FLOOR · LEGACY ALPACA EQUITY">
+      <PublicProtection />
       <div role="status" style={{ color: muted, marginBottom: 12 }}>Legacy equity history. Alpaca equity execution is retired; current equity execution is managed through Public.</div>
       {loading && <div role="status" style={{ color: muted }}>Loading legacy Trade Floor data...</div>}
       {loadError && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>Trade Floor refresh incomplete. Prior available data is retained.</div>}

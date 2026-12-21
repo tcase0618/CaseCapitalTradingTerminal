@@ -1,3 +1,5 @@
+import PublicProtection from "./PublicProtection";
+import { guardedPost } from "./guardedPost";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Download, Search, RefreshCw } from "lucide-react";
 import useDisplayBatch from "../hooks/useDisplayBatch";
@@ -302,7 +304,9 @@ export default function CommandCenterPage() {
     setRunning(cmd.id);
     toast(`${cmd.label.toUpperCase()} INITIATED`);
     try {
-      const { data } = await axios[cmd.method](`${API}${cmd.endpoint}`);
+      const { data } = cmd.endpoint === "/scan/full_terminal"
+        ? await guardedPost(`${API}${cmd.endpoint}`)
+        : await axios[cmd.method](`${API}${cmd.endpoint}`);
       if (cmd.validate && !cmd.validate(data)) {
         throw new Error(cmd.failure ? cmd.failure(data) : "command validation failed");
       }
@@ -373,6 +377,7 @@ export default function CommandCenterPage() {
         ]}
       />
 
+      <PublicProtection />
       <section className="workspace-overview" aria-label="Portfolio overview">
         <div><span>HELD POSITIONS</span><strong>{portfolioLoaded ? livePositions.length : "--"}</strong><small>Equities + paper options</small></div>
         <div><span>MARKET VALUE</span><strong>{!portfolioLoaded ? "--" : fmtMoney2(portfolioTotals.marketValue).replace("+", "")}</strong><small>Combined display, not deployable cash</small></div>
