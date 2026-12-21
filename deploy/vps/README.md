@@ -56,7 +56,7 @@ systemctl status case-capital-postgres-backup.service --no-pager
 `deploy/vps/restore-postgres.sh` is deliberately destructive and requires the
 explicit `CASE_CAPITAL_RESTORE_CONFIRM=RESTORE_CASE_CAPITAL` confirmation.
 
-Verify:
+Verify (HTTPS cutover steps are in `deploy/vps/HTTPS.md`):
 
 ```bash
 curl http://127.0.0.1:8001/api/status
