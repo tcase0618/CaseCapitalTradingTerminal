@@ -1,6 +1,7 @@
 import PublicProtection from "./PublicProtection";
 import { toast } from "sonner";
 import { guardedPost } from "./guardedPost";
+import DailyPnL from "./DailyPnL";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import useDisplayResource from "../hooks/useDisplayResource";
@@ -248,6 +249,7 @@ export default function PortfolioManagerPage() {
       }>
       <style>{pmResponsiveCss}</style>
       <PublicProtection />
+      <DailyPnL />
       {Object.values(readErrors).some(Boolean) && <div role="alert" style={{ color: "#f87171", padding: 12, border: hairline, marginBottom: 16 }}>
         Display unavailable: {Object.entries(readErrors).filter(([, value]) => value).map(([source]) => source).join(", ")}. Last successful data retained where available.
       </div>}
