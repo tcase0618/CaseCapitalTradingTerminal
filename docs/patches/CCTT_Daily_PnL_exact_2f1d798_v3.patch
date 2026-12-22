@@ -1,0 +1,765 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -11,7 +11,7 @@
+ import secrets
+ import sys
+ import time
+-from datetime import datetime, timedelta, timezone
++from datetime import date, datetime, timedelta, timezone
+ from pathlib import Path
+ from typing import Any
+ from zoneinfo import ZoneInfo
+@@ -525,6 +525,12 @@
+     """Research proposals and limitations; never modifies an active strategy."""
+     from services import public_accounting
+     return await public_accounting.strategy_review_status()
++
++
++@api.get("/public/accounting/daily-pnl")
++async def public_daily_pnl(day: date | None = None):
++    from services.daily_pnl import saved_daily_pnl
++    return await saved_daily_pnl(day)
+ 
+ 
+ @api.post("/robinhood/probe")
+diff --git a/backend/services/daily_pnl.py b/backend/services/daily_pnl.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/daily_pnl.py
+@@ -0,0 +1,306 @@
++"""Read-only Public account bridge over retained snapshots and cash postings."""
++from collections import defaultdict
++from datetime import datetime, timedelta, timezone
++from decimal import Decimal, InvalidOperation
++import hashlib
++
++from .public_sessions import ET, exchange
++
++LIMIT = 10000
++MAX_AGE = timedelta(minutes=5)
++EPS, ZERO = Decimal('0.00001'), Decimal(0)
++
++
++def dec(value):
++    try:
++        value = Decimal(str(value))
++        return value if value.is_finite() else None
++    except (TypeError, ValueError, InvalidOperation):
++        return None
++
++
++def stamp(value):
++    try:
++        value = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
++        return value.astimezone(timezone.utc) if value.tzinfo else None
++    except (TypeError, ValueError):
++        return None
++
++
++def plain(value):
++    if isinstance(value, Decimal):
++        return float(value)
++    if isinstance(value, dict):
++        return {k: plain(v) for k, v in value.items()}
++    if isinstance(value, list):
++        return [plain(v) for v in value]
++    return value
++
++
++def _snapshot(row, boundary):
++    section = (row or {}).get('equities') or {}
++    account = section.get('account') or {}
++    at = stamp((row or {}).get('snapshot_at'))
++    positions = section.get('positions')
++    equity = dec(account.get('equity'))
++    received = stamp(account.get('account_received_at'))
++    source = account.get('equity_source')
++    # Old snapshots have neither field; keep those provisional. New estimates
++    # must never pass as observed broker equity, even if numerically plausible.
++    provenance_valid = (source is None and account.get('account_received_at') is None) or (
++        source == 'BROKER_TOTAL' and received and at and boundary - MAX_AGE <= received <= at <= boundary
++    )
++    valid = (section.get('broker') == 'public' and section.get('status') == 'OBSERVED'
++             and account.get('status') == 'ACTIVE' and at and boundary - MAX_AGE <= at <= boundary
++             and provenance_valid and equity is not None and isinstance(positions, list) and section.get('position_count') == len(positions))
++    return dict(timestamp=at.isoformat() if at else None, boundary=boundary.isoformat(), equity=equity if valid else None,
++                positions=positions if valid else None, account_key=account.get('account_key'),
++                equity_source=source, account_received_at=received.isoformat() if received else None,
++                orders=section.get('open_orders') if valid else None,
++                status='OBSERVED' if valid else 'STALE_OR_UNAVAILABLE')
++
++
++def _open_gross(snap, lots):
++    at = stamp(snap['timestamp'])
++    if snap['positions'] is None:
++        return None
++    quantities, basis = defaultdict(lambda: ZERO), defaultdict(lambda: ZERO)
++    for lot in lots:
++        entry = stamp(lot.get('entry_at'))
++        if not entry:
++            return None
++        if entry > at:
++            continue
++        q, cash, fee = (dec(lot.get(k)) for k in ('quantity', 'cash_cost', 'buy_fees'))
++        allocation = lot.get('exit_allocations')
++        if q is None or q <= 0 or not isinstance(allocation, list) or not lot.get('ticker'):
++            return None
++        sold = ZERO
++        for sale in allocation:
++            time, size = stamp(sale.get('at')), dec(sale.get('quantity'))
++            if not time or size is None or size <= 0:
++                return None
++            if time <= at:
++                sold += size
++        remaining = q - sold
++        if remaining < -EPS:
++            return None
++        if remaining > EPS:
++            if cash is None or fee is None:
++                return None
++            quantities[lot['ticker']] += remaining
++            basis[lot['ticker']] += (cash - fee) * remaining / q
++    observed, value = {}, ZERO
++    for row in snap['positions']:
++        symbol, mark_at = row.get('symbol'), stamp(row.get('price_timestamp'))
++        q = dec(row.get('qty'))
++        if 'broker_market_value' in row:
++            # An explicit null must not fall back to the legacy default zero.
++            mv = dec(row['broker_market_value'])
++        else:
++            # Historical nonzero values remain useful but provisional; an old
++            # zero cannot be distinguished from the adapter's missing default.
++            mv = dec(row.get('market_value'))
++            if mv == ZERO:
++                mv = None
++        if not symbol or symbol in observed or q is None or q <= 0 or mv is None or mv < ZERO or not mark_at or not at - MAX_AGE <= mark_at <= at:
++            return None
++        observed[symbol] = q
++        value += mv
++    if set(observed) != set(quantities) or any(abs(q - quantities[s]) > EPS for s, q in observed.items()):
++        return None
++    return value - sum(basis.values(), ZERO)
++
++
++def _protection(snap):
++    if snap['positions'] is None or not isinstance(snap['orders'], list):
++        return None
++    counts = dict(whole_share_with_working_broker_stop=0, whole_share_without_verified_stop=0, fractional_or_mixed=0)
++    for p in snap['positions']:
++        q = dec(p.get('qty'))
++        if q is None or q <= 0 or not p.get('symbol'):
++            return None
++        if q != q.to_integral_value():
++            counts['fractional_or_mixed'] += 1
++            continue
++        native = []
++        for order in snap['orders']:
++            if (order.get('symbol') == p['symbol'] and order.get('side') == 'SELL'
++                    and order.get('type') in ('STOP', 'STOP_LIMIT') and order.get('status') in ('NEW', 'PARTIALLY_FILLED')
++                    and (dec(order.get('stop_price')) or ZERO) > 0):
++                total, filled = dec(order.get('qty')), dec(order.get('filled_quantity'))
++                if total is not None and filled is not None:
++                    native.append(total-filled)
++        counts['whole_share_with_working_broker_stop' if native == [q] else 'whole_share_without_verified_stop'] += 1
++    return counts
++
++
++def _execution_summary(events, trades):
++    buys = {x.get('id'): x for x in events if x.get('type') == 'TRADE' and x.get('side') == 'BUY' and x.get('id')}
++    sells = {x.get('id') for x in events if x.get('type') == 'TRADE' and x.get('side') == 'SELL' and x.get('id')}
++    entries, exits = defaultdict(list), defaultdict(list)
++    for row in trades:
++        if row.get('accounting_entry_verified') is True:
++            for key in set(row.get('broker_entry_transaction_ids') or []) & buys.keys():
++                entries[key].append(row)
++        exit_ids = set(row.get('broker_exit_transaction_ids') or [])
++        if row.get('accounting_verified') is True and row.get('broker_exit_verified') is True and len(exit_ids) == 1:
++            for key in exit_ids & sells:
++                exits[key].append(row)
++    drift = []
++    for key, rows in entries.items():
++        if len(rows) != 1:
++            continue
++        row, buy = rows[0], buys[key]
++        quote = row.get('execution_quote') or {}
++        at, submitted = stamp(quote.get('quote_time')), stamp(row.get('submitted_at'))
++        mid, qty, gross = dec(quote.get('mid')), dec(buy.get('quantity')), dec(buy.get('principalAmount'))
++        if at and submitted and timedelta(0) <= submitted-at <= timedelta(seconds=90) and (mid or ZERO) > 0 and qty and gross is not None:
++            drift.append((abs(gross/qty)/mid - 1)*100)
++    # The generic accounting source proves cash, not the exit mechanism.
++    native = {'public_protective_stop_filled'}
++    monitored = {'public_emergency_limit_exit_filled'}
++    result = dict(buy_postings=len(buys), sell_postings=len(sells), drift_count=len(drift),
++                  mean_fill_vs_arrival_mid_pct=sum(drift, ZERO)/len(drift) if drift else None,
++                  broker_stop_exit_postings=0, monitored_limit_exit_postings=0, unclassified_exit_postings=len(sells))
++    for key, rows in exits.items():
++        if len(rows) != 1:
++            continue
++        reason, source = rows[0].get('close_reason'), rows[0].get('broker_exit_source')
++        if (reason in native and source == 'public_direct_protective_order_fill') or (reason in monitored and source == 'public_direct_emergency_order_fill'):
++            result['broker_stop_exit_postings' if reason in native else 'monitored_limit_exit_postings'] += 1
++            result['unclassified_exit_postings'] -= 1
++    return plain(result)
++
++
++def bridge(opening, closing, transactions, lots, accounting, start, end, *, capped=False, account_key=None):
++    o, c = _snapshot(opening, start), _snapshot(closing, end)
++    generated = stamp(accounting.get('generated_at'))
++    lo, hi = stamp(o['timestamp']), stamp(c['timestamp'])
++    interval = o['equity'] is not None and c['equity'] is not None and lo < hi
++    scope = all(s['account_key'] in (None, account_key) for s in (o, c))
++    source_ready = bool(interval and scope and not capped and accounting.get('ok') is True and generated and generated >= hi)
++    notes = []
++    if not interval:
++        notes.append('Opening or closing equity snapshot missing, stale, or not ordered.')
++    if not scope or not all(s['account_key'] for s in (o, c)):
++        notes.append('Snapshot account identity is not fully evidenced; older snapshots are provisional.')
++    if not all(s['equity_source'] == 'BROKER_TOTAL' and s['account_received_at'] for s in (o, c)):
++        notes.append('Broker total or receipt provenance missing; historical estimates cannot be confirmed.')
++    if any('broker_market_value' not in position for snap in (o, c) for position in (snap['positions'] or [])):
++        notes.append('Historical position-value provenance missing; nonzero retained marks are provisional and ambiguous zeros are unknown.')
++    if not source_ready:
++        notes.append('Posted accounting does not verify this interval or a retained read limit was reached.')
++    parts = dict(external_flows=None, realized_trade_gross=None, trade_fees=None, other_account_fees=None,
++                 other_posted_activity=None, open_pnl_change_gross=None, unexplained_residual=None)
++    realized, fee, external, other_fee, other = ZERO, ZERO, ZERO, ZERO, ZERO
++    rows = []
++    if source_ready:
++        source_ready = all(stamp(x.get('timestamp')) for x in transactions)
++        rows = [x for x in transactions if stamp(x.get('timestamp')) and lo < stamp(x['timestamp']) <= hi]
++        by_sale = defaultdict(list)
++        for lot in lots:
++            for x in lot.get('exit_allocations') or []:
++                by_sale[x.get('sell_id')].append((lot, x))
++        bad_trade = bad_cash = bad_fee = False
++        seen = set()
++        for row in rows:
++            identity = row.get('id')
++            if not identity or identity in seen or row.get('type') == 'POSITION_ADJUSTMENT':
++                source_ready = False
++                break
++            seen.add(identity)
++            net = dec(row.get('netAmount'))
++            if row.get('type') == 'TRADE':
++                trade_fee, principal, qty = (dec(row.get(k)) for k in ('fees', 'principalAmount', 'quantity'))
++                side = row.get('side')
++                if trade_fee is None or principal is None or net is None or side not in ('BUY', 'SELL') or abs(net - ((abs(principal) if side == 'SELL' else -abs(principal)) - trade_fee)) > dec('0.02'):
++                    bad_fee = True
++                else:
++                    fee -= trade_fee
++                if side == 'SELL':
++                    allocations = by_sale.get(identity, [])
++                    sizes = [dec(x.get('quantity')) for _, x in allocations]
++                    if not qty or principal is None or not sizes or any(q is None or q <= 0 for q in sizes) or abs(sum(sizes, ZERO) - abs(qty)) > EPS:
++                        bad_trade = True
++                        continue
++                    for (lot, _), size in zip(allocations, sizes):
++                        buy_fee, cost, bought = (dec(lot.get(k)) for k in ('buy_fees', 'cash_cost', 'quantity'))
++                        if buy_fee is None or cost is None or not bought or bought < size:
++                            bad_trade = True
++                        else:
++                            realized += abs(principal) * size / abs(qty) - (cost - buy_fee) * size / bought
++                elif side != 'BUY':
++                    bad_trade = True
++            elif net is None:
++                bad_cash = True
++            elif row.get('type') == 'MONEY_MOVEMENT' and row.get('subType') in ('DEPOSIT', 'WITHDRAWAL'):
++                external += net
++            elif row.get('type') == 'MONEY_MOVEMENT' and row.get('subType') == 'FEE':
++                other_fee += net
++            else:
++                other += net
++        if source_ready:
++            parts.update(external_flows=None if bad_cash else external, other_account_fees=None if bad_cash else other_fee,
++                         other_posted_activity=None if bad_cash else other, trade_fees=None if bad_fee else fee,
++                         realized_trade_gross=None if bad_trade else realized)
++            op, cp = _open_gross(o, lots), _open_gross(c, lots)
++            if op is not None and cp is not None:
++                parts['open_pnl_change_gross'] = cp - op
++    if not source_ready and interval and not any('accounting does not' in n for n in notes):
++        notes.append('Duplicate, malformed, or position-adjustment history prevents a complete bridge.')
++    delta = c['equity'] - o['equity'] if interval and scope else None
++    if delta is not None and all(v is not None for k, v in parts.items() if k != 'unexplained_residual'):
++        parts['unexplained_residual'] = delta - sum((v for v in parts.values() if v is not None), ZERO)
++    if parts['unexplained_residual'] is None:
++        notes.append('Residual unavailable: at least one bridge component is unknown.')
++    if source_ready and parts['open_pnl_change_gross'] is None:
++        notes.append('Open P&L requires matching broker quantities, retained lot costs, valid position values and fresh marks at both snapshots.')
++    protection = _protection(c) if scope else None
++    for s in (o, c):
++        s.pop('positions')
++        s.pop('account_key')
++        s.pop('orders')
++    return plain(dict(opening=o, closing=c, equity_change=delta,
++                      equity_change_pct=delta/o['equity']*100 if delta is not None and o['equity'] else None,
++                      components=parts, accounting_at=generated.isoformat() if generated else None,
++                      posted_rows=len(rows) if source_ready else None, notes=notes, closing_protection=protection,
++                      status='PARTIAL' if parts['unexplained_residual'] is None else 'PROVISIONAL' if notes else 'OBSERVED'))
++
++
++async def saved_daily_pnl(day=None):
++    from . import public_api
++    from .db import get_db
++    now = datetime.now(timezone.utc)
++    day = day or now.astimezone(ET).date()
++    cal = exchange(day.year)
++    account = public_api.config().account_id
++    if not cal.is_session(day.isoformat()) or not account:
++        return dict(status='UNAVAILABLE', date=day.isoformat(), notes=['No Public account or regular exchange session.'])
++    start = cal.session_open(day.isoformat()).to_pydatetime()
++    end = min(now, cal.session_close(day.isoformat()).to_pydatetime())
++    if end <= start:
++        return dict(status='UNAVAILABLE', date=day.isoformat(), notes=['Regular session has not started.'])
++    key = hashlib.sha256(account.encode()).hexdigest()[:20]
++    db = get_db()
++    async def snapshot(at):
++        # Always include the fraction for lexical UTC ranges, including :00.
++        def iso(t):
++            return t.isoformat(timespec='microseconds')
++        candidates = await db.live_position_snapshots.find({'equities.broker': 'public', 'snapshot_at': {'$gte': (at-MAX_AGE-timedelta(seconds=1)).isoformat(), '$lte': iso(at)}}, {'_id': 0, 'snapshot_at': 1, 'equities': 1}).sort('snapshot_at', -1).to_list(60)
++        return max((r for r in candidates if (t := stamp(r.get('snapshot_at'))) and t <= at), key=lambda r: stamp(r['snapshot_at']), default=None)
++    opening, closing = await snapshot(start), await snapshot(end)
++    state = await db.bot_state.find_one({'_id': f'public_accounting:{key}'}, {'_id': 0, 'generated_at': 1, 'ok': 1}) or {}
++    lo, hi = stamp((opening or {}).get('snapshot_at')), stamp((closing or {}).get('snapshot_at'))
++    events, lots = [], []
++    if lo and hi and lo < hi:
++        # Filter on date prefixes first: retained Public offsets and Z timestamps differ.
++        events = await db.public_accounting_transactions.find({'account_key': key, 'timestamp': {'$gte': (lo-timedelta(days=1)).date().isoformat(), '$lt': (hi+timedelta(days=2)).date().isoformat()}}, {'_id': 0}).to_list(LIMIT+1)
++        lots = await db.public_accounting_lots.find({'account_key': key}, {'_id': 0}).to_list(LIMIT+1)
++    out = bridge(opening, closing, events, lots, state, start, end, capped=max(len(events), len(lots)) > LIMIT, account_key=key)
++    if out['posted_rows'] is not None:
++        within = [x for x in events if stamp(x.get('timestamp')) and lo < stamp(x['timestamp']) <= hi and x.get('type') == 'TRADE']
++        symbols = sorted({x['symbol'] for x in within if x.get('symbol')})
++        owners = await db.tf_trades.find({'broker_base': 'public', 'accounting_account_key': key, 'ticker': {'$in': symbols}}, {'_id': 0, 'accounting_entry_verified': 1, 'broker_entry_transaction_ids': 1, 'accounting_verified': 1, 'broker_exit_verified': 1, 'broker_exit_transaction_ids': 1, 'broker_exit_source': 1, 'close_reason': 1, 'execution_quote': 1, 'submitted_at': 1}).to_list(LIMIT+1) if symbols else []
++        out['execution_summary'] = _execution_summary(within, owners) if len(owners) <= LIMIT else None
++    return {**out, 'date': day.isoformat(), 'window': 'REGULAR_SESSION_TO_DATE' if end == now else 'REGULAR_SESSION'}
+diff --git a/backend/services/public_execution.py b/backend/services/public_execution.py
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -2,6 +2,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import hashlib
+ import math
+ import os
+ import asyncio
+@@ -1338,7 +1339,10 @@
+         return {"ok": False, "reason": "public_live_equity_disabled", "broker": BROKER_BASE}
+     try:
+         async with public_api.PublicAPIClient(use_sdk=False) as client:
++            account_id = str(getattr(getattr(client, "cfg", None), "account_id", None) or "")
+             payload = await client.portfolio()
++            # Record receipt time and the account used by this client, not a later config read.
++            account_received_at = datetime.now(timezone.utc).isoformat()
+     except Exception as exc:
+         return {"ok": False, "reason": f"public_portfolio_unavailable:{exc.__class__.__name__}", "broker": BROKER_BASE}
+ 
+@@ -1352,10 +1356,16 @@
+         current_price, provider_gain_pct, price_timestamp = _public_position_mark(raw)
+         _, total_cost = _public_position_cost_basis(raw)
+         unrealized_pct = _public_position_unrealized_pct(raw, total_cost)
++        # Separate reporting evidence from the legacy numeric/zero fallback
++        # used by existing portfolio consumers. Never turn absent broker data
++        # into an observed market value, even with a fresh last-price timestamp.
++        raw_value = raw.get("currentValue", raw.get("current_value"))
++        broker_value = _num(raw_value, math.nan) if not isinstance(raw_value, bool) else math.nan
+         positions.append({
+             "ticker": ticker,
+             "quantity": _qty(raw),
+             "market_value": _num(raw.get("currentValue") or raw.get("current_value")),
++            "broker_market_value": broker_value if math.isfinite(broker_value) and broker_value >= 0 else None,
+             "cost_basis": total_cost,
+             "unrealized_pl": round(_num(raw.get("currentValue") or raw.get("current_value")) - total_cost, 4),
+             "current_price": current_price,
+@@ -1389,6 +1399,7 @@
+         })
+     total_value = _num(payload.get("totalAccountValue") or payload.get("total_account_value"))
+     cash = _cash_buying_power(payload)
++    equity_source = "BROKER_TOTAL" if math.isfinite(total_value) and total_value > 0 else "ESTIMATED_OR_MISSING"
+     if total_value <= 0:
+         total_value = (cash or 0.0) + sum(_num(position.get("market_value")) for position in positions)
+     return {
+@@ -1396,6 +1407,9 @@
+         "reason": None if total_value > 0 and cash is not None else "public_portfolio_incomplete",
+         "broker": BROKER_BASE,
+         "equity": round(total_value, 2),
++        "account_key": hashlib.sha256(account_id.encode()).hexdigest()[:20] if account_id else None,
++        "account_received_at": account_received_at,
++        "equity_source": equity_source,
+         "cash_buying_power": round(cash, 2) if cash is not None else None,
+         "positions": positions,
+         "position_count": len(positions),
+diff --git a/backend/services/scheduler.py b/backend/services/scheduler.py
+--- a/backend/services/scheduler.py
++++ b/backend/services/scheduler.py
+@@ -378,6 +378,7 @@
+         "unrealized_plpc": row.get("unrealized_pct"),
+         "change_today": None,
+         "price_timestamp": row.get("price_timestamp"),
++        "broker_market_value": row.get("broker_market_value"),
+     }
+ 
+ 
+@@ -446,6 +447,9 @@
+             "account": {
+                 "status": "UNVERIFIED" if public_unverified else ("ACTIVE" if use_public_equities else (equity_account or {}).get("status")),
+                 "equity": public_equity.get("equity") if use_public_equities else (equity_account or {}).get("equity"),
++                "account_key": public_equity.get("account_key") if use_public_equities and not public_unverified else None,
++                "account_received_at": public_equity.get("account_received_at") if use_public_equities and not public_unverified else None,
++                "equity_source": public_equity.get("equity_source") if use_public_equities and not public_unverified else None,
+                 "cash": public_equity.get("cash_buying_power") if use_public_equities else (equity_account or {}).get("cash"),
+                 "buying_power": public_equity.get("cash_buying_power") if use_public_equities else (equity_account or {}).get("buying_power"),
+                 "trading_blocked": None if public_unverified else (False if use_public_equities else (equity_account or {}).get("trading_blocked")),
+diff --git a/backend/tests/test_daily_pnl.py b/backend/tests/test_daily_pnl.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_daily_pnl.py
+@@ -0,0 +1,137 @@
++from datetime import datetime, timedelta, timezone
++
++import pytest
++
++from services.daily_pnl import _execution_summary, bridge
++
++
++START = datetime(2026, 12, 21, 14, 30, tzinfo=timezone.utc)
++END = START + timedelta(hours=6, minutes=30)
++
++
++def snapshot(at, equity, quantity, value):
++    return {'snapshot_at': at.isoformat(), 'equities': {'broker': 'public', 'status': 'OBSERVED',
++            'account': {'status': 'ACTIVE', 'equity': equity, 'account_key': 'key'}, 'position_count': 1,
++            'positions': [{'symbol': 'TEST', 'qty': quantity, 'market_value': value, 'price_timestamp': at.isoformat()}],
++            'open_orders': []}}
++
++
++def fixture():
++    a, b = snapshot(START, 210, 10, 110), snapshot(END, 223, 6, 66)
++    t = (START + timedelta(hours=1)).isoformat()
++    events = [{'id': 's', 'timestamp': t, 'type': 'TRADE', 'side': 'SELL', 'quantity': 4,
++               'netAmount': 47, 'principalAmount': 48, 'fees': 1},
++              {'id': 'd', 'timestamp': t, 'type': 'MONEY_MOVEMENT', 'subType': 'DEPOSIT', 'netAmount': 10}]
++    lots = [{'entry_at': (START-timedelta(days=1)).isoformat(), 'ticker': 'TEST', 'quantity': 10,
++             'cash_cost': 101, 'buy_fees': 1, 'exit_allocations': [{'sell_id':'s', 'at':t, 'quantity':4}]}]
++    return a, b, events, lots, {'ok': True, 'generated_at': END.isoformat()}
++
++
++def run(args, **kwargs):
++    return bridge(*args, START, END, account_key='key', **kwargs)
++
++
++def test_overnight_partial_sale_cash_flow_and_fee_not_double_counted():
++    result = run(fixture())
++    assert result['equity_change'] == 13
++    assert result['components'] == {'external_flows': 10, 'realized_trade_gross': 8, 'trade_fees': -1,
++        'other_account_fees': 0, 'other_posted_activity': 0, 'open_pnl_change_gross': -4, 'unexplained_residual': 0}
++
++
++@pytest.mark.parametrize('failure', ['stale_snapshot', 'stale_mark', 'missing_fee', 'missing_lot', 'stale_accounting', 'different_account', 'capped'])
++def test_missing_evidence_never_forces_residual(failure):
++    a,b,events,lots,state = fixture()
++    if failure == 'stale_snapshot': a['snapshot_at'] = (START-timedelta(minutes=6)).isoformat()
++    if failure == 'stale_mark': a['equities']['positions'][0]['price_timestamp'] = (START-timedelta(minutes=6)).isoformat()
++    if failure == 'missing_fee': events[0].pop('fees')
++    if failure == 'missing_lot': lots.clear()
++    if failure == 'stale_accounting': state['generated_at'] = START.isoformat()
++    if failure == 'different_account': b['equities']['account']['account_key'] = 'other'
++    assert run((a,b,events,lots,state), capped=failure=='capped')['components']['unexplained_residual'] is None
++
++
++def test_unexplained_residual_is_visible_and_fractional_is_not_native():
++    a,b,events,lots,state = fixture()
++    b['equities']['account']['equity'] = 221
++    b['equities']['open_orders'] = [{'symbol':'TEST','side':'SELL','type':'STOP_LIMIT','status':'NEW','stop_price':10,'qty':6,'filled_quantity':0}]
++    assert run((a,b,events,lots,state))['components']['unexplained_residual'] == -2
++    b['equities']['positions'][0]['qty'] = 6.25
++    result = run((a,b,events,lots,state))
++    assert result['closing_protection']['whole_share_with_working_broker_stop'] == 0
++    assert result['closing_protection']['fractional_or_mixed'] == 1
++
++
++def test_ledger_label_alone_never_classifies_exit():
++    sale = {'id':'s','type':'TRADE','side':'SELL'}
++    r = dict(accounting_verified=True, broker_exit_verified=True, broker_exit_transaction_ids=['s'], close_reason='public_protective_stop_filled')
++    assert _execution_summary([sale], [r])['unclassified_exit_postings'] == 1
++    r['broker_exit_source'] = 'public_direct_protective_order_fill'
++    assert _execution_summary([sale], [r])['broker_stop_exit_postings'] == 1
++
++
++def test_estimated_equity_never_passes_as_observed():
++    a, b, events, lots, state = fixture()
++    b['equities']['account'].update(equity_source='ESTIMATED_OR_MISSING', account_received_at=END.isoformat())
++    result = run((a,b,events,lots,state))
++    assert result['equity_change'] is None
++    assert result['components']['unexplained_residual'] is None
++
++
++def test_new_snapshot_receipt_and_old_provisional():
++    a, b, events, lots, state = fixture()
++    assert run((a,b,events,lots,state))['status'] == 'PROVISIONAL'
++    for row, at in ((a, START), (b, END)):
++        row['equities']['account'].update(equity_source='BROKER_TOTAL', account_received_at=at.isoformat())
++    assert run((a,b,events,lots,state))['status'] == 'PROVISIONAL'
++    for row in (a, b):
++        position = row['equities']['positions'][0]
++        position['broker_market_value'] = position['market_value']
++    assert run((a,b,events,lots,state))['status'] == 'OBSERVED'
++    b['equities']['account']['account_received_at'] = (END-timedelta(minutes=6)).isoformat()
++    assert run((a,b,events,lots,state))['equity_change'] is None
++
++
++@pytest.mark.parametrize('representation', ['null', 'nonnumeric', 'old_zero'])
++def test_missing_position_market_value_keeps_known_equity_but_unknown_open_pnl(representation):
++    a, b = snapshot(START, 210, 10, 110), snapshot(END, 210, 10, 0)
++    for row, at in ((a, START), (b, END)):
++        row['equities']['account'].update(equity_source='BROKER_TOTAL', account_received_at=at.isoformat())
++    a['equities']['positions'][0]['broker_market_value'] = 110
++    if representation != 'old_zero':
++        b['equities']['positions'][0]['broker_market_value'] = None if representation == 'null' else 'invalid'
++    lots = [{'entry_at': (START-timedelta(days=1)).isoformat(), 'ticker': 'TEST', 'quantity': 10,
++             'cash_cost': 100, 'buy_fees': 0, 'exit_allocations': []}]
++    result = run((a,b,[],lots,{'ok':True,'generated_at':END.isoformat()}))
++    assert result['equity_change'] == 0
++    assert result['status'] == 'PARTIAL'
++    assert result['components']['open_pnl_change_gross'] is None
++    assert result['components']['unexplained_residual'] is None
++
++
++def test_previous_close_to_observation_is_not_regular_session_change():
++    friday = START - timedelta(days=3) + timedelta(hours=6, minutes=30)
++    def empty(at, equity):
++        r = snapshot(at, equity, 0, 0)
++        r['equities'].update(positions=[], position_count=0)
++        r['equities']['account'].update(equity_source='BROKER_TOTAL', account_received_at=at.isoformat())
++        return r
++    regular = bridge(empty(START, 970), empty(END, 970), [], [], {'ok':True,'generated_at':END.isoformat()}, START, END, account_key='key')
++    previous = bridge(empty(friday, 1000), empty(END, 970), [], [], {'ok':True,'generated_at':END.isoformat()}, friday, END, account_key='key')
++    assert regular['equity_change_pct'] == 0
++    assert previous['equity_change_pct'] == -3
++
++
++@pytest.mark.parametrize('value', [110, 0])
++def test_explicit_valid_position_value_and_unchanged_equity(value):
++    a,b = snapshot(START, 210, 10, 110), snapshot(END, 210, 10, value)
++    for row, at in ((a, START), (b, END)):
++        row['equities']['account'].update(equity_source='BROKER_TOTAL', account_received_at=at.isoformat())
++        position = row['equities']['positions'][0]
++        position['broker_market_value'] = position['market_value']
++    lots = [{'entry_at': (START-timedelta(days=1)).isoformat(), 'ticker': 'TEST', 'quantity': 10,
++             'cash_cost': 100, 'buy_fees': 0, 'exit_allocations': []}]
++    result = run((a,b,[],lots,{'ok':True,'generated_at':END.isoformat()}))
++    assert result['status'] == 'OBSERVED'
++    assert result['equity_change'] == 0
++    assert result['components']['open_pnl_change_gross'] == value - 110
++    assert result['components']['unexplained_residual'] == 110 - value
+diff --git a/backend/tests/test_public_snapshot_outage.py b/backend/tests/test_public_snapshot_outage.py
+--- a/backend/tests/test_public_snapshot_outage.py
++++ b/backend/tests/test_public_snapshot_outage.py
+@@ -41,3 +41,81 @@
+     a["positions"][0]["ticker"]="CHANGED"
+     assert b["positions"][0]["ticker"]=="ABC"
+     await public_execution.portfolio_state();assert len(calls)==2
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("reported", [120, None])
++async def test_portfolio_snapshot_records_explicit_equity_source(monkeypatch, reported):
++    from types import SimpleNamespace
++    import hashlib
++    monkeypatch.setattr(public_execution,"enabled",lambda:True)
++    class Client:
++        cfg=SimpleNamespace(account_id="fixture-account")
++        async def __aenter__(self): return self
++        async def __aexit__(self,*args): pass
++        async def portfolio(self):
++            return {"positions":[], "orders":[], "totalAccountValue":reported, "buyingPower":{"cashOnlyBuyingPower":120}}
++    monkeypatch.setattr(public_execution.public_api,"PublicAPIClient",lambda **kwargs:Client())
++    state=await public_execution._read_portfolio_state()
++    assert state["account_key"]==hashlib.sha256(b"fixture-account").hexdigest()[:20]
++    assert state["account_received_at"]
++    assert state["equity_source"]==("BROKER_TOTAL" if reported else "ESTIMATED_OR_MISSING")
++
++
++@pytest.mark.asyncio
++async def test_persisted_snapshot_carries_account_receipt_and_source(monkeypatch):
++    monkeypatch.setattr(public_execution,"enabled",lambda:True)
++    payload={"ok":True,"broker":"public","equity":120,"cash_buying_power":120,
++             "positions":[],"open_orders":[],"account_key":"synthetic","account_received_at":"2026-12-21T14:30:00+00:00","equity_source":"BROKER_TOTAL"}
++    monkeypatch.setattr(public_execution,"portfolio_state",AsyncMock(return_value=payload))
++    monkeypatch.setattr(trade_floor,"list_positions",AsyncMock(return_value=[]))
++    monkeypatch.setattr(trade_floor,"list_orders",AsyncMock(return_value=[]))
++    monkeypatch.setattr(trade_floor,"get_account",AsyncMock(return_value={"equity":1000}))
++    monkeypatch.setattr(options_desk,"positions",AsyncMock(return_value={"ok":True,"positions":[]}))
++    monkeypatch.setattr(options_desk,"orders",AsyncMock(return_value={"ok":True,"orders":[]}))
++    monkeypatch.setattr(options_desk,"account",AsyncMock(return_value={"ok":True,"account":{}}))
++    class C:
++        async def insert_one(self,row):self.row=row
++        async def update_one(self,q,u,**kw):self.row=u["$set"]
++    class DB:
++        live_position_snapshots=C();bot_state=C()
++    d=DB();monkeypatch.setattr(scheduler,"get_db",lambda:d)
++    await scheduler.persist_live_position_snapshot()
++    account=d.live_position_snapshots.row["equities"]["account"]
++    assert {k:account[k] for k in ("account_key","account_received_at","equity_source")} == {k:payload[k] for k in ("account_key","account_received_at","equity_source")}
++    assert public_execution.portfolio_state.await_count==1
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("value_fields,expected", [
++    ({}, None), ({"currentValue":None}, None), ({"currentValue":"bad"}, None),
++    ({"currentValue":"NaN"}, None), ({"currentValue":"Infinity"}, None),
++    ({"currentValue":True}, None), ({"currentValue":"-1"}, None),
++    ({"currentValue":"0"}, 0), ({"currentValue":0}, 0),
++    ({"currentValue":"110"}, 110), ({"current_value":"110"}, 110),
++    ({"currentValue":None,"current_value":"110"}, None),
++])
++async def test_public_mark_provenance_survives_snapshot_compaction(monkeypatch,value_fields,expected):
++    from types import SimpleNamespace
++    monkeypatch.setattr(public_execution,"enabled",lambda:True)
++    class Client:
++        cfg=SimpleNamespace(account_id="fixture-account")
++        async def __aenter__(self): return self
++        async def __aexit__(self,*args): pass
++        async def portfolio(self):
++            return {"positions":[{"instrument":{"symbol":"TEST"},"quantity":"10",
++                        "lastPrice":{"lastPrice":"11","timestamp":"2026-12-21T14:30:00+00:00"},
++                        "costBasis":{"totalCost":"100"},**value_fields}],
++                    "orders":[], "totalAccountValue":"210","buyingPower":{"cashOnlyBuyingPower":"100"}}
++    monkeypatch.setattr(public_execution.public_api,"PublicAPIClient",lambda **kwargs:Client())
++    state=await public_execution._read_portfolio_state()
++    assert state["equity"] == 210
++    row=state["positions"][0]
++    compact=scheduler._compact_public_position(row)
++    assert row["broker_market_value"] == expected
++    assert compact["broker_market_value"] == expected
++    assert compact["price_timestamp"] == "2026-12-21T14:30:00+00:00"
++    # Reporting evidence is additive; existing normalized market value is untouched.
++    legacy=public_execution._num(value_fields.get("currentValue") or value_fields.get("current_value"))
++    if legacy == legacy:
++        assert row["market_value"] == legacy
+diff --git a/docs/public-daily-pnl.md b/docs/public-daily-pnl.md
+new file mode 100644
+--- /dev/null
++++ b/docs/public-daily-pnl.md
+@@ -0,0 +1,15 @@
++# Public daily P&L review
++
++The portfolio card uses the retained Public equity and position snapshot at or up to five minutes before each regular-session boundary. Intraday the second boundary is the request time. The exchange calendar supplies early closes. Pre-market and overnight positions carry into the opening baseline; the unexplained residual describes the two displayed timestamps, not a previous-close-to-close account return.
++
++Realized P&L and both open marks use gross FIFO cost. The fee line contains execution fees posted inside the interval, including fees on still-open buys. Separate posted account fees, deposits/withdrawals and other cash activity bridge net account equity. Missing values remain unknown; position adjustments, unverified or incomplete ledger reads, malformed fills and stale marks prevent full reconciliation. Older snapshots lack an independently recorded account identity and are reported as provisional. Posted histories can lag executions. Stops in the closing snapshot do not prove execution or overnight coverage; exit mechanism is reported only where a single posted sell has a verified broker source.
++
++VPS preflight (review only): confirm release SHA, running service and PostgreSQL health. Inspect read-only retained Public snapshot timestamps/account scope and the latest accounting report; verify one known session with an overnight holding, a partial sale and a fee against broker records. Confirm unauthenticated requests cannot read the endpoint and verify unknown states on a missing or stale session. Compare precise values at the two displayed timestamps, not just the approximate daily percentage. No test trades. Deploy only after separate authorization; no order, risk, strategy or scheduler behavior changes are part of this review.
++
++T-Dot is a review branch and does not contain the deployed accounting producer. This card reads the deployed producer's retained schema and shows partial data if those records are absent. Do not deploy the T-Dot branch wholesale; port the panel diff onto the release and preserve its accounting producer and existing routes.
++
++For an exact-release integration, future retained snapshots also record a non-plaintext account identifier, broker account receipt timestamp and explicit equity source. The Daily P&L view rejects estimated totals or out-of-window receipts; historical snapshots without the new provenance remain provisional. This is metadata-only and does not change existing order eligibility, snapshot cadence, broker requests or the existing portfolio total.
++
++Position-value provenance: new snapshots retain a separate nullable broker market value for each holding. A missing, malformed, nonfinite or negative value is unknown, even if the last-price timestamp is current. A legacy zero is ambiguous and cannot reconcile open P&L; legacy nonzero marks are provisional. Existing portfolio and execution consumers retain their original numeric fields.
++
++The regular-session card is not Public's 1D return. [Public's one-day return FAQ](https://help.public.com/en/articles/16311431-how-is-my-one-day-return-calculated) uses the previous regular close for stocks/ETFs and a different starting point for crypto. An equity-total percentage is not a cash-flow-adjusted investment return. When comparing a claimed Public 1D equity-only reading, establish its observation time and price setting, compare same-account prior regular close, current regular open, and end/observation with their actual retained timestamps, and separately reconcile the overnight and regular segments and flows. Missing boundary evidence stays unknown; a successful different-session test is not an explanation of the claimed move.
+diff --git a/frontend/src/components/DailyPnL.jsx b/frontend/src/components/DailyPnL.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/DailyPnL.jsx
+@@ -0,0 +1,44 @@
++import React from "react";
++import { API } from "../config";
++import useDisplayResource from "../hooks/useDisplayResource";
++import { Card, tokens } from "./CrtShell";
++
++const fmt = v => Number.isFinite(v) ? v.toLocaleString("en-US", { style: "currency", currency: "USD" }) : "Unknown";
++const et = v => v && Number.isFinite(Date.parse(v)) ? new Date(v).toLocaleString("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short" }) : "Unknown";
++const parts = {
++  external_flows: "Net external flows", realized_trade_gross: "Realized trade P&L before fees",
++  trade_fees: "Execution fees", other_account_fees: "Other account fees", other_posted_activity: "Other posted activity",
++  open_pnl_change_gross: "Change in open P&L before fees", unexplained_residual: "Unexplained residual",
++};
++
++export function DailyPnLEvidence({ data, error, dateControl }) {
++  const p = data?.closing_protection;
++  const e = data?.execution_summary;
++  return <Card title="PUBLIC DAILY P&L" action={dateControl}>
++    {error || !data ? <div role="status">{error ? "Saved reconciliation unavailable" : "Loading saved reconciliation"}</div> : <>
++      <div style={{color: tokens.muted, overflowWrap: "anywhere"}}>
++        {data.date} · {data.window === "REGULAR_SESSION_TO_DATE" ? "Session to date" : "Regular session"} · {data.status}
++      </div>
++      <div style={{color: tokens.muted}}>Regular-session equity change, not Public’s 1D return. Prior-close to opening movement is excluded.</div>
++      <dl style={{display:"grid", gridTemplateColumns:"minmax(0, 1fr) auto", gap:"6px 12px", fontSize:12}}>
++        {[[`Opening equity · ${et(data.opening?.timestamp)}`, fmt(data.opening?.equity)],
++          [`Closing equity · ${et(data.closing?.timestamp)}`, fmt(data.closing?.equity)],
++          ["Account equity change", `${fmt(data.equity_change)}${Number.isFinite(data.equity_change_pct) ? ` (${data.equity_change_pct.toFixed(2)}%)` : ""}`],
++          ...Object.entries(parts).map(([k,label]) => [label, fmt(data.components?.[k])])].map(([label,value]) =>
++          <React.Fragment key={label}><dt style={{overflowWrap:"anywhere"}}>{label}</dt><dd style={{margin:0, textAlign:"right", fontVariantNumeric:"tabular-nums"}}>{value}</dd></React.Fragment>)}
++      </dl>
++      <div style={{color: tokens.muted}}>Accounting {et(data.accounting_at)} · {data.posted_rows ?? "Unknown"} posted records</div>
++      {p && <div style={{color:tokens.muted}}>Closing snapshot: {p.whole_share_with_working_broker_stop} whole-share holdings with working broker stops · {p.whole_share_without_verified_stop} whole-share without a verified stop · {p.fractional_or_mixed} fractional or mixed. Monitoring and fills not inferred.</div>}
++      {e && <div style={{color:tokens.muted}}>Mean fill vs. arrival midpoint: {Number.isFinite(e.mean_fill_vs_arrival_mid_pct) ? `${e.mean_fill_vs_arrival_mid_pct.toFixed(2)}%` : "Unknown"} ({e.drift_count}/{e.buy_postings} buys). Exit postings: {e.broker_stop_exit_postings} broker stop · {e.monitored_limit_exit_postings} monitored limit · {e.unclassified_exit_postings} unclassified.</div>}
++      {(data.notes || []).map(note => <div key={note} style={{color:"#fbbf24", overflowWrap:"anywhere"}}>{note}</div>)}
++    </>}
++  </Card>;
++}
++
++export default function DailyPnL() {
++  const [day, setDay] = React.useState("");
++  const query = day ? `?day=${encodeURIComponent(day)}` : "";
++  const result = useDisplayResource(`${API}/public/accounting/daily-pnl${query}`, 60000);
++  return <DailyPnLEvidence data={result?.data} error={result?.error}
++    dateControl={<input type="date" aria-label="P&L session date" value={day} onChange={event => setDay(event.target.value)} />} />;
++}
+diff --git a/frontend/src/components/DailyPnL.test.jsx b/frontend/src/components/DailyPnL.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/DailyPnL.test.jsx
+@@ -0,0 +1,20 @@
++import React from "react";
++import { renderToStaticMarkup } from "react-dom/server";
++import { DailyPnLEvidence } from "./DailyPnL";
++
++jest.mock("./CrtShell", () => ({ Card: ({ children }) => <section>{children}</section>, tokens: {} }));
++
++test("shows unknown components without implying zero", () => {
++  const html = renderToStaticMarkup(<DailyPnLEvidence data={{status:"PARTIAL", components:{external_flows:null, trade_fees:0}, notes:["Missing closing snapshot"]}} />);
++  expect(html).toContain("Unexplained residual");
++  expect(html).toContain("Unknown");
++  expect(html).toContain("$0.00");
++  expect(html).toContain("Missing closing snapshot");
++});
++
++test("reports the observed move and the residual separately", () => {
++  const html = renderToStaticMarkup(<DailyPnLEvidence data={{equity_change:-3, equity_change_pct:-3, components:{unexplained_residual:-1}}} />);
++  expect(html).toContain("-$3.00 (-3.00%)");
++  expect(html).toContain("-$1.00");
++  expect(html).toContain("Prior-close to opening movement is excluded.");
++});
+diff --git a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+--- a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
++++ b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+@@ -171,7 +171,8 @@
+   const signals = [];
+   axios.get.mockImplementation((url, options) => new Promise(() => signals.push(options.signal)));
+   await mount();
+-  expect(signals).toHaveLength(9);
++  expect(signals).toHaveLength(10);
++  expect(axios.get.mock.calls.some(([url]) => url.endsWith("/public/accounting/daily-pnl"))).toBe(true);
+   await act(async () => { root.unmount(); await flush(); });
+   expect(signals.every(signal => signal.aborted)).toBe(true);
+ });
+diff --git a/frontend/src/components/PortfolioManagerPage.jsx b/frontend/src/components/PortfolioManagerPage.jsx
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -1,4 +1,5 @@
+ import PublicProtection from "./PublicProtection";
++import DailyPnL from "./DailyPnL";
+ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+ import axios from "axios";
+ import useDisplayResource from "../hooks/useDisplayResource";
+@@ -256,6 +257,7 @@
+       }>
+       <style>{pmResponsiveCss}</style>
+       <PublicProtection />
++      <DailyPnL />
+       {Object.values(readErrors).some(Boolean) && <div role="alert" style={{ color: "#f87171", padding: 12, border: hairline, marginBottom: 16 }}>
+         Display unavailable: {Object.entries(readErrors).filter(([, value]) => value).map(([source]) => source).join(", ")}. Last successful data retained where available.
+       </div>}
