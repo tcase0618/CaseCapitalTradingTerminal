@@ -1,0 +1,675 @@
+diff --git a/backend/services/portfolio_manager.py b/backend/services/portfolio_manager.py
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -6,6 +6,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import logging
+ from copy import deepcopy
+ from datetime import datetime, timezone
+ from typing import Any
+@@ -13,6 +14,7 @@
+ from .db import get_db
+ from . import strategy_lifecycle, equity_sizing
+ 
++logger = logging.getLogger(__name__)
+ DEFAULT_EQUITY = 1000.0
+ MODE_PROFILES = {
+     "RISK_OFF": {
+@@ -514,6 +516,7 @@
+     regime: dict[str, Any] | None = None,
+     *,
+     _resolve_entry_strategy: bool = True,
++    independent_equity_theses: bool = False,
+     rebound_candidates: dict[str, list[dict[str, Any]]] | None = None,
+     sizing_policy: str = equity_sizing.PROFILE,
+ ) -> list[dict[str, Any]]:
+@@ -611,13 +614,28 @@
+             "reasons": reasons,
+             "cautions": cautions,
+         })
+-        if _resolve_entry_strategy:
++        # Independent entry-price policy candidate, frozen before order routing.
++        # Used for offline replay and shadow observation only.
++        try:
++            from . import pm_entry_reprice
++            out[-1]["entry_reprice_contract"] = pm_entry_reprice.freeze(
++                row, profile=row_profile, price=price, target=target, stop=stop,
++                score=score, action=action, regime=regime)
++        except Exception:
++            logger.exception("PM entry repricing evidence unavailable; allocation unchanged")
++        if _resolve_entry_strategy and independent_equity_theses and len(row.get("_entry_strategy_rows") or []) > 1:
++            # Explicit offline candidate only; no production caller passes this argument.
++            from . import pm_independent_theses
++            out[-1] = pm_independent_theses.repair(
++                row, out[-1], equity=equity, mode=mode, profile_override=profile_override,
++                regime=regime, sizing_policy=sizing_policy)
++        elif _resolve_entry_strategy:
+             out[-1] = _resolve_day2_overlap(
+                 row, out[-1], equity=equity, mode=mode,
+                 profile_override=profile_override, regime=regime,
+                 sizing_policy=sizing_policy,
+             )
+-        if (rebound_candidates or {}).get(ticker) and out[-1]["action"] in {"WATCH", "REJECT"}:
++        if not independent_equity_theses and (rebound_candidates or {}).get(ticker) and out[-1]["action"] in {"WATCH", "REJECT"}:
+             from . import rebound_entry_policy
+             original = {key: out[-1].get(key) for key in ("action", "pm_score", "risk_reward", "cautions")}
+             reviews = []
+@@ -1219,6 +1237,11 @@
+     recommendations = evaluate_rows(rows, equity=equity_basis, mode=active_mode, profile_override=profile_override, regime=regime,
+                                     rebound_candidates=rebound_candidates, sizing_policy=sizing_policy)
+     equity_execution_context = _apply_equity_book_constraints(recommendations, equity_book) if not equity else {"applied": False, "reason": "manual_equity_override"}
++    # Timestamp the actual recommendation packet, not the deterministic evaluator.
++    frozen_at = datetime.now(timezone.utc).isoformat()
++    for row in recommendations:
++        if isinstance(row.get("entry_reprice_contract"), dict):
++            row["entry_reprice_contract"]["frozen_at"] = frozen_at
+     summary = _summary(recommendations, equity_basis, active_mode, equity_source, regime)
+     summary["equity_execution_book"] = {
+         "broker": equity_book.get("broker"),
+diff --git a/backend/services/public_execution.py b/backend/services/public_execution.py
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -1789,8 +1789,16 @@
+             except Exception:
+                 logger.exception("Rebound pilot attribution unavailable; order rules unchanged")
+                 pilot_packet = {}
++            # Shadow the existing PM decision at the actual final quote.
++            # No new veto, order quantity, target, stop, or broker call.
++            try:
++                from . import pm_entry_reprice
++                entry_reprice_preview = pm_entry_reprice.preview(row, price, final_quote)
++            except Exception:
++                logger.exception("PM entry repricing preview unavailable; order rules unchanged")
++                entry_reprice_preview = {"authority": "SHADOW_ONLY", "status": "UNKNOWN", "reason": "preview_error"}
+             client_id = execution_safety.stable_client_order_id("public_pm", cycle_id or "", ticker, amount, prefix="public")
+-            claim = await execution_safety.claim_execution_intent(scope="public_equity", client_order_id=client_id, symbol=ticker, side="buy", metadata={"amount": amount, "price": price, "cycle_id": cycle_id})
++            claim = await execution_safety.claim_execution_intent(scope="public_equity", client_order_id=client_id, symbol=ticker, side="buy", metadata={"amount": amount, "price": price, "cycle_id": cycle_id, "entry_reprice_preview": entry_reprice_preview})
+             if not claim.get("ok"):
+                 rejected.append({"ticker": ticker, "reason": claim.get("reason") or "duplicate_execution_intent"})
+                 continue
+@@ -1844,6 +1852,7 @@
+                 structural_target=structural_target,
+                 ratchet_plan=ratchet_plan,
+             )
++            entry_decision["entry_reprice_preview"] = entry_reprice_preview
+             await get_db().tf_trades.insert_one(stamped({
+                 "client_order_id": client_id, "public_order_id": order_id, "broker_base": BROKER_BASE,
+                 "ticker": ticker, "instrument": "EQUITY", "notional": amount, "allocation_usd": amount,
+diff --git a/backend/services/pm_entry_reprice.py b/backend/services/pm_entry_reprice.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/pm_entry_reprice.py
+@@ -0,0 +1,202 @@
++"""Offline candidate for re-evaluating a frozen PM decision on the executable price.
++
++No broker calls and no order authority. The live execution integration only
++records the candidate decision. Existing PM thresholds are not modified.
++"""
++from math import isfinite
++from datetime import datetime, timedelta, timezone
++
++SCHEMA = "pm_entry_reprice_v1"
++RANK = {"REJECT": 0, "WATCH": 1, "STARTER": 2, "ACCUMULATE": 3}
++RULE_KEYS = ("starter_score","starter_rr","accumulate_score","accumulate_rr","watch_score")
++
++
++def numeric(value):
++    if isinstance(value, bool):
++        return None
++    try:
++        result = float(value)
++    except (TypeError, ValueError, OverflowError):
++        return None
++    return result if isfinite(result) else None
++
++
++def freeze(source, *, profile, price, target, stop, score, action, regime):
++    """Capture only inputs consumed by the existing scorer and action rules."""
++    from . import portfolio_manager as pm
++    risk_raw = (source.get("risk") or {}).get("score")
++    raw = {
++        "signals": pm._signals(source),
++        "scanner_family": "LOTTERY" if pm._is_lottery_row(source) else "CORE",
++        "risk": {"score": numeric(risk_raw)},
++        "squeeze": {"score": numeric(pm._num((source.get("squeeze") or {}).get("score")))},
++        "trade_score": numeric(pm._num(source.get("trade_score"))),
++        "signal_score": numeric(pm._num(source.get("signal_score"))),
++        "learning_score": numeric(pm._num(source.get("learning_score"))),
++        "case_score": numeric(pm._num(source.get("case_score") or (source.get("strategy_case") or {}).get("case_score"))),
++        "strategy_confidence": numeric(pm._num(source.get("strategy_confidence") or (source.get("strategy_case") or {}).get("confidence"))),
++        # The existing regime test only checks anchor presence, not underlying payloads.
++        "pead": {"active": pm._has_anchor_signal(pm._signals(source), source)},
++    }
++    return {"schema": SCHEMA, "frozen_at": None, "price": numeric(price), "target": numeric(target), "stop": numeric(stop),
++            "score": numeric(score), "action": action,
++            "profile": {k: numeric(profile.get(k)) for k in RULE_KEYS},
++            "regime": (regime or {}).get("status") or "green",
++            "inputs": raw, "price_source": source.get("price_source"),
++            "price_timestamp": source.get("price_timestamp") or source.get("quote_time"),
++            "target_source": source.get("target_source"),
++            "entry_low": numeric(source.get("entry_low")), "entry_high": numeric(source.get("entry_high")),
++            "red_green_setup": {k:(source.get("red_green_setup") or {}).get(k) for k in ("status","version","source","session","qualified","session_open","last_bar_at","reclaimed_at")},
++            "proxy": bool(source.get("target_is_proxy") or source.get("target_source")=="thesis_lane_proxy_pending_validation")}
++
++
++def _grade(contract, price):
++    from . import portfolio_manager as pm
++    target, stop, profile, row = contract["target"], contract["stop"], contract["profile"], contract["inputs"]
++    rr = pm._rr(pm._upside_pct(price,target),pm._downside_pct(price,stop))
++    score, _ = pm._pm_score(row,price,target,stop)
++    signals = pm._signals(row)
++    action = pm._action(score,rr,len(set(signals)),row["risk"]["score"],profile)
++    action, _ = pm._regime_adjusted_action(action,score,rr,signals,row,{"status":contract["regime"]},profile)
++    return score,rr,action
++
++
++def review(row, price):
++    """Compute the candidate outcome before submission; never place an order.
++
++    Reprice fixed geometry and only the score's price-sensitive component.
++    A lower tier needs fresh PM review rather than an automatic resize.
++    The candidate cannot upgrade any existing decision. Missing/routed/mutated
++    contracts stay unknown; proxy and pilot setups retain their own rules.
++    """
++    proposal = {"schema": SCHEMA, "authority": "SHADOW_ONLY", "status": "UNKNOWN",
++                "reason": None,"original_price":None,"executable_price":numeric(price),
++                "adverse_move_pct":None,"original_score":None,"repriced_score":None,
++                "original_rr":None,"repriced_rr":None,"original_action":None,"repriced_action":None}
++    def result(status, reason):
++        return {**proposal,"status":status,"reason":reason}
++    c = row.get("entry_reprice_contract")
++    if row.get("target_is_proxy") or row.get("target_source")=="thesis_lane_proxy_pending_validation":
++        return result("UNKNOWN","proxy_target_uses_separate_policy")
++    if row.get("rebound_entry_policy"):
++        return result("UNKNOWN","rebound_policy_has_separate_authority")
++    if not isinstance(c,dict) or c.get("schema")!=SCHEMA:
++        return result("UNKNOWN","missing_frozen_pm_contract")
++    try:
++        if c.get("proxy") or c["action"] not in ("STARTER","ACCUMULATE"):
++            return result("UNKNOWN","not_original_structural_approval")
++        original,target,stop,score = (numeric(c[k]) for k in ("price","target","stop","score"))
++        px=proposal["executable_price"]
++        if any(v is None for v in (original,target,stop,score,px)) or not 0<stop<original<target or px<=0:
++            return result("UNKNOWN","invalid_original_geometry_or_quote")
++        if (row.get("action")!=c["action"] or any(
++            numeric(row.get(k)) != expected for k,expected in
++            (("price",original),("target",target),("stop",stop),("pm_score",score))
++        )):
++            return result("UNKNOWN","decision_changed_after_freeze")
++        if any(numeric(c["profile"].get(k)) is None for k in RULE_KEYS):
++            return result("UNKNOWN","missing_frozen_rule")
++        raw=c["inputs"]
++        if numeric(raw["risk"]["score"]) is None:
++            return result("UNKNOWN","missing_original_risk_evidence")
++        if any(numeric(raw.get(k)) is None for k in ("trade_score","signal_score","learning_score","case_score","strategy_confidence")) or numeric(raw["squeeze"]["score"]) is None:
++            return result("UNKNOWN","invalid_original_score_inputs")
++        if not c.get("price_timestamp"):
++            return result("UNKNOWN","missing_original_price_timestamp")
++        from datetime import datetime
++        timestamp=datetime.fromisoformat(str(c["price_timestamp"]).replace("Z","+00:00"))
++        if timestamp.tzinfo is None:
++            return result("UNKNOWN","missing_original_price_timestamp")
++        original_score, original_rr, original_action=_grade(c,original)
++        if original_score!=score or original_action!=c["action"]:
++            return result("UNKNOWN","original_policy_does_not_replay")
++        proposal.update(original_price=original,original_score=score,original_rr=original_rr,
++                        original_action=original_action,adverse_move_pct=100*(px/original-1))
++        if not stop<px<target:
++            return result("REVALIDATE","executable_quote_outside_original_stop_target")
++        new_score,new_rr,new_action=_grade(c,px)
++        proposal.update(repriced_score=new_score,repriced_rr=new_rr,repriced_action=new_action)
++        if RANK[new_action]<RANK[original_action]:
++            return result("REVALIDATE","original_pm_action_no_longer_qualifies")
++        return result("KEEP","original_pm_action_still_qualifies_on_frozen_inputs")
++    except (KeyError, ValueError, TypeError, ArithmeticError):
++        return result("UNKNOWN","invalid_or_incomplete_frozen_contract")
++
++
++def entry_band_review(row, price):
++    """Candidate parity for normal scan and spread-watch approved entry ceiling.
++
++    Explicit two-sided band only. A missing band never becomes a blanket veto.
++    Below-band prices are recorded for review, not treated as an automatic failure.
++    """
++    out={"authority":"SHADOW_ONLY","status":"UNKNOWN","reason":None,"entry_low":None,"entry_high":None}
++    c=row.get("entry_reprice_contract")
++    px=numeric(price)
++    if not isinstance(c,dict) or c.get("schema")!=SCHEMA or px is None or px<=0:
++        return {**out,"reason":"missing_frozen_band_or_executable_quote"}
++    low,high=numeric(c.get("entry_low")),numeric(c.get("entry_high"))
++    if low is None or high is None or not 0<low<=high:
++        return {**out,"reason":"missing_or_invalid_explicit_entry_band"}
++    out.update(entry_low=low,entry_high=high)
++    if (numeric(row.get("entry_low"))!=low or numeric(row.get("entry_high"))!=high
++        or row.get("action")!=c.get("action") or c.get("action") not in ("STARTER","ACCUMULATE")
++        or numeric(row.get("price"))!=numeric(c.get("price"))):
++        return {**out,"reason":"entry_band_or_decision_changed_after_freeze"}
++    if px>high:
++        return {**out,"status":"REVALIDATE","reason":"executable_quote_above_approved_entry_band"}
++    if px<low:
++        return {**out,"status":"BELOW_BAND_REVIEW","reason":"executable_quote_below_entry_band"}
++    return {**out,"status":"KEEP","reason":"executable_quote_inside_explicit_entry_band"}
++
++
++def reclaim_review(row, quote, *, now=None):
++    """Exact-base Red Green lane: an old reclaim is not current confirmation."""
++    from .public_sessions import ET, session_now
++    selected=row.get("entry_strategy") or {}
++    identity=str(selected.get("strategy_id") or row.get("source_scan") or "").lower()
++    out={"authority":"SHADOW_ONLY","status":"NOT_APPLICABLE","reason":None,"opening_level":None}
++    if identity!="lottery_red_green":
++        return out
++    def unknown(reason):
++        return {**out,"status":"UNKNOWN","reason":reason}
++    c=row.get("entry_reprice_contract") or {}
++    setup=c.get("red_green_setup") or {}
++    if (setup.get("status")!="VERIFIED" or setup.get("qualified") is not True
++        or setup.get("version")!="public-discovery-evidence-v1"
++        or setup.get("source")!="Public_DAY_ONE_MINUTE_REGULAR_HOURS"):
++        return unknown("verified_red_green_reclaim_packet_missing")
++    if setup!={k:(row.get("red_green_setup") or {}).get(k) for k in setup}:
++        return unknown("reclaim_packet_changed_after_freeze")
++    def stamp(v):
++        try:
++            t=datetime.fromisoformat(str(v).replace("Z","+00:00"))
++            return t if t.tzinfo else None
++        except (TypeError,ValueError):
++            return None
++    now=now or datetime.now(timezone.utc)
++    q=quote or {}
++    qt,dt,last,reclaim=[stamp(v) for v in (q.get("quote_time"),c.get("frozen_at"),setup.get("last_bar_at"),setup.get("reclaimed_at"))]
++    level,bid,ask=map(numeric,(setup.get("session_open"),q.get("bid"),q.get("ask")))
++    if not all((qt,dt,last,reclaim,level,bid,ask)) or not 0<bid<=ask or level<=0:
++        return unknown("reclaim_or_quote_fields_missing")
++    if not (reclaim<=last+timedelta(minutes=1)<=dt<=qt<=now and now-qt<=timedelta(seconds=90)):
++        return unknown("reclaim_quote_chronology_or_freshness_unverified")
++    if setup.get("session")!=qt.astimezone(ET).date().isoformat() or setup.get("session")!=reclaim.astimezone(ET).date().isoformat() or session_now(qt)!="CORE":
++        return unknown("reclaim_not_same_regular_session")
++    out["opening_level"]=level
++    if ask<=level:
++        return {**out,"status":"REVALIDATE","reason":"verified_red_green_reclaim_failed_at_final_two_sided_quote"}
++    if bid>level:
++        return {**out,"status":"KEEP","reason":"price_above_reclaim_only_not_new_volume_confirmation"}
++    return {**out,"status":"UNKNOWN","reason":"two_sided_quote_straddles_reclaim"}
++
++
++def preview(row, price, quote=None, *, now=None):
++    repriced=review(row,price)
++    band=entry_band_review(row,price)
++    reclaim=reclaim_review(row,quote,now=now)
++    # All tests are conservative proposal logic, not an executable gate.
++    action=("WAIT_FOR_FRESH_PM" if "REVALIDATE" in (repriced["status"],band["status"],reclaim["status"])
++            else "ORIGINAL_ACTION_STILL_ELIGIBLE" if repriced["status"]=="KEEP" and band["status"]=="KEEP" and reclaim["status"] in ("KEEP","NOT_APPLICABLE")
++            else "INSUFFICIENT_EVIDENCE")
++    return {**repriced,"entry_band":band,"red_green_reclaim":reclaim,"proposed_execution_action":action}
+diff --git a/backend/services/pm_independent_theses.py b/backend/services/pm_independent_theses.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/pm_independent_theses.py
+@@ -0,0 +1,69 @@
++"""Offline alternative: one independently qualified equity thesis per ticker.
++
++The live evaluator never selects this experimental mode by default. Preserve
++all candidate discovery and display labels, but never pool scores or targets.
++"""
++from copy import deepcopy
++
++
++def repair(merged, baseline, *, equity, mode, profile_override, regime, sizing_policy):
++    from . import portfolio_manager as pm
++    candidates=[]
++    evaluated=[]
++    summaries=[]
++    sources=merged.get("_entry_strategy_rows") or []
++    def identity(source):
++        scan=source.get("strategy_scanner") or {}
++        family=str(scan.get("family") or source.get("scanner_family") or "CORE").upper()
++        key=str(scan.get("screener_id") or source.get("source_scan") or "CORE")
++        lane=str(scan.get("lane") or ("DAY2_CONTINUATION" if key=="lottery_day2_continuation" else "CORE"))
++        return family,key,lane
++    identities=[identity(s) for s in sources]
++    for source,ident in zip(sources,identities):
++        family,key,lane=ident
++        scanner=source.get("strategy_scanner") or {}
++        # Repeated observations of a lane require separately verified provenance.
++        # Do not pick the most flattering duplicate input as a new confirmation.
++        eligible_source=(identities.count(ident)==1 and not source.get("read_only") and not scanner.get("read_only")
++            and scanner.get("pm_routable",source.get("pm_routable",True)) and family in {"CORE","LOTTERY","PHARMA"})
++        if not eligible_source:
++            summaries.append({"strategy_id":key,"family":family,"lane":lane,"eligible":False,
++                              "reason":"duplicate_or_non_equity_or_read_only_source"})
++            continue
++        row=pm.evaluate_rows([deepcopy(source)],equity=equity,mode=mode,profile_override=profile_override,
++                            regime=regime,_resolve_entry_strategy=False,sizing_policy=sizing_policy)[0]
++        eligible=(row["action"] in {"STARTER","ACCUMULATE"} and row["allocation_usd"]>0
++                  and row.get("preferred_route")!="OPTION" and str(row.get("route") or "").upper()!="OPTION")
++        info={"strategy_id":key,"screener_id":key,"family":family,"lane":lane,"action":row["action"],
++              "pm_score":row["pm_score"],"approved":eligible,"eligible":eligible,"equity_route":eligible}
++        summaries.append(info)
++        evaluated.append((info,row))
++        # Day2 is a separately governed experimental lane. Never let the generic
++        # repair create a shortcut through its existing execution gate.
++        if eligible and lane.upper()!="DAY2_CONTINUATION" and key!="lottery_day2_continuation":
++            candidates.append((info,row))
++    meta={"version":"independent_equity_thesis_candidate_v1","authority":"OFFLINE_ONLY",
++          "baseline_action":baseline["action"],"baseline_score":baseline["pm_score"],"source_decisions":summaries}
++    if not candidates:
++        # Preserve original candidate discovery; no equity budget on a score
++        # manufactured by pooling unrelated inputs. Even if Day2 alone qualifies,
++        # keep the research candidate rather than bypass its separate approval.
++        representative=max(evaluated,key=lambda pair:(pair[1]["pm_score"],pair[0]["strategy_id"],pair[0]["family"],pair[0]["lane"]))[1] if evaluated else None
++        result=deepcopy(representative or baseline)
++        result["strategy_views"]=baseline.get("strategy_views") or []
++        result["scanner_sources"]=baseline.get("scanner_sources") or []
++        result["action"]="WATCH" if baseline["action"] in {"ACCUMULATE","STARTER","WATCH"} or result["action"] in {"ACCUMULATE","STARTER","WATCH"} else "REJECT"
++        result.update(allocation_usd=0.0,shares=0.0,risk_usd=0.0,position_pct=0.0,ratchet_plan={"enabled":False})
++        if representative is None:
++            result.update(pm_score=0.0,score_breakdown={},signals=[],risk_reward=0.0,target=None,stop=None)
++        result["entry_reprice_contract"]=None
++        result["entry_strategy"]=None
++        result["strategy_approvals"]=summaries
++        result["cautions"]=[*result.get("cautions",[]),"Offline candidate: no independently qualified non-Day2 equity thesis."]
++        result["independent_thesis_preview"]={**meta,"result":"NO_INDEPENDENT_EQUITY_APPROVAL"}
++        return result
++    winner,decision=max(candidates,key=lambda pair:(pair[1]["pm_score"],pair[0]["strategy_id"],pair[0]["family"],pair[0]["lane"]))
++    result={**decision,"strategy_views":baseline.get("strategy_views") or [],"scanner_sources":baseline.get("scanner_sources") or [],
++            "entry_strategy":winner,"entry_strategy_selection":"offline_independently_approved_non_day2",
++            "strategy_approvals":summaries,"independent_thesis_preview":{**meta,"result":"INDEPENDENT_EQUITY_APPROVAL","selected":winner["strategy_id"]}}
++    return result
+diff --git a/backend/tests/test_pm_entry_reprice.py b/backend/tests/test_pm_entry_reprice.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_pm_entry_reprice.py
+@@ -0,0 +1,112 @@
++from copy import deepcopy
++import pytest
++from services import portfolio_manager as pm, pm_entry_reprice as repricing
++
++def source(**overrides):
++    s={"ticker":"SYNTH","price":10,"target_blended":12,"stop_loss":9,"source_scan":"core","scanner_family":"CORE",
++       "signals":["a","b","c","d"],"trade_score":30,"signal_score":10,"learning_score":6,"squeeze":{"score":50},
++       "risk":{"score":20},"price_timestamp":"2026-12-21T15:00:00Z","target_source":"structural"}
++    return {**s,**overrides}
++
++def approval(**overrides):
++    return pm.evaluate_rows([source(**overrides)],equity=1000,mode="BALANCED")[0]
++
++def test_same_price_preserves_the_original_action_and_score():
++    row=approval()
++    assert row["action"]=="ACCUMULATE"
++    result=repricing.review(row,10)
++    assert result["status"]=="KEEP"
++    assert result["original_score"]==result["repriced_score"]==row["pm_score"]
++    assert result["original_rr"]==result["repriced_rr"]==2
++    assert result["authority"]=="SHADOW_ONLY"
++
++@pytest.mark.parametrize("price,expected,action",[(10.05,"KEEP","ACCUMULATE"),(10.2,"REVALIDATE","STARTER"),
++        (10.5,"REVALIDATE","WATCH"),(11,"REVALIDATE","WATCH"),(12,"REVALIDATE",None),(13,"REVALIDATE",None),(8,"REVALIDATE",None)])
++def test_repricing_no_arbitrary_extension_cap(price, expected, action):
++    row=approval()
++    original=deepcopy(row)
++    r=repricing.review(row,price)
++    assert r["status"]==expected
++    assert r["repriced_action"]==action
++    assert row==original
++
++@pytest.mark.parametrize("mode",["RISK_OFF","CONSERVATIVE","BALANCED","AGGRESSIVE"])
++@pytest.mark.parametrize("family",["CORE","LOTTERY"])
++@pytest.mark.parametrize("regime",["green","red","downtrend"])
++def test_repricing_matches_existing_pm_rules_in_each_profile(mode,family,regime):
++    raw=source(scanner_family=family,signals=["insider","a","b","c"],target_blended=15)
++    opts=dict(equity=1000,mode=mode,regime={"status":regime})
++    original=pm.evaluate_rows([raw],**opts)[0]
++    if original["action"] not in ("STARTER","ACCUMULATE"):
++        assert repricing.review(original,10)["status"]=="UNKNOWN"
++        return
++    for price in (10,10.1,10.5,11.5,13):
++        result=repricing.review(original,price)
++        expected=pm.evaluate_rows([{**raw,"price":price}],**opts)[0]
++        assert result["repriced_score"]==expected["pm_score"]
++        assert result["repriced_action"]==expected["action"]
++        assert result["status"]==("REVALIDATE" if repricing.RANK[expected["action"]]<repricing.RANK[original["action"]] else "KEEP")
++
++@pytest.mark.parametrize("case",["proxy","pilot","old_row","action_changed","mark_changed","risk_missing","mark_missing","nan"])
++def test_uncertainty_never_becomes_clearance(case):
++    raw=source()
++    if case=="risk_missing": raw.pop("risk")
++    if case=="mark_missing": raw.pop("price_timestamp")
++    row=pm.evaluate_rows([raw],equity=1000,mode="BALANCED")[0]
++    if case=="proxy": row["target_is_proxy"]=True
++    if case=="pilot": row["rebound_entry_policy"]={"enabled":True}
++    if case=="old_row": row.pop("entry_reprice_contract")
++    if case=="action_changed": row["action"]="STARTER"
++    if case=="mark_changed": row["price"]=10.1
++    if case=="nan": row["entry_reprice_contract"]["profile"]["starter_rr"]=float("nan")
++    assert repricing.review(row,10.05)["status"]=="UNKNOWN"
++
++def test_profile_override_respected_and_no_upgrade_authority():
++    raw=source()
++    row=pm.evaluate_rows([raw],equity=1000,mode="BALANCED", profile_override={"accumulate_score":90,"starter_rr":1.7})[0]
++    assert row["action"]=="STARTER"
++    assert repricing.review(row,10.2)["status"]=="REVALIDATE"
++    assert repricing.review(row,9.9)["status"]=="KEEP"
++    assert repricing.review(row,9.9)["authority"]=="SHADOW_ONLY"
++
++def test_entry_band_parity_preserves_existing_entry_limit_not_blanket_move_limit():
++    row=approval(entry_low=9.8,entry_high=10.02)
++    # At 10.04 the original PM still qualifies, but the existing buy band does not.
++    r=repricing.preview(row,10.04)
++    assert r["status"]=="KEEP"
++    assert r["entry_band"]["status"]=="REVALIDATE"
++    assert r["proposed_execution_action"]=="WAIT_FOR_FRESH_PM"
++    assert repricing.preview(row,10.02)["proposed_execution_action"]=="ORIGINAL_ACTION_STILL_ELIGIBLE"
++
++@pytest.mark.parametrize("band,expected", [({}, "UNKNOWN"),({"entry_high":10.05},"UNKNOWN"),
++    ({"entry_low":10.3,"entry_high":10.05},"UNKNOWN"),({"entry_low":10.0,"entry_high":11},"BELOW_BAND_REVIEW")])
++def test_band_unknown_or_below_is_not_an_automatic_veto(band,expected):
++    row=approval(**band)
++    out=repricing.preview(row,9.95)
++    assert out["entry_band"]["status"]==expected
++    assert out["proposed_execution_action"]=="INSUFFICIENT_EVIDENCE"
++
++def test_mutated_band_does_not_borrow_an_old_ceiling():
++    row=approval(entry_low=9.8,entry_high=10.1)
++    row["entry_high"]=10.5
++    assert repricing.preview(row,10)["entry_band"]["status"]=="UNKNOWN"
++
++@pytest.mark.parametrize("bid,ask,expected",[(9.8,9.9,"REVALIDATE"),(9.9,10.1,"UNKNOWN"),(10,10,"REVALIDATE"),(10.01,10.02,"KEEP")])
++def test_red_green_rechecks_retained_same_session_open(bid,ask,expected):
++    from datetime import datetime,timezone
++    row=approval(source_scan="lottery_red_green",scanner_family="LOTTERY",red_green_setup={
++        "status":"VERIFIED","qualified":True,"source":"Public_DAY_ONE_MINUTE_REGULAR_HOURS",
++        "version":"public-discovery-evidence-v1","session":"2026-12-21","session_open":10,
++        "reclaimed_at":"2026-12-21T15:00:00Z","last_bar_at":"2026-12-21T15:01:00Z"})
++    row["entry_reprice_contract"]["frozen_at"]="2026-12-21T15:02:10Z"
++    now=datetime(2026,12,21,15,2,45,tzinfo=timezone.utc)
++    out=repricing.reclaim_review(row,{"bid":bid,"ask":ask,"quote_time":"2026-12-21T15:02:30Z"},now=now)
++    assert out["status"]==expected
++
++def test_red_green_yesterday_missing_or_borrowed_reclaim_unknown():
++    from datetime import datetime,timezone
++    row=approval(source_scan="lottery_red_green",scanner_family="LOTTERY")
++    now=datetime(2026,12,21,15,2,45,tzinfo=timezone.utc)
++    assert repricing.reclaim_review(row,{"bid":10,"ask":10.1,"quote_time":"2026-12-21T15:02:30Z"},now=now)["status"]=="UNKNOWN"
++    row["entry_strategy"]={"strategy_id":"core","approved":True}
++    assert repricing.reclaim_review(row,{"bid":10,"ask":10.1,"quote_time":"2026-12-21T15:02:30Z"},now=now)["status"]=="NOT_APPLICABLE"
+diff --git a/backend/tests/test_pm_independent_theses.py b/backend/tests/test_pm_independent_theses.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_pm_independent_theses.py
+@@ -0,0 +1,67 @@
++from copy import deepcopy
++import pytest
++from services import portfolio_manager as pm
++
++def sources():
++    common=dict(ticker="SYNTH",price=10,stop_loss=9,target_blended=12,source_scan="core",
++                scanner_family="CORE",risk={"score":20},trade_score=20,signal_score=5,price_timestamp="2026-12-21T15:00:00Z")
++    core={**common,"signals":["MOMENTUM","VOLUME"]}
++    lot={**common,"source_scan":"lottery_red_green","scanner_family":"LOTTERY",
++         "strategy_scanner":{"screener_id":"lottery_red_green","lane":"RED_GREEN","family":"LOTTERY"},
++         "signals":["ATTENTION","STRUCTURE"]}
++    return core,lot
++
++def evaluate(a,b,repair=False):
++    return pm.evaluate_rows(pm._merge_strategy_rows(a,b),equity=1000,mode="BALANCED",independent_equity_theses=repair)[0]
++
++def test_non_day2_merged_signal_pool_inflates_unqualified_strategies():
++    a,b=sources(); before=deepcopy((a,b))
++    assert pm.evaluate_rows([a],equity=1000,mode="BALANCED")[0]["action"]=="REJECT"
++    assert pm.evaluate_rows([b],equity=1000,mode="BALANCED")[0]["action"]=="WATCH"
++    original=evaluate([a],[b]); fixed=evaluate([a],[b],True)
++    assert original["action"]=="STARTER" and original["pm_score"]==53.6
++    assert fixed["action"]=="WATCH" and fixed["pm_score"]==38.6 and fixed["allocation_usd"]==0
++    assert fixed["independent_thesis_preview"]["authority"]=="OFFLINE_ONLY"
++    assert fixed["independent_thesis_preview"]["result"]=="NO_INDEPENDENT_EQUITY_APPROVAL"
++    assert (a,b)==before
++
++def test_strong_core_keeps_own_score_target_and_stop_and_discovery_volume():
++    a,b=sources()
++    a.update(trade_score=40,signal_score=12,learning_score=8,signals=["MOMENTUM","VOLUME","CATALYST","STRUCTURE"],target_blended=13)
++    b.update(target_blended=19,stop_loss=8)
++    solo=pm.evaluate_rows([a],equity=1000,mode="BALANCED")[0]
++    fixed=evaluate([a],[b],True)
++    for key in ["action","pm_score","target","stop","signals","risk_reward","allocation_usd"]:
++        assert fixed[key]==solo[key]
++    assert fixed["entry_strategy"]["family"]=="CORE"
++    assert len(fixed["scanner_sources"])==2
++
++@pytest.mark.parametrize("excluded",["read_only","duplicate","options","day2"])
++def test_unqualified_or_separately_governed_lane_cannot_authorize_equity(excluded):
++    a,b=sources()
++    b.update(trade_score=40,signal_score=12,learning_score=8,signals=["MOMENTUM","VOLUME","CATALYST","STRUCTURE"],target_blended=16)
++    if excluded=="read_only": b["strategy_scanner"]["read_only"]=True
++    if excluded=="options": b["strategy_scanner"]["family"]="OPTIONS"; b["scanner_family"]="OPTIONS"
++    if excluded=="day2": b["strategy_scanner"]["lane"]="DAY2_CONTINUATION";b["source_scan"]="lottery_day2_continuation"
++    v=[b,deepcopy(b)] if excluded=="duplicate" else [b]
++    fixed=evaluate([a],v,True)
++    assert fixed["action"] in {"WATCH","REJECT"} and fixed["allocation_usd"]==0
++
++def test_source_order_cannot_pick_a_different_qualified_thesis():
++    a,b=sources()
++    a.update(trade_score=40,signal_score=12,learning_score=8,signals=["MOMENTUM","VOLUME","CATALYST","STRUCTURE"],target_blended=13)
++    b.update(trade_score=40,signal_score=12,learning_score=8,signals=["MOMENTUM","VOLUME","CATALYST","STRUCTURE"],target_blended=16)
++    first=evaluate([], [a,b],True); second=evaluate([], [b,a],True)
++    for key in ["action","pm_score","target","stop","entry_strategy"]:
++        assert first[key]==second[key]
++
++def test_discovery_count_and_single_source_approvals_unchanged():
++    a,b=sources()
++    x={**a,"ticker":"GOOD","signals":["a","b","c","d"],"trade_score":40,"signal_score":12,"learning_score":8,"target_blended":14}
++    y={**b,"ticker":"OTHER","signals":["a","b","c","d"],"trade_score":40,"signal_score":12,"learning_score":8,"target_blended":13}
++    merged=pm._merge_strategy_rows([a,x],[b,y])
++    before=pm.evaluate_rows(merged,equity=1000,mode="BALANCED")
++    after=pm.evaluate_rows(merged,equity=1000,mode="BALANCED",independent_equity_theses=True)
++    assert {q["ticker"] for q in before}=={q["ticker"] for q in after}=={"SYNTH","GOOD","OTHER"}
++    assert {q["ticker"] for q in after if q["action"] in ("ACCUMULATE","STARTER")}=={"GOOD","OTHER"}
++    assert next(q for q in after if q["ticker"]=="SYNTH")["allocation_usd"]==0
+diff --git a/backend/tests/test_public_execution_helpers.py b/backend/tests/test_public_execution_helpers.py
+--- a/backend/tests/test_public_execution_helpers.py
++++ b/backend/tests/test_public_execution_helpers.py
+@@ -920,6 +920,81 @@
+     assert fake_trades.docs[0]["entry_decision"]["day2_observation"]["quality"] == "UNAVAILABLE"
+ 
+ 
++@pytest.mark.asyncio
++async def test_public_late_quote_repricing_preview_does_not_change_order(monkeypatch):
++    class FakeClient:
++        def __init__(self):
++            self.submitted = []
++
++        async def __aenter__(self):
++            return self
++
++        async def __aexit__(self, *_):
++            return None
++
++        async def portfolio(self):
++            return {"positions": [], "buyingPower": {"cashOnlyBuyingPower": "12.00"}}
++
++        async def accounts(self):
++            return {"accounts": [{"accountId": "acct-1", "tradePermissions": "FULL"}]}
++
++        async def quotes(self, symbols):
++            row = {"symbol": "AAPL", "bid": 10.49, "ask": 10.50, "quoteTime": datetime.now(timezone.utc).isoformat()}
++            return {"quotes": [row]}
++
++        async def submit_equity_order(self, **kwargs):
++            self.submitted.append(kwargs)
++            return {"preflight": {"outcome": "SUCCESS"}, "order": {"orderId": "order-1"}}
++
++    class FakeCollection:
++        def __init__(self):
++            self.docs = []
++
++        async def insert_one(self, _doc):
++            self.docs.append(_doc)
++            return None
++
++    fake_client = FakeClient()
++    fake_trades = FakeCollection()
++    monkeypatch.setattr(public_execution.public_api, "PublicAPIClient", lambda **_kwargs: fake_client)
++    monkeypatch.setattr(public_execution.public_api, "config", lambda: SimpleNamespace(account_id="acct-1"))
++    monkeypatch.setattr(public_execution, "enabled", lambda: True)
++    monkeypatch.setattr(public_execution, "reconciliation_health", lambda: _healthy())
++    monkeypatch.setattr(public_execution.execution_safety, "add_risk_allowed", lambda _scope: _allowed())
++    monkeypatch.setattr(public_execution.execution_safety, "claim_execution_intent", lambda **_kwargs: _claimed())
++    monkeypatch.setattr(public_execution.execution_safety, "mark_execution_intent", lambda *_args, **_kwargs: _marked())
++    monkeypatch.setattr(public_execution, "get_db", lambda: SimpleNamespace(tf_trades=fake_trades))
++    monkeypatch.setattr(public_execution, "log_activity", _marked)
++    monkeypatch.setattr(public_execution, "_public_session_now", lambda: "CORE")
++    monkeypatch.setattr("services.trading_halts.fetch_halts", lambda: _clear_halts())
++    monkeypatch.setenv("LOTTERY_DAY2_LIVE_AUTOMATION_ENABLED", "true")
++    monkeypatch.setenv("LOTTERY_DAY2_MIN_PM_SCORE", "60")
++
++    pm_row = portfolio_manager.evaluate_rows([{
++        "ticker":"AAPL","price":10,"target_blended":12,"stop_loss":9,
++        "scanner_family":"CORE","signals":["a","b","c","d"],"trade_score":30,
++        "signal_score":10,"learning_score":6,"squeeze":{"score":50},"risk":{"score":20},
++        "price_timestamp":"2026-12-21T15:00:00Z","target_source":"structural",
++        "entry_low":9.9,"entry_high":10.1,
++    }],equity=1000,mode="BALANCED")[0]
++    assert pm_row["action"]=="ACCUMULATE"
++    pm_row["allocation_usd"]=6
++    result=await public_execution.execute_pm_equity([pm_row],cycle_id="cycle-1")
++    # Reproduces the existing contract gap: stable final quotes are accepted.
++    # The candidate computes the previous PM criteria, but is NOT active.
++    assert len(result["executed"])==1 and result["rejected"]==[]
++    assert len(fake_client.submitted)==1
++    assert fake_client.submitted[0]["limit_price"]==10.5
++    preview=fake_trades.docs[0]["entry_decision"]["entry_reprice_preview"]
++    assert preview["authority"]=="SHADOW_ONLY"
++    assert preview["status"]=="REVALIDATE"
++    assert preview["original_action"]=="ACCUMULATE"
++    assert preview["repriced_action"]=="WATCH"
++    assert preview["entry_band"]["status"]=="REVALIDATE"
++    assert preview["proposed_execution_action"]=="WAIT_FOR_FRESH_PM"
++    assert preview["original_rr"]==2 and preview["repriced_rr"]==1
++
++
+ def test_day2_entry_gate_defaults_to_shadow_and_requires_distinct_confirmation(monkeypatch):
+     row = {
+         "source_scan": "lottery_day2_continuation",
+diff --git a/docs/PM_ENTRY_REPAIR_REVIEW.md b/docs/PM_ENTRY_REPAIR_REVIEW.md
+new file mode 100644
+--- /dev/null
++++ b/docs/PM_ENTRY_REPAIR_REVIEW.md
+@@ -0,0 +1,16 @@
++# PM entry repair candidate — exact release 2f1d798
++**Review only.** The current runtime is unverified. This patch does not activate a strategy, change an order or make a profitability claim. Full-scan order behavior is deliberately unchanged; use offline mode for comparative tests only.
++
++## Confirmed contract gaps
++- PM evaluates score, risk/reward, approved action, target and stop at a reference mark. Public full scan verifies two fresh final quotes and rejects a move greater than 1% *between the quotes*, but does not apply original PM economics at its final limit. The simulated broker test proves equal final quotes $10.50 can reach submission after a $10.00 ACCUMULATE approval with $12 target and $9 stop. The original RR 2.0 becomes 1.0 and the same frozen PM rules produce WATCH. This is not a broker fill or a real-market outcome.
++- Spread watch has an explicit ceiling from entry_high (or PM mark); the ordinary full scan does not. New candidate reports a missed explicit band from the same frozen evidence; invalid or missing bands stay unknown, without inferring a general fallback cap. A fresh quote below the range is review context, not an automatic veto.
++- Red Green is a same-regular-session opening-reclaim setup. If an originally selected Red Green thesis has a verified same-session setup, a final two-sided quote wholly at or below its opening level invalidates the old price condition; a straddling quote stays unknown. A quote above the opening level proves only that price condition, not fresh volume/catalyst confirmation. An incidental overlay must not veto a different independently selected thesis.
++- On existing non-Day2 overlaps, PM can score an evidence union with maximum trade/analyst score, even when neither original source independently qualifies. Example: two separate 38.6 scores are Core REJECT and Red Green WATCH; merged score 53.6 upgrades to STARTER. Experimental `independent_equity_theses=True` mode keeps all ticker discoveries, chooses only the qualifying original equity lane using its own score/price/target/stop, excludes read-only/options/duplicate source identities from Public equity authority, and leaves Day2/rebound under separate approval. If no valid independent thesis qualifies, preserve research visibility, zero allocation. Default path unchanged; no production caller enables this option. Portfolio caps still run. An untouched historical candidate set is required to quantify recall and false positives.
++
++## First iteration and evidence limits
++Frozen PM input replay uses the exact existing PM scorer and action/regime rules, not a new universal threshold. It preserves or requests fresh approval; never upgrades a submitted allocation. The candidate is persisted as a SHADOW_ONLY preview before intent claim and on the resulting trade entry packet. No extra API requests. Scores/catalysts are frozen, not refreshed; do not call a KEEP result full new approval. Legacy or altered decisions, missing price-time or risk evidence, proxy targets and rebound-specific contracts are explicitly unknown for score repricing. Reclaim and explicit band checks are separate.
++
++Historical Dec21 actual ledger: 137 closed FIFO episodes, 65 wins/72 losses, net -$18.35. 90 structural geometries reconstruct, 77 have enough frozen version/score components for a restricted sensitivity. Balanced and Aggressive scenario thresholds would have deferred **zero** of those 77 at the *realized fill price*; Conservative 2 of 61 comparable approvals (1 win,1 loss; net -$0.28), Risk-Off 3 of 26 (1 win,2 losses; net -$0.96). These are same-sample hypothetical sensitivities, not simulated fills using quotes. Original PM overrides, regime and final quote receipts are absent; the exact rule cannot be backtested. Actual historical entry-low/high and independently sourced candidates are absent, so band and thesis-repair recall are unverified. Do not claim the repricing fix alone creates an edge.
++
++## Acceptance before future live proposal
++Use same original ticker universe and decision cutoffs, frozen independent lane inputs, catalyst dates and provider receipts, actual pre-submit quote and transaction IDs, compare unmodified vs candidate modes on untouched dates and names. Track coverage, retained winner/loser ratios, ordinary cases, gross/net, costs, drawdown, volume and fill rates. Do not automatically defer live entries based on a later observed fill or an unknown packet. Test disabled/shadow mode and existing order payload symmetry (including fallback), cross-session/holiday, duplicate/no action, and fraction/whole-share policies. No new live strategy, setting, deployment, or broker actions are authorized by this patch.
