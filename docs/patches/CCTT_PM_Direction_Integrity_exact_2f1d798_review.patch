@@ -1,0 +1,151 @@
+diff --git a/backend/services/pm_direction_integrity.py b/backend/services/pm_direction_integrity.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/pm_direction_integrity.py
+@@ -0,0 +1,78 @@
++"""Offline long-equity direction integrity prototype.
++
++The current PM's generic signal count and regime anchor can treat a documented
++bearish PEAD as a positive confirmation. Correct the decision inputs without
++deleting discovery, fabricating a negative weight, or granting execution authority.
++"""
++from copy import deepcopy
++from math import isfinite
++
++BEARISH={"PEAD_BEARISH_CONFIRMED","PEAD_BEARISH","BEARISH_CALL_RIP"}
++SCHEDULED={"UPCOMING_EARNINGS","EARNINGS_THIS_WEEK","PHARMA_PDUFA","PDUFA","FDA_CALENDAR"}
++BULLISH_PEAD={"PEAD_BULLISH_CONFIRMED","PEAD_BULLISH"}
++
++
++def project(row):
++    from . import portfolio_manager as pm
++    original=pm._signals(row)
++    pead=row.get("pead") or {}
++    bullish_pead=(isinstance(pead,dict) and pead.get("active") is True and pead.get("direction")=="BULLISH"
++                  and pead.get("source")=="earnings_engine" and pead.get("signal")=="PEAD_BULLISH_CONFIRMED")
++    kept=[]
++    omitted=[]
++    seen=set()
++    for value in original:
++        label=str(value).strip().upper()
++        if label in BEARISH:
++            omitted.append({"signal":value,"reason":"explicit_bearish_direction"})
++        elif label in SCHEDULED:
++            omitted.append({"signal":value,"reason":"scheduled_event_is_not_bullish_confirmation"})
++        elif label in BULLISH_PEAD and not bullish_pead:
++            omitted.append({"signal":value,"reason":"bullish_label_without_confirmed_pead_packet"})
++        elif label in seen:
++            omitted.append({"signal":value,"reason":"case_variant_duplicate"})
++        else:
++            kept.append(value);seen.add(label)
++    x=deepcopy(row)
++    x.update(signals=kept,evidence_signals=kept)
++    if not bullish_pead:
++        # Do not let _has_anchor_signal's generic pead.active check authorize a long
++        # based on an explicitly bearish post-print event or an unknown packet.
++        x["pead"]={}
++    risk=x.get("risk") or {}
++    risk_value=risk.get("score") if isinstance(risk,dict) else None
++    try:
++        known_risk=(not isinstance(risk_value,bool) and isfinite(float(risk_value)) and 0<=float(risk_value)<=100)
++    except (TypeError,ValueError,OverflowError):
++        known_risk=False
++    return x,{"authority":"OFFLINE_ONLY","raw_signals":original,"eligible_signals":kept,"excluded_signals":omitted,
++              "original_pead_direction":pead.get("direction") if isinstance(pead,dict) else None,
++              "bullish_pead_packet":bullish_pead,"risk_status":"REPORTED" if known_risk else "UNKNOWN",
++              "score_limit":"upstream trade/analyst/learning components remain frozen and may contain direction contamination"}
++
++
++def evaluate(core_rows,strategy_rows,**pm_options):
++    """Candidate PM replay. Only source inputs with reported risk reach PM sizing.
++
++    Read-only names remain in the returned discovery ledger. This is not a live
++    API or execution path. Caller may pass independent_equity_theses=True when
++    evaluating together with the separate review patch.
++    """
++    from . import portfolio_manager as pm
++    inputs=[("CORE",r) for r in core_rows]+[("STRATEGY",r) for r in strategy_rows]
++    discovery=[]
++    core,strategies=[],[]
++    for kind,row in inputs:
++        projected,annotation=project(row)
++        symbol=str(row.get("ticker") or "").strip().upper()
++        scan=row.get("strategy_scanner") or {}
++        routable=(annotation["risk_status"]=="REPORTED" and not row.get("read_only") and not scan.get("read_only")
++                  and row.get("pm_routable",True) and scan.get("pm_routable",True))
++        discovery.append({"ticker":symbol,"source":row.get("source_scan") or kind,"pm_routable":bool(routable),
++                          **annotation})
++        if routable:
++            (core if kind=="CORE" else strategies).append(projected)
++    result=pm.evaluate_rows(pm._merge_strategy_rows(core,strategies),**pm_options)
++    return {"authority":"OFFLINE_ONLY","discovery":discovery,"recommendations":result,
++            "discovered_tickers":len({x["ticker"] for x in discovery if x["ticker"]}),
++            "routable_tickers":len({x["ticker"] for x in discovery if x["ticker"] and x["pm_routable"]})}
+diff --git a/backend/tests/test_pm_direction_integrity.py b/backend/tests/test_pm_direction_integrity.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_pm_direction_integrity.py
+@@ -0,0 +1,49 @@
++from copy import deepcopy
++import pytest
++from services import portfolio_manager as pm, pm_direction_integrity as repair
++
++def row(**extras):
++    return dict(ticker="SYNTH",price=10,stop_loss=8,target_blended=16,scanner_family="CORE",source_scan="core",
++                risk={"score":15},trade_score=50,signal_score=10,learning_score=10,squeeze={"score":80},
++                strategy_case={"case_score":80,"confidence":.8},
++                **extras)
++
++@pytest.mark.parametrize("regime",["green","red","downtrend"])
++def test_explicit_bearish_pead_and_upcoming_event_do_not_qualify_long(regime):
++    r=row(signals=["PEAD_BEARISH_CONFIRMED","upcoming_earnings","HIGH_SHORT_INTEREST"],
++          pead={"active":True,"direction":"BEARISH","signal":"PEAD_BEARISH_CONFIRMED","source":"earnings_engine"})
++    copy=deepcopy(r)
++    baseline=pm.evaluate_rows([r],equity=1000,mode="BALANCED",regime={"status":regime})[0]
++    assert baseline["action"] in ("STARTER","ACCUMULATE")
++    if regime=="red":assert "red regime: anchor signal allowed at starter posture" in baseline["cautions"]
++    fixed=repair.evaluate([r],[],equity=1000,mode="BALANCED",regime={"status":regime})
++    assert fixed["discovered_tickers"]==1 and fixed["routable_tickers"]==1
++    result=fixed["recommendations"][0]
++    assert result["action"]=="WATCH" and result["allocation_usd"]==0
++    assert len(result["signals"])==1 and r==copy
++
++def test_verified_bullish_context_and_other_confirmation_survive():
++    r=row(signals=["PEAD_BULLISH_CONFIRMED","MOMENTUM","insider_cluster_buy"],
++          pead={"active":True,"direction":"BULLISH","signal":"PEAD_BULLISH_CONFIRMED","source":"earnings_engine"})
++    out=repair.evaluate([r],[],equity=1000,regime={"status":"red"})
++    assert out["recommendations"][0]["action"]=="STARTER"
++    assert out["discovery"][0]["bullish_pead_packet"]
++
++def test_bullish_label_without_packet_not_anchor():
++    r=row(signals=["PEAD_BULLISH_CONFIRMED","MOMENTUM","VOLUME"])
++    out=repair.evaluate([r],[],equity=1000,regime={"status":"red"})
++    assert out["recommendations"][0]["action"]=="WATCH"
++    assert out["discovery"][0]["excluded_signals"]==[{"signal":"PEAD_BULLISH_CONFIRMED","reason":"bullish_label_without_confirmed_pead_packet"}]
++
++@pytest.mark.parametrize("risk",[None,{},{"score":None},{"score":float("nan")},{"score":-1},{"score":101}])
++def test_missing_or_invalid_risk_retains_discovery_not_buy_authority(risk):
++    r=row(signals=["MOMENTUM","VOLUME","insider_cluster_buy"])
++    r["risk"]=risk
++    out=repair.evaluate([r],[],equity=1000,regime={"status":"green"})
++    assert out["discovered_tickers"]==1 and out["routable_tickers"]==0 and not out["recommendations"]
++
++def test_case_variant_dedup_preserves_signal_not_two_confirmations():
++    r=row(signals=["momentum","MOMENTUM","VOLUME"])
++    projected,meta=repair.project(r)
++    assert len(projected["signals"])==2
++    assert meta["excluded_signals"][0]["reason"]=="case_variant_duplicate"
+diff --git a/docs/PM_DIRECTION_INTEGRITY_REVIEW.md b/docs/PM_DIRECTION_INTEGRITY_REVIEW.md
+new file mode 100644
+--- /dev/null
++++ b/docs/PM_DIRECTION_INTEGRITY_REVIEW.md
+@@ -0,0 +1,9 @@
++# Long equity directional evidence candidate (exact 2f1d798)
++
++Offline implementation only. No production call site; no execution, order, risk-setting or deployment authority. The candidate keeps the original discovery universe and separates source evidence from PM allocation.
++
++## Reproduced
++The scanner explicitly appends PEAD_BEARISH_CONFIRMED when earnings_engine reports a completed bearish post-print reaction. PM's existing signal count counts this as a positive confirmation; its red/downtrend regime anchor accepts any signal containing "pead" or any active PEAD packet, even a bearish one. Scheduled earnings also counts as a signal. The synthetic regression has only HIGH_SHORT_INTEREST, upcoming_earnings and PEAD_BEARISH_CONFIRMED: existing PM approves ACCUMULATE in green/downtrend and STARTER in red, even though there is no bullish PEAD anchor. Offline candidate removes the explicitly negative and scheduled confirmations, keeps them in the discovery ledger, and produces WATCH with zero allocation while the ticker remains discovered. Verified bullish PEAD from the existing earnings engine packet plus independent signals still qualifies. Case duplicates are normalized once; missing or numerically invalid reported risk goes to research-only, not artificially safe PM score. The candidate does NOT infer new bearish penalties or suppress non-directional short interest for every strategy.
++
++## Historical replay sensitivity
++137 previously verified FIFO closes through Dec21, not the actual Dec23 session; 85 rows had sufficient rounded PM signal-component evidence to compare. 19 of them contained labels removed by the prototype. Under the fixed Balanced profile scenario, 84 qualified/measurable baseline cases had 46 wins, 38 losses, -$4.57 net; retained 80 (44 wins,36 losses,-$4.16); deferred 2 wins and 2 losses (-$0.41), 95.65% winner retention. Aggressive profile 85 (46:39,-$4.95) ->84 (46:38,-$4.27); Conservative 69 (39:30,-$2.95) ->63 (36:27,-$2.31); Risk-Off31 (17:14,-$3.12) ->30 (17:13,-$3.08). The scenario is not a causal replay: original thresholds/overrides/regime, complete upstream scores and pre-submit prices unavailable. The repriced signal count is one component, not a complete rescore. No mode became profitable. Do not activate this on the strength of the sample. Validate on independently retained original lane/source decisions and actual quote path, preserving broad candidate volume and comparing actual net outcomes/costs. Avoid retrospective tuning.
