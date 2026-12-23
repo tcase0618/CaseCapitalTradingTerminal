@@ -1,0 +1,443 @@
+diff --git a/backend/services/strategy_screeners.py b/backend/services/strategy_screeners.py
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -139,11 +139,16 @@
+     read_only: bool = False,
+     notes: list[str] | None = None,
+     learned_config: dict[str, Any] | None = None,
++    strict_source_contracts: bool = False,
+ ) -> dict[str, Any]:
+     ticker = _ticker(row.get("ticker") or row.get("underlying") or row.get("symbol"))
+     px = _num(price if price is not None else row.get("price") or row.get("last") or row.get("current_price"), 0)
+     score = max(0.0, min(100.0, float(score or 0)))
+     target, target_source = _thesis_target(row, family, lane, px)
++    if strict_source_contracts:
++        # Offline candidate; default routing and live source ingestion unchanged.
++        from . import strategy_source_integrity
++        target, target_source = strategy_source_integrity.target_candidate(row, family, lane, px)
+     stop = _num(row.get("stop_loss") or (row.get("risk") or {}).get("stop_loss"), 0)
+     if px > 0 and stop <= 0:
+         stop = 0.0
+@@ -165,7 +170,7 @@
+             row=row,
+             learned_config=learned_config,
+         )
+-    return {
++    result = {
+         "ticker": ticker,
+         "company": row.get("company") or row.get("name") or ticker,
+         "sector": row.get("sector") or row.get("industry") or "Unknown",
+@@ -221,6 +226,20 @@
+         "read_only": bool(read_only),
+         "raw_source": row,
+     }
++    if strict_source_contracts:
++        band=strategy_source_integrity.explicit_band(row)
++        risk=strategy_source_integrity.risk_evidence(row)
++        result["entry_low"],result["entry_high"]=band["low"],band["high"]
++        result["source_integrity"]={"authority":"OFFLINE_ONLY","entry_band":band,"risk":risk,
++            "upstream_target_source":row.get("target_source")}
++        if risk["status"]!="REPORTED":
++            # Retain discovery for research; don't fabricate approval-ready risk.
++            result["risk"]["score"]=None
++            result["pm_routable"]=False
++            result["read_only"]=True
++            result["strategy_scanner"]["pm_routable"]=False
++            result["strategy_scanner"]["read_only"]=True
++    return result
+ 
+ 
+ def _strategy_badges(strategy_case: dict[str, Any], row: dict[str, Any]) -> list[dict[str, Any]]:
+@@ -245,7 +264,7 @@
+         return None
+ 
+ 
+-def _lottery_family_rows(rows: list[dict[str, Any]], learned_config: dict[str, Any] | None = None) -> list[dict[str, Any]]:
++def _lottery_family_rows(rows: list[dict[str, Any]], learned_config: dict[str, Any] | None = None, *, strict_source_contracts: bool = False, now: datetime | None = None) -> list[dict[str, Any]]:
+     out: list[dict[str, Any]] = []
+     from .lottery import lottery_signal_groups, lottery_strategy_fits
+     for row in rows:
+@@ -286,13 +305,55 @@
+         lanes = [lane for lane in strategy_fits if lane in {"DAY2_CONTINUATION", "SUPERNOVA", "RED_GREEN", "CATALYST_RUNNER", "SERIAL_RUNNER"}]
+         if not lanes:
+             lanes = ["SIGNAL_CONFLUENCE"]
++        # Keep the discovery lane set from the original broad scanner; research
++        # eligibility is separate. Undated catalyst evidence cannot lend score
++        # or an independent confirmation group to every other lane.
++        strict_score, strict_groups, strict_review, scoring_row=score,signal_groups,None,row
++        if strict_source_contracts:
++            from . import strategy_source_integrity
++            strict_review=strategy_source_integrity.lottery_scoring_candidate(row,score,signal_groups,now or _now())
++            strict_score,strict_groups=strict_review["score"],strict_review["groups"]
++            scoring_row={**row,"signal_groups":strict_groups,"signals":strict_groups,"evidence_signals":strict_groups,
++                         # Keep raw labels for discovery separately, not as second confirmations
++                         # or as unverified catalyst score in strategy_ideology.
++                         "triggers":[],
++                         "components":{**(row.get("components") or {}),
++                           "catalyst":(row.get("components") or {}).get("catalyst",0) if strict_review["catalyst"]["status"]=="CURRENT_RECEIPT_CONTRACT_MET" else 0},
++                         "source_discovery_labels":list(row.get("triggers") or [])}
+         for lane in lanes:
+             screener_id = f"lottery_{lane.lower()}"
+-            built = _base_row(row=row, screener_id=screener_id, family="LOTTERY", lane=lane, score=score, learned_config=learned_config)
+-            built["signal_groups"] = signal_groups
+-            built["independent_signal_count"] = signal_count
+-            built["signal_band"] = f"{signal_count} SIGNALS" if signal_count < 5 else "5+ SIGNALS"
+-            built["signal_gate"] = "PASS_2_PLUS"
++            built = _base_row(row=scoring_row, screener_id=screener_id, family="LOTTERY", lane=lane, score=strict_score, learned_config=learned_config,
++                              strict_source_contracts=strict_source_contracts)
++            if strict_source_contracts:
++                built["source_integrity"]["lottery_score"]={**strict_review,"original_score":score,"original_groups":signal_groups}
++                if len(strict_groups)<2:
++                    built["pm_routable"]=False
++                    built["read_only"]=True
++                    built["strategy_scanner"]["pm_routable"]=False
++                    built["strategy_scanner"]["read_only"]=True
++                if lane == "SERIAL_RUNNER":
++                    history = strategy_source_integrity.serial_history(row,now or _now())
++                    built["source_integrity"]["serial_runner"]=history
++                    if history["status"]!="VERIFIED_PRIOR_HISTORY" or history["fresh_attention"]!="VERIFIED_CURRENT_RECLAIM":
++                        built["pm_routable"]=False
++                        built["read_only"]=True
++                        built["strategy_scanner"]["pm_routable"]=False
++                        built["strategy_scanner"]["read_only"]=True
++                if lane == "CATALYST_RUNNER":
++                    # The retained inputs cannot substantiate novelty or direction.
++                    # Keep the name and other independent lanes; this one is research-only.
++                    catalyst=strategy_source_integrity.catalyst_evidence(row,now or _now())
++                    built["source_integrity"]["catalyst"]=catalyst
++                    if catalyst["status"]!="CURRENT_RECEIPT_CONTRACT_MET":
++                        built["pm_routable"]=False
++                        built["read_only"]=True
++                        built["strategy_scanner"]["pm_routable"]=False
++                        built["strategy_scanner"]["read_only"]=True
++            built["signal_groups"] = strict_groups
++            group_count=len(strict_groups)
++            built["independent_signal_count"] = group_count
++            built["signal_band"] = f"{group_count} SIGNALS" if group_count < 5 else "5+ SIGNALS"
++            built["signal_gate"] = "PASS_2_PLUS" if group_count>=2 else "WATCH_INSUFFICIENT_VERIFIED_GROUPS"
+             built["strategy_fits"] = strategy_fits
+             out.append(built)
+         if dilution.get("active") or any(str((p or {}).get("key") or "").lower() == "dilution" for p in (row.get("penalties") or [])):
+diff --git a/backend/services/strategy_source_integrity.py b/backend/services/strategy_source_integrity.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/strategy_source_integrity.py
+@@ -0,0 +1,176 @@
++"""Offline strategy-lane source contract repair. No execution authority.
++
++Distinguish a suggested buy range, structural target, proxy target, completed
++runner history, and a catalyst tag. Never infer point-in-time provider evidence
++from a local download timestamp.
++"""
++from datetime import datetime, timedelta
++from math import isfinite
++
++
++def finite(value):
++    if isinstance(value,bool):
++        return None
++    try:
++        result=float(value)
++    except (TypeError,ValueError,OverflowError):
++        return None
++    return result if isfinite(result) else None
++
++
++def stamp(value):
++    try:
++        d=datetime.fromisoformat(str(value).replace("Z","+00:00"))
++        return d if d.tzinfo else None
++    except (TypeError,ValueError):
++        return None
++
++
++def target_candidate(row,family,lane,px):
++    """Existing target resolver without treating an entry ceiling as profit.
++
++    Preserve explicit upstream proxy provenance. The existing lane proxy is
++    still available for research, but it remains a proxy.
++    """
++    from . import strategy_screeners
++    clean={**row,"targets":dict(row.get("targets") or {})}
++    clean.pop("entry_high",None)
++    clean["targets"].pop("entry_high",None)
++    target,source=strategy_screeners._thesis_target(clean,family,lane,px)
++    supplied=finite(row.get("target_blended") or (row.get("targets") or {}).get("target_blended"))
++    source_label=str(row.get("target_source") or "").lower()
++    if supplied and supplied>px and (row.get("target_is_proxy") or "proxy" in source_label):
++        # Preserve the existing executor's specific proxy label; also retain the
++        # original source label in the preview for transparent review.
++        source="thesis_lane_proxy_pending_validation"
++    return target,source
++
++
++def explicit_band(row):
++    low,high=finite(row.get("entry_low")),finite(row.get("entry_high"))
++    if low is None or high is None or not 0<low<=high:
++        return {"status":"UNKNOWN","low":None,"high":None,"source":"missing_or_invalid_explicit_band"}
++    return {"status":"RETAINED","low":low,"high":high,"source":"source_entry_band"}
++
++
++def risk_evidence(row):
++    raw=row.get("risk")
++    score=finite(raw.get("score")) if isinstance(raw,dict) else None
++    return {"status":"REPORTED" if score is not None and 0<=score<=100 else "UNKNOWN",
++            "score":score if score is not None and 0<=score<=100 else None,
++            "reason":"missing_or_invalid_reported_risk_score" if score is None or not 0<=score<=100 else "reported_score_not_independent_verification"}
++
++
++def serial_history(row,now):
++    """A relative-volume proxy alone is not verified prior-runner history."""
++    from . import discovery_evidence
++    d=row.get("discovery_evidence") or {}
++    out={"status":"UNKNOWN","events":[],"reason":None,"fresh_attention":"NOT_VERIFIED"}
++    if not isinstance(d,dict) or d.get("status")!="VERIFIED" or d.get("version")!=discovery_evidence.VERSION or d.get("source")!="Public_completed_daily_bars":
++        return {**out,"reason":"runner_label_or_relative_volume_is_not_history"}
++    observed=stamp(d.get("observed_at"))
++    if not observed or observed>now:
++        return {**out,"reason":"history_observation_time_unverified"}
++    try:
++        sessions=discovery_evidence.sessions_for(str(now.astimezone(discovery_evidence.NY).date()))
++        completed=sorted(s["day"] for s in sessions if s["close"]<now)
++    except Exception:
++        return {**out,"reason":"completed_calendar_unavailable"}
++    if len(completed)<20 or d.get("asof_session")!=completed[-1]:
++        return {**out,"reason":"history_not_as_of_latest_completed_session"}
++    events=d.get("prior_runner_events")
++    if not isinstance(events,list):
++        return {**out,"reason":"runner_event_history_missing"}
++    valid=[]
++    seen=set()
++    for event in events:
++        if not isinstance(event,dict):
++            return {**out,"reason":"malformed_runner_event"}
++        day,gain=event.get("day"),finite(event.get("gain_pct"))
++        if day in seen or day not in completed[-20:] or gain is None or gain<20:
++            return {**out,"reason":"malformed_or_out_of_window_runner_event"}
++        valid.append({"day":day,"gain_pct":gain});seen.add(day)
++    if not valid:
++        return {**out,"status":"NO_RUNNER_HISTORY","reason":"verified_window_had_no_20pct_completed_runner"}
++    # Prefer already verified, current same-session reclaim evidence. A raw
++    # Finviz RVOL number or its local retrieval timestamp is not a volume receipt.
++    reclaim=row.get("red_green_setup") or {}
++    last,reclaimed=stamp(reclaim.get("last_bar_at")),stamp(reclaim.get("reclaimed_at"))
++    mark=stamp(row.get("price_timestamp"))
++    level,price=finite(reclaim.get("session_open")),finite(row.get("price"))
++    same_wave=(reclaim.get("status")=="VERIFIED" and reclaim.get("qualified") is True
++        and reclaim.get("version")==discovery_evidence.VERSION
++        and reclaim.get("source")=="Public_DAY_ONE_MINUTE_REGULAR_HOURS"
++        and reclaim.get("session")==now.astimezone(discovery_evidence.NY).date().isoformat()
++        and all((last,reclaimed,mark,level,price)) and 0<level<price
++        and reclaimed<=last+timedelta(minutes=1)<=now
++        and timedelta(0)<=now-mark<=timedelta(minutes=5)
++        and mark>=last and now-last<=timedelta(minutes=5))
++    return {**out,"status":"VERIFIED_PRIOR_HISTORY","reason":"verified_history_with_current_reclaim" if same_wave else "completed_session_history_only_not_fresh_attention_confirmation",
++            "events":valid,"fresh_attention":"VERIFIED_CURRENT_RECLAIM" if same_wave else "NOT_VERIFIED"}
++
++
++def catalyst_evidence(row, now=None):
++    """Current tags are discovery context, not a dated, signed event receipt.
++
++    Existing row types do not consistently retain a single dated source event,
++    publication time, economic direction, and novelty through the lottery join.
++    Distinguish scheduled-event tags from claimed event types without promotion.
++    """
++    signals={str(s).upper() for s in row.get("signals") or []}
++    signals.update(str(s).upper() for s in row.get("triggers") or [])
++    scheduled=bool(row.get("earnings_this_week") or {"UPCOMING_EARNINGS","PHARMA_PDUFA","PDUFA","PHARMA/FDA"}&signals)
++    claims=[]
++    if row.get("contract") or row.get("contracts") or {"CONTRACT","CONTRACT_SURGE"}&signals: claims.append("contract_label")
++    if isinstance(row.get("pead"),dict) and row["pead"].get("active") is True: claims.append("active_pead_label")
++    if row.get("pharma") or "PHARMA/FDA" in signals: claims.append("pharma_label")
++    # Optional explicit evidence contract for an OFFLINE prototype; no current
++    # provider is assumed to populate it. A primary receipt must be independently
++    # verified upstream, including direction; this function only checks provenance
++    # fields and point-in-time boundaries, not whether a source claim is true.
++    if now is not None:
++        from . import discovery_evidence
++        try:
++            prior_close=max(s["close"] for s in discovery_evidence.sessions_for(now.astimezone(discovery_evidence.NY).date().isoformat()) if s["close"]<now)
++        except Exception:
++            prior_close=None
++        for receipt in row.get("catalyst_receipts") or []:
++            if not isinstance(receipt,dict):
++                continue
++            event,seen=stamp(receipt.get("published_at")),stamp(receipt.get("observed_at"))
++            if (prior_close and receipt.get("kind") in {"FDA_APPROVAL","CONTRACT_AWARD","EARNINGS_RELEASE"}
++                and receipt.get("source_class") in {"SEC_FILING","ISSUER_RELEASE","FDA_RELEASE"}
++                and receipt.get("source_verified") is True and receipt.get("direction")=="POSITIVE"
++                and receipt.get("source_id") and receipt.get("ticker")==row.get("ticker")
++                and all((event,seen)) and prior_close<event<=seen<=now):
++                return {"status":"CURRENT_RECEIPT_CONTRACT_MET","scheduled_event":scheduled,"claims":claims,
++                        "reason":"upstream_verified_receipt_contract_only_not_profitability_proof","source_id":receipt["source_id"]}
++    return {"status":"SCHEDULED_EVENT_NOT_DIRECTION" if scheduled else "LABEL_ONLY" if claims else "NO_VERIFIED_CATALYST",
++            "scheduled_event":scheduled,"claims":claims,
++            "reason":"no_verified_publication_direction_novelty_receipt_in_retained_lane_input"}
++
++
++def lottery_scoring_candidate(row, original_score, signal_groups, now):
++    """Do not let undated catalyst labels lend points to a different lane.
++
++    Preserve the original discovered lane set separately. Score only available
++    components; for partial snapshots, keep the derived result provisional.
++    """
++    receipt=catalyst_evidence(row,now)
++    allowed=receipt["status"]=="CURRENT_RECEIPT_CONTRACT_MET"
++    groups=list(dict.fromkeys(signal_groups))
++    if allowed:
++        return {"score":original_score,"groups":groups,"catalyst":receipt,"excluded_catalyst_points":0}
++    comps=row.get("components") or {}
++    value=finite(comps.get("catalyst")) or 0
++    value=max(0,value)
++    required={"gap_surge","rvol","float_tier","rotation","catalyst","short_interest","attention","universe","structure"}
++    if required<=set(comps) and all(finite(comps[key]) is not None for key in required):
++        deductions=[finite(x.get("points")) for x in row.get("penalties") or [] if isinstance(x,dict)]
++        if all(x is not None for x in deductions):
++            revised=max(0,min(100,sum(finite(comps[key]) for key in required)-value-sum(deductions)))
++        else:
++            revised=max(0,original_score-value)
++    else:
++        revised=max(0,original_score-value)
++    return {"score":revised,"groups":[g for g in groups if g!="CATALYST"],"catalyst":receipt,"excluded_catalyst_points":value}
+diff --git a/backend/tests/test_strategy_source_integrity.py b/backend/tests/test_strategy_source_integrity.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_strategy_source_integrity.py
+@@ -0,0 +1,113 @@
++from datetime import datetime,timezone,timedelta
++import pytest
++from services import strategy_screeners as s, strategy_source_integrity as integrity
++from services import discovery_evidence
++
++def row(**kwargs):
++    return {"ticker":"SYNTH","price":10,"risk":{"score":35},"entry_low":9.8,"entry_high":10.2,**kwargs}
++
++def build(r,strict=False, family="LOTTERY",lane="RED_GREEN"):
++    return s._base_row(row=r,screener_id="lottery_red_green",family=family,lane=lane,score=70,strict_source_contracts=strict)
++
++def test_entry_band_was_dropped_and_entry_ceiling_borrowed_as_target():
++    original=build(row())
++    repaired=build(row(),True)
++    assert "entry_high" not in original and original["target_source"]=="source_entry_high"
++    assert original["targets"]["target_blended"]==10.2 and original["target_is_proxy"] is False
++    assert repaired["entry_low"]==9.8 and repaired["entry_high"]==10.2
++    assert repaired["target_source"]=="thesis_lane_proxy_pending_validation"
++    assert repaired["target_is_proxy"] is True
++
++def test_proxy_provenance_survives_source_target():
++    r=row(target_blended=16,target_is_proxy=True,target_source="thesis_lane_proxy_pending_validation")
++    assert build(r)["target_is_proxy"] is False
++    assert build(r,True)["target_is_proxy"] is True
++    assert build(r,True)["targets"]["target_blended"]==16
++
++def test_explicit_structural_target_and_complete_risk_kept():
++    r=row(target_blended=15,target_source="source_resistance")
++    b=build(r,True)
++    assert b["target_is_proxy"] is False and b["targets"]["target_blended"]==15
++    assert b["pm_routable"] is True and b["source_integrity"]["risk"]["status"]=="REPORTED"
++
++@pytest.mark.parametrize("risk",[None,{},{"score":None},{"score":float("nan")},{"score":-1},{"score":101}])
++def test_missing_risk_not_silently_substituted_in_candidate(risk):
++    r=row(risk=risk)
++    b=build(r,True)
++    assert b["risk"]["score"] is None and b["read_only"] is True and b["pm_routable"] is False
++
++def lottery_row(**kwargs):
++    return row(score=80,eligible=True,components={"rvol":12,"gap_surge":13,"structure":6},
++               triggers=["GAP/SURGE","RVOL"],relative_volume=10,**kwargs)
++
++def test_rvol_proxy_keeps_discovery_and_supernova_but_not_serial_approval():
++    raw=lottery_row()
++    baseline=s._lottery_family_rows([raw])
++    candidate=s._lottery_family_rows([raw],strict_source_contracts=True)
++    assert {r["ticker"] for r in baseline}=={r["ticker"] for r in candidate}=={"SYNTH"}
++    assert {r["source_scan"] for r in baseline}=={r["source_scan"] for r in candidate}
++    serial=next(r for r in candidate if r["source_scan"]=="lottery_serial_runner")
++    supernova=next(r for r in candidate if r["source_scan"]=="lottery_supernova")
++    assert serial["read_only"] and not serial["pm_routable"]
++    assert supernova["pm_routable"]
++
++def test_verified_prior_runner_history_kept_not_claimed_fresh_wave():
++    now=datetime(2026,12,21,15,tzinfo=timezone.utc)
++    days=sorted(s["day"] for s in discovery_evidence.sessions_for("2026-12-21") if s["close"]<now)
++    packet={"status":"VERIFIED","version":discovery_evidence.VERSION,"source":"Public_completed_daily_bars",
++            "asof_session":days[-1],"observed_at":(now-timedelta(minutes=1)).isoformat(),
++            "prior_runner_events":[{"day":days[-3],"gain_pct":25}]}
++    raw=lottery_row(discovery_evidence=packet,prior_runner_events=packet["prior_runner_events"])
++    serial=next(r for r in s._lottery_family_rows([raw],strict_source_contracts=True,now=now) if r["source_scan"]=="lottery_serial_runner")
++    assert not serial["pm_routable"] and serial["read_only"]
++    assert serial["source_integrity"]["serial_runner"]["fresh_attention"]=="NOT_VERIFIED"
++    raw.update(price_timestamp="2026-12-21T14:59:45Z", red_green_setup={
++        "status":"VERIFIED","version":discovery_evidence.VERSION,"qualified":True,"source":"Public_DAY_ONE_MINUTE_REGULAR_HOURS",
++        "session":"2026-12-21","session_open":9.5,"reclaimed_at":"2026-12-21T14:57:00Z","last_bar_at":"2026-12-21T14:59:00Z"})
++    serial=next(r for r in s._lottery_family_rows([raw],strict_source_contracts=True,now=now) if r["source_scan"]=="lottery_serial_runner")
++    assert serial["pm_routable"] and serial["source_integrity"]["serial_runner"]["fresh_attention"]=="VERIFIED_CURRENT_RECLAIM"
++    packet["asof_session"]=days[-2]
++    assert integrity.serial_history(raw,now)["status"]=="UNKNOWN"
++
++def test_scheduled_earnings_not_new_bullish_catalyst():
++    raw=row(score=80,eligible=True,components={"rvol":10,"gap_surge":13,"catalyst":15},
++             triggers=["GAP/SURGE","RVOL","EARNINGS"],earnings_this_week=True)
++    baseline=s._lottery_family_rows([raw])
++    fixed=s._lottery_family_rows([raw],strict_source_contracts=True)
++    old=next(r for r in baseline if r["source_scan"]=="lottery_catalyst_runner")
++    new=next(r for r in fixed if r["source_scan"]=="lottery_catalyst_runner")
++    assert old["pm_routable"] and new["read_only"] and not new["pm_routable"]
++    assert new["source_integrity"]["catalyst"]["status"]=="SCHEDULED_EVENT_NOT_DIRECTION"
++    assert any(r["pm_routable"] for r in fixed if r["source_scan"]=="lottery_supernova")
++
++@pytest.mark.parametrize("variant,allowed",[("valid",True),("late_arrival",False),("future",False),("old",False),("ticker_mismatch",False),("unverified",False),("negative",False)])
++def test_catalyst_receipt_must_be_point_in_time_and_scoped(variant,allowed):
++    now=datetime(2026,12,21,15,tzinfo=timezone.utc)
++    event={"ticker":"SYNTH","kind":"CONTRACT_AWARD","source_class":"SEC_FILING","source_verified":True,
++           "source_id":"synthetic-0001","direction":"POSITIVE","published_at":"2026-12-21T14:00:00Z","observed_at":"2026-12-21T14:01:00Z"}
++    if variant=="late_arrival":event["observed_at"]="2026-12-21T15:01:00Z"
++    if variant=="future":event["published_at"]="2026-12-21T16:00:00Z"
++    if variant=="old":event["published_at"]="2026-12-18T14:00:00Z"
++    if variant=="ticker_mismatch":event["ticker"]="OTHER"
++    if variant=="unverified":event["source_verified"]=False
++    if variant=="negative":event["direction"]="NEGATIVE"
++    raw=row(score=80,eligible=True,components={"rvol":10,"gap_surge":13,"catalyst":15},
++             triggers=["GAP/SURGE","RVOL","CONTRACT"],contract={"label":"synthetic"},catalyst_receipts=[event])
++    candidate=s._lottery_family_rows([raw],strict_source_contracts=True,now=now)
++    selected=next(r for r in candidate if r["source_scan"]=="lottery_catalyst_runner")
++    assert selected["pm_routable"] is allowed
++    assert len({r["ticker"] for r in candidate})==1
++
++def test_undated_catalyst_cannot_lend_points_or_group_to_supernova():
++    raw=row(score=80,eligible=True,components={"rvol":10,"gap_surge":13,"catalyst":15},
++            triggers=["GAP/SURGE","RVOL","EARNINGS"],earnings_this_week=True)
++    b=s._lottery_family_rows([raw]);c=s._lottery_family_rows([raw],strict_source_contracts=True)
++    a=next(r for r in b if r["source_scan"]=="lottery_supernova")
++    z=next(r for r in c if r["source_scan"]=="lottery_supernova")
++    assert a["strategy_scanner"]["native_score"]==80
++    assert z["strategy_scanner"]["native_score"]==65
++    assert "CATALYST" in a["signal_groups"] and "CATALYST" not in z["signal_groups"]
++    assert z["source_integrity"]["lottery_score"]["excluded_catalyst_points"]==15
++    assert z["strategy_case"]["case_score"] < a["strategy_case"]["case_score"]
++    assert z["strategy_case"]["evidence_count"]==2
++    assert z["pm_routable"]  # momentum + volume survive independently
+diff --git a/docs/STRATEGY_SOURCE_REPAIR_REVIEW.md b/docs/STRATEGY_SOURCE_REPAIR_REVIEW.md
+new file mode 100644
+--- /dev/null
++++ b/docs/STRATEGY_SOURCE_REPAIR_REVIEW.md
+@@ -0,0 +1,19 @@
++# Strategy source integrity candidate — exact release 2f1d798 (offline only)
++
++These are lane-specific offline repair prototypes. No production caller sets `strict_source_contracts=True`. No new broker/API calls, orders, settings, deployments or trading authority.
++
++## Reproduced source-level problems
++1. An explicit `entry_high` (suggested buy ceiling) is omitted by specialist _base_row while the target resolver can use that entry_high as a purported structural profit target. Separate the band and target; do not silently convert buy limits into expected returns.
++2. A supplied target already marked as a proxy may be reclassified as source_thesis_target and lose its proxy flag. Preserve the upstream proxy record as a proxy in the candidate and preserve the original source string.
++3. Missing risk score is currently filled with 35/55 by the specialist row builder. The strict candidate retains the stock as research-only with unknown risk, rather than treating a fabricated numeric fallback as evidence.
++4. A Serial Runner label can be generated solely from RVOL≥8, a generic "RUNNER" string, or sticky prior history. The candidate independently verifies completed-session history (latest as-of session; dated ≥20% events inside the same 20-session definition), and a fresh verified same-session opening reclaim is a supported new attention-wave condition. No current volume timestamp means RVOL alone is not verified new-wave evidence. Other independently qualified lanes stay visible and routable.
++5. Current Lottery catalyst scoring can award points on scheduled earnings, FDA candidate labels or undated contract fields. An upcoming event is not positive news. Keep broad discovery, but the strict candidate removes an unverified catalyst score and independent group from all lane scores, not simply the catalyst lane. It also removes raw trigger aliases as duplicate confirmations and removes unverified catalyst points in case-score construction. Catalyst Runner itself remains research-only absent a dated, point-in-time positive primary-source receipt. An optional receipt contract is tested with synthetic receipts (event timestamp after the previous regular close and observed before the decision, same ticker, primary source identity, direction). No existing provider is claimed to supply verified receipts; upstream validation must actually prove the event, direction, and source. A boolean alone is never evidence of profitability.
++
++## Test and iteration boundaries
++- The ticker and discovery lane set remains from the existing discovery logic; strict eligibility is separate. Unknown-risk, serial-history-only, and unverified-catalyst candidates remain research-visible, not deleted. Other independent lanes must pass their own evidence groups.
++- Current default scoring and order routing are unchanged. The mode has no live toggle and is not presented as a validated buy rule. The existing exit and broker safeguards stay intact.
++- Historical actual return archive through Dec21 contains 137 closed episodes but lacks provider-confirmed candidate receipt history, original explicit bands and complete source inputs. 16 explicitly proxy-target lots were 8 winners and 8 losers, so simply deleting them would discard winners. Proxy rows need their own verified contract/ratchet evaluation, not blanket exclusion. Serial history/reclaim and catalyst novelty cannot be reconstructed from retrospective outcome flags.
++- Before activation: actual retained source receipts, identical candidate universes and as-of decisions, independent date validation, capture false negatives, net returns/costs, fills and discovery volume, and test the exact combined release with the independent PM candidate. No new live rule based on synthetic qualification counts.
++
++## Combined synthetic replay
++Using six frozen, annotated synthetic Lottery inputs and applying the existing PM evaluator plus the explicit offline independent-thesis candidate: the unmodified source paths produce six PM-input tickers, 14 routable lanes and six mock approvals. Source-integrity candidate retains all six discovered names and 14 lane discoveries, routes seven lanes across five tickers, and preserves five mock PM approvals. The unknown-risk ticker remains discovery-only; one undated catalyst's separate Catalyst Runner approval is removed, but its independently qualified Supernova momentum/volume setup remains eligible. These are synthetic pass counts, not a gainer/loser ratio or proof of profitability. Combined exact-base P&L V4 + entry repair + source candidate full offline suite passed 1,791 tests. No changes deployed.
