@@ -1,0 +1,194 @@
+--- a/backend/services/pm_ratchet.py
++++ b/backend/services/pm_ratchet.py
+@@ -177,6 +177,7 @@
+     actions: list[dict[str, Any]] = []
+     coverage_initialized: list[str] = []
+     unpriced: list[str] = []
++    no_longer_open: list[str] = []
+     broker_scope = {"broker_base": "public"}
+     for trade in open_trades:
+         ticker = (trade.get("ticker") or "").upper()
+@@ -193,7 +194,6 @@
+         if not plan.get("enabled"):
+             plan = _public_account_protection_plan(entry, float(current))
+             initialized = True
+-            coverage_initialized.append(ticker)
+         ratchet_entry = _num(plan.get("anchor_price")) or entry
+         if ratchet_entry <= 0:
+             unpriced.append(ticker)
+@@ -231,9 +231,11 @@
+             })
+         if levels["active_stop"] > previous_stop:
+             updates["current_stop"] = levels["active_stop"]
++        event = None
++        action = None
+         if levels["ratchet_level"] > current_level or levels["active_stop"] > previous_stop:
+             updates["pm_ratchet_level"] = max(current_level, levels["ratchet_level"])
+-            await db.pm_ratchet_events.insert_one(stamped({
++            event = stamped({
+                 "client_order_id": trade.get("client_order_id"),
+                 "ticker": ticker,
+                 "entry": entry,
+@@ -249,30 +251,49 @@
+                 "source": source,
+                 "public_stop_policy": policy,
+                 "created_at": _now().isoformat(),
+-            }))
+-            actions.append({
++                "quote_reference": dict(mark) if isinstance(mark, dict) else None,
++                "observation_scope": "MONITOR_DETECTED_WHILE_LEDGER_OPEN",
++            })
++            action = {
+                 "ticker": ticker,
+                 "level": levels["ratchet_level"],
+                 "active_stop": levels["active_stop"],
+                 "active_target": levels["active_target"],
+                 "gain_pct": levels["gain_pct"],
+-            })
++            }
+         # Reapply maxima against the adapter's latest row rather than copying
+         # lower values from this earlier scan of positions.
+         maxima = {"current_stop": levels["active_stop"], "pm_active_stop": levels["active_stop"],
+                   "peak_price_since_entry": observed_peak, "pm_ratchet_level": max(current_level, levels["ratchet_level"])}
+         for key in maxima:
+             updates.pop(key, None)
+-        await db.tf_trades.update_one(
+-            {"$and": [{"client_order_id": trade.get("client_order_id")}, broker_scope]},
++        # The initial find may race broker reconciliation. Reapply its exact
++        # holding predicates on the write (locked-row CAS in Grade A adapter).
++        # Do not advance a closed/reconciled lot or report an event for it.
++        if not trade.get("client_order_id"):
++            no_longer_open.append(ticker)
++            continue
++        result = await db.tf_trades.update_one(
++            {"$and": [{"client_order_id": trade["client_order_id"],
++                       "status": "OPEN", "fill_status": "FILLED",
++                       "qty_remaining": {"$gt": 0}}, broker_scope]},
+             {"$set": updates, "$max": maxima},
+         )
++        if getattr(result, "matched_count", None) != 1:
++            no_longer_open.append(ticker)
++            continue
++        if initialized:
++            coverage_initialized.append(ticker)
++        if event is not None:
++            await db.pm_ratchet_events.insert_one(event)
++            actions.append(action)
+     return {
+         "checked": len(open_trades),
+         "ratcheted": len(actions),
+         "coverage_initialized": len(coverage_initialized),
+         "coverage_initialized_tickers": coverage_initialized,
+         "unpriced": sorted(set(unpriced)),
++        "no_longer_open_or_unacknowledged": sorted(set(no_longer_open)),
+         "actions": actions,
+         "ran_at": _now().isoformat(),
+     }
+--- a/backend/tests/test_pm_ratchet_public.py
++++ b/backend/tests/test_pm_ratchet_public.py
+@@ -53,6 +53,7 @@
+             trade.update(update["$set"])
+             for key, value in update.get("$max", {}).items():
+                 trade[key] = max(trade.get(key, value), value)
++            return SimpleNamespace(matched_count=1)
+ 
+     class Events:
+         async def insert_one(self, event):
+@@ -119,6 +120,7 @@
+ 
+         async def update_one(self, _query, update):
+             updates.append({**update["$set"], **update.get("$max", {})})
++            return SimpleNamespace(matched_count=1)
+ 
+     class Events:
+         async def insert_one(self, event):
+@@ -170,6 +172,7 @@
+ 
+         async def update_one(self, _query, update):
+             updates.append({**update["$set"], **update.get("$max", {})})
++            return SimpleNamespace(matched_count=1)
+ 
+     class Events:
+         async def insert_one(self, event):
+@@ -266,6 +269,7 @@
+ 
+         async def update_one(self, _query, update):
+             updates.append({**update["$set"], **update.get("$max", {})})
++            return SimpleNamespace(matched_count=1)
+ 
+     class Events:
+         async def insert_one(self, _event):
+--- a/backend/tests/test_public_ratchet_recovery.py
++++ b/backend/tests/test_public_ratchet_recovery.py
+@@ -95,6 +95,7 @@
+             maxima.append(update.get("$max", {}))
+             for key, value in update.get("$max", {}).items():
+                 trade[key] = max(trade.get(key, value), value)
++            return SimpleNamespace(matched_count=1)
+ 
+     db = SimpleNamespace(tf_trades=Trades(), pm_ratchet_events=SimpleNamespace(insert_one=AsyncMock()))
+     monkeypatch.setattr(pm_ratchet, "get_db", lambda: db)
+@@ -147,6 +148,7 @@
+         async def update_one(self, _query, update):
+             assert not set(state).intersection(update["$set"])
+             for key, value in update["$max"].items(): state[key] = max(state[key], value)
++            return SimpleNamespace(matched_count=1)
+     monkeypatch.setattr(pm_ratchet, "get_db", lambda: SimpleNamespace(tf_trades=Trades(), pm_ratchet_events=SimpleNamespace(insert_one=AsyncMock())))
+     await pm_ratchet._apply_public_ratchet_marks([stale], {"TEST": 106}, source="overlapping_callback")
+     assert state == {"current_stop": 135, "pm_active_stop": 135, "peak_price_since_entry": 145, "pm_ratchet_level": 40}
+--- /dev/null
++++ b/backend/tests/test_public_ratchet_closed_lot.py
+@@ -0,0 +1,53 @@
++from copy import deepcopy
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++from services import pm_ratchet
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("transition", ["CLOSED", "EMPTY", "PENDING", "STILL_OPEN", "NO_ACK"])
++async def test_ratchet_write_revalidates_holding_after_snapshot(monkeypatch, transition):
++    snapshot = {"client_order_id": "lot-1", "ticker": "ABC", "broker_base": "public",
++                "status": "OPEN", "fill_status": "FILLED", "qty_remaining": 1.0,
++                "filled_avg_price": 10.0, "peak_price_since_entry": 10.0,
++                "current_stop": 9.0, "pm_active_stop": 9.0,
++                "pm_ratchet_plan": {"enabled": True}}
++    current = deepcopy(snapshot)
++    # Simulate reconciliation between the original open-position read and
++    # write. The fake uses the exact same query predicate evaluator as the
++    # PostgreSQL adapter.
++    if transition == "CLOSED":
++        current["status"] = "CLOSED"
++    elif transition == "EMPTY":
++        current["qty_remaining"] = 0
++    elif transition == "PENDING":
++        current["fill_status"] = "PENDING"
++    before = deepcopy(current)
++    writes = []
++    from services.postgres_store import _matches, PostgresCollection
++    class Trades:
++        async def update_one(self, query, update):
++            if transition == "NO_ACK":
++                return None
++            if not _matches(current, query):
++                return SimpleNamespace(matched_count=0)
++            PostgresCollection._apply_update(current, update, inserted=False)
++            writes.append(deepcopy(current))
++            return SimpleNamespace(matched_count=1)
++    events = AsyncMock()
++    monkeypatch.setattr(pm_ratchet, "get_db", lambda: SimpleNamespace(
++        tf_trades=Trades(), pm_ratchet_events=SimpleNamespace(insert_one=events)))
++    mark = {"price": 12, "price_basis": "PUBLIC_FRESH_BID", "timestamp": "2026-12-23T15:00:00Z"}
++    result = await pm_ratchet._apply_public_ratchet_marks([snapshot], {"ABC": mark}, source="test")
++    if transition == "STILL_OPEN":
++        assert result["ratcheted"] == 1
++        assert writes and current["peak_price_since_entry"] == 12
++        assert current["current_stop"] == 11
++        assert events.await_count == 1
++        assert events.call_args.args[0]["quote_reference"] == mark
++    else:
++        assert not writes and current == before and result["ratcheted"] == 0
++        assert events.await_count == 0
++        assert result["no_longer_open_or_unacknowledged"] == ["ABC"]
