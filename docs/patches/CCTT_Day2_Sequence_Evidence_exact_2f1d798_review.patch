@@ -1,0 +1,306 @@
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -673,11 +673,17 @@
+         prices = await pricer.batch_live_price_meta(tickers, concurrency=8)
+     except Exception as exc:
+         logger.warning("Lottery League live price enrichment failed: %s", exc)
+-        return rows
++        # Clear prior receipt even when the legacy discovery mark survives.
++        return [{**row, "day2_quote_receipt": {}} for row in rows]
+     enriched = []
+     for row in rows:
+         ticker = str(row.get("ticker") or "").upper()
+         meta = prices.get(ticker) or {}
++        # Metadata only: this receipt does not change scanner scores or routing.
++        row = {**row, "day2_quote_receipt": {
++            k: meta.get(k) for k in ("ticker", "price", "provider_ts", "source",
++                                    "fresh", "delayed", "execution_eligible")
++        }}
+         if meta.get("price") is not None:
+             row = {
+                 **row,
+--- a/backend/services/day2_setup.py
++++ b/backend/services/day2_setup.py
+@@ -125,12 +125,27 @@
+             try:
+                 cached = await db.bot_state.find_one({"_id": key}, {"_id": 0}) or {}
+                 book = cached.get("bars") or {}
++                payload = None
+                 if cached.get("prior_session") != ctx[1]["day"] or not needed.issubset(book):
+                     payload = await asyncio.wait_for(client.bars(row["ticker"], days=12), timeout=5)
+                     book = {day: bar for day, bar in completed_bars(payload, now, sessions).items() if day in needed}
+                     if needed.issubset(book):
+                         await db.bot_state.update_one({"_id": key}, {"$set": {"prior_session": ctx[1]["day"], "bars": book, "source": "public", "fetched_at": now.isoformat()}}, upsert=True)
+                 row["day2_setup"] = classify(row, book, now, sessions)
++                # Shadow evidence only. The historical legacy classifier's
++                # outcome is unchanged and a cache lacking raw bars stays
++                # unverified rather than being fabricated into a receipt.
++                try:
++                    from . import day2_evidence_review, pricer
++                    review = day2_evidence_review.review_sequence(
++                        row, payload, row.get("day2_quote_receipt"), now, sessions,
++                        max_mark_age_seconds=pricer._live_price_max_age_seconds(),
++                    )
++                except Exception as exc:
++                    review = {"version": "day2-evidence-review-v1", "authority": "OFFLINE_ONLY",
++                              "qualified": False, "would_qualify": False, "status": "UNVERIFIED",
++                              "reason": f"review_unavailable:{type(exc).__name__}"}
++                row["day2_setup"]["evidence_review"] = review
+             except Exception as exc:
+                 row["day2_setup"] = {"version": VERSION, "qualified": False, "status": "UNVERIFIED", "reason": f"public_history_unavailable:{type(exc).__name__}"}
+     try:
+--- /dev/null
++++ b/backend/services/day2_evidence_review.py
+@@ -0,0 +1,112 @@
++"""Pure, offline Day-2 evidence replay. Never grants PM or execution authority."""
++from __future__ import annotations
++
++from datetime import date, datetime, timedelta
++import math
++
++from . import day2_setup
++
++VERSION = "day2-evidence-review-v1"
++
++
++def positive(value):
++    if isinstance(value, bool):
++        return None
++    try:
++        parsed = float(value)
++        return parsed if math.isfinite(parsed) and parsed > 0 else None
++    except (TypeError, ValueError, OverflowError):
++        return None
++
++
++def bar_day(raw):
++    value = raw.get("timestamp") or raw.get("date")
++    if not isinstance(value, str):
++        return None
++    try:
++        if len(value) == 10:
++            return date.fromisoformat(value).isoformat()
++        # Preserve the Public daily-bar session label convention, but reject
++        # fabricated suffixes rather than just trusting the first ten chars.
++        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        if at.tzinfo is None:
++            return None
++        return at.date().isoformat()
++    except ValueError:
++        return None
++
++
++def review_sequence(row, payload, quote, now, sessions, *, max_mark_age_seconds):
++    """Use retained provider packets, not a re-fetch or a cached summary.
++
++    This deliberately cannot be passed as a verified legacy day2_setup:
++    the version differs and qualified stays False even for a passing review.
++    The caller supplies the existing freshness budget, not a new trade rule.
++    """
++    result = {"version": VERSION, "authority": "OFFLINE_ONLY", "qualified": False,
++              "would_qualify": False, "observed_at": now.isoformat()}
++
++    def stop(reason, **extra):
++        return {**result, "status": "UNVERIFIED", "reason": reason, **extra}
++
++    ctx = day2_setup.context(now, sessions)
++    if not ctx:
++        return stop("session_calendar_unavailable")
++    _, prior, baseline = ctx
++    result.update(prior_session=prior["day"], baseline_session=baseline["day"])
++    symbol = str(row.get("ticker") or "").upper()
++    if (not isinstance(payload, dict) or not symbol
++            or str(payload.get("symbol") or "").upper() != symbol
++            or payload.get("dataProvider") != "PUBLIC_BARS"
++            or payload.get("dataFeed") != "public"
++            or not isinstance(payload.get("bars"), list)):
++        return stop("daily_provider_receipt_unverified")
++    needed = {s["day"] for s in (prior, baseline)}
++    if any(s["close"] > now for s in (prior, baseline)):
++        return stop("incomplete_prior_session")
++    counts = dict.fromkeys(needed, 0)
++    book = {}
++    for raw in payload["bars"]:
++        if not isinstance(raw, dict):
++            return stop("malformed_daily_packet")
++        day = bar_day(raw)
++        if day not in needed:
++            # If a malformed timestamp purports to be a required day, do not
++            # treat a second valid row as independent proof of that session.
++            prefix = str(raw.get("timestamp") or raw.get("date") or "")[:10]
++            if prefix in needed:
++                return stop("malformed_required_bar_timestamp")
++            continue
++        counts[day] += 1
++        if counts[day] > 1:
++            return stop("ambiguous_duplicate_daily_bar", counts=counts)
++        bar = {k: positive(raw.get(k)) for k in ("open", "high", "low", "close")}
++        if not all(bar.values()) or not bar["low"] <= min(bar["open"], bar["close"]) <= max(bar["open"], bar["close"]) <= bar["high"]:
++            return stop("malformed_required_daily_bar", counts=counts)
++        book[day] = bar
++    if needed != set(book):
++        return stop("missing_completed_prior_sessions", counts=counts)
++    ratio = book[prior["day"]]["open"] / book[baseline["day"]]["close"]
++    # Same discontinuity warning already used in discovery_evidence.
++    if ratio > 4 or ratio < .25 or row.get("reverse_split_30d") or row.get("split_today") or row.get("corporate_action_unadjusted"):
++        return stop("price_basis_requires_review", prior_open_to_baseline_close=ratio)
++    if (not isinstance(quote, dict) or str(quote.get("ticker") or "").upper() != symbol
++            or quote.get("fresh") is not True or quote.get("delayed") is not False
++            or quote.get("execution_eligible") is not True or not quote.get("source")):
++        return stop("quote_provider_receipt_unverified")
++    at = day2_setup.timestamp(quote.get("provider_ts"))
++    mark_at = day2_setup.timestamp(row.get("price_timestamp") or row.get("quote_time"))
++    px, mark = positive(quote.get("price")), positive(row.get("price"))
++    budget = positive(max_mark_age_seconds)
++    if not at or not mark_at or at != mark_at or not px or not mark or not budget:
++        return stop("quote_mark_binding_unverified")
++    if not math.isclose(px, mark, rel_tol=0, abs_tol=.00005):
++        return stop("quote_mark_price_mismatch")
++    age = (now - at).total_seconds()
++    if not 0 <= age <= budget:
++        return stop("quote_mark_stale_or_future", quote_age_seconds=age)
++    legacy = day2_setup.classify({**row, "price": px}, book, now, sessions)
++    return {**result, "status": "MEETS_SEQUENCE" if legacy["qualified"] else legacy["status"],
++            "reason": legacy["reason"], "would_qualify": legacy["qualified"],
++            "quote_age_seconds": age, "legacy_sequence": legacy,
++            "price_basis_note": "No extreme discontinuity found; independent corporate-action clearance not established."}
+--- /dev/null
++++ b/backend/tests/test_day2_evidence_review.py
+@@ -0,0 +1,137 @@
++from copy import deepcopy
++from datetime import datetime, timedelta, timezone
++
++import pytest
++from services import day2_setup as legacy, day2_evidence_review as review, lottery, public_execution
++
++NOW = datetime(2026, 12, 11, 15, tzinfo=timezone.utc)
++SESSIONS = [
++    {"day": "2026-12-09", "close": datetime(2026, 12, 9, 21, tzinfo=timezone.utc)},
++    {"day": "2026-12-10", "close": datetime(2026, 12, 10, 21, tzinfo=timezone.utc)},
++    {"day": "2026-12-11", "close": datetime(2026, 12, 11, 21, tzinfo=timezone.utc)},
++]
++BARS = {
++    "symbol": "ABC", "dataProvider": "PUBLIC_BARS", "dataFeed": "public",
++    "bars": [
++        {"timestamp": "2026-12-09", "open": 9, "low": 8, "high": 11, "close": 10},
++        {"timestamp": "2026-12-10", "open": 10, "low": 10, "high": 12, "close": 12},
++    ],
++}
++QUOTE = {"ticker": "ABC", "price": 13, "provider_ts": NOW.isoformat(),
++         "fresh": True, "delayed": False, "execution_eligible": True, "source": "public_quote"}
++
++
++def row(quote=QUOTE):
++    return {"ticker": "ABC", "price": quote["price"], "price_timestamp": quote["provider_ts"],
++            "signal_groups": ["MOMENTUM", "VOLUME", "ATTENTION"],
++            "components": {"gap_surge": 13, "rvol": 9}, "pm_score": 80,
++            "source_scan": "lottery_day2_continuation", "scanner_family": "LOTTERY"}
++
++
++def old(row_, bars):
++    return legacy.classify(row_, legacy.completed_bars(bars, NOW, SESSIONS), NOW, SESSIONS)
++
++
++def checked(row_, bars, receipt):
++    return review.review_sequence(row_, bars, receipt, NOW, SESSIONS, max_mark_age_seconds=1800)
++
++
++def test_valid_review_has_no_order_or_legacy_lane_authority(monkeypatch):
++    r = row()
++    packet = checked(r, BARS, QUOTE)
++    assert old(r, BARS)["qualified"]
++    assert packet["would_qualify"] and packet["qualified"] is False
++    assert packet["authority"] == "OFFLINE_ONLY"
++    assert "DAY2_CONTINUATION" not in lottery.lottery_strategy_fits({**r, "day2_setup": packet})
++    monkeypatch.delenv("LOTTERY_DAY2_LIVE_AUTOMATION_ENABLED", raising=False)
++    assert public_execution._day2_entry_gate(r) == (False, "lottery_day2_shadow_until_edge_proven")
++
++
++@pytest.mark.parametrize("kind,reason", [
++    ("stale", "quote_mark_stale_or_future"),
++    ("not_fresh", "quote_provider_receipt_unverified"),
++    ("missing", "quote_provider_receipt_unverified"),
++    ("duplicate", "ambiguous_duplicate_daily_bar"),
++    ("bad_date", "malformed_required_bar_timestamp"),
++    ("bool", "malformed_required_daily_bar"),
++    ("split", "price_basis_requires_review"),
++    ("wrong_symbol", "daily_provider_receipt_unverified"),
++    ("price_mismatch", "quote_mark_price_mismatch"),
++])
++def test_legacy_false_confirmation_is_not_valid_evidence(kind, reason, monkeypatch):
++    bars, quote = deepcopy(BARS), deepcopy(QUOTE)
++    r = row(quote)
++    if kind == "stale":
++        quote["provider_ts"] = (NOW - timedelta(hours=3)).isoformat()
++        r = row(quote)
++    elif kind == "not_fresh":
++        quote["fresh"] = False
++    elif kind == "missing":
++        quote = {}
++    elif kind == "duplicate":
++        bars["bars"].append({**bars["bars"][1], "high": 0})
++    elif kind == "bad_date":
++        bars["bars"][1]["timestamp"] = "2026-12-10garbage"
++    elif kind == "bool":
++        bars["bars"][1]["low"] = True
++    elif kind == "split":
++        bars["bars"][1].update(open=50, high=60, low=48, close=60)
++        quote["price"] = 65
++        r = row(quote)
++    elif kind == "wrong_symbol":
++        bars["symbol"] = "XYZ"
++    elif kind == "price_mismatch":
++        quote["price"] = 14
++    assert old(r, bars)["qualified"]
++    result = checked(r, bars, quote)
++    assert result["reason"] == reason and not result["would_qualify"]
++    # A name's independent Supernova discovery is retained; this isn't a
++    # portfolio veto. Legacy env-on gate is intentionally not changed.
++    assert "SUPERNOVA" in lottery.lottery_strategy_fits(r)
++    monkeypatch.setenv("LOTTERY_DAY2_LIVE_AUTOMATION_ENABLED", "true")
++    monkeypatch.setenv("LOTTERY_DAY2_MIN_PM_SCORE", "60")
++    assert public_execution._day2_entry_gate(r) == (True, None)
++
++
++@pytest.mark.asyncio
++async def test_existing_entry_pipeline_retains_shadow_without_new_reads_or_route_changes(monkeypatch):
++    from types import SimpleNamespace
++    from services import db, pricer, public_api
++
++    cache, calls = {}, []
++    class Collection:
++        async def find_one(self, query, projection):
++            return cache.get(query["_id"])
++        async def update_one(self, query, update, upsert):
++            cache[query["_id"]] = update["$set"]
++    class Client:
++        async def __aenter__(self): return self
++        async def __aexit__(self, *args): pass
++        async def bars(self, ticker, days):
++            calls.append(ticker)
++            return deepcopy(BARS)
++    async def prices(tickers, **kwargs):
++        return {t: {**QUOTE, "ticker": t, "age_seconds": 0} for t in tickers}
++    monkeypatch.setattr(legacy, "sessions_for", lambda day: SESSIONS)
++    monkeypatch.setattr(db, "get_db", lambda: SimpleNamespace(bot_state=Collection()))
++    monkeypatch.setattr(public_api, "PublicAPIClient", Client)
++    monkeypatch.setattr(pricer, "batch_live_price_meta", prices)
++    monkeypatch.setenv("SCANNER_LIVE_PRICE_MAX_AGE_SECONDS", "1800")
++
++    fresh = (await lottery._attach_live_price_meta([row()]))[0]
++    await legacy.enrich([fresh], now=NOW)
++    assert fresh["day2_setup"]["qualified"] is True
++    assert fresh["day2_setup"]["evidence_review"]["would_qualify"] is True
++    assert "DAY2_CONTINUATION" in lottery.lottery_strategy_fits(fresh)
++    cached = (await lottery._attach_live_price_meta([row()]))[0]
++    await legacy.enrich([cached], now=NOW)
++    assert cached["day2_setup"]["qualified"] is True
++    assert cached["day2_setup"]["evidence_review"]["status"] == "UNVERIFIED"
++    assert calls == ["ABC"]
++
++    async def unavailable(*args, **kwargs):
++        raise RuntimeError("provider unavailable")
++    monkeypatch.setattr(pricer, "batch_live_price_meta", unavailable)
++    failed = (await lottery._attach_live_price_meta([fresh]))[0]
++    assert failed["day2_quote_receipt"] == {}
++    assert failed["price"] == fresh["price"]  # unchanged discovery behavior
