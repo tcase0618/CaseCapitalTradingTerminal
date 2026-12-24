@@ -1,0 +1,269 @@
+diff --git a/backend/services/equity_shadow_lab.py b/backend/services/equity_shadow_lab.py
+--- a/backend/services/equity_shadow_lab.py
++++ b/backend/services/equity_shadow_lab.py
+@@ -11,6 +11,7 @@
+ from .db import get_db
+ 
+ VERSION = "equity-shadow-v1"
++OVERLAP_PROTOCOL = "overlap_adjusted_v2"
+ HORIZONS = (1, 3, 5, 10)
+ COST_BPS = (25, 100, 250)
+ MIN_BIN_SAMPLES = 30
+@@ -45,11 +46,33 @@
+ 
+ 
+ def evidence_audit(row: dict) -> dict:
+-    labels = sorted({str(s).strip().upper() for s in row.get("signals") or [] if str(s).strip()})
++    # Match the PM's explicit evidence source precedence. Do not interpret
++    # strings as iterables of characters or ambiguous mapping values as facts.
++    source = row.get("evidence_signals")
++    if source is None:
++        source = row.get("signals")
++    problem = None
++    raw = []
++    if source is None:
++        problem = "MISSING_LABELS"
++    elif isinstance(source, dict):
++        if any(not isinstance(k, str) or not k.strip() or type(v) is not bool for k, v in source.items()):
++            problem = "MALFORMED_LABEL"
++        raw = [k for k, v in source.items() if isinstance(k, str) and k.strip() and v is True]
++    elif isinstance(source, (list, tuple)):
++        if any(not isinstance(x, str) or not x.strip() for x in source):
++            problem = "MALFORMED_LABEL"
++        raw = [x for x in source if isinstance(x, str) and x.strip()]
++    else:
++        problem = "MALFORMED_LABEL_CONTAINER"
++    labels = sorted({s.strip().upper() for s in raw})
+     grouped: dict[str, list[str]] = defaultdict(list)
+     unknown = []
+     context = []
++    directions = [label for label in labels if "BEARISH" in label]
+     for label in labels:
++        if label in directions:
++            continue
+         if label in GROUPS:
+             grouped[GROUPS[label]].append(label)
+         elif label in CONTEXT_LABELS or label.startswith(("LOTTERY_", "STRATEGY_")):
+@@ -57,18 +80,48 @@
+         else:
+             unknown.append(label)
+     score = number(row.get("pm_score"))
+-    original_component = number((row.get("score_breakdown") or {}).get("signal_component"))
+-    shadow_component = min(30.0, len(grouped) * 7.5)
+-    adjusted = round(max(0.0, min(100.0, score - original_component + shadow_component)), 2) if score is not None and original_component is not None else None
+-    return {"raw_label_count": len(labels), "labels": labels, "overlap_families": dict(grouped),
++    breakdown = row.get("score_breakdown")
++    breakdown = breakdown if isinstance(breakdown, dict) else {}
++    original_component = number(breakdown.get("signal_component"))
++    expected_component = min(30.0, len(set(raw)) * 7.5)
++    if problem is None:
++        if directions:
++            problem = "DIRECTION_CONFLICT"
++        elif unknown:
++            problem = "UNCLASSIFIED_LABELS"
++        elif score is None or original_component is None:
++            problem = "MISSING_SCORE_COMPONENT"
++        elif not 0 <= score <= 100 or original_component != expected_component:
++            problem = "COMPONENT_MISMATCH"
++        elif score in (0, 100):
++            problem = "CLIPPED_PM_SCORE"
++    shadow_component = min(30.0, len(grouped) * 7.5) if problem is None else None
++    adjusted = round(max(0.0, min(100.0, score - original_component + shadow_component)), 2) if problem is None else None
++    return {"overlap_protocol": OVERLAP_PROTOCOL, "overlap_status": problem or "COMPARABLE",
++            "legacy_signal_cap_saturated": original_component == 30.0 if original_component is not None else None,
++            "raw_label_count": len(labels), "labels": labels, "overlap_families": dict(grouped),
+             "shadow_signal_component": shadow_component, "shadow_overlap_adjusted_points": adjusted,
+             "shadow_points_are_probability": False,
+             "overlapping_labels": {k: v for k, v in grouped.items() if len(v) > 1},
+             "evidence_family_count": len(grouped), "context_labels": context, "unclassified_labels": unknown,
+-            "independence_verified": False,
+-            "direction_conflicts": [label for label in labels if "BEARISH" in label],
+-            "learning_points": number((row.get("score_breakdown") or {}).get("learning_component")),
++            "independence_verified": False, "direction_conflicts": directions,
++            "learning_points": number(breakdown.get("learning_component")),
+             "live_score_changed": False}
++
++
++def _comparable_overlap(audit: dict) -> float | None:
++    if audit.get("overlap_protocol") != OVERLAP_PROTOCOL or audit.get("overlap_status") != "COMPARABLE":
++        return None
++    return number(audit.get("shadow_overlap_adjusted_points"))
++
++
++def _reviewable_evidence(audit: dict) -> dict:
++    # Preserve legacy records in storage. Their obsolete overlap values must
++    # never masquerade as a new comparable score on the reporting surface.
++    if audit.get("overlap_protocol") == OVERLAP_PROTOCOL:
++        return audit
++    return {**audit, "overlap_status": "LEGACY_UNVERIFIED",
++            "shadow_signal_component": None, "shadow_overlap_adjusted_points": None}
+ 
+ 
+ def strategy_ids(row: dict) -> list[str]:
+@@ -91,7 +144,10 @@
+ def calibration_for(row: dict, strategy: str, report: dict, now: datetime, *, variant: str = "raw") -> dict:
+     result = {"status": "INSUFFICIENT_DATA", "probability": None, "execution_effect": "none",
+               "target": "next_CORE_open_to_3_session_close_net_100bps_positive", "score_is_probability": False}
+-    bucket = score_bin(row.get("pm_score") if variant == "raw" else evidence_audit(row)["shadow_overlap_adjusted_points"])
++    if variant != "raw":
++        variant = OVERLAP_PROTOCOL
++        result["overlap_protocol"] = OVERLAP_PROTOCOL
++    bucket = score_bin(row.get("pm_score") if variant == "raw" else _comparable_overlap(evidence_audit(row)))
+     try:
+         if timestamp(report["generated_at"]) >= now:
+             return result
+@@ -265,7 +321,7 @@
+             stratum = "APPROVED" if row["action"] in {"STARTER", "ACCUMULATE"} else "NOT_APPROVED"
+             scorecards[(row["strategy_id"], horizon, stratum)].append((row, outcome))
+             if horizon == 3:
+-                for variant, score in [("raw", row.get("pm_score")), ("overlap_adjusted", (row.get("evidence_audit") or {}).get("shadow_overlap_adjusted_points"))]:
++                for variant, score in [("raw", row.get("pm_score")), (OVERLAP_PROTOCOL, _comparable_overlap(row.get("evidence_audit") or {}))]:
+                     bucket = score_bin(score)
+                     if bucket is not None:
+                         bins[calibration_key(row["strategy_id"], row["action"], bucket, variant)].append((row, outcome))
+@@ -291,13 +347,16 @@
+             continue
+         for field in ("calibration_at_observation", "overlap_calibration_at_observation"):
+             saved = row.get(field) or {}
++            if field == "overlap_calibration_at_observation" and saved.get("overlap_protocol") != OVERLAP_PROTOCOL:
++                continue
+             probability = number(saved.get("probability"))
+             if saved.get("status") == "SHADOW_ESTIMATE" and probability is not None:
+                 forward[(row["strategy_id"], field)].append((probability, float(three["returns"]["time_exit"]["100"] > 0)))
+     calibration_evaluation = [{"strategy_id": strategy, "prediction": field, "samples": len(values),
+                                "brier_score": sum((p-y)**2 for p, y in values)/len(values),
+                                "mean_predicted_probability": sum(p for p, _ in values)/len(values),
+-                               "observed_win_rate": sum(y for _, y in values)/len(values)}
++                               "observed_win_rate": sum(y for _, y in values)/len(values),
++                               **({"overlap_protocol": OVERLAP_PROTOCOL} if field == "overlap_calibration_at_observation" else {})}
+                               for (strategy, field), values in sorted(forward.items())]
+     cards = []
+     for (strategy, horizon, stratum), samples in sorted(scorecards.items()):
+@@ -335,7 +394,8 @@
+             "strategy_coverage": [{"strategy_id": strategy,
+                                    "observations": sum(r["strategy_id"] == strategy for r in observations),
+                                    "mature_episodes": sum(r["strategy_id"] == strategy for r in independent)} for strategy in strategies],
+-            "recent_evidence": [{key: r.get(key) for key in ("ticker", "strategy_id", "observed_at", "pm_score", "evidence_audit", "calibration_at_observation", "status")}
++            "recent_evidence": [{**{key: r.get(key) for key in ("ticker", "strategy_id", "observed_at", "pm_score", "calibration_at_observation", "status")},
++                                 "evidence_audit": _reviewable_evidence(r.get("evidence_audit") or {})}
+                                 for r in sorted(observations, key=lambda r: r["observed_at"], reverse=True)[:20]],
+             "limitations": ["Ten-session common maturity and overlap purging reduce sample size.",
+                             "Repeated ticker/date clusters across strategies are still correlated.",
+@@ -424,5 +484,14 @@
+ 
+ async def latest() -> dict:
+     result = await get_db().bot_state.find_one({"_id": "equity_shadow_lab"}, {"_id": 0})
+-    return result or {"version": VERSION, "mode": "SHADOW_ONLY", "execution_effect": "none",
+-                      "automatic_promotion": False, "status": "AWAITING_FORWARD_DATA", "strategy_scorecards": [], "calibration": {}}
++    if not result:
++        return {"version": VERSION, "mode": "SHADOW_ONLY", "execution_effect": "none",
++                "automatic_promotion": False, "status": "AWAITING_FORWARD_DATA", "strategy_scorecards": [], "calibration": {}}
++    # Older saved reports are not rewritten or regraded. Filter obsolete
++    # overlap bins and evidence at read time until new prospective data mature.
++    return {**result, "calibration": {k: v for k, v in (result.get("calibration") or {}).items()
++                                     if f"|{OVERLAP_PROTOCOL}|" in k or "|raw|" in k},
++            "recent_evidence": [{**r, "evidence_audit": _reviewable_evidence(r.get("evidence_audit") or {})}
++                                for r in result.get("recent_evidence") or []],
++            "forward_calibration_evaluation": [r for r in result.get("forward_calibration_evaluation") or []
++                                               if r.get("prediction") != "overlap_calibration_at_observation" or r.get("overlap_protocol") == OVERLAP_PROTOCOL]}
+diff --git a/backend/tests/test_shadow_signal_integrity.py b/backend/tests/test_shadow_signal_integrity.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_shadow_signal_integrity.py
+@@ -0,0 +1,96 @@
++from datetime import datetime, timezone
++import pytest
++from services import equity_shadow_lab as lab, portfolio_manager as pm
++from test_equity_shadow_lab import episode
++
++def row(signals, component=30, score=75, **kw):
++    return dict(signals=signals, pm_score=score, score_breakdown={"signal_component":component}, action="STARTER", **kw)
++
++@pytest.mark.parametrize("labels,reason", [
++    ("MOMENTUM", "MALFORMED_LABEL_CONTAINER"),
++    ([None, True, {}, 1], "MALFORMED_LABEL"),
++    (["CONTRACT_SURGE","MOMENTUM","STRUCTURE","VOLUME"], "UNCLASSIFIED_LABELS"),
++    (["CONTRACT_SURGE","NEW_WINNER","PEAD_BEARISH_CONFIRMED","VOLUME"], "DIRECTION_CONFLICT"),
++    ({"VOLUME":"false","CONTRACT_SURGE":True}, "MALFORMED_LABEL"),
++    (None,"MISSING_LABELS"),
++])
++def test_unsupported_evidence_has_no_numeric_shadow_score(labels,reason):
++    out=lab.evidence_audit(row(labels))
++    assert out["overlap_protocol"]==lab.OVERLAP_PROTOCOL
++    assert out["overlap_status"]==reason
++    assert out["shadow_overlap_adjusted_points"] is None
++    assert out["live_score_changed"] is False
++
++def test_full_cap_with_overlapping_known_labels_remains_diagnostic_not_independence():
++    r=row(["CONTRACT_SURGE","NEW_WINNER","ATTENTION","YAHOO_TRENDING"])
++    assert pm._pm_score(r,10,14,9)[1]["signal_component"]==30
++    out=lab.evidence_audit(r)
++    assert out["legacy_signal_cap_saturated"] is True
++    assert out["shadow_signal_component"]==15
++    assert out["shadow_overlap_adjusted_points"]==60
++    assert out["overlap_status"]=="COMPARABLE"
++    assert not out["independence_verified"] and not out["live_score_changed"]
++
++def test_explicit_evidence_signals_precede_display_labels_and_false_is_not_positive():
++    r=row(["MOMENTUM"],15,evidence_signals={"CONTRACT_SURGE":True,"VOLUME":True,"NEW_WINNER":False})
++    out=lab.evidence_audit(r)
++    assert out["labels"]==["CONTRACT_SURGE","VOLUME"] and out["shadow_overlap_adjusted_points"]==75
++    assert out["overlap_status"]=="COMPARABLE"
++
++@pytest.mark.parametrize("component,score,reason", [(30,75,"COMPONENT_MISMATCH"),(7.5,100,"CLIPPED_PM_SCORE"),(7.5,0,"CLIPPED_PM_SCORE"),(None,75,"MISSING_SCORE_COMPONENT")])
++def test_unreconstructable_legacy_scores_are_not_calibrated(component,score,reason):
++    out=lab.evidence_audit(row(["VOLUME"],component,score))
++    assert out["overlap_status"]==reason and out["shadow_overlap_adjusted_points"] is None
++
++def test_legacy_overlap_reports_cannot_train_new_protocol():
++    now=datetime(2027,2,1,tzinfo=timezone.utc)
++    a=row(["CONTRACT_SURGE","NEW_WINNER","VOLUME","RVOL"])
++    data=[episode(i, offset=i%15) for i in range(30)]
++    for doc in data:
++        doc["evidence_audit"]={"shadow_overlap_adjusted_points":60}
++        doc["overlap_calibration_at_observation"]={"status":"SHADOW_ESTIMATE","probability":.9}
++    report=lab.report(data,now)
++    assert all("|overlap_" not in key for key in report["calibration"])
++    assert not any(x["prediction"]=="overlap_calibration_at_observation" for x in report["forward_calibration_evaluation"])
++    assert lab.calibration_for(a,"CORE",report,now,variant="overlap_adjusted")["probability"] is None
++    assert any("|raw|" in key for key in report["calibration"])
++
++def test_only_versioned_comparable_observations_train_new_overlap_bins():
++    now=datetime(2027,2,1,tzinfo=timezone.utc)
++    a=row(["CONTRACT_SURGE","NEW_WINNER","VOLUME","RVOL"])
++    data=[episode(i, offset=i%15) for i in range(30)]
++    for doc in data:
++        doc["evidence_audit"]=lab.evidence_audit(a)
++    report=lab.report(data,now.replace(day=1))
++    assert any("|overlap_adjusted_v2|" in key for key in report["calibration"])
++    result=lab.calibration_for(a,"CORE",report,now.replace(day=2),variant="overlap_adjusted")
++    assert result["status"]=="SHADOW_ESTIMATE" and result["overlap_protocol"]==lab.OVERLAP_PROTOCOL
++
++
++def test_old_calibration_bin_even_if_mature_is_not_consumed():
++    now=datetime(2027,2,2,tzinfo=timezone.utc)
++    model={"status":"SHADOW_ESTIMATE","smoothed_win_probability":.9,"wilson95":[.8,1],"samples":50}
++    saved={"generated_at":"2027-02-01T00:00:00+00:00",
++           "calibration":{"CORE|APPROVED|overlap_adjusted|6":model,"CORE|APPROVED|raw|7":model}}
++    a=row(["CONTRACT_SURGE","NEW_WINNER","VOLUME","RVOL"])
++    assert lab.calibration_for(a,"CORE",saved,now,variant="overlap_adjusted")["probability"] is None
++    assert lab.calibration_for(a,"CORE",saved,now)["probability"]==.9
++
++
++@pytest.mark.asyncio
++async def test_latest_hides_old_shadow_numbers_without_rewriting_storage(monkeypatch):
++    from types import SimpleNamespace
++    from unittest.mock import AsyncMock
++    from copy import deepcopy
++    old={"recent_evidence":[{"evidence_audit":{"shadow_overlap_adjusted_points":60}}],
++         "calibration":{"CORE|APPROVED|overlap_adjusted|6":{},"CORE|APPROVED|raw|7":{}},
++         "forward_calibration_evaluation":[{"prediction":"overlap_calibration_at_observation"},{"prediction":"calibration_at_observation"}]}
++    original=deepcopy(old)
++    db=SimpleNamespace(bot_state=SimpleNamespace(find_one=AsyncMock(return_value=old)))
++    monkeypatch.setattr(lab,"get_db",lambda:db)
++    out=await lab.latest()
++    assert old==original
++    assert out["recent_evidence"][0]["evidence_audit"]["shadow_overlap_adjusted_points"] is None
++    assert out["recent_evidence"][0]["evidence_audit"]["overlap_status"]=="LEGACY_UNVERIFIED"
++    assert list(out["calibration"])==["CORE|APPROVED|raw|7"]
++    assert out["forward_calibration_evaluation"]==[{"prediction":"calibration_at_observation"}]
