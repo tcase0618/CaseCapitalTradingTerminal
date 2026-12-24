@@ -1,0 +1,193 @@
+diff --git a/backend/services/public_execution.py b/backend/services/public_execution.py
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -1326,6 +1326,23 @@
+ 
+         task.add_done_callback(remove)
+     return copy.deepcopy(await asyncio.shield(task))
++
++
++def _portfolio_identity_status(request_account: str, payload: dict[str, Any]) -> str:
++    """Reporting evidence only: distinguish URL account from returned identity.
++
++    Never expose the raw broker identity or use these classifications to
++    authorize, block, resize or redirect an order.
++    """
++    identities = [payload[key] for key in ("accountId", "account_id") if key in payload]
++    if identities and (any(not isinstance(x, str) or not x for x in identities)
++                       or len(set(identities)) != 1):
++        return "CONFLICT"
++    if not request_account:
++        return "UNKNOWN"
++    if not identities:
++        return "REQUEST_SCOPED_ONLY"
++    return "MATCHED_RESPONSE" if identities[0] == request_account else "CONFLICT"
+ 
+ 
+ async def _read_portfolio_state() -> dict[str, Any]:
+@@ -1409,6 +1426,7 @@
+         "broker": BROKER_BASE,
+         "equity": round(total_value, 2),
+         "account_key": hashlib.sha256(account_id.encode()).hexdigest()[:20] if account_id else None,
++        "account_identity_status": _portfolio_identity_status(account_id, payload),
+         "account_received_at": account_received_at,
+         "account_request_started_at": account_request_started_at,
+         "equity_source": equity_source,
+diff --git a/backend/services/scheduler.py b/backend/services/scheduler.py
+--- a/backend/services/scheduler.py
++++ b/backend/services/scheduler.py
+@@ -448,6 +448,7 @@
+                 "status": "UNVERIFIED" if public_unverified else ("ACTIVE" if use_public_equities else (equity_account or {}).get("status")),
+                 "equity": public_equity.get("equity") if use_public_equities else (equity_account or {}).get("equity"),
+                 "account_key": public_equity.get("account_key") if use_public_equities and not public_unverified else None,
++                "account_identity_status": public_equity.get("account_identity_status") if use_public_equities and not public_unverified else None,
+                 "account_received_at": public_equity.get("account_received_at") if use_public_equities and not public_unverified else None,
+                 "account_request_started_at": public_equity.get("account_request_started_at") if use_public_equities and not public_unverified else None,
+                 "equity_source": public_equity.get("equity_source") if use_public_equities and not public_unverified else None,
+diff --git a/backend/services/daily_pnl.py b/backend/services/daily_pnl.py
+--- a/backend/services/daily_pnl.py
++++ b/backend/services/daily_pnl.py
+@@ -45,6 +45,10 @@
+     equity = dec(account.get('equity'))
+     received = stamp(account.get('account_received_at'))
+     source = account.get('equity_source')
++    identity_status = account.get('account_identity_status')
++    if identity_status not in (None, 'MATCHED_RESPONSE', 'REQUEST_SCOPED_ONLY', 'UNKNOWN', 'CONFLICT'):
++        identity_status = 'INVALID'
++    identity_conflict = identity_status in ('CONFLICT', 'INVALID')
+     requested = stamp(account.get('account_request_started_at'))
+     # Old snapshots have neither field; keep those provisional. New estimates
+     # must never pass as observed broker equity, even if numerically plausible.
+@@ -56,14 +60,15 @@
+     )
+     valid = (section.get('broker') == 'public' and section.get('status') == 'OBSERVED'
+              and account.get('status') == 'ACTIVE' and at and boundary - MAX_AGE <= at <= boundary
+-             and provenance_valid and request_valid and equity is not None and isinstance(positions, list) and section.get('position_count') == len(positions))
++             and provenance_valid and request_valid and not identity_conflict and equity is not None and isinstance(positions, list) and section.get('position_count') == len(positions))
+     return dict(timestamp=at.isoformat() if at else None, boundary=boundary.isoformat(), equity=equity if valid else None,
+                 positions=positions if valid else None, account_key=account.get('account_key'),
++                account_identity_status=identity_status,
+                 equity_source=source, account_received_at=received.isoformat() if received else None,
+                 account_request_started_at=requested.isoformat() if requested else None,
+                 ledger_cutoff=(received or at).isoformat() if received or at else None,
+                 orders=section.get('open_orders') if valid else None,
+-                status=('OBSERVED' if source == 'BROKER_TOTAL' and requested and account.get('account_key') else 'PROVISIONAL') if valid else 'STALE_OR_UNAVAILABLE')
++                status=('OBSERVED' if source == 'BROKER_TOTAL' and requested and account.get('account_key') and identity_status == 'MATCHED_RESPONSE' else 'PROVISIONAL') if valid else 'STALE_OR_UNAVAILABLE')
+ 
+ 
+ def _open_gross(snap, lots):
+@@ -185,13 +190,15 @@
+     lo, hi = stamp(o['ledger_cutoff']), stamp(c['ledger_cutoff'])
+     persisted_hi = stamp(c['timestamp'])
+     interval = o['equity'] is not None and c['equity'] is not None and lo < hi
+-    scope = all(s['account_key'] in (None, account_key) for s in (o, c))
++    scope = all(s['account_key'] in (None, account_key) and s['account_identity_status'] not in ('CONFLICT', 'INVALID') for s in (o, c))
+     source_ready = bool(interval and scope and not capped and accounting.get('ok') is True and generated and persisted_hi and generated >= persisted_hi)
+     notes = []
+     if not interval:
+         notes.append('Opening or closing equity snapshot missing, stale, or not ordered.')
+     if not scope or not all(s['account_key'] for s in (o, c)):
+         notes.append('Snapshot account identity is not fully evidenced; older snapshots are provisional.')
++    if not all(s['account_identity_status'] == 'MATCHED_RESPONSE' for s in (o, c)):
++        notes.append('Broker response identity is missing, request-scoped only, or conflicting; account continuity is unverified.')
+     if not all(s['equity_source'] == 'BROKER_TOTAL' and s['account_received_at'] for s in (o, c)):
+         notes.append('Broker total or receipt provenance missing; historical estimates cannot be confirmed.')
+     if not all(s['account_request_started_at'] for s in (o, c)):
+diff --git a/backend/tests/test_daily_pnl.py b/backend/tests/test_daily_pnl.py
+--- a/backend/tests/test_daily_pnl.py
++++ b/backend/tests/test_daily_pnl.py
+@@ -11,7 +11,7 @@
+ 
+ def snapshot(at, equity, quantity, value):
+     return {'snapshot_at': at.isoformat(), 'equities': {'broker': 'public', 'status': 'OBSERVED',
+-            'account': {'status': 'ACTIVE', 'equity': equity, 'account_key': 'key'}, 'position_count': 1,
++            'account': {'status': 'ACTIVE', 'equity': equity, 'account_key': 'key', 'account_identity_status': 'MATCHED_RESPONSE'}, 'position_count': 1,
+             'positions': [{'symbol': 'TEST', 'qty': quantity, 'market_value': value, 'price_timestamp': at.isoformat()}],
+             'open_orders': []}}
+ 
+diff --git a/backend/tests/test_public_account_receipt_scope.py b/backend/tests/test_public_account_receipt_scope.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_public_account_receipt_scope.py
+@@ -0,0 +1,81 @@
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import public_execution, scheduler, trade_floor, options_desk, daily_pnl
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("body,expected", [
++    ({"accountId":"fixture"}, "MATCHED_RESPONSE"),
++    ({"account_id":"fixture"}, "MATCHED_RESPONSE"),
++    ({}, "REQUEST_SCOPED_ONLY"),
++    ({"accountId":"other"}, "CONFLICT"),
++    ({"accountId":"fixture","account_id":"other"}, "CONFLICT"),
++    ({"accountId":True}, "CONFLICT"),
++    ({"accountId":""}, "CONFLICT"),
++])
++async def test_response_identity_is_separate_from_configured_request(monkeypatch, body, expected):
++    calls=[]
++    class Client:
++        cfg=SimpleNamespace(account_id="fixture")
++        async def __aenter__(self): return self
++        async def __aexit__(self,*args): pass
++        async def portfolio(self):
++            calls.append(1)
++            return {"positions":[],"orders":[],"totalAccountValue":120,"buyingPower":{"cashOnlyBuyingPower":120},**body}
++    monkeypatch.setattr(public_execution,"enabled",lambda:True)
++    monkeypatch.setattr(public_execution.public_api,"PublicAPIClient",lambda **kw:Client())
++    state=await public_execution._read_portfolio_state()
++    assert state["account_identity_status"]==expected
++    assert state["equity"]==120 and state["ok"] is True and calls==[1]
++    assert "fixture" not in str(state)
++    assert "other" not in str(state)
++
++@pytest.mark.asyncio
++async def test_snapshot_passes_scope_status_without_new_broker_reads(monkeypatch):
++    monkeypatch.setattr(public_execution,"enabled",lambda:True)
++    state={"ok":True,"broker":"public","equity":120,"cash_buying_power":120,"positions":[],"open_orders":[],
++           "account_key":"synthetic","account_identity_status":"CONFLICT","equity_source":"BROKER_TOTAL"}
++    monkeypatch.setattr(public_execution,"portfolio_state",AsyncMock(return_value=state))
++    monkeypatch.setattr(trade_floor,"list_positions",AsyncMock(return_value=[]))
++    monkeypatch.setattr(trade_floor,"list_orders",AsyncMock(return_value=[]))
++    monkeypatch.setattr(trade_floor,"get_account",AsyncMock(return_value={"equity":1000}))
++    monkeypatch.setattr(options_desk,"positions",AsyncMock(return_value={"ok":True,"positions":[]}))
++    monkeypatch.setattr(options_desk,"orders",AsyncMock(return_value={"ok":True,"orders":[]}))
++    monkeypatch.setattr(options_desk,"account",AsyncMock(return_value={"ok":True,"account":{}}))
++    class C:
++        async def insert_one(self,row): self.row=row
++        async def update_one(self,q,u,**kw): self.row=u["$set"]
++    db=SimpleNamespace(live_position_snapshots=C(),bot_state=C())
++    monkeypatch.setattr(scheduler,"get_db",lambda:db)
++    await scheduler.persist_live_position_snapshot()
++    assert db.live_position_snapshots.row["equities"]["account"]["account_identity_status"]=="CONFLICT"
++    assert public_execution.portfolio_state.await_count==1
++
++@pytest.mark.parametrize("scope,expected", [("MATCHED_RESPONSE","OBSERVED"),("REQUEST_SCOPED_ONLY","PROVISIONAL"),
++                    (None,"PROVISIONAL"),("UNKNOWN","PROVISIONAL"),("CONFLICT","PARTIAL"),("fraud","PARTIAL")])
++def test_bridge_labels_or_quarantines_identity_evidence(scope,expected):
++    start=datetime(2026,12,23,14,30,tzinfo=timezone.utc)
++    end=start+timedelta(hours=6,minutes=30)
++    def row(at,x,status):
++        return {"snapshot_at":at.isoformat(),"equities":{"broker":"public","status":"OBSERVED","position_count":0,
++                "positions":[],"open_orders":[],"account":{"status":"ACTIVE","equity":x,"account_key":"key",
++                "account_identity_status":status,"equity_source":"BROKER_TOTAL","account_request_started_at":at.isoformat(),"account_received_at":at.isoformat()}}}
++    r=daily_pnl.bridge(row(start,100,"MATCHED_RESPONSE"),row(end,100,scope),[],[],{"ok":True,"generated_at":end.isoformat()},start,end,account_key="key")
++    assert r["status"]==expected
++    if expected=="PARTIAL":
++        assert r["equity_change"] is None and r["posted_rows"] is None and r["closing_protection"] is None
++        assert r["components"]["unexplained_residual"] is None
++    else:
++        assert r["equity_change"]==0
++    assert r["closing"]["account_identity_status"]==("INVALID" if scope=="fraud" else scope)
++
++
++@pytest.mark.parametrize("request_account,body,expected", [
++    ("",{}, "UNKNOWN"),("",{"accountId":"fixture"},"UNKNOWN"),
++    ("fixture",{"accountId":None},"CONFLICT"),
++    ("fixture",{"accountId":["fixture"]},"CONFLICT"),
++    ("fixture",{"accountId":"fixture","account_id":"fixture"},"MATCHED_RESPONSE"),
++])
++def test_scope_helper_handles_missing_or_invalid_identity(request_account,body,expected):
++    assert public_execution._portfolio_identity_status(request_account,body)==expected
