@@ -1,0 +1,269 @@
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -182,6 +182,64 @@
+         return None
+ 
+ 
++def _receipt_fill_time(order, order_id, quantity, *, observed_at):
++    """Reporting only: return a broker execution time, never the poll clock.
++
++    A complete cumulative execution list can establish its last execution.
++    If both representations are present they must agree. Missing/malformed
++    evidence cannot invalidate receipt quantity or proceeds elsewhere.
++    """
++    unknown = (None, "UNVERIFIED")
++    if not isinstance(order, dict) or str(order.get("orderId") or order.get("id") or "") != str(order_id):
++        return unknown
++    observed = _utc_datetime(observed_at)
++    if observed is None:
++        return unknown
++    # Checking source and expected amount avoids borrowing timestamps from
++    # another order or an incomplete cumulative receipt.
++    top_values = [order[k] for k in ("filledAt", "filled_at") if order.get(k) is not None]
++    if top_values:
++        top = [_utc_datetime(v) if isinstance(v, str) else None for v in top_values]
++        if any(t is None or t > observed for t in top) or len(set(top)) != 1:
++            return unknown
++        top_time, top_raw = top[0], top_values[0]
++    else:
++        top_time, top_raw = None, None
++    if "trades" not in order:
++        return (top_raw, "BROKER_FILLED_AT") if top_time is not None else unknown
++    trades = order.get("trades")
++    if not isinstance(trades, list) or not trades:
++        return unknown
++    total = 0.0
++    times = []
++    ids = set()
++    fingerprints = set()
++    for row in trades:
++        if not isinstance(row, dict) or (row.get("orderId") is not None and str(row["orderId"]) != str(order_id)):
++            return unknown
++        q = _finite_outcome_number(row.get("quantity"))
++        stamp = _utc_datetime(row.get("timestamp")) if isinstance(row.get("timestamp"), str) else None
++        if q is None or q <= 0 or stamp is None or stamp > observed:
++            return unknown
++        key = row.get("id") or row.get("tradeId")
++        if key is not None:
++            if not isinstance(key, str) or key in ids:
++                return unknown
++            ids.add(key)
++        fingerprint = (q, stamp, str(row.get("price")))
++        if key is None and fingerprint in fingerprints:
++            return unknown
++        fingerprints.add(fingerprint)
++        total += q
++        times.append((stamp, row["timestamp"]))
++    if not math.isfinite(total) or not math.isclose(total, quantity, rel_tol=0, abs_tol=1e-8):
++        return unknown
++    stamp, raw = max(times, key=lambda pair: pair[0])
++    if top_time is not None and top_time != stamp:
++        return unknown
++    return raw, "BROKER_EXECUTIONS"
++
++
+ def _minimum_thesis_hold_seconds() -> int:
+     """Minimum observed lifecycle before an exit can teach entry selection."""
+     try:
+@@ -191,10 +249,8 @@
+ 
+ 
+ def _observed_hold_seconds(trade: dict[str, Any]) -> int | None:
+-    # The actual cash reconciliation writes these two timestamps. Submission
+-    # and local close polling times are not broker fills. The direct order
+-    # path also stamps a poll time under the broker-filled field name; only
+-    # the accounting-confirmed receipt can establish a hold interval.
++    # Only posted accounting can establish the learning hold interval.
++    # Direct receipt timestamps are diagnostic until cash reconciliation.
+     if trade.get("accounting_verified") is not True or trade.get("broker_exit_verified") is not True:
+         return None
+     entry = _utc_datetime(trade.get("broker_entry_filled_at"))
+@@ -397,6 +453,12 @@
+     outcome_class, outcome_reason, entry_learning_eligible, exit_learning_eligible = _classify_trade_outcome(trade)
+     experimental_rebound = bool(trade.get("rebound_entry_policy"))
+     eligible = bool(verified and not legacy_or_unattributed and entry_learning_eligible and not experimental_rebound)
++    close_basis = trade.get("broker_exit_time_basis")
++    if verified and _utc_datetime(trade.get("broker_exit_filled_at")) is not None:
++        close_basis = "POSTED_BROKER_HISTORY"
++    close_at = (trade.get("broker_exit_filled_at") if close_basis in
++                {"POSTED_BROKER_HISTORY", "BROKER_EXECUTIONS", "BROKER_FILLED_AT"}
++                and _utc_datetime(trade.get("broker_exit_filled_at")) is not None else None)
+     return {
+         "learning_id": f"public-learning:{trade.get('client_order_id')}",
+         "client_order_id": trade.get("client_order_id"),
+@@ -411,7 +473,9 @@
+         "strategy_confidence": _num(trade.get("strategy_confidence")) or None,
+         "entry_price": _num(trade.get("filled_avg_price") or trade.get("limit_price")) or None,
+         "entry_at": trade.get("broker_entry_filled_at") or trade.get("filled_at") or trade.get("submitted_at"),
+-        "close_at": trade.get("broker_exit_filled_at") or trade.get("closed_at"),
++        "close_at": close_at,
++        "close_time_basis": close_basis if close_at is not None else "UNVERIFIED",
++        "close_observed_at": trade.get("closed_at"),
+         "hold_seconds": _observed_hold_seconds(trade),
+         "hold_time_basis": "BROKER_FILL_TIMESTAMPS" if _observed_hold_seconds(trade) is not None else "UNVERIFIED",
+         "status": str(trade.get("status") or "UNKNOWN").upper(),
+@@ -2357,13 +2421,15 @@
+                         "close_reason": f"{exit_reason}_filled",
+                         "broker_exit_verified": bool(entry_price > 0 and exit_price is not None),
+                         "broker_exit_price": exit_price or None,
+-                        "broker_exit_filled_at": datetime.now(timezone.utc).isoformat(),
+                         "broker_exit_source": "public_direct_emergency_order_fill",
+                         "accounting_verified": False,
+                         "accounting_match_status": "AWAITING_POSTED_HISTORY",
+                         "realized_pnl": realized_pnl,
+                         "realized_pl_pct": round((exit_price - entry_price) / entry_price * 100, 4) if realized_pnl is not None else None,
+                     })
++                    stamp, basis = _receipt_fill_time(emergency, emergency_id, cumulative_qty,
++                                                       observed_at=update["closed_at"])
++                    update.update(broker_exit_filled_at=stamp, broker_exit_time_basis=basis)
+                 else:
+                     update["qty_remaining"] = remaining
+                 if exit_qty > 0 and progress["price"] is not None:
+@@ -2519,13 +2585,15 @@
+                         "close_reason": "public_protective_stop_filled",
+                         "broker_exit_verified": bool(entry_price > 0 and exit_price is not None),
+                         "broker_exit_price": exit_price or None,
+-                        "broker_exit_filled_at": protective.get("filledAt") or protective.get("filled_at"),
+                         "broker_exit_source": "public_direct_protective_order_fill",
+                         "accounting_verified": False,
+                         "accounting_match_status": "AWAITING_POSTED_HISTORY",
+                         "realized_pnl": realized_pnl,
+                         "realized_pl_pct": round((exit_price - entry_price) / entry_price * 100, 4) if realized_pnl is not None else None
+                     })
++                    stamp, basis = _receipt_fill_time(protective, str(protective_id), cumulative_exit_qty,
++                                                       observed_at=update["closed_at"])
++                    update.update(broker_exit_filled_at=stamp, broker_exit_time_basis=basis)
+                     if trade.get("protective_replace_pending"):
+                         update.update(protective_replace_pending=None,
+                                       protective_replace_last_unconfirmed=trade["protective_replace_pending"],
+@@ -2707,6 +2775,8 @@
+                 poll_errors += 1
+                 continue
+             delta_qty = cumulative_qty - prior_qty
++            observed_at = datetime.now(timezone.utc).isoformat()
++            stamp, basis = _receipt_fill_time(order, phase_order_id, cumulative_qty, observed_at=observed_at)
+             if delta_qty > 0 and fill_price > 0:
+                 if "qty_remaining" not in trade:
+                     poll_errors += 1
+@@ -2731,7 +2801,9 @@
+                     "reason": f"public_phase{phase}_target_hit",
+                     "realized_pct_on_slice": round((slice_price - entry) / entry * 100, 2) if entry > 0 else None,
+                     "submitted_at": trade.get("public_phase_submitted_at"),
+-                    "filled_at": datetime.now(timezone.utc).isoformat(),
++                    "filled_at": stamp,
++                    "fill_time_basis": basis,
++                    "observed_at": observed_at,
+                 }))
+                 update.update({
+                     "public_phase_filled_qty": cumulative_qty,
+@@ -2758,7 +2830,9 @@
+                     next_phase = 3
+                 phases_hit[str(phase)] = {
+                     **existing,
+-                    "hit_at": datetime.now(timezone.utc).isoformat(),
++                    "hit_at": observed_at,
++                    "broker_fill_at": stamp,
++                    "fill_time_basis": basis,
+                     "trigger_price": _num(trade.get("public_phase_trigger_price")),
+                     "exit_price": fill_price,
+                     "qty_sold": total_phase_qty,
+--- a/backend/services/public_accounting.py
++++ b/backend/services/public_accounting.py
+@@ -355,6 +355,7 @@
+         elif row.get("status") == "CLOSED" and closed:
+             update = plain({**entry_fields, **_posted_exit_price_fields(row, matched_lots), "realized_pnl": proceeds - cost, "realized_pl_pct": (proceeds - cost) / cost * 100,
+                         "broker_exit_filled_at": max(l["exit_at"] for l in matched_lots),
++                        "broker_exit_time_basis": "POSTED_BROKER_HISTORY",
+                         "broker_exit_transaction_ids": sorted({a["sell_id"] for l in matched_lots for a in l["exit_allocations"]}),
+                         "broker_exit_proceeds": proceeds, "broker_exit_verified": True,
+                         "broker_exit_unconfirmed": False, "realized_pnl_source": VERSION,
+--- a/backend/tests/test_public_direct_receipt_reproduction.py
++++ b/backend/tests/test_public_direct_receipt_reproduction.py
+@@ -163,3 +163,36 @@
+                                           {f"{prefix}_filled_qty":.8,"qty_remaining":.2})
+     assert row["qty_remaining"]==.6
+     assert row[f"{prefix}_filled_qty"]==.4
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("prefix", ["protective", "emergency_exit"])
++@pytest.mark.parametrize("fault", ["none", "missing", "incomplete", "conflicting", "naive", "other_order", "duplicate"])
++async def test_delayed_fill_time_not_poll_clock(monkeypatch, prefix, fault):
++    receipt = {"orderId":"stop","symbol":"TEST","side":"SELL","status":"FILLED",
++               "quantity":"7","filledQuantity":"7","averagePrice":"95",
++               "trades":[{"quantity":"1","timestamp":"2026-12-24T15:00:00.000Z"},
++                         {"quantity":"5","timestamp":"2026-12-24T15:00:00.013Z"},
++                         {"quantity":"1","timestamp":"2026-12-24T15:00:00.013Z"}]}
++    if fault == "missing": del receipt["trades"]
++    elif fault == "incomplete": receipt["trades"].pop()
++    elif fault == "conflicting": receipt["filledAt"]="2026-12-24T15:00:45Z"
++    elif fault == "naive": receipt["trades"][0]["timestamp"]="2026-12-24T15:00:00"
++    elif fault == "other_order": receipt["trades"][1]["orderId"]="wrong"
++    elif fault == "duplicate": receipt["trades"][1]["id"]=receipt["trades"][2]["id"]="same"
++    trade, ledger=setup(monkeypatch,receipt,0,prefix)
++    trade.update(qty_remaining=7.,qty_total=7., **{f"{prefix}_order_qty":7.})
++    await e.reconcile()
++    expected="2026-12-24T15:00:00.013Z" if fault=="none" else None
++    assert trade["status"]=="CLOSED" and trade["qty_remaining"]==0
++    assert trade["realized_exit_qty"]==7 and trade["realized_exit_proceeds"]==665
++    assert trade.get("broker_exit_filled_at")==expected
++    assert trade.get("broker_exit_time_basis")==("BROKER_EXECUTIONS" if expected else "UNVERIFIED")
++    record=e._public_learning_record(trade)
++    assert record["close_at"]==expected and record["close_observed_at"]==trade["closed_at"]
++    if expected:
++        assert e._utc_datetime(record["close_at"]) < e._utc_datetime("2026-12-24T15:00:20Z")
++    assert record["hold_seconds"] is None
++    assert ledger.await_count==1
++    await e.reconcile()
++    assert trade.get("broker_exit_filled_at")==expected and ledger.await_count==1
+--- a/backend/tests/test_public_outcome_evidence.py
++++ b/backend/tests/test_public_outcome_evidence.py
+@@ -65,3 +65,25 @@
+     record = execution._public_learning_record({**BASE, "accounting_verified": False})
+     assert record["hold_seconds"] is None and record["hold_time_basis"] == "UNVERIFIED"
+     assert not record["outcome_verified"]
++
++
++def test_legacy_direct_close_poll_timestamp_remains_observation_only():
++    row={**BASE,"accounting_verified":False}
++    record=execution._public_learning_record(row)
++    assert record["close_at"] is None
++    assert record["close_observed_at"]==row["closed_at"]
++    assert record["close_time_basis"]=="UNVERIFIED"
++    assert record["hold_seconds"] is None
++
++
++@pytest.mark.parametrize("receipt,expected,basis", [
++    ({"filledAt":"2026-12-24T15:00:00Z"}, "2026-12-24T15:00:00Z", "BROKER_FILLED_AT"),
++    ({"filledAt":None,"trades":[{"quantity":"1","timestamp":"2026-12-24T15:00:00Z"}]},
++      "2026-12-24T15:00:00Z", "BROKER_EXECUTIONS"),
++    ({"filledAt":"2026-12-24T15:00:46Z"}, None, "UNVERIFIED"),
++    ({"trades":[{"quantity":True,"timestamp":"2026-12-24T15:00:00Z"}]}, None, "UNVERIFIED"),
++    ({"orderId":"wrong","filledAt":"2026-12-24T15:00:00Z"}, None, "UNVERIFIED"),
++])
++def test_receipt_timestamp_sources(receipt,expected,basis):
++    receipt={"orderId":"expected",**receipt}
++    assert execution._receipt_fill_time(receipt,"expected",1,observed_at="2026-12-24T15:00:45Z")== (expected,basis)
+--- a/backend/tests/test_public_phase_exits.py
++++ b/backend/tests/test_public_phase_exits.py
+@@ -125,7 +125,8 @@
+ 
+     class Client:
+         async def get_order(self, _order_id):
+-            return {"status": "FILLED", "filledQuantity": 4.0, "averagePrice": 12.1}
++            return {"orderId": "phase-order-2", "status": "FILLED", "filledQuantity": 4.0, "averagePrice": 12.1,
++                    "filledAt": "2026-12-24T15:00:00Z"}
+ 
+     monkeypatch.setattr(
+         public_execution,
+@@ -137,6 +138,10 @@
+ 
+     assert result == {"updates": 1, "poll_errors": 0}
+     assert exits[0]["phase"] == 1
++    assert exits[0]["filled_at"] == "2026-12-24T15:00:00Z"
++    assert exits[0]["fill_time_basis"] == "BROKER_FILLED_AT"
++    assert updates[0]["phases_hit"]["1"]["broker_fill_at"] == exits[0]["filled_at"]
++    assert updates[0]["phases_hit"]["1"]["hit_at"] == exits[0]["observed_at"]
+     assert exits[0]["qty"] == 4.0-prior_qty
+     assert exits[0]["fill_price"] == pytest.approx((4.0*12.1-prior_qty*prior_avg)/(4.0-prior_qty))
+     assert updates[0]["phase"] == 2
