@@ -1,0 +1,537 @@
+diff --git a/backend/services/lottery.py b/backend/services/lottery.py
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -232,14 +232,26 @@
+         return 0.0
+ 
+ 
+-async def _halted_symbols() -> set[str]:
++class HaltSnapshot(set):
++    def __init__(self, symbols, checked_at):
++        super().__init__(symbols)
++        self.checked_at = checked_at
++
++
++async def _halted_symbols() -> set[str] | None:
++    """None is unavailable; an empty verified feed means no active reported halts."""
+     try:
+         from . import trading_halts
+ 
+         payload = await trading_halts.fetch_halts()
+-        return {str(h.get("symbol") or "").upper() for h in payload.get("halts", []) if h.get("active")}
++        if payload.get("ok") is not True or not isinstance(payload.get("halts"), list):
++            return None
++        if any(not isinstance(h, dict) or not str(h.get("symbol") or "").strip()
++               or type(h.get("active")) is not bool for h in payload["halts"]):
++            return None
++        return HaltSnapshot({str(h["symbol"]).strip().upper() for h in payload["halts"] if h["active"]}, _now().isoformat())
+     except Exception:
+-        return set()
++        return None
+ 
+ 
+ async def _dilution_flag(ticker: str) -> dict[str, Any]:
+@@ -258,7 +270,10 @@
+         "active": bool(rows),
+         "penalty": 25 if rows else 0,
+         "forms": rows,
+-        "label": "DILUTION WATCH" if rows else "CLEAR",
++        "label": "DILUTION WATCH" if rows else "NO_LOCAL_MATCH",
++        "coverage_status": "UNVERIFIED_LOCAL_QUERY",
++        "lookup_at": _now().isoformat(),
++        "coverage_note": "No match in retained filings is not an independently complete filing census.",
+     }
+ 
+ 
+@@ -281,18 +296,26 @@
+     return score, chips
+ 
+ 
+-def _score_candidate(row: dict[str, Any], halted: set[str]) -> dict[str, Any]:
++def _score_candidate(row: dict[str, Any], halted: set[str] | None) -> dict[str, Any]:
++    def positive(raw, parser=_num):
++        if isinstance(raw, bool):
++            return 0.0
++        value = parser(raw)
++        return value if math.isfinite(value) and value > 0 else 0.0
++
+     ticker = _clean_ticker(row.get("ticker"))
+-    price = _num(row.get("price") or row.get("last") or row.get("current_price"), 0)
++    price = positive(row.get("price") or row.get("last") or row.get("current_price"))
+     raw_change = next((row[key] for key in ('change_pct', 'day_change_pct', 'change') if row.get(key) is not None), None)
+-    change_pct = _pct(raw_change)
++    change_pct = None if isinstance(raw_change, bool) else _pct(raw_change)
++    if change_pct is not None and not math.isfinite(change_pct):
++        change_pct = None
+     change_value = change_pct if change_pct is not None else 0.0
+-    rel_vol = _num(row.get("relative_volume") or row.get("rel_volume") or row.get("rvol"), 0)
+-    volume = _parse_volume(row.get("volume"))
+-    float_proxy = _num(row.get("float") or row.get("float_shares") or row.get("shares_outstanding") or row.get("float_proxy"), 0)
+-    high = _num(row.get("day_high") or row.get("high"), 0)
+-    low = _num(row.get("day_low") or row.get("low"), 0)
+-    close_position = ((price - low) / (high - low)) if price and high > low else None
++    rel_vol = positive(row.get("relative_volume") or row.get("rel_volume") or row.get("rvol"))
++    volume = positive(row.get("volume"), _parse_volume)
++    float_proxy = positive(row.get("float") or row.get("float_shares") or row.get("shares_outstanding") or row.get("float_proxy"))
++    high = positive(row.get("day_high") or row.get("high"))
++    low = positive(row.get("day_low") or row.get("low"))
++    close_position = ((price - low) / (high - low)) if low > 0 and low <= price <= high and high > low else None
+ 
+     gap_surge = _component_score(change_value, [(40, 20), (25, 17), (15, 13), (10, 9), (5, 4)])
+     rvol_score = _component_score(rel_vol, [(15, 15), (10, 12), (5, 9), (2, 4)])
+@@ -314,12 +337,13 @@
+         float_score, float_label = 3, "UNKNOWN FLOAT"
+ 
+     rotation = (volume / float_proxy) if volume and float_proxy else 0.0
++    rotation = rotation if math.isfinite(rotation) else 0.0
+     rotation_score = _component_score(rotation, [(1.5, 15), (0.8, 11), (0.4, 6), (0.2, 3)])
+     catalyst_score, catalyst_chips = _catalyst_score(row)
+     source_signals = {str(s).upper() for s in (row.get("signals") or [])}
+     source_set = {str(s).upper() for s in (row.get("sources") or [])}
+     source_set.add(str(row.get("source") or "").upper())
+-    short_pct = _num(row.get("short_float_pct"), 0)
++    short_pct = positive(row.get("short_float_pct"))
+     short_score = _component_score(short_pct, [(35, 10), (25, 8), (15, 6), (10, 4)])
+     attention_score = 8.0 if source_signals & {"ATTENTION", "YAHOO_TRENDING", "UNUSUAL_OPTIONS"} else 0.0
+     if source_set & {"ATTENTION_LOTTERY_SCREEN", "YAHOO_TRENDING", "BARCHART_UNUSUAL"}:
+@@ -335,11 +359,11 @@
+     if close_position is not None:
+         structure_score = _component_score(close_position, [(0.85, 10), (0.70, 7), (0.55, 4)])
+ 
+-    spread_pct = _num(row.get("spread_pct") or row.get("spread"), 0)
++    spread_pct = positive(row.get("spread_pct") or row.get("spread"))
+     penalties: list[dict[str, Any]] = []
+     if spread_pct > 1:
+         penalties.append({"key": "spread", "label": "Spread >1%", "points": 10})
+-    if ticker in halted:
++    if halted is not None and ticker in halted:
+         penalties.append({"key": "halt", "label": "Active halt", "points": 15})
+     if row.get("failed_breakout_today"):
+         penalties.append({"key": "failed_breakout", "label": "Failed breakout", "points": 5})
+@@ -375,6 +399,7 @@
+         triggers.append("FINVIZ_UNIVERSE")
+     triggers.extend(catalyst_chips)
+ 
++    from . import lottery_risk_evidence
+     return {
+         **row,
+         "ticker": ticker,
+@@ -386,6 +411,8 @@
+         "relative_volume": round(rel_vol, 2) if rel_vol else None,
+         "float_proxy": int(float_proxy) if float_proxy else None,
+         "float_confidence": float_label,
++        "share_metric_evidence": lottery_risk_evidence.share_metric(row),
++        "rotation_evidence_status": "UNVERIFIED_LEGACY_RATIO",
+         "rotation": round(rotation, 2) if rotation else None,
+         "spread_pct": round(spread_pct, 2) if spread_pct else None,
+         "quote_age_seconds": row.get("quote_age_seconds"),
+@@ -398,7 +425,10 @@
+         "source": row.get("source") or "scanner_or_lottery_universe",
+         "sources": row.get("sources") or [row.get("source") or "scanner_or_lottery_universe"],
+         "rubric_version": LL_RUBRIC_VERSION,
+-        "eligible": score >= 60 and ticker not in halted,
++        "halt_status": "UNKNOWN" if halted is None else "HALTED" if ticker in halted else "CLEAR",
++        "halt_evidence_status": "VERIFIED_FEED_RESPONSE" if getattr(halted, "checked_at", None) else "UNVERIFIED",
++        "halt_checked_at": getattr(halted, "checked_at", None),
++        "eligible": score >= 60 and (halted is None or ticker not in halted),
+     }
+ 
+ 
+@@ -701,7 +731,7 @@
+     return rows
+ 
+ 
+-async def _enrich_candidate(candidate: dict[str, Any], halted: set[str]) -> dict[str, Any]:
++async def _enrich_candidate(candidate: dict[str, Any], halted: set[str] | None) -> dict[str, Any]:
+     scored = _score_candidate(candidate, halted)
+     dilution = await _dilution_flag(scored["ticker"])
+     scored["dilution"] = dilution
+@@ -709,11 +739,8 @@
+         scored["penalties"].append({"key": "dilution", "label": "Offering/ATM shelf", "points": 25})
+         scored["score"] = max(0, round(scored["score"] - 25, 1))
+         scored["tier"] = tier_for(scored["score"])
+-        scored["eligible"] = scored["score"] >= 60 and scored["ticker"] not in halted
+-    if scored["ticker"] in halted:
+-        scored["halt_status"] = "HALTED"
+-    else:
+-        scored["halt_status"] = "CLEAR"
++        scored["eligible"] = scored["score"] >= 60 and (halted is None or scored["ticker"] not in halted)
++    # Reuse _score_candidate's tri-state; do not re-label a failed feed CLEAR.
+     return annotate_lottery_candidate(scored)
+ 
+ 
+@@ -1061,12 +1088,16 @@
+             "triggers": candidate.get("triggers") or [],
+             "float_proxy": candidate.get("float_proxy"),
+             "float_confidence": candidate.get("float_confidence"),
++            "share_metric_evidence": candidate.get("share_metric_evidence"),
++            "rotation_evidence_status": candidate.get("rotation_evidence_status"),
+             "relative_volume": candidate.get("relative_volume"),
+             "rotation": candidate.get("rotation"),
+             "change_pct": candidate.get("change_pct"),
+             "quote_age_seconds": candidate.get("quote_age_seconds"),
+             "dilution": candidate.get("dilution") or {},
+             "halt_status": candidate.get("halt_status"),
++            "halt_evidence_status": candidate.get("halt_evidence_status"),
++            "halt_checked_at": candidate.get("halt_checked_at"),
+             "source": candidate.get("source"),
+             "captured_at": _now().isoformat(),
+         },
+diff --git a/backend/services/lottery_risk_evidence.py b/backend/services/lottery_risk_evidence.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/lottery_risk_evidence.py
+@@ -0,0 +1,136 @@
++"""Lot-level risk data provenance and an offline-only Supernova review.
++
++No new network calls, no runtime score changes, no order authority.
++"""
++from datetime import datetime, timedelta
++from math import isfinite
++
++
++def numeric(value):
++    if isinstance(value,bool):
++        return None
++    try:
++        n=float(value)
++    except (TypeError,ValueError,OverflowError):
++        return None
++    return n if isfinite(n) else None
++
++
++def stamp(value):
++    try:
++        dt=datetime.fromisoformat(str(value).replace("Z","+00:00"))
++        return dt if dt.tzinfo else None
++    except (ValueError,TypeError):
++        return None
++
++
++def share_metric(row):
++    """The actual denominator used by the existing scorer, not a verified float."""
++    for key in ("float","float_shares","shares_outstanding","float_proxy"):
++        v=row.get(key)
++        if v:
++            n=numeric(str(v).replace(",","")) if not isinstance(v,bool) else None
++            if n is None or n<=0:
++                return {"basis":"UNUSABLE_LEGACY_INPUT","source_field":key,"shares":None,"status":"UNVERIFIED"}
++            basis={"float":"REPORTED_FLOAT_FIELD","float_shares":"REPORTED_FLOAT_FIELD",
++                   "shares_outstanding":"SHARES_OUTSTANDING_PROXY","float_proxy":"LEGACY_PROXY_BASIS_UNKNOWN"}[key]
++            return {"basis":basis,"source_field":key,"shares":n,"status":"UNVERIFIED"}
++    return {"basis":"MISSING","source_field":None,"shares":None,"status":"UNVERIFIED"}
++
++
++def risk_gaps(row):
++    gaps=[]
++    if row.get("halt_status") not in {"CLEAR","HALTED"} or (row.get("halt_status")=="CLEAR"
++        and (row.get("halt_evidence_status")!="VERIFIED_FEED_RESPONSE" or not stamp(row.get("halt_checked_at")))):
++        gaps.append("halt")
++    spread=numeric(row.get("spread_pct",row.get("spread")))
++    if spread is None or spread<0:
++        gaps.append("spread")
++    for key in ("reverse_split_30d","failed_breakout_today"):
++        if type(row.get(key)) is not bool:
++            gaps.append(key)
++    dilution=row.get("dilution") or {}
++    # Local query with no recent match is not a complete verified filings census.
++    if dilution.get("active") is not True and dilution.get("coverage_status")!="VERIFIED_COMPLETE":
++        gaps.append("dilution_coverage")
++    return gaps
++
++
++def adverse_risks(row):
++    result=[]
++    if row.get("halt_status")=="HALTED":result.append("halt")
++    spread=numeric(row.get("spread_pct",row.get("spread")))
++    if spread is not None and spread>1:result.append("spread")
++    for key in ("reverse_split_30d","failed_breakout_today"):
++        if row.get(key) is True: result.append(key)
++    if (row.get("dilution") or {}).get("active") is True:result.append("dilution")
++    return result
++
++
++def supernova_review(row,now):
++    """Only verified float and same-window volume can earn true rotation credit.
++
++    A typed evidence receipt is an offline/input contract, not proof that a
++    vendor supplies this data. Preserve existing raw values alongside it.
++    """
++    from .lottery import _component_score
++    from .public_sessions import ET, session_now
++    out={"authority":"OFFLINE_ONLY","discovered":True,"risk_gaps":risk_gaps(row),"adverse_risks":adverse_risks(row),
++         "legacy_share_metric":row.get("share_metric_evidence") or share_metric(row),
++         "legacy_rotation":row.get("rotation"),"verified_rotation":None,
++         "verified_rotation_points":None,"status":"UNKNOWN","reason":None}
++    f=row.get("float_receipt") or {}
++    v=row.get("volume_receipt") or {}
++    # as-of date may precede trading date; observed_at must be point in time.
++    amount=numeric(f.get("shares"));vol=numeric(v.get("shares"))
++    fa,fo,vo,va,start=[stamp(t) for t in (f.get("as_of"),f.get("observed_at"),v.get("observed_at"),v.get("as_of"),v.get("session_start"))]
++    if (f.get("basis")!="PUBLIC_FLOAT" or f.get("verified") is not True or v.get("verified") is not True
++        or not f.get("source_id") or not v.get("source_id") or not f.get("source") or not v.get("source")
++        or f.get("ticker")!=row.get("ticker") or v.get("ticker")!=row.get("ticker")
++        or not all((amount,vol,fa,fo,vo,va,start)) or amount<=0 or vol<=0 or not (fa<=fo<=now and start<=va<=vo<=now)):
++        return {**out,"reason":"verified_same_scope_float_and_volume_receipts_missing"}
++    # A full or partial RTH volume receipt must state the exact session start.
++    # Avoid mixing extended volume and regular session rotation.
++    if (v.get("scope")!="REGULAR_SESSION_CUMULATIVE" or session_now(va)!="CORE"
++        or start.astimezone(ET).date()!=va.astimezone(ET).date()
++        or start.astimezone(ET).hour!=9 or start.astimezone(ET).minute!=30
++        or start.astimezone(ET).second!=0 or start.astimezone(ET).microsecond!=0
++        or va.astimezone(ET).date()!=now.astimezone(ET).date()
++        or session_now(now)!="CORE" or now-va>timedelta(seconds=90)):
++        return {**out,"reason":"volume_window_or_receipt_freshness_unverified"}
++    rotation=vol/amount
++    if not isfinite(rotation):
++        return {**out,"reason":"invalid_rotation"}
++    out.update(verified_rotation=rotation,verified_rotation_points=_component_score(rotation,[(1.5,15),(.8,11),(.4,6),(.2,3)]))
++    # Provenance of adverse risks remains separate from rotation itself.
++    out["status"]=("VERIFIED_ROTATION_ADVERSE_RISK" if out["adverse_risks"] else "VERIFIED_ROTATION_RISK_UNKNOWN" if out["risk_gaps"] else "VERIFIED_ROTATION")
++    out["reason"]="receipt_basis_and_timestamps_match_not_profitability_proof"
++    return out
++
++
++def supernova_candidate(row,now):
++    """Offline rescore using only a verified float/rotation contribution.
++
++    Preserve the original RVOL branch as discovery context even if rotation is
++    unknown; do not invent current volume freshness or describe this as a buy.
++    """
++    review=supernova_review(row,now)
++    comp=row.get("components") or {}
++    required={"gap_surge","rvol","float_tier","rotation","catalyst","short_interest","attention","universe","structure"}
++    penalties=[numeric(p.get("points")) for p in row.get("penalties") or [] if isinstance(p,dict)]
++    candidate_score=None
++    if required<=comp.keys() and all(numeric(comp[k]) is not None for k in required) and all(p is not None for p in penalties):
++        verified=review["verified_rotation"]
++        shares=numeric((row.get("float_receipt") or {}).get("shares")) if verified is not None else None
++        float_points=15 if shares and shares<10_000_000 else 10 if shares and shares<30_000_000 else 5 if shares and shares<60_000_000 else 0
++        rotation_points=review["verified_rotation_points"] or 0
++        candidate_score=max(0,min(100,sum(numeric(comp[k]) for k in required)-numeric(comp["float_tier"])-numeric(comp["rotation"])+float_points+rotation_points-sum(penalties)))
++    old_rvol=numeric(comp.get("rvol")) or 0
++    old_rotation=numeric(comp.get("rotation")) or 0
++    volume_branch=old_rvol>=9
++    rotation_branch=(review["verified_rotation_points"] or 0)>=6
++    return {**review,"legacy_score":row.get("score"),"candidate_score":candidate_score,
++            "legacy_rvol_branch":volume_branch,"legacy_rotation_branch":old_rotation>=6,
++            "verified_rotation_branch":rotation_branch,
++            "setup_review":"VOLUME_BRANCH_RESEARCH" if volume_branch else "VERIFIED_ROTATION_RESEARCH" if rotation_branch else "ROTATION_UNVERIFIED_RESEARCH_ONLY",
++            "execution_effect":"none"}
+diff --git a/backend/tests/test_lottery_risk_evidence.py b/backend/tests/test_lottery_risk_evidence.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_lottery_risk_evidence.py
+@@ -0,0 +1,122 @@
++from datetime import datetime,timezone
++from unittest.mock import AsyncMock
++import pytest
++from services import lottery,lottery_risk_evidence as e
++
++def row(**kw):
++    return {"ticker":"SYNTH","price":5,"relative_volume":15,"volume":2_000_000,"change_pct":30,**kw}
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("payload",[{"ok":False,"halts":[]},{"ok":True,"halts":None},{"ok":True,"halts":[{"symbol":"SYNTH","active":"false"}]},
++    {"ok":True,"halts":[{"symbol":"","active":True}]}, None])
++async def test_feed_failure_never_becomes_clear(monkeypatch,payload):
++    async def fake():
++        if payload is None:raise RuntimeError("synthetic outage")
++        return payload
++    monkeypatch.setattr("services.trading_halts.fetch_halts",fake)
++    state=await lottery._halted_symbols()
++    assert state is None
++    unknown=lottery._score_candidate(row(),state)
++    clear=lottery._score_candidate(row(),set())
++    assert unknown["halt_status"]=="UNKNOWN" and clear["halt_status"]=="CLEAR"
++    assert unknown["score"]==clear["score"] # metadata repair; no new live gate
++    assert "halt" in e.risk_gaps(unknown)
++
++@pytest.mark.asyncio
++async def test_known_active_and_successful_empty_feed_distinct(monkeypatch):
++    monkeypatch.setattr("services.trading_halts.fetch_halts",AsyncMock(return_value={"ok":True,"halts":[{"symbol":"SYNTH","active":True}]}))
++    active=await lottery._halted_symbols()
++    assert lottery._score_candidate(row(),active)["halt_status"]=="HALTED"
++    assert lottery._score_candidate(row(),active)["eligible"] is False
++    monkeypatch.setattr("services.trading_halts.fetch_halts",AsyncMock(return_value={"ok":True,"halts":[]}))
++    empty=await lottery._halted_symbols()
++    assert empty==set()
++    checked=lottery._score_candidate(row(),empty)
++    assert checked["halt_evidence_status"]=="VERIFIED_FEED_RESPONSE"
++    assert checked["halt_checked_at"]
++    assert "halt" not in e.risk_gaps(checked)
++
++@pytest.mark.asyncio
++async def test_unavailable_dilution_read_preserves_existing_failure_behavior(monkeypatch):
++    monkeypatch.setattr(lottery,"_dilution_flag",AsyncMock(side_effect=RuntimeError("synthetic DB unavailable")))
++    with pytest.raises(RuntimeError,match="synthetic DB unavailable"):
++        await lottery._enrich_candidate(row(),None)
++
++@pytest.mark.parametrize("value,basis",[({"shares_outstanding":2_500_000},"SHARES_OUTSTANDING_PROXY"),({"float":2_500_000},"REPORTED_FLOAT_FIELD"),({"float_proxy":2_500_000},"LEGACY_PROXY_BASIS_UNKNOWN"),({},"MISSING")])
++def test_float_label_does_not_erase_actual_legacy_denominator(value,basis):
++    result=lottery._score_candidate(row(**value),set())
++    assert result["share_metric_evidence"]["basis"]==basis
++    assert result["share_metric_evidence"]["status"]=="UNVERIFIED"
++    assert result["rotation_evidence_status"]=="UNVERIFIED_LEGACY_RATIO"
++
++def test_same_numeric_proxy_not_true_float_rotation():
++    result=lottery._score_candidate(row(shares_outstanding=1_000_000),set())
++    assert result["components"]["rotation"]==15
++    shadow=e.supernova_review(result,datetime(2026,12,23,15,tzinfo=timezone.utc))
++    assert shadow["status"]=="UNKNOWN" and shadow["verified_rotation"] is None
++
++def receipts(now):
++    return dict(float_receipt={"ticker":"SYNTH","basis":"PUBLIC_FLOAT","shares":1_000_000,
++        "source":"example","source_id":"synthetic-float","verified":True,"as_of":"2026-12-22T21:00:00Z","observed_at":"2026-12-23T14:31:00Z"},
++        volume_receipt={"ticker":"SYNTH","scope":"REGULAR_SESSION_CUMULATIVE","shares":2_000_000,
++        "source":"example","source_id":"synthetic-volume","verified":True,"session_start":"2026-12-23T14:30:00Z",
++        "as_of":"2026-12-23T14:59:30Z","observed_at":"2026-12-23T14:59:35Z"})
++
++@pytest.mark.parametrize("case,expected",[("valid","VERIFIED_ROTATION_RISK_UNKNOWN"),("shares_outstanding","UNKNOWN"),("future","UNKNOWN"),("stale","UNKNOWN"),("wrong_scope","UNKNOWN"),("wrong_ticker","UNKNOWN")])
++def test_rotation_receipt_same_scope_and_point_in_time(case,expected):
++    now=datetime(2026,12,23,15,tzinfo=timezone.utc)
++    r=row(**receipts(now))
++    if case=="shares_outstanding":r["float_receipt"]["basis"]="SHARES_OUTSTANDING"
++    if case=="future":r["volume_receipt"]["observed_at"]="2026-12-23T15:01:00Z"
++    if case=="stale":r["volume_receipt"]["as_of"]="2026-12-23T14:50:00Z"
++    if case=="wrong_scope":r["volume_receipt"]["scope"]="EXTENDED"
++    if case=="wrong_ticker":r["volume_receipt"]["ticker"]="OTHER"
++    result=e.supernova_review(r,now)
++    assert result["status"]==expected
++    if case=="valid":assert result["verified_rotation"]==2 and result["verified_rotation_points"]==15
++
++
++@pytest.mark.asyncio
++async def test_empty_local_sec_result_does_not_claim_census_clear(monkeypatch):
++    class C:
++        def find(self,*_,**__): return self
++        def sort(self,*_,**__): return self
++        async def to_list(self,*_): return []
++    from types import SimpleNamespace
++    monkeypatch.setattr(lottery,"get_db",lambda:SimpleNamespace(sec_filings=C()))
++    r=await lottery._dilution_flag("SYNTH")
++    assert r["active"] is False and r["label"]=="NO_LOCAL_MATCH"
++    assert r["coverage_status"]=="UNVERIFIED_LOCAL_QUERY"
++    assert "dilution_coverage" in e.risk_gaps({"dilution":r})
++
++def test_true_rotation_not_clearance_if_adverse_risk_present():
++    now=datetime(2026,12,23,15,tzinfo=timezone.utc)
++    r=row(**receipts(now),halt_status="HALTED",spread_pct=2,reverse_split_30d=True,failed_breakout_today=False,dilution={"active":True})
++    result=e.supernova_review(r,now)
++    assert result["status"]=="VERIFIED_ROTATION_ADVERSE_RISK"
++    assert set(result["adverse_risks"])=={"halt","spread","reverse_split_30d","dilution"}
++
++@pytest.mark.parametrize("rvol,expected",[(15,"VOLUME_BRANCH_RESEARCH"),(1,"ROTATION_UNVERIFIED_RESEARCH_ONLY")])
++def test_proxy_rotation_loses_unverified_points_without_deleting_discovery(rvol,expected):
++    r=lottery._score_candidate(row(shares_outstanding=1_000_000,relative_volume=rvol),set())
++    out=e.supernova_candidate(r,datetime(2026,12,23,15,tzinfo=timezone.utc))
++    assert out["discovered"] and out["legacy_rotation_branch"] and not out["verified_rotation_branch"]
++    assert out["setup_review"]==expected
++    assert out["candidate_score"]<=out["legacy_score"]
++    assert out["execution_effect"]=="none"
++
++@pytest.mark.parametrize("malformed",["NaN","Infinity","-Infinity",-100,True])
++def test_malformed_denominator_or_volume_does_not_crash_scan_or_fabricate_rotation(malformed):
++    result=lottery._score_candidate(row(float=malformed,volume=malformed,relative_volume=malformed,short_float_pct=malformed),set())
++    assert result["float_proxy"] is None and result["volume"] is None and result["rotation"] is None
++    assert result["components"]["rotation"]==0 and result["components"]["short_interest"]==0
++    assert result["components"]["rvol"]==0
++
++def test_nonfinite_change_and_impossible_high_low_do_not_add_structure():
++    result=lottery._score_candidate(row(change_pct="NaN",day_high=4,day_low=3),set())
++    assert result["change_pct"] is None
++    assert result["components"]["structure"]==0
++
++
++def test_legacy_clear_without_feed_receipt_stays_unverified_for_candidate():
++    assert "halt" in e.risk_gaps({"halt_status":"CLEAR"})
+diff --git a/frontend/src/components/LotteryPage.jsx b/frontend/src/components/LotteryPage.jsx
+--- a/frontend/src/components/LotteryPage.jsx
++++ b/frontend/src/components/LotteryPage.jsx
+@@ -305,6 +305,11 @@
+ function CandidateCard({ candidate, onTicket }) {
+   const color = TIER[candidate.tier] || muted;
+   const scoreItems = Object.entries(record(candidate.components) ? candidate.components : {});
++  const shares = record(candidate.share_metric_evidence) ? candidate.share_metric_evidence : {};
++  const shareBasis = ({REPORTED_FLOAT_FIELD:"Reported float field",SHARES_OUTSTANDING_PROXY:"Shares-outstanding proxy",LEGACY_PROXY_BASIS_UNKNOWN:"Unknown proxy basis",UNUSABLE_LEGACY_INPUT:"Unusable source metric"})[shares.basis] || "Unverified legacy basis";
++  const dilutionClear = candidate.dilution?.active === false && candidate.dilution?.coverage_status === "VERIFIED_COMPLETE";
++  const dilutionLabel = candidate.dilution?.active === true ? "DILUTION WATCH" : dilutionClear ? "VERIFIED CLEAR" : candidate.dilution?.label === "NO_LOCAL_MATCH" ? "NO LOCAL MATCH" : "UNVERIFIED";
++  const haltLabel = candidate.halt_status === "HALTED" ? "HALT REPORTED" : candidate.halt_status === "CLEAR" && candidate.halt_evidence_status === "VERIFIED_FEED_RESPONSE" && Number.isFinite(Date.parse(candidate.halt_checked_at)) ? "NO ACTIVE HALT REPORTED AT CHECK" : "HALT FEED UNVERIFIED";
+   return (
+     <div data-testid={`lottery-candidate-${candidate.ticker}`} style={candidateCard(color)}>
+       <div style={candidateHead}>
+@@ -326,14 +331,15 @@
+         <Info label="Price" value={fmtMoney(candidate.price)} />
+         <Info label="Change" value={fmtPct(candidate.change_pct)} />
+         <Info label="RVOL" value={metric(candidate.relative_volume)} />
+-        <Info label="Rotation" value={metric(candidate.rotation)} />
+-        <Info label="Float" value={candidate.float_confidence || "UNKNOWN"} />
+-        <Info label="Dilution" value={candidate.dilution?.label || "UNKNOWN"} color={candidate.dilution?.active === true ? "#f87171" : candidate.dilution?.active === false ? "#4ade80" : muted} />
+-      </div>
++        <Info label="Turnover proxy" value={metric(candidate.rotation)} note="Unverified float rotation" />
++        <Info label="Share metric" value={metric(shares.shares ?? candidate.float_proxy)} note={shareBasis} />
++        <Info label="Dilution" value={dilutionLabel} note={candidate.dilution?.active !== true && !dilutionClear ? "Coverage unverified" : undefined} color={candidate.dilution?.active === true ? "#f87171" : dilutionClear ? "#4ade80" : muted} />
++      </div>
++      <div style={{ ...penaltyLine, color: candidate.halt_status === "HALTED" ? "#f87171" : muted }}>{haltLabel}</div>
+       {candidate.penalties?.length ? (
+         <div style={penaltyLine}>{list(candidate.penalties).map(p => `${text(p.label)} -${metric(p.points)}`).join(" / ")}</div>
+       ) : (
+-        <div style={{ ...penaltyLine, color: muted }}>{Array.isArray(candidate.penalties) && candidate.penalties.length === 0 ? "NO ACTIVE PENALTY" : "PENALTY DATA UNAVAILABLE"}</div>
++        <div style={{ ...penaltyLine, color: muted }}>{Array.isArray(candidate.penalties) && candidate.penalties.length === 0 ? "NO RECORDED PENALTY • CHECK RISK DATA" : "PENALTY DATA UNAVAILABLE"}</div>
+       )}
+       <button onClick={onTicket} disabled={!candidate.eligible} style={ticketBtn(candidate.eligible)}>
+         {candidate.eligible ? "OPEN PAPER TICKET" : "NOT ELIGIBLE"}
+diff --git a/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx b/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx
+--- a/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx
++++ b/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx
+@@ -48,3 +48,28 @@
+   expect(container.textContent).toContain("Missing results are not zero performance");
+   expect(container.textContent).not.toContain("NaN");
+ });
++
++test("Lottery labels unverified float, rotation, halt and dilution evidence honestly",async()=>{
++  useDisplayResource.mockReturnValue({ data:{candidates:[
++    {ticker:"SYNTH",score:80,rotation:2,float_proxy:1000000,float_confidence:"<=10M SO-basis",
++     share_metric_evidence:{basis:"SHARES_OUTSTANDING_PROXY",shares:1000000},dilution:{active:false,label:"CLEAR"},
++     halt_status:"UNKNOWN",penalties:[],eligible:true,triggers:[]}
++  ]},error:null,loading:false,refresh:jest.fn() });
++  await act(async()=>{root.render(<LotteryPage/>);await flush();});
++  const card=container.querySelector('[data-testid="lottery-candidate-SYNTH"]');
++  expect(card.textContent).toContain("Shares-outstanding proxy");
++  expect(card.textContent).toContain("Unverified float rotation");
++  expect(card.textContent).toContain("HALT FEED UNVERIFIED");
++  expect(card.textContent).toContain("Coverage unverified");
++  expect(card.textContent).not.toContain("NO ACTIVE PENALTY");
++  expect(card.querySelector("button").disabled).toBe(false);
++});
++
++
++test("Lottery retained CLEAR without a feed receipt is not proof of clearance",async()=>{
++  useDisplayResource.mockReturnValue({data:{candidates:[{ticker:"LEGACY",score:70,halt_status:"CLEAR",dilution:{active:false,label:"CLEAR"},penalties:[]}]},error:null,loading:false,refresh:jest.fn()});
++  await act(async()=>{root.render(<LotteryPage/>);await flush();});
++  const card=container.querySelector('[data-testid="lottery-candidate-LEGACY"]');
++  expect(card.textContent).toContain("HALT FEED UNVERIFIED");
++  expect(card.textContent).not.toContain("NO ACTIVE HALT REPORTED AT CHECK");
++});
+diff --git a/docs/LOTTERY_RISK_EVIDENCE_REVIEW.md b/docs/LOTTERY_RISK_EVIDENCE_REVIEW.md
+new file mode 100644
+--- /dev/null
++++ b/docs/LOTTERY_RISK_EVIDENCE_REVIEW.md
+@@ -0,0 +1,17 @@
++# Lottery / Supernova risk and denominator integrity (exact-base review)
++
++No new data requests, order settings, entry gates, broker actions, or live deployment. Existing scoring and eligible flags are preserved by the metadata/UI correction, including existing failure semantics when the local SEC query cannot complete. The separate Supernova candidate function is offline-only.
++
++## Reproduced source/display issues
++- Missing or malformed halt feed was returned as an empty set and labeled CLEAR. Exact-base port of the already reviewed T-Dot tri-state approach preserves unavailable evidence and HALTED for known active records. A successful empty feed means no active halt was reported by that feed, not guaranteed safety. The existing Public execution halt gate remains unchanged; this patch deliberately does not create a global halt or alter eligibility from an unavailable feed. The offline risk candidate treats evidence gaps as such.
++- The local SEC search labels any empty search CLEAR, even without proof of a complete, current filing census. Distinguish no local match from verified absence. The cash/trading strategy and active dilution penalty remain unchanged.
++- Legacy scorer selects first float / float_shares / shares_outstanding / float_proxy, labels the result SO-basis, and gives as much as 15 float-tier + 15 rotation points. A 1M shares-outstanding proxy and 2M volume can produce 2.0 "rotation," even if current public float and same-session verified volume are unavailable. Add explicit denominator provenance and rotation evidence status to scan and paper-book snapshot; no promotion of shares outstanding into verified float.
++- The frontend previously shows Float, Rotation, green dilution when active=false and "NO ACTIVE PENALTY." It now says share metric, turnover proxy, no local match/unverified and halt-feed status, and distinguishes no recorded penalties from verified clearance. Existing paper ticket button and actions are unchanged.
++
++## Offline Supernova repair candidate
++A verified upstream current public-float receipt and same-ticker, same-session, timestamped RTH cumulative-volume receipt could support a true rotation candidate; this patch does not claim any existing source has that evidence. Raw RVOL may retain a separate research branch, but unverified float tier and rotation points no longer manufacture a verified setup in the offline rescore. Known adverse risk and evidence gaps remain explicit. The discovery ticker is always retained. Never change the live rule based on synthetic score differences; compare candidate and existing inputs prospectively using independent data.
++
++## Historical limitations
++Five actual historical Supernova closes through Dec21, 2W/3L, -$0.39; archived current free-float and same-session source volume receipts not present. Do not infer counterfactual trades or profitability. The synthetic 2M-volume / 1M-SO example gets 15 legacy rotation points; the candidate removes unverified float/rotation points and retains the research candidate. The prior user's desired high discovery volume is not achieved by disguising unknown inputs as known.
++
++The final revision also rejects non-finite, negative or boolean market-count/price/volume and short-interest values before they can crash a scan or fabricate positive scoring components. Inconsistent price/high/low geometry does not earn structure points. Valid coherent inputs keep their existing calculation. The existing feed request's actual receipt timestamp is retained separately; older CLEAR labels without that provenance remain unverified in the interface. No requirement is inferred that all fractional positions have native stops; Public broker execution checks remain untouched.
