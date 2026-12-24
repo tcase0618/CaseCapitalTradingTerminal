@@ -1,0 +1,202 @@
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -7,6 +7,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import math
+ import os
+ from datetime import datetime, timezone
+ from typing import Any
+@@ -310,13 +311,13 @@
+     return out
+ 
+ 
+-async def _independent_options_rows(limit: int = 55) -> list[dict[str, Any]]:
++async def _independent_options_rows(limit: int = 55, *, offline_lane_review: bool = False) -> list[dict[str, Any]]:
+     """Build option strategy candidates from option-specific discovery sources.
+ 
+     This intentionally does not read the Core Scan. Core can still reach PM on
+     its own, but the Options scanner has to discover its own names.
+     """
+-    by_ticker: dict[str, dict[str, Any]] = {}
++    by_ticker: dict[Any, dict[str, Any]] = {}
+ 
+     def add(
+         ticker: Any,
+@@ -331,9 +332,10 @@
+         t = _ticker(ticker)
+         if not t:
+             return
+-        existing = by_ticker.get(t) or {"ticker": t, "signals": [], "evidence_signals": [], "sources": [], "option_lanes": [], "option_screeners": []}
++        key = (t, lane, screener_id) if offline_lane_review else t
++        existing = by_ticker.get(key) or {"ticker": t, "signals": [], "evidence_signals": [], "sources": [], "option_lanes": [], "option_screeners": []}
+         merged_signals = list(dict.fromkeys([*(existing.get("evidence_signals") or []), *(signals or [])]))
+-        by_ticker[t] = {
++        by_ticker[key] = {
+             **merge_observations(existing, row or {}),
+             "ticker": t,
+             "source": source,
+@@ -359,6 +361,9 @@
+             source, spec, rows = result
+             for row in rows:
+                 change = abs(_num(row.get("change_pct") or row.get("change"), 0))
++                if offline_lane_review:
++                    signed = _num(row.get("change_pct") if row.get("change_pct") is not None else row.get("change"), 0)
++                    change = max(0.0, signed) if math.isfinite(signed) else 0.0
+                 rel_vol = _num(row.get("relative_volume") or row.get("rel_volume"), 0)
+                 volume = _num(row.get("volume"), 0)
+                 score = min(82, float(spec["base_score"]) + min(10, change * 0.45) + min(8, rel_vol * 1.2) + (4 if volume >= 1_000_000 else 0))
+@@ -426,15 +431,23 @@
+     except Exception:
+         pass
+ 
+-    rows = sorted(by_ticker.values(), key=lambda row: (-_num(row.get("score")), str(row["ticker"])))[:limit]
++    ranked = sorted(by_ticker.values(), key=lambda row: (-_num(row.get("score")), str(row["ticker"])))
++    if offline_lane_review:
++        # Preserve the ticker budget and all independently discovered lane views.
++        selected = set(list(dict.fromkeys(r["ticker"] for r in ranked))[:limit])
++        rows = [r for r in ranked if r["ticker"] in selected]
++    else:
++        rows = ranked[:limit]
+     try:
+         from . import pricer
+ 
+         prices = await pricer.batch_live_price_meta(
+-            [r["ticker"] for r in rows], concurrency=8, max_age_seconds=_quote_age_limit_seconds(),
++            list(dict.fromkeys(r["ticker"] for r in rows)), concurrency=8, max_age_seconds=_quote_age_limit_seconds(),
+         )
+         for row in rows:
+             meta = prices.get(row["ticker"]) or {}
++            if offline_lane_review:
++                row["review_quote_receipt"] = {k: meta.get(k) for k in ("price", "age_seconds", "source", "provider_ts", "fresh", "delayed", "execution_eligible")}
+             if meta.get("price") is not None:
+                 row["price"] = meta.get("price")
+                 row["quote_age_seconds"] = meta.get("age_seconds")
+@@ -450,7 +463,20 @@
+ 
+     async def enrich_contract(row: dict[str, Any]) -> dict[str, Any]:
+         age = row.get("quote_age_seconds")
+-        if not _quote_is_fresh(age):
++        receipt = row.get("review_quote_receipt") or {}
++        valid_receipt = True
++        if offline_lane_review:
++            try:
++                age_value = float(receipt.get("age_seconds"))
++                px = float(receipt.get("price"))
++                valid_receipt = (receipt.get("fresh") is True and receipt.get("delayed") is False
++                                 and receipt.get("execution_eligible") is True and bool(receipt.get("provider_ts"))
++                                 and not isinstance(receipt.get("age_seconds"), bool)
++                                 and math.isfinite(age_value) and 0 <= age_value <= _quote_age_limit_seconds()
++                                 and math.isfinite(px) and px > 0)
++            except (ValueError, TypeError, OverflowError):
++                valid_receipt = False
++        if not _quote_is_fresh(age) or not valid_receipt:
+             row["data_quality"] = "STALE_UNDERLYING_QUOTE"
+             row["contract_readiness"] = "BLOCKED_STALE_UNDERLYING_QUOTE"
+             row["pm_data_blocked"] = True
+@@ -470,6 +496,9 @@
+                 row["contract"] = analysis.get("contract")
+                 row["data_provider"] = analysis.get("data_provider") or "SCREENER_ONLY"
+                 row["data_quality"] = analysis.get("data_quality") or "RESEARCH_ONLY"
++                if offline_lane_review and analysis.get("direction") != "BULL":
++                    row["contract_readiness"] = "REVIEW_DIRECTION_NOT_CONFIRMED"
++                    row["pm_data_blocked"] = True
+                 return row
+         except Exception as exc:
+             row["contract_analysis_error"] = exc.__class__.__name__
+@@ -519,16 +548,22 @@
+             "contract_readiness": row.get("contract_readiness") or "CHAIN_UNAVAILABLE",
+             "quote_age_seconds": row.get("quote_age_seconds"),
+         }
+-        if row.get("pm_data_blocked"):
++        if offline_lane_review:
++            built["options"]["review_authority"] = "OFFLINE_ONLY"
++            built["options"]["analysis_direction"] = (row.get("options_analysis") or {}).get("direction")
++            built["options"]["quote_receipt"] = row.get("review_quote_receipt") or {}
++        if row.get("pm_data_blocked") or offline_lane_review:
+             built["pm_routable"] = False
+             built["read_only"] = True
+             built["strategy_scanner"]["pm_routable"] = False
+             built["strategy_scanner"]["read_only"] = True
+             built["strategy_scanner"]["notes"] = [
+                 *built["strategy_scanner"].get("notes", []),
+-                f"Underlying quote stale or unverifiable; PM blocked until refreshed (>{_quote_age_limit_seconds()}s).",
++                ("Offline lane review; no PM authority." if offline_lane_review else
++                 f"Underlying quote stale or unverifiable; PM blocked until refreshed (>{_quote_age_limit_seconds()}s)."),
+             ]
+-            built["stale_data_reason"] = "underlying_quote_stale_or_unverifiable"
++            if row.get("contract_readiness") == "BLOCKED_STALE_UNDERLYING_QUOTE" or not offline_lane_review:
++                built["stale_data_reason"] = "underlying_quote_stale_or_unverifiable"
+         built["strategy_scanner"]["badges"] = _strategy_badges(built["strategy_case"], {"options": built["options"], **row})
+         out.append(built)
+     return out
+--- /dev/null
++++ b/backend/tests/test_options_lane_source_review.py
+@@ -0,0 +1,66 @@
++import asyncio
++
++from services import lottery, options_engine, pharma, pricer, scrapers, strategy_screeners as screeners, x_factor
++
++
++def test_option_lane_score_contract_and_quote_provenance(monkeypatch):
++    async def finviz(url, source, limit):
++        if source == "options_momentum_underlying_finviz":
++            return [
++                {"ticker": "BOTH", "change_pct": 25, "relative_volume": 5, "volume": 2_000_000},
++                {"ticker": "DOWN", "change_pct": -25, "relative_volume": 5, "volume": 2_000_000},
++                {"ticker": "STALE", "change_pct": 25, "relative_volume": 5, "volume": 2_000_000},
++                {"ticker": "MISSING", "change_pct": 25, "relative_volume": 5, "volume": 2_000_000, "price": 10, "quote_age_seconds": 1},
++            ]
++        return []
++    async def high_short(**kwargs):
++        return []
++    async def trending():
++        return set()
++    async def pdufa(**kwargs):
++        return [{"ticker": "BOTH", "binary_event_score": 58, "event_type": "PDUFA"}]
++    async def prices(tickers, **kwargs):
++        assert len(tickers) == len(set(tickers))
++        base = {"price": 10, "age_seconds": 0, "fresh": True, "delayed": False,
++                "execution_eligible": True, "provider_ts": "2026-12-23T15:00:00Z", "source": "fixture"}
++        return {t: ({**base, "fresh": False, "execution_eligible": False} if t == "STALE" else dict(base))
++                for t in tickers if t != "MISSING"}
++    calls = []
++    async def analyze(row, **kwargs):
++        calls.append((row["ticker"], row["strategy_lane"]))
++        return {"direction": "BULL" if row["ticker"] != "DOWN" else "BEAR",
++                "contract": {"symbol": row["strategy_lane"]}, "data_quality": "FIXTURE"}
++    monkeypatch.setattr(lottery, "_fetch_finviz_url", finviz)
++    monkeypatch.setattr(scrapers, "fetch_finviz_high_short_interest", high_short)
++    monkeypatch.setattr(x_factor, "yahoo_trending_set", trending)
++    monkeypatch.setattr(pharma, "get_pdufa_within_days", pdufa)
++    monkeypatch.setattr(pricer, "batch_live_price_meta", prices)
++    monkeypatch.setattr(options_engine, "analyze_ticker", analyze)
++    legacy = asyncio.run(screeners._independent_options_rows())
++    before = {r["ticker"]:r for r in legacy}
++    assert set(before) == {"BOTH", "DOWN", "STALE", "MISSING"}
++    assert before["BOTH"]["strategy_scanner"]["lane"] == "EVENT_DEFINED_RISK"
++    assert before["BOTH"]["options"]["contract"]["symbol"] == "TACTICAL_MOMENTUM_CALL"
++    assert before["BOTH"]["strategy_scanner"]["native_score"] == 78
++    assert before["DOWN"]["strategy_scanner"]["native_score"] == 78
++    assert before["STALE"]["pm_routable"] and before["MISSING"]["pm_routable"]
++    calls.clear()
++    reviewed = asyncio.run(screeners._independent_options_rows(offline_lane_review=True))
++    assert {r["ticker"] for r in reviewed} == set(before)
++    assert len(reviewed) == 5
++    assert all(r["read_only"] and not r["pm_routable"] for r in reviewed)
++    by = {(r["ticker"], r["strategy_scanner"]["lane"]): r for r in reviewed}
++    momentum = by["BOTH", "TACTICAL_MOMENTUM_CALL"]
++    event = by["BOTH", "EVENT_DEFINED_RISK"]
++    assert momentum["strategy_scanner"]["native_score"] == 78
++    assert event["strategy_scanner"]["native_score"] == 58
++    assert "OPTION_MOMENTUM" not in event["signals"]
++    assert "FDA_CALENDAR" not in momentum["signals"]
++    assert event["options"]["contract"]["symbol"] == "EVENT_DEFINED_RISK"
++    down = by["DOWN", "TACTICAL_MOMENTUM_CALL"]
++    assert down["strategy_scanner"]["native_score"] == 68
++    assert down["options"]["contract_readiness"] == "REVIEW_DIRECTION_NOT_CONFIRMED"
++    assert down["options"]["analysis_direction"] == "BEAR"
++    for t in ("STALE", "MISSING"):
++        assert by[t, "TACTICAL_MOMENTUM_CALL"]["options"]["contract_readiness"] == "BLOCKED_STALE_UNDERLYING_QUOTE"
++        assert not any(symbol == t for symbol, _ in calls)
