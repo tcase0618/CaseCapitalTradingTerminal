@@ -378,6 +378,7 @@ def _compact_public_position(row: dict) -> dict:
         "unrealized_plpc": row.get("unrealized_pct"),
         "change_today": None,
         "price_timestamp": row.get("price_timestamp"),
+        "broker_market_value": row.get("broker_market_value"),
     }
 
 
@@ -446,6 +447,10 @@ async def persist_live_position_snapshot(triggered_by: str = "scheduler_15m", ma
             "account": {
                 "status": "UNVERIFIED" if public_unverified else ("ACTIVE" if use_public_equities else (equity_account or {}).get("status")),
                 "equity": public_equity.get("equity") if use_public_equities else (equity_account or {}).get("equity"),
+                "account_key": public_equity.get("account_key") if use_public_equities and not public_unverified else None,
+                "account_received_at": public_equity.get("account_received_at") if use_public_equities and not public_unverified else None,
+                "account_request_started_at": public_equity.get("account_request_started_at") if use_public_equities and not public_unverified else None,
+                "equity_source": public_equity.get("equity_source") if use_public_equities and not public_unverified else None,
                 "cash": public_equity.get("cash_buying_power") if use_public_equities else (equity_account or {}).get("cash"),
                 "buying_power": public_equity.get("cash_buying_power") if use_public_equities else (equity_account or {}).get("buying_power"),
                 "trading_blocked": None if public_unverified else (False if use_public_equities else (equity_account or {}).get("trading_blocked")),

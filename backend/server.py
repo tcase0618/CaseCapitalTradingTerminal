@@ -11,7 +11,7 @@ import platform
 import secrets
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -525,6 +525,12 @@ async def public_strategy_review_status():
     """Research proposals and limitations; never modifies an active strategy."""
     from services import public_accounting
     return await public_accounting.strategy_review_status()
+
+
+@api.get("/public/accounting/daily-pnl")
+async def public_daily_pnl(day: date | None = None):
+    from services.daily_pnl import saved_daily_pnl
+    return await saved_daily_pnl(day)
 
 
 @api.post("/robinhood/probe")

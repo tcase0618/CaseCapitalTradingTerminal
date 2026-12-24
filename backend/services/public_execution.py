@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import hashlib
 import math
 import os
 import asyncio
@@ -1338,7 +1339,11 @@ async def _read_portfolio_state() -> dict[str, Any]:
         return {"ok": False, "reason": "public_live_equity_disabled", "broker": BROKER_BASE}
     try:
         async with public_api.PublicAPIClient(use_sdk=False) as client:
+            account_id = str(getattr(getattr(client, "cfg", None), "account_id", None) or "")
+            account_request_started_at = datetime.now(timezone.utc).isoformat()
             payload = await client.portfolio()
+            # Record receipt time and the account used by this client, not a later config read.
+            account_received_at = datetime.now(timezone.utc).isoformat()
     except Exception as exc:
         return {"ok": False, "reason": f"public_portfolio_unavailable:{exc.__class__.__name__}", "broker": BROKER_BASE}
 
@@ -1352,10 +1357,16 @@ async def _read_portfolio_state() -> dict[str, Any]:
         current_price, provider_gain_pct, price_timestamp = _public_position_mark(raw)
         _, total_cost = _public_position_cost_basis(raw)
         unrealized_pct = _public_position_unrealized_pct(raw, total_cost)
+        # Separate reporting evidence from the legacy numeric/zero fallback
+        # used by existing portfolio consumers. Never turn absent broker data
+        # into an observed market value, even with a fresh last-price timestamp.
+        raw_value = raw.get("currentValue", raw.get("current_value"))
+        broker_value = _num(raw_value, math.nan) if not isinstance(raw_value, bool) else math.nan
         positions.append({
             "ticker": ticker,
             "quantity": _qty(raw),
             "market_value": _num(raw.get("currentValue") or raw.get("current_value")),
+            "broker_market_value": broker_value if math.isfinite(broker_value) and broker_value >= 0 else None,
             "cost_basis": total_cost,
             "unrealized_pl": round(_num(raw.get("currentValue") or raw.get("current_value")) - total_cost, 4),
             "current_price": current_price,
@@ -1389,6 +1400,7 @@ async def _read_portfolio_state() -> dict[str, Any]:
         })
     total_value = _num(payload.get("totalAccountValue") or payload.get("total_account_value"))
     cash = _cash_buying_power(payload)
+    equity_source = "BROKER_TOTAL" if math.isfinite(total_value) and total_value > 0 else "ESTIMATED_OR_MISSING"
     if total_value <= 0:
         total_value = (cash or 0.0) + sum(_num(position.get("market_value")) for position in positions)
     return {
@@ -1396,6 +1408,10 @@ async def _read_portfolio_state() -> dict[str, Any]:
         "reason": None if total_value > 0 and cash is not None else "public_portfolio_incomplete",
         "broker": BROKER_BASE,
         "equity": round(total_value, 2),
+        "account_key": hashlib.sha256(account_id.encode()).hexdigest()[:20] if account_id else None,
+        "account_received_at": account_received_at,
+        "account_request_started_at": account_request_started_at,
+        "equity_source": equity_source,
         "cash_buying_power": round(cash, 2) if cash is not None else None,
         "positions": positions,
         "position_count": len(positions),

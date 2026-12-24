@@ -171,7 +171,8 @@ test("root display reads abort on unmount", async () => {
   const signals = [];
   axios.get.mockImplementation((url, options) => new Promise(() => signals.push(options.signal)));
   await mount();
-  expect(signals).toHaveLength(9);
+  expect(signals).toHaveLength(10);
+  expect(axios.get.mock.calls.some(([url]) => url.endsWith("/public/accounting/daily-pnl"))).toBe(true);
   await act(async () => { root.unmount(); await flush(); });
   expect(signals.every(signal => signal.aborted)).toBe(true);
 });
