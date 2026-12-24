@@ -1,0 +1,97 @@
+# Case Capital Trading Terminal — exact-main offline release review, 2026-12-24
+
+**Review only. Not a production release or permission to submit orders.** This replaces the earlier manifest based on 2f1d798 for the combined review. Actual hosted process verification, current broker account continuity, and replacement-order reconciliation are outstanding.
+
+## Source and review identity
+
+- Main base: `e1912bf355d35ea90cb60c1aa492509fa64229f4`. Daily P&L V4 is already present; do NOT apply V4 again.
+- Reported running release / GitHub deployment checkpoint: `2f1d7981c367a119184c48b1330cdd2105232189`. This is not an independently verified current VPS SHA.
+- Review artifact source: T-Dot `382d03f9e6020c3f9fd3489ec95ceebf759dc8ab`.
+- Fifteen ordered artifacts, 52 touched paths. All 15 GitHub blob identities matched local verified hashes. Rebuilt from clean exact main in order; touched files byte-identical to the tested candidate. A locally consolidated alternative also applied cleanly and matched the same 52 paths. Use one approach only: the ordered artifacts below are the canonical review inputs.
+- Integrated exit tests: three former strict xfail regressions now pass; stale pre-poll quantity cannot overwrite receipt progress or release an unresolved emergency intent, and legacy partial-phase residual quantity and execution price calculation are covered. Still no claim of actual live-account reconciliation or profitable strategy.
+
+## Exact ordered artifact ledger
+
+All files are in `docs/patches/` at the immutable review source above. SHA256 ensures file integrity; Git blob is separately verified.
+
+| Order | File | SHA256 | Git blob |
+|---:|---|---|---|
+| 1 | `CCTT_PM_Entry_Repair_exact_2f1d798_review.patch` | `616152c0313e78ab77b93540ae7a9f578d170544e19ae665a64c4fb20ccbf496` | `29dbb9a769d755515d3161d5b52c2ec8da7206a2` |
+| 2 | `CCTT_Strategy_Source_Integrity_exact_2f1d798_review.patch` | `1e47cd9108d11a30de60a8088ec5ab7b7e56f13f013b340d640363a5f6fe2e51` | `c087527007dfefbaf59ed9e37ec7825dd04813e8` |
+| 3 | `CCTT_PM_Direction_Integrity_exact_2f1d798_review.patch` | `34090e2cd5d85e779c4bc8142d12b6f398c9626eff7f7bbb1bc50b77ff1d8fb0` | `7a26f5cac16df61d0aa287c4c71b0272ec646ee8` |
+| 4 | `CCTT_Lottery_Risk_Evidence_exact_2f1d798_review.patch` | `6cae0ea8f42d19b3b79140f98f2c2eba2348ac1ded11a2aee52bd6cae2f20bd9` | `96fb28b6fcaf8758b96f1e37e88a49b2bfbb6e28` |
+| 5 | `CCTT_Grade_A_exit_reconciliation_main_2f1d798_v4.patch` | `d8aecaceb55935b3bcebad03046482f63bd3e1a632f02bf807a80c3606563012` | `f83dedeec4496537606bd5b977547dad8c02ccd6` |
+| 6 | `CCTT_Options_Lane_Source_exact_2f1d798_review.patch` | `86697ca1e695030b0720223a249e620e0a673488e331fcb84f22c2c255462638` | `ed43dfe41d259ad47f5e1e38d76280d10087dcbe` |
+| 7 | `CCTT_Day2_Sequence_Evidence_exact_2f1d798_review.patch` | `eea1a38505d1a6bed55de73dfead5b388795888c41eabacc76e4f3aeb94be570` | `59cdccd04d6e3b0362ec1fd96aec584237d7c8de` |
+| 8 | `CCTT_Ratchet_Closed_Lot_Evidence_exact_2f1d798_review.patch` | `74582f86a66a239983641a7a1568b41438dcb14af1993b5c9a09c28a40609d5e` | `de78495167415ccd23e09cf772756edde98c0281` |
+| 9 | `CCTT_Public_Outcome_Evidence_exact_2f1d798_review.patch` | `33ed7c41857c64b11638ec2e2436ee7a434791a1cde380a8350e1ac8d3c65037` | `916a677ec6e0353191e3d01b07dcb8da30aefd3b` |
+| 10 | `CCTT_Public_Posted_Exit_Price_exact_2f1d798_review.patch` | `df2a64107c72ddb3a53ae4673c1b9c083e430a617ee4d82e27070f6642530a75` | `d0d2d1bf95fd66adafeca119cc1e6da0e7797aef` |
+| 11 | `CCTT_Public_Direct_Exit_Receipt_exact_2f1d798_offline_review.patch` | `3bdc280c162da93c4cd3cc504587a4e07c967332fd53453af71e86c5702eaae0` | `9209c09588f931781a5adbd0f9db3b1f3941f88a` |
+| 12 | `CCTT_Public_Protective_Reconciliation_Plan_exact_2f1d798_offline_review.patch` | `75d44927f9705b207d5b261b768845c3b0f6cbf8199f9ba8160596ae64a25e8a` | `253c1fda268f7cc93f751613311cc5a2ab150934` |
+| 13 | `CCTT_Daily_PnL_Account_Identity_exact_e1912bf_review.patch` | `d4246e47386b9810f9b7efb72506ff2a29915f075b527d3d1e78592b4d73ec68` | `0761345c54ca78a557357fb4dbdd34ac418f5912` |
+| 14 | `CCTT_Shadow_Signal_Integrity_exact_e1912bf_review.patch` | `1b16858755656798a27fc585d028baec71016152bc3de1172113235e5fd4eaf2` | `e5c6ea4a8bf5bccc986f55baf5a20ca5adc64d7b` |
+| 15 | `CCTT_Integrated_Exit_Receipt_Review_after_exact_e1912bf.patch` | `2e5f1b3ae824150af9335aa11cb60f4127384a5059fa79d35d1025682c7c1ee4` | `08ab0bbe61a07eac3cc778d4f05c1416372e9712` |
+
+## Reconstruct an isolated review tree
+
+Have a local authorized checkout that already contains both commits. The following is local-only preparation, not a push, restart, or deployment. Use an empty disposable directory. Abort on any mismatch or apply failure; never force conflicts, and never apply this to the VPS.
+
+```bash
+set -euo pipefail
+BASE=e1912bf355d35ea90cb60c1aa492509fa64229f4
+REVIEW=382d03f9e6020c3f9fd3489ec95ceebf759dc8ab
+REPO="$(git rev-parse --show-toplevel)"
+WORK="$(mktemp -d)"
+mkdir "$WORK/source" "$WORK/patches"
+git archive "$BASE" | tar -xf - -C "$WORK/source"
+PATCHES=(
+  'CCTT_PM_Entry_Repair_exact_2f1d798_review.patch'
+  'CCTT_Strategy_Source_Integrity_exact_2f1d798_review.patch'
+  'CCTT_PM_Direction_Integrity_exact_2f1d798_review.patch'
+  'CCTT_Lottery_Risk_Evidence_exact_2f1d798_review.patch'
+  'CCTT_Grade_A_exit_reconciliation_main_2f1d798_v4.patch'
+  'CCTT_Options_Lane_Source_exact_2f1d798_review.patch'
+  'CCTT_Day2_Sequence_Evidence_exact_2f1d798_review.patch'
+  'CCTT_Ratchet_Closed_Lot_Evidence_exact_2f1d798_review.patch'
+  'CCTT_Public_Outcome_Evidence_exact_2f1d798_review.patch'
+  'CCTT_Public_Posted_Exit_Price_exact_2f1d798_review.patch'
+  'CCTT_Public_Direct_Exit_Receipt_exact_2f1d798_offline_review.patch'
+  'CCTT_Public_Protective_Reconciliation_Plan_exact_2f1d798_offline_review.patch'
+  'CCTT_Daily_PnL_Account_Identity_exact_e1912bf_review.patch'
+  'CCTT_Shadow_Signal_Integrity_exact_e1912bf_review.patch'
+  'CCTT_Integrated_Exit_Receipt_Review_after_exact_e1912bf.patch'
+)
+for p in "${PATCHES[@]}"; do
+    git -C "$REPO" show "$REVIEW:docs/patches/$p" > "$WORK/patches/$p"
+    # Compare sha256sum and git hash-object with the ordered ledger above.
+    (cd "$WORK/source"; git apply --check "$WORK/patches/$p"; git apply "$WORK/patches/$p")
+done
+```
+
+Run tests using the repository's approved offline environment; never configure broker credentials or live execution for this review. For reproducibility only, the controlled test-session fixture below freezes the implicit clock in three ordinary-session mock test files. This avoids the genuine Dec 24 early-close entry hold creating the same 93 calendar-dependent failures in both baseline and candidate. Explicit timestamp arguments and the separate holiday tests remain unchanged; runtime source and broker flags are not modified.
+
+```python
+# Offline test runner only. No runtime source or broker settings are changed.
+import datetime as dt
+import pytest
+@pytest.fixture(autouse=True)
+def controlled_session_for_ordinary_dispatch_fixtures(request, monkeypatch):
+    if request.node.path.name not in {"test_rebound_lifecycle_dry.py", "test_public_api.py", "test_public_amount_fallback.py"}:
+        return
+    from services import public_sessions as s
+    class SessionClock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return dt.datetime(2026,12,21,15,0,tzinfo=dt.timezone.utc).astimezone(tz) if tz else dt.datetime(2026,12,21,15,0)
+    monkeypatch.setattr(s,"datetime",SessionClock)
+```
+
+Save the above as a separate test plugin `controlled_test_session.py` outside the runtime source. From the isolated source, run `PYTHONPATH=backend:<plugin-directory> ENABLE_TRADE_EXECUTION=false python -m pytest -q -p controlled_test_session` using a suitable installed test environment.
+
+## Verification and release boundary
+
+- Full combined offline run: 2,013 passed, 14 skipped, 154 deselected, 126 subtests passed; zero xfails. Previous 243 frontend tests and production build passed on the earlier rebase, not rerun for the latest backend-only integration.
+- Six overlapping changes were resolved individually, retaining strict recovery-key receipt validation, account-binding/retry durability and conditional progress updates.
+- Evidence still missing: independently bound current-account snapshot, actual original/replacement order disposition and working quantity, live post-poll confirmation, exact deployed-version preflight, and production approval. A 404 replacement lookup is ambiguous, not proof of rejection; fractional holdings may legitimately require monitored exits rather than broker-native stops.
+- Older cross-collection phase ledger atomicity and execution timestamp provenance remain separate review topics. Do not imply actual giveback timing from polling timestamps.
+- Do not infer a trading edge from software tests; no live strategy rollout is approved by this manifest.
