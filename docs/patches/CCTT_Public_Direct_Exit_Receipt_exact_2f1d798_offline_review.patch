@@ -1,0 +1,319 @@
+diff --git a/backend/services/public_exit_receipt_review.py b/backend/services/public_exit_receipt_review.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/public_exit_receipt_review.py
+@@ -0,0 +1,131 @@
++"""Offline-only Public exit receipt replay, with no broker or DB calls.
++
++This is a candidate evidence model, not execution policy. A receipt quantity
++can be known independently of gross fill price; a pre-poll portfolio snapshot
++cannot overwrite a later receipt or prove that another sell is safe. Actual
++posted accounting remains the sole source of net realized P&L.
++"""
++from decimal import Decimal, InvalidOperation, DecimalException
++
++ZERO = Decimal(0)
++TERMINAL = {"FILLED", "CANCELED", "CANCELLED", "REJECTED", "EXPIRED", "FAILED"}
++WORKING = {"NEW", "OPEN", "WORKING", "ACCEPTED", "PARTIALLY_FILLED"}
++
++
++def _number(value):
++    if isinstance(value, bool):
++        return None
++    try:
++        n = Decimal(str(value))
++        return n if n.is_finite() else None
++    except (InvalidOperation, TypeError, ValueError):
++        return None
++
++
++def _pair(receipt, camel, snake):
++    """Do not select one of two contradictory representations."""
++    present = [receipt[k] for k in (camel, snake) if k in receipt and receipt[k] is not None]
++    values = [_number(v) for v in present]
++    if not values:
++        return None, False
++    return values[0], any(v is None or v != values[0] for v in values)
++
++
++def replay_exit_receipts(*, initial_quantity, symbol, observations, portfolio_quantity=None):
++    """Evaluate ordered, synthetic/retained receipts for one isolated lot.
++
++    Each observation supplies a previously bound order ID and requested qty,
++    and its raw response. Never use this function to size, cancel or submit an
++    order: other lots, fresh broker positions and intent locks are not modeled.
++    Invalid receipts retain prior evidence. Once a terminal receipt is seen,
++    the same order cannot add quantity; a later same-quantity average can
++    improve its price evidence. No rounding or net cash estimates.
++    """
++    initial = _number(initial_quantity)
++    if initial is None or initial <= ZERO or not isinstance(symbol, str) or not symbol.strip():
++        raise ValueError("invalid_lot_identity")
++    orders = {}
++    problems = []
++    current = None
++    for i, item in enumerate(observations):
++        if not isinstance(item, dict):
++            problems.append({"observation": i, "order_id": None, "reason": "invalid_observation"})
++            continue
++        order_id = item.get("expected_order_id")
++        requested = _number(item.get("requested_quantity"))
++        r = item.get("receipt")
++        def problem(reason):
++            problems.append({"observation": i, "order_id": order_id, "reason": reason})
++        if not isinstance(order_id, str) or not order_id.strip() or requested is None or requested <= ZERO or not isinstance(r, dict):
++            problem("invalid_bound_order"); continue
++        instrument = r.get("instrument")
++        ids = [str(v) for v in (r.get("orderId"), r.get("id")) if v is not None]
++        symbols = [str(v).upper().strip() for v in (r.get("symbol"), instrument.get("symbol") if isinstance(instrument, dict) else None) if v is not None]
++        sides = [str(v).upper() for v in (r.get("side"), r.get("orderSide")) if v is not None]
++        if (not ids or set(ids) != {order_id} or not symbols or set(symbols) != {symbol.upper().strip()}
++                or not sides or set(sides) != {"SELL"}):
++            problem("receipt_identity_mismatch"); continue
++        statuses = {str(v).upper() for v in (r.get("status"), r.get("orderStatus")) if v is not None}
++        status = next(iter(statuses)) if len(statuses) == 1 else ""
++        qty, bad_qty = _pair(r, "filledQuantity", "filled_quantity")
++        if (status not in TERMINAL | WORKING or bad_qty or qty is None
++                or qty < ZERO or qty > requested or (status == "FILLED" and qty != requested)
++                or (status == "PARTIALLY_FILLED" and not ZERO < qty < requested)
++                or (status in WORKING - {"PARTIALLY_FILLED"} and qty != ZERO)):
++            problem("invalid_fill_quantity_or_status"); continue
++        old = orders.get(order_id)
++        if old is None:
++            if current is not None and orders[current]["status"] not in TERMINAL:
++                problem("new_order_before_prior_terminal"); continue
++            already = sum((x["qty"] for x in orders.values()), ZERO)
++            if requested > initial - already:
++                problem("requested_quantity_exceeds_remaining"); continue
++            old = {"requested":requested,"qty":ZERO,"status":None,"gross":ZERO,"price_conflict":False}
++        elif old["requested"] != requested or qty < old["qty"]:
++            problem("regressive_or_changed_order_quantity"); continue
++        elif old["status"] in TERMINAL and (qty != old["qty"] or status != old["status"]):
++            problem("terminal_receipt_conflict"); continue
++        price, bad_price = _pair(r, "averagePrice", "average_price")
++        conflict = old["price_conflict"] or bad_price
++        try:
++            gross = qty * price if qty > ZERO and not bad_price and price is not None and price > ZERO else None
++        except DecimalException:
++            gross = None
++            conflict = True
++        if qty == ZERO:
++            gross = ZERO
++        elif qty == old["qty"] and old["gross"] is not None:
++            # An absent average on repeat cannot erase earlier known evidence.
++            if gross is None and not bad_price and price is None:
++                gross = old["gross"]
++            elif gross != old["gross"]:
++                gross = None
++                conflict = True
++                problem("conflicting_repeat_average")
++        elif qty > old["qty"] and old["gross"] is not None and gross is not None and gross <= old["gross"]:
++            gross = None
++            conflict = True
++            problem("invalid_incremental_proceeds")
++        if conflict and qty > ZERO:
++            gross = None
++        if qty > ZERO and gross is None:
++            problem("gross_price_unverified")
++        # Prior terminal rows may gain missing price evidence, but cannot
++        # replace the current order or increment sold quantity on replay.
++        orders[order_id] = {"requested":requested,"qty":qty,"status":status,"gross":gross,"price_conflict":conflict}
++        if current is None or order_id != current and old["status"] is None:
++            current = order_id
++    total = sum((x["qty"] for x in orders.values()), ZERO)
++    remaining = initial - total
++    price_only = {"conflicting_repeat_average", "invalid_incremental_proceeds", "gross_price_unverified"}
++    quantity_complete = bool(orders) and all(x["reason"] in price_only for x in problems)
++    gross_known = quantity_complete and all(x["gross"] is not None for x in orders.values())
++    gross = sum((x["gross"] for x in orders.values()), ZERO) if gross_known else None
++    snapshot_qty = _number(portfolio_quantity)
++    snapshot_matches = snapshot_qty is not None and snapshot_qty >= ZERO and snapshot_qty == remaining
++    return {"authority":"OFFLINE_EVIDENCE_ONLY", "quantity_sold":total, "receipt_remaining":remaining,
++            "portfolio_quantity":snapshot_qty, "portfolio_matches_receipts":snapshot_matches,
++            "quantity_evidence_complete":quantity_complete, "gross_evidence_complete":gross_known,
++            "gross_proceeds":gross, "gross_average":gross / total if gross is not None and total else None,
++            "net_realized_pnl":None, "orders":orders, "problems":problems,
++            "can_release_exit_intent":False, "can_submit_order":False}
+diff --git a/backend/tests/test_public_exit_receipt_review.py b/backend/tests/test_public_exit_receipt_review.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_public_exit_receipt_review.py
+@@ -0,0 +1,97 @@
++from decimal import Decimal as D
++import pytest
++from services.public_exit_receipt_review import replay_exit_receipts
++
++
++def obs(qty, status="FILLED", price=95, order="stop", requested=1, **extras):
++    receipt={"orderId":order,"symbol":"TEST","side":"SELL","status":status,
++        "filledQuantity":qty,"averagePrice":price, **extras}
++    return {"expected_order_id":order,"requested_quantity":requested,"receipt":receipt}
++
++
++def run(*rows, holding=None):
++    return replay_exit_receipts(initial_quantity=1,symbol="TEST",observations=rows,portfolio_quantity=holding)
++
++
++def test_partial_reconciliation_preserves_receipt_quantity_and_exposes_stale_snapshot():
++    r=run(obs(".4","PARTIALLY_FILLED"),holding=1)
++    assert r["receipt_remaining"]==D(".6") and not r["portfolio_matches_receipts"]
++    assert r["gross_proceeds"]==D("38")
++    assert not r["can_submit_order"] and not r["can_release_exit_intent"]
++
++
++def test_limit_price_not_gross_and_no_fake_net_pnl():
++    r=run(obs(1,price=None,limitPrice=90),holding=0)
++    assert r["receipt_remaining"]==0 and r["portfolio_matches_receipts"]
++    assert r["gross_proceeds"] is None and r["net_realized_pnl"] is None
++
++
++def test_same_receipt_is_idempotent_and_later_average_can_resolve_missing():
++    r=run(obs(".4","PARTIALLY_FILLED",None,limitPrice=90),obs(".4","PARTIALLY_FILLED",95),
++        obs(".4","PARTIALLY_FILLED",95),obs(1,price=96),holding=0)
++    assert r["quantity_sold"]==1 and r["gross_proceeds"]==D("96")
++
++
++def test_cancel_partial_then_new_order_preserves_cumulative_gross():
++    r=run(obs(".4","PARTIALLY_FILLED",95),obs(".4","CANCELED",95),
++        obs(".6",order="next",requested=".6",price=100),
++        obs(".4","CANCELED",95),holding=0)
++    assert r["quantity_sold"]==1 and r["gross_proceeds"]==D("98")
++
++
++def test_missing_price_earlier_order_remains_unknown_after_next_order():
++    r=run(obs(".4","CANCELED",None),obs(".6",order="next",requested=".6",price=100),holding=0)
++    assert r["quantity_sold"]==1 and r["gross_proceeds"] is None
++
++
++@pytest.mark.parametrize("bad",[obs(2),obs(".8"),obs(True),obs("NaN"),
++    obs(1,side="BUY"),obs(1,symbol="OTHER"),obs(1,filled_quantity=".5")])
++def test_invalid_receipt_does_not_change_quantities(bad):
++    r=run(bad,holding=1)
++    assert r["receipt_remaining"]==1 and r["problems"] and not r["orders"]
++
++
++def test_conflicting_cumulative_average_keeps_qty_but_unknown_gross():
++    r=run(obs(".4","PARTIALLY_FILLED",100),obs(".6","PARTIALLY_FILLED",50))
++    assert r["quantity_sold"]==D(".6") and r["gross_proceeds"] is None
++
++
++def test_same_quantity_conflicting_average_does_not_change_qty():
++    r=run(obs(".4","PARTIALLY_FILLED",100),obs(".4","PARTIALLY_FILLED",95))
++    assert r["quantity_sold"]==D(".4") and r["gross_proceeds"] is None
++
++
++def test_new_order_while_previous_working_does_not_add_qty():
++    r=run(obs(".4","PARTIALLY_FILLED",95),obs(".6",order="next",requested=".6"))
++    assert r["receipt_remaining"]==D(".6") and r["problems"][-1]["reason"]=="new_order_before_prior_terminal"
++
++
++def test_overbound_replacement_and_terminal_conflicts_retain_prior_quantity():
++    r=run(obs(".4","CANCELED",95),obs(".5","CANCELED",95),
++        obs(".7",order="next",requested=".7"),holding=".6")
++    assert r["receipt_remaining"]==D(".6") and r["portfolio_matches_receipts"]
++    assert len(r["problems"])==2
++
++
++def test_replayed_missing_average_does_not_erase_known_price():
++    r=run(obs(".4","PARTIALLY_FILLED",95),obs(".4","PARTIALLY_FILLED",None))
++    assert r["gross_proceeds"]==D("38")
++
++
++def test_conflicting_average_remains_unverified_on_repeat():
++    r=run(obs(".4","PARTIALLY_FILLED",100),obs(".4","PARTIALLY_FILLED",95),
++          obs(".4","PARTIALLY_FILLED",95),obs(1,price=96))
++    assert r["quantity_sold"]==1 and r["gross_proceeds"] is None
++
++
++@pytest.mark.parametrize("bad",[obs(1,id="other"),obs(1,orderSide="BUY"),
++    obs(1,orderStatus="CANCELED"),obs(1,instrument={"symbol":"OTHER"})])
++def test_conflicting_identity_aliases_do_not_authorize_quantity(bad):
++    r=run(bad)
++    assert r["quantity_sold"]==0 and r["problems"]
++
++
++def test_bad_receipt_prevents_complete_evidence_even_if_snapshot_matches():
++    r=run(obs(".4","CANCELED",95),obs(".7",order="next",requested=".7"),holding=".6")
++    assert r["portfolio_matches_receipts"] and not r["quantity_evidence_complete"]
++    assert not r["gross_evidence_complete"] and r["gross_proceeds"] is None
+diff --git a/backend/tests/test_public_direct_receipt_reproduction.py b/backend/tests/test_public_direct_receipt_reproduction.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_public_direct_receipt_reproduction.py
+@@ -0,0 +1,76 @@
++"""Synthetic broker receipt regression reproductions (no real network)."""
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++from services import public_execution as e
++
++
++def setup(monkeypatch, receipt, portfolio_quantity):
++    trade = {"client_order_id":"entry","public_order_id":"entry-order","ticker":"TEST",
++             "broker_base":"public","status":"OPEN","fill_status":"FILLED","qty_remaining":1.,
++             "qty_total":1., "filled_avg_price":100., "filled_at":"2026-12-01T15:00:00Z",
++             "protective_order_id":"stop","protective_order_qty":1.,
++             "protective_order_status":"OPEN", "current_stop":90., "pm_active_stop":90.}
++    class Cursor:
++        def __init__(self, rows): self.rows=rows
++        async def to_list(self, _limit): return [dict(r) for r in self.rows]
++    class Trades:
++        def find(self, query, *_args):
++            if any(k in query for k in ("emergency_exit_order_id","emergency_exit_reconcile_pending","public_phase_order_id")):
++                return Cursor([])
++            if "protective_order_id" in query:
++                return Cursor([trade] if trade.get("protective_order_id") and trade["status"]=="OPEN" else [])
++            if "public_order_id" in query:
++                return Cursor([])
++            return Cursor([trade] if trade["status"]=="OPEN" else [])
++        async def update_one(self, _query, update): trade.update(update.get("$set",{})); return SimpleNamespace(matched_count=1)
++    class Client:
++        async def __aenter__(self): return self
++        async def __aexit__(self, *_): pass
++        async def portfolio(self): return {"positions":[{"symbol":"TEST","quantity":portfolio_quantity}] if portfolio_quantity else []}
++    monkeypatch.setattr(e,"get_db",lambda: SimpleNamespace(tf_trades=Trades(),bot_state=SimpleNamespace(update_one=AsyncMock())))
++    monkeypatch.setattr(e,"enabled",lambda:True)
++    monkeypatch.setattr(e.public_api,"PublicAPIClient",lambda **_: Client())
++    monkeypatch.setattr(e,"_broker_orders_with_search",AsyncMock(return_value=({},{})))
++    monkeypatch.setattr(e,"_get_order_with_portfolio_fallback",AsyncMock(side_effect=lambda *_:dict(receipt)))
++    for name, value in [("_import_unmanaged_broker_positions",0),("_reconcile_closed_broker_history",{}),
++                        ("label_legacy_unattributed_positions",0),("sync_public_learning_ledger",{}),
++                        ("_reconcile_public_phase_exits",{"updates":0,"poll_errors":0})]:
++        monkeypatch.setattr(e,name,AsyncMock(return_value=value))
++    from services import lottery
++    ledger=AsyncMock()
++    monkeypatch.setattr(lottery,"close_filled_lottery_entry",ledger)
++    monkeypatch.setattr(lottery,"mark_broker_exit_unconfirmed",AsyncMock())
++    return trade,ledger
++
++
++@pytest.mark.xfail(strict=True, reason="Exact-base direct receipt integration still unresolved; offline review only")
++@pytest.mark.asyncio
++async def test_missing_average_must_not_create_cash_price_or_lottery_return(monkeypatch):
++    trade, ledger=setup(monkeypatch,{"orderId":"stop","symbol":"TEST","side":"SELL","status":"FILLED",
++        "filledQuantity":1,"limitPrice":90},0)
++    await e.reconcile()
++    assert trade["qty_remaining"]==0
++    assert trade.get("broker_exit_price") is None and trade.get("realized_pnl") is None
++    assert ledger.await_count==0
++
++
++@pytest.mark.xfail(strict=True, reason="Exact-base direct receipt integration still unresolved; offline review only")
++@pytest.mark.asyncio
++async def test_partial_fill_must_not_be_overwritten_by_earlier_portfolio_quantity(monkeypatch):
++    trade, ledger=setup(monkeypatch,{"orderId":"stop","symbol":"TEST","side":"SELL","status":"PARTIALLY_FILLED",
++        "filledQuantity":.4,"averagePrice":95},1)
++    await e.reconcile()
++    assert trade["protective_filled_qty"]==.4
++    assert trade["qty_remaining"]==pytest.approx(.6)
++
++
++@pytest.mark.xfail(strict=True, reason="Exact-base direct receipt integration still unresolved; offline review only")
++@pytest.mark.asyncio
++async def test_impossible_overfill_must_not_create_synthetic_proceeds(monkeypatch):
++    trade, ledger=setup(monkeypatch,{"orderId":"stop","symbol":"TEST","side":"SELL","status":"FILLED",
++        "filledQuantity":2,"averagePrice":95},1)
++    await e.reconcile()
++    assert trade["status"]=="OPEN" and not trade.get("realized_exit_proceeds")
++    assert ledger.await_count==0
