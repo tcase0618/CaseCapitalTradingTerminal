@@ -1,0 +1,172 @@
+diff --git a/backend/services/public_accounting.py b/backend/services/public_accounting.py
+--- a/backend/services/public_accounting.py
++++ b/backend/services/public_accounting.py
+@@ -73,6 +73,39 @@
+         if token in seen_tokens: raise ValueError("history_token_cycle")
+         seen_tokens.add(token)
+     raise ValueError("history_page_limit_incomplete")
++
++
++def _verified_sell_principal(event, net, fee):
++    """Gross principal is distinct from net proceeds and a requested limit.
++
++    If the posted fields do not reconcile, retain cash accounting but do not
++    infer an execution price (including from net proceeds or an order limit).
++    """
++    principal = dec(event.get("principalAmount"))
++    if principal is None or principal <= ZERO or fee is None or fee < ZERO:
++        return None
++    if abs(principal - fee - net) > Decimal("0.005"):
++        return None
++    return principal
++
++
++def _posted_exit_price_fields(row, matched_lots):
++    allocations = [a for lot in matched_lots for a in lot["exit_allocations"]]
++    quantity = sum((lot["quantity"] for lot in matched_lots), ZERO)
++    complete = bool(allocations and quantity > ZERO
++        and abs(sum((a["quantity"] for a in allocations), ZERO) - quantity) <= EPS
++        and all(a.get("gross_proceeds") is not None for a in allocations))
++    gross = sum((a["gross_proceeds"] for a in allocations), ZERO) if complete else None
++    return {
++        "broker_exit_price": gross / quantity if gross is not None else None,
++        "broker_exit_gross_proceeds": gross,
++        "broker_exit_price_verified": complete,
++        "broker_exit_price_basis": "POSTED_GROSS_PRINCIPAL_FIFO" if complete else "POSTED_CASH_ONLY_GROSS_UNKNOWN",
++        # Preserve the original estimate independently of previously written
++        # cash-accounting repair records; never present it as an actual fill.
++        "broker_exit_price_before_posted_review": row.get(
++            "broker_exit_price_before_posted_review", row.get("broker_exit_price")),
++    }
+ 
+ 
+ def build_book(events, portfolio):
+@@ -122,17 +155,22 @@
+         # Rounding tolerance can consume only the tiny residual, never a new lot.
+         remaining = min(qty, available)
+         proceeds_left, fees_left = net, fee or ZERO
++        gross = _verified_sell_principal(event, net, fee)
++        gross_left = gross
+         while remaining > 0 and queues[symbol]:
+             lot = queues[symbol][0]
+             used = min(remaining, lot["remaining_quantity"])
+             final = used == remaining
+             proceeds = proceeds_left if final else net * used / qty
+             sell_fee = fees_left if final else (fee or ZERO) * used / qty
++            gross_used = (gross_left if final else gross * used / qty) if gross is not None else None
+             cost = lot["remaining_cost"] * used / lot["remaining_quantity"]
+             lot["remaining_quantity"] -= used; lot["remaining_cost"] -= cost
+             lot["realized_cost"] += cost; lot["net_proceeds"] += proceeds; lot["sell_fees"] += sell_fee
+-            lot["exit_allocations"].append({"sell_id": key, "quantity": used, "net_proceeds": proceeds, "cash_cost": cost, "at": event["timestamp"]})
++            lot["exit_allocations"].append({"sell_id": key, "quantity": used, "net_proceeds": proceeds, "gross_proceeds": gross_used, "cash_cost": cost, "at": event["timestamp"]})
+             remaining -= used; proceeds_left -= proceeds; fees_left -= sell_fee
++            if gross_left is not None:
++                gross_left -= gross_used
+             if lot["remaining_quantity"] <= Decimal("0.000000001"):
+                 lot["remaining_quantity"] = ZERO; queues[symbol].popleft(); lot["exit_at"] = event["timestamp"]
+         ep = active[symbol]; ep["sell_ids"].append(key); ep["net_proceeds"] += net
+@@ -315,7 +353,7 @@
+         if row.get("status") == "OPEN":
+             update = plain(entry_fields)
+         elif row.get("status") == "CLOSED" and closed:
+-            update = plain({**entry_fields, "realized_pnl": proceeds - cost, "realized_pl_pct": (proceeds - cost) / cost * 100,
++            update = plain({**entry_fields, **_posted_exit_price_fields(row, matched_lots), "realized_pnl": proceeds - cost, "realized_pl_pct": (proceeds - cost) / cost * 100,
+                         "broker_exit_filled_at": max(l["exit_at"] for l in matched_lots),
+                         "broker_exit_transaction_ids": sorted({a["sell_id"] for l in matched_lots for a in l["exit_allocations"]}),
+                         "broker_exit_proceeds": proceeds, "broker_exit_verified": True,
+diff --git a/backend/tests/test_public_posted_exit_price.py b/backend/tests/test_public_posted_exit_price.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_public_posted_exit_price.py
+@@ -0,0 +1,91 @@
++"""Posted cash and gross fill price are separate evidence."""
++from datetime import datetime, timezone
++from decimal import Decimal as D
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++from services import public_accounting as a
++from test_public_accounting import Collection, deposit, event, portfolio, trade
++
++
++def _events(sell):
++    return [deposit(), event("b", "BUY", 1, -4.5, 10), sell]
++
++
++async def _reconcile(events, *, initial=None, value=10.47):
++    db = SimpleNamespace(tf_trades=Collection([initial or trade(broker_exit_price=4.6)]),
++        **{k: Collection() for k in ["public_accounting_matches", "public_accounting_repairs",
++            "public_accounting_lots", "public_accounting_episodes", "public_accounting_transactions", "bot_state"]})
++    client = SimpleNamespace(history=AsyncMock(return_value={"transactions": events}),
++        portfolio=AsyncMock(return_value=portfolio(value)), search_orders=AsyncMock(return_value={"orders":[]}))
++    result = await a._refresh(client, db, "account", "state", datetime.now(timezone.utc))
++    return db, client, result
++
++
++@pytest.mark.asyncio
++async def test_posted_gross_price_replaces_old_limit_not_net_cash():
++    db, client, result = await _reconcile(_events(event("s", "SELL", 1, 4.97, 11,
++        principalAmount="4.98", fees="0.01")))
++    assert result["ok"]
++    row = db.tf_trades.rows[0]
++    assert row["broker_exit_price"] == 4.98
++    assert row["broker_exit_gross_proceeds"] == 4.98
++    assert row["broker_exit_price_verified"] is True
++    assert row["broker_exit_price_basis"] == "POSTED_GROSS_PRINCIPAL_FIFO"
++    assert row["realized_pnl"] == .47 and row["broker_exit_proceeds"] == 4.97
++    assert db.public_accounting_repairs.rows[0]["before"]["broker_exit_price"] == 4.6
++    assert row["status"] == "CLOSED" and row["qty_total"] == 1
++    again = await a._refresh(client, db, "account", "state", datetime.now(timezone.utc))
++    assert again["corrected"] == 0
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("principal,fees", [(None,"0.01"), ("4.97","0.01"), ("NaN","0.01"),
++    ("4.98",None), ("4.98","-0.01"), ("-4.98","0.01"), ("0","0.01")])
++async def test_unknown_gross_never_inherits_limit_or_net_but_cash_stays_verified(principal, fees):
++    db, _, result = await _reconcile(_events(event("s","SELL",1,4.97,11,principalAmount=principal,fees=fees)))
++    assert result["ok"]
++    row = db.tf_trades.rows[0]
++    assert row["accounting_verified"] is True
++    assert row["broker_exit_price"] is None
++    assert row["broker_exit_gross_proceeds"] is None
++    assert row["broker_exit_price_verified"] is False
++    assert row["realized_pnl"] == .47
++
++
++def test_fifo_partial_gross_allocation_is_not_net_or_last_fill():
++    events = [deposit(20), event("b1","BUY",1,-5,10), event("b2","BUY",1,-6,11),
++        event("s1","SELL","1.5","8.98",12,principalAmount="9",fees="0.02"),
++        event("s2","SELL",".5","3.99",13,principalAmount="4",fees="0.01")]
++    book = a.build_book(events, portfolio(21.97))
++    assert book["summary"]["verified"]
++    l1, l2 = book["lots"]
++    assert sum(x["gross_proceeds"] for x in l1["exit_allocations"]) == D("6")
++    assert sum(x["gross_proceeds"] for x in l2["exit_allocations"]) == D("7")
++    assert sum(l["net_proceeds"] for l in book["lots"]) == D("12.97")
++
++
++@pytest.mark.asyncio
++async def test_incomplete_partial_gross_cannot_be_treated_as_full_average():
++    events = [deposit(), event("b","BUY",1,-4.5,10),
++        event("s1","SELL",".4","1.99",11,principalAmount="2",fees="0.01"),
++        event("s2","SELL",".6","2.98",12,principalAmount=None,fees="0.01")]
++    db, _, result = await _reconcile(events)
++    row = db.tf_trades.rows[0]
++    assert result["ok"] and row["realized_pnl"] == .47
++    assert row["broker_exit_price"] is None and not row["broker_exit_price_verified"]
++
++
++@pytest.mark.asyncio
++async def test_completed_partial_sells_have_weighted_gross_price_and_unchanged_cash():
++    events = [deposit(), event("b","BUY",1,-4.5,10),
++        event("s1","SELL",".4","1.99",11,principalAmount="2",fees="0.01"),
++        event("s2","SELL",".6","2.98",12,principalAmount="2.99",fees="0.01")]
++    db, _, result = await _reconcile(events)
++    row = db.tf_trades.rows[0]
++    assert result["ok"] and row["realized_pnl"] == .47
++    assert row["broker_exit_price_verified"] and row["broker_exit_price"] == 4.99
++    assert row["broker_exit_price_before_posted_review"] == 4.6
++    assert all(set(update["$set"]).isdisjoint({"qty_total","qty_remaining","current_stop","status","pm_active_stop"})
++               for _, update in db.tf_trades.writes)
