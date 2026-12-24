@@ -1,0 +1,737 @@
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -703,19 +703,67 @@
+     return attempts, interval
+ 
+ 
++def _sell_receipt(trade, order, prefix, order_id):
++    """Validate the cumulative sell before changing either inventory or cash."""
++    if ((order.get("orderId") or order.get("id") or order_id) != order_id
++            or str(order.get("side") or order.get("orderSide") or "SELL").upper() != "SELL"
++            or _symbol(order) not in ("", _symbol(trade))):
++        raise ValueError("public_exit_identity_mismatch")
++    qty = _num(order.get("filledQuantity", order.get("filled_quantity")), math.nan)
++    prior = _num(trade.get(f"{prefix}_filled_qty"))
++    requested = trade.get(f"{prefix}_order_qty")
++    broker_qty = order.get("quantity")
++    ceiling = prior + _qty(trade)
++    for value in (requested, broker_qty):
++        if value is not None:
++            bound = _num(value, math.nan)
++            if not math.isfinite(bound) or bound <= 0 or qty > bound + 1e-8:
++                raise ValueError("public_exit_exceeds_order")
++    if requested is not None and broker_qty is not None and abs(float(requested)-float(broker_qty)) > 1e-8:
++        raise ValueError("public_exit_order_quantity_mismatch")
++    if not math.isfinite(qty) or qty <= 0 or qty < prior or ("qty_remaining" in trade and qty > ceiling + 1e-8):
++        raise ValueError("public_exit_exceeds_holding_or_regressed")
++    average = _num(order.get("averagePrice", order.get("average_price")), math.nan)
++    if not math.isfinite(average) or average <= 0:
++        average = None
++    return qty, average
++
++
++async def _save_exit_progress(db, trade, prefix, update):
++    # Compare under the existing PostgreSQL trade-row lock. A second poll
++    # cannot apply the same receipt or overwrite a different order's fill.
++    query = {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE,
++             "status": "OPEN", "qty_remaining": trade.get("qty_remaining"),
++             f"{prefix}_order_id": trade.get(f"{prefix}_order_id"),
++             f"{prefix}_filled_qty": trade.get(f"{prefix}_filled_qty")}
++    if prefix == "emergency_exit" and trade.get("emergency_exit_recovery_key"):
++        query["emergency_exit_recovery_key"] = trade["emergency_exit_recovery_key"]
++    result = await db.tf_trades.update_one(query, {"$set": update})
++    return getattr(result, "matched_count", 0) == 1
++
++
+ def _exit_fill_progress(trade: dict[str, Any], cumulative_qty: float, average_price: float, *, prefix: str) -> dict[str, float]:
+     """Convert cumulative broker fills to replay-safe incremental proceeds."""
+     prior_qty = _num(trade.get(f"{prefix}_filled_qty"))
+     prior_average = _num(trade.get(f"{prefix}_fill_price"))
+-    if not all(math.isfinite(v) and v >= 0 for v in (cumulative_qty, average_price, prior_qty, prior_average)):
++    if not all(math.isfinite(v) and v >= 0 for v in (cumulative_qty, prior_qty, prior_average)):
+         raise ValueError("invalid_public_exit_fill")
++    if cumulative_qty < prior_qty or ("qty_remaining" in trade and cumulative_qty - prior_qty > _qty(trade) + 1e-8):
++        raise ValueError("invalid_public_exit_quantity")
+     delta = max(0.0, cumulative_qty - prior_qty)
++    total_qty = _num(trade.get("realized_exit_qty"), prior_qty) + delta
++    if average_price is None or trade.get("exit_price_unverified"):
++        return {"quantity": delta, "price": None, "total_qty": total_qty,
++                "total_proceeds": None, "average_price": None}
++    if prior_qty and not delta and not math.isclose(prior_average, average_price, rel_tol=1e-8):
++        raise ValueError("public_exit_cumulative_average_conflict")
++    if not math.isfinite(average_price) or average_price <= 0:
++        raise ValueError("invalid_public_exit_price")
+     prior_proceeds = prior_qty * prior_average
+     proceeds = cumulative_qty * average_price
+     incremental_proceeds = proceeds - prior_proceeds if delta > 0 else 0.0
+     if delta > 0 and (average_price <= 0 or incremental_proceeds <= 0):
+         raise ValueError("invalid_public_exit_fill_proceeds")
+-    total_qty = _num(trade.get("realized_exit_qty"), prior_qty) + delta
+     total_proceeds = _num(trade.get("realized_exit_proceeds"), prior_proceeds) + incremental_proceeds
+     return {"quantity": delta, "price": incremental_proceeds / delta if delta > 0 else 0.0,
+             "total_qty": total_qty, "total_proceeds": total_proceeds,
+@@ -1202,6 +1250,10 @@
+ 
+ def _verified_native_stop(row):
+     stamp = row.get("protective_order_checked_at") or row.get("protective_order_verified_at")
++    floor = max(_num(row.get("pm_active_stop")), _num(row.get("current_stop")))
++    if row.get("protective_replace_pending") or (floor > 0 and
++            _num(row.get("protective_stop_price")) < round(floor, 4 if floor < 1 else 2)):
++        return False
+     return bool(row.get("protective_order_id") and _public_session_now() == "CORE"
+                 and str(row.get("protective_order_status") or "").upper() in _WORKING_STOP
+                 and _qty(row) > 0 and abs(_num(row.get("protective_order_qty")) - _qty(row)) <= 1e-8
+@@ -1225,6 +1277,9 @@
+             return {"protective_replace_pending": None, "protective_replace_status": status,
+                     "protective_replace_rejected_stop": pending["stop"]}
+         if (status in _WORKING_STOP | {"FILLED", "PARTIALLY_FILLED"}
++                and str(new_order.get("orderId") or pending["request_id"]) == pending["request_id"]
++                and str(new_order.get("side") or new_order.get("orderSide") or "SELL").upper() == "SELL"
++                and _symbol(new_order) in ("", _symbol(trade))
+                 and _num(new_order.get("stopPrice")) == pending["stop"]
+                 and abs(_num(new_order.get("quantity")) - pending["quantity"]) <= 1e-8):
+             return {"protective_order_id": pending["request_id"], "protective_replace_pending": None,
+@@ -1590,6 +1645,8 @@
+             "protective_order_verified_at": 1,
+             "protective_order_checked_at": 1,
+             "protective_order_qty": 1,
++            "protective_stop_price": 1,
++            "protective_replace_pending": 1,
+         },
+     ).to_list(500)
+     unprotected = []
+@@ -1600,7 +1657,7 @@
+             broker_protected += 1
+             continue
+         monitored, monitor_age = _verified_monitored_exit(row)
+-        if monitored:
++        if monitored and not row.get("protective_replace_pending"):
+             monitored_protected += 1
+             continue
+         is_legacy_unmanaged = bool(row.get("broker_imported")) and row.get("management_state") == "REQUIRES_STRATEGY_RECONCILIATION"
+@@ -1612,7 +1669,8 @@
+             "status": "LEGACY_UNMANAGED" if is_legacy_unmanaged else (
+                 "MONITORED_EXIT_STALE_OR_INCOMPLETE" if str(row.get("protection_state") or "").upper() == "MONITORED_EXIT_ONLY" else str(row.get("protective_order_status") or "MISSING").upper()
+             ),
+-            "reason": str(session_reason or row.get("protective_order_error") or "broker_protective_order_missing")[:220],
++            "reason": ("public_protective_replacement_pending" if row.get("protective_replace_pending")
++                       else str(session_reason or row.get("protective_order_error") or "broker_protective_order_missing")[:220]),
+             "legacy_unmanaged": is_legacy_unmanaged,
+             "monitor_age_seconds": monitor_age,
+         })
+@@ -2050,6 +2108,9 @@
+     async with public_api.PublicAPIClient(use_sdk=False) as client:
+         portfolio_snapshot = await client.portfolio()
+         live_positions = {_symbol(row): row for row in _positions(portfolio_snapshot)}
++        # These observations predate order polling. Never import or resize
++        # these names using that earlier book, even after a full close.
++        receipt_symbols = set()
+         broker_orders, broker_order_reconciliation = await _broker_orders_with_search(client, portfolio_snapshot)
+         # Keep polling filled entries as well as pending entries.  DAY
+         # protective stops can expire outside core hours and must be re-armed
+@@ -2125,6 +2186,8 @@
+                 protective_id = trade.get("protective_order_id")
+                 protective_qty = _num(trade.get("protective_order_qty"))
+                 forward = trade.get("entry_protection_policy") == FORWARD_STOP_POLICY
++                if trade.get("realized_exit_qty") or trade.get("exit_price_unverified"):
++                    update["qty_remaining"] = min(_qty(trade), filled_qty)
+                 stop_qty = filled_qty
+                 needs_protective = filled_qty > 0 and stop > 0 and (
+                     not protective_id or abs(protective_qty - filled_qty) > 1e-8
+@@ -2229,6 +2292,9 @@
+             {"_id": 0},
+         ).to_list(500)
+         for trade in emergency_trades:
++            if not trade.get("emergency_exit_order_id"):
++                continue
++            receipt_symbols.add(_symbol(trade))
+             emergency_id = str(trade.get("emergency_exit_order_id"))
+             try:
+                 emergency = await _get_order_with_portfolio_fallback(client, emergency_id, broker_orders)
+@@ -2263,9 +2329,8 @@
+             lottery_fill = None
+             if emergency_status in {"FILLED", "PARTIALLY_FILLED", "CANCELLED", "CANCELED", "EXPIRED", "REJECTED", "FAILED"} and _num(emergency.get("filledQuantity") or emergency.get("filled_quantity")) > 0:
+                 exit_reason = str(trade.get("emergency_exit_reason") or "public_emergency_limit_exit")
+-                cumulative_qty = _num(emergency.get("filledQuantity") or emergency.get("filled_quantity"))
+-                average_price = _num(emergency.get("averagePrice") or emergency.get("average_price"))
+                 try:
++                    cumulative_qty, average_price = _sell_receipt(trade, emergency, "emergency_exit", emergency_id)
+                     progress = _exit_fill_progress(trade, cumulative_qty, average_price, prefix="emergency_exit")
+                 except ValueError:
+                     poll_errors += 1
+@@ -2275,6 +2340,7 @@
+                 update.update({
+                     "emergency_exit_filled_qty": cumulative_qty,
+                     "emergency_exit_fill_price": average_price,
++                    "exit_price_unverified": progress["total_proceeds"] is None,
+                     "realized_exit_qty": progress["total_qty"],
+                     "realized_exit_proceeds": progress["total_proceeds"],
+                     "last_exit_synced_at": datetime.now(timezone.utc).isoformat(),
+@@ -2282,38 +2348,49 @@
+                 if remaining <= 0:
+                     entry_price = _num(trade.get("filled_avg_price") or trade.get("limit_price"))
+                     exit_price = progress["average_price"]
+-                    realized_pnl = round(progress["total_proceeds"] - entry_price * progress["total_qty"], 4) if entry_price > 0 else None
++                    realized_pnl = round(progress["total_proceeds"] - entry_price * progress["total_qty"], 4) if entry_price > 0 and exit_price is not None else None
+                     update.update({
+                         "status": "CLOSED",
+                         "fill_status": "EXIT_FILLED",
+                         "qty_remaining": 0.0,
+                         "closed_at": datetime.now(timezone.utc).isoformat(),
+                         "close_reason": f"{exit_reason}_filled",
+-                        "broker_exit_verified": bool(entry_price > 0 and exit_price > 0),
++                        "broker_exit_verified": bool(entry_price > 0 and exit_price is not None),
+                         "broker_exit_price": exit_price or None,
+                         "broker_exit_filled_at": datetime.now(timezone.utc).isoformat(),
+                         "broker_exit_source": "public_direct_emergency_order_fill",
+                         "accounting_verified": False,
+                         "accounting_match_status": "AWAITING_POSTED_HISTORY",
+                         "realized_pnl": realized_pnl,
+-                        "realized_pl_pct": round((exit_price - entry_price) / entry_price * 100, 4) if entry_price > 0 else None,
++                        "realized_pl_pct": round((exit_price - entry_price) / entry_price * 100, 4) if realized_pnl is not None else None,
+                     })
+                 else:
+                     update["qty_remaining"] = remaining
+-                if exit_qty > 0:
++                if exit_qty > 0 and progress["price"] is not None:
+                     lottery_fill = (progress["price"], exit_qty, f"{exit_reason}_filled")
+             if recovery_key and terminal_exit:
+                 # A terminal status alone does not establish remaining shares.
+                 # Require a usable portfolio response and matching remaining qty.
+                 remaining_expected = _num(update.get("qty_remaining", _qty(trade)))
+-                broker_remaining = _qty(live_positions.get(_symbol(trade)) or {})
+-                if (not isinstance(portfolio_snapshot.get("positions"), list)
+-                        or not isinstance(portfolio_snapshot.get("orders"), list)
++                # An initial pre-poll snapshot may match the expected residual
++                # by coincidence. Require fresh post-receipt evidence.
++                try:
++                    confirmed_book = await client.portfolio()
++                except Exception:
++                    poll_errors += 1
++                    continue
++                if not isinstance(confirmed_book, dict):
++                    poll_errors += 1
++                    continue
++                confirmed_positions = {_symbol(row): row for row in _positions(confirmed_book)}
++                broker_remaining = _qty(confirmed_positions.get(_symbol(trade)) or {})
++                if (not isinstance(confirmed_book.get("positions"), list)
++                        or not isinstance(confirmed_book.get("orders"), list)
+                         or (trade.get("emergency_exit_replay_account") and
+-                            _exit_account_fingerprint(str(portfolio_snapshot.get("accountId") or "")) != trade["emergency_exit_replay_account"])
++                            _exit_account_fingerprint(str(confirmed_book.get("accountId") or "")) != trade["emergency_exit_replay_account"])
+                         or not math.isclose(remaining_expected, broker_remaining, rel_tol=0, abs_tol=1e-8)
+                         or any(not isinstance(o, dict) or not _symbol(o) or _symbol(o) == _symbol(trade)
+-                               for o in portfolio_snapshot["orders"])):
++                               for o in confirmed_book["orders"])):
+                     poll_errors += 1
+                     # Do not clear the ID or unlock the intent on mismatching evidence.
+                     continue
+@@ -2324,15 +2401,10 @@
+                                "emergency_exit_order_id": None,
+                                "emergency_exit_filled_qty": 0.0,
+                                "emergency_exit_fill_price": 0.0})
+-            trade_query = {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE}
+-            if recovery_key:
+-                trade_query["emergency_exit_order_id"] = emergency_id
+-                trade_query["emergency_exit_filled_qty"] = trade.get("emergency_exit_filled_qty")
+-                if terminal_exit:
+-                    update["emergency_exit_reconcile_pending"] = _exit_terminal_receipt(
+-                        trade, update, recovery_key, emergency_id, emergency_status)
+-            persisted = await db.tf_trades.update_one(trade_query, {"$set": update})
+-            if recovery_key and getattr(persisted, "matched_count", 0) != 1:
++            if recovery_key and terminal_exit:
++                update["emergency_exit_reconcile_pending"] = _exit_terminal_receipt(
++                    trade, update, recovery_key, emergency_id, emergency_status)
++            if not await _save_exit_progress(db, trade, "emergency_exit", update):
+                 poll_errors += 1
+                 continue
+             if recovery_key and terminal_exit:
+@@ -2356,6 +2428,8 @@
+             {"_id": 0},
+         ).to_list(500)
+         for trade in protective_trades:
++            had_receipt = _symbol(trade) in receipt_symbols
++            receipt_symbols.add(_symbol(trade))
+             protective_id = trade.get("protective_order_id")
+             if trade.get("protective_replace_pending"):
+                 changed = await _advance_forward_stop(client, trade, {})
+@@ -2376,30 +2450,43 @@
+                 poll_errors += 1
+                 continue
+             protective_status = str(protective.get("status") or protective.get("orderStatus") or "").upper()
++            if (not had_receipt and protective_status in _WORKING_STOP
++                    and not trade.get("realized_exit_qty")
++                    and not _num(protective.get("filledQuantity") or protective.get("filled_quantity"))):
++                receipt_symbols.discard(_symbol(trade))
+             if protective_status in _WORKING_STOP:
++                if trade.get("protective_replace_pending"):
++                    # A missing replacement lookup does not prove cancellation.
++                    # Keep the original order under observation without claiming
++                    # that the requested floor is working.
++                    poll_errors += 1
+                 await db.tf_trades.update_one(
+                     {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
+                     {"$set": {"protective_order_status": protective_status,
++                              "protective_stop_price": _num(protective.get("stopPrice") or protective.get("stop_price")) or None,
+                               "protective_order_checked_at": datetime.now(timezone.utc).isoformat()}},
+                 )
+-            if trade.get("entry_protection_policy") == FORWARD_STOP_POLICY and protective_status in _WORKING_STOP:
++            # A pending replacement was already checked above. A second lookup
++            # must not mix its identity with the original order's status.
++            if (trade.get("entry_protection_policy") == FORWARD_STOP_POLICY
++                    and protective_status in _WORKING_STOP and not trade.get("protective_replace_pending")):
+                 changed = await _advance_forward_stop(client, trade, protective)
+-                changed.update(protective_order_status=protective_status,
+-                               protective_order_verified_at=datetime.now(timezone.utc).isoformat())
++                changed.setdefault("protective_order_status", protective_status)
++                changed["protective_order_verified_at"] = datetime.now(timezone.utc).isoformat()
+                 await db.tf_trades.update_one(
+                     {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
+                     {"$set": changed},
+                 )
+             if protective_status in {"FILLED", "PARTIALLY_FILLED", "CANCELLED", "CANCELED", "EXPIRED"} and _num(protective.get("filledQuantity") or protective.get("filled_quantity")) > 0:
+                 cumulative_exit_qty = _num(protective.get("filledQuantity") or protective.get("filled_quantity"))
+-                exit_price = _num(protective.get("averagePrice") or protective.get("average_price") or protective.get("limitPrice") or protective.get("limit_price"))
+                 try:
++                    cumulative_exit_qty, exit_price = _sell_receipt(trade, protective, "protective", str(protective_id))
+                     progress = _exit_fill_progress(trade, cumulative_exit_qty, exit_price, prefix="protective")
+                 except ValueError:
+                     poll_errors += 1
+                     continue
+                 exit_qty = progress["quantity"]
+-                if exit_qty <= 0 or exit_price <= 0:
++                if exit_qty <= 0:
+                     await db.tf_trades.update_one(
+                         {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
+                         {"$set": {"protective_order_status": protective_status, "last_order_status": protective_status,
+@@ -2414,6 +2501,7 @@
+                     "protective_order_status": protective_status,
+                     "protective_filled_qty": cumulative_exit_qty,
+                     "protective_fill_price": exit_price,
++                    "exit_price_unverified": progress["total_proceeds"] is None,
+                     "realized_exit_qty": progress["total_qty"],
+                     "realized_exit_proceeds": progress["total_proceeds"],
+                     "last_order_status": protective_status,
+@@ -2422,33 +2510,36 @@
+                 if remaining <= 0:
+                     entry_price = _num(trade.get("filled_avg_price") or trade.get("limit_price"))
+                     exit_price = progress["average_price"]
+-                    realized_pnl = round(progress["total_proceeds"] - entry_price * progress["total_qty"], 4) if entry_price > 0 else None
++                    realized_pnl = round(progress["total_proceeds"] - entry_price * progress["total_qty"], 4) if entry_price > 0 and exit_price is not None else None
+                     update.update({
+                         "status": "CLOSED",
+                         "fill_status": "EXIT_FILLED",
+                         "qty_remaining": 0.0,
+                         "closed_at": datetime.now(timezone.utc).isoformat(),
+                         "close_reason": "public_protective_stop_filled",
+-                        "broker_exit_verified": bool(entry_price > 0 and exit_price > 0),
++                        "broker_exit_verified": bool(entry_price > 0 and exit_price is not None),
+                         "broker_exit_price": exit_price or None,
+-                        "broker_exit_filled_at": datetime.now(timezone.utc).isoformat(),
++                        "broker_exit_filled_at": protective.get("filledAt") or protective.get("filled_at"),
+                         "broker_exit_source": "public_direct_protective_order_fill",
+                         "accounting_verified": False,
+                         "accounting_match_status": "AWAITING_POSTED_HISTORY",
+                         "realized_pnl": realized_pnl,
+-                        "realized_pl_pct": round((exit_price - entry_price) / entry_price * 100, 4) if entry_price > 0 else None,
++                        "realized_pl_pct": round((exit_price - entry_price) / entry_price * 100, 4) if realized_pnl is not None else None
+                     })
++                    if trade.get("protective_replace_pending"):
++                        update.update(protective_replace_pending=None,
++                                      protective_replace_last_unconfirmed=trade["protective_replace_pending"],
++                                      protective_replace_status="ORIGINAL_FILLED_REPLACEMENT_UNCONFIRMED")
+                 else:
+                     update["qty_remaining"] = remaining
+                     if trade.get("entry_protection_policy") == FORWARD_STOP_POLICY and protective_status == "FILLED":
+                         update.update(protective_order_id=None, protective_previous_order_id=protective_id,
+                                       protective_order_qty=0.0, protective_uncovered_qty=remaining,
+                                       protective_filled_qty=0.0, protective_fill_price=0.0)
+-                await db.tf_trades.update_one(
+-                    {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
+-                    {"$set": update},
+-                )
+-                if exit_qty > 0:
++                if not await _save_exit_progress(db, trade, "protective", update):
++                    poll_errors += 1
++                    continue
++                if exit_qty > 0 and progress["price"] is not None:
+                     try:
+                         from . import lottery
+                         await lottery.close_filled_lottery_entry(
+@@ -2476,27 +2567,29 @@
+                     }},
+                 )
+                 order_updates += 1
+-        # ``portfolio_snapshot`` is the broker-truth snapshot for this entire
+-        # reconciliation pass. Re-fetching it here doubled account traffic and
+-        # made one monitor pass vulnerable to a second transient outage.
+-        positions = live_positions
++        # The initial book predates sell evidence; do not reuse its quantity.
++        positions = {s: p for s, p in live_positions.items() if s not in receipt_symbols}
+         imported = await _import_unmanaged_broker_positions(positions)
+         rows = await db.tf_trades.find({"broker_base": BROKER_BASE, "status": "OPEN"}, {"_id": 0}).to_list(500)
+         updated = closed = 0
+         for trade in rows:
+             ticker = _symbol(trade)
+-            if trade.get("emergency_exit_recovery_key") and trade.get("emergency_exit_order_id"):
+-                # Emergency fill accounting owns remaining quantity while this
+-                # intent is unresolved; avoid a stale snapshot subtracting twice.
++            if (ticker in receipt_symbols or trade.get("public_phase_order_id")
++                    or (trade.get("emergency_exit_recovery_key") and trade.get("emergency_exit_order_id"))):
+                 continue
+             position = positions.get(ticker)
+             if position:
+                 qty = _qty(position)
++                if trade.get("realized_exit_qty") and abs(qty - _qty(trade)) > 1e-8:
++                    poll_errors += 1
++                    continue
+                 unit_cost, total_cost = _public_position_cost_basis(position)
+                 mark_price, provider_gain_pct, mark_timestamp = _public_position_mark(position)
+                 unrealized_pct = _public_position_unrealized_pct(position, total_cost)
+                 await db.tf_trades.update_one(
+-                    {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
++                    {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE,
++                     "status": "OPEN", "qty_remaining": trade.get("qty_remaining"),
++                     "realized_exit_qty": trade.get("realized_exit_qty")},
+                     {"$set": {
+                         "fill_status": "FILLED" if qty > 0 else trade.get("fill_status", "PENDING"),
+                         "qty_remaining": qty,
+@@ -2512,6 +2605,8 @@
+                     }},
+                 )
+                 updated += 1
++            elif trade.get("fill_status") == "FILLED" and trade.get("realized_exit_qty"):
++                poll_errors += 1
+             elif trade.get("fill_status") == "FILLED":
+                 await db.tf_trades.update_one(
+                     {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
+@@ -2602,11 +2697,29 @@
+         phase = int(_num(trade.get("public_phase_order_phase"), _num(trade.get("phase"), 1)))
+         update: dict[str, Any] = {"public_phase_order_status": status, "last_order_status": status}
+         if status in {"FILLED", "PARTIALLY_FILLED"}:
+-            cumulative_qty = _num(order.get("filledQuantity") or order.get("filled_quantity"))
+             prior_qty = _num(trade.get("public_phase_filled_qty"))
+-            delta_qty = max(0.0, cumulative_qty - prior_qty)
+-            fill_price = _num(order.get("averagePrice") or order.get("average_price") or order.get("limitPrice") or order.get("limit_price"))
++            try:
++                cumulative_qty, fill_price = _sell_receipt(trade, order, "public_phase", phase_order_id)
++            except ValueError:
++                poll_errors += 1
++                continue
++            if fill_price is None:
++                poll_errors += 1
++                continue
++            delta_qty = cumulative_qty - prior_qty
+             if delta_qty > 0 and fill_price > 0:
++                if "qty_remaining" not in trade:
++                    poll_errors += 1
++                    continue
++                prior_average = _num(trade.get("public_phase_fill_price"))
++                if prior_qty and prior_average <= 0:
++                    poll_errors += 1
++                    continue
++                increase = cumulative_qty * fill_price - prior_qty * prior_average
++                if not math.isfinite(increase) or increase <= 0:
++                    poll_errors += 1
++                    continue
++                slice_price = increase / delta_qty
+                 entry = _num(trade.get("filled_avg_price") or trade.get("entry_price_ref"))
+                 await db.public_phase_exits.insert_one(stamped({
+                     "parent_client_order_id": trade.get("client_order_id"),
+@@ -2614,15 +2727,16 @@
+                     "ticker": _symbol(trade),
+                     "phase": phase,
+                     "qty": delta_qty,
+-                    "fill_price": fill_price,
++                    "fill_price": slice_price,
+                     "reason": f"public_phase{phase}_target_hit",
+-                    "realized_pct_on_slice": round((fill_price - entry) / entry * 100, 2) if entry > 0 else None,
++                    "realized_pct_on_slice": round((slice_price - entry) / entry * 100, 2) if entry > 0 else None,
+                     "submitted_at": trade.get("public_phase_submitted_at"),
+                     "filled_at": datetime.now(timezone.utc).isoformat(),
+                 }))
+                 update.update({
+                     "public_phase_filled_qty": cumulative_qty,
+                     "public_phase_fill_price": fill_price,
++                    "qty_remaining": max(0.0, _qty(trade) - delta_qty),
+                     "last_exit_synced_at": datetime.now(timezone.utc).isoformat(),
+                 })
+             if status == "FILLED":
+@@ -2974,7 +3088,7 @@
+                 # this trade's confirmed, unfilled stop after a real breach.
+                 # Submit no limit on this pass; re-read position and quote.
+                 if trade.get("protective_replace_pending"):
+-                    deferred.append({"ticker": ticker, "reason": "public_protective_replacement_pending"})
++                    deferred.append({"ticker": ticker, "reason": "public_protective_replacement_pending", "breach_known": True})
+                     continue
+                 protective_id = str(trade["protective_order_id"])
+                 try:
+--- a/backend/tests/test_public_execution_helpers.py
++++ b/backend/tests/test_public_execution_helpers.py
+@@ -1049,6 +1049,8 @@
+             return None
+ 
+         async def get_order(self, _order_id):
++            if _order_id != "entry-1":
++                return {"status": "NEW", "filledQuantity": 0, "side": "SELL", "orderId": _order_id}
+             return {"status": "PARTIALLY_FILLED", "filledQuantity": 2, "averagePrice": 10.0}
+ 
+         async def cancel_order(self, order_id):
+@@ -1068,9 +1070,10 @@
+             self.updates = []
+ 
+         def find(self, query, *_args):
+-            if query.get("fill_status") == "PENDING":
+-                return Cursor(self.rows)
+-            return Cursor(self.rows)
++            return Cursor([row for row in self.rows if all(
++                row.get(key) is not None if isinstance(value, dict) else row.get(key) == value
++                for key, value in query.items()
++            )])
+ 
+         async def update_one(self, query, update, **_kwargs):
+             self.updates.append((query, update))
+--- a/backend/tests/test_public_exit_fill_progress.py
++++ b/backend/tests/test_public_exit_fill_progress.py
+@@ -48,7 +48,9 @@
+             if "emergency_exit_order_id" in query:
+                 return Cursor([trade] if trade.get("emergency_exit_order_id") and trade["status"] == "OPEN" else [])
+             return Cursor([])
+-        async def update_one(self, _query, update): trade.update(update.get("$set", {}))
++        async def update_one(self, _query, update):
++            trade.update(update.get("$set", {}))
++            return SimpleNamespace(matched_count=1)
+     class Client:
+         async def __aenter__(self): return self
+         async def __aexit__(self, *_args): pass
+--- a/backend/tests/test_public_direct_receipt_reproduction.py
++++ b/backend/tests/test_public_direct_receipt_reproduction.py
+@@ -2,33 +2,48 @@
+ from types import SimpleNamespace
+ from unittest.mock import AsyncMock
+ 
++import httpx
+ import pytest
+ from services import public_execution as e
+ 
+ 
+-def setup(monkeypatch, receipt, portfolio_quantity):
++def setup(monkeypatch, receipt, portfolio_quantity, prefix="protective"):
+     trade = {"client_order_id":"entry","public_order_id":"entry-order","ticker":"TEST",
+              "broker_base":"public","status":"OPEN","fill_status":"FILLED","qty_remaining":1.,
+              "qty_total":1., "filled_avg_price":100., "filled_at":"2026-12-01T15:00:00Z",
+              "protective_order_id":"stop","protective_order_qty":1.,
+              "protective_order_status":"OPEN", "current_stop":90., "pm_active_stop":90.}
++    if prefix == "emergency_exit":
++        trade["emergency_exit_order_id"] = trade.pop("protective_order_id")
++        trade["emergency_exit_order_qty"] = trade.pop("protective_order_qty")
+     class Cursor:
+         def __init__(self, rows): self.rows=rows
+         async def to_list(self, _limit): return [dict(r) for r in self.rows]
+     class Trades:
+         def find(self, query, *_args):
+-            if any(k in query for k in ("emergency_exit_order_id","emergency_exit_reconcile_pending","public_phase_order_id")):
++            if "emergency_exit_order_id" in query:
++                return Cursor([trade] if trade.get("emergency_exit_order_id") and trade["status"]=="OPEN" else [])
++            if any(k in query for k in ("emergency_exit_reconcile_pending","public_phase_order_id")):
+                 return Cursor([])
+             if "protective_order_id" in query:
+                 return Cursor([trade] if trade.get("protective_order_id") and trade["status"]=="OPEN" else [])
+             if "public_order_id" in query:
+                 return Cursor([])
+             return Cursor([trade] if trade["status"]=="OPEN" else [])
+-        async def update_one(self, _query, update): trade.update(update.get("$set",{})); return SimpleNamespace(matched_count=1)
++        async def update_one(self, query, update):
++            if any(trade.get(k) != v for k,v in query.items()):
++                return SimpleNamespace(matched_count=0)
++            trade.update(update.get("$set",{}))
++            return SimpleNamespace(matched_count=1)
+     class Client:
+         async def __aenter__(self): return self
+         async def __aexit__(self, *_): pass
+-        async def portfolio(self): return {"positions":[{"symbol":"TEST","quantity":portfolio_quantity}] if portfolio_quantity else []}
++        async def get_order(self, order_id):
++            assert order_id == "replacement"
++            raise e.public_api.PublicHTTPError(httpx.Response(404, json={}))
++        async def portfolio(self):
++            quantity = portfolio_quantity() if callable(portfolio_quantity) else portfolio_quantity
++            return {"positions": [{"symbol": "TEST", "quantity": quantity}] if quantity else []}
+     monkeypatch.setattr(e,"get_db",lambda: SimpleNamespace(tf_trades=Trades(),bot_state=SimpleNamespace(update_one=AsyncMock())))
+     monkeypatch.setattr(e,"enabled",lambda:True)
+     monkeypatch.setattr(e.public_api,"PublicAPIClient",lambda **_: Client())
+@@ -45,7 +60,6 @@
+     return trade,ledger
+ 
+ 
+-@pytest.mark.xfail(strict=True, reason="Exact-base direct receipt integration still unresolved; offline review only")
+ @pytest.mark.asyncio
+ async def test_missing_average_must_not_create_cash_price_or_lottery_return(monkeypatch):
+     trade, ledger=setup(monkeypatch,{"orderId":"stop","symbol":"TEST","side":"SELL","status":"FILLED",
+@@ -56,7 +70,6 @@
+     assert ledger.await_count==0
+ 
+ 
+-@pytest.mark.xfail(strict=True, reason="Exact-base direct receipt integration still unresolved; offline review only")
+ @pytest.mark.asyncio
+ async def test_partial_fill_must_not_be_overwritten_by_earlier_portfolio_quantity(monkeypatch):
+     trade, ledger=setup(monkeypatch,{"orderId":"stop","symbol":"TEST","side":"SELL","status":"PARTIALLY_FILLED",
+@@ -66,7 +79,6 @@
+     assert trade["qty_remaining"]==pytest.approx(.6)
+ 
+ 
+-@pytest.mark.xfail(strict=True, reason="Exact-base direct receipt integration still unresolved; offline review only")
+ @pytest.mark.asyncio
+ async def test_impossible_overfill_must_not_create_synthetic_proceeds(monkeypatch):
+     trade, ledger=setup(monkeypatch,{"orderId":"stop","symbol":"TEST","side":"SELL","status":"FILLED",
+@@ -74,3 +86,80 @@
+     await e.reconcile()
+     assert trade["status"]=="OPEN" and not trade.get("realized_exit_proceeds")
+     assert ledger.await_count==0
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("prefix", ["protective", "emergency_exit"])
++async def test_replay_partial_then_final_with_stale_portfolio(monkeypatch, prefix):
++    receipt = {"orderId":"stop","symbol":"TEST","side":"SELL","status":"PARTIALLY_FILLED",
++               "quantity":"1","filledQuantity":"0.4","averagePrice":"95"}
++    trade, ledger = setup(monkeypatch, receipt, 1, prefix)
++    await e.reconcile()
++    await e.reconcile()
++    assert trade["qty_remaining"] == pytest.approx(.6)
++    assert ledger.await_count == 1
++    receipt.update(status="FILLED", filledQuantity="1", averagePrice="98")
++    await e.reconcile()
++    assert trade["realized_exit_proceeds"] == pytest.approx(98)
++    assert trade["status"] == "CLOSED"
++    assert ledger.await_count == 2
++    assert e._import_unmanaged_broker_positions.await_args.args[0] == {}
++
++
++@pytest.mark.asyncio
++async def test_requested_quantity_smaller_than_holding(monkeypatch):
++    trade, ledger = setup(monkeypatch, {"orderId":"stop","side":"SELL","status":"FILLED",
++        "filledQuantity":1,"averagePrice":97}, 1)
++    trade["protective_order_qty"] = .5
++    result = await e.reconcile()
++    assert not result["ok"] and trade["qty_remaining"] == 1
++    ledger.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_original_filled_while_replacement_lookup_missing(monkeypatch):
++    receipt = {"orderId": "stop", "side": "SELL", "symbol": "TEST", "status": "FILLED",
++               "quantity": "1", "filledQuantity": "1", "averagePrice": "4.91",
++               "stopPrice": "4.93", "limitPrice": "4.88", "filledAt": "2026-12-24T14:32:30.333Z"}
++    trade, ledger = setup(monkeypatch, receipt, lambda: 1 if receipt["status"] == "NEW" else 0)
++    pending = {"request_id": "replacement", "stop": 4.95, "quantity": 1}
++    trade.update(entry_protection_policy=e.FORWARD_STOP_POLICY, protective_replace_pending=pending,
++                 current_stop=6.05, pm_active_stop=6.05)
++    receipt.update(status="NEW", filledQuantity="0", averagePrice=None)
++    result = await e.reconcile()
++    assert not result["ok"]
++    assert trade["protective_order_id"] == "stop"
++    assert trade["protective_replace_pending"] == pending
++    assert not e._verified_native_stop(trade)
++    receipt.update(status="FILLED", filledQuantity="1", averagePrice="4.91")
++    await e.reconcile()
++    assert trade["status"] == "CLOSED" and trade["broker_exit_price"] == 4.91
++    assert trade["broker_exit_filled_at"] == receipt["filledAt"]
++    assert trade["protective_replace_pending"] is None
++    assert trade["protective_replace_last_unconfirmed"] == pending
++    assert trade["pm_active_stop"] == 6.05
++    assert ledger.await_count == 1
++
++
++def test_pending_or_lower_stop_is_not_verified_floor(monkeypatch):
++    monkeypatch.setattr(e, "_public_session_now", lambda: "CORE")
++    monkeypatch.setattr(e.safety, "quote_is_fresh", lambda _: (True, 1))
++    row = dict(protective_order_id="old", protective_order_status="NEW", protective_order_qty=1,
++               qty_remaining=1, pm_active_stop=6.05, protective_stop_price=4.93)
++    assert not e._verified_native_stop(row)
++    assert not e._verified_native_stop({**row, "protective_stop_price": 6.05, "protective_replace_pending": {"stop": 4.95}})
++    assert e._verified_native_stop({**row, "protective_stop_price": 6.05})
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("prefix", ["protective", "emergency_exit"])
++async def test_stale_duplicate_receipt_cannot_overwrite_newer_progress(monkeypatch, prefix):
++    row,_=setup(monkeypatch,{},1,prefix)
++    snapshot=dict(row)
++    db=e.get_db()
++    assert await e._save_exit_progress(db,snapshot,prefix,
++                                      {f"{prefix}_filled_qty":.4,"qty_remaining":.6})
++    assert not await e._save_exit_progress(db,snapshot,prefix,
++                                          {f"{prefix}_filled_qty":.8,"qty_remaining":.2})
++    assert row["qty_remaining"]==.6
++    assert row[f"{prefix}_filled_qty"]==.4
+--- a/backend/tests/test_public_grade_a_exit_reconciliation.py
++++ b/backend/tests/test_public_grade_a_exit_reconciliation.py
+@@ -276,6 +276,16 @@
+     assert not result["ok"] and t["emergency_exit_order_id"]==UUID
+     mark.assert_not_awaited()
+     b.portfolio.return_value["positions"][0]["quantity"]="2"
++    # Matching pre-poll inventory is insufficient; a later conflicting
++    # broker snapshot must keep the original intent locked.
++    before=copy.deepcopy(b.portfolio.return_value)
++    after=copy.deepcopy(before)
++    after["positions"][0]["quantity"]="1"
++    b.portfolio.side_effect=[before,after]
++    result=await e.reconcile()
++    assert not result["ok"] and t["emergency_exit_order_id"]==UUID
++    mark.assert_not_awaited()
++    b.portfolio.side_effect=None
+     result=await e.reconcile()
+     assert result["ok"] and t["qty_remaining"]==2
+     assert t["emergency_exit_order_id"] is None and t["emergency_exit_recovery_key"] is None
+--- a/backend/tests/test_public_phase_exits.py
++++ b/backend/tests/test_public_phase_exits.py
+@@ -85,18 +85,22 @@
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_public_phase_fill_advances_phase_and_raises_remaining_stop(monkeypatch):
++@pytest.mark.parametrize("prior_qty, prior_avg", [(0.0, 0.0), (2.0, 12.0)])
++async def test_public_phase_fill_advances_phase_and_raises_remaining_stop(monkeypatch, prior_qty, prior_avg):
+     trade = {
+         "client_order_id": "public-entry-2",
+         "broker_base": "public",
+         "ticker": "RUN",
+         "status": "OPEN",
+         "filled_avg_price": 10.0,
++        "qty_remaining": 10.0-prior_qty,
++        "qty_total": 10.0,
+         "current_stop": 9.0,
+         "phase": 1,
+         "public_phase_order_id": "phase-order-2",
+         "public_phase_order_phase": 1,
+-        "public_phase_filled_qty": 0.0,
++        "public_phase_filled_qty": prior_qty,
++        "public_phase_fill_price": prior_avg,
+         "public_phase_trigger_price": 12.0,
+         "phases_hit": {},
+         "public_phase_plan": {"enabled": True},
+@@ -133,7 +137,9 @@
+ 
+     assert result == {"updates": 1, "poll_errors": 0}
+     assert exits[0]["phase"] == 1
+-    assert exits[0]["qty"] == 4.0
++    assert exits[0]["qty"] == 4.0-prior_qty
++    assert exits[0]["fill_price"] == pytest.approx((4.0*12.1-prior_qty*prior_avg)/(4.0-prior_qty))
+     assert updates[0]["phase"] == 2
+     assert updates[0]["current_stop"] == 10.0
+     assert updates[0]["public_phase_order_id"] is None
++    assert updates[0]["qty_remaining"] == 6.0
+--- a/backend/tests/test_rebound_lifecycle_dry.py
++++ b/backend/tests/test_rebound_lifecycle_dry.py
+@@ -137,7 +137,10 @@
+         order = self.orders[order_id]
+         price = float(order["limitPrice"])
+         quantity = float(order.get("quantity") or float(order["amount"])/price)
+-        at = datetime.now(timezone.utc).isoformat()
++        # Windows can report the same clock tick for two sequential mock fills.
++        # Preserve broker event order rather than sorting ties by random UUID.
++        previous = datetime.fromisoformat(self.history[-1]["timestamp"])
++        at = max(datetime.now(timezone.utc), previous + timedelta(microseconds=1)).isoformat()
+         order.update(status="FILLED", filledQuantity=quantity, averagePrice=price, updatedAt=at,
+                      trades=[{"quantity": str(quantity), "price": str(price), "timestamp": at}])
+         buy = order["orderSide"] == "BUY"
