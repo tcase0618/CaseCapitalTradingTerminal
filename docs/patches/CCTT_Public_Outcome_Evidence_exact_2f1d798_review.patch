@@ -1,0 +1,263 @@
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -32,6 +32,8 @@
+ 
+ OUTCOME_THESIS_WIN = "THESIS_WIN"
+ OUTCOME_THESIS_LOSS = "THESIS_LOSS"
++OUTCOME_THESIS_FLAT = "THESIS_FLAT"
++OUTCOME_PROTECTIVE_EXIT = "PROTECTIVE_EXIT"
+ OUTCOME_STOP_LOSS = "STOP_LOSS"
+ OUTCOME_RATCHET_EXIT = "RATCHET_EXIT"
+ OUTCOME_EXECUTION_ANOMALY = "EXECUTION_ANOMALY"
+@@ -174,7 +176,7 @@
+ def _utc_datetime(value: Any) -> datetime | None:
+     try:
+         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+-        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
++        return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
+     except (TypeError, ValueError):
+         return None
+ 
+@@ -188,50 +190,79 @@
+ 
+ 
+ def _observed_hold_seconds(trade: dict[str, Any]) -> int | None:
+-    entry = _utc_datetime(trade.get("broker_entry_filled_at") or trade.get("filled_at") or trade.get("submitted_at"))
+-    close = _utc_datetime(trade.get("broker_exit_filled_at") or trade.get("closed_at"))
+-    if not entry or not close:
++    # The actual cash reconciliation writes these two timestamps. Submission
++    # and local close polling times are not broker fills. The direct order
++    # path also stamps a poll time under the broker-filled field name; only
++    # the accounting-confirmed receipt can establish a hold interval.
++    if trade.get("accounting_verified") is not True or trade.get("broker_exit_verified") is not True:
+         return None
+-    return max(0, int((close - entry).total_seconds()))
++    entry = _utc_datetime(trade.get("broker_entry_filled_at"))
++    close = _utc_datetime(trade.get("broker_exit_filled_at"))
++    if not entry or not close or close < entry:
++        return None
++    return int((close - entry).total_seconds())
+ 
+ 
+-def _classify_trade_outcome(trade: dict[str, Any]) -> tuple[str | None, str | None, bool, bool]:
+-    """Classify a close before any strategy-learning eligibility is assigned.
++def _finite_outcome_number(value: Any) -> float | None:
++    if isinstance(value, bool):
++        return None
++    try:
++        parsed = float(value)
++        return parsed if math.isfinite(parsed) else None
++    except (TypeError, ValueError, OverflowError):
++        return None
+ 
+-    A broker-history match alone is not sufficient evidence for an entry model:
+-    an immediate disappearance, an unmatched broker reconciliation, or a
+-    manual/operator exit says something about operations, not the thesis.
+-    """
++
++def _posted_outcome(trade: dict[str, Any]) -> tuple[float | None, float | None, str | None]:
++    """Recognize cash-reconciled outcomes, not estimated direct-order P&L."""
++    if str(trade.get("status") or "").upper() != "CLOSED":
++        return None, None, "position_open"
++    if trade.get("broker_exit_verified") is not True:
++        return None, None, "broker_exit_not_verified"
++    if trade.get("accounting_verified") is not True:
++        return None, None, "posted_accounting_not_verified"
++    unconfirmed = trade.get("broker_exit_unconfirmed")
++    if unconfirmed is not None and unconfirmed is not False:
++        return None, None, "contradictory_exit_evidence"
++    if trade.get("accounting_match_status") not in (None, "MATCHED"):
++        return None, None, "posted_accounting_match_conflict"
++    pnl = _finite_outcome_number(trade.get("realized_pnl"))
++    pct = _finite_outcome_number(trade.get("realized_pl_pct"))
++    if pnl is None or pct is None:
++        return None, None, "nonfinite_or_missing_realized_outcome"
++    if (pnl < 0 < pct) or (pct < 0 < pnl):
++        return None, None, "contradictory_realized_outcome"
++    return pnl, pct, None
++
++
++def _classify_trade_outcome(trade: dict[str, Any]) -> tuple[str | None, str | None, bool, bool]:
++    """Keep financial reporting separate from entry and exit learnability."""
+     if str(trade.get("status") or "").upper() != "CLOSED":
+         return None, "position_open", False, False
+     reason = str(trade.get("close_reason") or "").lower()
+-    verified = bool(trade.get("broker_exit_verified")) and trade.get("accounting_verified") is not False
+-    realized = trade.get("realized_pl_pct")
+-    try:
+-        realized_pct = float(realized) if realized is not None else None
+-    except (TypeError, ValueError):
+-        realized_pct = None
+     hold_seconds = _observed_hold_seconds(trade)
+-    cash_verified = trade.get("accounting_verified") is True
+-    unconfirmed = bool(trade.get("broker_exit_unconfirmed")) or (not cash_verified and ("position_absent" in reason or "unconfirmed" in reason))
+-    if unconfirmed or (hold_seconds is not None and hold_seconds < _minimum_thesis_hold_seconds()):
++    if bool(trade.get("broker_exit_unconfirmed")) or (hold_seconds is not None and hold_seconds < _minimum_thesis_hold_seconds()):
+         return OUTCOME_EXECUTION_ANOMALY, "unconfirmed_or_too_short_to_measure_thesis", False, False
++    pnl, realized_pct, financial_reason = _posted_outcome(trade)
++    if financial_reason:
++        return OUTCOME_BROKER_RECONCILIATION_EXIT, financial_reason, False, False
+     if hold_seconds is None:
+         return OUTCOME_BROKER_RECONCILIATION_EXIT, "entry_or_close_time_unavailable", False, False
+-    if not verified or realized_pct is None:
+-        return OUTCOME_BROKER_RECONCILIATION_EXIT, "broker_exit_not_verified", False, False
++    if (not reason or reason in {"unknown", "public_pending_order_ttl"}
++            or reason.startswith("public_order_") or "position_absent" in reason
++            or "unconfirmed" in reason or "history_import" in reason):
++        # A matched cash posting can establish P&L but not why the strategy
++        # exited. Retain the financial result without training either model.
++        return OUTCOME_BROKER_RECONCILIATION_EXIT, "exit_cause_unverified", False, False
+     if "operator" in reason or "manual" in reason or "to_cash" in reason:
+         return OUTCOME_OPERATOR_EXIT, "operator_directed_exit", False, True
+     if "ratchet" in reason or "phase" in reason or "trail" in reason:
+         return OUTCOME_RATCHET_EXIT, "ratchet_or_phase_exit", False, True
+     if "protective" in reason or "stop" in reason or "emergency" in reason:
+-        return OUTCOME_STOP_LOSS, "protective_exit", False, True
+-    return (
+-        OUTCOME_THESIS_WIN if realized_pct > 0 else OUTCOME_THESIS_LOSS,
+-        None,
+-        True,
+-        True,
+-    )
++        return (OUTCOME_STOP_LOSS if pnl < 0 else OUTCOME_PROTECTIVE_EXIT), "protective_exit", False, True
++    if pnl == 0 or realized_pct == 0:
++        return OUTCOME_THESIS_FLAT, "no_directional_outcome", False, True
++    return (OUTCOME_THESIS_WIN if pnl > 0 else OUTCOME_THESIS_LOSS), None, True, True
+ 
+ 
+ def _day2_entry_gate(row: dict[str, Any]) -> tuple[bool, str | None]:
+@@ -357,13 +388,9 @@
+     but cannot be silently treated as evidence for a strategy.
+     """
+     attribution = trade.get("strategy_attribution") or _strategy_attribution(trade)
+-    realized_pct = trade.get("realized_pl_pct")
+-    try:
+-        realized_pct = float(realized_pct) if realized_pct is not None else None
+-    except (TypeError, ValueError):
+-        realized_pct = None
++    realized_pnl, realized_pct, financial_reason = _posted_outcome(trade)
+     closed = str(trade.get("status") or "").upper() == "CLOSED"
+-    verified = bool(trade.get("broker_exit_verified")) and realized_pct is not None and trade.get("accounting_verified") is not False
++    verified = financial_reason is None
+     strategy_id = attribution.get("strategy_id") or trade.get("strategy_id") or "UNATTRIBUTED"
+     legacy_or_unattributed = strategy_id in {"UNATTRIBUTED", "LEGACY_UNATTRIBUTED"}
+     outcome_class, outcome_reason, entry_learning_eligible, exit_learning_eligible = _classify_trade_outcome(trade)
+@@ -385,8 +412,11 @@
+         "entry_at": trade.get("broker_entry_filled_at") or trade.get("filled_at") or trade.get("submitted_at"),
+         "close_at": trade.get("broker_exit_filled_at") or trade.get("closed_at"),
+         "hold_seconds": _observed_hold_seconds(trade),
++        "hold_time_basis": "BROKER_FILL_TIMESTAMPS" if _observed_hold_seconds(trade) is not None else "UNVERIFIED",
+         "status": str(trade.get("status") or "UNKNOWN").upper(),
+-        "realized_pnl": _num(trade.get("realized_pnl")) if verified else None,
++        "realized_pnl": realized_pnl,
++        "outcome_evidence_version": "public-posted-outcome-v2",
++        "financial_exclusion_reason": financial_reason,
+         "realized_pct": realized_pct if verified else None,
+         "outcome_verified": verified,
+         "outcome_class": outcome_class,
+--- a/backend/tests/test_public_execution_helpers.py
++++ b/backend/tests/test_public_execution_helpers.py
+@@ -171,6 +171,11 @@
+         "ticker": "AAPL",
+         "status": "CLOSED",
+         "broker_exit_verified": True,
++        "accounting_verified": True,
++        "realized_pnl": 0.2,
++        "close_reason": "pm_thesis_review_exit",
++        "broker_entry_filled_at": now.isoformat(),
++        "broker_exit_filled_at": (now + timedelta(minutes=20)).isoformat(),
+         "realized_pl_pct": 4.25,
+         "filled_avg_price": 100.0,
+         "filled_at": now.isoformat(),
+@@ -989,6 +994,9 @@
+         "closed_at": (now + timedelta(minutes=20)).isoformat(),
+         "close_reason": "pm_thesis_review_exit",
+         "broker_exit_verified": True,
++        "accounting_verified": True,
++        "broker_entry_filled_at": now.isoformat(),
++        "broker_exit_filled_at": (now + timedelta(minutes=20)).isoformat(),
+         "realized_pl_pct": 6.25,
+         "realized_pnl": 0.38,
+     }
+--- a/backend/tests/test_public_accounting.py
++++ b/backend/tests/test_public_accounting.py
+@@ -158,7 +158,8 @@
+                 broker_entry_filled_at="2026-12-01T10:00:00Z", broker_exit_filled_at="2026-12-01T11:00:00Z")
+     record = _public_learning_record(row)
+     assert record["hold_seconds"] == 3600
+-    assert record["outcome_verified"] and record["entry_learning_eligible"]
++    assert record["outcome_verified"] and not record["entry_learning_eligible"]
++    assert record["outcome_reason"] == "exit_cause_unverified"
+ 
+ 
+ @pytest.mark.asyncio
+--- /dev/null
++++ b/backend/tests/test_public_outcome_evidence.py
+@@ -0,0 +1,67 @@
++from services import public_execution as execution
++import pytest
++
++
++BASE = {
++    "client_order_id": "test", "ticker": "ABC", "status": "CLOSED", "strategy_id": "CORE",
++    "broker_exit_verified": True, "accounting_verified": True, "accounting_match_status": "MATCHED",
++    "broker_entry_filled_at": "2026-12-21T14:30:00Z",
++    "broker_exit_filled_at": "2026-12-21T15:30:00Z",
++    "submitted_at": "2026-12-21T14:29:00Z", "closed_at": "2026-12-21T15:30:50Z",
++    "close_reason": "pm_thesis_review_exit", "realized_pnl": 0.25, "realized_pl_pct": 5,
++}
++
++
++@pytest.mark.parametrize("changes,reason", [
++    ({"status": "OPEN"}, "position_open"),
++    ({"broker_exit_verified": "false"}, "broker_exit_not_verified"),
++    ({"accounting_verified": None}, "posted_accounting_not_verified"),
++    ({"accounting_verified": "true"}, "posted_accounting_not_verified"),
++    ({"realized_pnl": None}, "nonfinite_or_missing_realized_outcome"),
++    ({"realized_pl_pct": float("nan")}, "nonfinite_or_missing_realized_outcome"),
++    ({"realized_pnl": float("inf")}, "nonfinite_or_missing_realized_outcome"),
++    ({"realized_pl_pct": True}, "nonfinite_or_missing_realized_outcome"),
++    ({"accounting_match_status": "AWAITING_POSTED_HISTORY"}, "posted_accounting_match_conflict"),
++    ({"realized_pnl": -0.25}, "contradictory_realized_outcome"),
++    ({"broker_exit_unconfirmed": True}, "contradictory_exit_evidence"),
++])
++def test_false_verified_financial_outcomes_are_not_learning_or_reported_as_cash(changes, reason):
++    result = execution._public_learning_record({**BASE, **changes})
++    assert not result["outcome_verified"]
++    assert result["realized_pnl"] is None and result["realized_pct"] is None
++    assert result["financial_exclusion_reason"] == reason
++    assert not result["entry_learning_eligible"] and not result["exit_learning_eligible"]
++
++
++@pytest.mark.parametrize("changes,reason", [
++    ({"broker_entry_filled_at": None}, "entry_or_close_time_unavailable"),
++    ({"broker_exit_filled_at": "2026-12-21T15:30:00"}, "entry_or_close_time_unavailable"),
++    ({"broker_exit_filled_at": "2026-12-21T14:29:00Z"}, "entry_or_close_time_unavailable"),
++    ({"close_reason": "public_position_absent"}, "exit_cause_unverified"),
++    ({"close_reason": None}, "exit_cause_unverified"),
++    ({"close_reason": "public_order_expired"}, "exit_cause_unverified"),
++])
++def test_actual_cash_is_reportable_without_learning_causality(changes, reason):
++    result = execution._public_learning_record({**BASE, **changes})
++    assert result["outcome_verified"] and result["realized_pnl"] == .25
++    assert not result["entry_learning_eligible"] and not result["exit_learning_eligible"]
++    assert result["outcome_reason"] == reason
++
++
++def test_real_wins_losses_flat_and_protective_exits_stay_distinct():
++    win = execution._public_learning_record(BASE)
++    loss = execution._public_learning_record({**BASE, "realized_pnl": -.25, "realized_pl_pct": -5})
++    flat = execution._public_learning_record({**BASE, "realized_pnl": 0, "realized_pl_pct": 0})
++    protected = execution._public_learning_record({**BASE, "close_reason": "public_protective_stop_filled"})
++    assert win["outcome_class"] == execution.OUTCOME_THESIS_WIN and win["learning_eligible"]
++    assert loss["outcome_class"] == execution.OUTCOME_THESIS_LOSS and loss["learning_eligible"]
++    assert flat["outcome_class"] == execution.OUTCOME_THESIS_FLAT and not flat["entry_learning_eligible"]
++    assert protected["outcome_class"] == execution.OUTCOME_PROTECTIVE_EXIT
++    assert protected["exit_learning_eligible"] and not protected["entry_learning_eligible"]
++    assert all(x["outcome_verified"] for x in (win, loss, flat, protected))
++
++
++def test_direct_receipt_poll_time_not_confirmed_as_broker_hold():
++    record = execution._public_learning_record({**BASE, "accounting_verified": False})
++    assert record["hold_seconds"] is None and record["hold_time_basis"] == "UNVERIFIED"
++    assert not record["outcome_verified"]
