@@ -1,0 +1,183 @@
+diff --git a/backend/services/usaspending.py b/backend/services/usaspending.py
+--- a/backend/services/usaspending.py
++++ b/backend/services/usaspending.py
+@@ -12,6 +12,7 @@
+ from __future__ import annotations
+ import asyncio
+ import logging
++import math
+ import re
+ from collections import defaultdict
+ from datetime import date, datetime, timedelta, timezone
+@@ -178,7 +179,7 @@
+ 
+ 
+ def _normalize(name: str) -> str:
+-    return re.sub(r"\s+", " ", (name or "").upper()).strip()
++    return re.sub(r"\s+", " ", name.upper()).strip() if isinstance(name, str) else ""
+ 
+ 
+ def name_to_ticker(name: str) -> str | None:
+@@ -243,7 +244,7 @@
+     rows = data['results']
+     metadata = data.get('page_metadata')
+     has_next = metadata.get('hasNext') if isinstance(metadata, dict) else None
+-    if has_next is True or (len(rows) >= safe_limit and has_next is not False):
++    if has_next is not False:
+         raise RuntimeError('recipient_history_incomplete')
+     return rows
+ 
+@@ -367,40 +368,66 @@
+     # the company had ANY prior award from that agency in the prior 12 months.
+     # Use a single batch call per ticker rather than per agency to limit HTTP.
+     async def _check_new_agencies(ticker: str, recipient: str, recent: list[dict]):
+-        # Gather agencies seen in last 30d
+-        recent_agencies = {r["agency"] for r in recent if r.get("agency") and r["amount"] >= 5_000_000}
+-        if not recent_agencies:
++        # NEW_WINNER is a recipient-history observation, not proof that an
++        # award was publicly announced today or a bullish economic surprise.
++        summary = out[ticker]["gov_summary"]
++        summary["new_winner_evidence_scope"] = "RECIPIENT_HISTORY_NOT_PUBLICATION_TIME"
++        def unavailable(status):
++            summary["new_winner_history_status"] = status
+             return []
+-        # Pull 12-month award history for this recipient (>= $5M)
++        qualifying = [r for r in recent if r.get("agency") and r["amount"] >= 5_000_000]
++        if not qualifying:
++            return unavailable("NO_QUALIFYING_RECENT_AWARD")
++        # The old $5M history floor silently dropped smaller prior awards.
++        # Keep the new-award threshold, but test absence against ALL history.
++        # Existing bounded query fails closed if the broader page is incomplete.
+         try:
+             hist = await fetch_recipient_history(recipient, lookback_days=365,
+-                                                  min_amount=5_000_000, limit=200)
++                                                  min_amount=0, limit=200)
+         except Exception:
+-            out[ticker]['gov_summary']['new_winner_history_status'] = 'UNAVAILABLE_OR_INCOMPLETE'
+-            return []
++            return unavailable("UNAVAILABLE_OR_INCOMPLETE")
+         if not hist:
+-            # Recent qualifying awards already exist; an empty history query
+-            # cannot prove the absence of older awards for this recipient.
+-            out[ticker]['gov_summary']['new_winner_history_status'] = 'EMPTY_HISTORY_UNVERIFIED'
+-            return []
+-        hist_agencies_old: set[str] = set()
+-        cutoff = date.today() - timedelta(days=30)
++            return unavailable("EMPTY_HISTORY_UNVERIFIED")
++        cutoff = today - timedelta(days=30)
++        recipient_key = _normalize(recipient)
++        history_by_id = {}
++        old_agencies = set()
+         for h in hist:
+-            agency = h.get("Awarding Agency")
+-            start = h.get("Period of Performance Start Date") or ""
++            if not isinstance(h, dict):
++                return unavailable("HISTORY_FIELDS_UNVERIFIED")
++            if not recipient_key or _normalize(h.get("Recipient Name")) != recipient_key:
++                return unavailable("HISTORY_RECIPIENT_UNVERIFIED")
++            agency, award_id = h.get("Awarding Agency"), h.get("Award ID")
+             try:
+-                d_start = date.fromisoformat(start[:10]) if start else None
+-            except Exception:
+-                d_start = None
+-            if d_start is None or not agency:
+-                out[ticker]['gov_summary']['new_winner_history_status'] = 'HISTORY_FIELDS_UNVERIFIED'
+-                return []
+-            # consider as "old" if start before cutoff (i.e., before last 30d)
+-            if d_start and d_start < cutoff and agency:
+-                hist_agencies_old.add(agency)
+-        new_ones = recent_agencies - hist_agencies_old
+-        out[ticker]['gov_summary']['new_winner_history_status'] = 'AVAILABLE'
+-        return list(new_ones)
++                d_start = date.fromisoformat(str(h.get("Period of Performance Start Date"))[:10])
++                amount = float(h.get("Award Amount"))
++            except (TypeError, ValueError, OverflowError):
++                return unavailable("HISTORY_FIELDS_UNVERIFIED")
++            if (not isinstance(award_id, str) or not award_id.strip() or
++                not isinstance(agency, str) or not agency.strip() or
++                not math.isfinite(amount) or d_start > today):
++                return unavailable("HISTORY_FIELDS_UNVERIFIED")
++            identity = (agency, d_start.isoformat(), amount)
++            if award_id in history_by_id and history_by_id[award_id] != identity:
++                return unavailable("HISTORY_AWARD_CONFLICT")
++            history_by_id[award_id] = identity
++            if d_start < cutoff:
++                old_agencies.add(agency)
++        recent_agencies = set()
++        for r in qualifying:
++            if _normalize(r.get("recipient")) != recipient_key:
++                return unavailable("HISTORY_RECIPIENT_UNVERIFIED")
++            try:
++                start = date.fromisoformat(str(r.get("start"))[:10])
++            except (TypeError, ValueError):
++                return unavailable("RECENT_AWARD_NOT_RECONCILED")
++            if not cutoff <= start <= today or history_by_id.get(r.get("award_id")) != (
++                r["agency"], start.isoformat(), r["amount"]
++            ):
++                return unavailable("RECENT_AWARD_NOT_RECONCILED")
++            recent_agencies.add(r["agency"])
++        summary["new_winner_history_status"] = "AVAILABLE"
++        return sorted(recent_agencies - old_agencies)
+ 
+     tasks = []
+     targets = []
+diff --git a/backend/tests/test_government_history_authority.py b/backend/tests/test_government_history_authority.py
+--- a/backend/tests/test_government_history_authority.py
++++ b/backend/tests/test_government_history_authority.py
+@@ -7,7 +7,7 @@
+ 
+ 
+ @pytest.mark.parametrize('payload', [
+-    None, {}, {'results': None}, {'results': [{}] * 100},
++    None, {}, {'results': None}, {'results': []}, {'results': [{}]}, {'results': [{}] * 100},
+     {'results': [{}], 'page_metadata': {'hasNext': True}},
+     {'results': [{}] * 100, 'page_metadata': 'invalid'},
+ ])
+@@ -53,7 +53,10 @@
+     async def recipient(*args, **kwargs):
+         if history is None:
+             raise RuntimeError('unavailable')
+-        return history
++        return [
++            {**award, **h, 'Award ID': ('B' if h.get('Period of Performance Start Date') != award['Period of Performance Start Date'] else 'A')}
++            for h in history
++        ] + ([award] if history and history[0].get('Period of Performance Start Date') != award['Period of Performance Start Date'] else [])
+ 
+     async def obligations(*args, **kwargs):
+         return {}
+diff --git a/backend/tests/test_government_novelty_evidence.py b/backend/tests/test_government_novelty_evidence.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_government_novelty_evidence.py
+@@ -0,0 +1,31 @@
++import asyncio
++from datetime import date, timedelta
++import pytest
++from services import usaspending as gov
++
++TODAY=date.today()
++def award(id='A', amount=20_000_000, agency='TEST', recipient='LEIDOS', days=0):
++    return {'Award ID':id,'Award Amount':amount,'Awarding Agency':agency,'Recipient Name':recipient,'Period of Performance Start Date':(TODAY-timedelta(days=days)).isoformat()}
++
++@pytest.mark.parametrize('history,expect,status',[
++    ([award(),award('B',amount=100_000,days=60)],False,'AVAILABLE'),
++    ([award()],True,'AVAILABLE'),
++    ([award('B',agency='OTHER')],False,'RECENT_AWARD_NOT_RECONCILED'),
++    ([award(recipient='LEIDOS DIFFERENT SUBSIDIARY')],False,'HISTORY_RECIPIENT_UNVERIFIED'),
++    ([award(days=-1)],False,'HISTORY_FIELDS_UNVERIFIED'),
++    ([award(),award('A',amount=10_000_000)],False,'HISTORY_AWARD_CONFLICT'),
++])
++def test_novelty_uses_all_prior_awards_and_reconciles_current(monkeypatch,history,expect,status):
++    async def awards(*a,**k): return [award()]
++    async def recipient(*a,**k):
++        # Simulate provider filtering exactly as requested.
++        return [x for x in history if x['Award Amount']>=k.get('min_amount',0)]
++    async def obligations(*a,**k): return {}
++    monkeypatch.setattr(gov,'fetch_awards',awards)
++    monkeypatch.setattr(gov,'fetch_recipient_history',recipient)
++    monkeypatch.setattr(gov,'fetch_agency_obligations_by_month',obligations)
++    row=asyncio.run(gov.detect_gov_signals())['by_ticker']['LDOS']
++    assert ('NEW_WINNER' in row['signals']) is expect
++    assert row['gov_summary']['new_winner_history_status']==status
++    assert row['gov_summary']['new_winner_evidence_scope']=='RECIPIENT_HISTORY_NOT_PUBLICATION_TIME'
++    assert row['contracts'] # discovery remains present
