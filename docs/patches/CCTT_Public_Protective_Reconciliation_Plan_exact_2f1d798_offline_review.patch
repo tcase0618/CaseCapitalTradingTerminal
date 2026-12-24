@@ -1,0 +1,244 @@
+diff --git a/backend/services/public_protective_reconciliation_review.py b/backend/services/public_protective_reconciliation_review.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/public_protective_reconciliation_review.py
+@@ -0,0 +1,132 @@
++"""Dry-run CAS plan for a single explicitly bound protective-order receipt.
++
++No client, DB, order submission/cancel, or running reconciliation caller.
++Requires a separately proven retained lot/account binding; never infer it
++from symbol alone. Production integration must obtain fresh account evidence,
++hold the lifecycle lock, and coordinate import/rearm/lottery handling.
++"""
++from decimal import Decimal
++import hashlib
++from .public_exit_receipt_review import replay_exit_receipts, _number, TERMINAL
++
++
++def _result(reason, **extra):
++    return {"authority":"OFFLINE_ONLY", "ready":False, "reason":reason,
++            "cas":None, "set_fields":None, "can_submit":False,
++            "can_release_or_rearm":False, **extra}
++
++
++def account_fingerprint(account):
++    return hashlib.sha256(("public-exit-account:" + account).encode()).hexdigest()
++
++
++def plan_protective_receipt(*, trade, bound_account, isolated_lot_ids,
++                            initial_quantity, observations, receipt_received_at,
++                            post_snapshot, post_request_started_at, post_received_at):
++    """Produce a review-only conditional lot update, or unresolved evidence.
++
++    Timestamps are monotonic local request/receipt markers from the same
++    process, not broker execution times. The post-poll portfolio must come
++    from the same bound account and contain complete positions/open orders.
++    A plan never grants order authority, including on terminal receipts.
++    """
++    if (not isinstance(bound_account,str) or not bound_account
++            or trade.get("review_bound_account_fingerprint") != account_fingerprint(bound_account)
++            or trade.get("broker_base") != "public" or trade.get("status") != "OPEN"
++            or trade.get("fill_status") != "FILLED"
++            or not trade.get("client_order_id")
++            or isolated_lot_ids != [trade["client_order_id"]]
++            or trade.get("protective_replace_pending") or trade.get("emergency_exit_order_id")
++            or trade.get("public_phase_order_id")):
++        return _result("lot_owner_or_account_unverified")
++    if not observations or not isinstance(observations[-1],dict) or not isinstance(post_snapshot,dict):
++        return _result("receipt_or_post_snapshot_missing")
++    times=[_number(t) for t in (receipt_received_at,post_request_started_at,post_received_at)]
++    if any(t is None for t in times) or not times[0] <= times[1] <= times[2]:
++        return _result("post_snapshot_not_after_receipt")
++    if (post_snapshot.get("accountId") != bound_account
++            or not isinstance(post_snapshot.get("positions"),list)
++            or not isinstance(post_snapshot.get("orders"),list)):
++        return _result("post_snapshot_account_or_schema_unverified")
++    symbol=str(trade.get("ticker") or "").upper()
++    expected_id=trade.get("protective_order_id")
++    latest=observations[-1]
++    if latest.get("expected_order_id") != expected_id:
++        return _result("order_binding_changed")
++    # Order identity/qty was persisted when the request was approved. GET
++    # supplies cumulative filledQuantity and averagePrice, not a fill price
++    # from the requested limit. An exact order quantity is mandatory here.
++    receipt=latest.get("receipt") or {}
++    if (_number(receipt.get("quantity")) != _number(trade.get("protective_order_qty"))
++            or _number(latest.get("requested_quantity")) != _number(trade.get("protective_order_qty"))
++            or receipt.get("type") not in {"STOP","STOP_LIMIT"}):
++        return _result("protective_request_shape_unverified")
++    try:
++        prior=replay_exit_receipts(initial_quantity=initial_quantity,symbol=symbol,observations=observations[:-1])
++        replay=replay_exit_receipts(initial_quantity=initial_quantity,symbol=symbol,observations=observations)
++    except (ValueError, TypeError):
++        return _result("retained_lot_or_receipts_invalid")
++    current=replay["orders"].get(expected_id)
++    if current is None or not replay["quantity_evidence_complete"]:
++        return _result("invalid_or_conflicting_receipt",receipt_evidence=replay)
++    prior_order=prior["orders"].get(expected_id) or {"qty":Decimal(0)}
++    stored_prior=_number(trade.get("protective_filled_qty",0))
++    if (stored_prior != prior_order["qty"] or _number(trade.get("qty_remaining")) != prior["receipt_remaining"]
++            or _number(trade.get("realized_exit_qty",0)) != prior["quantity_sold"]):
++        return _result("stored_quantity_does_not_match_retained_receipts",receipt_evidence=replay)
++    # One symbol can have several lots or orders. The caller must prove
++    # exclusivity, and the post-poll account snapshot independently checks it.
++    positions=[]
++    for p in post_snapshot["positions"]:
++        if not isinstance(p,dict) or not isinstance(p.get("instrument"),dict) or not p["instrument"].get("symbol"):
++            return _result("post_positions_incomplete")
++        if str(p["instrument"]["symbol"]).upper()==symbol:
++            q=_number(p.get("quantity"))
++            if p["instrument"].get("type") != "EQUITY" or q is None or q < 0:
++                return _result("post_position_quantity_unverified")
++            positions.append(q)
++    if len(positions)>1:
++        return _result("post_position_ambiguous")
++    actual_qty=positions[0] if positions else Decimal(0)
++    if actual_qty != replay["receipt_remaining"]:
++        return _result("post_position_receipt_mismatch",receipt_evidence=replay)
++    matching_open_orders=0
++    for o in post_snapshot["orders"]:
++        if not isinstance(o,dict) or not isinstance(o.get("instrument"),dict) or not o["instrument"].get("symbol") or not o.get("orderId"):
++            return _result("post_orders_incomplete")
++        if str(o["instrument"]["symbol"]).upper()==symbol:
++            if (o.get("orderId") != expected_id or current["status"] in TERMINAL
++                    or o.get("side") != "SELL" or o.get("type") != receipt.get("type")
++                    or _number(o.get("quantity")) != current["requested"]
++                    or _number(o.get("filledQuantity")) != current["qty"]
++                    or o.get("status") != current["status"]):
++                return _result("post_order_overlap_or_receipt_mismatch")
++            matching_open_orders+=1
++    if matching_open_orders != (0 if current["status"] in TERMINAL else 1):
++        return _result("post_order_identity_missing_or_duplicated")
++    # Deliberately no lifecycle unlocking, P&L estimate, or Lottery close.
++    # No expected order id is cleared; the eventual caller must atomically
++    # compare these fields and coordinate with the shared intent lock.
++    remaining=replay["receipt_remaining"]
++    fields={"qty_remaining":float(remaining),
++            "protective_filled_qty":float(current["qty"]),
++            "realized_exit_qty":float(replay["quantity_sold"]),
++            "protective_fill_price":float(current["gross"]/current["qty"]) if current["gross"] is not None and current["qty"] else None,
++            "realized_exit_proceeds":float(replay["gross_proceeds"]) if replay["gross_proceeds"] is not None else None,
++            "direct_exit_gross_verified":bool(replay["gross_evidence_complete"]),
++            "protective_order_status":current["status"],
++            "accounting_verified":False,
++            "accounting_match_status":"AWAITING_POSTED_HISTORY",
++            "realized_pnl":None,"realized_pl_pct":None}
++    if remaining==0:
++        fields.update(status="CLOSED",fill_status="EXIT_FILLED",
++                      close_reason="public_protective_stop_filled",
++                      broker_exit_price=float(replay["gross_average"]) if replay["gross_average"] is not None else None,
++                      broker_exit_verified=False)
++    cas={k:trade.get(k) for k in ("client_order_id","broker_base","status","fill_status","qty_remaining",
++            "protective_order_id","protective_order_qty","protective_filled_qty","realized_exit_qty",
++            "protective_replace_pending","emergency_exit_order_id","public_phase_order_id","review_bound_account_fingerprint")}
++    return {"authority":"OFFLINE_ONLY","ready":True,"reason":"bound_receipt_and_fresh_snapshot_match",
++            "cas":cas,"set_fields":fields,"can_submit":False,"can_release_or_rearm":False,
++            "use_post_snapshot_for_import":True,"lottery_grade_allowed":False,
++            "receipt_evidence":replay}
+diff --git a/backend/tests/test_public_protective_reconciliation_review.py b/backend/tests/test_public_protective_reconciliation_review.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_public_protective_reconciliation_review.py
+@@ -0,0 +1,102 @@
++from copy import deepcopy
++import pytest
++from services.public_protective_reconciliation_review import plan_protective_receipt as plan, account_fingerprint
++
++
++def record(qty=1, prior=0, **extra):
++    return {"client_order_id":"lot","broker_base":"public","status":"OPEN","fill_status":"FILLED","ticker":"TEST",
++            "qty_remaining":qty,"protective_order_id":"STOP","protective_order_qty":1,
++            "protective_filled_qty":prior,"realized_exit_qty":prior,"review_bound_account_fingerprint":account_fingerprint("mock-acct"),**extra}
++
++
++def obs(filled,status="FILLED",average="95",**extra):
++    return {"expected_order_id":"STOP","requested_quantity":1,
++            "receipt":{"orderId":"STOP","instrument":{"symbol":"TEST","type":"EQUITY"},
++                       "type":"STOP_LIMIT","side":"SELL","status":status,"quantity":"1",
++                       "filledQuantity":filled,"averagePrice":average,**extra}}
++
++
++def snapshot(qty,orders=(),account="mock-acct"):
++    return {"accountId":account,"positions":[{"instrument":{"symbol":"TEST","type":"EQUITY"},"quantity":qty}] if qty else [],
++            "orders":list(orders)}
++
++
++def partial_snapshot(qty=".6"):
++    return snapshot(qty,orders=[obs(".4","PARTIALLY_FILLED")["receipt"]])
++
++
++def run(trade=None, observations=None, snap=None, **extra):
++    return plan(**{"trade":trade if trade is not None else record(),"bound_account":"mock-acct","isolated_lot_ids":["lot"],
++          "initial_quantity":1,"observations":observations if observations is not None else [obs("1")],
++          "receipt_received_at":10,"post_snapshot":snap if snap is not None else snapshot(0),
++          "post_request_started_at":11,"post_received_at":12,**extra})
++
++
++def test_filled_without_average_retains_qty_without_fabricating_gross_or_net():
++    r=run(observations=[obs("1",average=None,limitPrice="90")])
++    assert r["ready"] and r["set_fields"]["qty_remaining"]==0 and r["set_fields"]["status"]=="CLOSED"
++    assert r["set_fields"]["broker_exit_price"] is None and r["set_fields"]["realized_pnl"] is None
++    assert not r["lottery_grade_allowed"] and not r["can_submit"] and not r["can_release_or_rearm"]
++    assert r["use_post_snapshot_for_import"]
++
++
++def test_partial_uses_after_receipt_snapshot_not_pre_poll_portfolio():
++    r=run(observations=[obs(".4","PARTIALLY_FILLED")],snap=partial_snapshot())
++    assert r["ready"] and r["set_fields"]["qty_remaining"]==.6
++    assert not run(observations=[obs(".4","PARTIALLY_FILLED")],snap=partial_snapshot(1))["ready"]
++    assert not run(observations=[obs(".4","PARTIALLY_FILLED")],snap=partial_snapshot(),
++                   post_request_started_at=9)["ready"]
++
++
++def test_impossible_overfill_and_unknown_quantity_never_make_write_plan():
++    for bad in ("2",None,True):
++        r=run(observations=[obs(bad)])
++        assert not r["ready"] and r["set_fields"] is None
++
++
++def test_repeated_partial_is_idempotent_with_cas():
++    first=obs(".4","PARTIALLY_FILLED")
++    r=run(record(.6,.4),[first,first],partial_snapshot())
++    assert r["ready"] and r["set_fields"]["realized_exit_qty"]==.4
++    assert r["cas"]["protective_order_id"]=="STOP" and r["cas"]["protective_filled_qty"]==.4
++    # Simulate a concurrent change after planning; exact predicates no longer match.
++    changed=record(.3,.7)
++    assert not all(changed.get(k)==v for k,v in r["cas"].items())
++
++
++def test_late_average_stays_gross_separate_from_posted_net():
++    first=obs(".4","PARTIALLY_FILLED",None)
++    r=run(record(.6,.4),[first,obs("1",average="96")])
++    assert r["ready"] and r["set_fields"]["broker_exit_price"]==96
++    assert r["set_fields"]["realized_pnl"] is None and not r["set_fields"]["accounting_verified"]
++
++
++@pytest.mark.parametrize("extra",[{"isolated_lot_ids":["lot","other"]},{"bound_account":"other"},
++    {"post_snapshot":snapshot(0,account="other")},{"post_snapshot":{"accountId":"mock-acct","positions":[]}},
++    {"post_snapshot":snapshot(0,orders=[{"orderId":"other","instrument":{"symbol":"TEST","type":"EQUITY"}}])},
++    {"trade":record(review_bound_account_fingerprint=None)}])
++def test_unverified_account_ownership_or_open_orders_block_plan_only(extra):
++    r=run(**extra)
++    assert not r["ready"] and not r["can_submit"] and not r["can_release_or_rearm"]
++
++
++def test_existing_corruption_cannot_be_mistaken_for_verified_baseline():
++    r=run(record(1,.4),[obs(".4","PARTIALLY_FILLED"),obs("1")])
++    assert not r["ready"] and r["reason"]=="stored_quantity_does_not_match_retained_receipts"
++
++
++def test_cancelled_partial_has_no_rearm_authority_even_when_position_matches():
++    r=run(observations=[obs(".4","CANCELED")],snap=snapshot(".6"))
++    assert r["ready"] and r["set_fields"]["qty_remaining"]==.6 and not r["can_release_or_rearm"]
++
++
++def test_missing_or_duplicate_working_order_evidence_cannot_be_ready():
++    partial=obs(".4","PARTIALLY_FILLED")
++    assert not run(observations=[partial],snap=snapshot(".6"))["ready"]
++    assert not run(observations=[partial],snap=snapshot(".6",orders=[partial["receipt"],partial["receipt"]]))["ready"]
++
++
++def test_cas_contains_fingerprint_not_raw_account():
++    r=run()
++    assert r["ready"] and r["cas"]["review_bound_account_fingerprint"]==account_fingerprint("mock-acct")
++    assert "mock-acct" not in str(r["cas"])
