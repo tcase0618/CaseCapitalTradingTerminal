@@ -1,0 +1,279 @@
+--- a/backend/services/lottery_risk_evidence.py
++++ b/backend/services/lottery_risk_evidence.py
+@@ -1,6 +1,7 @@
+ """Lot-level risk data provenance and an offline-only Supernova review.
+ 
+-No new network calls, no runtime score changes, no order authority.
++No new network calls or runtime score changes. Source halt admission preserves
++the existing explicit risk veto; the Supernova review remains offline-only.
+ """
+ from datetime import datetime, timedelta
+ from math import isfinite
+@@ -22,6 +23,46 @@
+         return dt if dt.tzinfo else None
+     except (ValueError,TypeError):
+         return None
++
++
++def source_halt_assessment(row):
++    """Interpret the saved Lottery observation, not the current market status.
++
++    A known halt or exact legacy halt penalty cannot be waived by the low-score
++    confluence exception. Missing feed evidence is not a clearance; a separate
++    execution-time halt check remains necessary for every live order.
++    """
++    reported = row.get("halt_status")
++    penalties = row.get("penalties")
++    penalty = isinstance(penalties, (list, tuple)) and any(
++        isinstance(p, dict) and isinstance(p.get("key"), str)
++        and p["key"].strip().lower() == "halt" for p in penalties
++    )
++    blocked = reported == "HALTED" or penalty
++    checked_at = row.get("halt_checked_at") if stamp(row.get("halt_checked_at")) else None
++    verified = row.get("halt_evidence_status") == "VERIFIED_FEED_RESPONSE" and checked_at is not None
++    return {
++        "status": "HALTED_REPORTED" if blocked else "CLEAR_REPORTED" if reported == "CLEAR" and verified else "UNKNOWN",
++        "reported_status": reported if isinstance(reported, str) else None,
++        "checked_at": checked_at,
++        "evidence_status": row.get("halt_evidence_status") if isinstance(row.get("halt_evidence_status"), str) else None,
++        "halt_penalty_present": bool(penalty),
++        "contradictory_receipt": bool(reported == "CLEAR" and penalty),
++        "blocked": bool(blocked),
++        "reason": "lottery_source_reported_halt" if blocked else None,
++    }
++
++
++def routed_halt_blocked(row):
++    """Recheck old cached Lottery rows before they can lend PM evidence."""
++    scanner = row.get("strategy_scanner") or {}
++    if str(scanner.get("family") or row.get("scanner_family") or "").upper() != "LOTTERY":
++        return False
++    saved = row.get("source_halt_assessment")
++    raw = row.get("raw_source")
++    return (source_halt_assessment(row)["blocked"]
++            or (isinstance(saved, dict) and saved.get("blocked") is True)
++            or (isinstance(raw, dict) and source_halt_assessment(raw)["blocked"]))
+ 
+ 
+ def share_metric(row):
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -14,7 +14,7 @@
+ 
+ from .db import get_db, stamped
+ from .finviz_discovery import merge_observations
+-from . import strategy_ideology, signal_labels
++from . import strategy_ideology, signal_labels, lottery_risk_evidence
+ 
+ SCREENER_VERSION = "strategy-screeners-v1.1-options-badges"
+ OPTIONS_FINVIZ_STRATEGY_SCREENS = {
+@@ -137,6 +137,10 @@
+     learned_config: dict[str, Any] | None = None,
+     strict_source_contracts: bool = False,
+ ) -> dict[str, Any]:
++    halt_assessment = lottery_risk_evidence.source_halt_assessment(row) if family == "LOTTERY" else None
++    if halt_assessment and halt_assessment["blocked"]:
++        pm_routable, read_only = False, True
++        notes = [*(notes or []), "Source reported an active halt; research-only until a new scan supplies updated evidence."]
+     ticker = _ticker(row.get("ticker") or row.get("underlying") or row.get("symbol"))
+     px = _num(price if price is not None else row.get("price") or row.get("last") or row.get("current_price"), 0)
+     score = max(0.0, min(100.0, float(score or 0)))
+@@ -234,6 +238,9 @@
+         "read_only": bool(read_only),
+         "raw_source": row,
+     }
++    if halt_assessment is not None:
++        result["source_halt_assessment"] = halt_assessment
++        result["strategy_scanner"]["source_halt_assessment"] = halt_assessment
+     if strict_source_contracts:
+         band=strategy_source_integrity.explicit_band(row)
+         risk=strategy_source_integrity.risk_evidence(row)
+@@ -297,6 +304,12 @@
+         has_confluence = signal_count >= 2
+         eligible = has_confluence and (bool(row.get("eligible")) or (score >= 35 and evidence_score > 0))
+         if not eligible:
++            if lottery_risk_evidence.source_halt_assessment(row)["blocked"]:
++                out.append(_base_row(
++                    row=row, screener_id="lottery_halt_read", family="LOTTERY",
++                    lane="HALT_READ", score=score, pm_routable=False, read_only=True,
++                    learned_config=learned_config,
++                ))
+             if dilution.get("active") or any(str((p or {}).get("key") or "").lower() == "dilution" for p in (row.get("penalties") or [])):
+                 out.append(_base_row(
+                     row=row,
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -12,7 +12,7 @@
+ from typing import Any
+ 
+ from .db import get_db
+-from . import strategy_lifecycle, equity_sizing, signal_labels
++from . import strategy_lifecycle, equity_sizing, signal_labels, lottery_risk_evidence
+ 
+ logger = logging.getLogger(__name__)
+ DEFAULT_EQUITY = 1000.0
+@@ -1022,6 +1022,10 @@
+             "_entry_strategy_rows": [_entry_source_row(row)],
+         }
+     for row in strategy_rows or []:
++        # Older attached scanner payloads can predate the halt admission fix.
++        # Exclude the contradicted Lottery thesis, not the whole symbol/book.
++        if lottery_risk_evidence.routed_halt_blocked(row):
++            continue
+         ticker = str(row.get("ticker") or "").strip().upper()
+         if not ticker:
+             continue
+--- /dev/null
++++ b/backend/tests/test_lottery_halt_qualification.py
+@@ -0,0 +1,151 @@
++"""Offline source-to-PM regression fixtures; no actual broker calls."""
++import asyncio
++from copy import deepcopy
++
++import pytest
++from services import lottery, strategy_screeners as ss, portfolio_manager as pm
++
++STAMP = "2026-12-21T15:00:00+00:00"
++
++
++def source(ticker="SYNTH", **overrides):
++    return {"ticker": ticker, "price": 5, "change_pct": 40, "relative_volume": 15,
++            "volume": 10_000_000, "float_shares": 5_000_000,
++            "day_high": 5.1, "day_low": 3, "short_float_pct": 35,
++            "signals": ["CONTRACT_SURGE", "ATTENTION"], "source": "FINVIZ_LOTTERY_RELVOL",
++            "stop_loss": 4.5, "target_blended": 8, "risk": {"score": 15},
++            "quote_age_seconds": 2, "price_timestamp": STAMP, "price_source": "synthetic",
++            "learning_score": 10, **overrides}
++
++
++def scored(ticker="SYNTH", halted=True, **kw):
++    h = lottery.HaltSnapshot({ticker} if halted else set(), STAMP) if halted is not None else None
++    return lottery.annotate_lottery_candidate(lottery._score_candidate(source(ticker, **kw), h))
++
++
++def test_halted_source_with_high_native_score_retained_but_not_routable():
++    raw = scored()
++    assert raw["halt_status"] == "HALTED" and raw["eligible"] is False
++    assert raw["score"] >= 60 and raw["independent_signal_count"] >= 2
++    before = deepcopy(raw)
++    rows = ss._lottery_family_rows([raw])
++    assert rows and raw == before
++    for r in rows:
++        assert not r["pm_routable"] and r["read_only"]
++        assert not r["strategy_scanner"]["pm_routable"] and r["strategy_scanner"]["read_only"]
++        assert r["raw_source"] == raw
++        assert r["source_halt_assessment"]["status"] == "HALTED_REPORTED"
++        assert r["source_halt_assessment"]["checked_at"] == STAMP
++    assert ss._summary(rows)["by_pm_family"].get("LOTTERY", 0) == 0
++
++
++@pytest.mark.parametrize("status,penalties", [
++    ("HALTED", []),
++    (None, [{"key":"halt","points":15}]),
++    ("CLEAR", [{"key":"halt","points":15}]),
++    ("UNKNOWN", [{"key":"halt","points":15}]),
++])
++def test_legacy_or_conflicting_halt_receipt_cannot_be_promoted(status, penalties):
++    raw = {**scored(halted=False), "halt_status":status, "penalties":penalties, "eligible": True}
++    rows = ss._lottery_family_rows([raw])
++    assert rows and all(not r["pm_routable"] and r["read_only"] for r in rows)
++
++
++def test_valid_lower_tier_and_fresh_resume_remain_routable():
++    blocked = scored()
++    fresh = scored(halted=False)
++    assert fresh["eligible"] and fresh["halt_status"] == "CLEAR"
++    assert ss._lottery_family_rows([blocked])
++    assert all(r["pm_routable"] for r in ss._lottery_family_rows([fresh]))
++    low = {**fresh,"score":42,"eligible":False}
++    assert any(r["pm_routable"] for r in ss._lottery_family_rows([low]))
++
++
++def test_unknown_status_is_not_a_clearance_or_new_blanket_veto():
++    raw = scored(halted=None)
++    rows = ss._lottery_family_rows([raw])
++    assert rows and any(r["pm_routable"] for r in rows)
++    for r in rows:
++        assert r["source_halt_assessment"]["status"] == "UNKNOWN"
++        assert r["source_halt_assessment"]["checked_at"] is None
++
++
++def test_halted_low_score_remains_visible():
++    raw = {**scored(), "score": 10, "eligible": False, "components": {},
++           "signals": [], "triggers": [], "signal_groups": []}
++    rows = ss._lottery_family_rows([raw])
++    assert rows and all(r["read_only"] and not r["pm_routable"] for r in rows)
++
++
++def test_cached_old_lottery_row_cannot_lend_score_to_core_or_resurface():
++    raw = scored()
++    old = ss._base_row(row=raw,screener_id="lottery_supernova",family="LOTTERY",lane="SUPERNOVA",score=90)
++    old.update(pm_routable=True,read_only=False)
++    old["strategy_scanner"].update(pm_routable=True,read_only=False)
++    assert pm._merge_strategy_rows([], [old]) == []
++    core={"ticker":"SYNTH","price":5,"signals":["CORE_ONLY"],"trade_score":10}
++    good=ss._lottery_family_rows([scored("OTHER",halted=False)])[0]
++    merged=pm._merge_strategy_rows([core],[old,good])
++    assert {r["ticker"] for r in merged}=={"SYNTH","OTHER"}
++    same=next(r for r in merged if r["ticker"]=="SYNTH")
++    assert same["signals"]==["CORE_ONLY"] and same["trade_score"]==10
++    assert same["scanner_sources"]==["core_scan"]
++
++
++def test_same_cycle_pm_rows_skip_halt_without_reducing_clear_discovery(monkeypatch):
++    from services import stop_engine
++    async def empty(*args, **kw): return []
++    async def none(*args, **kw): return None
++    stop_calls=[]
++    async def stop(**kw):
++        stop_calls.append(kw["ticker"])
++        return {"stop_price":4.5,"stop_pct":10,"breakdown":{}}
++    monkeypatch.setattr(ss,"get_db",lambda: object())
++    for name in ("_independent_options_rows","_pharma_rows","_earnings_rows","_sec_rows"):
++        monkeypatch.setattr(ss,name,empty)
++    monkeypatch.setattr(ss,"_lottery_learned_config",none)
++    monkeypatch.setattr(stop_engine,"compute_stop",stop)
++    p=asyncio.run(ss.pm_rows(scan={"results":[]},persist=False,
++                            lottery_result={"candidates":[scored(),scored("OTHER",halted=False)]}))
++    assert {r["ticker"] for r in p["candidates"]}=={"SYNTH","OTHER"}
++    assert {r["ticker"] for r in p["rows"]}=={"OTHER"}
++    assert set(stop_calls)=={"OTHER"}
++
++
++def test_actual_high_score_pm_path_and_mock_dispatch_never_open_client(monkeypatch):
++    from services import public_execution
++    raw = scored()
++    assert raw["score"] == 100 and raw["eligible"] is False
++    candidates = ss._lottery_family_rows([raw])
++    pm_rows = pm.evaluate_rows(pm._merge_strategy_rows([], candidates), equity=1000, mode="BALANCED")
++    assert pm_rows == []
++    # Exercise the enabled dispatcher entry point with no purchase candidates.
++    # Any actual client construction would fail the local test.
++    def no_client(*args, **kwargs):
++        pytest.fail("No Public client should be constructed")
++    monkeypatch.setattr(public_execution,"enabled",lambda:True)
++    monkeypatch.setattr(public_execution.public_api,"PublicAPIClient",no_client)
++    result = asyncio.run(public_execution.execute_pm_equity(pm_rows))
++    assert result["reason"] == "no_pm_equity_approvals" and not result["executed"]
++    clear = ss._lottery_family_rows([scored(halted=False)])
++    control = pm.evaluate_rows(pm._merge_strategy_rows([], clear), equity=1000, mode="BALANCED")
++    assert control[0]["action"] == "ACCUMULATE" and control[0]["allocation_usd"] > 0
++
++
++def test_dilution_is_still_separate_penalty_and_read_only_lane(monkeypatch):
++    async def dilution(ticker):
++        return {"active":True,"penalty":25}
++    monkeypatch.setattr(lottery,"_dilution_flag",dilution)
++    clear = asyncio.run(lottery._enrich_candidate(source(),lottery.HaltSnapshot(set(),STAMP)))
++    halted = asyncio.run(lottery._enrich_candidate(source(),lottery.HaltSnapshot({"SYNTH"},STAMP)))
++    a,b = ss._lottery_family_rows([clear]),ss._lottery_family_rows([halted])
++    assert any(r["pm_routable"] for r in a)
++    assert any(r["source_scan"]=="lottery_dilution_read" and r["read_only"] for r in a)
++    assert b and all(not r["pm_routable"] and r["read_only"] for r in b)
++
++
++def test_unverified_clear_label_is_not_verified_feed_receipt():
++    raw={**scored(halted=False),"halt_evidence_status":"UNVERIFIED","halt_checked_at":None}
++    rows=ss._lottery_family_rows([raw])
++    assert all(r["source_halt_assessment"]["status"]=="UNKNOWN" for r in rows)
++    assert any(r["pm_routable"] for r in rows)
