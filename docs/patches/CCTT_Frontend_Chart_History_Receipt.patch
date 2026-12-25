@@ -1,0 +1,333 @@
+--- a/backend/services/pricer.py
++++ b/backend/services/pricer.py
+@@ -881,6 +881,99 @@
+     if closes:
+         await _store_history(ticker, closes, "massive")
+     return closes
++
++
++async def get_chart_history_receipt(ticker: str, days: int, force: bool = False) -> dict:
++    """Display-only history with a request-scoped cache and observed provenance.
++
++    Public interprets days as a cap on daily bars; Massive uses a calendar
++    lookback plus ten days. Neither is a guarantee of complete sessions.
++    Keep chart requests separate from the legacy ticker-only strategy cache.
++    """
++    ticker = (ticker or "").strip().upper()
++    days = max(5, min(int(days or 140), 900))
++    query = {"ticker": ticker, "requested_days": days}
++
++    def valid_closes(raw):
++        if not isinstance(raw, dict):
++            return {}
++        rows = {}
++        for key, value in raw.items():
++            try:
++                if isinstance(value, bool) or datetime.strptime(key, "%Y-%m-%d").date().isoformat() != key:
++                    continue
++                close = float(value)
++                if math.isfinite(close) and close > 0:
++                    rows[key] = close
++            except (ValueError, TypeError, OverflowError):
++                continue
++        return dict(sorted(rows.items()))
++
++    def receipt(closes, source, fetched_at, cache_hit):
++        dates = sorted(closes)
++        return {
++            "closes": closes,
++            "source": source if dates else None,
++            "requested_days": days,
++            "observed_rows": len(dates),
++            "first_date": dates[0] if dates else None,
++            "last_date": dates[-1] if dates else None,
++            "fetched_at": fetched_at,
++            "cache_hit": cache_hit,
++            "request_basis": {"public": "DAILY_BAR_CAP", "massive": "CALENDAR_LOOKBACK_PLUS_10"}.get(source),
++            "coverage": "NOT_VERIFIED_COMPLETE" if dates else "UNAVAILABLE",
++        }
++
++    if not ticker:
++        return receipt({}, None, None, False)
++    if not force:
++        try:
++            doc = await get_db().price_chart_history_cache.find_one(query, {"_id": 0})
++            if doc:
++                ts = datetime.fromisoformat(doc["fetched_at"])
++                closes = valid_closes(doc.get("closes"))
++                if (doc.get("ticker") == ticker and doc.get("requested_days") == days
++                        and doc.get("source") in {"public", "massive"} and closes
++                        and ts.tzinfo is not None and timedelta(0) <= _now() - ts <= timedelta(hours=HISTORY_TTL_HR)):
++                    return receipt(closes, doc["source"], doc["fetched_at"], True)
++        except Exception:
++            logger.debug("chart history cache unavailable for %s", ticker)
++
++    closes, source = {}, None
++    if _public_configured():
++        try:
++            from . import public_api
++            async with public_api.PublicAPIClient() as client:
++                payload = await client.bars(ticker, days=days)
++            # The wrapper identifies the requested instrument. Never accept a
++            # conflicting response label or malformed daily prices.
++            if payload.get("symbol", ticker) == ticker and not payload.get("error") and payload.get("ok") is not False:
++                candidate = {}
++                for bar in payload.get("bars") or []:
++                    if not isinstance(bar, dict):
++                        continue
++                    timestamp = bar.get("timestamp") or bar.get("time")
++                    if timestamp:
++                        candidate[str(timestamp)[:10]] = bar.get("close", bar.get("c"))
++                closes = dict(list(valid_closes(candidate).items())[-days:])
++                if closes:
++                    source = "public"
++        except Exception:
++            logger.debug("chart Public bars unavailable for %s", ticker)
++    if not closes:
++        end = _now().date()
++        start = end - timedelta(days=days + 10)
++        closes = valid_closes(await _massive_range(ticker, start.isoformat(), end.isoformat()))
++        if closes:
++            source = "massive"
++    fetched_at = _now().isoformat() if closes else None
++    if closes:
++        try:
++            await get_db().price_chart_history_cache.update_one(
++                query, {"$set": {**query, "closes": closes, "source": source, "fetched_at": fetched_at}}, upsert=True)
++        except Exception:
++            logger.debug("chart history cache write unavailable for %s", ticker)
++    return receipt(closes, source, fetched_at, False)
+ 
+ 
+ async def get_history_range(ticker: str, from_iso: str, to_iso: str,
+@@ -1055,7 +1148,8 @@
+     db = get_db()
+     a = await db.price_cache.delete_many({})
+     b = await db.price_history_cache.delete_many({})
+-    return {"latest_cleared": a.deleted_count, "history_cleared": b.deleted_count}
++    c = await db.price_chart_history_cache.delete_many({})
++    return {"latest_cleared": a.deleted_count, "history_cleared": b.deleted_count, "chart_history_cleared": c.deleted_count}
+ 
+ 
+ async def refresh_price(ticker: str) -> float | None:
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -117,6 +117,7 @@
+ # update has no decision or reconstruction value and was the primary source
+ # of PostgreSQL growth on the VPS.
+ SNAPSHOT_ONLY_UPDATE_COLLECTIONS = frozenset({
++    "price_chart_history_cache",
+     "bot_state",
+     "price_cache",
+     "public_trade_learning",
+@@ -857,6 +858,7 @@
+ def doc_key(collection: str, doc: dict[str, Any]) -> str:
+     """Stable best-effort natural key for collection-style documents."""
+     collection_keys = {
++        "price_chart_history_cache": ("ticker", "requested_days"),
+         "kronos_forecast_snapshots": ("snapshot_key",),
+         "kronos_candle_predictions": ("prediction_id",),
+         "kronos_candle_outcomes": ("prediction_id",),
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -1122,13 +1122,11 @@
+ async def price_history(ticker: str, days: int = 140, force: bool = False):
+     from services import pricer
+     symbol = ticker.upper().strip()
+-    history = await pricer.get_history(symbol, days=max(5, min(int(days or 140), 900)), force=force)
+-    rows = [
+-        {"date": d, "close": v, "source": pricer.source_label()}
+-        for d, v in sorted(history.items())
+-        if v is not None
+-    ]
+-    return {"ok": bool(rows), "ticker": symbol, "days": days, "source": pricer.source_label(), "rows": rows}
++    receipt = await pricer.get_chart_history_receipt(symbol, days, force=force)
++    history = receipt.pop("closes")
++    rows = [{"date": d, "close": v, "source": receipt["source"]} for d, v in sorted(history.items())]
++    return {"ok": bool(rows), "ticker": symbol, "days": receipt["requested_days"],
++            "source": receipt["source"], "rows": rows, "history_receipt": receipt}
+ 
+ 
+ 
+--- /dev/null
++++ b/backend/tests/test_frontend_history_receipt.py
+@@ -0,0 +1,130 @@
++from datetime import datetime, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++import server
++from services import pricer, public_api
++
++NOW = datetime(2026, 12, 25, 20, tzinfo=timezone.utc)
++
++
++class Collection:
++    def __init__(self):
++        self.docs = []
++
++    async def find_one(self, query, projection):
++        return next((d.copy() for d in self.docs if all(d.get(k) == v for k, v in query.items())), None)
++
++    async def update_one(self, query, update, upsert=False):
++        self.docs = [d for d in self.docs if not all(d.get(k) == v for k, v in query.items())]
++        self.docs.append({**query, **update["$set"]})
++
++
++@pytest.fixture
++def fixture(monkeypatch):
++    db = SimpleNamespace(price_history_cache=Collection(), price_chart_history_cache=Collection())
++    monkeypatch.setattr(pricer, "get_db", lambda: db)
++    monkeypatch.setattr(pricer, "_now", lambda: NOW)
++    monkeypatch.setattr(pricer, "_public_configured", lambda: True)
++    monkeypatch.setattr(pricer, "source_label", lambda: "configured_chain")
++    bars = AsyncMock(side_effect=lambda ticker, days: {"bars": [{"timestamp": f"2026-12-{i:02d}", "close": 100+i} for i in range(1, min(days, 24)+1)]})
++    class Client:
++        async def __aenter__(self):
++            return self
++        async def __aexit__(self, *args):
++            pass
++        async def bars(self, ticker, days):
++            return await bars(ticker, days)
++    monkeypatch.setattr(public_api, "PublicAPIClient", Client)
++    massive = AsyncMock(return_value={"2026-12-24": 104})
++    monkeypatch.setattr(pricer, "_massive_range", massive)
++    return db, bars, massive
++
++
++@pytest.mark.asyncio
++async def test_short_legacy_history_does_not_satisfy_long_chart(fixture):
++    db, bars, _ = fixture
++    prior = await pricer.get_history("SPY", 5)
++    result = await server.price_history("SPY", days=140)
++    assert len(prior) == 5
++    assert len(result["rows"]) == 24
++    assert result["source"] == "public"
++    assert result["history_receipt"]["requested_days"] == 140
++    assert result["history_receipt"]["observed_rows"] == 24
++    assert result["history_receipt"]["coverage"] == "NOT_VERIFIED_COMPLETE"
++    assert await pricer.get_history("SPY", 5) == prior
++    assert bars.await_count == 2
++
++
++@pytest.mark.asyncio
++async def test_chart_cache_scoped_to_request_and_actual_source(fixture):
++    db, bars, massive = fixture
++    first = await server.price_history("SPY", days=5)
++    second = await server.price_history("SPY", days=140)
++    repeat = await server.price_history("SPY", days=140)
++    assert first["source"] == second["source"] == repeat["source"] == "public"
++    assert len(first["rows"]) == 5
++    assert len(second["rows"]) == 24
++    assert second["rows"] == repeat["rows"]
++    assert repeat["history_receipt"]["cache_hit"] is True
++    assert bars.await_count == 2
++    assert not db.price_history_cache.docs
++    massive.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_fallback_receipt_reports_actual_provider(fixture):
++    _, bars, massive = fixture
++    bars.side_effect = RuntimeError("unavailable")
++    result = await server.price_history("SPY", days=140)
++    assert result["source"] == "massive"
++    assert result["rows"] == [{"date": "2026-12-24", "close": 104, "source": "massive"}]
++    assert result["history_receipt"]["requested_days"] == 140
++    assert result["history_receipt"]["observed_rows"] == 1
++    assert result["history_receipt"]["first_date"] == "2026-12-24"
++    assert result["history_receipt"]["last_date"] == "2026-12-24"
++    massive.assert_awaited_once()
++
++
++@pytest.mark.asyncio
++async def test_unproven_cache_and_force_refresh(fixture):
++    db, bars, _ = fixture
++    db.price_chart_history_cache.docs.append({
++        "ticker": "SPY", "requested_days": 140, "fetched_at": NOW.isoformat(),
++        "source": "configured_chain", "closes": {"2026-12-24": 999},
++    })
++    first = await server.price_history("SPY", 140)
++    assert first["history_receipt"]["cache_hit"] is False
++    assert first["rows"][-1]["close"] != 999
++    second = await server.price_history("SPY", 140, force=True)
++    assert second["history_receipt"]["cache_hit"] is False
++    assert bars.await_count == 2
++
++
++@pytest.mark.asyncio
++async def test_failure_and_malformed_bars_have_no_claim(fixture):
++    _, bars, massive = fixture
++    bars.side_effect = None
++    bars.return_value = {"symbol": "OTHER", "bars": [{"timestamp": "2026-12-24", "close": 105}]}
++    massive.return_value = {"invalid": 100, "2026-12-24": float("nan"), "2026-12-23": True}
++    result = await server.price_history("SPY", 140)
++    assert result["ok"] is False and result["source"] is None
++    assert result["rows"] == []
++    assert result["history_receipt"]["coverage"] == "UNAVAILABLE"
++
++
++@pytest.mark.asyncio
++async def test_request_clamp_is_reflected_in_receipt(fixture):
++    result = await server.price_history("SPY", 1)
++    assert result["days"] == result["history_receipt"]["requested_days"] == 5
++
++
++def test_postgres_chart_cache_key_is_scoped_and_snapshot_only():
++    from services import postgres_store
++    collection = "price_chart_history_cache"
++    short = {"ticker": "SPY", "requested_days": 5}
++    long = {"ticker": "SPY", "requested_days": 140}
++    assert postgres_store.doc_key(collection, short) != postgres_store.doc_key(collection, long)
++    assert postgres_store.doc_key(collection, long) == postgres_store.doc_key(collection, {**long, "fetched_at": NOW.isoformat()})
++    assert not postgres_store._record_update_event(collection, {}, long)
+--- a/frontend/src/components/KronosPage.jsx
++++ b/frontend/src/components/KronosPage.jsx
+@@ -638,6 +638,7 @@
+           </div>
+           <div style={explainText}>
+             TradingView is the human chart. Kronos analyzes raw OHLCV candles underneath it, then keeps the portfolio forecast engine separate from candle prediction.
++            {symbol === "SPY" && <div data-testid="kronos-history-receipt">{chartHistorySummary(priceReceipt, rows.filter(row => row.actual != null).length)}</div>}
+             {rows.some(row=>row.label==="INPUT") && <div>
+               Forecast input (not an actual history point): {forecast?.inputAsOf || "time unavailable"} · {forecast?.inputSource || "source unavailable"} · target {forecast?.targetAt || "time unavailable"}.
+             </div>}
+@@ -1261,6 +1262,19 @@
+         [row.ticker,row.symbol].some(value => value != null && normalizeTicker(value) !== ticker))) return null;
+   return payload;
+ }
++export function chartHistorySummary(payload, visibleRows) {
++  const receipt = payload?.history_receipt;
++  const trusted = isRecord(receipt) && ["public", "massive"].includes(receipt.source) &&
++    receipt.source === payload.source && Array.isArray(payload.rows) &&
++    payload.rows.every(row => row.source === receipt.source) &&
++    Number.isInteger(receipt.observed_rows) && receipt.observed_rows > 0 &&
++    receipt.observed_rows === payload.rows.length &&
++    Number.isInteger(receipt.requested_days) && receipt.requested_days > 0 &&
++    typeof receipt.first_date === "string" && typeof receipt.last_date === "string";
++  if (!trusted) return "History source / coverage unverified.";
++  return `History: ${receipt.source.toUpperCase()} · ${visibleRows} shown / ${receipt.observed_rows} received · ${receipt.first_date} to ${receipt.last_date} · request ${receipt.requested_days} (${receipt.request_basis === "DAILY_BAR_CAP" ? "bar cap" : receipt.request_basis === "CALENDAR_LOOKBACK_PLUS_10" ? "calendar lookback + 10" : "basis unknown"}) · completeness unverified${receipt.cache_hit === true ? " · cached" : ""}.`;
++}
++
+ export function candleSuiteReceipt(payload,ticker) {
+   if (!isRecord(payload) || payload.ok !== true || payload.error || normalizeTicker(payload.symbol) !== ticker ||
+       !Array.isArray(payload.timeframes) || !payload.timeframes.every(row=>isRecord(row) && normalizeTicker(row.symbol)===ticker) ||
+--- a/frontend/src/components/ChartIdentity.test.jsx
++++ b/frontend/src/components/ChartIdentity.test.jsx
+@@ -69,3 +69,16 @@
+  const rows=buildTerminalChartRows({rows:[{timestamp:"2026-12-25T01:00:00Z",close:100}]},null);
+  expect(rows[0].label).toBe("12/24");
+ });
++
++test("history receipt distinguishes observed provider, returned and rendered counts", () => {
++  const { chartHistorySummary } = require("./KronosPage");
++  const payload = { source: "massive", rows: [{source:"massive"}, {source:"massive"}], history_receipt: {
++    source: "massive", requested_days: 140, observed_rows: 2, first_date: "2026-12-23", last_date: "2026-12-24",
++    request_basis: "CALENDAR_LOOKBACK_PLUS_10", cache_hit:true,
++  } };
++  expect(chartHistorySummary(payload, 1)).toContain("MASSIVE · 1 shown / 2 received");
++  expect(chartHistorySummary(payload, 1)).toContain("completeness unverified · cached");
++  expect(chartHistorySummary({...payload, source:"configured_chain"}, 1)).toBe("History source / coverage unverified.");
++  expect(chartHistorySummary({...payload, rows:[]}, 0)).toBe("History source / coverage unverified.");
++  expect(chartHistorySummary({source:"public",rows:[{}]}, 1)).toBe("History source / coverage unverified.");
++});
