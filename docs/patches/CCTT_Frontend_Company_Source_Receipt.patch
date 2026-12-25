@@ -1,0 +1,645 @@
+--- a/backend/services/free_data.py
++++ b/backend/services/free_data.py
+@@ -7,6 +7,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import math
+ import os
+ import re
+ from datetime import datetime, timezone
+@@ -34,6 +35,68 @@
+ def _clean_ticker(ticker: str) -> str:
+     return re.sub(r"[^A-Z0-9.\-]", "", str(ticker or "").upper())
+ 
++
++def _bound_symbol(value: Any, ticker: str) -> bool:
++    return isinstance(value, str) and value.strip().upper() == ticker
++
++
++def _bound_row(row: Any, ticker: str) -> bool:
++    if not isinstance(row, dict):
++        return False
++    labels = [value for key, value in row.items() if str(key).lower() in {"symbol", "ticker"}]
++    return bool(labels) and all(_bound_symbol(value, ticker) for value in labels)
++
++
++def _canonical_cik(value: Any) -> str | None:
++    if isinstance(value, bool) or not isinstance(value, (str, int)):
++        return None
++    raw = str(value).strip()
++    if not re.fullmatch(r"[0-9]{1,10}", raw) or int(raw) <= 0:
++        return None
++    return raw.zfill(10)
++
++
++def _failed_identity(ticker: str, reason: str) -> dict[str, Any]:
++    return {"ok": False, "quality": "unverified", "ticker": ticker, "reason": reason}
++
++
++def _usable(payload: dict[str, Any]) -> bool:
++    return payload.get("ok") is True and not payload.get("error") and not payload.get("degraded") and payload.get("quality") == "live"
++
++
++def _verified_lse_context(payload: dict[str, Any], ticker: str) -> dict[str, Any]:
++    """Retain independently bound successful buckets; provider name is not proof."""
++    buckets = ("company_profiles", "fundamentals", "financial_reports")
++    result = {**payload, **{key: [] for key in buckets}}
++    receipts = {}
++    errors = payload.get("errors")
++    errors_ok = isinstance(errors, dict)
++    allowed = (_bound_symbol(payload.get("symbol"), ticker)
++               and payload.get("provider") == "london_strategic_edge" and not payload.get("error")
++               and errors_ok and (payload.get("ok") is True and not payload.get("degraded") and not errors
++                                  or payload.get("ok") is False and payload.get("degraded") is True and bool(errors)))
++    for key in buckets:
++        rows = payload.get(key)
++        if not allowed or key in errors or not isinstance(rows, list):
++            receipts[key] = {"status": "UNAVAILABLE", "observed": None, "accepted": 0}
++            continue
++        kept = [row for row in rows if _bound_row(row, ticker) and not row.get("error") and row.get("ok") is not False and not row.get("degraded")]
++        result[key] = kept
++        status = "VERIFIED" if kept and len(kept) == len(rows) else "PARTIAL" if kept else "UNVERIFIED" if rows else "EMPTY"
++        receipts[key] = {"status": status, "observed": len(rows), "accepted": len(kept)}
++    states = [r["status"] for r in receipts.values()]
++    accepted = sum(r["accepted"] for r in receipts.values())
++    if accepted and all(state in {"VERIFIED", "EMPTY"} for state in states):
++        quality = "live"
++    elif accepted:
++        quality = "partial"
++    elif allowed and all(state == "EMPTY" for state in states):
++        quality = "no_match"
++    elif payload.get("quality") == "optional":
++        quality = "optional"
++    else:
++        quality = "unverified" if allowed else "down"
++    return {**result, "ok": quality == "live", "quality": quality, "bucket_receipts": receipts}
+ 
+ def _clean_search_term(value: str | None) -> str:
+     return re.sub(r"\s+", " ", str(value or "").replace('"', "").strip())
+@@ -641,9 +704,10 @@
+ 
+ def _to_float(value: Any) -> float | None:
+     try:
+-        if value in (None, "", "None", "N/A", "-"):
++        if isinstance(value, bool) or value in (None, "", "None", "N/A", "-"):
+             return None
+-        return float(value)
++        number = float(value)
++        return number if math.isfinite(number) else None
+     except Exception:
+         return None
+ 
+@@ -737,10 +801,9 @@
+ 
+ 
+ async def sec_companyfacts(cik: str) -> dict[str, Any]:
+-    clean = str(cik or "").strip().lstrip("0")
+-    if not clean.isdigit():
++    padded = _canonical_cik(cik)
++    if padded is None:
+         return {"ok": False, "quality": "down", "reason": "invalid_cik"}
+-    padded = clean.zfill(10)
+     try:
+         status, data, text = await _http_json(
+             SEC_FACTS_URL.format(cik=padded),
+@@ -749,7 +812,10 @@
+         )
+         if status != 200 or not isinstance(data, dict):
+             return {"ok": False, "quality": "down", "status_code": status, "reason": text[:180]}
+-        return _summarize_companyfacts(data, padded)
++        if _canonical_cik(data.get("cik")) != padded or not isinstance(data.get("facts"), dict):
++            return {"ok": False, "quality": "unverified", "reason": "SEC response identity or facts not verified"}
++        summary = _summarize_companyfacts(data, padded)
++        return {**summary, "identity_verified": True}
+     except Exception as exc:
+         return {"ok": False, "quality": "down", "reason": str(exc)[:180]}
+ 
+@@ -834,7 +900,7 @@
+         if adverse or recalls:
+             return {
+                 "ok": True,
+-                "quality": "live",
++                "quality": "live" if event_status == 200 and enforcement_status == 200 else "partial",
+                 "source": "openFDA",
+                 "fetched_at": _now_iso(),
+                 "query": term,
+@@ -867,11 +933,13 @@
+         )
+         if status != 200 or not isinstance(data, dict):
+             return {"ok": False, "quality": "down", "ticker": t, "status_code": status, "reason": text[:180]}
+-        note = data.get("Note") or data.get("Information")
++        note = data.get("Note") or data.get("Information") or data.get("Error Message")
+         if note:
+             return {"ok": False, "quality": "fallback", "ticker": t, "reason": str(note)[:180]}
+         if not data or data.get("Symbol") in (None, ""):
+             return {"ok": False, "quality": "no_match", "ticker": t, "reason": "empty overview"}
++        if not _bound_symbol(data.get("Symbol"), t):
++            return _failed_identity(t, "Alpha Vantage response symbol mismatch")
+         fields = [
+             "Symbol", "Name", "Sector", "Industry", "MarketCapitalization", "PERatio",
+             "ProfitMargin", "QuarterlyEarningsGrowthYOY", "QuarterlyRevenueGrowthYOY",
+@@ -923,7 +991,12 @@
+     t = _clean_ticker(ticker)
+     started = _now_iso()
+     lookup = await sec_company_lookup(t)
+-    resolved_name = company_name or lookup.get("company_name") or t
++    if not isinstance(lookup, dict):
++        lookup = _failed_identity(t, "SEC lookup unavailable")
++    elif lookup.get("ok") is True and (not _usable(lookup) or not _bound_symbol(lookup.get("ticker"), t)
++                                        or _canonical_cik(lookup.get("cik")) is None):
++        lookup = _failed_identity(t, "SEC ticker/CIK lookup unverified")
++    resolved_name = company_name or (lookup.get("company_name") if _usable(lookup) else None) or t
+ 
+     tasks = [
+         sec_companyfacts(lookup.get("cik")) if lookup.get("ok") and lookup.get("cik") else asyncio.sleep(0, result={
+@@ -955,6 +1028,7 @@
+ 
+     payload = {
+         "ok": True,
++        "identity_receipt_version": 1,
+         "ticker": t,
+         "company_name": resolved_name,
+         "fetched_at": started,
+@@ -967,25 +1041,58 @@
+         "alpha_vantage": normalize(alpha, "alpha_vantage"),
+         "london_strategic_edge": normalize(lse, "london_strategic_edge"),
+     }
++    sec = payload["sec"]["companyfacts"]
++    if sec.get("ok") is True and not (_usable(sec) and sec.get("identity_verified") is True
++                                       and _canonical_cik(sec.get("cik")) == _canonical_cik(lookup.get("cik"))
++                                       and lookup.get("ok") is True):
++        sec = _failed_identity(t, "SEC facts CIK/receipt mismatch")
++    if _usable(sec) and (not isinstance(sec.get("metrics"), dict) or not isinstance(sec.get("ratios"), dict)):
++        sec = _failed_identity(t, "SEC chart metrics receipt malformed")
++    if not _usable(sec):
++        sec = {**sec, "metrics": {}, "ratios": {}}
++    payload["sec"]["companyfacts"] = sec
++    alpha = payload["alpha_vantage"]
++    if not (_usable(alpha) and _bound_symbol(alpha.get("ticker"), t)
++            and isinstance(alpha.get("overview"), dict) and _bound_symbol(alpha["overview"].get("Symbol"), t)
++            and not any(alpha["overview"].get(key) for key in ("Note", "Information", "Error Message"))):
++        alpha = {**alpha, "ok": False, "overview": {},
++                 "quality": "unverified" if alpha.get("ok") is True or alpha.get("quality") == "live" else alpha.get("quality", "down")}
++    payload["alpha_vantage"] = alpha
++    lse = _verified_lse_context(payload["london_strategic_edge"], t)
++    payload["london_strategic_edge"] = lse
++
++    def source_state(key, result, *, search=False):
++        confirmed = _usable(result)
++        quality = "search" if confirmed and search else result.get("quality", "down")
++        if not confirmed and quality == "live":
++            quality = "unverified"
++        return {"key": key, "quality": quality, "ok": confirmed}
++
+     payload["sources"] = [
+-        {"key": "london_strategic_edge", "quality": "live" if payload["london_strategic_edge"].get("provider") else payload["london_strategic_edge"].get("quality"), "ok": bool(payload["london_strategic_edge"].get("provider"))},
+-        {"key": "sec_edgar", "quality": payload["sec"]["companyfacts"].get("quality"), "ok": payload["sec"]["companyfacts"].get("ok")},
+-        {"key": "clinicaltrials", "quality": payload["clinical_trials"].get("quality"), "ok": payload["clinical_trials"].get("ok")},
+-        {"key": "openfda", "quality": payload["openfda"].get("quality"), "ok": payload["openfda"].get("ok")},
+-        {"key": "alpha_vantage", "quality": payload["alpha_vantage"].get("quality"), "ok": payload["alpha_vantage"].get("ok")},
++        source_state("london_strategic_edge", lse),
++        source_state("sec_edgar", sec),
++        source_state("clinicaltrials", payload["clinical_trials"], search=True),
++        source_state("openfda", payload["openfda"], search=True),
++        source_state("alpha_vantage", alpha),
+     ]
+-    ratios = dict((payload["sec"]["companyfacts"].get("ratios") or {}))
+-    lse_ratios = {
+-        key: value for key, value in _lse_ratio_rows(payload["london_strategic_edge"]).items()
+-        if value.get("value") is not None
+-    }
++
++    def sourced(rows, source):
++        return {key: {**value, "source": source} for key, value in rows.items()
++                if isinstance(value, dict) and value.get("value") is not None
++                and not isinstance(value.get("value"), bool) and isinstance(value.get("value"), (int, float))
++                and math.isfinite(value["value"])}
++
++    ratios = sourced(sec.get("ratios") or {}, "sec_edgar") if _usable(sec) else {}
++    lse_ratios = sourced(_lse_ratio_rows(lse), "london_strategic_edge")
+     ratios.update(lse_ratios)
+-    pe_ratio = _to_float((payload["alpha_vantage"].get("overview") or {}).get("PERatio"))
++    pe_ratio = _to_float((alpha.get("overview") or {}).get("PERatio")) if _usable(alpha) else None
+     if "pe_ratio" not in lse_ratios:
+-        ratios["pe_ratio"] = _ratio_row("pe_ratio", "Price-to-Earnings", pe_ratio)
++        valid_pe = pe_ratio is not None and math.isfinite(pe_ratio)
++        ratios["pe_ratio"] = {**_ratio_row("pe_ratio", "Price-to-Earnings", pe_ratio if valid_pe else None),
++                              "source": "alpha_vantage" if valid_pe else None}
+     payload["key_ratios"] = ratios
+-    payload["key_ratios_meta"] = _ratio_meta(payload["sec"]["companyfacts"], payload["alpha_vantage"])
+-    if payload["london_strategic_edge"].get("provider"):
+-        payload["key_ratios_meta"]["source"] = "London Strategic Edge + SEC EDGAR companyfacts"
++    payload["key_ratios_meta"] = _ratio_meta(sec, alpha)
++    if lse_ratios:
++        payload["key_ratios_meta"]["source"] = "London Strategic Edge + SEC EDGAR companyfacts" if _usable(sec) else "London Strategic Edge"
+         payload["key_ratios_meta"]["market_source"] = "London Strategic Edge primary, Alpha Vantage fallback"
+     return payload
+--- /dev/null
++++ b/backend/tests/test_frontend_provider_identity.py
+@@ -0,0 +1,120 @@
++from unittest.mock import AsyncMock
++import pytest
++from services import free_data as f, london_strategic_edge as lse
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("payload", [
++    {"Symbol": "BBB", "Description": "wrong"},
++    {"Symbol": "A AA", "Description": "wrong"},
++    {"Symbol": "AAA", "Error Message": "failure", "PERatio": "9"},
++])
++async def test_alpha_wrong_or_failed_response_not_valid(monkeypatch, payload):
++    monkeypatch.setenv("ALPHA_VANTAGE_API_KEY", "dummy")
++    monkeypatch.setattr(f, "_http_json", AsyncMock(return_value=(200, payload, "")))
++    result = await f.alpha_vantage_snapshot("AAA")
++    assert result["ok"] is False and not result.get("overview")
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("payload", [{"cik": 456, "facts": {}}, {"facts": {}}, {"cik": True, "facts": {}}, {"cik": 123, "facts": "bad"}])
++async def test_sec_response_cik_not_copied_from_request(monkeypatch, payload):
++    monkeypatch.setattr(f, "_http_json", AsyncMock(return_value=(200, payload, "")))
++    result = await f.sec_companyfacts("123")
++    assert result["ok"] is False and not result.get("metrics")
++
++
++@pytest.fixture
++def providers(monkeypatch):
++    lookup = AsyncMock(return_value={"ok": True, "quality": "live", "ticker": "AAA", "cik": "0000000123", "company_name": "Test Co"})
++    sec = AsyncMock(return_value={"ok": True, "quality": "live", "cik": "0000000123", "identity_verified": True, "metrics": {},
++                                 "ratios": {"current_ratio": f._ratio_row("current_ratio", "Current Ratio", 2)}})
++    alpha = AsyncMock(return_value={"ok": True, "quality": "live", "ticker": "AAA", "overview": {"Symbol": "AAA", "PERatio": "20"}})
++    lse_response = AsyncMock(return_value={"ok": True, "provider": "london_strategic_edge", "symbol": "AAA",
++                                         "company_profiles": [], "fundamentals": [], "financial_reports": [], "errors": {}})
++    monkeypatch.setattr(f, "sec_company_lookup", lookup)
++    monkeypatch.setattr(f, "sec_companyfacts", sec)
++    monkeypatch.setattr(f, "alpha_vantage_snapshot", alpha)
++    monkeypatch.setattr(f, "clinical_trials_summary", AsyncMock(return_value={"ok": True, "quality": "live", "query": "Test Co", "returned_count": 2}))
++    monkeypatch.setattr(f, "openfda_summary", AsyncMock(return_value={"ok": False, "quality": "no_match"}))
++    monkeypatch.setattr(lse, "configured", lambda: True)
++    monkeypatch.setattr(lse, "ticker_context", lse_response)
++    return lookup, sec, alpha, lse_response
++
++
++@pytest.mark.asyncio
++async def test_wrong_lse_and_alpha_do_not_override_verified_sec(providers):
++    _, _, alpha, lse_response = providers
++    alpha.return_value["overview"]["Symbol"] = "BBB"
++    lse_response.return_value["fundamentals"] = [{"ticker": "BBB", "current_ratio": 99}, {"current_ratio": 88}]
++    result = await f.ticker_free_data("AAA")
++    assert result["key_ratios"]["current_ratio"]["value"] == 2
++    assert result["key_ratios"]["current_ratio"]["source"] == "sec_edgar"
++    assert result["key_ratios"]["pe_ratio"]["value"] is None
++    assert result["london_strategic_edge"]["fundamentals"] == []
++    assert next(s for s in result["sources"] if s["key"] == "london_strategic_edge")["ok"] is False
++    assert result["alpha_vantage"]["ok"] is False
++
++
++@pytest.mark.asyncio
++async def test_partial_lse_valid_row_is_kept_without_claiming_live(providers):
++    _, _, _, lse_response = providers
++    lse_response.return_value.update(ok=False, degraded=True, errors={"financial_reports": "failed"},
++        company_profiles=[{"symbol": "BBB", "description": "wrong"}, {"symbol": "AAA", "description": "correct"}],
++        fundamentals=[{"ticker": "AAA", "current_ratio": 3}])
++    result = await f.ticker_free_data("AAA")
++    assert result["key_ratios"]["current_ratio"]["value"] == 3
++    assert result["key_ratios"]["current_ratio"]["source"] == "london_strategic_edge"
++    assert len(result["london_strategic_edge"]["company_profiles"]) == 1
++    receipt = next(s for s in result["sources"] if s["key"] == "london_strategic_edge")
++    assert receipt["quality"] == "partial" and receipt["ok"] is False
++    assert next(s for s in result["sources"] if s["key"] == "clinicaltrials")["quality"] == "search"
++
++
++@pytest.mark.asyncio
++async def test_wrong_sec_lookup_does_not_fetch_cik(providers):
++    lookup, sec, _, _ = providers
++    lookup.return_value["ticker"] = "BBB"
++    result = await f.ticker_free_data("AAA")
++    sec.assert_not_awaited()
++    assert result["sec"]["lookup"]["ok"] is False
++    assert not result["key_ratios"].get("current_ratio")
++
++
++@pytest.mark.asyncio
++async def test_bound_sec_and_alpha_valid_preserved(providers):
++    result = await f.ticker_free_data("AAA")
++    assert result["identity_receipt_version"] == 1
++    assert result["key_ratios"]["current_ratio"]["value"] == 2
++    assert result["key_ratios"]["pe_ratio"]["value"] == 20
++    assert result["key_ratios"]["pe_ratio"]["source"] == "alpha_vantage"
++    assert next(s for s in result["sources"] if s["key"] == "london_strategic_edge")["quality"] == "no_match"
++
++
++@pytest.mark.asyncio
++async def test_sec_raw_matching_cik_verified(monkeypatch):
++    monkeypatch.setattr(f, "_http_json", AsyncMock(return_value=(200, {"cik": 123, "facts": {}, "entityName": "Test Co"}, "")))
++    result = await f.sec_companyfacts("0000000123")
++    assert result["identity_verified"] is True
++    assert result["cik"] == "0000000123"
++
++
++@pytest.mark.asyncio
++async def test_failure_envelope_and_wrong_cik_never_supply_ratios(providers):
++    _, sec, _, lse_response = providers
++    sec.return_value["cik"] = "0000000456"
++    lse_response.return_value.update(ok=False, error="unavailable", fundamentals=[{"ticker": "AAA", "current_ratio": 99}])
++    result = await f.ticker_free_data("AAA")
++    assert not result["key_ratios"].get("current_ratio")
++    assert result["sec"]["companyfacts"]["metrics"] == {}
++    assert not result["london_strategic_edge"]["fundamentals"]
++
++
++@pytest.mark.asyncio
++async def test_lse_conflicting_identity_alias_and_invalid_numeric_values_not_used(providers):
++    _, _, _, lse_response = providers
++    lse_response.return_value["fundamentals"] = [{"ticker": "AAA", "symbol": "BBB", "current_ratio": 99},
++                                                  {"ticker": "AAA", "current_ratio": True, "quick_ratio": "NaN"}]
++    result = await f.ticker_free_data("AAA")
++    assert result["key_ratios"]["current_ratio"]["value"] == 2
++    assert "quick_ratio" not in result["key_ratios"]
+--- a/frontend/src/components/TickerPage.jsx
++++ b/frontend/src/components/TickerPage.jsx
+@@ -14,6 +14,51 @@
+ const symbolOf = value => typeof value === "string" ? value.trim().toUpperCase() : "";
+ const matches = (payload, ticker) => isRecord(payload) && symbolOf(payload.ticker) === ticker;
+ const valid = (payload, ticker) => matches(payload, ticker) && payload.ok !== false && !payload.error;
++
++const textValue = value => typeof value === "string" && value.trim() ? value : typeof value === "number" && Number.isFinite(value) ? String(value) : "";
++const verifiedSource = payload => isRecord(payload) && payload.ok === true && payload.quality === "live" && !payload.error && !payload.degraded;
++const boundRow = (row, ticker) => {
++  if (!isRecord(row) || !ticker || row.ok === false || row.error || row.degraded) return false;
++  const ids = Object.entries(row).filter(([k]) => ["symbol", "ticker"].includes(k.toLowerCase())).map(([,v])=>v);
++  return ids.length > 0 && ids.every(v=>symbolOf(v)===ticker);
++};
++const canonicalCik = value => {
++  if (!["string","number"].includes(typeof value) || !/^[0-9]{1,10}$/.test(String(value).trim()) || Number(value) <= 0) return null;
++  return String(value).trim().padStart(10,"0");
++};
++function verifiedAlpha(freeData) {
++  const a = freeData?.alpha_vantage;
++  const ticker = symbolOf(freeData?.ticker);
++  return verifiedSource(a) && ticker && symbolOf(a.ticker) === ticker && isRecord(a.overview) && symbolOf(a.overview.Symbol) === ticker && !["Note","Information","Error Message"].some(key=>a.overview[key]) ? a : null;
++}
++function verifiedSec(freeData) {
++  const lookup = freeData?.sec?.lookup, facts = freeData?.sec?.companyfacts;
++  const ticker = symbolOf(freeData?.ticker);
++  const cik = canonicalCik(lookup?.cik);
++  return freeData?.identity_receipt_version === 1 && ticker && verifiedSource(lookup) && symbolOf(lookup.ticker)===ticker &&
++    verifiedSource(facts) && facts.identity_verified === true && cik && canonicalCik(facts.cik)===cik ? { lookup, facts } : null;
++}
++function verifiedLseRows(freeData, bucket) {
++  const lse = freeData?.london_strategic_edge;
++  const ticker = symbolOf(freeData?.ticker);
++  const receipt = lse?.bucket_receipts?.[bucket];
++  if (!ticker || symbolOf(lse?.symbol)!==ticker || lse?.provider!=="london_strategic_edge" || lse?.error ||
++      !Array.isArray(lse[bucket])) return [];
++  if (freeData?.identity_receipt_version === 1) {
++    if (!["VERIFIED","PARTIAL"].includes(receipt?.status) || receipt.accepted !== lse[bucket].length) return [];
++  } else if (lse.ok !== true || lse.degraded || lse.errors?.[bucket]) return [];
++  return lse[bucket].filter(row=>boundRow(row,ticker));
++}
++function verifiedRatios(freeData) {
++  if (freeData?.identity_receipt_version !== 1 || !isRecord(freeData.key_ratios)) return {};
++  const lse = ["company_profiles","fundamentals","financial_reports"].some(bucket=>verifiedLseRows(freeData,bucket).length);
++  const sec = verifiedSec(freeData), alpha = verifiedAlpha(freeData);
++  return Object.fromEntries(Object.entries(freeData.key_ratios).filter(([key,row])=>isRecord(row) &&
++    typeof row.value === "number" && Number.isFinite(row.value) && ["good","watch","bad","missing"].includes(row.status) &&
++    isRecord(row) && typeof row.label === "string" &&
++    (row.source==="sec_edgar" && sec || row.source==="alpha_vantage" && alpha && key==="pe_ratio" ||
++      row.source==="london_strategic_edge" && lse)));
++}
+ 
+ export default function TickerPage() {
+   const ticker = symbolOf(useParams().ticker);
+@@ -443,8 +488,8 @@
+ }
+ 
+ function KeyRatiosCard({ freeData }) {
+-  const ratios = freeData?.key_ratios || {};
+-  const meta = freeData?.key_ratios_meta || {};
++  const ratios = verifiedRatios(freeData);
++  const meta = verifiedSec(freeData) ? freeData?.key_ratios_meta || {} : {};
+   const groups = [
+     {
+       label: "LIQUIDITY",
+@@ -521,10 +566,7 @@
+               </div>
+             </div>
+             <div style={{ color: muted, fontSize: 10, letterSpacing: "0.08em", lineHeight: 1.5 }}>
+-              UPDATED FROM {meta.form || "SEC"} {meta.fiscal_year ? `FY${meta.fiscal_year}` : ""}
+-              {meta.fiscal_period ? ` ${meta.fiscal_period}` : ""}
+-              {meta.period_end ? ` | PERIOD ${meta.period_end}` : ""}
+-              {meta.filed ? ` | FILED ${meta.filed}` : ""}
++              {meta.form ? `SEC reference: ${meta.form} ${meta.fiscal_year ? `FY${meta.fiscal_year}` : ""} ${meta.fiscal_period || ""}${meta.period_end ? ` | PERIOD ${meta.period_end}` : ""}${meta.filed ? ` | FILED ${meta.filed}` : ""}` : "Filing-period evidence unavailable."} Ratios have individual sources; cross-provider period comparability unverified.
+             </div>
+           </div>
+           {groups.map(group => (
+@@ -546,9 +588,9 @@
+ }
+ 
+ function buildCompanyProfile({ data, freeData, companyName, ticker }) {
+-  const alphaOverview = freeData?.alpha_vantage?.overview || {};
+-  const lseProfiles = freeData?.london_strategic_edge?.company_profiles || [];
+-  const lseProfile = Array.isArray(lseProfiles) ? lseProfiles[0] || {} : {};
++  const alphaOverview = verifiedAlpha(freeData)?.overview || {};
++  const lseProfiles = verifiedLseRows(freeData, "company_profiles");
++  const lseProfile = lseProfiles[0] || {};
+   const lseDescription = fieldValue(lseProfile, [
+     "description",
+     "long_description",
+@@ -558,14 +600,14 @@
+     "summary",
+   ]);
+   const fallbackDescription = data?.company_description || data?.business_summary || data?.summary;
+-  const rawDescription = lseDescription || alphaOverview.Description || fallbackDescription || "";
++  const rawDescription = lseDescription || textValue(alphaOverview.Description) || fallbackDescription || "";
+   const description = shortCompanyDescription(rawDescription)
+     || `${companyName || ticker} is being tracked by Case Capital Terminal from the latest scanner and market data. A verified business description was not available from the configured free-data sources. Review SEC filings, company releases, and live market context before using this profile in a trade decision.`;
+   return {
+     ticker,
+-    name: companyName || alphaOverview.Name || fieldValue(lseProfile, ["name", "company_name"]) || ticker,
+-    sector: alphaOverview.Sector || fieldValue(lseProfile, ["sector"]) || data?.sector || "",
+-    source: lseDescription ? "LONDON STRATEGIC EDGE" : alphaOverview.Description ? "ALPHA VANTAGE OVERVIEW" : "FALLBACK PROFILE",
++    name: companyName || textValue(alphaOverview.Name) || fieldValue(lseProfile, ["name", "company_name"]) || ticker,
++    sector: textValue(alphaOverview.Sector) || fieldValue(lseProfile, ["sector"]) || data?.sector || "",
++    source: lseDescription ? "LONDON STRATEGIC EDGE" : textValue(alphaOverview.Description) ? "ALPHA VANTAGE OVERVIEW" : "FALLBACK PROFILE",
+     description,
+   };
+ }
+@@ -578,9 +620,9 @@
+ }
+ 
+ function fieldValue(row, keys) {
+-  const found = Object.keys(row || {}).find(k => keys.some(key => k.toLowerCase() === key || k.toLowerCase().includes(key)));
++  const found = Object.keys(row || {}).find(k => keys.some(key => k.toLowerCase() === key));
+   const value = found ? row[found] : null;
+-  return value == null || value === "" ? null : value;
++  return typeof value === "string" && value.trim() ? value : null;
+ }
+ 
+ export function KronosTickerForecastBox({ data, kronos }) {
+@@ -710,22 +752,32 @@
+ }
+ 
+ function FreeDataCard({ freeData, status }) {
+-  const secFacts = freeData?.sec?.companyfacts || {};
+-  const secLookup = freeData?.sec?.lookup || {};
++  const sec = verifiedSec(freeData);
++  const secFacts = sec?.facts || {};
++  const secLookup = sec?.lookup || {};
+   const metrics = secFacts.metrics || {};
+   const trials = freeData?.clinical_trials || {};
+   const fda = freeData?.openfda || {};
+-  const alpha = freeData?.alpha_vantage || {};
+-  const overview = alpha.overview || {};
+-  const visibleSources = list(freeData?.sources).filter(source => {
+-    const quality = source.quality || "";
+-    if (quality === "no_match" || quality === "optional") return false;
+-    if (source.key === "alpha_vantage" && !alpha.ok) return false;
+-    return source.ok || quality === "live";
+-  });
+-  const showTrials = Boolean(trials.ok && (trials.returned_count || 0) > 0);
+-  const showFda = Boolean(fda.ok && ((fda.adverse_events_top || []).length || (fda.recalls_by_class || []).length));
+-  const showAlpha = Boolean(alpha.ok && Object.keys(overview).length > 0);
++  const alpha = verifiedAlpha(freeData);
++  const overview = alpha?.overview || {};
++  const lse = freeData?.london_strategic_edge;
++  const lseAccepted = ["company_profiles","fundamentals","financial_reports"].some(bucket=>verifiedLseRows(freeData,bucket).length);
++  const showTrials = verifiedSource(trials) && Number.isInteger(trials.returned_count) && trials.returned_count > 0;
++  const showFda = isRecord(fda) && fda.ok === true && !fda.error && !fda.degraded &&
++    ["live","partial"].includes(fda.quality) && (list(fda.adverse_events_top).length || list(fda.recalls_by_class).length);
++  const showAlpha = Boolean(alpha);
++  const priorQuality = key => list(freeData?.sources).find(s=>isRecord(s) && s.key===key)?.quality;
++  const absent = key => {
++    const q = priorQuality(key);
++    return ["optional","no_match","down","fallback"].includes(q) ? q : "unverified";
++  };
++  const visibleSources = [
++    {key:"london_strategic_edge", quality:lseAccepted ? (lse.ok === true && lse.quality === "live" ? "live" : "partial") : absent("london_strategic_edge")},
++    {key:"sec_edgar",quality:sec ? "live" : absent("sec_edgar")},
++    {key:"alpha_vantage",quality:alpha ? "live" : absent("alpha_vantage")},
++    {key:"clinicaltrials",quality:showTrials ? "search" : absent("clinicaltrials")},
++    {key:"openfda",quality:showFda ? (fda.quality === "partial" ? "partial search" : "search") : absent("openfda")},
++  ];
+ 
+   return (
+     <Card title="FREE DATA INTELLIGENCE">
+@@ -742,7 +794,7 @@
+           )}
+ 
+           <div style={{ paddingBottom: 10, borderBottom: hairline, marginBottom: 10 }}>
+-            <Row k="SEC ENTITY" v={secFacts.entity_name || secLookup.company_name || "NO MATCH"} c={secFacts.ok ? accent : muted} />
++            <Row k="SEC ENTITY" v={textValue(secFacts.entity_name) || textValue(secLookup.company_name) || "UNVERIFIED"} c={secFacts.ok ? accent : muted} />
+             <Row k="CIK / EXCHANGE" v={secLookup.cik ? `${secLookup.cik} / ${secLookup.exchange || "-"}` : "-"} />
+             <MetricRow label="REVENUE" metric={metrics.revenue} />
+             <MetricRow label="NET INCOME" metric={metrics.net_income} />
+@@ -753,12 +805,13 @@
+ 
+           {showTrials && (
+             <div style={{ paddingBottom: 10, borderBottom: hairline, marginBottom: 10 }}>
+-              <Row k="CLINICAL TRIALS" v={`${trials.returned_count || 0} RETURNED`} c={accent} />
++              <Row k="CLINICAL TRIALS" v={`${trials.returned_count} SEARCH RESULTS`} c={muted} />
++              <div style={{color:muted,fontSize:11}}>Search: {typeof trials.query === "string" ? trials.query : "unknown"}; issuer match unverified.</div>
+               <Row k="TRIAL STATUS" v={compactCounts(trials.statuses)} />
+               <Row k="TRIAL PHASES" v={compactCounts(trials.phases)} />
+-              {trials.examples?.[0]?.title && (
++              {textValue(trials.examples?.[0]?.title) && (
+                 <div style={{ color: labelLight, fontSize: 12, lineHeight: 1.5, marginTop: 8 }}>
+-                  {trials.examples[0].title}
++                  {textValue(trials.examples[0].title)}
+                 </div>
+               )}
+             </div>
+@@ -766,7 +819,8 @@
+ 
+           {showFda && (
+             <div style={{ paddingBottom: 10, borderBottom: hairline, marginBottom: 10 }}>
+-              <Row k="OPENFDA" v="MATCHED" c={accent} />
++              <Row k="OPENFDA" v={fda.quality === "partial" ? "PARTIAL SEARCH" : "SEARCH RESULTS"} c={muted} />
++              <div style={{color:muted,fontSize:11}}>Search: {typeof fda.query === "string" ? fda.query : "unknown"}; issuer match unverified.</div>
+               <Row k="ADVERSE EVENT TOP" v={fda.adverse_events_top?.[0] ? `${fda.adverse_events_top[0].term} (${fda.adverse_events_top[0].count})` : "-"} />
+               <Row k="RECALL CLASS TOP" v={fda.recalls_by_class?.[0] ? `${fda.recalls_by_class[0].classification} (${fda.recalls_by_class[0].count})` : "-"} />
+             </div>
+@@ -774,10 +828,10 @@
+ 
+           {showAlpha && (
+             <div>
+-              <Row k="ALPHA VANTAGE" v="LIVE OVERVIEW" c={accent} />
+-              <Row k="ANALYST TARGET" v={overview.AnalystTargetPrice ? `$${overview.AnalystTargetPrice}` : "-"} />
+-              <Row k="P/E / BETA" v={`${overview.PERatio || "-"} / ${overview.Beta || "-"}`} />
+-              <Row k="REV GROWTH YOY" v={overview.QuarterlyRevenueGrowthYOY || "-"} />
++              <Row k="ALPHA VANTAGE" v="VERIFIED SYMBOL / OVERVIEW" c={accent} />
++              <Row k="ANALYST TARGET" v={textValue(overview.AnalystTargetPrice) ? `$${textValue(overview.AnalystTargetPrice)}` : "-"} />
++              <Row k="P/E / BETA" v={`${textValue(overview.PERatio) || "-"} / ${textValue(overview.Beta) || "-"}`} />
++              <Row k="REV GROWTH YOY" v={textValue(overview.QuarterlyRevenueGrowthYOY) || "-"} />
+             </div>
+           )}
+         </>
+@@ -813,6 +867,7 @@
+       <div style={{ color, fontSize: 18, fontWeight: 800, marginTop: 4, fontFamily: "Courier New" }}>
+         {value}
+       </div>
++      {ratio?.source && <div style={{color:muted,fontSize:10}}>{ratio.source.replace(/_/g," ").toUpperCase()}</div>}
+     </div>
+   );
+ }
+@@ -877,7 +932,7 @@
+ 
+ function SourcePill({ label, quality, ok }) {
+   const q = (quality || (ok ? "live" : "down")).toUpperCase();
+-  const color = q === "LIVE" ? "#4ade80" : q === "OPTIONAL" || q === "NO_MATCH" ? muted : q === "FALLBACK" ? accent : "#f87171";
++  const color = q === "LIVE" ? "#4ade80" : q === "OPTIONAL" || q === "NO_MATCH" ? muted : ["FALLBACK","PARTIAL","SEARCH","PARTIAL SEARCH","UNVERIFIED"].includes(q) ? accent : "#f87171";
+   return (
+     <span style={{
+       fontSize: 10,
+--- a/frontend/src/components/TickerDisplay.test.jsx
++++ b/frontend/src/components/TickerDisplay.test.jsx
+@@ -131,3 +131,47 @@
+   expect(container.textContent).toContain("Options source unavailable");
+   expect(container.textContent).toContain("Flow source unavailable");
+ });
++
++const renderBundle = async bundle => {
++  axios.get.mockImplementation(url=>Promise.resolve({data:url==="/api/ticker/AAA"?{ticker:"AAA",price:12.5}:url.includes("/data/free/ticker/")?{ok:true,ticker:"AAA",sources:[],...bundle}:{}}));
++  await act(async()=>{root.render(<TickerPage/>);await flush()});
++};
++
++test("wrong nested provider identity and legacy unbound ratios cannot masquerade as company evidence",async()=>{
++  await renderBundle({
++    alpha_vantage:{ok:true,quality:"live",ticker:"AAA",overview:{Symbol:"BBB",Description:"WRONG ALPHA DESCRIPTION",AnalystTargetPrice:999}},
++    london_strategic_edge:{ok:false,degraded:true,symbol:"AAA",provider:"london_strategic_edge",errors:{fundamentals:"failed"},company_profiles:[{ticker:"BBB",description:"WRONG LSE DESCRIPTION"}]},
++    sec:{lookup:{ok:true,ticker:"BBB",cik:"123",company_name:"WRONG SEC ENTITY"},companyfacts:{ok:true,cik:"123",entity_name:"WRONG SEC ENTITY",metrics:{cash:{value:999}}}},
++    key_ratios:{current_ratio:{value:99,label:"Current Ratio",status:"good"}},
++    sources:[{key:"london_strategic_edge",quality:"live",ok:true},{key:"alpha_vantage",quality:"live",ok:true}],
++  });
++  expect(container.textContent).not.toContain("WRONG ALPHA DESCRIPTION");
++  expect(container.textContent).not.toContain("WRONG LSE DESCRIPTION");
++  expect(container.textContent).not.toContain("WRONG SEC ENTITY");
++  expect(container.textContent).not.toContain("99.00x");
++  expect(container.textContent).not.toContain("LONDON STRATEGIC EDGE | LIVE");
++  expect(container.textContent).toContain("NO SIGNAL");
++});
++
++test("valid independently bound partial profile and real ratio remain visible",async()=>{
++  await renderBundle({
++    identity_receipt_version:1,
++    london_strategic_edge:{ok:false,quality:"partial",degraded:true,symbol:"AAA",provider:"london_strategic_edge",errors:{financial_reports:"failed"},company_profiles:[{ticker:"AAA",description:"Verified company sentence."}],fundamentals:[{ticker:"AAA",current_ratio:3}],bucket_receipts:{company_profiles:{status:"VERIFIED",accepted:1},fundamentals:{status:"VERIFIED",accepted:1}}},
++    alpha_vantage:{ok:true,quality:"live",ticker:"AAA",overview:{Symbol:"AAA",PERatio:20}},
++    key_ratios:{current_ratio:{value:3,label:"Current Ratio",status:"good",source:"london_strategic_edge"},pe_ratio:{value:20,label:"Price-to-Earnings",status:"good",source:"alpha_vantage"}},
++    sources:[{key:"london_strategic_edge",quality:"partial",ok:false},{key:"alpha_vantage",quality:"live",ok:true}],
++    clinical_trials:{ok:true,quality:"live",returned_count:2,query:"Test Co"}
++  });
++  expect(container.textContent).toContain("Verified company sentence.");
++  expect(container.textContent).toContain("LONDON STRATEGIC EDGE | PARTIAL");
++  expect(container.textContent).toContain("3.00x");
++  expect(container.textContent).toContain("20.00x");
++  expect(container.textContent).toContain("issuer match unverified");
++  expect(container.textContent).not.toContain("UPDATED FROM SEC");
++});
++
++test("correct symbol with malformed optional Alpha fields stays readable without inventing values",async()=>{
++  await renderBundle({alpha_vantage:{ok:true,quality:"live",ticker:"AAA",overview:{Symbol:"AAA",Name:{wrong:"object"},Description:{},QuarterlyRevenueGrowthYOY:{},PERatio:0,Beta:0}}});
++  expect(container.textContent).toContain("0 / 0");
++  expect(container.textContent).not.toContain("[object Object]");
++});
