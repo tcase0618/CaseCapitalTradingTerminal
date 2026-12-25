@@ -1,0 +1,2418 @@
+--- a/frontend/scripts/fixture-ui-audit.cjs
++++ b/frontend/scripts/fixture-ui-audit.cjs
+@@ -2,9 +2,9 @@
+ const fs = require('node:fs');
+ const path = require('node:path');
+ 
+-const routes = ['/', '/scanner', '/lottery', '/pharma', '/portfolio-manager', '/trade-floor', '/options-desk', '/performance', '/learning', '/tf-engine', '/intel', '/contracts', '/sec', '/earnings', '/georisk', '/macro', '/kronos', '/case-court', '/audit-logs', '/quality', '/truth-review', '/settings', '/ticker/AAA'];
++const routes = ['/', '/scanner', '/early-finding', '/lottery', '/pharma', '/portfolio-manager', '/trade-floor', '/options-desk', '/performance', '/learning', '/tf-engine', '/intel', '/contracts', '/sec', '/earnings', '/georisk', '/macro', '/kronos', '/case-court', '/audit-logs', '/quality', '/truth-review', '/settings', '/ticker/AAA'];
+ const tabs = {
+-  '/lottery': ['LIVE TICKETS', 'TRUTH BOARD', 'LEARNING ENGINE', 'VARIANT BOOK', 'METHODOLOGY'],
++  '/lottery': ['OPEN PAPER TICKETS', 'TRUTH BOARD', 'LEARNING ENGINE', 'VARIANT BOOK', 'METHODOLOGY'],
+   '/portfolio-manager': ['TOTAL', 'EQUITIES', 'OPTIONS', 'P/L CALENDAR', 'LEARNING', 'EQUITIES', 'OPTIONS', 'BACKTEST', 'EQUITIES', 'OPTIONS', 'TRADE JOURNAL', 'GRAVEYARD', 'ALT UNIVERSE', 'EVIDENCE', 'DNA', 'CAPSULES', 'OPTIONS', 'EQUITIES'],
+   '/options-desk': ['TAIL HUNTER', 'LEAPS SLEEVE', 'OPTIONS DESK'],
+   '/case-court': ['COURT DOCS', 'ADVISORY ALIGNMENT', 'DOCKET'],
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -5,7 +5,6 @@
+ import { Download, Search, RefreshCw } from "lucide-react";
+ import useDisplayBatch from "../hooks/useDisplayBatch";
+ import { Link } from "react-router-dom";
+-import axios from "axios";
+ import { API } from "../config";
+ import { toast } from "sonner";
+ import { CrtShell, tokens } from "./CrtShell";
+@@ -376,9 +375,7 @@
+     setRunning(cmd.id);
+     toast(`${cmd.label.toUpperCase()} INITIATED`);
+     try {
+-      const { data } = cmd.endpoint === "/scan/full_terminal"
+-        ? await guardedPost(`${API}${cmd.endpoint}`)
+-        : await axios[cmd.method](`${API}${cmd.endpoint}`);
++      const { data } = await guardedPost(`${API}${cmd.endpoint}`);
+       if (cmd.validate && !cmd.validate(data)) {
+         throw new Error(cmd.failure ? cmd.failure(data) : "command validation failed");
+       }
+@@ -402,7 +399,7 @@
+     setBackendRefreshing(true);
+     toast("BACKEND REFRESH INITIATED");
+     try {
+-      const { data } = await axios.post(`${API}/admin/backend_refresh`);
++      const { data } = await guardedPost(`${API}/admin/backend_refresh`);
+       setStatus(data.status || null);
+       setHealth(data.health || null);
+       setAdmin({
+--- a/frontend/src/components/CrtShell.jsx
++++ b/frontend/src/components/CrtShell.jsx
+@@ -3,7 +3,7 @@
+ // status dots, micro-animations.
+ import { Link, useLocation } from "react-router-dom";
+ import { useCallback, useEffect, useRef, useState } from "react";
+-import axios from "axios";
++import { guardedPost } from "./guardedPost";
+ import useDisplayResource, { refreshActiveDisplays } from "../hooks/useDisplayResource";
+ import { prefetchPage } from "../lib/pageRegistry";
+ import WorkspaceSearch from "./WorkspaceSearch";
+@@ -296,31 +296,37 @@
+     ? `${Number(breaker.drawdown_pct).toFixed(2)}% / ${breaker.threshold_pct || 3}%`
+     : "--";
+ 
+-  const halt = async () => {
+-    if (!window.confirm("Halt new execution for configured live and paper workflows?")) return;
+-    await axios.post(`${API}/admin/halt`, null, { params: { reason: "operator_shell_halt" } });
+-    await safety.refresh();
+-  };
+-
+-  const resume = async () => {
+-    if (!window.confirm("Resume execution for configured live and paper workflows?")) return;
+-    await axios.post(`${API}/admin/resume`, null, { params: { reason: "operator_shell_resume" } });
+-    await safety.refresh();
++  const [pendingControl, setPendingControl] = useState(null);
++  const [controlMessage, setControlMessage] = useState("");
++  const changeExecution = async action => {
++    if (pendingControl) return;
++    setPendingControl(action);
++    setControlMessage("");
++    try {
++      await guardedPost(`${API}/admin/${action}`, null, { params: { reason: `operator_shell_${action}` } });
++      setControlMessage(`${action.toUpperCase()} state acknowledged; refreshing status`);
++    } catch (error) {
++      setControlMessage(error.message === "Cancelled" ? "Cancelled" : `Execution change not confirmed: ${error.message}`);
++    } finally {
++      await safety.refresh();
++      setPendingControl(null);
++    }
+   };
+ 
+   return (
+     <div className="terminal-execution-strip">
+       <StripMetric
+         label="EXECUTION"
+-        value={tradingKnown ? (tradingEnabled ? "ENABLED" : "HALTED") : "SYNC"}
++        value={tradingKnown ? (tradingEnabled ? "ENABLED" : "HALTED") : safety.error ? "UNVERIFIED" : "SYNC"}
+         color={tradingKnown ? (tradingEnabled ? "#4ade80" : "#f87171") : muted}
+       />
+       <StripMetric label="GATE" value={gateDecision} color={gateColor} />
+       <StripMetric label="REGIME" value={regimeText} color={regimeColor} />
+       <StripMetric label="DAILY DD" value={ddText} color={breaker.tripped ? "#f87171" : accent2} />
+       <div className="terminal-execution-actions">
+-        <button type="button" onClick={halt} style={stripButton("#f87171")}>HALT</button>
+-        <button type="button" onClick={resume} style={stripButton(accent2)}>RESUME</button>
++        <button type="button" disabled={!!pendingControl} onClick={() => changeExecution("halt")} style={stripButton("#f87171")}>HALT</button>
++        <button type="button" disabled={!!pendingControl} onClick={() => changeExecution("resume")} style={stripButton(accent2)}>RESUME</button>
++        {controlMessage && <span role="status" style={{ color: "#fbbf24", fontSize: 10 }}>{controlMessage}</span>}
+       </div>
+     </div>
+   );
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -1,6 +1,7 @@
+ import { useEffect, useMemo, useState } from "react";
+ import { Link } from "react-router-dom";
+ import axios from "axios";
++import { guardedPost } from "./guardedPost";
+ import useDisplayBatch from "../hooks/useDisplayBatch";
+ import { API } from "../config";
+ import { toast } from "sonner";
+@@ -201,7 +202,7 @@
+     setScanning(true);
+     toast("SCAN INITIATED");
+     try {
+-      const { data } = await axios.post(`${API}/scan/run`);
++      const { data } = await guardedPost(`${API}/scan/run`);
+       setScan(data);
+       toast(`SCAN COMPLETE — ${data.results?.length || 0} TARGETS`);
+       refresh(true);
+@@ -215,7 +216,7 @@
+   const dispatch = async () => {
+     setDispatching(true);
+     try {
+-      const { data } = await axios.post(`${API}/scan/dispatch`);
++      const { data } = await guardedPost(`${API}/scan/dispatch`);
+       toast(`DISPATCHED — ${data.messages_sent}/${data.messages_built} MSG · ${(data.char_counts || []).join("/")} CHARS`);
+     } catch (e) {
+       const detail = e?.response?.data?.detail || e?.message || "request failed";
+--- a/frontend/src/components/DisplayReadStatus.jsx
++++ b/frontend/src/components/DisplayReadStatus.jsx
+@@ -6,7 +6,8 @@
+ 
+ export default function DisplayReadStatus({ sources = [], states = {} }) {
+   const failures = sources.filter(([path]) => states[path]?.error).length;
+-  const loaded = sources.filter(([path]) => states[path]?.data != null).length;
++  const loaded = sources.filter(([path]) => states[path]?.data != null &&
++    (!states[path]?.error || states[path]?.updatedAt != null)).length;
+   return (
+     <details style={{ marginBottom: 12, borderBottom: tokens.hairline, fontSize: 11, color: tokens.muted }}>
+       <summary style={{ padding: "8px 0", cursor: "pointer", color: failures ? "#fbbf24" : tokens.labelLight }}>
+@@ -17,7 +18,7 @@
+           <thead><tr>{["SOURCE", "DISPLAY STATE", "LAST RETRIEVED (ET)"].map(text => <th key={text} scope="col" style={{ textAlign: "left", padding: "6px 8px", fontWeight: 400 }}>{text}</th>)}</tr></thead>
+           <tbody>{sources.map(([path, , label]) => {
+             const state = states[path] || {};
+-            const status = state.error ? (state.data != null ? "LAST LOADED / FAILED" : "UNAVAILABLE")
++            const status = state.error ? (state.data != null ? (state.degradedReport || state.updatedAt == null ? "DEGRADED REPORT" : "LAST LOADED / FAILED") : "UNAVAILABLE")
+               : state.refreshing ? "REFRESHING" : state.data != null ? "LOADED" : "WAITING";
+             return <tr key={path}>
+               <th scope="row" style={{ textAlign: "left", padding: "6px 8px", fontWeight: 400, color: tokens.labelLight }}>{label || path}</th>
+--- /dev/null
++++ b/frontend/src/components/FrontendConnectivityAudit.test.jsx
+@@ -0,0 +1,107 @@
++import React, {act} from "react";
++import {createRoot} from "react-dom/client";
++import axios from "axios";
++import {pages} from "../lib/pageRegistry";
++import {displayResource} from "../hooks/useDisplayResource";
++import fs from "fs";
++import auditFixtures from "../testFixtures/terminalAuditFixtures.json";
++import backend from "../testFixtures/terminalApiRoutes.json";
++let mockPath="/";
++jest.mock("react-router-dom",()=>({
++  Link:({to,children,...props})=><a href={to} {...props}>{children}</a>,
++  useLocation:()=>({pathname:mockPath}), useNavigate:()=>jest.fn(), useParams:()=>({ticker:"AAA"}),
++  useSearchParams:()=>[new URLSearchParams(),jest.fn()],
++}));
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn(),delete:jest.fn(),put:jest.fn(),
++  defaults:{headers:{common:{}}},isCancel:()=>false}));
++jest.mock("sonner",()=>({toast:Object.assign(jest.fn(),{success:jest.fn(),error:jest.fn(),loading:jest.fn(),dismiss:jest.fn()})}));
++const {fixtures,tabs}=auditFixtures;
++const registered=(method,url)=>{
++  const p=new URL(url,"http://fixture.invalid").pathname;
++  return backend.find(b=>b.method===method && new RegExp("^"+b.path.replace(/\{[^}]+\}/g,"[^/]+")+"$").test(p))?.path||null;
++};
++const positive={
++  ...fixtures, "/auth/config":{cloud:true,operator_login_enabled:true},
++  "/status":{online:true}, "/admin/trading_status":{trading_enabled:false},
++  "/execution_gate/overview":{ok:true,decision:"WATCH"}, "/trade_floor/regime":{status:"unknown"},
++  "/scan/early_finding":fixtures["/scan/early_finding"]
++};
++let report=[];
++let serial=0;
++const flush=async()=>{for(let i=0;i<60;i++)await Promise.resolve()};
++beforeAll(()=>{
++  global.IS_REACT_ACT_ENVIRONMENT=true;
++  global.ResizeObserver=class {observe(){} unobserve(){} disconnect(){}};
++  window.matchMedia=window.matchMedia||(()=>({matches:false,addListener(){},removeListener(){},addEventListener(){},removeEventListener(){}}));
++  HTMLElement.prototype.scrollIntoView=()=>{};
++});
++afterAll(()=>{ if(process.env.FRONTEND_AUDIT_REPORT) fs.writeFileSync(process.env.FRONTEND_AUDIT_REPORT,JSON.stringify(report,null,2)); });
++const modes=["populated-fixtures","http-outage","soft-fail"];
++for(const width of [1440,390])for(const mode of modes)for(const page of pages){
++  test(width+" "+mode+" "+page.path+" "+page.label,async()=>{
++    window.innerWidth=width;
++    mockPath=page.path.replace(":ticker","AAA");
++    axios.defaults.headers.common.Authorization="fixture-audit-"+serial++;
++    displayResource("/audit-reset").dispose();
++    axios.get.mockReset();
++    axios.post.mockReset();axios.delete.mockReset();axios.put.mockReset();
++    axios.get.mockImplementation(async(url)=>{
++      const p=new URL(url,"http://fixture.invalid").pathname;
++      if(!registered("GET",url)){const e=new Error("Route not registered");e.response={status:404};throw e;}
++      if(mode==="http-outage"){const e=new Error("Synthetic outage");e.response={status:503};throw e;}
++      return {data:mode==="soft-fail"?{ok:false,reason:"Synthetic unavailable"}:positive[p.slice(4)]??{}};
++    });
++    axios.post.mockRejectedValue(new Error("All writes blocked in audit"));
++    axios.delete.mockRejectedValue(new Error("All writes blocked in audit"));
++    axios.put.mockRejectedValue(new Error("All writes blocked in audit"));
++    const container=document.createElement("div");document.body.append(container);
++    const root=createRoot(container);
++    let exception=null;
++    let clicked=[];
++    let missing=[];
++    const {default:Component}=await page.load();
++    try{
++      await act(async()=>{root.render(<Component/>);await flush()});
++      if(mode==="populated-fixtures"){
++        for(const rawName of tabs[page.path]||[]){
++          const name=rawName==="LIVE TICKETS"?"OPEN PAPER TICKETS":rawName;
++          const buttons=[...container.querySelectorAll("button")].filter(b=>b.textContent.trim()===name);
++          if(buttons.length!==1){missing.push({name,count:buttons.length});continue;}
++          await act(async()=>{buttons[0].click();await flush()});clicked.push(name);
++        }
++      }
++    }catch(e){exception=String(e)}
++    const requests=axios.get.mock.calls.map(([url,config])=>({url,path:registered("GET",url),params:config?.params||null}));
++    report.push({width,mode,page:page.path,label:page.label,rendered:container.querySelectorAll(".terminal-page-body").length===1,exception,clicked,missing,
++      requests,mutations:[...axios.post.mock.calls,...axios.delete.mock.calls,...axios.put.mock.calls].map(c=>c[0]),
++      text:container.textContent.slice(0,35000)});
++    await act(async()=>{root.unmount();await flush()});
++    container.remove();
++    expect(exception).toBeNull();
++    expect(report.at(-1).rendered).toBe(true);
++    expect(report.at(-1).mutations).toEqual([]);
++    expect(requests.filter(r=>!r.path)).toEqual([]);
++    expect(missing).toEqual([]);
++    if(mode==="soft-fail" && page.path==="/") expect(report.at(-1).text).toContain("DISPLAY SOURCES 0/13 LOADED / 13 FAILED");
++  },20000);
++}
++
++test("Command Center launch rejects a soft-failed scan instead of recording COMPLETE",async()=>{
++  mockPath="/";axios.defaults.headers.common.Authorization="fixture-command";
++  displayResource("/reset-command").dispose();
++  axios.get.mockResolvedValue({data:{}});
++  axios.post.mockResolvedValue({data:{ok:false,reason:"scan unavailable",results:[]}});
++  jest.spyOn(window,"confirm").mockReturnValue(true);
++  const el=document.createElement("div");document.body.append(el);const root=createRoot(el);
++  const {default:CommandCenter}=await pages[0].load();
++  await act(async()=>{root.render(<CommandCenter/>);await flush()});
++  const launch=Array.from(el.querySelectorAll("button")).find(b=>b.textContent.includes("LAUNCH"));
++  expect(launch).toBeDefined();
++  await act(async()=>{launch.click();await flush()});
++  const scan=el.querySelector('[data-testid="command-main"]');
++  expect(scan).toBeDefined();
++  await act(async()=>{scan.click();await flush()});
++  const {toast}=require("sonner");
++  expect(toast.mock.calls.some(([s])=>String(s).includes("FULL SIGNAL SCAN FAILED"))).toBe(true);
++  await act(async()=>{root.unmount();await flush()});el.remove();jest.restoreAllMocks();
++});
+--- /dev/null
++++ b/frontend/src/components/FrontendTransportAudit.test.jsx
+@@ -0,0 +1,69 @@
++import React,{act,useEffect} from "react";
++import {createRoot} from "react-dom/client";
++import axios from "axios";
++import StartupGate,{backendStatusConfirmed} from "./StartupGate";
++import {resolveBackendBase} from "../config";
++import {guardedPost} from "./guardedPost";
++import {displayResource} from "../hooks/useDisplayResource";
++jest.mock("axios",()=>({
++ get:jest.fn(),post:jest.fn(),defaults:{headers:{common:{}}},
++ interceptors:{request:{use:jest.fn(()=>1),eject:jest.fn()},response:{use:jest.fn(()=>1),eject:jest.fn()}}
++}));
++const savedKey="case_capital_terminal_session_v1";
++let serial=0;
++beforeEach(()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;axios.get.mockReset();axios.post.mockReset();sessionStorage.clear();
++ delete axios.defaults.headers.common.Authorization;displayResource("/audit-clean-"+serial++).dispose();
++ jest.spyOn(window,"confirm").mockReturnValue(true);
++});
++afterEach(()=>{jest.restoreAllMocks();sessionStorage.clear()});
++test("same-origin web build respects nginx route instead of hardcoded remote HTTP",()=>{
++ expect(resolveBackendBase("",false)).toBe("");
++ expect(resolveBackendBase(undefined,false)).toBe("");
++ expect(resolveBackendBase("https://explicit.example/",false)).toBe("https://explicit.example");
++ expect(resolveBackendBase("http://127.0.0.1:8001/",true)).toBe("http://127.0.0.1:8001");
++});
++test("HTML SPA fallback and malformed HTTP 200 are not backend health receipts",()=>{
++ expect(backendStatusConfirmed({bot:{online:true,db_available:false}})).toBe(true);
++ for(const payload of ["<html>terminal</html>",{},null,{bot:{online:false}},{bot:{online:"true"}}])
++  expect(backendStatusConfirmed(payload)).toBe(false);
++});
++test("restored operator session configures authorization before any child request",async()=>{
++ sessionStorage.setItem(savedKey,JSON.stringify({mode:"operator",token:"fixture-only"}));
++ axios.get.mockImplementation(async url=>({data:url.endsWith("/status")?{bot:{online:true}}:url.endsWith("/auth/config")?{operator_login_enabled:true}:{ok:true,checklist:[]}}));
++ let seen=[];
++ function Child(){useEffect(()=>{seen.push(axios.defaults.headers.common.Authorization)},[]);return <div>Child ready</div>}
++ const el=document.createElement("div");document.body.append(el);const root=createRoot(el);
++ await act(async()=>{root.render(<StartupGate><Child/></StartupGate>);await Promise.resolve()});
++ await act(async()=>{await new Promise(resolve=>setTimeout(resolve,1300))});
++ expect(seen.length).toBeGreaterThan(0);expect(seen.every(x=>x==="Bearer fixture-only")).toBe(true);
++ await act(async()=>root.unmount());el.remove();
++});
++test.each([{ok:false,reason:"provider unavailable"},{ok:false},{ok:false,reason:"DB offline",positions:[]}])("soft failure retains last successful value and timestamp: %p",async payload=>{
++ const r=displayResource("/audit-soft-"+serial++);
++ axios.get.mockResolvedValueOnce({data:{count:7}}).mockResolvedValueOnce({data:payload});
++ await r.refresh();const time=r.getSnapshot().updatedAt;await r.refresh(true);
++ expect(r.getSnapshot().data).toEqual({count:7});
++ expect(r.getSnapshot().updatedAt).toBe(time);
++ expect(r.getSnapshot().error).toBeInstanceOf(Error);r.dispose();
++});
++test("diagnostic report with failed checks remains inspectable but not a fresh success",async()=>{
++ const r=displayResource("/audit-diagnostic-"+serial++);
++ axios.get.mockResolvedValue({data:{ok:false,checklist:[{key:"db",ok:false}]}});
++ await r.refresh();
++ expect(r.getSnapshot().data.checklist[0].ok).toBe(false);
++ expect(r.getSnapshot().updatedAt).toBeNull();
++ expect(r.getSnapshot().error).toBeInstanceOf(Error);r.dispose();
++});
++test.each(["halt","resume"])("shell control requires matching state receipt: %s",async action=>{
++ axios.post.mockResolvedValueOnce({data:{ok:true,status:{trading_enabled:action==="halt"}}});
++ await expect(guardedPost("/api/admin/"+action,null)).rejects.toThrow(/Not confirmed/);
++ axios.post.mockResolvedValueOnce({data:{ok:true,status:{trading_enabled:action==="resume"}}});
++ await expect(guardedPost("/api/admin/"+action,null)).resolves.toBeDefined();
++});
++test("backend refresh requires timestamped receipt even with ok true",async()=>{
++ axios.post.mockResolvedValueOnce({data:{ok:true}});
++ await expect(guardedPost("/api/admin/backend_refresh")).rejects.toThrow(/Not confirmed/);
++ axios.post.mockResolvedValueOnce({data:{ok:true,refreshed_at:"2026-12-25T12:00:00Z",status:{bot:{online:true}}}});
++ await expect(guardedPost("/api/admin/backend_refresh")).resolves.toBeDefined();
++});
+--- a/frontend/src/components/LearningPage.jsx
++++ b/frontend/src/components/LearningPage.jsx
+@@ -1,5 +1,6 @@
+ import { useMemo, useState } from "react";
+ import axios from "axios";
++import { guardedPost } from "./guardedPost";
+ import { API } from "../config";
+ import { toast } from "sonner";
+ import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, ReferenceLine, CartesianGrid, Legend } from "recharts";
+@@ -35,18 +36,21 @@
+     toast("LEARNING CYCLE INITIATED");
+     try {
+       const { data } = await axios.post(`${API}/learning/run`);
+-      if (data.skipped) toast(`SKIPPED — ${data.reason}`);
+-      else toast("SHADOW ANALYSIS COMPLETE - PROPOSALS ONLY; ACTIVE WEIGHTS UNCHANGED");
++      if (data?.skipped === true) toast(`SKIPPED — ${data.reason}`);
++      else if (data?.mode === "SHADOW" && data?.applied === false && Number.isFinite(data.trades))
++        toast("SHADOW ANALYSIS COMPLETE - PROPOSALS ONLY; ACTIVE WEIGHTS UNCHANGED");
++      else throw new Error("Learning receipt incomplete");
+       refresh();
+     } catch { toast("LEARNING FAILED"); }
+     setRunning(false);
+   };
+ 
+   const reset = async () => {
+-    if (!window.confirm("Reset all weights to defaults?")) return;
+-    await axios.post(`${API}/learning/reset`);
+-    toast("WEIGHTS RESET");
+-    refresh();
++    try {
++      await guardedPost(`${API}/learning/reset`);
++      toast("WEIGHTS RESET");
++      refresh();
++    } catch (error) { toast(`RESET NOT CONFIRMED: ${error.message}`); }
+   };
+ 
+   const lastRun = status?.last_run;
+--- a/frontend/src/components/LotteryPage.jsx
++++ b/frontend/src/components/LotteryPage.jsx
+@@ -2,6 +2,7 @@
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import DisplayFreshness from "./DisplayFreshness";
+ import axios from "axios";
++import { guardedPost } from "./guardedPost";
+ import { API } from "../config";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ 
+@@ -57,7 +58,7 @@
+   const runScan = async () => {
+     setScanning(true);
+     try {
+-      const { data } = await axios.post(`${API}/lottery/scan`);
++      const { data } = await guardedPost(`${API}/lottery/scan`);
+       showToast("ok", `Lottery League scan complete - ${metric(data.count)} candidates`);
+       await load();
+       setTab("candidates");
+--- a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
++++ b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+@@ -114,6 +114,7 @@
+ });
+ 
+ test("manual paper execution retains endpoint and candidate payload", async () => {
++  const confirmation = jest.spyOn(window,"confirm").mockReturnValue(true);
+   axios.post.mockResolvedValue({ data: { ok: true, order: { id: "paper-1" } } });
+   await mount();
+   expect(axios.post).not.toHaveBeenCalled();
+@@ -122,6 +123,7 @@
+   await click("TAIL HUNTER");
+   await click("FIRE TAIL PAPER ORDER");
+   expect(axios.post.mock.calls[1]).toEqual(["/api/options_desk/tail/execute", { candidate_id: "tail-1" }]);
++  confirmation.mockRestore();
+ });
+ 
+ test("all active mount reads abort on unmount without mutation", async () => {
+@@ -142,3 +144,29 @@
+   expect(container.textContent).not.toContain("GRIND EV0.0%");
+   expect(container.textContent).toContain("SPREAD COST-");
+ });
++
++test("HTTP-200 without order receipt is not displayed as submitted", async () => {
++  const confirmation=jest.spyOn(window,"confirm").mockReturnValue(true);
++  axios.post.mockResolvedValue({data:{ok:true}});
++  await mount();await click("MANUAL FIRE PAPER ORDER");
++  expect(container.textContent).toContain("NOT CONFIRMED");
++  expect(container.textContent).not.toContain("ORDER SUBMITTED");
++  confirmation.mockRestore();
++});
++test("account read failure after success disables manual option and tail fire without deleting discovery",async()=>{
++  await mount();
++  expect([...container.querySelectorAll("button")].find(b=>b.textContent.trim()==="MANUAL FIRE PAPER ORDER").disabled).toBe(false);
++  axios.get.mockImplementation(url=>url.includes("/account")?Promise.reject(new Error("offline")):Promise.resolve({data:fixture(url)}));
++  await advance(30000);
++  expect(container.textContent).toContain("AAPL");
++  expect([...container.querySelectorAll("button")].find(b=>b.textContent.trim()==="MANUAL FIRE PAPER ORDER").disabled).toBe(true);
++  await click("TAIL HUNTER");
++  expect([...container.querySelectorAll("button")].find(b=>b.textContent.trim()==="FIRE TAIL PAPER ORDER").disabled).toBe(true);
++  expect(axios.post).not.toHaveBeenCalled();
++});
++test("cancelled manual order sends no request",async()=>{
++  const confirmation=jest.spyOn(window,"confirm").mockReturnValue(false);
++  await mount();await click("MANUAL FIRE PAPER ORDER");
++  expect(axios.post).not.toHaveBeenCalled();
++  confirmation.mockRestore();
++});
+--- a/frontend/src/components/OptionsDeskPage.jsx
++++ b/frontend/src/components/OptionsDeskPage.jsx
+@@ -1,5 +1,6 @@
+ import { useCallback, useEffect, useMemo, useState } from "react";
+ import axios from "axios";
++import { guardedPost } from "./guardedPost";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import useDisplayBatch from "../hooks/useDisplayBatch";
+ import DisplayFreshness from "./DisplayFreshness";
+@@ -58,7 +59,12 @@
+   const rows = useMemo(() => deskRowsOnly(candidates?.candidates), [candidates]);
+   const deskRows = useMemo(() => rows.filter(r => r.route !== "EQUITY"), [rows]);
+   const readyRows = useMemo(() => deskRows.filter(r => r.manual_fire_ready), [deskRows]);
+-  const selectedTicket = deskRows.find(row => selected && row.candidate_id === selected.candidate_id) || readyRows[0] || deskRows[0];
++  const selectedTicket = selected
++    ? deskRows.find(row => row.candidate_id === selected.candidate_id)
++    : readyRows[0] || deskRows[0];
++  const accountEvidenceReady = account?.ok === true && !display.states["/options_desk/account"]?.error;
++  const deskExecutionReady = accountEvidenceReady && !display.states["/options_desk/candidates"]?.error;
++  const tailExecutionReady = accountEvidenceReady && !display.states["/options_desk/tail"]?.error;
+   const acct = account?.account || {};
+   const deskSummary = {
+     total: deskRows.length,
+@@ -111,7 +117,7 @@
+     setBusy(true);
+     setMessage("");
+     try {
+-      const r = await axios.post(`${API}/options_desk/candidates/refresh`);
++      const r = await guardedPost(`${API}/options_desk/candidates/refresh`);
+       setCandidates(r.data);
+       setSelected((deskRowsOnly(r.data?.candidates).filter(row => row.route !== "EQUITY"))[0] || null);
+       setMessage("OPTIONS CANDIDATES REFRESHED");
+@@ -123,13 +129,15 @@
+   };
+ 
+   const execute = async () => {
+-    if (!selectedTicket) return;
++    if (!selectedTicket?.manual_fire_ready || !deskExecutionReady) return;
+     setBusy(true);
+     setMessage("");
+     try {
+-      const r = await axios.post(`${API}/options_desk/execute`, { candidate_id: selectedTicket.candidate_id });
+-      setMessage(r.data.ok ? `ORDER SENT ${r.data.order?.symbol || selectedTicket.ticker}` : `BLOCKED: ${r.data.reason}`);
++      const r = await guardedPost(`${API}/options_desk/execute`, { candidate_id: selectedTicket.candidate_id });
++      setMessage(`ORDER SUBMITTED ${r.data.order?.symbol || selectedTicket.ticker} · fill not confirmed`);
+       await load();
++    } catch (error) {
++      setMessage(`NOT CONFIRMED: ${error?.response?.data?.detail || error.message || "unknown outcome"}`);
+     } finally {
+       setBusy(false);
+     }
+@@ -139,10 +147,12 @@
+     setBusy(true);
+     setMessage("");
+     try {
+-      const r = await axios.post(`${API}/options_desk/risk/check`);
++      const r = await guardedPost(`${API}/options_desk/risk/check`);
+       setRisk(r.data);
+-      setMessage(`RISK CHECK: ${r.data.positions_checked || 0} POSITIONS / ${r.data.closed?.length || 0} CLOSED`);
++      setMessage(`RISK CHECK: ${r.data.positions_checked || 0} POSITIONS / ${r.data.closed?.length || 0} CLOSE REQUESTS`);
+       await load();
++    } catch (error) {
++      setMessage(`NOT CONFIRMED: ${error?.response?.data?.detail || error.message || "unknown outcome"}`);
+     } finally {
+       setBusy(false);
+     }
+@@ -152,10 +162,12 @@
+     setBusy(true);
+     setMessage("");
+     try {
+-      const r = await axios.post(`${API}/options_desk/sync`);
++      const r = await guardedPost(`${API}/options_desk/sync`);
+       setRisk(r.data.risk);
+       setMessage(`SYNC: ${r.data.fill?.upserted || 0} FILLS / ${r.data.risk?.positions_checked || 0} RISK CHECKS`);
+       await load();
++    } catch (error) {
++      setMessage(`NOT CONFIRMED: ${error?.response?.data?.detail || error.message || "unknown outcome"}`);
+     } finally {
+       setBusy(false);
+     }
+@@ -165,23 +177,27 @@
+     setBusy(true);
+     setMessage("");
+     try {
+-      const r = await axios.post(`${API}/options_desk/tail/refresh`);
++      const r = await guardedPost(`${API}/options_desk/tail/refresh`);
+       setTail(r.data);
+       setSelectedTail(deskRowsOnly(r.data?.candidates)[0] || null);
+-      setMessage(`TAIL HUNTER REFRESHED: ${r.data.summary?.ready || 0} READY`);
++      setMessage(`TAIL HUNTER REFRESHED: ${r.data.summary?.ready ?? "—"} READY`);
++    } catch (error) {
++      setMessage(`NOT CONFIRMED: ${error.message}`);
+     } finally {
+       setBusy(false);
+     }
+   };
+ 
+   const executeTail = async candidate => {
+-    if (!candidate) return;
++    if (!candidate?.manual_fire_ready || !tailExecutionReady) return;
+     setBusy(true);
+     setMessage("");
+     try {
+-      const r = await axios.post(`${API}/options_desk/tail/execute`, { candidate_id: candidate.candidate_id });
+-      setMessage(r.data.ok ? `TAIL ORDER SENT ${r.data.order?.symbol || candidate.ticker}` : `TAIL BLOCKED: ${r.data.reason}`);
++      const r = await guardedPost(`${API}/options_desk/tail/execute`, { candidate_id: candidate.candidate_id });
++      setMessage(`TAIL ORDER SUBMITTED ${r.data.order?.symbol || candidate.ticker} · fill not confirmed`);
+       await load();
++    } catch (error) {
++      setMessage(`NOT CONFIRMED: ${error?.response?.data?.detail || error.message || "unknown outcome"}`);
+     } finally {
+       setBusy(false);
+     }
+@@ -252,7 +268,7 @@
+           setBusy(true);
+           setMessage("");
+           try {
+-            const r = await axios.post(`${API}/options_desk/leaps/refresh`);
++            const r = await guardedPost(`${API}/options_desk/leaps/refresh`);
+             setLeaps(r.data);
+             setMessage("LEAPS SLEEVE REFRESHED");
+           } catch (e) {
+@@ -265,7 +281,8 @@
+         <TailHunterPanel
+           data={tail}
+           busy={busy}
+-          selected={tailRows.find(row => selectedTail && row.candidate_id === selectedTail.candidate_id) || tailReady[0] || tailRows[0]}
++          selected={selectedTail ? tailRows.find(row => row.candidate_id === selectedTail.candidate_id) : tailReady[0] || tailRows[0]}
++          executionReady={tailExecutionReady}
+           onSelect={setSelectedTail}
+           onRefresh={refreshTail}
+           onExecute={executeTail}
+@@ -282,7 +299,7 @@
+           <ExpectancyPanel data={expectancy} />
+         </Card>
+         <Card title="MANUAL EXECUTION TICKET" accentColor="#fbbf24">
+-          <ExecutionTicket ticket={selectedTicket} account={account} busy={busy} onExecute={execute} lseContext={lseContext} />
++          <ExecutionTicket ticket={selectedTicket} account={deskExecutionReady ? account : null} busy={busy} onExecute={execute} lseContext={lseContext} />
+         </Card>
+       </div>
+ 
+@@ -410,12 +427,12 @@
+   );
+ }
+ 
+-function TailHunterPanel({ data, busy, selected, onSelect, onRefresh, onExecute }) {
++function TailHunterPanel({ data, busy, selected, executionReady, onSelect, onRefresh, onExecute }) {
+   const candidates = deskRowsOnly(data?.candidates);
+   const ready = candidates.filter(c => c.manual_fire_ready);
+   const status = data?.status || {};
+   const policy = data?.policy || {};
+-  const active = selected || ready[0] || candidates[0];
++  const active = selected;
+   return (
+     <div>
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 18, flexWrap: "wrap" }}>
+@@ -470,7 +487,7 @@
+               </div>
+               <button
+                 onClick={() => onExecute(active)}
+-                disabled={busy || !active.manual_fire_ready}
++                disabled={busy || !active.manual_fire_ready || !executionReady}
+                 style={{ ...buttonStyle("#4ade80"), width: "100%", marginTop: 14, opacity: active.manual_fire_ready ? 1 : 0.45 }}
+               >
+                 FIRE TAIL PAPER ORDER
+--- a/frontend/src/components/PerformanceDisplay.test.jsx
++++ b/frontend/src/components/PerformanceDisplay.test.jsx
+@@ -146,7 +146,7 @@
+   await click('[data-testid="seed-backtest-btn"]');
+   expect(axios.post).toHaveBeenNthCalledWith(1, "/api/backtest/seed");
+   expect(axios.get).toHaveBeenCalledTimes(18);
+-  axios.post.mockResolvedValueOnce({ data: { first_seen_updated: 2, failures: 0, source: "massive" } });
++  axios.post.mockResolvedValueOnce({ data: { ok: true, tickers_refreshed: 2, tickers_missing: 0, tickers_requested: 2, source: "massive" } });
+   await click('[data-testid="refresh-prices-btn"]');
+   expect(axios.post).toHaveBeenNthCalledWith(2, "/api/admin/refresh_prices", null, { timeout: 120000 });
+   expect(axios.get).toHaveBeenCalledTimes(27);
+@@ -172,3 +172,18 @@
+     expect(axios.post).not.toHaveBeenCalled();
+   }
+ );
++
++test("current price refresh uses backend's actual ticker counts and does not claim entry price edits",async()=>{
++ await renderPage();
++ axios.post.mockResolvedValueOnce({data:{ok:true,tickers_requested:8,tickers_refreshed:6,tickers_missing:2,source:"public"}});
++ const {toast}=require("sonner");toast.mockClear();
++ await click('[data-testid="refresh-prices-btn"]');
++ expect(toast.mock.calls.some(([s])=>s.includes("6 REFRESHED")&&s.includes("2 MISSING")&&s.includes("ENTRY PRICES UNCHANGED"))).toBe(true);
++});
++test("no tracked prices is a valid empty result, not undefined entries",async()=>{
++ await renderPage();
++ axios.post.mockResolvedValueOnce({data:{ok:true,refreshed:0,source:"public"}});
++ const {toast}=require("sonner");toast.mockClear();
++ await click('[data-testid="refresh-prices-btn"]');
++ expect(toast.mock.calls.some(([s])=>s==="NO TRACKED PRICES TO REFRESH")).toBe(true);
++});
+--- a/frontend/src/components/PerformancePage.jsx
++++ b/frontend/src/components/PerformancePage.jsx
+@@ -79,7 +79,8 @@
+     toast("SEEDING SYNTHETIC BACKTEST...");
+     try {
+       const { data } = await axios.post(`${API}/backtest/seed`);
+-      toast(`SEEDED ${data.written || 0} ROWS · ${data.skipped || 0} SKIPPED`);
++      if (data?.ok === false || !Number.isFinite(data?.written)) throw new Error("Seed receipt unavailable");
++      toast(`SEEDED ${data.written} ROWS · ${data.skipped ?? "—"} SKIPPED`);
+       refresh();
+     } catch { toast("BACKTEST SEED FAILED"); }
+     setSeeding(false);
+@@ -87,10 +88,16 @@
+ 
+   const refreshPrices = async () => {
+     setRefreshingPrices(true);
+-    toast("REFRESHING ENTRY PRICES VIA MASSIVE...");
++    toast("REFRESHING CURRENT PRICES...");
+     try {
+       const { data } = await axios.post(`${API}/admin/refresh_prices`, null, { timeout: 120000 });
+-      toast(`UPDATED ${data.first_seen_updated} ENTRIES · ${data.failures} FAILED · SRC=${data.source.toUpperCase()}`);
++      const count = data?.tickers_refreshed;
++      const missing = data?.tickers_missing;
++      if (data?.ok !== true || typeof data.source !== "string" ||
++          !(Number.isFinite(count) && Number.isFinite(missing) || data.refreshed === 0))
++        throw new Error("Current-price refresh receipt unavailable");
++      toast(data.refreshed === 0 ? "NO TRACKED PRICES TO REFRESH" :
++        `CURRENT PRICES: ${count} REFRESHED · ${missing} MISSING · SRC=${data.source.toUpperCase()} · ENTRY PRICES UNCHANGED`);
+       refresh();
+     } catch { toast("REFRESH FAILED"); }
+     setRefreshingPrices(false);
+--- a/frontend/src/components/PharmaPage.jsx
++++ b/frontend/src/components/PharmaPage.jsx
+@@ -147,9 +147,12 @@
+         axios.post(`${API}/pharma/scan`),
+         axios.post(`${API}/pharma/shocks/scan`),
+       ]);
++      if (calendar.data?.ok === false || shock.data?.ok === false ||
++          !Array.isArray(calendar.data?.results) || !Number.isFinite(shock.data?.hot_count))
++        throw new Error("Pharma scan or catalyst sweep receipt incomplete");
+       toast(
+-        `PHARMA SCAN - ${calendar.data.results?.length || 0} PDUFA - `
+-        + `${shock.data.hot_count || 0} HOT SHOCKS`
++        `PHARMA SCAN - ${calendar.data.results.length} PDUFA - `
++        + `${shock.data.hot_count} HOT SHOCKS`
+       );
+       reload(true);
+       loadCalendar(calendarYear, calendarMonth, true);
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -1659,22 +1659,8 @@
+ }
+ 
+ function SystemHealthView({ health, refresh }) {
+-  const [probe, setProbe] = useState(null);
+   const [syncResult, setSyncResult] = useState(null);
+   const [probeBusy, setProbeBusy] = useState(false);
+-  const [probeTicker, setProbeTicker] = useState("AAPL");
+-  const runProbe = async (placeOrder = false) => {
+-    setProbeBusy(true);
+-    try {
+-      const r = await axios.post(`${API}/trade_floor/execution_probe`, null, {
+-        params: { ticker: probeTicker, notional: 1, place_order: placeOrder },
+-      });
+-      setProbe(r.data);
+-      refresh();
+-    } finally {
+-      setProbeBusy(false);
+-    }
+-  };
+   const syncFills = async () => {
+     setProbeBusy(true);
+     try {
+@@ -1715,26 +1701,7 @@
+           <PlanRow k="SECRET" v={health.alpaca?.secret_state || "--"} />
+           <PlanRow k="HTTP" v={health.alpaca?.status_code || "--"} />
+           <PlanRow k="REASON" v={health.alpaca?.reason || "--"} color={health.alpaca?.ok ? "#4ade80" : "#f87171"} />
+-          <div style={{ display: "grid", gridTemplateColumns: "1fr auto auto", gap: 8, marginTop: 12 }}>
+-            <input value={probeTicker} onChange={e => setProbeTicker(e.target.value.toUpperCase())}
+-              style={{
+-                background: "#050509", border: `0.5px solid ${dim}`,
+-                color: labelLight, padding: "8px 10px", fontSize: 11,
+-                fontFamily: "JetBrains Mono", letterSpacing: "0.06em",
+-              }} />
+-            <button onClick={() => runProbe(false)} disabled={probeBusy} style={{
+-              background: "transparent", border: `0.5px solid ${accent2}`,
+-              color: probeBusy ? muted : accent2, fontSize: 10, padding: "8px 10px",
+-              cursor: probeBusy ? "default" : "pointer", letterSpacing: "0.12em",
+-              fontFamily: "JetBrains Mono", fontWeight: 700,
+-            }}>DRY PROBE</button>
+-            <button onClick={() => runProbe(true)} disabled={probeBusy} style={{
+-              background: "transparent", border: `0.5px solid ${accent}`,
+-              color: probeBusy ? muted : accent, fontSize: 10, padding: "8px 10px",
+-              cursor: probeBusy ? "default" : "pointer", letterSpacing: "0.12em",
+-              fontFamily: "JetBrains Mono", fontWeight: 700,
+-            }}>$1 PAPER TEST</button>
+-          </div>
++          <div role="status" style={{ color: muted, marginTop: 12 }}>Legacy Alpaca equity test orders are retired. Current equity execution is managed through Public.</div>
+           <button onClick={syncFills} disabled={probeBusy} style={{
+             width: "100%", marginTop: 8,
+             background: "transparent", border: `0.5px solid ${dim}`,
+@@ -1742,15 +1709,6 @@
+             cursor: probeBusy ? "default" : "pointer", letterSpacing: "0.12em",
+             fontFamily: "JetBrains Mono", fontWeight: 700,
+           }}>SYNC FILLS / CLOSES</button>
+-          {probe && (
+-            <div style={{ marginTop: 12, borderTop: hairline, paddingTop: 10 }}>
+-              <PlanRow k="PROBE" v={probe.ok ? "OK" : "FAILED"} color={probe.ok ? "#4ade80" : "#f87171"} />
+-              <PlanRow k="ACCOUNT" v={probe.account_ok ? "OK" : "NO"} color={probe.account_ok ? "#4ade80" : "#f87171"} />
+-              <PlanRow k="QUOTE" v={probe.quote_ok ? `$${Number(probe.ask || 0).toFixed(2)}` : "NO"} color={probe.quote_ok ? "#4ade80" : "#f87171"} />
+-              <PlanRow k="ORDER" v={probe.order_ok ? (probe.order?.status || "SUBMITTED") : "NOT SENT"} color={probe.order_ok ? "#4ade80" : muted} />
+-              <PlanRow k="DETAIL" v={probe.reason || "--"} color={probe.ok ? "#4ade80" : "#f87171"} />
+-            </div>
+-          )}
+           {syncResult && (
+             <div style={{ marginTop: 12, borderTop: hairline, paddingTop: 10 }}>
+               <PlanRow k="SYNC UPDATED" v={syncResult.updated ?? 0} color={accent2} />
+--- a/frontend/src/components/QualityPage.jsx
++++ b/frontend/src/components/QualityPage.jsx
+@@ -1,5 +1,6 @@
+ import { isValidElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
+ import axios from "axios";
++import { guardedPost } from "./guardedPost";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
+ import { CalendarClock, RefreshCw, ShieldCheck, ShieldAlert, Zap, Wrench } from "lucide-react";
+@@ -17,6 +18,7 @@
+ const records = value => Array.isArray(value) ? value.filter(isRecord) : [];
+ const texts = value => Array.isArray(value) ? value.filter(item => typeof item === "string") : [];
+ const text = value => typeof value === "string" || (typeof value === "number" && Number.isFinite(value)) || isValidElement(value) ? value : "--";
++const recordQualityReport = value => isRecord(value) && Array.isArray(value.checks);
+ const columns = width => `repeat(auto-fit, minmax(min(${width}px, 100%), 1fr))`;
+ const numeric = value => value == null || typeof value === "boolean" || String(value).trim() === "" ? null : Number.isFinite(Number(value)) ? Number(value) : null;
+ 
+@@ -66,9 +68,14 @@
+       // This GET can repull execution evidence and record QC events. Keep its
+       // original cadence; do not place it in the shared display cache.
+       const response = await axios.get(`${API}/data_quality/overview`, { timeout: 14000, signal: controller.signal });
+-      if (mounted.current && !controller.signal.aborted) { setData(response.data); setDisplayError(""); }
++      if (mounted.current && !controller.signal.aborted) {
++        if (!recordQualityReport(response.data)) throw new Error("Unrecognized QC report");
++        setData(response.data); setDisplayError("");
++      }
+     } catch (error) {
+-      if (mounted.current && !controller.signal.aborted) setDisplayError("QC overview could not refresh. Last loaded values may be outdated.");
++      if (mounted.current && !controller.signal.aborted) setDisplayError(error.message === "Unrecognized QC report"
++        ? "QC overview returned unavailable or malformed lists. Last loaded values may be outdated."
++        : "QC overview could not refresh. Last loaded values may be outdated.");
+     } finally {
+       if (pending.current === controller) pending.current = null;
+       if (mounted.current && !controller.signal.aborted) setLoading(false);
+@@ -91,6 +98,7 @@
+     setRepulling(true);
+     try {
+       const { data: fresh } = await axios.post(`${API}/data_quality/refresh`);
++      if (!recordQualityReport(fresh)) throw new Error("QC report missing");
+       setData(fresh);
+       const [schedulerRows, eventRows] = await Promise.all([
+         axios.get(`${API}/scheduler/overview`, { timeout: 8000 }).then(r => r.data).catch(() => null),
+@@ -98,6 +106,8 @@
+       ]);
+       setScheduler(schedulerRows);
+       setEvents(eventRows.events || []);
++    } catch (error) {
++      setDisplayError(`Action not confirmed: ${error.message || "unknown outcome"}`);
+     } finally {
+       setRepulling(false);
+     }
+@@ -107,14 +117,17 @@
+     if (remediating) return;
+     setRemediating(true);
+     try {
+-      const { data: result } = await axios.post(`${API}/data_quality/remediate`, null, { params: { limit: 18 } });
+-      setData(result.overview || result);
++      const { data: result } = await guardedPost(`${API}/data_quality/remediate`, null, { params: { limit: 18 } });
++      if (!recordQualityReport(result.overview)) throw new Error("Remediation report missing");
++      setData(result.overview);
+       const [schedulerRows, eventRows] = await Promise.all([
+         axios.get(`${API}/scheduler/overview`, { timeout: 8000 }).then(r => r.data).catch(() => null),
+         axios.get(`${API}/data_quality/events`, { params: { limit: 25 }, timeout: 8000 }).then(r => r.data).catch(() => ({ events: [] })),
+       ]);
+       setScheduler(schedulerRows);
+       setEvents(eventRows.events || []);
++    } catch (error) {
++      setDisplayError(`Action not confirmed: ${error.message || "unknown outcome"}`);
+     } finally {
+       setRemediating(false);
+     }
+@@ -124,9 +137,11 @@
+     if (watchdogRunning) return;
+     setWatchdogRunning(true);
+     try {
+-      await axios.post(`${API}/scheduler/watchdog`, null, { params: { auto_fix: true, max_repairs: 8, critical_only: false } });
++      await guardedPost(`${API}/scheduler/watchdog`, null, { params: { auto_fix: true, max_repairs: 8, critical_only: false } });
+       const { data: schedulerRows } = await axios.get(`${API}/scheduler/overview`, { timeout: 8000 });
+       setScheduler(schedulerRows);
++    } catch (error) {
++      setDisplayError(`Action not confirmed: ${error.message || "unknown outcome"}`);
+     } finally {
+       setWatchdogRunning(false);
+     }
+@@ -136,9 +151,11 @@
+     if (!key || repairing) return;
+     setRepairing(key);
+     try {
+-      await axios.post(`${API}/scheduler/repair/${encodeURIComponent(key)}`);
++      await guardedPost(`${API}/scheduler/repair/${encodeURIComponent(key)}`);
+       const { data: schedulerRows } = await axios.get(`${API}/scheduler/overview`, { timeout: 8000 });
+       setScheduler(schedulerRows);
++    } catch (error) {
++      setDisplayError(`Repair not confirmed: ${error.message || "unknown outcome"}`);
+     } finally {
+       setRepairing("");
+     }
+@@ -146,15 +163,20 @@
+ 
+   const checks = useMemo(() => records(data?.checks), [data]);
+   const critical = checks.filter(c => c.critical);
+-  const blockers = texts(data?.trading_gate?.blockers);
++  // API returns full blocker objects, not just string labels.
++  const validBlocker = item => typeof item === "string" || (isRecord(item) &&
++    (typeof item.key === "string" || typeof item.label === "string"));
++  const rawBlockers = data?.trading_gate?.blockers;
++  const blockers = Array.isArray(rawBlockers) ? rawBlockers.filter(validBlocker) : [];
++  const blockersKnown = Array.isArray(rawBlockers) && rawBlockers.length === blockers.length;
+   const fallback = checks.filter(c => c.status === "FALLBACK");
+   const warnings = checks.filter(c => c.status === "WARN" || texts(c.warnings).length);
+   const gateKnown = typeof data?.trading_gate?.decision === "string";
+-  const gateOk = gateKnown && data.trading_gate.decision !== "BLOCK";
++  const gateOk = gateKnown && data.trading_gate.decision === "ALLOW" && blockersKnown && blockers.length === 0;
+   const remediation = data?.remediation || {};
+   const attempts = records(remediation.attempts);
+   const malformed = [
+-    ["checks", data, data?.checks], ["blockers", data, data?.trading_gate?.blockers, item => typeof item === "string"],
++    ["checks", data, data?.checks], ["blockers", data, data?.trading_gate?.blockers, validBlocker],
+     ["remediation attempts", data?.remediation, remediation.attempts],
+     ["scheduler rows", scheduler, scheduler?.rows], ["scheduler jobs", scheduler, scheduler?.jobs],
+     ["events", eventDisplay.data, eventDisplay.data?.events],
+@@ -230,7 +252,7 @@
+               {gateOk ? <ShieldCheck size={28} color={accent2} /> : <ShieldAlert size={28} color="#ef4444" />}
+               <div>
+                 <div style={gateLabel}>TRADING GATE</div>
+-                <div style={{ ...gateValue, color: !gateKnown ? muted : gateOk ? accent2 : "#ef4444" }}>{text(data?.trading_gate?.decision)}</div>
++                <div data-testid="qc-gate-decision" style={{ ...gateValue, color: !gateKnown ? muted : gateOk ? accent2 : "#ef4444" }}>{text(data?.trading_gate?.decision)}</div>
+               </div>
+             </div>
+             <div style={gatePolicy}>{text(data?.trading_gate?.policy)}</div>
+@@ -242,7 +264,7 @@
+           <Metric label="EXECUTION SCORE" value={loading ? "--" : `${data?.execution_score ?? "--"}`} sub={data?.trading_gate?.decision || "GATE"} color={(data?.execution_score || 0) >= 100 ? "#4ade80" : "#fbbf24"} />
+           <Metric label="DATA QUALITY" value={loading ? "--" : `${data?.data_score ?? data?.score ?? "--"}`} sub="ALL SOURCES" color={accent} />
+           <Metric label="CRITICAL SCORE" value={loading ? "--" : `${data?.critical_score ?? "--"}`} sub={`${critical.length} CRITICAL`} color={accent2} />
+-          <Metric label="BLOCKERS" value={Array.isArray(data?.trading_gate?.blockers) ? blockers.length : "--"} sub="TRADING IMPACT" color={blockers.length ? "#ef4444" : muted} />
++          <Metric label="BLOCKERS" value={blockersKnown ? blockers.length : "--"} sub="TRADING IMPACT" color={blockers.length ? "#ef4444" : muted} />
+           <Metric label="WARNINGS" value={Array.isArray(data?.checks) ? warnings.length : "--"} sub="REVIEW" color={warnings.length ? "#fbbf24" : muted} />
+           <Metric label="FALLBACKS" value={Array.isArray(data?.checks) ? fallback.length : "--"} sub="DISPLAY-ONLY RISK" color={fallback.length ? "#f59e0b" : muted} />
+         </section>
+@@ -377,7 +399,7 @@
+ 
+ function Metric({ label, value, sub, color }) {
+   return (
+-    <div style={metric}>
++    <div style={metric} data-testid={`qc-metric-${label}`}>
+       <div style={metricLabel}>{label}</div>
+       <div style={{ ...metricValue, color }}>{text(value)}</div>
+       <div style={metricSub}>{text(sub)}</div>
+--- a/frontend/src/components/ResearchTabsDisplayAudit.test.jsx
++++ b/frontend/src/components/ResearchTabsDisplayAudit.test.jsx
+@@ -188,3 +188,12 @@
+   expect(container.textContent).toContain("ROW79"); expect(container.textContent).not.toContain("ROW80");
+   await click("Next"); expect(container.textContent).toContain("ROW80"); expect(container.textContent).not.toContain("ROW79");
+ });
++
++test("QC displays the real scope blocker object count and does not paint scoped block green",async()=>{
++ fixtures["/data_quality/overview"]={ok:false,checks:[{key:"options_risk",status:"STALE",critical:true,blocks_trading:true}],
++  trading_gate:{decision:"SCOPED_BLOCK",blockers:[{key:"options_risk",label:"Options risk"}],scoped_blockers:{options:[{key:"options_risk"}]}},remediation:{attempts:[]}};
++ await render(QualityPage);
++ expect(container.querySelector('[data-testid="qc-gate-decision"]').textContent).toBe("SCOPED_BLOCK");
++ expect(container.querySelector('[data-testid="qc-gate-decision"]').style.color).toBe("rgb(239, 68, 68)");
++ expect(container.querySelector('[data-testid="qc-metric-BLOCKERS"]').textContent).toContain("BLOCKERS1");
++});
+--- a/frontend/src/components/SettingsPage.jsx
++++ b/frontend/src/components/SettingsPage.jsx
+@@ -1,5 +1,6 @@
+ import { useEffect, useState } from "react";
+ import axios from "axios";
++import { guardedPost } from "./guardedPost";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import { API, BACKEND_BASE_URL } from "../config";
+ import { toast } from "sonner";
+@@ -21,6 +22,8 @@
+ }
+ 
+ export default function SettingsPage() {
++  const canBootLocal = Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__) &&
++    /^https?:\/\/(127\.0\.0\.1|localhost):8001$/.test(BACKEND_BASE_URL);
+   const [status, setStatus] = useState(null);
+   const [criteria, setCriteria] = useState(null);
+   const [admin, setAdmin] = useState(null);
+@@ -69,7 +72,7 @@
+     setBackendRefreshing(true);
+     toast("BACKEND LINK REFRESH INITIATED");
+     try {
+-      const { data } = await axios.post(`${API}/admin/backend_refresh`);
++      const { data } = await guardedPost(`${API}/admin/backend_refresh`);
+       setStatus(data.status || {});
+       setAdmin({
+         integrations: data.integrations || [],
+@@ -88,7 +91,8 @@
+     }
+   };
+   const forceBootBackend = async () => {
+-    if (backendBooting) return;
++    if (backendBooting || !canBootLocal) return;
++    if (!window.confirm("Start or repair the local desktop backend?")) return;
+     setBackendBooting(true);
+     toast("FORCE BACKEND BOOT INITIATED");
+     try {
+@@ -104,16 +108,7 @@
+         detail: result.message,
+       });
+       toast(result.ok ? `BACKEND BOOT OK - ${result.message}` : `BACKEND BOOT FAILED - ${result.message}`);
+-      try {
+-        const { data } = await axios.post(`${API}/admin/backend_refresh`);
+-        setStatus(data.status || {});
+-        setAdmin({
+-          integrations: data.integrations || [],
+-          jobs: data.jobs || [],
+-          commands: data.commands || [],
+-        });
+-        await loadSystem();
+-      } catch {}
++      if (result.ok) await loadSystem();
+     } catch (e) {
+       const detail = e?.message || "failed";
+       setBackendLink({ ok: false, at: new Date().toISOString(), detail });
+@@ -127,25 +122,30 @@
+     toast("LEARNING CYCLE INITIATED");
+     try {
+       const { data } = await axios.post(`${API}/learning/run`);
+-      toast(data.skipped ? `SKIPPED — ${data.reason}` : `COMPLETE — ${data.trades} TRADES`);
++      if (data?.skipped === true) toast(`SKIPPED — ${data.reason}`);
++      else if (data?.mode === "SHADOW" && data?.applied === false && Number.isFinite(data.trades))
++        toast(`SHADOW ANALYSIS COMPLETE — ${data.trades} TRADES · ACTIVE WEIGHTS UNCHANGED`);
++      else throw new Error("Learning receipt incomplete");
+     } catch { toast("LEARNING FAILED"); }
+   };
+   const resetWeights = async () => {
+-    if (!window.confirm("Reset all weights to defaults?")) return;
+-    await axios.post(`${API}/learning/reset`);
+-    toast("WEIGHTS RESET");
++    try {
++      await guardedPost(`${API}/learning/reset`);
++      toast("WEIGHTS RESET");
++      await loadSystem();
++    } catch (error) { toast(`RESET NOT CONFIRMED: ${error.message}`); }
+   };
+   const triggerPnl = async () => {
+     toast("REFRESHING P&L RETURNS...");
+     try {
+-      const { data } = await axios.post(`${API}/pnl/refresh`);
++      const { data } = await guardedPost(`${API}/pnl/refresh`);
+       toast(`P&L: ${data.signals_refreshed || 0} SIGNALS · ${data.options_rows_refreshed || 0} OPTIONS`);
+     } catch { toast("P&L REFRESH FAILED"); }
+   };
+   const seedBacktest = async () => {
+     toast("SEEDING BACKTEST...");
+     try {
+-      const { data } = await axios.post(`${API}/backtest/seed`);
++      const { data } = await guardedPost(`${API}/backtest/seed`);
+       toast(`SEEDED ${data.written || 0} ROWS`);
+     } catch { toast("BACKTEST SEED FAILED"); }
+   };
+@@ -203,7 +203,7 @@
+           </div>
+           <Row k="APP VERSION" v={diagnostics?.app?.version || "0.1.0"} c={accent} />
+           <Row k="BACKEND PID" v={diagnostics?.backend?.pid || "--"} c={accent2} />
+-          <Row k="BACKEND URL" v={diagnostics?.backend?.url || BACKEND_BASE_URL || "--"} />
++          <Row k="BACKEND URL" v={diagnostics?.backend?.url || BACKEND_BASE_URL || "Same-origin /api"} />
+           <Row k="LATEST SCAN" v={diagnostics?.signals?.latest_scan_at || status?.last_scan_at || "UNKNOWN"} />
+           <Row k="X FACTOR 2D" v={diagnostics?.signals?.xfactor_2d ?? "--"} c={accent2} />
+           <Row k="EARNINGS CACHE" v={diagnostics?.earnings_cache?.created_at || "--"} />
+@@ -401,7 +401,7 @@
+         <div style={{ minWidth: 0 }}>
+           <Card title="SYSTEM STATUS"
+             action={<div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+-              <button data-testid="settings-force-backend-boot" onClick={forceBootBackend} disabled={backendBooting} style={btnDanger}>
++              <button data-testid="settings-force-backend-boot" onClick={forceBootBackend} disabled={backendBooting || !canBootLocal} title={canBootLocal ? "Local desktop backend only" : "Not available for web or cloud backend"} style={btnDanger}>
+                 [ {backendBooting ? "BOOTING" : "FORCE BOOT BACKEND"} ]
+               </button>
+               <button data-testid="settings-backend-link-refresh" onClick={refreshBackendLink} disabled={backendRefreshing} style={btnTeal}>
+--- a/frontend/src/components/StartupGate.jsx
++++ b/frontend/src/components/StartupGate.jsx
+@@ -33,7 +33,8 @@
+ export default function StartupGate({ children }) {
+   const [auth, setAuth] = useState(() => readAuth());
+   const [session, setSession] = useState(() => readSession());
+-  const sessionReady = Boolean(session?.mode);
++  const [configuredSession, setConfiguredSession] = useState(null);
++  const sessionReady = Boolean(session?.mode) && configuredSession === session;
+   const [bootOpened, setBootOpened] = useState(() => Boolean(readSession()?.mode));
+   const [mode, setMode] = useState("login");
+   const [authConfig, setAuthConfig] = useState({ cloud: false, operator_login_enabled: true, preview_enabled: true, setup_enabled: false });
+@@ -74,6 +75,9 @@
+ 
+   useEffect(() => {
+     configureTerminalSession(session);
++    // Descendant effects may run before parent passive effects. Mount the
++    // workspaces only after the restored session is applied to the transport.
++    setConfiguredSession(session);
+     return () => {};
+   }, [session]);
+ 
+@@ -82,7 +86,8 @@
+       response => response,
+       error => {
+         const detail = error?.response?.data?.detail || "";
+-        if (error?.response?.status === 403 && String(detail).includes("Operator session required")) {
++        if (error?.response?.status === 403 && String(detail).includes("Operator session required") &&
++            readSession()?.mode === "operator") {
+           sessionStorage.removeItem(SESSION_KEY);
+           configureTerminalSession(null);
+           setSession(null);
+@@ -559,6 +564,10 @@
+   return `fallback-${(h2 >>> 0).toString(16).padStart(8, "0")}${(h1 >>> 0).toString(16).padStart(8, "0")}`;
+ }
+ 
++export function backendStatusConfirmed(data) {
++  return data?.bot?.online === true;
++}
++
+ async function checkBackend(setBackend, setBootChecks, isDesktop = false) {
+   setBackend({ state: "checking", message: "Checking backend link" });
+   const configuredBackendIsLocal = isLocalBackendBase(BACKEND_BASE_URL);
+@@ -587,7 +596,7 @@
+     ? ["http://127.0.0.1:8001", "http://localhost:8001"]
+     : [];
+   const bases = [
+-    BACKEND_BASE_URL,
++    BACKEND_BASE_URL || browserBase,
+     isLocalBackendBase(BACKEND_BASE_URL) ? browserBase : "",
+     ...localBases,
+   ].filter(Boolean);
+@@ -595,7 +604,8 @@
+   const errors = [];
+   for (const base of uniqueBases) {
+     try {
+-      await axios.get(`${base}/api/status`, { timeout: 6000 });
++      const { data } = await axios.get(`${base}/api/status`, { timeout: 6000 });
++      if (!backendStatusConfirmed(data)) throw new Error("Unrecognized backend status receipt");
+       setBackend({ state: "online", message: `Backend responding at ${base}` });
+       warmTerminalData(base, setBootChecks);
+       return;
+--- a/frontend/src/components/TradeFloorPage.jsx
++++ b/frontend/src/components/TradeFloorPage.jsx
+@@ -3,7 +3,6 @@
+ import axios from "axios";
+ import { API } from "../config";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
+-import { toast } from "sonner";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ 
+ const { accent, accent2, dim, muted, labelLight, hairline, cardBg } = tokens;
+@@ -129,14 +128,6 @@
+ 
+ function LivePositions({ positions, db, reload, scanLog, available }) {
+   const pending = db.filter(p => p.fill_status === "PENDING");
+-  const close = async (t) => {
+-    if (!confirm(`Close ${t}?`)) return;
+-    try {
+-      await axios.post(`${API}/trade_floor/close?ticker=${t}`);
+-      toast(`Close request sent for ${t}`);
+-      reload();
+-    } catch (error) { toast.error(error?.response?.data?.detail || `Close request failed for ${t}`); }
+-  };
+   return (
+     <>
+       <Card title={`OPEN POSITIONS · ${positions.length}`}>
+@@ -167,11 +158,9 @@
+                     </td>
+                     <td style={{ ...td, color: sc, fontWeight: 700 }}>{status}</td>
+                     <td style={td}>
+-                      <button onClick={() => close(p.symbol)} data-testid={`tf-close-${p.symbol}`}
+-                        style={{ background: "transparent", border: `0.5px solid #f87171`, color: "#f87171",
+-                                  fontSize: 9, padding: "4px 10px", cursor: "pointer", fontWeight: 700 }}>
+-                        CLOSE
+-                      </button>
++                      <span data-testid={`tf-close-${p.symbol}`} title="Legacy Alpaca equity close endpoint retired; use the verified Public position workflow." style={{color: muted}}>
++                        READ ONLY
++                      </span>
+                     </td>
+                   </tr>
+                 );
+--- a/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx
++++ b/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx
+@@ -42,6 +42,19 @@
+   expect(container.textContent).not.toContain("NaN");
+ });
+ 
++test("legacy Alpaca positions are visible but do not offer retired close endpoint",async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/positions")?{
++    db_positions:[],live_alpaca:[{symbol:"TEST",qty:1,market_value:10}] }:
++    url.includes("/history")?{trades:[]}:{} }));
++  await act(async()=>{root.render(<TradeFloorPage/>);await flush()});
++  await click("LIVE POSITIONS");
++  const cell=container.querySelector('[data-testid="tf-close-TEST"]');
++  expect(cell.textContent).toContain("READ ONLY");
++  expect(cell.tagName).not.toBe("BUTTON");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++
+ test("legacy engine malformed combo payload is unavailable, not a real empty performance result", async () => {
+   useDisplayResource.mockImplementation(url => ({ data: url.endsWith("/status") ? { phase: "pre_adjustment" } : { combos: {} }, error: null, refresh: jest.fn() }));
+   await act(async () => { root.render(<TFEnginePage />); await flush(); });
+--- a/frontend/src/components/TruthReviewPage.jsx
++++ b/frontend/src/components/TruthReviewPage.jsx
+@@ -73,9 +73,11 @@
+     setRefreshing(true);
+     try {
+       const { data: result } = await axios.post(`${API}/truth_review/refresh`, null, { timeout: 30000 });
++      if (result?.ok !== true || !isRecord(result.overview)) throw new Error("Missing Truth Review receipt");
+       setData(result.overview);
+-      const ledgerRows = await axios.get(`${API}/truth_review/ledger`, { params: { limit: 80 }, timeout: 12000 }).then(r => r.data).catch(() => ({ events: [] }));
+-      setLedger(ledgerRows.events || []);
++      await load(true);
++    } catch (error) {
++      setDisplayError(`Truth Review refresh not confirmed: ${error.message || "unknown outcome"}`);
+     } finally {
+       setRefreshing(false);
+     }
+@@ -86,8 +88,12 @@
+     setPacketBusy(true);
+     try {
+       const { data: result } = await axios.post(`${API}/truth_review/weekly_packet`, null, { timeout: 30000 });
++      if (result?.ok !== true || typeof result.packet_type !== "string" || !Number.isFinite(Date.parse(result.generated_at)))
++        throw new Error("Missing weekly packet receipt");
+       setPackets([result, ...packets].slice(0, 8));
+       await load(true);
++    } catch (error) {
++      setDisplayError(`Weekly packet not confirmed: ${error.message || "unknown outcome"}`);
+     } finally {
+       setPacketBusy(false);
+     }
+--- a/frontend/src/components/guardedPost.js
++++ b/frontend/src/components/guardedPost.js
+@@ -15,6 +15,7 @@
+   if (path.endsWith("/learning/reset")) return "Reset all learning weights to defaults";
+   if (path.endsWith("/execute")) return "Submit options order for candidate " + body?.candidate_id;
+   if (path.includes("/rulesets")) return (body && !body.activate ? "Save draft " : "Activate trading rules ") + (body?.name || path);
++  if (path.includes("/data_quality/remediate")) return "Remediate degraded data sources; this can run repair jobs";
+   if (path.includes("/scheduler/")) return "Run repairs which can restart trading jobs · " + path;
+   if (path.includes("/telegram/")) return "Send external Telegram messages · " + path;
+   if (path.includes("/options_desk/")) return "Update options desk · risk or sync can close positions · " + path;
+@@ -22,7 +23,7 @@
+ }
+ 
+ export async function guardedPost(url, body, config) {
+-  const path = url.split("/api/").pop();
++  const path = url.split("/api/").pop().split("?")[0];
+   const group = path.split("/")[0];
+   if (pending.has(group)) throw new Error("Already pending");
+   if (path.endsWith("/execute") && !body?.candidate_id) throw new Error("Missing candidate ID");
+@@ -39,6 +40,29 @@
+     if (path === "scan/dispatch" && !(Number.isInteger(d?.messages_built) && d.messages_built > 0 && d.messages_sent === d.messages_built))
+       throw new Error("Not confirmed · incomplete Telegram delivery");
+     if (path.endsWith("/execute") && !(d?.ok === true && d?.order && (d.order.id || d.order.order_id))) throw new Error("Missing order receipt");
++    if (["admin/halt", "admin/resume"].includes(path) &&
++        !(d?.ok === true && d?.status?.ok !== false && d?.status?.trading_enabled === (path === "admin/resume"))) {
++      throw new Error("Not confirmed · execution state receipt is missing or contradictory");
++    }
++    if (path === "admin/backend_refresh" &&
++        !(d?.ok === true && Number.isFinite(Date.parse(d?.refreshed_at)) && d?.status?.bot?.online === true)) {
++      throw new Error("Not confirmed · backend refresh receipt is missing or invalid");
++    }
++    if (["scan/gov", "pharma/scan", "lottery/scan"].includes(path) &&
++        !(Array.isArray(d?.results) || Array.isArray(d?.candidates))) throw new Error("Not confirmed · scan rows missing");
++    if (path === "pharma/shocks/scan" && !Number.isFinite(d?.candidate_count)) throw new Error("Not confirmed · candidate count missing");
++    if (path === "learning/reset" && d?.reset !== true) throw new Error("Not confirmed · weights reset receipt missing");
++    if (path === "learning/run" && !(d?.mode === "SHADOW" && d?.applied === false && Number.isFinite(d?.trades))) throw new Error("Not confirmed · learning receipt missing");
++    if (path === "backtest/seed" && !Number.isFinite(d?.written)) throw new Error("Not confirmed · backtest receipt missing");
++    if (path === "pnl/refresh" && !(Number.isFinite(d?.signals_refreshed) && Number.isFinite(d?.options_rows_refreshed)))
++      throw new Error("Not confirmed · refresh counts missing");
++    if (["options_desk/candidates/refresh", "options_desk/tail/refresh", "options_desk/leaps/refresh"].includes(path) &&
++        !Array.isArray(d?.candidates)) throw new Error("Not confirmed · options candidates missing");
++    if (path === "options_desk/risk/check" && !Number.isFinite(d?.positions_checked))
++      throw new Error("Not confirmed · risk check count missing");
++    if (path === "options_desk/sync" && !(d?.fill?.ok !== false && d?.risk?.ok !== false &&
++        Number.isFinite(d?.fill?.upserted) && Number.isFinite(d?.risk?.positions_checked)))
++      throw new Error("Not confirmed · fill or risk sync incomplete");
+     const acknowledged = d?.ok === true || path === "scan/run" || path === "scan/dispatch"
+       || (["scan/gov", "pharma/scan", "lottery/scan"].includes(path) && (Array.isArray(d?.results) || Array.isArray(d?.candidates)))
+       || (path === "pharma/shocks/scan" && Number.isFinite(d?.candidate_count))
+--- a/frontend/src/config.js
++++ b/frontend/src/config.js
+@@ -1,8 +1,12 @@
+ const isDesktopShell = Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
+ export const CLOUD_BACKEND_URL = "http://129.121.101.96";
+ 
+-export const BACKEND_BASE_URL = (
+-  process.env.REACT_APP_BACKEND_URL ||
+-  CLOUD_BACKEND_URL
+-).replace(/\/$/, "");
++// Web bundles served by the VPS/Docker nginx use its same-origin /api proxy.
++// Explicit desktop/dev targets remain unchanged; an empty web build variable
++// must not silently redirect traffic (including login) to a hardcoded host.
++export function resolveBackendBase(configured, desktop) {
++  const base = typeof configured === "string" ? configured.trim() : "";
++  return (base || (desktop ? CLOUD_BACKEND_URL : "")).replace(/\/$/, "");
++}
++export const BACKEND_BASE_URL = resolveBackendBase(process.env.REACT_APP_BACKEND_URL, isDesktopShell);
+ export const API = BACKEND_BASE_URL ? `${BACKEND_BASE_URL}/api` : "/api";
+--- a/frontend/src/hooks/useDisplayResource.js
++++ b/frontend/src/hooks/useDisplayResource.js
+@@ -111,8 +111,18 @@
+         syncSession();
+         if (disposed || requestController.signal.aborted || identity !== resourceIdentity) return;
+         if (response.data == null || response.data?.error) throw new Error("Display source returned an unavailable payload");
++        if (response.data?.ok === false) {
++          // A diagnostic can truthfully contain failed checks. Preserve those
++          // details for inspection, but don't record an unsuccessful receipt as
++          // a successful refresh or replace a last-good portfolio payload.
++          if (Array.isArray(response.data.checks) || Array.isArray(response.data.checklist)) {
++            publish({ data: response.data, degradedReport: true });
++          }
++          const reason = response.data.reason;
++          throw new Error(typeof reason === "string" && reason ? reason : "Display source reported unsuccessful");
++        }
+         failures = 0; retryAfter = 0;
+-        publish({ data: response.data, error: null, updatedAt: Date.now() });
++        publish({ data: response.data, error: null, degradedReport: false, updatedAt: Date.now() });
+       })
+       .catch(error => {
+         syncSession();
+--- /dev/null
++++ b/frontend/src/testFixtures/terminalApiRoutes.json
+@@ -0,0 +1,1142 @@
++[
++  {
++    "method": "GET",
++    "path": "/api/data/free/catalog"
++  },
++  {
++    "method": "GET",
++    "path": "/api/data/free/sec/companyfacts/{cik}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/data/free/ticker/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/data/free/fred/latest/{series_id}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/data/finance-toolkit/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/data/finance-toolkit/profile/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/data/finance-toolkit/research/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/research/accountant/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/research/accountant/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/"
++  },
++  {
++    "method": "GET",
++    "path": "/api/auth/config"
++  },
++  {
++    "method": "GET",
++    "path": "/api/postgres/status"
++  },
++  {
++    "method": "POST",
++    "path": "/api/auth/login"
++  },
++  {
++    "method": "POST",
++    "path": "/api/auth/preview"
++  },
++  {
++    "method": "GET",
++    "path": "/api/admin/config/validation"
++  },
++  {
++    "method": "GET",
++    "path": "/api/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/admin/trading_status"
++  },
++  {
++    "method": "POST",
++    "path": "/api/admin/halt"
++  },
++  {
++    "method": "POST",
++    "path": "/api/admin/resume"
++  },
++  {
++    "method": "GET",
++    "path": "/api/position_monitor/latest"
++  },
++  {
++    "method": "GET",
++    "path": "/api/position_monitor/public_protection"
++  },
++  {
++    "method": "GET",
++    "path": "/api/position_monitor/history"
++  },
++  {
++    "method": "POST",
++    "path": "/api/position_monitor/refresh"
++  },
++  {
++    "method": "GET",
++    "path": "/api/data_quality/overview"
++  },
++  {
++    "method": "POST",
++    "path": "/api/data_quality/refresh"
++  },
++  {
++    "method": "POST",
++    "path": "/api/data_quality/remediate"
++  },
++  {
++    "method": "GET",
++    "path": "/api/data_quality/events"
++  },
++  {
++    "method": "GET",
++    "path": "/api/scheduler/overview"
++  },
++  {
++    "method": "POST",
++    "path": "/api/scheduler/watchdog"
++  },
++  {
++    "method": "POST",
++    "path": "/api/scheduler/repair/{job_key}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/data_truth/overview"
++  },
++  {
++    "method": "GET",
++    "path": "/api/execution_gate/overview"
++  },
++  {
++    "method": "GET",
++    "path": "/api/execution_gate/check"
++  },
++  {
++    "method": "GET",
++    "path": "/api/readiness/overview"
++  },
++  {
++    "method": "POST",
++    "path": "/api/readiness/run"
++  },
++  {
++    "method": "GET",
++    "path": "/api/robinhood/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/public/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/public/execution/analytics"
++  },
++  {
++    "method": "GET",
++    "path": "/api/public/accounting"
++  },
++  {
++    "method": "GET",
++    "path": "/api/public/strategy-review"
++  },
++  {
++    "method": "GET",
++    "path": "/api/public/accounting/daily-pnl"
++  },
++  {
++    "method": "POST",
++    "path": "/api/robinhood/probe"
++  },
++  {
++    "method": "GET",
++    "path": "/api/edge/overview"
++  },
++  {
++    "method": "GET",
++    "path": "/api/truth_review/overview"
++  },
++  {
++    "method": "POST",
++    "path": "/api/truth_review/refresh"
++  },
++  {
++    "method": "GET",
++    "path": "/api/truth_review/ledger"
++  },
++  {
++    "method": "POST",
++    "path": "/api/truth_review/weekly_packet"
++  },
++  {
++    "method": "GET",
++    "path": "/api/truth_review/packets"
++  },
++  {
++    "method": "GET",
++    "path": "/api/telegram/events"
++  },
++  {
++    "method": "GET",
++    "path": "/api/telegram/events/preview"
++  },
++  {
++    "method": "POST",
++    "path": "/api/telegram/events/flush_scan"
++  },
++  {
++    "method": "POST",
++    "path": "/api/telegram/events/qc"
++  },
++  {
++    "method": "POST",
++    "path": "/api/telegram/events/daily_report"
++  },
++  {
++    "method": "POST",
++    "path": "/api/telegram/events/weekly_report"
++  },
++  {
++    "method": "POST",
++    "path": "/api/trading_halts/check"
++  },
++  {
++    "method": "GET",
++    "path": "/api/trading_halts/latest"
++  },
++  {
++    "method": "GET",
++    "path": "/api/news_intel/latest"
++  },
++  {
++    "method": "POST",
++    "path": "/api/news_intel/refresh"
++  },
++  {
++    "method": "GET",
++    "path": "/api/news_intel/snapshots"
++  },
++  {
++    "method": "GET",
++    "path": "/api/system/health"
++  },
++  {
++    "method": "POST",
++    "path": "/api/admin/backend_refresh"
++  },
++  {
++    "method": "GET",
++    "path": "/api/desktop/diagnostics"
++  },
++  {
++    "method": "GET",
++    "path": "/api/desktop/update_strategy"
++  },
++  {
++    "method": "GET",
++    "path": "/api/data/lse/applicability"
++  },
++  {
++    "method": "GET",
++    "path": "/api/data/lse/health"
++  },
++  {
++    "method": "GET",
++    "path": "/api/data/lse/candles/{symbol}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/data/lse/options/{underlying}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/data/lse/options_flow"
++  },
++  {
++    "method": "GET",
++    "path": "/api/data/lse/ticker/{symbol}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/data/lse/macro"
++  },
++  {
++    "method": "GET",
++    "path": "/api/macro/overview"
++  },
++  {
++    "method": "POST",
++    "path": "/api/scan/run"
++  },
++  {
++    "method": "POST",
++    "path": "/api/scan/full_terminal"
++  },
++  {
++    "method": "POST",
++    "path": "/api/scan/dispatch"
++  },
++  {
++    "method": "GET",
++    "path": "/api/scan/preview"
++  },
++  {
++    "method": "POST",
++    "path": "/api/scan/gov"
++  },
++  {
++    "method": "GET",
++    "path": "/api/contracts/recent"
++  },
++  {
++    "method": "GET",
++    "path": "/api/agency/{name}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/risk/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/target/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/compare/{t1}/{t2}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/squeeze/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/squeeze/leaderboard/top"
++  },
++  {
++    "method": "GET",
++    "path": "/api/congress/recent"
++  },
++  {
++    "method": "GET",
++    "path": "/api/performance/summary"
++  },
++  {
++    "method": "GET",
++    "path": "/api/performance/audit"
++  },
++  {
++    "method": "GET",
++    "path": "/api/signals/curve"
++  },
++  {
++    "method": "GET",
++    "path": "/api/signals/options_curve"
++  },
++  {
++    "method": "GET",
++    "path": "/api/signals/options_gap"
++  },
++  {
++    "method": "GET",
++    "path": "/api/signals/benchmark_curve"
++  },
++  {
++    "method": "POST",
++    "path": "/api/admin/refresh_prices"
++  },
++  {
++    "method": "POST",
++    "path": "/api/admin/restore_entry_prices"
++  },
++  {
++    "method": "POST",
++    "path": "/api/admin/fill_missing_entry_prices"
++  },
++  {
++    "method": "GET",
++    "path": "/api/admin/price_source"
++  },
++  {
++    "method": "GET",
++    "path": "/api/price/history/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/signals/tracker"
++  },
++  {
++    "method": "GET",
++    "path": "/api/options/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/flow/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/iv/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/spread/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/options/flow/today"
++  },
++  {
++    "method": "GET",
++    "path": "/api/options/low_iv"
++  },
++  {
++    "method": "POST",
++    "path": "/api/backtest/seed"
++  },
++  {
++    "method": "GET",
++    "path": "/api/backtest/summary"
++  },
++  {
++    "method": "POST",
++    "path": "/api/pnl/refresh"
++  },
++  {
++    "method": "GET",
++    "path": "/api/learning/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/learning/combos"
++  },
++  {
++    "method": "GET",
++    "path": "/api/learning/runs"
++  },
++  {
++    "method": "POST",
++    "path": "/api/learning/run"
++  },
++  {
++    "method": "POST",
++    "path": "/api/learning/reset"
++  },
++  {
++    "method": "GET",
++    "path": "/api/learning/preview"
++  },
++  {
++    "method": "GET",
++    "path": "/api/learning/weight_history"
++  },
++  {
++    "method": "GET",
++    "path": "/api/learning/signal_stats"
++  },
++  {
++    "method": "GET",
++    "path": "/api/v32/earnings_week"
++  },
++  {
++    "method": "POST",
++    "path": "/api/v32/earnings_divergences/dispatch"
++  },
++  {
++    "method": "POST",
++    "path": "/api/v32/earnings_pm/route"
++  },
++  {
++    "method": "GET",
++    "path": "/api/v32/earnings_pm/decisions"
++  },
++  {
++    "method": "GET",
++    "path": "/api/v32/lottery"
++  },
++  {
++    "method": "POST",
++    "path": "/api/v32/lottery/refresh"
++  },
++  {
++    "method": "GET",
++    "path": "/api/v32/lottery/current"
++  },
++  {
++    "method": "GET",
++    "path": "/api/v32/dark_horse"
++  },
++  {
++    "method": "GET",
++    "path": "/api/v32/x_factor"
++  },
++  {
++    "method": "GET",
++    "path": "/api/v32/x_factor/discoveries"
++  },
++  {
++    "method": "GET",
++    "path": "/api/v32/sentiment/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/v32/macro"
++  },
++  {
++    "method": "GET",
++    "path": "/api/v32/conviction"
++  },
++  {
++    "method": "GET",
++    "path": "/api/ticker/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/pm/company/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/pm/portfolio/latest"
++  },
++  {
++    "method": "GET",
++    "path": "/api/pm/policy/latest"
++  },
++  {
++    "method": "POST",
++    "path": "/api/pm/prediction-markets/bind"
++  },
++  {
++    "method": "GET",
++    "path": "/api/fy/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/scan/latest"
++  },
++  {
++    "method": "GET",
++    "path": "/api/scan/funnel/today"
++  },
++  {
++    "method": "GET",
++    "path": "/api/scan/early_finding"
++  },
++  {
++    "method": "GET",
++    "path": "/api/scan/candidate_ledger"
++  },
++  {
++    "method": "GET",
++    "path": "/api/scan/strategy_screeners"
++  },
++  {
++    "method": "GET",
++    "path": "/api/scan/tabs"
++  },
++  {
++    "method": "GET",
++    "path": "/api/kronos/forecast"
++  },
++  {
++    "method": "GET",
++    "path": "/api/kronos/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/kronos/positions"
++  },
++  {
++    "method": "POST",
++    "path": "/api/kronos/refresh"
++  },
++  {
++    "method": "GET",
++    "path": "/api/kronos/market_forecast"
++  },
++  {
++    "method": "GET",
++    "path": "/api/kronos/candle_forecast/{symbol}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/kronos/disagreements"
++  },
++  {
++    "method": "POST",
++    "path": "/api/kronos/disagreements/reconcile"
++  },
++  {
++    "method": "GET",
++    "path": "/api/kronos/accuracy"
++  },
++  {
++    "method": "GET",
++    "path": "/api/kronos/learning"
++  },
++  {
++    "method": "GET",
++    "path": "/api/kronos/calendar"
++  },
++  {
++    "method": "GET",
++    "path": "/api/kronos/battle_card/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/case_court/latest"
++  },
++  {
++    "method": "GET",
++    "path": "/api/case_court/sessions"
++  },
++  {
++    "method": "GET",
++    "path": "/api/case_court/record"
++  },
++  {
++    "method": "GET",
++    "path": "/api/case_court/trial/{ticker}"
++  },
++  {
++    "method": "POST",
++    "path": "/api/case_court/refresh"
++  },
++  {
++    "method": "POST",
++    "path": "/api/kronos/telegram/morning"
++  },
++  {
++    "method": "GET",
++    "path": "/api/research/dashboard"
++  },
++  {
++    "method": "POST",
++    "path": "/api/research/refresh"
++  },
++  {
++    "method": "GET",
++    "path": "/api/scan/history"
++  },
++  {
++    "method": "GET",
++    "path": "/api/scan/replay_calendar"
++  },
++  {
++    "method": "GET",
++    "path": "/api/activity"
++  },
++  {
++    "method": "GET",
++    "path": "/api/audit_logs"
++  },
++  {
++    "method": "GET",
++    "path": "/api/watchlist"
++  },
++  {
++    "method": "POST",
++    "path": "/api/watchlist"
++  },
++  {
++    "method": "DELETE",
++    "path": "/api/watchlist/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/alerts"
++  },
++  {
++    "method": "POST",
++    "path": "/api/alerts"
++  },
++  {
++    "method": "DELETE",
++    "path": "/api/alerts/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/quote/{ticker}"
++  },
++  {
++    "method": "POST",
++    "path": "/api/analyze/{ticker}"
++  },
++  {
++    "method": "POST",
++    "path": "/api/telegram/webhook"
++  },
++  {
++    "method": "POST",
++    "path": "/api/telegram/setup"
++  },
++  {
++    "method": "GET",
++    "path": "/api/telegram/info"
++  },
++  {
++    "method": "GET",
++    "path": "/api/admin/pipeline_criteria"
++  },
++  {
++    "method": "POST",
++    "path": "/api/pharma/scan"
++  },
++  {
++    "method": "POST",
++    "path": "/api/pharma/shocks/scan"
++  },
++  {
++    "method": "GET",
++    "path": "/api/pharma/shocks"
++  },
++  {
++    "method": "GET",
++    "path": "/api/pharma/pdufa"
++  },
++  {
++    "method": "GET",
++    "path": "/api/pharma/fda_calendar"
++  },
++  {
++    "method": "GET",
++    "path": "/api/pharma/options_snapshots"
++  },
++  {
++    "method": "GET",
++    "path": "/api/pharma/pm_decisions"
++  },
++  {
++    "method": "GET",
++    "path": "/api/pharma/active"
++  },
++  {
++    "method": "GET",
++    "path": "/api/pharma/track_record"
++  },
++  {
++    "method": "POST",
++    "path": "/api/pharma/play"
++  },
++  {
++    "method": "POST",
++    "path": "/api/pharma/close"
++  },
++  {
++    "method": "GET",
++    "path": "/api/contracts"
++  },
++  {
++    "method": "GET",
++    "path": "/api/contracts/sub_awards"
++  },
++  {
++    "method": "GET",
++    "path": "/api/gov/intel"
++  },
++  {
++    "method": "POST",
++    "path": "/api/sec/poll"
++  },
++  {
++    "method": "GET",
++    "path": "/api/sec/filings"
++  },
++  {
++    "method": "GET",
++    "path": "/api/sec/battle_card/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/sec/edgartools/{ticker}"
++  },
++  {
++    "method": "GET",
++    "path": "/api/trade_floor/account"
++  },
++  {
++    "method": "GET",
++    "path": "/api/trade_floor/positions"
++  },
++  {
++    "method": "GET",
++    "path": "/api/trade_floor/regime"
++  },
++  {
++    "method": "GET",
++    "path": "/api/trade_floor/orders"
++  },
++  {
++    "method": "GET",
++    "path": "/api/trade_floor/24h_status"
++  },
++  {
++    "method": "POST",
++    "path": "/api/trade_floor/close"
++  },
++  {
++    "method": "POST",
++    "path": "/api/trade_floor/sync"
++  },
++  {
++    "method": "POST",
++    "path": "/api/trade_floor/reconcile_positions"
++  },
++  {
++    "method": "POST",
++    "path": "/api/trade_floor/execute_pm_ticker"
++  },
++  {
++    "method": "POST",
++    "path": "/api/trade_floor/execution_probe"
++  },
++  {
++    "method": "GET",
++    "path": "/api/trade_floor/history"
++  },
++  {
++    "method": "GET",
++    "path": "/api/trade_floor/journal"
++  },
++  {
++    "method": "GET",
++    "path": "/api/trade_journal/overview"
++  },
++  {
++    "method": "POST",
++    "path": "/api/trade_floor/manual_send"
++  },
++  {
++    "method": "POST",
++    "path": "/api/trade_floor/sweep_stale_orders"
++  },
++  {
++    "method": "POST",
++    "path": "/api/admin/reset_learning_engines"
++  },
++  {
++    "method": "POST",
++    "path": "/api/trade_floor/process_phases"
++  },
++  {
++    "method": "GET",
++    "path": "/api/trade_floor/phase_outcomes"
++  },
++  {
++    "method": "GET",
++    "path": "/api/trade_floor/engine/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/trade_floor/engine/combos"
++  },
++  {
++    "method": "POST",
++    "path": "/api/trade_floor/engine/recalibrate"
++  },
++  {
++    "method": "GET",
++    "path": "/api/portfolio_manager/latest"
++  },
++  {
++    "method": "GET",
++    "path": "/api/portfolio_manager/learning/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/portfolio_manager/backtest"
++  },
++  {
++    "method": "GET",
++    "path": "/api/research/strategy-evidence"
++  },
++  {
++    "method": "POST",
++    "path": "/api/research/strategy-evidence/refresh"
++  },
++  {
++    "method": "GET",
++    "path": "/api/research/experiments"
++  },
++  {
++    "method": "POST",
++    "path": "/api/research/experiments"
++  },
++  {
++    "method": "POST",
++    "path": "/api/research/path-replay"
++  },
++  {
++    "method": "GET",
++    "path": "/api/portfolio_manager/options/latest"
++  },
++  {
++    "method": "GET",
++    "path": "/api/portfolio_manager/strategy-contracts/latest"
++  },
++  {
++    "method": "GET",
++    "path": "/api/portfolio_manager/equity-shadow/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/portfolio_manager/forward-holds/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/portfolio_manager/watch-review/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/portfolio_manager/strategy-cohorts/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/portfolio_manager/rebound-pilot/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/execution/funnel/latest"
++  },
++  {
++    "method": "GET",
++    "path": "/api/portfolio_manager/options/learning/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/portfolio_manager/options/learning/contracts"
++  },
++  {
++    "method": "POST",
++    "path": "/api/portfolio_manager/options/learning/contracts/resolve"
++  },
++  {
++    "method": "GET",
++    "path": "/api/portfolio_manager/options/backtest"
++  },
++  {
++    "method": "GET",
++    "path": "/api/options_desk/account"
++  },
++  {
++    "method": "GET",
++    "path": "/api/options_desk/account_identity"
++  },
++  {
++    "method": "GET",
++    "path": "/api/options_desk/positions"
++  },
++  {
++    "method": "GET",
++    "path": "/api/options_desk/orders"
++  },
++  {
++    "method": "GET",
++    "path": "/api/options_desk/candidates"
++  },
++  {
++    "method": "POST",
++    "path": "/api/options_desk/candidates/refresh"
++  },
++  {
++    "method": "GET",
++    "path": "/api/options_desk/alpaca_workflow"
++  },
++  {
++    "method": "POST",
++    "path": "/api/options_desk/alpaca_workflow/refresh"
++  },
++  {
++    "method": "POST",
++    "path": "/api/options_desk/execute"
++  },
++  {
++    "method": "POST",
++    "path": "/api/options_desk/auto_execute_latest"
++  },
++  {
++    "method": "POST",
++    "path": "/api/options_desk/close"
++  },
++  {
++    "method": "POST",
++    "path": "/api/options_desk/sync"
++  },
++  {
++    "method": "GET",
++    "path": "/api/options_desk/trades"
++  },
++  {
++    "method": "GET",
++    "path": "/api/options_desk/leaps"
++  },
++  {
++    "method": "POST",
++    "path": "/api/options_desk/leaps/refresh"
++  },
++  {
++    "method": "POST",
++    "path": "/api/options_desk/fills/sync"
++  },
++  {
++    "method": "POST",
++    "path": "/api/options_desk/reports/daily/dispatch"
++  },
++  {
++    "method": "POST",
++    "path": "/api/options_desk/reports/weekly/dispatch"
++  },
++  {
++    "method": "GET",
++    "path": "/api/options_desk/risk"
++  },
++  {
++    "method": "GET",
++    "path": "/api/options_desk/expectancy"
++  },
++  {
++    "method": "GET",
++    "path": "/api/options_desk/tail"
++  },
++  {
++    "method": "POST",
++    "path": "/api/options_desk/tail/refresh"
++  },
++  {
++    "method": "POST",
++    "path": "/api/options_desk/tail/execute"
++  },
++  {
++    "method": "POST",
++    "path": "/api/options_desk/tail/risk/check"
++  },
++  {
++    "method": "POST",
++    "path": "/api/options_desk/risk/check"
++  },
++  {
++    "method": "GET",
++    "path": "/api/options_desk/marks/audit"
++  },
++  {
++    "method": "POST",
++    "path": "/api/options_desk/marks/audit"
++  },
++  {
++    "method": "GET",
++    "path": "/api/portfolio_manager/rulesets"
++  },
++  {
++    "method": "POST",
++    "path": "/api/portfolio_manager/rulesets"
++  },
++  {
++    "method": "POST",
++    "path": "/api/portfolio_manager/rulesets/{ruleset_id}/activate"
++  },
++  {
++    "method": "POST",
++    "path": "/api/portfolio_manager/ratchet/process"
++  },
++  {
++    "method": "GET",
++    "path": "/api/portfolio_manager/ratchet/events"
++  },
++  {
++    "method": "GET",
++    "path": "/api/public/price-stream"
++  },
++  {
++    "method": "POST",
++    "path": "/api/lottery/scan"
++  },
++  {
++    "method": "GET",
++    "path": "/api/lottery/board"
++  },
++  {
++    "method": "GET",
++    "path": "/api/lottery/truth"
++  },
++  {
++    "method": "POST",
++    "path": "/api/lottery/grade"
++  },
++  {
++    "method": "POST",
++    "path": "/api/lottery/learning/run"
++  },
++  {
++    "method": "GET",
++    "path": "/api/lottery/learning/status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/lottery/candidates"
++  },
++  {
++    "method": "GET",
++    "path": "/api/lottery/tickets"
++  },
++  {
++    "method": "POST",
++    "path": "/api/lottery/ticket"
++  },
++  {
++    "method": "POST",
++    "path": "/api/lottery/ticket/settle"
++  },
++  {
++    "method": "GET",
++    "path": "/api/lottery/screener"
++  },
++  {
++    "method": "POST",
++    "path": "/api/lottery/manual"
++  },
++  {
++    "method": "POST",
++    "path": "/api/lottery/settle"
++  },
++  {
++    "method": "GET",
++    "path": "/api/lottery/manual_plays"
++  },
++  {
++    "method": "GET",
++    "path": "/api/lottery/manual_track_record"
++  },
++  {
++    "method": "POST",
++    "path": "/api/lottery/track/settle"
++  },
++  {
++    "method": "POST",
++    "path": "/api/lottery/track/delete"
++  },
++  {
++    "method": "GET",
++    "path": "/api/admin/integration_status"
++  },
++  {
++    "method": "GET",
++    "path": "/api/georisk/live"
++  }
++]
+--- /dev/null
++++ b/frontend/src/testFixtures/terminalAuditFixtures.json
+@@ -0,0 +1 @@
++{"routes":["/","/scanner","/early-finding","/lottery","/pharma","/portfolio-manager","/trade-floor","/options-desk","/performance","/learning","/tf-engine","/intel","/contracts","/sec","/earnings","/georisk","/macro","/kronos","/case-court","/audit-logs","/quality","/truth-review","/settings","/ticker/AAA"],"tabs":{"/lottery":["OPEN PAPER TICKETS","TRUTH BOARD","LEARNING ENGINE","VARIANT BOOK","METHODOLOGY"],"/portfolio-manager":["TOTAL","EQUITIES","OPTIONS","P/L CALENDAR","LEARNING","EQUITIES","OPTIONS","BACKTEST","EQUITIES","OPTIONS","TRADE JOURNAL","GRAVEYARD","ALT UNIVERSE","EVIDENCE","DNA","CAPSULES","OPTIONS","EQUITIES"],"/options-desk":["TAIL HUNTER","LEAPS SLEEVE","OPTIONS DESK"],"/case-court":["COURT DOCS","ADVISORY ALIGNMENT","DOCKET"],"/pharma":["Command","Track Record","FDA Calendar"],"/kronos":["SANDBOX","CALENDAR","PM DISAGREEMENTS","FORECAST MEMORY","FORECAST"],"/quality":["SCHEDULER","QC"],"/trade-floor":["SIGNAL FILTER","ACCOUNT PERFORMANCE","RISK DASHBOARD","JOURNAL","LIVE POSITIONS"],"/macro":["EVENTS"]},"fixtures":{"/status":{"bot":{"online":true,"db_available":true},"stats":{"tickers_in_last_scan":0}},"/activity":[],"/watchlist":[],"/alerts":[],"/congress/recent":[],"/squeeze/leaderboard/top":[],"/scan/latest":{"results":[]},"/scan/tabs":{"tabs":{},"errors":{}},"/scheduler/overview":{"jobs":[],"rows":[]},"/contracts":{"contracts":[{"ticker":"TEST0","recipient":"Fixture recipient 0","agency":"Fixture agency","amount":125000000,"award_id":"fixture-0","period_start":"2026-10-08","description":"Synthetic contract, not a real award.","sub_awards":[{"ticker":"SUB","recipient":"Fixture subcontractor","amount":10000000}]},{"ticker":"TEST1","recipient":"Fixture recipient 1","agency":"Fixture agency","amount":250000000,"award_id":"fixture-1","period_start":"2026-10-08","description":"Synthetic contract, not a real award.","sub_awards":[{"ticker":"SUB","recipient":"Fixture subcontractor","amount":10000000}]},{"ticker":"TEST2","recipient":"Fixture recipient 2","agency":"Fixture agency","amount":375000000,"award_id":"fixture-2","period_start":"2026-10-08","description":"Synthetic contract, not a real award.","sub_awards":[{"ticker":"SUB","recipient":"Fixture subcontractor","amount":10000000}]}]},"/learning/combos":{"combos":[]},"/trade_floor/engine/combos":{"combos":[]},"/trade_floor/positions":{"db_positions":[],"live_alpaca":[]},"/trade_floor/history":{"trades":[]},"/lottery/board":{"candidates":[{"ticker":"TEST0","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST1","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST2","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST3","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST4","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST5","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST6","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST7","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST8","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST9","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST10","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST11","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST12","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST13","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST14","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST15","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST16","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST17","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST18","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST19","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST20","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST21","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST22","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST23","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST24","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST25","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST26","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST27","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST28","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST29","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST30","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST31","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST32","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST33","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST34","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST35","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST36","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST37","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST38","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST39","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST40","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST41","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST42","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST43","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST44","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST45","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST46","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST47","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST48","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST49","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST50","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST51","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST52","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST53","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST54","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST55","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST56","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST57","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST58","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST59","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST60","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST61","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST62","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST63","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST64","score":50,"signals":[],"triggers":[],"penalties":[]}],"tickets":[],"truth_board":{"segments":{},"latest_grades":[],"learning":{"notes":[]},"learned_config":{}}},"/macro/overview":{"ok":true,"regions":[{"key":"WORLD","label":"World","proxy":"SPY","signal":{"color":"#5eead4","label":"NEUTRAL","score":50,"reason":"Synthetic fixture"},"coverage":{"fresh":3,"stale":0,"missing":0,"total":3},"categories":[{"key":"growth","label":"Growth","indicators":[{"key":"fixture0","label":"Fixture indicator 0","value":2,"unit":"%","bias":"neutral","freshness":"fresh","trend":"flat","date":"2026-10-08"},{"key":"fixture1","label":"Fixture indicator 1","value":2,"unit":"%","bias":"neutral","freshness":"fresh","trend":"flat","date":"2026-10-08"},{"key":"fixture2","label":"Fixture indicator 2","value":2,"unit":"%","bias":"neutral","freshness":"fresh","trend":"flat","date":"2026-10-08"}]}]}]},"/v32/macro":{"events":[]},"/georisk/live":{"events":[],"chokepoints":[]},"/ticker/AAA":{"ticker":"AAA","price":"12.5","signals":[],"targets":{}},"/pm/company/AAA":{"profile":null,"decisions":[]},"/research/strategy-evidence":{"ok":true,"scorecards":[]},"/kronos/disagreements":{"rows":[{"ticker":"ROW0","status":"OPEN_AUDIT"},{"ticker":"ROW1","status":"OPEN_AUDIT"},{"ticker":"ROW2","status":"OPEN_AUDIT"},{"ticker":"ROW3","status":"OPEN_AUDIT"},{"ticker":"ROW4","status":"OPEN_AUDIT"},{"ticker":"ROW5","status":"OPEN_AUDIT"},{"ticker":"ROW6","status":"OPEN_AUDIT"},{"ticker":"ROW7","status":"OPEN_AUDIT"},{"ticker":"ROW8","status":"OPEN_AUDIT"},{"ticker":"ROW9","status":"OPEN_AUDIT"},{"ticker":"ROW10","status":"OPEN_AUDIT"},{"ticker":"ROW11","status":"OPEN_AUDIT"},{"ticker":"ROW12","status":"OPEN_AUDIT"},{"ticker":"ROW13","status":"OPEN_AUDIT"},{"ticker":"ROW14","status":"OPEN_AUDIT"},{"ticker":"ROW15","status":"OPEN_AUDIT"},{"ticker":"ROW16","status":"OPEN_AUDIT"},{"ticker":"ROW17","status":"OPEN_AUDIT"},{"ticker":"ROW18","status":"OPEN_AUDIT"},{"ticker":"ROW19","status":"OPEN_AUDIT"},{"ticker":"ROW20","status":"OPEN_AUDIT"},{"ticker":"ROW21","status":"OPEN_AUDIT"},{"ticker":"ROW22","status":"OPEN_AUDIT"},{"ticker":"ROW23","status":"OPEN_AUDIT"},{"ticker":"ROW24","status":"OPEN_AUDIT"},{"ticker":"ROW25","status":"OPEN_AUDIT"},{"ticker":"ROW26","status":"OPEN_AUDIT"},{"ticker":"ROW27","status":"OPEN_AUDIT"},{"ticker":"ROW28","status":"OPEN_AUDIT"},{"ticker":"ROW29","status":"OPEN_AUDIT"},{"ticker":"ROW30","status":"OPEN_AUDIT"},{"ticker":"ROW31","status":"OPEN_AUDIT"},{"ticker":"ROW32","status":"OPEN_AUDIT"},{"ticker":"ROW33","status":"OPEN_AUDIT"},{"ticker":"ROW34","status":"OPEN_AUDIT"},{"ticker":"ROW35","status":"OPEN_AUDIT"},{"ticker":"ROW36","status":"OPEN_AUDIT"},{"ticker":"ROW37","status":"OPEN_AUDIT"},{"ticker":"ROW38","status":"OPEN_AUDIT"},{"ticker":"ROW39","status":"OPEN_AUDIT"},{"ticker":"ROW40","status":"OPEN_AUDIT"},{"ticker":"ROW41","status":"OPEN_AUDIT"},{"ticker":"ROW42","status":"OPEN_AUDIT"},{"ticker":"ROW43","status":"OPEN_AUDIT"},{"ticker":"ROW44","status":"OPEN_AUDIT"},{"ticker":"ROW45","status":"OPEN_AUDIT"},{"ticker":"ROW46","status":"OPEN_AUDIT"},{"ticker":"ROW47","status":"OPEN_AUDIT"},{"ticker":"ROW48","status":"OPEN_AUDIT"},{"ticker":"ROW49","status":"OPEN_AUDIT"},{"ticker":"ROW50","status":"OPEN_AUDIT"},{"ticker":"ROW51","status":"OPEN_AUDIT"},{"ticker":"ROW52","status":"OPEN_AUDIT"},{"ticker":"ROW53","status":"OPEN_AUDIT"},{"ticker":"ROW54","status":"OPEN_AUDIT"},{"ticker":"ROW55","status":"OPEN_AUDIT"},{"ticker":"ROW56","status":"OPEN_AUDIT"},{"ticker":"ROW57","status":"OPEN_AUDIT"},{"ticker":"ROW58","status":"OPEN_AUDIT"},{"ticker":"ROW59","status":"OPEN_AUDIT"},{"ticker":"ROW60","status":"OPEN_AUDIT"},{"ticker":"ROW61","status":"OPEN_AUDIT"},{"ticker":"ROW62","status":"OPEN_AUDIT"},{"ticker":"ROW63","status":"OPEN_AUDIT"},{"ticker":"ROW64","status":"OPEN_AUDIT"},{"ticker":"ROW65","status":"OPEN_AUDIT"},{"ticker":"ROW66","status":"OPEN_AUDIT"},{"ticker":"ROW67","status":"OPEN_AUDIT"},{"ticker":"ROW68","status":"OPEN_AUDIT"},{"ticker":"ROW69","status":"OPEN_AUDIT"},{"ticker":"ROW70","status":"OPEN_AUDIT"},{"ticker":"ROW71","status":"OPEN_AUDIT"},{"ticker":"ROW72","status":"OPEN_AUDIT"},{"ticker":"ROW73","status":"OPEN_AUDIT"},{"ticker":"ROW74","status":"OPEN_AUDIT"},{"ticker":"ROW75","status":"OPEN_AUDIT"},{"ticker":"ROW76","status":"OPEN_AUDIT"},{"ticker":"ROW77","status":"OPEN_AUDIT"},{"ticker":"ROW78","status":"OPEN_AUDIT"},{"ticker":"ROW79","status":"OPEN_AUDIT"},{"ticker":"ROW80","status":"OPEN_AUDIT"}],"summary":[]},"/scan/early_finding":{"rows":[],"latest":"2026-12-21T15:00:00Z","as_of":"2026-12-21T15:05:00Z","latest_count":0,"snapshots":1}}}
