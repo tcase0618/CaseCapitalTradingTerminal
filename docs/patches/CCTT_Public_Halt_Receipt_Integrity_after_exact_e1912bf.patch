@@ -1,0 +1,465 @@
+--- a/backend/services/trading_halts.py
++++ b/backend/services/trading_halts.py
+@@ -47,11 +47,10 @@
+ def _parse_halt_dt(date_s: str, time_s: str) -> str | None:
+     if not date_s or not time_s:
+         return None
+-    clean_time = time_s.split(".", 1)[0]
+-    for fmt in ("%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M"):
++    for fmt in ("%m/%d/%Y %H:%M:%S.%f", "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M"):
+         try:
+-            naive = datetime.strptime(f"{date_s} {clean_time}", fmt)
+-            return ET_TZ.localize(naive).astimezone(timezone.utc).isoformat()
++            naive = datetime.strptime(f"{date_s} {time_s}", fmt)
++            return ET_TZ.localize(naive, is_dst=None).astimezone(timezone.utc).isoformat()
+         except Exception:
+             continue
+     return None
+@@ -71,45 +70,125 @@
+     return match.group(1) if match else None
+ 
+ 
++def _failure(reason: str) -> dict[str, Any]:
++    return {"ok": False, "source": HALT_RSS_URL, "reason": reason, "halts": []}
++
++
++def _symbol_field(value: Any) -> str | None:
++    # Require the actual issue field, not a human-readable item title.
++    if not isinstance(value, str) or not value.strip():
++        return None
++    return value.strip().upper()
++
++
++def entry_halt_sets(payload: Any) -> tuple[set[str], set[str]] | None:
++    """Strict feed envelope; an identified malformed row affects its own symbol.
++
++    None means the response cannot identify the scope of the unknown data.
++    Active dominates unknown or elapsed events for the same symbol.
++    """
++    if not isinstance(payload, dict) or payload.get("ok") is not True or not isinstance(payload.get("halts"), list):
++        return None
++    active, unknown = set(), set()
++    for row in payload["halts"]:
++        symbol = _symbol_field(row.get("symbol")) if isinstance(row, dict) else None
++        if symbol is None:
++            return None
++        state = row.get("entry_halt_status")
++        if row.get("active") is True or state in ("HALT_ACTIVE", "TRADE_RESUMPTION_PENDING", "TRADE_RESUMPTION_SCHEDULED"):
++            active.add(symbol)
++        elif row.get("active") is not False or state not in (None, "TRADE_RESUMPTION_TIME_ELAPSED"):
++            unknown.add(symbol)
++    return active, unknown - active
++
++
++def _entry_state(halted_at, resume_date, resume_quote, resume_trade, observed_at):
++    """A scheduled quote reopening is not trading resumption.
++
++    An elapsed, coherent scheduled trade time is not independent SIP proof of
++    actual trading. It simply no longer represents a pending schedule.
++    """
++    if not halted_at:
++        return None, "UNKNOWN", None
++    halt_dt = datetime.fromisoformat(halted_at)
++    if halt_dt > observed_at:
++        return None, "UNKNOWN", None
++    if not resume_trade:
++        if resume_date or resume_quote:
++            return True, "TRADE_RESUMPTION_PENDING", None
++        return True, "HALT_ACTIVE", None
++    resume_at = _parse_halt_dt(resume_date, resume_trade)
++    quote_at = _parse_halt_dt(resume_date, resume_quote) if resume_quote else None
++    if not resume_at or (resume_quote and not quote_at):
++        return None, "UNKNOWN", resume_at
++    trade_dt = datetime.fromisoformat(resume_at)
++    if trade_dt < halt_dt or (quote_at and datetime.fromisoformat(quote_at) > trade_dt):
++        return None, "UNKNOWN", resume_at
++    if trade_dt > observed_at:
++        return True, "TRADE_RESUMPTION_SCHEDULED", resume_at
++    return False, "TRADE_RESUMPTION_TIME_ELAPSED", resume_at
++
++
+ async def fetch_halts() -> dict[str, Any]:
+-    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+-        response = await client.get(HALT_RSS_URL)
+-    if response.status_code >= 400:
+-        return {"ok": False, "source": HALT_RSS_URL, "reason": f"http_{response.status_code}", "halts": []}
+-
+-    text = response.text.lstrip("\ufeff")
+-    root = ET.fromstring(text)
+-    channel = root.find("channel")
+-    pub_date = channel.findtext("pubDate") if channel is not None else None
+-    items = channel.findall("item") if channel is not None else []
++    try:
++        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
++            response = await client.get(HALT_RSS_URL)
++        observed_at = datetime.now(timezone.utc)
++        if not 200 <= response.status_code < 300:
++            return _failure(f"http_{response.status_code}")
++        root = ET.fromstring(response.text.lstrip("\ufeff"))
++    except (ET.ParseError, httpx.HTTPError):
++        return _failure("halt_feed_unreadable")
++    channels = root.findall("channel")
++    if root.tag != "rss" or len(channels) != 1:
++        return _failure("halt_feed_invalid_envelope")
++    channel = channels[0]
++    title = (channel.findtext("title") or "").strip().lower()
++    link = (channel.findtext("link") or "").strip().lower()
++    # The configured endpoint is the trade-halt feed, not an arbitrary empty
++    # XML/HTML document or an unrelated news RSS channel.
++    if "halt" not in title and "tradehalt" not in link:
++        return _failure("halt_feed_identity_unverified")
++    pub_date = channel.findtext("pubDate")
+     halts: list[dict[str, Any]] = []
++    items = channel.findall("item")
++    if len(items) != sum(child.tag.rsplit("}", 1)[-1] == "item" for child in channel):
++        return _failure("halt_feed_item_namespace_unverified")
+     for item in items:
+-        symbol = _text(item, "IssueSymbol") or (item.findtext("title") or "").strip().upper()
++        symbol = _symbol_field(_text(item, "IssueSymbol"))
++        if not symbol:
++            return _failure("halt_feed_unscoped_item")
+         reason_code = _text(item, "ReasonCode")
+         halt_date = _text(item, "HaltDate")
+         halt_time = _text(item, "HaltTime")
+         resume_date = _text(item, "ResumptionDate")
+         resume_quote = _text(item, "ResumptionQuoteTime")
+         resume_trade = _text(item, "ResumptionTradeTime")
++        halted_at = _parse_halt_dt(halt_date, halt_time)
++        active, entry_status, resume_at = _entry_state(
++            halted_at, resume_date, resume_quote, resume_trade, observed_at)
+         row = {
+-            "symbol": symbol.upper(),
++            "symbol": symbol,
+             "issue_name": _text(item, "IssueName"),
+             "market": _text(item, "Market"),
+             "halt_date": halt_date,
+             "halt_time": halt_time,
+-            "halted_at": _parse_halt_dt(halt_date, halt_time),
++            "halted_at": halted_at,
+             "reason_code": reason_code,
+             "reason": REASON_CODES.get(reason_code, reason_code or "Unknown"),
+             "pause_threshold_price": _text(item, "PauseThresholdPrice"),
+             "resumption_date": resume_date,
+             "resumption_quote_time": resume_quote,
+             "resumption_trade_time": resume_trade,
+-            "active": not bool(resume_trade or resume_quote or resume_date),
++            "resumption_trade_at": resume_at,
++            "active": active,
++            "entry_halt_status": entry_status,
+             "source": HALT_RSS_URL,
+         }
+         row["event_key"] = _event_key(row)
+         halts.append(row)
+-    return {"ok": True, "source": HALT_RSS_URL, "pub_date": pub_date, "halts": halts}
++    return {"ok": True, "source": HALT_RSS_URL, "pub_date": pub_date,
++            "received_at": observed_at.isoformat(), "halts": halts}
+ 
+ 
+ async def _held_underlyings() -> set[str]:
+@@ -172,7 +251,9 @@
+     state = await db.bot_state.find_one({"_id": "trading_halt_monitor"}, {"_id": 0}) or {}
+     bootstrapped = bool(state.get("bootstrapped"))
+     payload = await fetch_halts()
+-    if not payload.get("ok"):
++    halt_sets = entry_halt_sets(payload)
++    if halt_sets is None:
++        payload = payload if isinstance(payload, dict) and payload.get("ok") is False else _failure("halt_feed_invalid_payload")
+         await db.bot_state.update_one(
+             {"_id": "trading_halt_monitor"},
+             {"$set": stamped({"last_checked_at": datetime.now(timezone.utc).isoformat(), "last_error": payload.get("reason")})},
+@@ -180,7 +261,8 @@
+         )
+         return {**payload, "alerts_sent": 0, "new_events": 0}
+ 
+-    active_halts = [h for h in payload.get("halts") or [] if h.get("active")]
++    active_halts = [h for h in payload.get("halts") or [] if h.get("active") is True]
++    unknown_symbols = sorted(halt_sets[1])
+     new_events: list[dict[str, Any]] = []
+     for event in active_halts:
+         exists = await db.trading_halt_events.find_one({"event_key": event["event_key"]}, {"_id": 1})
+@@ -212,6 +294,7 @@
+             "last_checked_at": datetime.now(timezone.utc).isoformat(),
+             "last_pub_date": payload.get("pub_date"),
+             "active_count": len(active_halts),
++            "unknown_symbol_count": len(unknown_symbols),
+             "last_new_events": len(new_events),
+             "last_alerts_sent": alerts_sent,
+             "source": HALT_RSS_URL,
+@@ -220,6 +303,7 @@
+     )
+     await log_activity("Trading halt monitor checked", meta={
+         "active_count": len(active_halts),
++        "unknown_symbol_count": len(unknown_symbols),
+         "new_events": len(new_events),
+         "alerts_sent": alerts_sent,
+         "source": HALT_RSS_URL,
+@@ -230,6 +314,7 @@
+         "pub_date": payload.get("pub_date"),
+         "bootstrapped": bootstrapped,
+         "active_count": len(active_halts),
++        "unknown_symbol_count": len(unknown_symbols),
+         "new_events": len(new_events),
+         "alerts_sent": alerts_sent,
+         "events": new_events,
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -1857,9 +1857,10 @@
+         except Exception as exc:
+             logger.exception("Public halt feed check failed")
+             return {"skipped": False, "reason": "public_halt_feed_unavailable", "executed": [], "rejected": [{"ticker": "", "reason": "public_halt_feed_unavailable", "detail": str(exc)[:220]}], "rejection_reason_counts": {"public_halt_feed_unavailable": 1}}
+-        if not halt_payload.get("ok"):
++        halt_sets = trading_halts.entry_halt_sets(halt_payload)
++        if halt_sets is None:
+             return {"skipped": False, "reason": "public_halt_feed_unavailable", "executed": [], "rejected": [{"ticker": "", "reason": "public_halt_feed_unavailable"}], "rejection_reason_counts": {"public_halt_feed_unavailable": 1}}
+-        active_halts = {str(item.get("symbol") or "").upper() for item in halt_payload.get("halts") or [] if item.get("active")}
++        active_halts, unknown_halts = halt_sets
+         held = {_symbol(row) for row in _positions(portfolio)}
+         pending_buys = {
+             _symbol(row) for row in portfolio.get("orders") or []
+@@ -1894,6 +1895,9 @@
+                 fresh, age = safety.quote_is_fresh({"ts": _execution_quote_timestamp(quote_row)})
+             if ticker in active_halts:
+                 rejected.append({"ticker": ticker, "reason": "public_symbol_actively_halted"})
++                continue
++            if ticker in unknown_halts:
++                rejected.append({"ticker": ticker, "reason": "public_symbol_halt_status_unverified"})
+                 continue
+             if not fresh or not entry_quote:
+                 rejected.append({
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -251,9 +251,10 @@
+ 
+ 
+ class HaltSnapshot(set):
+-    def __init__(self, symbols, checked_at):
++    def __init__(self, symbols, checked_at, unknown_symbols=()):
+         super().__init__(symbols)
+         self.checked_at = checked_at
++        self.unknown_symbols = frozenset(unknown_symbols)
+ 
+ 
+ async def _halted_symbols() -> set[str] | None:
+@@ -262,12 +263,18 @@
+         from . import trading_halts
+ 
+         payload = await trading_halts.fetch_halts()
+-        if payload.get("ok") is not True or not isinstance(payload.get("halts"), list):
++        halt_sets = trading_halts.entry_halt_sets(payload)
++        if halt_sets is None:
+             return None
+-        if any(not isinstance(h, dict) or not str(h.get("symbol") or "").strip()
+-               or type(h.get("active")) is not bool for h in payload["halts"]):
++        # Backward-compatible strictness for unexpected payload types. The
++        # parser's explicit scoped UNKNOWN is supported without erasing valid
++        # active or clear observations for other names.
++        if any(type(h.get("active")) is not bool and
++               not (h.get("active") is None and h.get("entry_halt_status") == "UNKNOWN")
++               for h in payload["halts"]):
+             return None
+-        return HaltSnapshot({str(h["symbol"]).strip().upper() for h in payload["halts"] if h["active"]}, _now().isoformat())
++        active, unknown = halt_sets
++        return HaltSnapshot(active, payload.get("received_at") or _now().isoformat(), unknown)
+     except Exception:
+         return None
+ 
+@@ -443,8 +450,8 @@
+         "source": row.get("source") or "scanner_or_lottery_universe",
+         "sources": row.get("sources") or [row.get("source") or "scanner_or_lottery_universe"],
+         "rubric_version": LL_RUBRIC_VERSION,
+-        "halt_status": "UNKNOWN" if halted is None else "HALTED" if ticker in halted else "CLEAR",
+-        "halt_evidence_status": "VERIFIED_FEED_RESPONSE" if getattr(halted, "checked_at", None) else "UNVERIFIED",
++        "halt_status": "UNKNOWN" if halted is None else "HALTED" if ticker in halted else "UNKNOWN" if ticker in getattr(halted, "unknown_symbols", ()) else "CLEAR",
++        "halt_evidence_status": "UNVERIFIED_SYMBOL" if ticker in getattr(halted, "unknown_symbols", ()) else "VERIFIED_FEED_RESPONSE" if getattr(halted, "checked_at", None) else "UNVERIFIED",
+         "halt_checked_at": getattr(halted, "checked_at", None),
+         "eligible": score >= 60 and (halted is None or ticker not in halted),
+     }
+--- /dev/null
++++ b/backend/tests/test_public_halt_receipt.py
+@@ -0,0 +1,186 @@
++"""Synthetic Nasdaq RSS to Public dispatcher tests; no network or broker access."""
++from datetime import datetime, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import trading_halts as th, public_execution as ex, portfolio_manager as pm, lottery
++
++NOW=datetime(2026,12,21,15,0,tzinfo=timezone.utc)
++NS="http://www.nasdaqtrader.com/"
++
++
++def event(symbol="ABC",date="12/21/2026",halt_time="09:55:00.123",resume_date="",quote="",trade=""):
++    return f"""<item><title>{symbol} - Test</title><ndaq:IssueSymbol>{symbol}</ndaq:IssueSymbol>
++    <ndaq:HaltDate>{date}</ndaq:HaltDate><ndaq:HaltTime>{halt_time}</ndaq:HaltTime>
++    <ndaq:ReasonCode>T5</ndaq:ReasonCode><ndaq:ResumptionDate>{resume_date}</ndaq:ResumptionDate>
++    <ndaq:ResumptionQuoteTime>{quote}</ndaq:ResumptionQuoteTime><ndaq:ResumptionTradeTime>{trade}</ndaq:ResumptionTradeTime></item>"""
++
++
++def rss(*items):
++    return f'<rss version="2.0" xmlns:ndaq="{NS}"><channel><title>Nasdaq Trade Halts</title><link>https://www.nasdaqtrader.com/</link><description>Current Trade Halts</description>{"".join(items)}</channel></rss>'
++
++
++def mock_rss(monkeypatch,xml,status=200):
++    class HTTP:
++        async def __aenter__(self): return self
++        async def __aexit__(self,*a): pass
++        async def get(self,url): return SimpleNamespace(status_code=status,text=xml)
++    monkeypatch.setattr(th.httpx,"AsyncClient",lambda **kw:HTTP())
++    class Frozen(datetime):
++        @classmethod
++        def now(cls,tz=None):
++            return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
++    monkeypatch.setattr(th,"datetime",Frozen)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("args,active,status",[
++    ({},True,"HALT_ACTIVE"),
++    ({"resume_date":"12/21/2026"},True,"TRADE_RESUMPTION_PENDING"),
++    ({"resume_date":"12/21/2026","quote":"09:59:00"},True,"TRADE_RESUMPTION_PENDING"),
++    ({"resume_date":"12/21/2026","quote":"09:59:00","trade":"10:05:00"},True,"TRADE_RESUMPTION_SCHEDULED"),
++    ({"resume_date":"12/22/2026","trade":"09:30:00"},True,"TRADE_RESUMPTION_SCHEDULED"),
++    ({"resume_date":"12/21/2026","quote":"09:58:00","trade":"09:59:30"},False,"TRADE_RESUMPTION_TIME_ELAPSED"),
++    ({"resume_date":"12/21/2026","trade":"bogus"},None,"UNKNOWN"),
++    ({"trade":"09:59:00"},None,"UNKNOWN"),
++    ({"resume_date":"12/20/2026","trade":"09:59:00"},None,"UNKNOWN"),
++    ({"resume_date":"12/21/2026","quote":"10:02:00","trade":"09:59:00"},None,"UNKNOWN"),
++])
++async def test_resume_state_is_based_on_trade_time_not_presence(monkeypatch,args,active,status):
++    mock_rss(monkeypatch,rss(event(**args)))
++    p=await th.fetch_halts()
++    assert p["ok"] is True
++    row=p["halts"][0]
++    assert row["active"] is active
++    assert row["entry_halt_status"]==status
++    assert row["halted_at"].endswith("00.123000+00:00")
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("xml",["<html/>","<rss/>","<rss><channel/></rss>","<rss><channel><title>Unrelated News</title></channel></rss>","<rss"])
++async def test_bad_document_is_not_a_verified_empty_feed(monkeypatch,xml):
++    mock_rss(monkeypatch,xml)
++    p=await th.fetch_halts()
++    assert p["ok"] is False
++
++
++@pytest.mark.asyncio
++async def test_valid_empty_feed_not_confused_with_an_unscoped_item(monkeypatch):
++    mock_rss(monkeypatch,rss())
++    assert (await th.fetch_halts())["ok"] is True
++    mock_rss(monkeypatch,rss(event(symbol="")))
++    assert (await th.fetch_halts())["ok"] is False
++
++
++def mock_dispatch(monkeypatch):
++    class Client:
++        def __init__(self): self.submitted=[]
++        async def __aenter__(self): return self
++        async def __aexit__(self,*a): pass
++        async def portfolio(self): return {"positions":[],"buyingPower":{"cashOnlyBuyingPower":"100"}}
++        async def accounts(self): return {"accounts":[{"accountId":"mock","tradePermissions":"FULL"}]}
++        async def quotes(self,symbols):
++            return {"quotes":[{"symbol":s,"bid":9.99,"ask":10.01,"quoteTime":datetime.now(timezone.utc).isoformat()} for s in symbols]}
++        async def submit_equity_order(self,**kw):
++            self.submitted.append(kw)
++            return {"preflight":{"outcome":"SUCCESS"},"order":{"orderId":"mock-"+kw["symbol"]}}
++    c=Client(); stored=AsyncMock()
++    monkeypatch.setattr(ex.public_api,"PublicAPIClient",lambda **kw:c)
++    monkeypatch.setattr(ex.public_api,"config",lambda:SimpleNamespace(account_id="mock"))
++    monkeypatch.setattr(ex,"enabled",lambda:True)
++    monkeypatch.setattr(ex,"reconciliation_health",AsyncMock(return_value={"ok":True}))
++    monkeypatch.setattr(ex.execution_safety,"add_risk_allowed",AsyncMock(return_value=(True,{})))
++    claim=AsyncMock(return_value={"ok":True})
++    monkeypatch.setattr(ex.execution_safety,"claim_execution_intent",claim)
++    monkeypatch.setattr(ex.execution_safety,"mark_execution_intent",AsyncMock())
++    monkeypatch.setattr(ex,"get_db",lambda:SimpleNamespace(tf_trades=SimpleNamespace(insert_one=stored)))
++    monkeypatch.setattr(ex,"log_activity",AsyncMock())
++    monkeypatch.setattr(ex,"_public_session_now",lambda:"CORE")
++    monkeypatch.setenv("PUBLIC_PM_ENTRY_PLAN_ENFORCEMENT","false")
++    rows=pm.evaluate_rows([{"ticker":s,"price":10,"target_blended":14,"stop_loss":9,
++        "scanner_family":"CORE","signals":["A","B","C","D"],"trade_score":30,
++        "signal_score":10,"learning_score":6,"squeeze":{"score":50},"risk":{"score":20},
++        "target_source":"structural"} for s in ("ABC","DEF")],equity=1000,mode="BALANCED")
++    for r in rows:
++        assert r["action"]=="ACCUMULATE"
++        r["allocation_usd"]=6
++    return c,rows,claim,stored
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("payload",[
++    {"ok":"true","halts":[]},{"ok":True},{"ok":True,"halts":None},
++    {"ok":True,"halts":{}},{"ok":True,"halts":[{"symbol":"","active":True}]},
++])
++async def test_unscoped_unavailable_feed_does_not_reach_mock_order(monkeypatch,payload):
++    client,rows,claim,stored=mock_dispatch(monkeypatch)
++    monkeypatch.setattr(th,"fetch_halts",AsyncMock(return_value=payload))
++    result=await ex.execute_pm_equity(rows,cycle_id="halt-review")
++    assert not client.submitted and not result["executed"]
++    assert result["reason"]=="public_halt_feed_unavailable"
++    assert claim.await_count==stored.await_count==0
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("args,permitted",[
++    ({"resume_date":"12/21/2026","quote":"09:59:00","trade":"10:05:00"},{"DEF"}),
++    ({"resume_date":"12/21/2026","quote":"09:59:00"},{"DEF"}),
++    ({"resume_date":"12/21/2026","trade":"bogus"},{"DEF"}),
++    ({"resume_date":"12/21/2026","trade":"09:59:00"},{"ABC","DEF"}),
++    ({},{"DEF"}),
++])
++async def test_parser_to_dispatch_keeps_unrelated_candidate(monkeypatch,args,permitted):
++    mock_rss(monkeypatch,rss(event(**args)))
++    client,rows,claim,stored=mock_dispatch(monkeypatch)
++    result=await ex.execute_pm_equity(rows,cycle_id="halt-review")
++    assert {p["symbol"] for p in client.submitted}==permitted
++    assert claim.await_count==stored.await_count==len(permitted)
++    assert len(result["executed"])==len(permitted)
++
++
++@pytest.mark.asyncio
++async def test_scoped_unknown_payload_keeps_unrelated_candidate(monkeypatch):
++    client,rows,claim,stored=mock_dispatch(monkeypatch)
++    monkeypatch.setattr(th,"fetch_halts",AsyncMock(return_value={"ok":True,"halts":[{"symbol":"ABC","active":None}]}))
++    result=await ex.execute_pm_equity(rows,cycle_id="halt-review")
++    assert {p["symbol"] for p in client.submitted}=={"DEF"}
++    assert any(r["ticker"]=="ABC" and r["reason"]=="public_symbol_halt_status_unverified" for r in result["rejected"])
++
++
++@pytest.mark.asyncio
++async def test_mixed_scoped_unknown_not_counted_as_clear_in_lottery(monkeypatch):
++    mock_rss(monkeypatch,rss(event("ABC",resume_date="12/21/2026",trade="bad"),event("HALT"),event("OLD",resume_date="12/21/2026",trade="09:59:00")))
++    snapshot=await lottery._halted_symbols()
++    assert snapshot is not None and snapshot=={"HALT"}
++    assert snapshot.unknown_symbols=={"ABC"}
++    for symbol,expected in [("ABC","UNKNOWN"),("HALT","HALTED"),("OLD","CLEAR"),("DEF","CLEAR")]:
++        r=lottery._score_candidate({"ticker":symbol,"price":5},snapshot)
++        assert r["halt_status"]==expected
++        if expected=="UNKNOWN": assert r["halt_evidence_status"]=="UNVERIFIED_SYMBOL"
++
++
++@pytest.mark.asyncio
++async def test_namespace_changed_item_cannot_disappear(monkeypatch):
++    mock_rss(monkeypatch,rss('<ndaq:item><ndaq:IssueSymbol>ABC</ndaq:IssueSymbol></ndaq:item>'))
++    assert (await th.fetch_halts())["ok"] is False
++
++
++def test_active_or_unknown_dominates_elapsed_or_false_receipt():
++    p={"ok":True,"halts":[{"symbol":" abc ","active":False},
++                           {"symbol":"ABC","active":False,"entry_halt_status":"TRADE_RESUMPTION_SCHEDULED"},
++                           {"symbol":"DEF","active":False,"entry_halt_status":"UNKNOWN"},
++                           {"symbol":"XYZ","active":False,"entry_halt_status":"TRADE_RESUMPTION_TIME_ELAPSED"}]}
++    assert th.entry_halt_sets(p)==({"ABC"},{"DEF"})
++
++
++@pytest.mark.asyncio
++async def test_monitor_records_scoped_unknown_without_claiming_active_or_sending(monkeypatch):
++    mock_rss(monkeypatch,rss(event("ABC",resume_date="12/21/2026",trade="bad")))
++    state=SimpleNamespace(find_one=AsyncMock(return_value={}),update_one=AsyncMock())
++    monkeypatch.setattr(th,"get_db",lambda:SimpleNamespace(bot_state=state))
++    monkeypatch.setattr(th,"log_activity",AsyncMock())
++    out=await th.check_and_alert()
++    assert out["ok"] is True and out["active_count"]==0 and out["unknown_symbol_count"]==1
++    assert out["alerts_sent"]==0
++    saved=state.update_one.await_args.args[1]["$set"]
++    assert saved["unknown_symbol_count"]==1
