@@ -6,8 +6,8 @@
 
 - Main base: `e1912bf355d35ea90cb60c1aa492509fa64229f4`. Daily P&L V4 is already present; do NOT apply V4 again.
 - Reported running release / GitHub deployment checkpoint: `2f1d7981c367a119184c48b1330cdd2105232189`. This is not an independently verified current VPS SHA.
-- Review artifact source: T-Dot `fcd7df578da34f506f18f6d30c1cafb6acd7a777`.
-- Twenty-one ordered artifacts. All 21 GitHub blob identities matched verified local hashes. Rebuilt the first 15 from exact main; artifacts 16–21 each apply cleanly to the previously verified stack and all changed files match their tested candidates. Use the ordered artifacts below, not the older 15-artifact consolidated alternative.
+- Review artifact source: T-Dot `9bc30ac802b29bc7b389d2653158c2145dc17639`.
+- Twenty-two ordered artifacts. All 22 GitHub blob identities matched verified local hashes. Rebuilt the first 15 from exact main; artifacts 16–22 each apply cleanly to the previously verified stack and all changed files match their tested candidates. Use the ordered artifacts below, not the older 15-artifact consolidated alternative.
 - Integrated exit tests: three former strict xfail regressions now pass; stale pre-poll quantity cannot overwrite receipt progress or release an unresolved emergency intent, and legacy partial-phase residual quantity and execution price calculation are covered. Still no claim of actual live-account reconciliation or profitable strategy.
 
 ## Exact ordered artifact ledger
@@ -39,6 +39,8 @@ All files are in `docs/patches/` at the immutable review source above. SHA256 en
 
 | 21 | `CCTT_PM_Target_Basis_Evidence_after_exact_e1912bf.patch` | `efae8cc93901efcb89a49d09b6bec418034c033cd818b35732d42d5fbe8b25a5` | `8a4d1cf13f428ccf34f48db918fca8f9254c99ca` |
 
+| 22 | `CCTT_Learning_Score_Basis_after_exact_e1912bf.patch` | `aae90f4e2d0c2cb4cba12bb5cfdf326c97663720514c67ce86689bb9e3cd7557` | `b60029ee0b5b58dd69ec56bf88333cf801b7eb7f` |
+
 ## Reconstruct an isolated review tree
 
 Have a local authorized checkout that already contains both commits. The following is local-only preparation, not a push, restart, or deployment. Use an empty disposable directory. Abort on any mismatch or apply failure; never force conflicts, and never apply this to the VPS.
@@ -46,7 +48,7 @@ Have a local authorized checkout that already contains both commits. The followi
 ```bash
 set -euo pipefail
 BASE=e1912bf355d35ea90cb60c1aa492509fa64229f4
-REVIEW=fcd7df578da34f506f18f6d30c1cafb6acd7a777
+REVIEW=9bc30ac802b29bc7b389d2653158c2145dc17639
 REPO="$(git rev-parse --show-toplevel)"
 WORK="$(mktemp -d)"
 mkdir "$WORK/source" "$WORK/patches"
@@ -73,6 +75,7 @@ PATCHES=(
   'CCTT_Insider_Purchase_Source_after_exact_e1912bf.patch'
   'CCTT_PM_Regime_Anchor_Evidence_after_exact_e1912bf.patch'
   'CCTT_PM_Target_Basis_Evidence_after_exact_e1912bf.patch'
+  'CCTT_Learning_Score_Basis_after_exact_e1912bf.patch'
 )
 for p in "${PATCHES[@]}"; do
     git -C "$REPO" show "$REVIEW:docs/patches/$p" > "$WORK/patches/$p"
@@ -103,7 +106,7 @@ Save the above as a separate test plugin `controlled_test_session.py` outside th
 
 ## Verification and release boundary
 
-- Full combined offline run: 2,102 passed, 14 skipped, 154 deselected, 126 subtests passed; zero xfails. Artifact 16 added 20 passing provenance assertions/tests, including 14 delayed-poll receipt cases that failed against the prior stack. Previous 243 frontend tests and production build passed on the earlier rebase, not rerun for the latest backend-only integration.
+- Full combined offline run: 2,117 passed, 14 skipped, 154 deselected, 126 subtests passed; zero xfails. Artifact 16 added 20 passing provenance assertions/tests, including 14 delayed-poll receipt cases that failed against the prior stack. Previous 243 frontend tests and production build passed on the earlier rebase, not rerun for the latest backend-only integration.
 - Six overlapping changes were resolved individually, retaining strict recovery-key receipt validation, account-binding/retry durability and conditional progress updates.
 - Evidence still missing: independently bound current-account snapshot, actual original/replacement order disposition and working quantity, live post-poll confirmation, exact deployed-version preflight, and production approval. A 404 replacement lookup is ambiguous, not proof of rejection; fractional holdings may legitimately require monitored exits rather than broker-native stops.
 - Older cross-collection phase ledger atomicity remains a separate review topic. Artifact 16 distinguishes broker fill times from polling/observation time, refuses missing or conflicting timing without invalidating known cash or share quantities, and leaves direct receipt hold-time learning unverified until posted accounting. Legacy poll timestamps are not trusted. No claim of actual giveback timing or live causality.
@@ -112,4 +115,5 @@ Save the above as a separate test plugin `controlled_test_session.py` outside th
 - Artifact 19 fixes both existing OpenInsider parsing paths. Only explicitly reported P-code positive price/quantity/value rows with usable filing and trade dates enter purchase counts; target ticker matches, normalized owner-name proxy and economic-row deduplication prevent sale/grant/exercise/duplicate rows from creating an insider cluster. Retain sample scope, display-filing-time caveat, trade-date range and discarded-row counts through scanner summary; no extra provider requests. Risk description no longer asserts open-market venue. Actual SEC owner, venue, publication time, page completeness and historical coverage remain unverified. Fourteen synthetic cases failed the previous stack; 16 new tests pass, including downstream CORE anchor and pharma count behavior. Verify provider coverage before release; no new scoring thresholds.
 - Artifact 20 records the existing PM red/downtrend regime-anchor exception in shadow: same score, risk/reward, strategy and profile, original action before portfolio constraints and counterfactual without generic anchor. Distinguishes text/summary-only matches, directional conflicts and reported PEAD/insider/government source packets; none establish independently verified publication time. The review persists into normalized PM observations and research episodes, with legacy unknown unchanged. Fifteen baseline fixtures lacked this evidence, 17 additional tests pass including reporting failure invariance and persisted action separation. No change to scores, legacy approvals, allocation, or execution. Use prospective shadow evidence to evaluate a future gate, not to justify automatically suppressing or approving all candidates.
 - Artifact 21 retains exact calculation basis for heuristic targets: assumed contract annualization/cap, reported consensus without as-of verification, signal-count uplift and included blend methods. PM records whether its selected target matches a model packet or explicit proxy, and the score sensitivity at zero target R:R credit, without changing the actual target, score or allocation. No independent valuation or publication verification claimed. Twelve baseline fixtures lacked evidence; 13 additional tests pass, including review-fault invariance. Original price/target/stop and final decision remain intact; zero-credit sensitivity is not a substitute target or a trading rule.
+- Artifact 22 retains the incumbent learning-weight read with explicit code-default, reported stored, duplicate-key, out-of-bounds, custom-key and incomplete-read provenance. Scanner records actual raw label/conditional bonus contributions and repeated keys; unique-key sensitivity is shadow-only and withheld for ambiguous weight sources. PM checks matched reported score and original signal set, distinguishing inherited or unbound scores. No new reads, weight writes, actual score/approval changes or validated learning claim. Thirteen baseline fixtures lacked the source evidence, 15 new tests pass including review faults and wrapper retention. Do not interpret the deduplicated score as independently validated evidence.
 - Do not infer a trading edge from software tests; no live strategy rollout is approved by this manifest.
