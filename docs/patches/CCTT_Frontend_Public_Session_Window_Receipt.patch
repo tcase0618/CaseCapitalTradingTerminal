@@ -1,0 +1,289 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -354,8 +354,21 @@
+ 
+ @api.get("/admin/trading_status")
+ async def admin_trading_status():
+-    from services import safety
+-    return await safety.trading_status()
++    from services import safety, public_sessions
++    status = await safety.trading_status()
++    # Display evidence only. Do not feed this receipt into order authority or
++    # equate a calendar-derived window with live broker/instrument eligibility.
++    now = datetime.now(timezone.utc)
++    session = public_sessions.session_now(now)
++    hold = (public_sessions.early_close_entry_hold(now)
++            if session == "EXTENDED" else None if session == "UNKNOWN" else False)
++    return {**status, "public_equity_session_window": {
++        "source": "PUBLIC_EQUITY_CALENDAR_MODEL",
++        "session": session,
++        "as_of": now.isoformat(),
++        "early_close_entry_hold": hold,
++        "broker_eligibility_verified": False,
++    }}
+ 
+ 
+ @api.post("/admin/halt")
+--- /dev/null
++++ b/backend/tests/test_frontend_session_receipt.py
+@@ -0,0 +1,53 @@
++from datetime import datetime
++from unittest.mock import AsyncMock
++
++import pytest
++
++from services import public_sessions, safety
++import server
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("stamp,session,hold", [
++    ("2026-12-25T10:00:00", "CLOSED", False),
++    ("2026-12-24T12:59:00", "CORE", False),
++    ("2026-12-24T13:00:00", "EXTENDED", True),
++    ("2026-12-24T17:00:00", "CLOSED", False),
++    ("2026-12-21T08:00:00", "EXTENDED", False),
++    ("2026-12-21T10:00:00", "CORE", False),
++    ("2026-12-21T18:00:00", "EXTENDED", False),
++    ("2026-12-20T20:00:00", "TWENTY_FOUR_HOURS", False),
++    ("2026-09-07T20:00:00", "UNKNOWN", None),
++])
++async def test_display_only_session_receipt(monkeypatch, stamp, session, hold):
++    instant = datetime.fromisoformat(stamp).replace(tzinfo=public_sessions.ET)
++    class FixedDateTime(datetime):
++        @classmethod
++        def now(cls, tz=None):
++            return instant.astimezone(tz)
++    monkeypatch.setattr(server, "datetime", FixedDateTime)
++    state = {"ok": True, "trading_enabled": True}
++    read = AsyncMock(return_value=state)
++    monkeypatch.setattr(safety, "trading_status", read)
++    result = await server.admin_trading_status()
++    read.assert_awaited_once_with()
++    assert state == {"ok": True, "trading_enabled": True}
++    assert result["trading_enabled"] is True
++    receipt = result["public_equity_session_window"]
++    assert receipt["source"] == "PUBLIC_EQUITY_CALENDAR_MODEL"
++    assert receipt["session"] == session
++    assert receipt["early_close_entry_hold"] is hold
++    assert datetime.fromisoformat(receipt["as_of"]) == instant
++    assert receipt["broker_eligibility_verified"] is False
++
++
++@pytest.mark.asyncio
++async def test_missing_calendar_is_unknown_without_changing_execution_setting(monkeypatch):
++    def broken(*args):
++        raise RuntimeError("calendar unavailable")
++    monkeypatch.setattr(public_sessions, "exchange", broken)
++    monkeypatch.setattr(safety, "trading_status", AsyncMock(return_value={"ok": True, "trading_enabled": False}))
++    result = await server.admin_trading_status()
++    assert result["trading_enabled"] is False
++    assert result["public_equity_session_window"]["session"] == "UNKNOWN"
++    assert result["public_equity_session_window"]["early_close_entry_hold"] is None
+--- a/frontend/src/components/CrtShell.jsx
++++ b/frontend/src/components/CrtShell.jsx
+@@ -114,30 +114,24 @@
+ 
+ NAV.forEach(item => Object.assign(item, NAV_LOGOS[item.to] || { logo: item.icon, color: accent }));
+ 
+-function getEtParts(date = new Date()) {
+-  const parts = new Intl.DateTimeFormat("en-US", {
+-    timeZone: "America/New_York",
+-    weekday: "short",
+-    hour: "2-digit",
+-    minute: "2-digit",
+-    hour12: false,
+-  }).formatToParts(date);
+-  return Object.fromEntries(parts.map(p => [p.type, p.value]));
+-}
+-
+-// Clock windows only; broker calendars determine holiday/symbol eligibility.
+-function getMarketStatus() {
+-  const et = getEtParts();
+-  const hour = Number(et.hour === "24" ? 0 : et.hour);
+-  const minute = Number(et.minute);
+-  const minutes = hour * 60 + minute;
+-  const openMin = 9 * 60 + 30;
+-  const closeMin = 16 * 60;
+-  if (et.weekday === "Sat" || (et.weekday === "Sun" && minutes < 1200) || (et.weekday === "Fri" && minutes >= 1200)) return { state: "WEEKEND", color: "#6b7280" };
+-  if (minutes < 240 || minutes >= 1200) return { state: "OVERNIGHT", color: accent2 };
+-  if (minutes < openMin) return { state: "PRE-MARKET", color: "#fb923c" };
+-  if (minutes < closeMin) return { state: "LIVE", color: "#4ade80" };
+-  return { state: "POST", color: "#fb923c" };
++// Shared desktop/mobile display evidence; no local weekday inference and
++// no market-open or buying-authority claim from a modeled calendar window.
++function getMarketStatus(receipt, now) {
++  const unknown = { state: "UNKNOWN", color: muted,
++    title: "Public equity calendar window unavailable; not broker eligibility or order authority" };
++  if (!receipt || receipt.source !== "PUBLIC_EQUITY_CALENDAR_MODEL" ||
++      receipt.broker_eligibility_verified !== false ||
++      typeof receipt.as_of !== "string" || !/(Z|[+-]\d{2}:\d{2})$/.test(receipt.as_of)) return unknown;
++  const stamp = Date.parse(receipt.as_of);
++  const age = now.getTime() - stamp;
++  if (!Number.isFinite(age) || age < -5000 || age > 30000) return unknown;
++  const labels = { CORE: "CORE", EXTENDED: "EXTENDED", TWENTY_FOUR_HOURS: "OVERNIGHT", CLOSED: "CLOSED" };
++  if (!Object.prototype.hasOwnProperty.call(labels, receipt.session) ||
++      typeof receipt.early_close_entry_hold !== "boolean" ||
++      (receipt.early_close_entry_hold && receipt.session !== "EXTENDED")) return unknown;
++  const state = labels[receipt.session] + (receipt.early_close_entry_hold ? " / ENTRY HOLD" : "");
++  return { state, color: receipt.session === "CLOSED" ? muted : receipt.early_close_entry_hold ? "#fbbf24" : accent2,
++    title: `Public equity calendar model as of ${receipt.as_of}; not broker eligibility or order authority` };
+ }
+ 
+ // Compute precise days/hours/minutes until the event timestamp.
+@@ -175,7 +169,7 @@
+ 
+ function SystemBar({ safety = {} }) {
+   const now = useClock();
+-  const market = getMarketStatus();
++  const market = getMarketStatus(safety.trading?.public_equity_session_window, now);
+   const nextMacro = useNextMacroEvent();
+   const dateStr = now.toLocaleDateString("en-US", {
+     timeZone: "America/New_York",
+@@ -198,8 +192,8 @@
+       backdropFilter: "blur(6px)",
+     }}>
+       <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+-        <span className={`dot dot-${market.color === "#4ade80" ? "green" : market.color === "#fb923c" ? "amber" : "red"} pulse-dot`} />
+-        <span title="Clock-based session window; exchange holidays and symbol eligibility are broker-dependent" style={{ color: market.color, fontWeight: 700 }}>ET WINDOW · {market.state}</span>
++        <span className="dot dot-amber" />
++        <span data-testid="public-session-window" title={market.title} style={{ color: market.color, fontWeight: 700 }}>PUBLIC WINDOW · {market.state}</span>
+       </span>
+       <span style={{ color: dim }}>│</span>
+       <span className="num" style={{ color: labelLight }}>{dateStr}</span>
+@@ -278,7 +272,7 @@
+ }
+ 
+ function ExecutionControlStrip({ safety }) {
+-  const tradingKnown = safety.trading?.trading_enabled != null;
++  const tradingKnown = typeof safety.trading?.trading_enabled === "boolean";
+   const tradingEnabled = safety.trading?.trading_enabled === true;
+   const gateDecision = String(safety.gate?.decision || "SYNC").toUpperCase();
+   const regime = safety.regime || {};
+@@ -477,7 +471,6 @@
+   const closeSearch = useCallback(() => setSearchOpen(false), []);
+   const activeNav = NAV.find(n => loc.pathname === n.to || (n.to !== "/" && loc.pathname.startsWith(`${n.to}/`)))
+     || (loc.pathname.startsWith("/ticker/") ? { label: "COMPANY PROFILE", color: accent2, Icon: BriefcaseBusiness } : { label: "WORKSPACE", color: accent });
+-  const market = getMarketStatus();
+   useEffect(() => {
+     const check = () => setIsMobile(window.innerWidth <= 768);
+     check();
+@@ -804,7 +797,6 @@
+           <MobileCommandDeck
+             title={title}
+             activeNav={activeNav}
+-            market={market}
+             safety={safety}
+             alerts={alerts}
+           />
+@@ -829,9 +821,11 @@
+   );
+ }
+ 
+-function MobileCommandDeck({ title, activeNav, market, safety, alerts }) {
++function MobileCommandDeck({ title, activeNav, safety, alerts }) {
++  const now = useClock();
++  const market = getMarketStatus(safety.trading?.public_equity_session_window, now);
+   const gate = String(safety.gate?.decision || "SYNC").toUpperCase();
+-  const trading = safety.trading?.trading_enabled === true ? "ENABLED" : safety.trading?.trading_enabled === false ? "HALT" : "SYNC";
++  const trading = safety.trading?.trading_enabled === true ? "ENABLED" : safety.trading?.trading_enabled === false ? "HALT" : safety.error ? "UNVERIFIED" : "SYNC";
+   const qcColor = gate === "PASS" || gate === "ALLOW" ? "#4ade80" : gate === "WATCH" ? "#fbbf24" : "#f87171";
+   const ActiveIcon = activeNav?.Icon || Activity;
+   return (
+@@ -844,14 +838,14 @@
+           <span>{activeNav?.label || "TERMINAL"}</span>
+           <strong>{title}</strong>
+         </div>
+-        <div className="mobile-command-live">
+-          <span className={`dot ${market.state === "LIVE" ? "dot-green" : "dot-amber"} pulse-dot`} />
+-          {market.state}
++        <div className="mobile-command-live" data-testid="mobile-public-session-window" title={market.title} style={{color:market.color}}>
++          <span className="dot dot-amber" />
++          PUBLIC WINDOW · {market.state}
+         </div>
+       </div>
+       <div className="mobile-command-grid">
+         <MobileStatusPill label="Gate" value={gate} color={qcColor} />
+-        <MobileStatusPill label="Trading" value={trading} color={trading === "LIVE" ? "#4ade80" : trading === "HALT" ? "#f87171" : muted} />
++        <MobileStatusPill label="Trading" value={trading} color={trading === "ENABLED" ? "#4ade80" : trading === "HALT" ? "#f87171" : muted} />
+         <MobileStatusPill label="X-Factors" value={alerts.xf ?? "--"} color={accent2} />
+         <MobileStatusPill label="Lottery" value={alerts.lottery_hot ?? "--"} color={accent} />
+       </div>
+--- a/frontend/src/components/ShellAuditOct12.test.jsx
++++ b/frontend/src/components/ShellAuditOct12.test.jsx
+@@ -140,3 +140,47 @@
+   expect(container.querySelector('[role="status"]').textContent).toBe("No matching workspace");
+   expect(mockNavigate).not.toHaveBeenCalled();
+ });
++
++const sessionReceipt = (session, extra = {}) => ({
++  source: "PUBLIC_EQUITY_CALENDAR_MODEL", session, as_of: new Date().toISOString(),
++  early_close_entry_hold: false, broker_eligibility_verified: false, ...extra,
++});
++test.each([1200,390])("calendar rather than weekday clock drives shared session status at width %s", async width => {
++  jest.useFakeTimers().setSystemTime(new Date("2026-12-25T15:00:00Z"));
++  try {
++    window.innerWidth = width;
++    mockResource = {data:{trading_enabled:true,public_equity_session_window:sessionReceipt("CLOSED")},loading:false,error:null,refresh:jest.fn()};
++    await act(async()=>root.render(<CrtShell title="Scanner">Content</CrtShell>));
++    const windowLabel = container.querySelector(width === 390 ? '[data-testid="mobile-public-session-window"]' : '[data-testid="public-session-window"]');
++    expect(windowLabel.textContent).toContain("CLOSED");
++    expect(windowLabel.textContent).not.toContain("LIVE");
++    expect(windowLabel.title).toContain("not broker");
++    if (width === 390) expect(Array.from(container.querySelectorAll(".mobile-status-pill")).find(p=>p.textContent.includes("Trading")).querySelector("strong").style.color).toBe("rgb(74, 222, 128)");
++  } finally { jest.useRealTimers(); }
++});
++test.each([1200,390])("session status becomes unknown when the calendar receipt ages out at width %s", async width => {
++  jest.useFakeTimers().setSystemTime(new Date("2026-12-21T15:00:00Z"));
++  try {
++    window.innerWidth=width;
++    mockResource={data:{trading_enabled:true,public_equity_session_window:sessionReceipt("CORE")},loading:false,error:null,refresh:jest.fn()};
++    await act(async()=>root.render(<CrtShell title="Scanner">Content</CrtShell>));
++    const label=()=>container.querySelector(width === 390 ? '[data-testid="mobile-public-session-window"]' : '[data-testid="public-session-window"]').textContent;
++    expect(label()).toContain("CORE");
++    await act(async()=>jest.advanceTimersByTime(31000));
++    expect(label()).toContain("UNKNOWN");
++  } finally { jest.useRealTimers(); }
++});
++test.each([
++  ["EXTENDED", {early_close_entry_hold:true}, "ENTRY HOLD"],
++  ["TWENTY_FOUR_HOURS", {}, "OVERNIGHT"],
++  ["UNKNOWN", {}, "UNKNOWN"],
++  ["CORE", {as_of:"2026-12-21T10:00:00"}, "UNKNOWN"],
++  ["CORE", {as_of:"2099-01-01T00:00:00Z"}, "UNKNOWN"],
++  ["CORE", {broker_eligibility_verified:true}, "UNKNOWN"],
++  ["LIVE", {}, "UNKNOWN"],
++])("validates the calendar receipt %s %j", async (session, extra, expected) => {
++  window.innerWidth=1200;
++  mockResource={data:{trading_enabled:true,public_equity_session_window:sessionReceipt(session,extra)},loading:false,error:null,refresh:jest.fn()};
++  await act(async()=>root.render(<CrtShell title="Scanner">Content</CrtShell>));
++  expect(container.querySelector('[data-testid="public-session-window"]').textContent).toContain(expected);
++});
+--- a/frontend/src/components/FrontendConnectivityAudit.test.jsx
++++ b/frontend/src/components/FrontendConnectivityAudit.test.jsx
+@@ -22,7 +22,7 @@
+ };
+ const positive={
+   ...fixtures, "/auth/config":{cloud:true,operator_login_enabled:true},
+-  "/status":{online:true}, "/admin/trading_status":{trading_enabled:false},
++  "/status":{online:true}, "/admin/trading_status":{trading_enabled:false,public_equity_session_window:{source:"PUBLIC_EQUITY_CALENDAR_MODEL",session:"CLOSED",as_of:new Date().toISOString(),early_close_entry_hold:false,broker_eligibility_verified:false}},
+   "/execution_gate/overview":{ok:true,decision:"WATCH"}, "/trade_floor/regime":{status:"unknown"},
+   "/scan/early_finding":fixtures["/scan/early_finding"]
+ };
+@@ -49,7 +49,7 @@
+       const p=new URL(url,"http://fixture.invalid").pathname;
+       if(!registered("GET",url)){const e=new Error("Route not registered");e.response={status:404};throw e;}
+       if(mode==="http-outage"){const e=new Error("Synthetic outage");e.response={status:503};throw e;}
+-      return {data:mode==="soft-fail"?{ok:false,reason:"Synthetic unavailable"}:positive[p.slice(4)]??{}};
++      return {data:mode==="soft-fail"?{ok:false,reason:"Synthetic unavailable"}:p.endsWith("/admin/trading_status")?{...positive["/admin/trading_status"],public_equity_session_window:{...positive["/admin/trading_status"].public_equity_session_window,as_of:new Date().toISOString()}}:positive[p.slice(4)]??{}};
+     });
+     axios.post.mockRejectedValue(new Error("All writes blocked in audit"));
+     axios.delete.mockRejectedValue(new Error("All writes blocked in audit"));
+@@ -79,6 +79,7 @@
+     container.remove();
+     expect(exception).toBeNull();
+     expect(report.at(-1).rendered).toBe(true);
++    expect(report.at(-1).text).toContain(mode==="populated-fixtures"?"PUBLIC WINDOW · CLOSED":"PUBLIC WINDOW · UNKNOWN");
+     expect(report.at(-1).mutations).toEqual([]);
+     expect(requests.filter(r=>!r.path)).toEqual([]);
+     expect(missing).toEqual([]);
