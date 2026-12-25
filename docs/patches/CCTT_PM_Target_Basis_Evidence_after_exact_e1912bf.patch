@@ -1,0 +1,246 @@
+--- a/backend/services/risk_target.py
++++ b/backend/services/risk_target.py
+@@ -219,6 +219,50 @@
+         "upside_low": pct(target_low),
+         "upside_high": pct(target_high),
+         "upside_blended": pct(blended),
++        "target_basis_review": _target_basis_review(
++            fund, signals, gov, methods, method_values, blended, target_high),
++    }
++
++
++def _target_basis_review(fund, signals, gov, methods, included, blended, high):
++    """Describe assumptions actually used; no independent price-target authority."""
++    evidence = {}
++    if methods["contract_revenue_multiple"]:
++        m = methods["contract_revenue_multiple"]
++        evidence["contract_revenue_multiple"] = {
++            "basis": "ASSUMED_CONTRACT_REVENUE_MULTIPLE", "value": m["value"],
++            "award_amount": ((gov or {}).get("biggest_award") or {}).get("amount"),
++            "reported_ttm_revenue": fund.get("trailing_revenue"),
++            "reported_market_cap": fund.get("market_cap"),
++            "assumed_years": 5, "revenue_cap_fraction": .25,
++            "annualized_assumption": m["annualized_contract"],
++            "ps_used": m["ps_used"], "sector": m["sector"],
++            "sector_multiple_date_basis": "ROUGH_US_2024_MEDIANS",
++            "incremental_revenue_verified": False,
++            "obligation_recognition_schedule_verified": False,
++        }
++    if methods["analyst_consensus"]:
++        m = methods["analyst_consensus"]
++        evidence["analyst_consensus"] = {
++            "basis": "REPORTED_CONSENSUS_UNVERIFIED_ASOF", "value": m["value"],
++            "low": m["low"], "high": m["high"],
++        }
++    if methods["signal_adjusted"]:
++        m = methods["signal_adjusted"]
++        evidence["signal_adjusted"] = {
++            "basis": "HEURISTIC_SIGNAL_UPLIFT", "value": m["value"],
++            "distinct_label_count": len(set(signals)), "labels": sorted(set(signals)),
++            "uplift_pct": m["uplift_pct"], "match": m["match"],
++        }
++    return {
++        "version": "risk_target_basis_v1", "authority": "SHADOW_ONLY",
++        "methods": evidence, "included_methods": sorted(included),
++        "calculation_price": fund.get("price"), "price_timestamp": fund.get("price_timestamp"),
++        "target_blended": blended, "target_high": high,
++        "high_basis": "REPORTED_CONSENSUS_RANGE" if
++            methods["analyst_consensus"] and methods["analyst_consensus"].get("low")
++            and methods["analyst_consensus"].get("high") else "HEURISTIC_BLEND_PLUS_20_PERCENT",
++        "independent_target_verified": False, "verified_publication_time": False,
+     }
+ 
+ 
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -549,6 +549,14 @@
+                 score=score, rr=rr, regime=regime, profile=row_profile)
+         except Exception:
+             logger.exception("PM regime anchor review unavailable; allocation unchanged")
++        target_review = None
++        try:
++            from . import pm_target_basis_review
++            target_review = pm_target_basis_review.review(
++                row, price=price, target=target, stop=stop, score=score,
++                rr=rr, rr_points=breakdown["risk_reward_component"])
++        except Exception:
++            logger.exception("PM target basis review unavailable; allocation unchanged")
+         if regime_note:
+             cautions.append(regime_note)
+         sizing = _sizing(action, score, price, stop, equity, row_profile, row, sizing_policy=sizing_policy)
+@@ -621,6 +629,7 @@
+             "sector": row.get("sector"),
+             "regime": (regime or {}).get("status"),
+             "regime_anchor_review": anchor_review,
++            "target_basis_review": target_review,
+             "regime_playbook": (regime or {}).get("playbook"),
+             "reasons": reasons,
+             "cautions": cautions,
+--- a/backend/services/pm_brain.py
++++ b/backend/services/pm_brain.py
+@@ -96,6 +96,7 @@
+         "price_evidence": row.get("price_evidence") or {"status": "UNVERIFIED_MARK"},
+         "regime": row.get("regime"),
+         "regime_anchor_review": row.get("regime_anchor_review") if isinstance(row.get("regime_anchor_review"), dict) else None,
++        "target_basis_review": row.get("target_basis_review") if isinstance(row.get("target_basis_review"), dict) else None,
+         "case_score": _num(row.get("case_score")),
+         "strategy_confidence": _num(row.get("strategy_confidence")),
+         "route": row.get("route") or row.get("preferred_route"),
+--- a/backend/services/strategy_evidence.py
++++ b/backend/services/strategy_evidence.py
+@@ -94,6 +94,7 @@
+                     "mode": row.get("mode") or "UNKNOWN", "regime": row.get("regime") or "UNKNOWN",
+                     "price_evidence": row.get("price_evidence") or {"status": "UNVERIFIED_LEGACY_MARK"},
+                     "regime_anchor_review": row.get("regime_anchor_review") if isinstance(row.get("regime_anchor_review"), dict) else None,
++                    "target_basis_review": row.get("target_basis_review") if isinstance(row.get("target_basis_review"), dict) else None,
+                     "return_basis": "observed_signal_mark_to_exact_session_close",
+                     "research_only": True, "version": VERSION,
+                 })
+--- /dev/null
++++ b/backend/services/pm_target_basis_review.py
+@@ -0,0 +1,52 @@
++"""Read-only target provenance and score sensitivity. Never an order decision."""
++from . import portfolio_manager as pm
++from .strategy_source_integrity import finite
++
++def _selected(row):
++    nested = row.get("targets") or {}
++    for field, value in (("target_blended", row.get("target_blended")),
++                         ("targets.target_blended", nested.get("target_blended")),
++                         ("target_high", row.get("target_high")),
++                         ("targets.target_high", nested.get("target_high"))):
++        if value: # match legacy resolver selection, not a new qualification rule
++            return field, finite(value)
++    return None, None
++
++def _packet(row, field, target):
++    # A wrapper can copy an upstream model target but must match the selected
++    # value; an unrelated underlying source cannot establish target provenance.
++    for candidate in (row, row.get("raw_source")):
++        if not isinstance(candidate, dict):
++            continue
++        targets = candidate.get("targets") or {}
++        p = targets.get("target_basis_review")
++        if not isinstance(p, dict) or p.get("version")!="risk_target_basis_v1":
++            continue
++        key = field.split(".")[-1] if field else None
++        if candidate is not row:
++            upstream_field, upstream_value = _selected(candidate)
++            if upstream_value != target:
++                continue
++            key = upstream_field.split(".")[-1] if upstream_field else None
++        if key and finite(p.get(key)) == target and target > 0:
++            return p
++    return None
++
++def review(row, *, price, target, stop, score, rr, rr_points):
++    field, selected = _selected(row)
++    packet = _packet(row, field, selected) if selected is not None and selected==target else None
++    proxy = bool(row.get("target_is_proxy")) or "proxy" in str(row.get("target_source") or "").lower()
++    status = ("EXPLICIT_LANE_PROXY" if proxy else
++              "MATCHED_UNVERIFIED_MODEL_TARGET" if packet else
++              "UNVERIFIED_TARGET_SOURCE" if target > 0 else "NO_POSITIVE_TARGET")
++    no_target_score, no_target_parts = pm._pm_score(row, price, 0, stop)
++    return {
++        "authority": "SHADOW_ONLY", "status": status,
++        "selected_field": field, "reported_source_label": row.get("target_source"),
++        "selected_target": target, "model_basis": packet,
++        "risk_reward_verified": False, "legacy_risk_reward": round(rr, 2),
++        "legacy_rr_points": rr_points, "legacy_score": score,
++        "zero_target_rr_points": no_target_parts["risk_reward_component"],
++        "zero_target_score": no_target_score,
++        "sensitivity_only": True, "not_a_replacement_target_or_trade_decision": True,
++    }
+--- /dev/null
++++ b/backend/tests/test_pm_target_basis_review.py
+@@ -0,0 +1,90 @@
++from copy import deepcopy
++import pytest
++from services import risk_target, portfolio_manager as pm, pm_brain, strategy_evidence
++
++def candidate(targets, **kwargs):
++    return dict(ticker="SYNTH", price=10, stop_loss=9, targets=targets, scanner_family="CORE",
++                signals=["NEW_WINNER","CONTRACT_SURGE","MOMENTUM"], risk={"score":2},
++                trade_score=55, signal_score=10, learning_score=5, **kwargs)
++
++@pytest.mark.parametrize("signals", [[], ["unknown"], ["INSIDER_SELL","PEAD_BEARISH_CONFIRMED"], ["high_short_interest","upcoming_earnings"], ["a","a","b"]])
++def test_signal_targets_are_heuristic_not_independent(signals):
++    t=risk_target.compute_targets({"price":10}, signals, None)
++    e=t["target_basis_review"]
++    assert e["authority"]=="SHADOW_ONLY"
++    assert e["methods"]["signal_adjusted"]["basis"]=="HEURISTIC_SIGNAL_UPLIFT"
++    assert e["methods"]["signal_adjusted"]["distinct_label_count"]==len(set(signals))
++    assert e["independent_target_verified"] is False
++    assert e["verified_publication_time"] is False
++
++def test_contract_amount_is_not_verified_incremental_revenue():
++    t=risk_target.compute_targets({"price":10,"market_cap":100e6,"trailing_revenue":50e6,"sector":"technology"},["NEW_WINNER"],{"biggest_award":{"amount":500e6}})
++    e=t["target_basis_review"]["methods"]["contract_revenue_multiple"]
++    assert e["basis"]=="ASSUMED_CONTRACT_REVENUE_MULTIPLE"
++    assert e["assumed_years"]==5 and e["revenue_cap_fraction"]==.25
++    assert e["annualized_assumption"]==12.5e6
++    assert e["award_amount"]==500e6
++    assert e["incremental_revenue_verified"] is False
++    assert e["sector_multiple_date_basis"]=="ROUGH_US_2024_MEDIANS"
++
++def test_excluded_contract_not_in_blend_and_consensus_not_verified():
++    t=risk_target.compute_targets({"price":10,"market_cap":100e6,"trailing_revenue":50e6,"sector":"technology","analyst_target_mean":12,"analyst_target_low":8,"analyst_target_high":15},["NEW_WINNER"],{"biggest_award":{"amount":500e6}})
++    e=t["target_basis_review"]
++    assert set(e["included_methods"])=={"analyst_consensus","signal_adjusted"}
++    assert e["methods"]["analyst_consensus"]["basis"]=="REPORTED_CONSENSUS_UNVERIFIED_ASOF"
++    assert e["independent_target_verified"] is False
++
++def test_actual_pm_consumes_price_target_points_but_shadow_does_not_change_action():
++    t=risk_target.compute_targets({"price":10},["NEW_WINNER","CONTRACT_SURGE"],None)
++    r=candidate(t); saved=deepcopy(r)
++    rec=pm.evaluate_rows([r],equity=1000)[0]
++    e=rec["target_basis_review"]
++    assert e["status"]=="MATCHED_UNVERIFIED_MODEL_TARGET"
++    assert e["risk_reward_verified"] is False
++    assert e["legacy_risk_reward"]==rec["risk_reward"]
++    assert e["legacy_rr_points"]==rec["score_breakdown"]["risk_reward_component"]
++    assert e["zero_target_rr_points"]==0
++    assert e["sensitivity_only"] is True
++    assert rec["allocation_usd"]>0 and r==saved
++
++def test_high_fallback_range_is_not_independent():
++    t=risk_target.compute_targets({"price":10},["unknown"],None)
++    r=candidate(t); r["targets"]["target_blended"]=None
++    rec=pm.evaluate_rows([r],equity=1000)[0]
++    assert rec["target_basis_review"]["status"]=="MATCHED_UNVERIFIED_MODEL_TARGET"
++    assert rec["target_basis_review"]["selected_field"]=="targets.target_high"
++
++def test_wrapper_and_unmatched_override():
++    t=risk_target.compute_targets({"price":10},["NEW_WINNER","CONTRACT_SURGE"],None)
++    r=candidate({"target_blended":t["target_blended"]},raw_source={"targets":t})
++    assert pm.evaluate_rows([r])[0]["target_basis_review"]["status"]=="MATCHED_UNVERIFIED_MODEL_TARGET"
++    r["targets"]["target_blended"]=99
++    assert pm.evaluate_rows([r])[0]["target_basis_review"]["status"]=="UNVERIFIED_TARGET_SOURCE"
++
++def test_legacy_and_lane_proxy_never_claim_verified_rr():
++    for r,status in [(candidate({"target_blended":14},target_source="source_thesis_target"),"UNVERIFIED_TARGET_SOURCE"),
++                     (candidate({"target_blended":14},target_is_proxy=True),"EXPLICIT_LANE_PROXY")]:
++        e=pm.evaluate_rows([r])[0]["target_basis_review"]
++        assert e["status"]==status and e["risk_reward_verified"] is False
++
++def test_observation_and_episode_preserve_original_basis():
++    t=risk_target.compute_targets({"price":10},["NEW_WINNER","CONTRACT_SURGE"],None)
++    rec=pm.evaluate_rows([candidate(t)])[0]
++    obs=pm_brain.build_observation(rec,cycle_id="test",observed_at="2026-12-21T15:00:00+00:00")
++    assert obs["target_basis_review"]==rec["target_basis_review"]
++    episodes,_=strategy_evidence.episodes([obs])
++    assert episodes and all(e["target_basis_review"]==rec["target_basis_review"] for e in episodes)
++    del obs["target_basis_review"]
++    episodes,_=strategy_evidence.episodes([obs])
++    assert all(e["target_basis_review"] is None for e in episodes)
++
++def test_review_fault_preserves_every_legacy_recommendation_field(monkeypatch):
++    from services import pm_target_basis_review
++    r=candidate(risk_target.compute_targets({"price":10},["NEW_WINNER","CONTRACT_SURGE"],None))
++    before=pm.evaluate_rows([r])[0]
++    def fail(*args, **kwargs):
++        raise ValueError("synthetic review failure")
++    monkeypatch.setattr(pm_target_basis_review,"review",fail)
++    after=pm.evaluate_rows([r])[0]
++    assert after["target_basis_review"] is None
++    assert {k:v for k,v in before.items() if k!="target_basis_review"}=={k:v for k,v in after.items() if k!="target_basis_review"}
