@@ -1,0 +1,220 @@
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -3335,6 +3335,59 @@
+ 
+ 
++async def _analytics_ledger_protection(db) -> dict[str, Any]:
++    """Read saved open-lot classifications, not a new broker account check."""
++    result = {
++        "status": "UNVERIFIED",
++        "basis": "saved_open_filled_ledger_rows_not_broker_account_positions",
++        "account_coverage_verified": False,
++        "counts": None,
++        "reconciliation_at": None,
++        "reason": "reconciliation_missing_or_stale",
++    }
++    try:
++        state = await db.bot_state.find_one({"_id": "public_reconciliation"}, {"_id": 0}) or {}
++        stamp = state.get("last_success_at")
++        result["reconciliation_at"] = stamp
++        now = datetime.now(timezone.utc)
++        success = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
++        attempt = datetime.fromisoformat(str(state.get("last_attempt_at")).replace("Z", "+00:00"))
++        if (success.tzinfo is None or attempt.tzinfo is None
++                or not 0 <= (now - success).total_seconds() <= 900
++                or attempt > success or (state.get("last_result") or {}).get("ok") is not True):
++            return result
++        # This is a database-only read using the same native/monitored
++        # classification as management, not a fresh broker query.
++        coverage = await protection_coverage()
++        keys = ("filled_open", "broker_protected_open", "verified_monitored_open",
++                "protected_open", "unprotected_open")
++        counts = {key: coverage.get(key) for key in keys}
++        if any(type(value) is not int or value < 0 for value in counts.values()):
++            result["reason"] = "ledger_counts_incomplete"
++            return result
++        if counts["filled_open"] >= 500:
++            result["reason"] = "ledger_query_limit_reached"
++            return result
++        if (counts["broker_protected_open"] + counts["verified_monitored_open"] != counts["protected_open"]
++                or counts["protected_open"] + counts["unprotected_open"] != counts["filled_open"]):
++            result["reason"] = "ledger_counts_inconsistent"
++            return result
++        # Reconciliation may have run while the rows were being read.
++        after = await db.bot_state.find_one({"_id": "public_reconciliation"}, {"_id": 0}) or {}
++        if any(after.get(key) != state.get(key) for key in
++               ("last_success_at", "last_attempt_at", "last_result")):
++            result["reason"] = "reconciliation_changed_during_read"
++            return result
++        result.update(status="RECENT_LEDGER_ONLY", counts=counts,
++                      reason="not_account_bound_or_independently_broker_verified")
++        return result
++    except (ValueError, TypeError):
++        return result
++    except Exception:
++        result["reason"] = "saved_ledger_evidence_unavailable"
++        return result
++
++
+ async def analytics(limit: int = 500) -> dict[str, Any]:
+-    """Read-only Public execution and protection coverage metrics."""
++    """Read-only Public execution and separately labeled saved protection evidence."""
+     from .execution_costs import finite_number, measure_fill_costs
+ 
+@@ -3352,5 +3405,5 @@
+     by_strategy: Counter[str] = Counter()
+     filled = 0
+-    protected = 0
++    stored_submitted = 0
+     for row in rows:
+         strategy = str(row.get("strategy_id") or row.get("screener_id") or "UNATTRIBUTED")
+@@ -3382,5 +3435,5 @@
+             filled += 1
+             if row.get("protective_order_id") and row.get("protective_order_status") == "SUBMITTED":
+-                protected += 1
++                stored_submitted += 1
+     def summary(values: list[float], *, usd: bool = False, improvement: bool = False) -> dict[str, Any]:
+         result = {"n": len(values), "avg": round(sum(values) / len(values), 4 if usd else 2) if values else None}
+@@ -3398,6 +3451,12 @@
+         "status_counts": dict(status_counts),
+         "filled_records": filled,
+-        "protected_filled_records": protected,
+-        "protection_coverage_pct": round(protected / filled * 100, 2) if filled else None,
++        # Deprecated ambiguous fields intentionally remain null. A stored
++        # SUBMITTED flag is not proof of a working protective order today.
++        "protected_filled_records": None,
++        "protection_coverage_pct": None,
++        "stored_submitted_protection_records": stored_submitted,
++        "stored_submitted_protection_pct": round(stored_submitted / filled * 100, 2) if filled else None,
++        "stored_submitted_protection_basis": "sampled_filled_records_with_stored_order_id_and_SUBMITTED_status_including_closed_lots",
++        "current_ledger_protection": await _analytics_ledger_protection(db),
+         "slippage_bps": summary(slippage_bps),
+         "limit_relative_cost_bps": summary(slippage_bps),
+--- a/backend/tests/test_public_execution_helpers.py
++++ b/backend/tests/test_public_execution_helpers.py
+@@ -487,6 +487,9 @@
+     result = await public_execution.analytics()
+     assert result["filled_records"] == 1
+-    assert result["protected_filled_records"] == 1
+-    assert result["protection_coverage_pct"] == 100.0
++    assert result["protected_filled_records"] is None
++    assert result["protection_coverage_pct"] is None
++    assert result["stored_submitted_protection_records"] == 1
++    assert result["stored_submitted_protection_pct"] == 100.0
++    assert result["current_ledger_protection"]["status"] == "UNVERIFIED"
+     assert result["slippage_bps"]["avg"] == 50.0
+     assert result["arrival_mid_slippage_bps"]["avg"] == 29.94
+--- /dev/null
++++ b/backend/tests/test_protection_analytics_semantics.py
+@@ -0,0 +1,111 @@
++"""Historical submission flags are never current account coverage."""
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import public_execution as pe
++
++def db_fixture(monkeypatch, rows, state=None, coverage=None, error=False):
++    class Cursor:
++        def sort(self, *_args): return self
++        async def to_list(self, _limit): return rows
++    state_read = AsyncMock(return_value=state)
++    monkeypatch.setattr(pe, "get_db", lambda: SimpleNamespace(
++        tf_trades=SimpleNamespace(find=lambda *_args: Cursor()),
++        bot_state=SimpleNamespace(find_one=state_read)))
++    cov = AsyncMock(side_effect=RuntimeError("unavailable")) if error else AsyncMock(return_value=coverage)
++    monkeypatch.setattr(pe, "protection_coverage", cov)
++    return cov
++
++def recent_state():
++    now = datetime.now(timezone.utc).isoformat()
++    return {"last_success_at": now, "last_attempt_at": now, "last_result": {"ok": True}}
++
++def ledger(n=3, native=1, monitor=1):
++    return {"filled_open":n, "broker_protected_open":native, "verified_monitored_open":monitor,
++            "protected_open":native+monitor, "unprotected_open":n-native-monitor}
++
++@pytest.mark.asyncio
++async def test_closed_submitted_record_is_not_current_coverage(monkeypatch):
++    db_fixture(monkeypatch,[{"fill_status":"FILLED","status":"CLOSED","protective_order_id":"old",
++                             "protective_order_status":"SUBMITTED"}],recent_state(),ledger())
++    r=await pe.analytics()
++    assert r["stored_submitted_protection_records"]==1
++    assert r["stored_submitted_protection_pct"]==100
++    assert r["protection_coverage_pct"] is None
++    assert r["protected_filled_records"] is None
++    assert r["current_ledger_protection"]["status"]=="RECENT_LEDGER_ONLY"
++    assert r["current_ledger_protection"]["counts"]["broker_protected_open"]==1
++    assert r["current_ledger_protection"]["counts"]["verified_monitored_open"]==1
++    assert r["current_ledger_protection"]["counts"]["unprotected_open"]==1
++    assert r["current_ledger_protection"]["account_coverage_verified"] is False
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("state", [None, {"last_success_at":"bad"},
++    {"last_success_at":"2999-01-01T00:00:00+00:00"},
++    {"last_success_at":"2000-01-01T00:00:00+00:00"},
++    {"last_success_at":"2026-12-25T08:00:00+00:00","last_result":{"ok":False}}])
++async def test_missing_stale_future_or_failed_reconciliation_is_unknown(monkeypatch,state):
++    cov=db_fixture(monkeypatch,[],state,ledger())
++    r=await pe.analytics()
++    assert r["current_ledger_protection"]["status"]=="UNVERIFIED"
++    assert r["current_ledger_protection"]["counts"] is None
++    assert r["protection_coverage_pct"] is None
++    cov.assert_not_awaited()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("coverage,error",[(ledger(500,500,0),False),(ledger(2,2,1),False),(None,True)])
++async def test_capped_inconsistent_or_unavailable_ledger_is_unknown(monkeypatch,coverage,error):
++    db_fixture(monkeypatch,[],recent_state(),coverage,error)
++    r=await pe.analytics()
++    assert r["current_ledger_protection"]["status"]=="UNVERIFIED"
++    assert r["current_ledger_protection"]["counts"] is None
++
++@pytest.mark.asyncio
++async def test_empty_ledger_is_not_proof_of_empty_account(monkeypatch):
++    db_fixture(monkeypatch,[],recent_state(),ledger(0,0,0))
++    r=await pe.analytics()
++    assert r["current_ledger_protection"]["counts"]["filled_open"]==0
++    assert r["current_ledger_protection"]["account_coverage_verified"] is False
++    assert r["protection_coverage_pct"] is None
++
++@pytest.mark.asyncio
++async def test_actual_ledger_classifies_native_fraction_monitor_and_below_floor(monkeypatch):
++    now=datetime.now(timezone.utc).isoformat()
++    base={"broker_base":pe.BROKER_BASE,"status":"OPEN","fill_status":"FILLED","qty_remaining":2,
++          "protective_order_id":"existing","protective_order_status":"WORKING",
++          "protective_order_qty":2,"protective_stop_price":9.5,
++          "pm_active_stop":9.5,"protective_order_checked_at":now}
++    rows=[dict(base,ticker="NATIVE"),
++          dict(base,ticker="BELOW",protective_stop_price=9),
++          dict(base,ticker="PARTIAL",qty_remaining=2.5),
++          dict(base,ticker="MONITOR",qty_remaining=0.5,protective_order_id=None,
++               protective_order_status="REJECTED",pm_ratchet_plan={"enabled":True},
++               protection_state="MONITORED_EXIT_ONLY",pm_last_ratchet_check=now)]
++    history=rows+[dict(base,status="CLOSED",ticker="OLD",protective_order_status="SUBMITTED")]
++    class Cursor:
++        def __init__(self, records): self.records=records
++        def sort(self,*args): return self
++        async def to_list(self,limit): return self.records[:limit]
++    state=recent_state()
++    monkeypatch.setattr(pe,"get_db",lambda:SimpleNamespace(
++      tf_trades=SimpleNamespace(find=lambda query,_:Cursor(rows if query.get("status")=="OPEN" else history)),
++      bot_state=SimpleNamespace(find_one=AsyncMock(return_value=state))))
++    monkeypatch.setattr(pe,"_public_session_now",lambda *args:"CORE")
++    monkeypatch.setattr(pe,"_exit_order_shape",lambda qty,**kw:({"quantity":qty},None))
++    r=await pe.analytics()
++    assert r["stored_submitted_protection_pct"]==20.0
++    assert r["protection_coverage_pct"] is None
++    assert r["current_ledger_protection"]["counts"]==ledger(4,1,1)
++
++@pytest.mark.asyncio
++async def test_changed_reconciliation_withholds_counts(monkeypatch):
++    state=recent_state()
++    db_fixture(monkeypatch,[],state,ledger())
++    changed=dict(state,last_result={"ok":False})
++    db=pe.get_db()
++    db.bot_state.find_one.side_effect=[state,changed]
++    monkeypatch.setattr(pe,"get_db",lambda:db)
++    r=await pe.analytics()
++    assert r["current_ledger_protection"]["counts"] is None
++    assert r["current_ledger_protection"]["reason"]=="reconciliation_changed_during_read"
