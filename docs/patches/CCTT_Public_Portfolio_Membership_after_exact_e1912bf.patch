@@ -1,0 +1,574 @@
+--- /dev/null
++++ b/backend/services/public_membership.py
+@@ -0,0 +1,149 @@
++"""Reporting-only checks of the received Public position and order lists.
++
++Not proof of broker account completeness, permission, or trading eligibility.
++Does not change the incumbent normalized portfolio passed to the PM.
++"""
++from collections import Counter
++from decimal import Decimal, InvalidOperation
++
++CONSISTENT = "CONSISTENT_RECEIVED_LIST"
++UNKNOWN = "UNVERIFIED"
++LEGACY = "LEGACY_UNKNOWN"
++SCOPE = "RECEIVED_LISTS_ONLY"
++TERMINAL = {"FILLED", "CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}
++OPEN = {"NEW", "OPEN", "WORKING", "ACCEPTED", "PARTIALLY_FILLED", "PENDING",
++        "PENDING_NEW", "PENDING_CANCEL", "PENDING_REPLACE", "CANCEL_PENDING",
++        "REPLACE_PENDING", "QUEUED", "SUBMITTED"}
++
++
++def _text(value, *, upper=False):
++    if not isinstance(value, str) or not value.strip():
++        return None
++    return value.strip().upper() if upper else value.strip()
++
++
++def _identity(values, *, upper=False):
++    present = [v for v in values if v is not None]
++    cleaned = [_text(v, upper=upper) for v in present]
++    return cleaned[0] if cleaned and None not in cleaned and len(set(cleaned)) == 1 else None
++
++
++def _symbol(row):
++    instrument = row.get("instrument")
++    if instrument is not None and not isinstance(instrument, dict):
++        return None
++    return _identity((row.get("symbol"), row.get("ticker"), (instrument or {}).get("symbol")), upper=True)
++
++
++def _positive(value):
++    try:
++        n = Decimal(str(value))
++        return n if n.is_finite() and n > 0 else None
++    except (InvalidOperation, ValueError, TypeError):
++        return None
++
++
++def _quantity(row):
++    present = [row.get(k) for k in ("quantity", "qty", "shares", "qty_remaining") if row.get(k) is not None]
++    values = [_positive(v) for v in present]
++    return values[0] if values and None not in values and len(set(values)) == 1 else None
++
++
++def capture(payload, normalized_positions, normalized_open_orders):
++    """Inspect raw receipt and the actual normalized result without modifying either."""
++    positions = payload.get("positions")
++    holdings = payload.get("holdings")
++    selected = positions or holdings or []
++    orders = payload.get("orders")
++    pos_issues, order_issues = Counter(), Counter()
++    if positions is not None and holdings is not None and positions != holdings:
++        pos_issues["conflicting_position_aliases"] += 1
++    if not isinstance(selected, list) or not isinstance(orders, list):
++        return {"scope": SCOPE, "positions_status": UNKNOWN, "orders_status": UNKNOWN}
++    # Do not claim server-side completeness; only quarantine explicit indications
++    # of a continuation or truncation, without retaining the token itself.
++    if any(payload.get(k) not in (None, False, "") for k in ("hasMore", "has_more", "nextPageToken", "next_page_token", "truncated")):
++        pos_issues["continuation_or_truncation_indicated"] += 1
++        order_issues["continuation_or_truncation_indicated"] += 1
++    pos_ids = Counter()
++    for row in selected:
++        if not isinstance(row, dict):
++            pos_issues["malformed_position"] += 1
++            continue
++        symbol, qty = _symbol(row), _quantity(row)
++        if symbol is None:
++            pos_issues["missing_or_conflicting_position_symbol"] += 1
++        else:
++            pos_ids[symbol] += 1
++        if qty is None:
++            pos_issues["missing_invalid_or_conflicting_position_quantity"] += 1
++    pos_issues["duplicate_position_symbols"] = sum(n-1 for n in pos_ids.values() if n > 1)
++    if len(selected) != len(normalized_positions):
++        pos_issues["position_normalization_count_mismatch"] += 1
++    # Verify the symbol and quantity survive the normalizer, not merely the count.
++    if not any(pos_issues.values()):
++        expected = {_symbol(r): _quantity(r) for r in selected}
++        actual = {r.get("ticker"): _positive(r.get("quantity")) for r in normalized_positions}
++        if expected.keys() != actual.keys() or any(actual[k] is None or abs(expected[k]-actual[k]) > Decimal("0.00000001") for k in expected):
++            pos_issues["position_normalization_value_mismatch"] += 1
++    order_ids, open_ids = Counter(), Counter()
++    terminal_count = 0
++    for row in orders:
++        if not isinstance(row, dict):
++            order_issues["malformed_order"] += 1
++            continue
++        oid = _identity((row.get("orderId"), row.get("id")))
++        status = _identity((row.get("status"), row.get("orderStatus")), upper=True)
++        if oid is None:
++            order_issues["missing_or_conflicting_order_identity"] += 1
++        else:
++            order_ids[oid] += 1
++        if status in TERMINAL:
++            terminal_count += 1
++        elif status in OPEN:
++            if oid:
++                open_ids[oid] += 1
++            if _symbol(row) is None:
++                order_issues["open_order_symbol_unverified"] += 1
++        else:
++            order_issues["order_disposition_unverified"] += 1
++    order_issues["duplicate_order_ids"] = sum(n-1 for n in order_ids.values() if n > 1)
++    if len(orders) != terminal_count + len(normalized_open_orders):
++        order_issues["order_normalization_count_mismatch"] += 1
++    if not any(order_issues.values()) and open_ids != Counter(r.get("id") for r in normalized_open_orders):
++        order_issues["order_normalization_identity_mismatch"] += 1
++    return {"scope": SCOPE, "positions_status": UNKNOWN if any(pos_issues.values()) else CONSISTENT,
++            "orders_status": UNKNOWN if any(order_issues.values()) else CONSISTENT,
++            "raw_position_count": len(selected), "normalized_position_count": len(normalized_positions),
++            "raw_order_count": len(orders), "normalized_open_order_count": len(normalized_open_orders),
++            "terminal_order_count": terminal_count,
++            "position_issues": {k:v for k,v in pos_issues.items() if v},
++            "order_issues": {k:v for k,v in order_issues.items() if v}}
++
++
++def snapshot_status(section):
++    """Check persisted metadata against the saved arrays and count fields."""
++    ev = section.get("membership_evidence")
++    if ev is None:
++        return LEGACY, LEGACY
++    if not isinstance(ev, dict) or ev.get("scope") != SCOPE:
++        return UNKNOWN, UNKNOWN
++    def integer(v):
++        return type(v) is int and v >= 0
++    p, o = section.get("positions"), section.get("open_orders")
++    pc, oc = ev.get("normalized_position_count"), ev.get("normalized_open_order_count")
++    rawp, rawo, terminal = ev.get("raw_position_count"), ev.get("raw_order_count"), ev.get("terminal_order_count")
++    p_ok = (ev.get("positions_status") == CONSISTENT and all(integer(v) for v in (pc, rawp, section.get("position_count")))
++            and isinstance(p, list) and rawp == pc == len(p) == section["position_count"]
++            and not ev.get("position_issues"))
++    o_ok = (ev.get("orders_status") == CONSISTENT and all(integer(v) for v in (oc, rawo, terminal, section.get("open_order_count")))
++            and isinstance(o, list) and rawo == oc + terminal and oc == len(o) == section["open_order_count"]
++            and not ev.get("order_issues"))
++    if p_ok:
++        symbols = [_text(row.get("symbol"), upper=True) if isinstance(row, dict) and _positive(row.get("qty")) is not None else None for row in p]
++        p_ok = None not in symbols and len(set(symbols)) == len(symbols)
++    if o_ok:
++        ids = [_text(row.get("id")) if isinstance(row, dict) and _text(row.get("symbol"), upper=True)
++               and _text(row.get("status"), upper=True) in OPEN else None for row in o]
++        o_ok = None not in ids and len(set(ids)) == len(ids)
++    return (CONSISTENT if p_ok else UNKNOWN, CONSISTENT if o_ok else UNKNOWN)
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -1565,4 +1565,10 @@
+             "submitted_at": order.get("createdAt") or order.get("submittedAt"),
+         })
++    from .public_membership import capture
++    try:
++        membership_evidence = capture(payload, positions, open_orders)
++    except Exception:
++        # Reporting metadata must not alter the incumbent trading adapter.
++        membership_evidence = {"scope": "RECEIVED_LISTS_ONLY", "positions_status": "UNVERIFIED", "orders_status": "UNVERIFIED"}
+     total_value = _num(payload.get("totalAccountValue") or payload.get("total_account_value"))
+     cash = _cash_buying_power(payload)
+@@ -1581,4 +1587,5 @@
+         "equity_source": equity_source,
+         "cash_buying_power": round(cash, 2) if cash is not None else None,
++        "membership_evidence": membership_evidence,
+         "positions": positions,
+         "position_count": len(positions),
+--- a/backend/services/scheduler.py
++++ b/backend/services/scheduler.py
+@@ -445,4 +445,5 @@
+             "status": "UNVERIFIED" if public_unverified else "OBSERVED",
+             "broker": "public" if use_public_equities else "alpaca",
++            "membership_evidence": public_equity.get("membership_evidence") if use_public_equities else None,
+             "account": {
+                 "status": "UNVERIFIED" if public_unverified else ("ACTIVE" if use_public_equities else (equity_account or {}).get("status")),
+--- a/backend/services/daily_pnl.py
++++ b/backend/services/daily_pnl.py
+@@ -6,4 +6,5 @@
+ 
+ from .public_sessions import ET, exchange
++from .public_membership import CONSISTENT, UNKNOWN, snapshot_status
+ 
+ LIMIT = 10000
+@@ -62,12 +63,14 @@
+              and account.get('status') == 'ACTIVE' and at and boundary - MAX_AGE <= at <= boundary
+              and provenance_valid and request_valid and not identity_conflict and equity is not None and isinstance(positions, list) and section.get('position_count') == len(positions))
++    position_membership, order_membership = snapshot_status(section)
+     return dict(timestamp=at.isoformat() if at else None, boundary=boundary.isoformat(), equity=equity if valid else None,
+-                positions=positions if valid else None, account_key=account.get('account_key'),
++                positions=positions if valid and position_membership != UNKNOWN else None,
++                position_membership_status=position_membership, order_membership_status=order_membership, account_key=account.get('account_key'),
+                 account_identity_status=identity_status,
+                 equity_source=source, account_received_at=received.isoformat() if received else None,
+                 account_request_started_at=requested.isoformat() if requested else None,
+                 ledger_cutoff=(received or at).isoformat() if received or at else None,
+-                orders=section.get('open_orders') if valid else None,
+-                status=('OBSERVED' if source == 'BROKER_TOTAL' and requested and account.get('account_key') and identity_status == 'MATCHED_RESPONSE' else 'PROVISIONAL') if valid else 'STALE_OR_UNAVAILABLE')
++                orders=section.get('open_orders') if valid and order_membership != UNKNOWN else None,
++                status=('OBSERVED' if source == 'BROKER_TOTAL' and requested and account.get('account_key') and identity_status == 'MATCHED_RESPONSE' and position_membership == order_membership == CONSISTENT else 'PROVISIONAL') if valid else 'STALE_OR_UNAVAILABLE')
+ 
+ 
+@@ -206,4 +209,6 @@
+     if any('broker_market_value' not in position for snap in (o, c) for position in (snap['positions'] or [])):
+         notes.append('Historical position-value provenance missing; nonzero retained marks are provisional and ambiguous zeros are unknown.')
++    if not all(s['position_membership_status'] == s['order_membership_status'] == CONSISTENT for s in (o,c)):
++        notes.append('Received position or order membership is unverified; older snapshots lack raw membership evidence.')
+     if not source_ready:
+         notes.append('Posted accounting does not verify this interval or a retained read limit was reached.')
+@@ -286,5 +291,5 @@
+     if source_ready and parts['open_pnl_change_gross'] is None:
+         notes.append('Open P&L requires matching broker quantities, retained lot costs, valid position values and fresh marks at both snapshots.')
+-    protection = _protection(c) if scope else None
++    protection = _protection(c) if scope and c["position_membership_status"] == c["order_membership_status"] == CONSISTENT else None
+     for s in (o, c):
+         s.pop('positions')
+--- a/backend/services/saved_protection.py
++++ b/backend/services/saved_protection.py
+@@ -7,4 +7,5 @@
+ from .db import get_db
+ from .public_sessions import session_now
++from .public_membership import CONSISTENT, snapshot_status
+ 
+ 
+@@ -100,4 +101,6 @@
+     if not ready:
+         return _unverified(snap, "Public broker snapshot missing, stale, incomplete or unavailable")
++    if snapshot_status(eq) != (CONSISTENT, CONSISTENT):
++        return _unverified(snap, "Received Public position or order membership unverified")
+     account = eq.get("account") or {}
+     if account.get("account_identity_status") == "CONFLICT":
+--- a/backend/services/data_quality.py
++++ b/backend/services/data_quality.py
+@@ -204,4 +204,17 @@
+ 
+ 
++def _display_snapshot_totals(latest):
++    from .public_membership import CONSISTENT, snapshot_status
++    eq = latest.get("equities") or {}
++    opt = latest.get("options") or {}
++    totals = latest.get("totals") or {}
++    if eq.get("broker") == "public" and snapshot_status(eq) != (CONSISTENT, CONSISTENT):
++        totals = {}
++        eq = {}
++    return {"snapshot_at": latest.get("snapshot_at"), "totals": totals,
++            "equities": {"position_count": eq.get("position_count"), "unrealized_pl": eq.get("unrealized_pl")},
++            "options": {"position_count": opt.get("position_count"), "unrealized_pl": opt.get("unrealized_pl")}}
++
++
+ async def _live_positions_row() -> tuple[dict[str, Any], dict[str, Any]]:
+     db = get_db()
+@@ -211,5 +224,9 @@
+     status, _ = _status_from_age(age, CRITICAL_MAX_AGE_MINUTES["live_positions"])
+     totals = latest.get("totals") or {}
+-    detail = f"{totals.get('positions', 0)} positions / {totals.get('open_orders', 0)} open orders"
++    from .public_membership import CONSISTENT, snapshot_status
++    eq = latest.get("equities") or {}
++    membership_known = eq.get("broker") != "public" or snapshot_status(eq) == (CONSISTENT, CONSISTENT)
++    detail = (f"{totals.get('positions', 'UNKNOWN')} positions / {totals.get('open_orders', 'UNKNOWN')} open orders"
++              if membership_known else "Public received membership unverified (reporting only)")
+     row = _qc_row(
+         "live_positions",
+@@ -766,16 +783,5 @@
+             "down": sum(1 for r in rows if r.get("status") == "DOWN"),
+         },
+-        "latest_positions": {
+-            "snapshot_at": latest_positions.get("snapshot_at"),
+-            "totals": latest_positions.get("totals") or {},
+-            "equities": {
+-                "position_count": (latest_positions.get("equities") or {}).get("position_count", 0),
+-                "unrealized_pl": (latest_positions.get("equities") or {}).get("unrealized_pl"),
+-            },
+-            "options": {
+-                "position_count": (latest_positions.get("options") or {}).get("position_count", 0),
+-                "unrealized_pl": (latest_positions.get("options") or {}).get("unrealized_pl"),
+-            },
+-        },
++        "latest_positions": _display_snapshot_totals(latest_positions),
+         "checks": rows,
+     }
+--- /dev/null
++++ b/backend/tests/test_public_membership_evidence.py
+@@ -0,0 +1,144 @@
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import public_execution as pe, scheduler, trade_floor, options_desk, daily_pnl, saved_protection
++
++START=datetime(2026,12,21,14,30,tzinfo=timezone.utc)
++END=START+timedelta(hours=6)
++
++def raw_position(**kw):
++    return {"instrument":{"symbol":"TEST"},"quantity":"2","currentValue":"20",**kw}
++
++def raw_order(**kw):
++    return {"orderId":"id-1","instrument":{"symbol":"TEST"},"side":"SELL","orderType":"STOP_LIMIT","status":"NEW","quantity":"2",**kw}
++
++def fixture(monkeypatch, body):
++    calls=[]
++    class Client:
++        cfg=SimpleNamespace(account_id="fixture")
++        async def __aenter__(self): return self
++        async def __aexit__(self,*args): pass
++        async def portfolio(self):
++            calls.append(1)
++            return {"positions":[],"orders":[],"accountId":"fixture","totalAccountValue":100,
++                    "buyingPower":{"cashOnlyBuyingPower":80},**body}
++    monkeypatch.setattr(pe,"enabled",lambda:True)
++    monkeypatch.setattr(pe.public_api,"PublicAPIClient",lambda **kw:Client())
++    return calls
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("body,positions_status,orders_status",[
++    ({"positions":[{"quantity":"2"}]},"UNVERIFIED","CONSISTENT_RECEIVED_LIST"),
++    ({"positions":[raw_position(quantity=None)]},"UNVERIFIED","CONSISTENT_RECEIVED_LIST"),
++    ({"positions":[raw_position(quantity=True)]},"UNVERIFIED","CONSISTENT_RECEIVED_LIST"),
++    ({"positions":[raw_position(quantity="0",shares="2")]},"UNVERIFIED","CONSISTENT_RECEIVED_LIST"),
++    ({"positions":[raw_position(quantity="2",shares="3")]},"UNVERIFIED","CONSISTENT_RECEIVED_LIST"),
++    ({"positions":[raw_position(symbol="OTHER")]},"UNVERIFIED","CONSISTENT_RECEIVED_LIST"),
++    ({"positions":[raw_position(),raw_position()]},"UNVERIFIED","CONSISTENT_RECEIVED_LIST"),
++    ({"holdings":[raw_position()]},"UNVERIFIED","CONSISTENT_RECEIVED_LIST"),
++    ({"orders":[None]},"CONSISTENT_RECEIVED_LIST","UNVERIFIED"),
++    ({"orders":[raw_order(orderId=None)]},"CONSISTENT_RECEIVED_LIST","UNVERIFIED"),
++    ({"orders":[raw_order(status=None)]},"CONSISTENT_RECEIVED_LIST","UNVERIFIED"),
++    ({"orders":[raw_order(instrument={})]},"CONSISTENT_RECEIVED_LIST","UNVERIFIED"),
++    ({"orders":[raw_order(id="id-other")]},"CONSISTENT_RECEIVED_LIST","UNVERIFIED"),
++    ({"orders":[raw_order(),raw_order(status="FILLED")]},"CONSISTENT_RECEIVED_LIST","UNVERIFIED"),
++    ({"hasMore":True},"UNVERIFIED","UNVERIFIED"),
++    ({"nextPageToken":"opaque"},"UNVERIFIED","UNVERIFIED"),
++    ({"positions":[raw_position()],"orders":[raw_order(),raw_order(orderId="id-2",status="FILLED")]},"CONSISTENT_RECEIVED_LIST","CONSISTENT_RECEIVED_LIST"),
++    ({},"CONSISTENT_RECEIVED_LIST","CONSISTENT_RECEIVED_LIST"),
++])
++async def test_report_membership_without_changing_legacy_ok(monkeypatch,body,positions_status,orders_status):
++    calls=fixture(monkeypatch,body)
++    state=await pe._read_portfolio_state()
++    assert calls==[1] and state["ok"] is True and state["equity"]==100
++    ev=state["membership_evidence"]
++    assert ev["positions_status"]==positions_status and ev["orders_status"]==orders_status
++    assert ev["normalized_position_count"]==state["position_count"]
++    assert ev["normalized_open_order_count"]==state["open_order_count"]
++    assert "opaque" not in str(ev) and "id-1" not in str(ev) and "TEST" not in str(ev)
++
++def evidence(p="CONSISTENT_RECEIVED_LIST",o="CONSISTENT_RECEIVED_LIST",n=0,m=0):
++    return {"positions_status":p,"orders_status":o,"raw_position_count":n,"normalized_position_count":n,
++            "raw_order_count":m,"normalized_open_order_count":m,"terminal_order_count":0,
++            "scope":"RECEIVED_LISTS_ONLY"}
++
++def snapshot(at,ev=None):
++    s={"snapshot_at":at.isoformat(),"equities":{"broker":"public","status":"OBSERVED","position_count":0,
++       "open_order_count":0,"positions":[],"open_orders":[],"account":{"status":"ACTIVE","equity":100,
++       "account_key":"a"*20,"account_identity_status":"MATCHED_RESPONSE","account_received_at":at.isoformat(),
++       "account_request_started_at":at.isoformat(),"equity_source":"BROKER_TOTAL"}}}
++    if ev is not None:s["equities"]["membership_evidence"]=ev
++    return s
++
++def test_bad_membership_keeps_equity_but_withholds_open_pnl_and_protection():
++    a=snapshot(START,evidence());b=snapshot(END,evidence(p="UNVERIFIED"))
++    r=daily_pnl.bridge(a,b,[],[],{"ok":True,"generated_at":END.isoformat()},START,END,account_key="a"*20)
++    assert r["equity_change"]==0
++    assert r["components"]["open_pnl_change_gross"] is None and r["components"]["unexplained_residual"] is None
++    assert r["closing_protection"] is None
++
++def test_bad_orders_keep_pnl_but_not_protection():
++    a=snapshot(START,evidence());b=snapshot(END,evidence(o="UNVERIFIED"))
++    r=daily_pnl.bridge(a,b,[],[],{"ok":True,"generated_at":END.isoformat()},START,END,account_key="a"*20)
++    assert r["equity_change"]==0 and r["components"]["open_pnl_change_gross"]==0
++    assert r["closing_protection"] is None and r["status"]=="PROVISIONAL"
++
++def test_legacy_without_membership_never_observed():
++    a=snapshot(START);b=snapshot(END)
++    r=daily_pnl.bridge(a,b,[],[],{"ok":True,"generated_at":END.isoformat()},START,END,account_key="a"*20)
++    assert r["equity_change"]==0 and r["status"]=="PROVISIONAL"
++
++@pytest.mark.parametrize("ev",[None,evidence(p="UNVERIFIED"),evidence(o="UNVERIFIED"),evidence(n=1)])
++def test_protection_no_empty_claim_from_unverified_membership(ev):
++    r=saved_protection.build(snapshot(END,ev),[],END)
++    assert not r["ok"] and r["count"] is None
++
++def test_consistent_received_empty_list_is_saved_observation_not_live_proof():
++    r=saved_protection.build(snapshot(END,evidence()),[],END)
++    assert r["ok"] and r["count"]==0
++
++@pytest.mark.asyncio
++async def test_scheduler_preserves_metadata_without_changing_runtime_receipt_status(monkeypatch):
++    ev=evidence(p="UNVERIFIED")
++    state={"ok":True,"broker":"public","equity":100,"cash_buying_power":80,"positions":[],"open_orders":[],"membership_evidence":ev}
++    monkeypatch.setattr(pe,"enabled",lambda:True)
++    monkeypatch.setattr(pe,"portfolio_state",AsyncMock(return_value=state))
++    monkeypatch.setattr(trade_floor,"list_positions",AsyncMock(return_value=[]))
++    monkeypatch.setattr(trade_floor,"list_orders",AsyncMock(return_value=[]))
++    monkeypatch.setattr(trade_floor,"get_account",AsyncMock(return_value={"equity":1000}))
++    monkeypatch.setattr(options_desk,"positions",AsyncMock(return_value={"ok":True,"positions":[]}))
++    monkeypatch.setattr(options_desk,"orders",AsyncMock(return_value={"ok":True,"orders":[]}))
++    monkeypatch.setattr(options_desk,"account",AsyncMock(return_value={"ok":True,"account":{}}))
++    class C:
++        async def insert_one(self,row):self.row=row
++        async def update_one(self,q,u,**kw):self.row=u["$set"]
++    db=SimpleNamespace(live_position_snapshots=C(),bot_state=C())
++    monkeypatch.setattr(scheduler,"get_db",lambda:db)
++    result=await scheduler.persist_live_position_snapshot()
++    assert result["ok"] is True and pe.portfolio_state.await_count==1
++    assert db.bot_state.row["equities"]["membership_evidence"]==ev
++
++def test_quality_display_does_not_publish_incomplete_account_totals():
++    from services.data_quality import _display_snapshot_totals
++    s=snapshot(END,evidence(p="UNVERIFIED"));s["totals"]={"positions":0,"open_orders":0,"unrealized_pl":0}
++    r=_display_snapshot_totals(s)
++    assert r["totals"]=={} and r["equities"]["position_count"] is None
++    assert s["totals"]["positions"]==0  # original source unchanged
++
++@pytest.mark.asyncio
++async def test_reporting_capture_fault_does_not_change_portfolio_adapter(monkeypatch):
++    from services import public_membership
++    calls=fixture(monkeypatch,{"positions":[raw_position()]})
++    def fail(*args): raise RuntimeError("diagnostic failed")
++    monkeypatch.setattr(public_membership,"capture",fail)
++    state=await pe._read_portfolio_state()
++    assert calls==[1] and state["ok"] is True and state["position_count"]==1
++    assert state["membership_evidence"]["positions_status"]=="UNVERIFIED"
++
++def test_persisted_metadata_must_match_actual_rows_not_only_count():
++    from services.public_membership import snapshot_status
++    s=snapshot(END,evidence(n=1,m=1))
++    s["equities"].update(position_count=1,open_order_count=1,positions=[{"symbol":"TEST","qty":True}],
++                         open_orders=[{"id":None,"symbol":"TEST","status":"NEW"}])
++    assert snapshot_status(s["equities"])==("UNVERIFIED","UNVERIFIED")
+--- a/backend/tests/test_saved_protection.py
++++ b/backend/tests/test_saved_protection.py
+@@ -1,4 +1,8 @@
+ from datetime import datetime,timezone
+-from services.saved_protection import build
++from services.saved_protection import build as _build
++from services.public_membership import CONSISTENT
++def build(s, rows, now):
++ eq=s["equities"]; p=len(eq["positions"]); o=len(eq["open_orders"]); eq["membership_evidence"]={"scope":"RECEIVED_LISTS_ONLY","positions_status":CONSISTENT,"orders_status":CONSISTENT,"raw_position_count":p,"normalized_position_count":p,"raw_order_count":o,"normalized_open_order_count":o,"terminal_order_count":0}
++ return _build(s, rows, now)
+ NOW=datetime(2026,12,21,15,0,tzinfo=timezone.utc)
+ STAMP="2026-12-21T14:59:30Z"
+--- a/backend/tests/test_saved_protection_account_evidence.py
++++ b/backend/tests/test_saved_protection_account_evidence.py
+@@ -2,5 +2,9 @@
+ from copy import deepcopy
+ import pytest
+-from services.saved_protection import build
++from services.saved_protection import build as _build
++from services.public_membership import CONSISTENT
++def build(s, rows, now):
++    eq=s["equities"]; p=len(eq["positions"]); o=len(eq["open_orders"]); eq["membership_evidence"]={"scope":"RECEIVED_LISTS_ONLY","positions_status":CONSISTENT,"orders_status":CONSISTENT,"raw_position_count":p,"normalized_position_count":p,"raw_order_count":o,"normalized_open_order_count":o,"terminal_order_count":0}
++    return _build(s, rows, now)
+ 
+ NOW=datetime(2026,12,21,15,0,tzinfo=timezone.utc)
+@@ -103,5 +107,5 @@
+     s,r=setup();native(s,r);s["equities"]["open_orders"].append(dict(s["equities"]["open_orders"][0],symbol="OTHER"))
+     s["equities"]["open_order_count"]=2
+-    assert row(s,r)["status"]=="BROKER_ORDER_ID_UNVERIFIED"
++    assert not build(s,[r],NOW)["ok"]  # malformed membership now withheld before per-order inference
+ 
+ def test_unverified_empty_not_verified_account():
+--- a/backend/tests/test_daily_pnl.py
++++ b/backend/tests/test_daily_pnl.py
+@@ -54,5 +54,6 @@
+     a,b,events,lots,state = fixture()
+     b['equities']['account']['equity'] = 221
+-    b['equities']['open_orders'] = [{'symbol':'TEST','side':'SELL','type':'STOP_LIMIT','status':'NEW','stop_price':10,'qty':6,'filled_quantity':0}]
++    b['equities']['open_orders'] = [{'id':'stop','symbol':'TEST','side':'SELL','type':'STOP_LIMIT','status':'NEW','stop_price':10,'qty':6,'filled_quantity':0}]
++    b['equities'].update(open_order_count=1, membership_evidence={'scope':'RECEIVED_LISTS_ONLY','positions_status':'CONSISTENT_RECEIVED_LIST','orders_status':'CONSISTENT_RECEIVED_LIST','raw_position_count':1,'normalized_position_count':1,'raw_order_count':1,'normalized_open_order_count':1,'terminal_order_count':0})
+     assert run((a,b,events,lots,state))['components']['unexplained_residual'] == -2
+     b['equities']['positions'][0]['qty'] = 6.25
+@@ -90,4 +91,6 @@
+     for row, at in ((a,START),(b,END)):
+         row['equities']['account']['account_request_started_at'] = at.isoformat()
++    for row in (a,b):
++        row['equities'].update(open_order_count=0, membership_evidence={'scope':'RECEIVED_LISTS_ONLY','positions_status':'CONSISTENT_RECEIVED_LIST','orders_status':'CONSISTENT_RECEIVED_LIST','raw_position_count':1,'normalized_position_count':1,'raw_order_count':0,'normalized_open_order_count':0,'terminal_order_count':0})
+     assert run((a,b,events,lots,state))['status'] == 'OBSERVED'
+     b['equities']['account']['account_received_at'] = (END-timedelta(minutes=6)).isoformat()
+@@ -135,5 +138,5 @@
+              'cash_cost': 100, 'buy_fees': 0, 'exit_allocations': []}]
+     result = run((a,b,[],lots,{'ok':True,'generated_at':END.isoformat()}))
+-    assert result['status'] == 'OBSERVED'
++    assert result['status'] == 'PROVISIONAL'  # legacy fixture lacks raw membership evidence
+     assert result['equity_change'] == 0
+     assert result['components']['open_pnl_change_gross'] == value - 110
+@@ -192,5 +195,5 @@
+             deposit('after',END+timedelta(seconds=1))]
+     out=run((a,b,events,[],{'ok':True,'generated_at':END.isoformat()}))
+-    assert out['status']=='OBSERVED'
++    assert out['status']=='PROVISIONAL'  # older receipt lacks raw membership evidence
+     assert out['components']['external_flows']==10
+     assert out['components']['unexplained_residual']==0
+--- a/backend/tests/test_public_account_receipt_scope.py
++++ b/backend/tests/test_public_account_receipt_scope.py
+@@ -53,5 +53,5 @@
+     assert public_execution.portfolio_state.await_count==1
+ 
+-@pytest.mark.parametrize("scope,expected", [("MATCHED_RESPONSE","OBSERVED"),("REQUEST_SCOPED_ONLY","PROVISIONAL"),
++@pytest.mark.parametrize("scope,expected", [("MATCHED_RESPONSE","PROVISIONAL"),("REQUEST_SCOPED_ONLY","PROVISIONAL"),
+                     (None,"PROVISIONAL"),("UNKNOWN","PROVISIONAL"),("CONFLICT","PARTIAL"),("fraud","PARTIAL")])
+ def test_bridge_labels_or_quarantines_identity_evidence(scope,expected):
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -208,4 +208,22 @@
+   });
+   return [...equities, ...options];
++}
++
++export function portfolioDisplayLoaded(monitor, tradeFloor) {
++  const eq = monitor?.equities;
++  if (eq?.broker !== "public") return Array.isArray(eq?.positions) || Array.isArray(tradeFloor?.live_alpaca);
++  const ev = eq.membership_evidence;
++  const nonnegative = n => Number.isInteger(n) && n >= 0;
++  const unique = values => values.every(v => typeof v === "string" && v.trim()) && new Set(values.map(v => v.toUpperCase())).size === values.length;
++  return eq.status === "OBSERVED" && eq.account?.account_identity_status === "MATCHED_RESPONSE" && ev?.scope === "RECEIVED_LISTS_ONLY"
++    && ev.positions_status === "CONSISTENT_RECEIVED_LIST" && ev.orders_status === "CONSISTENT_RECEIVED_LIST"
++    && Array.isArray(eq.positions) && Array.isArray(eq.open_orders)
++    && unique(eq.positions.map(p => p?.symbol)) && eq.positions.every(p => typeof p.qty === "number" && Number.isFinite(p.qty) && p.qty > 0)
++    && unique(eq.open_orders.map(o => o?.id)) && eq.open_orders.every(o => typeof o.symbol === "string" && o.symbol.trim() && typeof o.status === "string" && o.status.trim())
++    && [ev.raw_position_count, ev.normalized_position_count, ev.raw_order_count, ev.normalized_open_order_count, ev.terminal_order_count].every(nonnegative)
++    && ev.raw_position_count === eq.positions.length && ev.normalized_position_count === eq.position_count
++    && eq.position_count === eq.positions.length && ev.normalized_open_order_count === eq.open_order_count
++    && eq.open_order_count === eq.open_orders.length && ev.raw_order_count === eq.open_order_count + ev.terminal_order_count
++    && !Object.keys(ev.position_issues || {}).length && !Object.keys(ev.order_issues || {}).length;
+ }
+ 
+@@ -282,5 +300,5 @@
+     [tradeFloor, positionMonitor],
+   );
+-  const portfolioLoaded = Array.isArray(positionMonitor?.equities?.positions) || Array.isArray(tradeFloor?.live_alpaca);
++  const portfolioLoaded = portfolioDisplayLoaded(positionMonitor, tradeFloor);
+   const portfolioTotals = useMemo(() => ({
+     marketValue: knownTotal(livePositions, "market_value"),
+@@ -379,4 +397,5 @@
+ 
+       <PublicProtection />
++      {positionMonitor?.equities?.broker === "public" && !portfolioLoaded && <div role="status" style={{color:"#fbbf24"}}>Public portfolio membership unverified. Returned rows may be incomplete; totals unavailable.</div>}
+       <section className="workspace-overview" aria-label="Portfolio overview">
+         <div><span>HELD POSITIONS</span><strong>{portfolioLoaded ? livePositions.length : "--"}</strong><small>Equities + paper options</small></div>
+@@ -577,5 +596,5 @@
+   return (
+     <div style={tableWrap}>
+-      <div className="workspace-table-toolbar"><label><Search size={14} /><input aria-label="Filter holdings" placeholder="Filter holdings" value={query} onChange={event => { setQuery(event.target.value); setPage(0); }} /></label><span>{sortedRows.length} / {positions?.length || 0} positions</span><button type="button" className="workspace-icon-button" aria-label="Export filtered holdings" title="Export filtered holdings" onClick={exportRows}><Download size={15} /></button></div>
++      <div className="workspace-table-toolbar"><label><Search size={14} /><input aria-label="Filter holdings" placeholder="Filter holdings" value={query} onChange={event => { setQuery(event.target.value); setPage(0); }} /></label><span>{sortedRows.length} / {loaded ? (positions?.length || 0) : "UNKNOWN"} positions</span><button type="button" className="workspace-icon-button" aria-label="Export filtered holdings" title="Export filtered holdings" disabled={!loaded} onClick={exportRows}><Download size={15} /></button></div>
+       <DataTableShell minWidth={620}>
+       <div style={heatHeader}>
+--- a/frontend/src/components/CommandCenterLayout.test.jsx
++++ b/frontend/src/components/CommandCenterLayout.test.jsx
+@@ -1,5 +1,5 @@
+ import React from "react";
+ import { renderToString } from "react-dom/server.node";
+-import { ScanFunnel, PositionHeat } from "./CommandCenterPage";
++import { ScanFunnel, PositionHeat, portfolioDisplayLoaded } from "./CommandCenterPage";
+ 
+ jest.mock("./CrtShell", () => ({ tokens: { accent: "#d7bd68", accent2: "#7df7de", muted: "#7d8796", labelLight: "#ddd" }, CrtShell: ({ children }) => <div>{children}</div> }));
+@@ -35,2 +35,17 @@
+   expect(text(<PositionHeat positions={[]} loaded />)).toContain("FULL BOOK0 POS$0.00$0.00");
+ });
++
++test("unknown Public membership cannot borrow fallback or present zero holdings",()=>{
++  const monitor={equities:{broker:"public",status:"OBSERVED",account:{account_identity_status:"MATCHED_RESPONSE"},positions:[],open_orders:[],position_count:0,open_order_count:0}};
++  expect(portfolioDisplayLoaded(monitor,{live_alpaca:[{symbol:"PAPER"}]})).toBe(false);
++  const ev={scope:"RECEIVED_LISTS_ONLY",positions_status:"CONSISTENT_RECEIVED_LIST",orders_status:"CONSISTENT_RECEIVED_LIST",raw_position_count:0,normalized_position_count:0,raw_order_count:0,normalized_open_order_count:0,terminal_order_count:0};
++  monitor.equities.membership_evidence=ev;
++  expect(portfolioDisplayLoaded(monitor,{})).toBe(true);
++  ev.raw_position_count=1;
++  expect(portfolioDisplayLoaded(monitor,{})).toBe(false);
++});
++test("unverified book toolbar does not state a zero known denominator",()=>{
++  const html=renderToString(<PositionHeat positions={[]} loaded={false}/>);
++  expect(html).toContain("UNKNOWN");
++  expect(html).toContain("disabled");
++});
