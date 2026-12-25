@@ -1,0 +1,677 @@
+--- /dev/null
++++ b/backend/services/pm_numeric_evidence.py
+@@ -0,0 +1,110 @@
++"""Typed numerical PM input boundary; no new thresholds or score model.
++
++Missing optional legacy evidence remains missing; invalid positive inputs
++cannot generate positive points, and a malformed explicit risk or price plan
++cannot authorize a new position. Source scales are recorded, not normalized.
++"""
++from math import isfinite
++
++
++def mapping(value):
++    return value if isinstance(value, dict) else {}
++
++
++def number(value):
++    if isinstance(value, bool):
++        return None
++    try:
++        x = float(value)
++    except (ValueError, TypeError, OverflowError):
++        return None
++    return x if isfinite(x) else None
++
++
++def field(value, *, minimum=None, maximum=None, source=None):
++    n = number(value)
++    if value is None or (isinstance(value, str) and not value.strip()):
++        status = "MISSING"
++    elif n is None or (minimum is not None and n < minimum) or (maximum is not None and n > maximum):
++        status = "INVALID"
++    else:
++        status = "REPORTED"
++    return {"status": status, "value": n if status == "REPORTED" else None, "source": source}
++
++
++def choose(*pairs, skip_zero=False):
++    # Explicit zero case/confidence is a measurement, not permission to borrow
++    # a larger value from another field. Geometry retains its older zero-as-
++    # missing fallback, but invalid values never permit a fallback.
++    for path, value in pairs:
++        if value is None or (isinstance(value, str) and not value.strip()):
++            continue
++        if skip_zero and not isinstance(value, bool) and number(value) == 0:
++            continue
++        return path, value
++    return pairs[0][0], None
++
++
++def risk_field(row):
++    risk = row.get("risk")
++    if risk is not None and not isinstance(risk, dict):
++        return {"status": "INVALID", "value": None, "source": "risk"}
++    f = field(mapping(risk).get("score"), minimum=0, maximum=100, source="risk.score")
++    prior = mapping(mapping(row.get("source_numeric_evidence")).get("risk_score"))
++    if (prior.get("status") == "DEFAULT_PRIOR" and f["status"]=="REPORTED"
++            and prior.get("value")==f["value"]):
++        return {**f,"status":"DEFAULT_PRIOR"}
++    return f
++
++
++def score_fields(row):
++    case = mapping(row.get("strategy_case"))
++    cp, cv = choose(("case_score", row.get("case_score")), ("strategy_case.case_score", case.get("case_score")))
++    fp, fv = choose(("strategy_confidence", row.get("strategy_confidence")), ("strategy_case.confidence", case.get("confidence")))
++    sq = row.get("squeeze")
++    squeeze = (field(mapping(sq).get("score"), minimum=0, maximum=100, source="squeeze.score")
++               if sq is None or isinstance(sq, dict) else {"status":"INVALID","value":None,"source":"squeeze"})
++    return {
++        # These producer scores are heterogeneous and may be signed. Preserve
++        # finite values and existing component caps; do not invent input caps.
++        "trade_score": field(row.get("trade_score"), source="trade_score"),
++        "signal_score": field(row.get("signal_score"), source="signal_score"),
++        "learning_score": field(row.get("learning_score"), source="learning_score"),
++        "squeeze_score": squeeze,
++        "risk_score": risk_field(row),
++        "case_score": field(cv, minimum=0, maximum=100, source=cp),
++        "strategy_confidence": field(fv, minimum=0, maximum=1, source=fp),
++    }
++
++
++def geometry_fields(row):
++    targets, risk = mapping(row.get("targets")), mapping(row.get("risk"))
++    tp, tv = choose(("target_blended",row.get("target_blended")),("targets.target_blended",targets.get("target_blended")),
++                    ("target_high",row.get("target_high")),("targets.target_high",targets.get("target_high")),skip_zero=True)
++    sp, sv = choose(("stop_loss",row.get("stop_loss")),("risk.stop_loss",risk.get("stop_loss")),skip_zero=True)
++    return {"price":field(row.get("price"),minimum=0,source="price"),
++            "target":field(tv,minimum=0,source=tp),
++            "stop":field(sv,minimum=0,source=sp)}
++
++
++def evidence(row):
++    scores, geometry = score_fields(row), geometry_fields(row)
++    blockers = [key for key in ("risk_score",) if scores[key]["status"]=="INVALID"]
++    blockers.extend(key for key,value in geometry.items() if value["status"]=="INVALID")
++    upstream = mapping(row.get("source_numeric_evidence"))
++    for key in upstream.get("entry_blockers") or []:
++        if key not in blockers:
++            blockers.append(key)
++    return {"version":"pm_numeric_evidence_v1","fields":{**scores,**geometry},
++            "entry_blockers":blockers,"upstream":upstream or None,
++            "missing_risk_policy":"LEGACY_UNVERIFIED_NO_NEW_GATE",
++            "invalid_risk_penalty_policy":"MAX_REPORTED_SCALE_FOR_PENALTY_ONLY" if scores["risk_score"]["status"]=="INVALID" else None}
++
++
++def effective(fields, name, default=0.0):
++    return fields[name]["value"] if fields[name]["status"] in {"REPORTED","DEFAULT_PRIOR"} else default
++
++
++def max_reported(*values):
++    measured = [n for value in values if (n := number(value)) is not None]
++    return max(measured) if measured else 0.0
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -7,12 +7,13 @@
+ 
+ import asyncio
+ import logging
++import sys
+ from copy import deepcopy
+ from datetime import datetime, timezone
+ from typing import Any
+ 
+ from .db import get_db
+-from . import strategy_lifecycle, equity_sizing, signal_labels, lottery_risk_evidence
++from . import strategy_lifecycle, equity_sizing, signal_labels, lottery_risk_evidence, pm_numeric_evidence as pne
+ 
+ logger = logging.getLogger(__name__)
+ DEFAULT_EQUITY = 1000.0
+@@ -116,12 +117,8 @@
+ 
+ 
+ def _num(v: Any, default: float = 0.0) -> float:
+-    try:
+-        if v is None or v == "":
+-            return default
+-        return float(v)
+-    except (TypeError, ValueError):
+-        return default
++    parsed = pne.number(v)
++    return parsed if parsed is not None else default
+ 
+ 
+ def _signals(row: dict[str, Any]) -> list[str]:
+@@ -147,61 +144,56 @@
+ 
+ 
+ def _target(row: dict[str, Any]) -> float:
+-    targets = row.get("targets") or {}
+-    return _num(
+-        row.get("target_blended")
+-        or targets.get("target_blended")
+-        or row.get("target_high")
+-        or targets.get("target_high")
+-    )
++    fields = pne.geometry_fields(row)
++    return pne.effective(fields,"target")
+ 
+ 
+ def _stop(row: dict[str, Any], price: float) -> float:
+-    stop = _num(row.get("stop_loss"))
+-    if stop > 0:
+-        return stop
+-    risk = row.get("risk") or {}
+-    risk_stop = _num(risk.get("stop_loss"))
+-    if risk_stop > 0:
+-        return risk_stop
++    f = pne.geometry_fields(row)["stop"]
++    if f["status"] == "INVALID":
++        return 0.0
++    if f["status"] == "REPORTED" and f["value"] > 0:
++        return f["value"]
+     return round(price * 0.88, 2) if price > 0 else 0.0
+ 
+ 
+ def _upside_pct(price: float, target: float) -> float:
+     if price <= 0 or target <= 0:
+         return 0.0
+-    return ((target - price) / price) * 100.0
++    return _num(((target - price) / price) * 100.0)
+ 
+ 
+ def _downside_pct(price: float, stop: float) -> float:
+     if price <= 0 or stop <= 0:
+         return 0.0
+-    return max(0.0, ((price - stop) / price) * 100.0)
++    return max(0.0, _num(((price - stop) / price) * 100.0))
+ 
+ 
+ def _rr(upside: float, downside: float) -> float:
+     if downside <= 0:
+         return 0.0
+-    return max(0.0, upside / downside)
++    return max(0.0, _num(upside / downside))
+ 
+ 
+ def _pm_score(row: dict[str, Any], price: float, target: float, stop: float) -> tuple[float, dict[str, float]]:
+     sigs = _signals(row)
+-    signal_score = _num(row.get("signal_score"))
+-    trade_score = _num(row.get("trade_score"))
+-    learning_score = _num(row.get("learning_score"))
+-    squeeze_score = _num((row.get("squeeze") or {}).get("score"))
+-    risk_score = _num((row.get("risk") or {}).get("score"))
+-    strategy_case = row.get("strategy_case") or {}
+-    case_score = _num(row.get("case_score") or strategy_case.get("case_score"))
+-    confidence = _num(row.get("strategy_confidence") or strategy_case.get("confidence"))
++    fields = pne.score_fields(row)
++    signal_score = pne.effective(fields,"signal_score")
++    trade_score = pne.effective(fields,"trade_score")
++    learning_score = pne.effective(fields,"learning_score")
++    squeeze_score = pne.effective(fields,"squeeze_score")
++    # Conservative penalty only for an explicitly malformed risk observation;
++    # this is not a measured risk score. Missing legacy data is separately tagged.
++    risk_score = pne.effective(fields,"risk_score",100.0 if fields["risk_score"]["status"]=="INVALID" else 0.0)
++    case_score = pne.effective(fields,"case_score")
++    confidence = pne.effective(fields,"strategy_confidence")
+     upside = _upside_pct(price, target)
+     downside = _downside_pct(price, stop)
+     rr = _rr(upside, downside)
+ 
+     signal_component = min(30.0, len(set(sigs)) * 7.5)
+     trade_component = min(22.0, trade_score * 0.55)
+-    analyst_component = min(14.0, signal_score * 1.4)
++    analyst_component = max(-sys.float_info.max, min(14.0, signal_score * 1.4))
+     learning_component = min(10.0, max(0.0, learning_score))
+     squeeze_component = min(8.0, squeeze_score * 0.08)
+     rr_component = min(16.0, rr * 5.0)
+@@ -252,10 +244,8 @@
+ 
+ 
+ def _case_confidence(row: dict[str, Any]) -> tuple[float, float]:
+-    strategy_case = row.get("strategy_case") or {}
+-    case_score = _num(row.get("case_score") or strategy_case.get("case_score"), 0)
+-    confidence = _num(row.get("strategy_confidence") or strategy_case.get("confidence"), 0)
+-    return case_score, confidence
++    fields = pne.score_fields(row)
++    return pne.effective(fields,"case_score"), pne.effective(fields,"strategy_confidence")
+ 
+ 
+ def _sizing(action: str, score: float, price: float, stop: float, equity: float, profile: dict[str, Any], row: dict[str, Any] | None = None, *, sizing_policy: str = equity_sizing.PROFILE) -> dict[str, Any]:
+@@ -523,7 +513,10 @@
+         ticker = str(row.get("ticker") or "").strip().upper()
+         if not ticker:
+             continue
+-        price = _num(row.get("price"))
++        numeric_evidence = pne.evidence(row)
++        numeric_fields = numeric_evidence["fields"]
++        numeric_evidence["source_fields"] = [pne.evidence(source) for source in row.get("_entry_strategy_rows") or [row]]
++        price = pne.effective(numeric_fields,"price")
+         row_profile, strategy_profile = _profile_for_row(mode, row, profile_override)
+         target = _target(row)
+         stop = _stop(row, price)
+@@ -531,9 +524,16 @@
+         downside = _downside_pct(price, stop)
+         rr = _rr(upside, downside)
+         score, breakdown = _pm_score(row, price, target, stop)
+-        risk_score = _num((row.get("risk") or {}).get("score"))
++        risk_input = numeric_fields["risk_score"]
++        risk_score = pne.effective(numeric_fields,"risk_score",100.0 if risk_input["status"]=="INVALID" else 0.0)
+         action = _action(score, rr, len(set(_signals(row))), risk_score, row_profile)
+-        reasons, cautions = _reasons(row, action, rr, upside, risk_score, score=score, profile=row_profile)
++        if numeric_evidence["entry_blockers"] and action in {"STARTER","ACCUMULATE"}:
++            action = "WATCH"
++        reasons, cautions = _reasons(row, action, rr, upside, pne.effective(numeric_fields,"risk_score"), score=score, profile=row_profile)
++        if numeric_evidence["entry_blockers"]:
++            cautions.append("Explicit malformed numeric entry evidence: " + ", ".join(numeric_evidence["entry_blockers"]))
++        if risk_input["status"] != "REPORTED":
++            cautions.append("Risk score unverified; missing or malformed input is not a measured zero.")
+         signals = _signals(row)
+         pre_regime_action = action
+         action, regime_note = _regime_adjusted_action(action, score, rr, signals, row, regime, row_profile)
+@@ -575,6 +575,11 @@
+         if regime_note:
+             cautions.append(regime_note)
+         sizing = _sizing(action, score, price, stop, equity, row_profile, row, sizing_policy=sizing_policy)
++        if any(pne.number(sizing.get(key)) is None for key in ("allocation_usd","shares","risk_usd","position_pct")):
++            action = "WATCH" if action in {"STARTER","ACCUMULATE"} else action
++            sizing = {"allocation_usd":0.0,"shares":0.0,"risk_usd":0.0,"position_pct":0.0}
++            numeric_evidence["entry_blockers"].append("derived_sizing")
++            cautions.append("Nonfinite derived sizing; fresh entry calculation required.")
+         ratchet = _ratchet_plan(
+             action,
+             price,
+@@ -585,13 +590,17 @@
+             signals,
+             no_capped_tp=_is_lottery_row(row),
+         )
+-        strategy_case = row.get("strategy_case") or {}
++        strategy_case = dict(pne.mapping(row.get("strategy_case")))
++        for name,cap in (("case_score",100),("confidence",1)):
++            if name in strategy_case:
++                strategy_case[name] = pne.field(strategy_case[name],minimum=0,maximum=cap)["value"]
+         lifecycle_plan = strategy_lifecycle.plan_for(row, action=action, regime=regime)
+         out.append({
+             "ticker": ticker,
+             "action": action,
+             "pm_score": score,
+             "score_breakdown": breakdown,
++            "numeric_score_evidence": numeric_evidence,
+             "scoring_version": "pm_points_v1",
+             "sizing_policy": sizing_policy if equity_sizing.equity_row(row) else equity_sizing.PROFILE,
+             "price_evidence": {
+@@ -641,14 +650,14 @@
+             "ratchet_plan": ratchet,
+             "lifecycle_plan": lifecycle_plan,
+             "strategy_case": strategy_case,
+-            "case_score": _num(row.get("case_score") or strategy_case.get("case_score")),
+-            "strategy_confidence": _num(row.get("strategy_confidence") or strategy_case.get("confidence")),
++            "case_score": pne.effective(numeric_fields,"case_score"),
++            "strategy_confidence": pne.effective(numeric_fields,"strategy_confidence"),
+             "strategy_views": row.get("strategy_views") or [],
+             "scanner_sources": row.get("scanner_sources") or [],
+             "sizing_multipliers": sizing.get("sizing_multipliers") or {},
+-            "trade_score": row.get("trade_score"),
+-            "signal_score": row.get("signal_score"),
+-            "learning_score": row.get("learning_score"),
++            "trade_score": numeric_fields["trade_score"]["value"],
++            "signal_score": numeric_fields["signal_score"]["value"],
++            "learning_score": numeric_fields["learning_score"]["value"],
+             "sector": row.get("sector"),
+             "regime": (regime or {}).get("status"),
+             "regime_anchor_review": anchor_review,
+@@ -1026,6 +1035,9 @@
+         # Exclude the contradicted Lottery thesis, not the whole symbol/book.
+         if lottery_risk_evidence.routed_halt_blocked(row):
+             continue
++        raw_source = pne.mapping(row.get("raw_source"))
++        if pne.evidence(row)["entry_blockers"] or (raw_source and pne.evidence(raw_source)["entry_blockers"]):
++            continue
+         ticker = str(row.get("ticker") or "").strip().upper()
+         if not ticker:
+             continue
+@@ -1057,14 +1069,15 @@
+             base['independent_signal_count'] = len(base['signal_groups'])
+         if not base.get('provenance') and row.get('provenance'):
+             base['provenance'] = dict(row['provenance'])
+-        base["signal_score"] = max(_num(base.get("signal_score")), _num(row.get("signal_score")))
+-        base["trade_score"] = max(_num(base.get("trade_score")), _num(row.get("trade_score")))
+-        incoming_case = row.get("strategy_case") or {}
+-        base_case = base.get("strategy_case") or {}
+-        if _num(incoming_case.get("case_score")) > _num(base_case.get("case_score")):
++        base["signal_score"] = pne.max_reported(base.get("signal_score"), row.get("signal_score"))
++        base["trade_score"] = pne.max_reported(base.get("trade_score"), row.get("trade_score"))
++        incoming_case = pne.mapping(row.get("strategy_case"))
++        incoming_fields,base_fields = pne.score_fields(row),pne.score_fields(base)
++        if (incoming_fields["case_score"]["status"]=="REPORTED"
++                and incoming_fields["case_score"]["value"]>pne.effective(base_fields,"case_score")):
+             base["strategy_case"] = incoming_case
+-            base["case_score"] = incoming_case.get("case_score")
+-            base["strategy_confidence"] = incoming_case.get("confidence")
++            base["case_score"] = incoming_fields["case_score"]["value"]
++            base["strategy_confidence"] = pne.effective(incoming_fields,"strategy_confidence")
+         if not base.get("price") and row.get("price"):
+             base["price"] = row.get("price")
+             for key in ('price_source', 'price_timestamp', 'price_age_seconds', 'quote_age_seconds', 'price_fresh', 'price_meta'):
+@@ -1085,14 +1098,14 @@
+ 
+ def _strategy_view(row: dict[str, Any], scanner: dict[str, Any]) -> dict[str, Any]:
+     """Keep each specialist opinion visible after ticker-level PM merging."""
+-    case = row.get("strategy_case") or {}
++    fields = pne.score_fields(row)
+     return {
+         "screener_id": scanner.get("screener_id") or row.get("source_scan"),
+         "family": scanner.get("family") or row.get("scanner_family"),
+         "lane": scanner.get("lane"),
+-        "native_score": scanner.get("native_score"),
+-        "case_score": row.get("case_score") or case.get("case_score"),
+-        "confidence": row.get("strategy_confidence") or case.get("confidence"),
++        "native_score": pne.field(scanner.get("native_score"))["value"],
++        "case_score": fields["case_score"]["value"],
++        "confidence": fields["strategy_confidence"]["value"],
+         "badges": scanner.get("badges") or [],
+         "pm_routable": bool(scanner.get("pm_routable", row.get("pm_routable", True))),
+         "read_only": bool(scanner.get("read_only", row.get("read_only", False))),
+--- a/backend/services/pm_entry_reprice.py
++++ b/backend/services/pm_entry_reprice.py
+@@ -24,17 +24,18 @@
+ def freeze(source, *, profile, price, target, stop, score, action, regime):
+     """Capture only inputs consumed by the existing scorer and action rules."""
+     from . import portfolio_manager as pm
+-    risk_raw = (source.get("risk") or {}).get("score")
++    from . import pm_numeric_evidence as pne
++    fields = pne.score_fields(source)
+     raw = {
+         "signals": pm._signals(source),
+         "scanner_family": "LOTTERY" if pm._is_lottery_row(source) else "CORE",
+-        "risk": {"score": numeric(risk_raw)},
+-        "squeeze": {"score": numeric(pm._num((source.get("squeeze") or {}).get("score")))},
+-        "trade_score": numeric(pm._num(source.get("trade_score"))),
+-        "signal_score": numeric(pm._num(source.get("signal_score"))),
+-        "learning_score": numeric(pm._num(source.get("learning_score"))),
+-        "case_score": numeric(pm._num(source.get("case_score") or (source.get("strategy_case") or {}).get("case_score"))),
+-        "strategy_confidence": numeric(pm._num(source.get("strategy_confidence") or (source.get("strategy_case") or {}).get("confidence"))),
++        "risk": {"score": fields["risk_score"]["value"]},
++        "squeeze": {"score": pne.effective(fields,"squeeze_score")},
++        "trade_score": pne.effective(fields,"trade_score"),
++        "signal_score": pne.effective(fields,"signal_score"),
++        "learning_score": pne.effective(fields,"learning_score"),
++        "case_score": pne.effective(fields,"case_score"),
++        "strategy_confidence": pne.effective(fields,"strategy_confidence"),
+         # The existing regime test only checks anchor presence, not underlying payloads.
+         "pead": {"active": pm._has_anchor_signal(pm._signals(source), source)},
+     }
+@@ -97,7 +98,8 @@
+         if any(numeric(c["profile"].get(k)) is None for k in RULE_KEYS):
+             return result("UNKNOWN","missing_frozen_rule")
+         raw=c["inputs"]
+-        if numeric(raw["risk"]["score"]) is None:
++        from . import pm_numeric_evidence as pne
++        if pne.risk_field(raw)["status"]!="REPORTED":
+             return result("UNKNOWN","missing_original_risk_evidence")
+         if any(numeric(raw.get(k)) is None for k in ("trade_score","signal_score","learning_score","case_score","strategy_confidence")) or numeric(raw["squeeze"]["score"]) is None:
+             return result("UNKNOWN","invalid_original_score_inputs")
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -14,7 +14,7 @@
+ 
+ from .db import get_db, stamped
+ from .finviz_discovery import merge_observations
+-from . import strategy_ideology, signal_labels, lottery_risk_evidence
++from . import strategy_ideology, signal_labels, lottery_risk_evidence, pm_numeric_evidence as pne
+ 
+ SCREENER_VERSION = "strategy-screeners-v1.1-options-badges"
+ OPTIONS_FINVIZ_STRATEGY_SCREENS = {
+@@ -56,7 +56,8 @@
+             return default
+         if isinstance(value, str):
+             value = value.replace("$", "").replace(",", "").replace("%", "").strip()
+-        return float(value)
++        n = pne.number(value)
++        return n if n is not None else default
+     except Exception:
+         return default
+ 
+@@ -143,13 +144,23 @@
+         notes = [*(notes or []), "Source reported an active halt; research-only until a new scan supplies updated evidence."]
+     ticker = _ticker(row.get("ticker") or row.get("underlying") or row.get("symbol"))
+     px = _num(price if price is not None else row.get("price") or row.get("last") or row.get("current_price"), 0)
+-    score = max(0.0, min(100.0, float(score or 0)))
++    native_input = pne.field(score,source="native_score")
++    risk_input = pne.risk_field(row)
++    geometry = pne.geometry_fields({**row, **({"price":price} if price is not None else {})})
++    blockers = [key for key,f in (("native_score",native_input),("risk_score",risk_input),*geometry.items()) if f["status"]=="INVALID"]
++    if blockers:
++        pm_routable, read_only = False, True
++        notes = [*(notes or []), "Explicit malformed numeric evidence: " + ", ".join(blockers)]
++    score = max(0.0,min(100.0,pne.effective({"native_score":native_input},"native_score")))
++    risk_prior = 55.0 if family == "LOTTERY" else 35.0
++    if risk_input["status"] == "MISSING":
++        risk_input = {**risk_input,"status":"DEFAULT_PRIOR","value":risk_prior}
+     target, target_source = _thesis_target(row, family, lane, px)
+     if strict_source_contracts:
+         # Offline candidate; default routing and live source ingestion unchanged.
+         from . import strategy_source_integrity
+         target, target_source = strategy_source_integrity.target_candidate(row, family, lane, px)
+-    stop = _num(row.get("stop_loss") or (row.get("risk") or {}).get("stop_loss"), 0)
++    stop = _num(row.get("stop_loss") or pne.mapping(row.get("risk")).get("stop_loss"), 0)
+     if px > 0 and stop <= 0:
+         stop = 0.0
+     raw_signals, label_source = signal_labels.selected(row)
+@@ -206,7 +217,7 @@
+         "targets": {"target_blended": target} if target > 0 else {},
+         "stop_loss": stop if stop > 0 else None,
+         "risk": {
+-            "score": _num((row.get("risk") or {}).get("score"), 35.0 if family != "LOTTERY" else 55.0),
++            "score": risk_input["value"],
+             "stop_loss": stop if stop > 0 else None,
+             "level": row.get("risk_level") or ("HIGH" if family == "LOTTERY" else "MED"),
+         },
+@@ -237,6 +248,7 @@
+         "day2_setup": row.get("day2_setup") or {},
+         "read_only": bool(read_only),
+         "raw_source": row,
++        "source_numeric_evidence": {"native_score":native_input,"risk_score":risk_input,"geometry":geometry,"entry_blockers":blockers},
+     }
+     if halt_assessment is not None:
+         result["source_halt_assessment"] = halt_assessment
+@@ -343,7 +355,8 @@
+                          "source_discovery_labels":list(row.get("triggers") or [])}
+         for lane in lanes:
+             screener_id = f"lottery_{lane.lower()}"
+-            built = _base_row(row=scoring_row, screener_id=screener_id, family="LOTTERY", lane=lane, score=strict_score, learned_config=learned_config,
++            native_for_adapter = row.get("score") if pne.field(row.get("score"))["status"]=="INVALID" else strict_score
++            built = _base_row(row=scoring_row, screener_id=screener_id, family="LOTTERY", lane=lane, score=native_for_adapter, learned_config=learned_config,
+                               strict_source_contracts=strict_source_contracts)
+             # Retain the actual scanner receipt, not our normalized scoring copy.
+             built["raw_source"] = row
+--- a/backend/services/rebound_entry_policy.py
++++ b/backend/services/rebound_entry_policy.py
+@@ -105,6 +105,8 @@
+     source_decision = pm.evaluate_rows([source], equity=equity, mode=mode,
+                                       profile_override=profile_override, regime=regime,
+                                       _resolve_entry_strategy=False, sizing_policy=sizing_policy)[0]
++    if (source_decision.get("numeric_score_evidence") or {}).get("entry_blockers"):
++        return None, "rebound_source_numeric_evidence_invalid"
+     if str(source_decision.get("preferred_route") or "").upper() == "OPTION":
+         return None, "rebound_equity_route_not_authorized"
+     profile, _ = pm._profile_for_row(mode, source, profile_override)
+--- /dev/null
++++ b/backend/tests/test_pm_numeric_integrity.py
+@@ -0,0 +1,175 @@
++"""PM numerical evidence regression tests. Offline; no order clients."""
++import math
++from copy import deepcopy
++import pytest
++from services import portfolio_manager as pm, strategy_screeners as ss, pm_entry_reprice
++
++
++def raw(**kw):
++    return {"ticker":"SYNTH","price":10,"target_blended":12,"stop_loss":9,
++            "scanner_family":"CORE","signals":["A","B"],"trade_score":8,"signal_score":3,
++            "learning_score":0,"squeeze":{"score":0},"risk":{"score":20},
++            "price_timestamp":"2026-12-21T15:00:00Z",**kw}
++
++
++def grade(**overrides):
++    return pm.evaluate_rows([raw(**overrides)],equity=1000,mode="BALANCED")[0]
++
++
++@pytest.mark.parametrize("field,bad,component",[
++    ("trade_score",float("nan"),"trade_component"),("trade_score",float("inf"),"trade_component"),
++    ("trade_score",True,"trade_component"),("trade_score","NaN","trade_component"),
++    ("signal_score",float("nan"),"analyst_component"),("signal_score",float("inf"),"analyst_component"),
++    ("learning_score",float("inf"),"learning_component"),("learning_score",True,"learning_component"),
++    ("squeeze",{"score":float("nan")},"squeeze_component"),("squeeze",{"score":101},"squeeze_component"),
++    ("case_score",float("nan"),"strategy_case_component"),("case_score",101,"strategy_case_component"),
++    ("strategy_confidence",float("nan"),"strategy_confidence_component"),("strategy_confidence",4,"strategy_confidence_component"),
++])
++def test_invalid_positive_inputs_do_not_earn_points(field,bad,component):
++    result=grade(**{field:bad})
++    assert result["score_breakdown"][component]==0
++    assert result["allocation_usd"]==0
++    name="squeeze_score" if field=="squeeze" else field
++    assert result["numeric_score_evidence"]["fields"][name]["status"]=="INVALID"
++    assert all(math.isfinite(v) for v in result["score_breakdown"].values())
++
++
++@pytest.mark.parametrize("value",[float("nan"),float("inf"),float("-inf"),-25,True,"bad",101])
++def test_explicit_invalid_risk_cannot_approve_a_candidate(value):
++    result=grade(risk={"score":value},signals=["A","B","C","D"],trade_score=40,
++                 signal_score=10,learning_score=10,squeeze={"score":60})
++    assert result["action"] in {"WATCH","REJECT"} and result["allocation_usd"]==0
++    e=result["numeric_score_evidence"]
++    assert e["fields"]["risk_score"]["status"]=="INVALID"
++    assert e["fields"]["risk_score"]["value"] is None
++    assert "risk_score" in e["entry_blockers"]
++    assert result["score_breakdown"]["risk_penalty"]>=0
++
++
++def test_known_zero_is_not_missing_and_legacy_missing_is_marked():
++    zero=grade(risk={"score":0}); missing=grade(risk={})
++    assert zero["numeric_score_evidence"]["fields"]["risk_score"]["status"]=="REPORTED"
++    assert zero["numeric_score_evidence"]["fields"]["risk_score"]["value"]==0
++    assert missing["numeric_score_evidence"]["fields"]["risk_score"]["status"]=="MISSING"
++    assert missing["numeric_score_evidence"]["fields"]["risk_score"]["value"] is None
++    assert zero["pm_score"]==missing["pm_score"]  # no unapproved legacy missing policy
++    assert any("risk score" in c.lower() and "unverified" in c.lower() for c in missing["cautions"])
++
++
++@pytest.mark.parametrize("field,bad",[("price",float("nan")),("price",True),("target_blended",float("inf")),
++                                     ("target_blended",float("nan")),("stop_loss",float("inf")),("stop_loss","bad"),("stop_loss",-1)])
++def test_bad_explicit_geometry_cannot_borrow_fallback_or_max_rr(field,bad):
++    r=grade(**{field:bad},signals=["A","B","C","D"],trade_score=40,signal_score=10,learning_score=10)
++    assert r["action"] in {"WATCH","REJECT"} and r["allocation_usd"]==0
++    assert r["numeric_score_evidence"]["entry_blockers"]
++    assert all(math.isfinite(r[key]) for key in ("price","target","stop","risk_reward","pm_score","allocation_usd"))
++
++
++def test_valid_strings_signed_weights_and_zero_case_override_preserved():
++    opts=dict(signals=["A","B","C","D"],trade_score=80,signal_score=12,learning_score=-2,
++              risk={"score":20},case_score=0,strategy_confidence=0,
++              strategy_case={"case_score":90,"confidence":.8})
++    a=grade(**opts)
++    b=grade(**{**opts,"trade_score":"80","signal_score":"12","learning_score":"-2","risk":{"score":"20"}})
++    assert a["action"]=="ACCUMULATE" and a["allocation_usd"]==b["allocation_usd"]
++    assert a["pm_score"]==b["pm_score"]
++    assert a["score_breakdown"]["trade_component"]==22
++    assert a["score_breakdown"]["learning_component"]==0
++    assert a["score_breakdown"]["strategy_case_component"]==0
++    assert a["score_breakdown"]["strategy_confidence_component"]==0
++    assert pm_entry_reprice.review(a,10)["status"]=="KEEP"
++
++
++@pytest.mark.parametrize("bad",[float("nan"),float("inf"),True,"bad"])
++def test_specialist_native_score_cannot_be_normalized_into_maximum(bad):
++    r=ss._base_row(row=raw(),screener_id="lottery_supernova",family="LOTTERY",lane="SUPERNOVA",score=bad)
++    assert r["strategy_scanner"]["native_score"]==0
++    assert r["read_only"] and not r["pm_routable"]
++
++
++def test_specialist_reported_invalid_risk_not_replaced_by_default():
++    bad=ss._base_row(row=raw(risk={"score":"bad"}),screener_id="lottery_supernova",family="LOTTERY",lane="SUPERNOVA",score=80)
++    default=ss._base_row(row=raw(risk={}),screener_id="lottery_supernova",family="LOTTERY",lane="SUPERNOVA",score=80)
++    assert bad["risk"]["score"] is None and bad["read_only"] and not bad["pm_routable"]
++    assert default["risk"]["score"]==55 and default["pm_routable"]
++    assert default["source_numeric_evidence"]["risk_score"]["status"]=="DEFAULT_PRIOR"
++
++
++def test_invalid_incoming_score_cannot_erase_negative_measured_score():
++    core=raw(trade_score=-4)
++    r=pm._merge_strategy_rows([core],[raw(trade_score=float("nan"),source_scan="specialist")])[0]
++    assert r["trade_score"]==-4
++    a=pm.evaluate_rows([r])[0]
++    assert a["numeric_score_evidence"]["source_fields"][1]["fields"]["trade_score"]["status"]=="INVALID"
++
++
++def test_invalid_case_not_overriding_valid_core_and_unrelated_candidate():
++    c=raw(case_score=30,strategy_case={"case_score":30,"confidence":.5})
++    incoming=raw(strategy_case={"case_score":float("inf"),"confidence":1.0},source_scan="specialist")
++    r=pm._merge_strategy_rows([c],[incoming])[0]
++    assert r["case_score"]==30
++    other=raw(ticker="OTHER",signals=["A","B","C","D"],trade_score=40,signal_score=10,learning_score=10)
++    rr=pm.evaluate_rows([raw(risk={"score":-1}),other])
++    assert next(x for x in rr if x["ticker"]=="OTHER")["action"]=="ACCUMULATE"
++
++
++def test_missing_legacy_stop_fallback_and_finite_native_cap_are_unchanged():
++    r=grade(stop_loss=None)
++    assert r["stop"]==8.8 and not r["numeric_score_evidence"]["entry_blockers"]
++    d=ss._base_row(row=raw(risk={}),screener_id="pharma_calendar",family="PHARMA",lane="FDA_CALENDAR",score=120)
++    assert d["strategy_scanner"]["native_score"]==100 and d["pm_routable"]
++    p=pm.evaluate_rows([d],equity=1000)[0]
++    assert p["numeric_score_evidence"]["fields"]["risk_score"]["status"]=="DEFAULT_PRIOR"
++    assert p["score_breakdown"]["risk_penalty"]==4.2
++
++
++def test_malformed_specialist_geometry_is_not_transformed_to_proxy_buy():
++    r=ss._base_row(row=raw(stop_loss="bad"),screener_id="lottery_supernova",family="LOTTERY",lane="SUPERNOVA",score=90)
++    assert r["read_only"] and "stop" in r["source_numeric_evidence"]["entry_blockers"]
++
++
++def test_legacy_cached_invalid_risk_source_cannot_lend_score():
++    bad={**raw(trade_score=40,signal_score=10), "raw_source": raw(risk={"score":"bad"}),
++         "source_scan":"lottery_supernova","scanner_family":"LOTTERY","pm_routable":True}
++    core=raw(trade_score=8)
++    got=pm._merge_strategy_rows([core],[bad])[0]
++    assert got["trade_score"]==8 and got["scanner_sources"]==["core_scan"]
++
++
++def test_actual_lottery_invalid_native_score_visible_without_pm_routing():
++    s={"ticker":"SYNTH","price":5,"score":float("inf"),"eligible":True,
++       "components":{"gap_surge":20,"rvol":15},"triggers":["GAP/SURGE","RVOL"]}
++    rows=ss._lottery_family_rows([s])
++    assert rows and all(r["read_only"] and not r["pm_routable"] for r in rows)
++
++
++def test_nan_trade_component_previously_crossing_starter_has_no_credit():
++    bad=grade(signals=["A","B","C"],signal_score=5,learning_score=4,trade_score=float("nan"))
++    assert bad["score_breakdown"]["trade_component"]==0 and bad["allocation_usd"]==0
++    valid=grade(signals=["A","B","C"],signal_score=5,learning_score=4,trade_score=40)
++    assert valid["action"]=="STARTER" and valid["allocation_usd"]>0
++
++
++def test_nonfinite_derived_fixed_sizing_cannot_leave_buy_authority():
++    r=raw(price=1e-309,target_blended=1.4e-309,stop_loss=.9e-309,
++          signals=["A","B","C","D"],trade_score=40,signal_score=10,learning_score=10)
++    p=pm.evaluate_rows([r],equity=1000,sizing_policy=pm.equity_sizing.FIXED)[0]
++    assert p["action"]=="WATCH" and p["allocation_usd"]==0
++    assert "derived_sizing" in p["numeric_score_evidence"]["entry_blockers"]
++    assert math.isfinite(p["shares"])
++
++
++def test_frozen_legacy_negative_risk_cannot_revalidate():
++    r=grade(signals=["A","B","C","D"],trade_score=40,signal_score=10,learning_score=10)
++    r["entry_reprice_contract"]["inputs"]["risk"]["score"]=-25
++    assert pm_entry_reprice.review(r,10)["status"]=="UNKNOWN"
++
++
++def test_invalid_risk_container_is_local_to_candidate():
++    r=grade(risk="bad",signals=["A","B","C","D"],trade_score=40,signal_score=10,learning_score=10)
++    assert r["allocation_usd"]==0 and r["numeric_score_evidence"]["fields"]["risk_score"]["status"]=="INVALID"
++
++
++def test_extreme_negative_signed_weight_never_overflows_component():
++    r=grade(signal_score=-1.7e308)
++    assert math.isfinite(r["score_breakdown"]["analyst_component"]) and r["pm_score"]==0
