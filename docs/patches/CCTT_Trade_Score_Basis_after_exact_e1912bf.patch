@@ -1,0 +1,319 @@
+--- a/backend/services/trade_floor_learning.py
++++ b/backend/services/trade_floor_learning.py
+@@ -81,9 +81,21 @@
+ 
+ async def get_trade_score(signals: list[str] | dict[str, Any]) -> float:
+     """Sum the Trade Floor engine weight × signal contribution."""
++    score, _ = await get_trade_score_with_basis(signals)
++    return score
++
++
++async def get_trade_score_with_basis(signals: list[str] | dict[str, Any]):
+     weights = await get_weights()
+     keys = list(signals.keys()) if isinstance(signals, dict) else list(signals)
+-    return round(sum(weights.get(k, 0) for k in keys), 2)
++    score = round(sum(weights.get(k, 0) for k in keys), 2)
++    packet = None
++    try:
++        from . import trade_score_basis
++        packet = trade_score_basis.fork_weights(signals, weights, score)
++    except Exception:
++        logger.exception("Trade Floor score provenance unavailable; score unchanged")
++    return score, packet
+ 
+ 
+ # ─────── Per-trade learning hooks ───────
+--- a/backend/services/scanner.py
++++ b/backend/services/scanner.py
+@@ -489,7 +489,7 @@
+         from . import trade_floor_learning as _tfle
+         for r in final:
+             sigs = r.get("signals") or {}
+-            r["trade_score"] = await _tfle.get_trade_score(sigs)
++            r["trade_score"], r["trade_score_basis"] = await _tfle.get_trade_score_with_basis(sigs)
+     except Exception as e:
+         logger.warning("trade_score attach failed: %s", e)
+ 
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -183,6 +183,13 @@
+         "discovery_fetched_at": row.get("discovery_fetched_at"),
+         "signal_score": round(score / 10.0, 2),
+         "trade_score": round(score / 2.5, 2),
++        "trade_score_basis": {
++            "version": "trade_score_basis_v1", "basis": "SPECIALIST_NATIVE_SCORE",
++            "native_score": score, "native_scale": "0_TO_100",
++            "fields": {"trade_score": round(score / 2.5, 2), "signal_score": round(score / 10.0, 2)},
++            "transforms": {"trade_score": "native/2.5", "signal_score": "native/10"},
++            "training_validated": False,
++        },
+         "learning_score": row.get("learning_score") or 0,
+         "learning_score_basis": row.get("learning_score_basis"),
+         "signals": signals,
+--- a/backend/services/earnings_engine.py
++++ b/backend/services/earnings_engine.py
+@@ -1288,6 +1288,13 @@
+         "signals": signals,
+         "signal_score": round(setup_score, 2),
+         "trade_score": round(setup_score, 2),
++        "trade_score_basis": {
++            "version": "trade_score_basis_v1", "basis": "EARNINGS_SETUP_SCORE",
++            "native_score": setup_score, "native_scale": "EARNINGS_SETUP_NATIVE",
++            "fields": {key: round(setup_score, 2) for key in ("trade_score", "signal_score", "learning_score")},
++            "transforms": {key: "identity" for key in ("trade_score", "signal_score", "learning_score")},
++            "training_validated": False,
++        },
+         "learning_score": round(setup_score, 2),
+         "sector": row.get("sector"),
+         "risk": {
+--- a/backend/services/pharma.py
++++ b/backend/services/pharma.py
+@@ -1060,6 +1060,13 @@
+         "signals": signals,
+         "signal_score": min(10.0, score / 10.0),
+         "trade_score": min(40.0, score / 1.75),
++        "trade_score_basis": {
++            "version": "trade_score_basis_v1", "basis": "PHARMA_BINARY_EVENT_SCORE",
++            "native_score": score, "native_scale": "PHARMA_BINARY_EVENT_NATIVE",
++            "fields": {"trade_score": min(40.0, score / 1.75), "signal_score": min(10.0, score / 10.0)},
++            "transforms": {"trade_score": "min(40,native/1.75)", "signal_score": "min(10,native/10)"},
++            "training_validated": False,
++        },
+         "learning_score": 0.0,
+         "sector": "Healthcare",
+         "risk": {"score": risk_score, "level": "HIGH", "stop_loss": stop},
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -563,6 +563,12 @@
+             learning_review = learning_score_basis.pm_review(row, signals, breakdown["learning_component"])
+         except Exception:
+             logger.exception("PM learning score review unavailable; allocation unchanged")
++        trade_review = None
++        try:
++            from . import trade_score_basis
++            trade_review = trade_score_basis.pm_review(row, breakdown)
++        except Exception:
++            logger.exception("PM trade score basis unavailable; allocation unchanged")
+         if regime_note:
+             cautions.append(regime_note)
+         sizing = _sizing(action, score, price, stop, equity, row_profile, row, sizing_policy=sizing_policy)
+@@ -637,6 +643,7 @@
+             "regime_anchor_review": anchor_review,
+             "target_basis_review": target_review,
+             "learning_basis_review": learning_review,
++            "trade_basis_review": trade_review,
+             "regime_playbook": (regime or {}).get("playbook"),
+             "reasons": reasons,
+             "cautions": cautions,
+--- a/backend/services/pm_brain.py
++++ b/backend/services/pm_brain.py
+@@ -98,6 +98,7 @@
+         "regime_anchor_review": row.get("regime_anchor_review") if isinstance(row.get("regime_anchor_review"), dict) else None,
+         "target_basis_review": row.get("target_basis_review") if isinstance(row.get("target_basis_review"), dict) else None,
+         "learning_basis_review": row.get("learning_basis_review") if isinstance(row.get("learning_basis_review"), dict) else None,
++        "trade_basis_review": row.get("trade_basis_review") if isinstance(row.get("trade_basis_review"), dict) else None,
+         "case_score": _num(row.get("case_score")),
+         "strategy_confidence": _num(row.get("strategy_confidence")),
+         "route": row.get("route") or row.get("preferred_route"),
+--- a/backend/services/strategy_evidence.py
++++ b/backend/services/strategy_evidence.py
+@@ -96,6 +96,7 @@
+                     "regime_anchor_review": row.get("regime_anchor_review") if isinstance(row.get("regime_anchor_review"), dict) else None,
+                     "target_basis_review": row.get("target_basis_review") if isinstance(row.get("target_basis_review"), dict) else None,
+                     "learning_basis_review": row.get("learning_basis_review") if isinstance(row.get("learning_basis_review"), dict) else None,
++                    "trade_basis_review": row.get("trade_basis_review") if isinstance(row.get("trade_basis_review"), dict) else None,
+                     "return_basis": "observed_signal_mark_to_exact_session_close",
+                     "research_only": True, "version": VERSION,
+                 })
+--- /dev/null
++++ b/backend/services/trade_score_basis.py
+@@ -0,0 +1,64 @@
++"""Observe heterogeneous native score inputs; never change PM approval."""
++from collections import Counter
++from datetime import datetime, timezone
++from .strategy_source_integrity import finite
++
++FIELDS = ("trade_score", "signal_score", "learning_score")
++POINTS = {"trade_score":"trade_component","signal_score":"analyst_component","learning_score":"learning_component"}
++
++def fork_weights(signals, weights, score):
++    keys = list(signals)
++    counts = Counter(keys)
++    truthy = list(dict.fromkeys(k for k in keys if not isinstance(signals,dict) or bool(signals[k])))
++    values = {k:finite(weights.get(k,0)) for k in counts}
++    unique = round(sum(values[k] for k in truthy),2) if all(x is not None for x in values.values()) else None
++    return {"version":"trade_score_basis_v1","basis":"TRADE_FLOOR_FORK_WEIGHT_SUM",
++            "native_scale":"UNBOUNDED_RAW_WEIGHT_SUM","fields":{"trade_score":score},
++            "observed_at":datetime.now(timezone.utc).isoformat(),
++            "training_validated":False,"weight_snapshot_present":bool(weights),
++            "contributions":{k:{"weight":values[k],"count":n,"weight_present":k in weights} for k,n in counts.items()},
++            "falsey_mapping_keys":[k for k in keys if isinstance(signals,dict) and not signals[k]],
++            "unique_truthy_key_score":unique,
++            "sensitivity_only":True}
++
++def pm_review(row, breakdown):
++    originals = row.get("_entry_strategy_rows")
++    sources = originals if isinstance(originals,list) and originals else [row]
++    source_rows = []
++    for index, raw in enumerate(sources):
++        packet = raw.get("trade_score_basis")
++        packet = packet if isinstance(packet,dict) and packet.get("version")=="trade_score_basis_v1" else None
++        values = {key:finite(raw.get(key)) for key in FIELDS}
++        source_rows.append({"source_index":index, "source_scan":raw.get("source_scan") or raw.get("source"),
++                            "family":raw.get("scanner_family"), "values":values,"packet":packet})
++    donors = {}
++    for key in FIELDS:
++        selected = finite(row.get(key))
++        indices = [i for i,src in enumerate(source_rows) if selected is not None and src["values"][key]==selected]
++        if selected is None:
++            status = "MISSING_NUMERIC_SCORE"
++        elif not indices:
++            status = "UNMATCHED_NUMERIC_SOURCE"
++        elif len(indices)>1:
++            status = "AMBIGUOUS_EQUAL_VALUE_SOURCE"
++        else:
++            packet = source_rows[indices[0]]["packet"]
++            status = "MATCHED_REPORTED_SOURCE" if packet and finite((packet.get("fields") or {}).get(key))==selected else "NUMERIC_SOURCE_UNVERIFIED"
++        donors[key]={"selected_value":selected,"source_indices":indices,"status":status}
++    groups = []
++    for i,src in enumerate(source_rows):
++        packet = src["packet"]
++        if not packet or packet.get("basis") not in {"SPECIALIST_NATIVE_SCORE","EARNINGS_SETUP_SCORE","PHARMA_BINARY_EVENT_SCORE"}:
++            continue
++        fields = [k for k in FIELDS if donors[k]["source_indices"]==[i] and donors[k]["status"]=="MATCHED_REPORTED_SOURCE"]
++        if len(fields)>1:
++            groups.append({"source_index":i,"basis":packet["basis"],"fields":fields,
++                           "pm_points":round(sum(breakdown[POINTS[k]] for k in fields),1)})
++    trade,signal = donors["trade_score"]["source_indices"],donors["signal_score"]["source_indices"]
++    return {"authority":"SHADOW_ONLY","version":"pm_trade_basis_v1","sources":source_rows,"donors":donors,
++            "mixed_donor_fields":len(trade)==len(signal)==1 and trade!=signal,
++            "scale_comparability_verified":False,"same_native_field_groups":groups,
++            "legacy_trade_points":breakdown["trade_component"],
++            "legacy_analyst_points":breakdown["analyst_component"],
++            "legacy_learning_points":breakdown["learning_component"],
++            "no_replacement_score_or_action":True}
+--- /dev/null
++++ b/backend/tests/test_trade_score_basis.py
+@@ -0,0 +1,122 @@
++import asyncio
++from copy import deepcopy
++from types import SimpleNamespace
++import pytest
++from services import trade_floor_learning as tf, strategy_screeners as ss
++from services import portfolio_manager as pm, pm_brain, strategy_evidence, earnings_engine, pharma
++
++def base(**extra):
++    return dict(ticker="SYNTH",price=10,target_blended=14,stop_loss=9,signals=["MOMENTUM"],risk={"score":5},**extra)
++
++@pytest.mark.parametrize("signals,raw,unique",[
++    (["A","A"],24,12),
++    ({"A":False,"B":True},20,8),
++    ({"A":0,"B":1},20,8),
++    (["C"],0,0),
++])
++def test_trade_floor_exact_incumbent_and_shadow_keys(monkeypatch,signals,raw,unique):
++    calls=[]
++    async def weights():
++        calls.append(1)
++        return {"A":12,"B":8}
++    monkeypatch.setattr(tf,"get_weights",weights)
++    score,p=asyncio.run(tf.get_trade_score_with_basis(signals))
++    assert len(calls)==1 and score==raw
++    assert p["basis"]=="TRADE_FLOOR_FORK_WEIGHT_SUM"
++    assert p["fields"]["trade_score"]==raw
++    assert p["unique_truthy_key_score"]==unique
++    assert p["training_validated"] is False
++    assert asyncio.run(tf.get_trade_score(signals))==raw
++
++def wrapped(score=80):
++    return ss._base_row(row=base(),screener_id="synthetic",family="LOTTERY",lane="SERIAL_RUNNER",score=score)
++
++def test_specialist_same_native_score_produces_two_pm_terms():
++    row=wrapped()
++    p=row["trade_score_basis"]
++    assert p["basis"]=="SPECIALIST_NATIVE_SCORE"
++    assert p["native_score"]==80
++    assert p["fields"]=={"trade_score":32,"signal_score":8}
++    rec=pm.evaluate_rows([row])[0]
++    review=rec["trade_basis_review"]
++    assert review["same_native_field_groups"][0]["fields"]==["trade_score","signal_score"]
++    assert review["same_native_field_groups"][0]["pm_points"]==28.8
++    assert review["legacy_trade_points"]==rec["score_breakdown"]["trade_component"]
++
++def test_earnings_same_setup_score_three_terms():
++    row=earnings_engine.build_pm_candidate({"ticker":"SYNTH","current_price":10,"earnings_setup_score":8})
++    p=row["trade_score_basis"]
++    assert p["basis"]=="EARNINGS_SETUP_SCORE"
++    assert p["fields"]=={"trade_score":8,"signal_score":8,"learning_score":8}
++    e=pm.evaluate_rows([row])[0]["trade_basis_review"]
++    assert e["same_native_field_groups"][0]["fields"]==["trade_score","signal_score","learning_score"]
++
++def test_pharma_same_native_two_different_transforms():
++    row=pharma.build_pm_candidate({"ticker":"SYNTH","current_price":10,"binary_event_score":70})
++    p=row["trade_score_basis"]
++    assert p["basis"]=="PHARMA_BINARY_EVENT_SCORE"
++    assert p["fields"]=={"trade_score":40,"signal_score":7}
++    assert pm.evaluate_rows([row])[0]["trade_basis_review"]["same_native_field_groups"]
++
++def test_merged_max_donors_preserve_source_not_equivalence(monkeypatch):
++    async def weights():return {"MOMENTUM":29}
++    monkeypatch.setattr(tf,"get_weights",weights)
++    score,packet=asyncio.run(tf.get_trade_score_with_basis(["MOMENTUM"]))
++    core=base(trade_score=score,trade_score_basis=packet,signal_score=9,scanner_family="CORE",source_scan="core")
++    specialist=wrapped(80)
++    merged=pm._merge_strategy_rows([core],[specialist])[0]
++    assert merged["trade_score"]==32 and merged["signal_score"]==9
++    rec=pm.evaluate_rows([merged],_resolve_entry_strategy=False)[0]
++    review=rec["trade_basis_review"]
++    assert review["donors"]["trade_score"]["source_indices"]==[1]
++    assert review["donors"]["signal_score"]["source_indices"]==[0]
++    assert review["donors"]["trade_score"]["status"]=="MATCHED_REPORTED_SOURCE"
++    assert review["mixed_donor_fields"] is True
++    assert review["scale_comparability_verified"] is False
++    assert review["same_native_field_groups"]==[]
++
++def test_equal_donors_and_unmatched_are_not_assigned():
++    first=wrapped(80);second=wrapped(80)
++    second["source_scan"]="other"
++    merged=pm._merge_strategy_rows([first],[second])[0]
++    e=pm.evaluate_rows([merged],_resolve_entry_strategy=False)[0]["trade_basis_review"]
++    assert e["donors"]["trade_score"]["status"]=="AMBIGUOUS_EQUAL_VALUE_SOURCE"
++    merged["trade_score"]=99
++    e=pm.evaluate_rows([merged],_resolve_entry_strategy=False)[0]["trade_basis_review"]
++    assert e["donors"]["trade_score"]["status"]=="UNMATCHED_NUMERIC_SOURCE"
++
++def test_legacy_numeric_not_provenance():
++    e=pm.evaluate_rows([base(trade_score=20,signal_score=5)])[0]["trade_basis_review"]
++    assert e["donors"]["trade_score"]["status"]=="NUMERIC_SOURCE_UNVERIFIED"
++    assert e["scale_comparability_verified"] is False
++
++def test_observation_and_episodes_keep_review():
++    rec=pm.evaluate_rows([wrapped()])[0]
++    obs=pm_brain.build_observation(rec,cycle_id="test",observed_at="2026-12-21T15:00:00+00:00")
++    assert obs["trade_basis_review"]==rec["trade_basis_review"]
++    episodes,_=strategy_evidence.episodes([obs])
++    assert episodes and all(i["trade_basis_review"]==rec["trade_basis_review"] for i in episodes)
++    del obs["trade_basis_review"]
++    episodes,_=strategy_evidence.episodes([obs])
++    assert all(i["trade_basis_review"] is None for i in episodes)
++
++def test_faults_in_shadow_review_do_not_change_source_or_pm(monkeypatch):
++    from services import trade_score_basis
++    async def weights():return {"A":12}
++    monkeypatch.setattr(tf,"get_weights",weights)
++    def fail(*a,**k):raise ValueError("synthetic review fault")
++    monkeypatch.setattr(trade_score_basis,"fork_weights",fail)
++    assert asyncio.run(tf.get_trade_score_with_basis(["A","A"]))==(24,None)
++    row=wrapped()
++    before=pm.evaluate_rows([row])[0]
++    monkeypatch.setattr(trade_score_basis,"pm_review",fail)
++    after=pm.evaluate_rows([row])[0]
++    assert after["trade_basis_review"] is None
++    assert {k:v for k,v in before.items() if k!="trade_basis_review"}=={k:v for k,v in after.items() if k!="trade_basis_review"}
++
++def test_numeric_packet_mismatch_cannot_establish_same_native_source():
++    row=wrapped()
++    row["trade_score"]=35
++    e=pm.evaluate_rows([row])[0]["trade_basis_review"]
++    assert e["donors"]["trade_score"]["status"]=="NUMERIC_SOURCE_UNVERIFIED"
++    assert e["same_native_field_groups"]==[]
