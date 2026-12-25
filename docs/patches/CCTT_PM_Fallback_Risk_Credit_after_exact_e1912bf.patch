@@ -1,0 +1,236 @@
+--- a/backend/services/claude_service.py
++++ b/backend/services/claude_service.py
+@@ -8,6 +8,7 @@
+ from typing import Any
+ 
+ from .db import get_db
++from . import signal_labels, pm_numeric_evidence as pne
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -168,12 +169,16 @@
+ def _fallback_analysis(candidate: dict[str, Any]) -> dict[str, Any]:
+     """Deterministic analysis used when Claude returns no usable row."""
+     ticker = str(candidate.get("ticker", "")).upper()
+-    signals = candidate.get("signals") or []
++    signals, label_basis = signal_labels.selected(candidate)
+     signal_count = len(set(signals))
+-    risk_score = _num(candidate.get("risk_score")) or 0
+-    squeeze_score = _num(candidate.get("squeeze_score")) or 0
++    risk = pne.field(candidate.get("risk_score"), minimum=0, maximum=100, source="risk_score")
++    squeeze = pne.field(candidate.get("squeeze_score"), minimum=0, maximum=100, source="squeeze_score")
++    squeeze_score = squeeze["value"] if squeeze["status"] == "REPORTED" else 0.0
+     price = _num(candidate.get("price"))
+-    score = min(10, max(1, round(signal_count * 1.5 + risk_score / 25 + squeeze_score / 30)))
++    # Risk is an adverse metric. The PM already applies its configured penalty;
++    # the fallback must not award positive analyst points for increasing risk.
++    # Preserve the previous zero-risk signal/squeeze formula without rescaling risk.
++    score = min(10, max(1, round(signal_count * 1.5 + squeeze_score / 30)))
+     thesis_bits = ", ".join(str(s).replace("_", " ").lower() for s in signals[:3])
+     thesis = f"{ticker} passed the confirmed signal filter"
+     if thesis_bits:
+@@ -189,6 +194,11 @@
+     return {
+         "ticker": ticker,
+         "signal_score": int(score),
++        "signal_score_basis": {
++            "version": "deterministic_fallback_v2", "source": "DETERMINISTIC_FALLBACK",
++            "label_basis": label_basis, "risk_input": risk, "risk_positive_credit": 0,
++            "squeeze_input": squeeze, "base_signal_score": int(score),
++        },
+         "thesis": thesis,
+         "entry_low": entry_low,
+         "entry_high": entry_high,
+--- a/backend/services/risk_target.py
++++ b/backend/services/risk_target.py
+@@ -109,7 +109,38 @@
+     else:
+         level, emoji = "EXTREME", "☠️"
+ 
+-    return {"score": score, "level": level, "emoji": emoji, "factors": factors}
++    return {"score": score, "level": level, "emoji": emoji, "factors": factors,
++            "risk_basis": _core_risk_basis(fund, signals, gov, short_pct, score)}
++
++
++def _core_risk_basis(fund, signals, gov, short_pct, score):
++    """Availability, not verification: this additive heuristic is not 0–100 risk."""
++    from . import pm_numeric_evidence as pne
++    def positive(value):
++        n = pne.number(value)
++        return n is not None and n > 0
++    short = pne.number(short_pct)
++    short_numeric = short is not None and 0 <= short <= 100
++    amount = ((gov or {}).get("biggest_award") or {}).get("amount")
++    measured = {
++        "market_cap": positive(fund.get("market_cap")),
++        "short_interest": short_numeric,
++        "trailing_eps": pne.number(fund.get("trailing_eps")) is not None,
++        "contract_to_revenue": positive(fund.get("trailing_revenue")) and positive(amount),
++        "beta": pne.number(fund.get("beta")) is not None,
++    }
++    n = sum(measured.values())
++    return {
++        "version": "core_additive_risk_basis_v1", "scale": "CORE_ADDITIVE_0_8",
++        "native_score": score, "adverse_factors_measured": n,
++        "adverse_factors_total": len(measured), "numeric_input_available": measured,
++        "short_signal_only": not short_numeric and "high_short_interest" in signals,
++        "coverage": ("FULL_NUMERIC_INPUTS_REPORTED" if n == len(measured) else
++                     "PARTIAL_NUMERIC_ADVERSE_FACTOR_EVIDENCE" if n else
++                     "NO_NUMERIC_ADVERSE_FACTOR_EVIDENCE"),
++        "cross_strategy_comparability_verified": False,
++        "point_in_time_verified": False,
++    }
+ 
+ 
+ # ---------- TARGETS ----------
+--- a/backend/services/pm_numeric_evidence.py
++++ b/backend/services/pm_numeric_evidence.py
+@@ -51,6 +51,10 @@
+         return {"status": "INVALID", "value": None, "source": "risk"}
+     f = field(mapping(risk).get("score"), minimum=0, maximum=100, source="risk.score")
+     prior = mapping(mapping(row.get("source_numeric_evidence")).get("risk_score"))
++    basis = mapping(mapping(risk).get("risk_basis")) or mapping(prior.get("basis"))
++    if (basis.get("version") == "core_additive_risk_basis_v1"
++            and f["status"] == "REPORTED" and basis.get("native_score") == f["value"]):
++        f["basis"] = basis
+     if (prior.get("status") == "DEFAULT_PRIOR" and f["status"]=="REPORTED"
+             and prior.get("value")==f["value"]):
+         return {**f,"status":"DEFAULT_PRIOR"}
+@@ -97,6 +101,8 @@
+             blockers.append(key)
+     return {"version":"pm_numeric_evidence_v1","fields":{**scores,**geometry},
+             "entry_blockers":blockers,"upstream":upstream or None,
++            "signal_score_basis": (mapping(row.get("signal_score_basis")) or None)
++                if not row.get("strategy_scanner_overlay") else None,
+             "missing_risk_policy":"LEGACY_UNVERIFIED_NO_NEW_GATE",
+             "invalid_risk_penalty_policy":"MAX_REPORTED_SCALE_FOR_PENALTY_ONLY" if scores["risk_score"]["status"]=="INVALID" else None}
+ 
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -534,6 +534,11 @@
+             cautions.append("Explicit malformed numeric entry evidence: " + ", ".join(numeric_evidence["entry_blockers"]))
+         if risk_input["status"] != "REPORTED":
+             cautions.append("Risk score unverified; missing or malformed input is not a measured zero.")
++        native_risk_basis = risk_input.get("basis") or {}
++        if native_risk_basis.get("scale") == "CORE_ADDITIVE_0_8":
++            cautions.append("Core additive risk score is not comparable with 0–100 specialist risk; existing PM weighting unchanged.")
++            if native_risk_basis.get("adverse_factors_measured", 0) < native_risk_basis.get("adverse_factors_total", 5):
++                cautions.append("Core risk coverage incomplete; absent fundamental or short-interest inputs are not evidence of low risk.")
+         signals = _signals(row)
+         pre_regime_action = action
+         action, regime_note = _regime_adjusted_action(action, score, rr, signals, row, regime, row_profile)
+--- a/backend/services/scanner.py
++++ b/backend/services/scanner.py
+@@ -397,6 +397,10 @@
+             "company_name": c.get("company") or c["fundamentals"].get("name"),
+             "signals": c["signals"],
+             "signal_score": score,
++            "signal_score_basis": ({**a["signal_score_basis"], "final_scanner_signal_score": score,
++                "fy_multiplier_applied": fy_applied,
++                "option_signal_bonus_labels": [key for key in ("UNUSUAL_FLOW", "CALL_SWEEP") if key in c["signals"]]}
++                if isinstance(a.get("signal_score_basis"), dict) else None),
+             "learning_score": round(learning_score, 1),
+             "learning_score_basis": learning_basis,
+             "fy_multiplier_applied": fy_applied,
+--- /dev/null
++++ b/backend/tests/test_pm_risk_credit.py
+@@ -0,0 +1,99 @@
++from unittest.mock import AsyncMock
++import pytest
++from services import claude_service as c, portfolio_manager as pm, risk_target as r
++from services import public_execution as ex, trading_halts as th
++from test_public_halt_receipt import mock_dispatch
++
++SIGNALS=["A","B","C"]
++def risks():
++    low=r.compute_risk({"market_cap":1e9,"trailing_eps":1,"trailing_revenue":1e9,"beta":1},[],{"biggest_award":{"amount":1}},0,0)
++    high=r.compute_risk({"market_cap":1e8,"trailing_eps":-1,"trailing_revenue":1e6,"beta":2},[],{"biggest_award":{"amount":1e6}},30,0)
++    return low,high
++
++def candidate(ticker,risk,**kw):
++    return {"ticker":ticker,"signals":SIGNALS,"risk_score":risk["score"],"risk":risk,"squeeze_score":0,"price":10,**kw}
++
++def row(candidate,analysis,trade=12):
++    return {**candidate,"signal_score":analysis["signal_score"],"signal_score_basis":analysis.get("signal_score_basis"),
++        "learning_score":10,"trade_score":trade,"stop_loss":9,"target_blended":13,"scanner_family":"CORE"}
++
++@pytest.mark.asyncio
++async def test_native_high_risk_cannot_create_fallback_buy(monkeypatch):
++    low,high=risks()
++    assert low["score"]==0 and high["score"]==8
++    source=[candidate("LOW",low),candidate("HIGH",high),candidate("VALID",low)]
++    monkeypatch.setattr(c,"get_cached",AsyncMock(return_value=None))
++    monkeypatch.setattr(c,"_call_claude",AsyncMock(side_effect=AssertionError("No external analysis")))
++    monkeypatch.setenv("DISABLE_CLAUDE_ANALYSIS","true")
++    analyzed={item["ticker"]:item for item in await c.analyze_batch(source)}
++    assert analyzed["LOW"]["signal_score"]==4
++    # Previously extreme risk got fallback 5 and 58.1 STARTER, low risk 4 and 57.7 WATCH.
++    recommendations=pm.evaluate_rows([row(s,analyzed[s["ticker"]],trade=35 if s["ticker"]=="VALID" else 12)
++                                     for s in source],equity=1000,mode="BALANCED")
++    client,_,claim,stored=mock_dispatch(monkeypatch)
++    monkeypatch.setattr(th,"fetch_halts",AsyncMock(return_value={"ok":True,"halts":[]}))
++    result=await ex.execute_pm_equity(recommendations,cycle_id="risk-credit")
++    assert {x["symbol"] for x in client.submitted}=={"VALID"}
++    assert claim.await_count==stored.await_count==1 and len(result["executed"])==1
++    by={x["ticker"]:x for x in recommendations}
++    assert by["HIGH"]["pm_score"]<=by["LOW"]["pm_score"]
++    assert by["HIGH"]["action"]=="WATCH"
++
++@pytest.mark.parametrize("risk",[0,1,3,8,35,55,85,100,None,"bad",float("inf"),float("nan")])
++def test_risk_never_adds_fallback_signal_points(risk):
++    a=c._fallback_analysis({"ticker":"ABC","signals":SIGNALS,"price":10,"risk_score":risk,"squeeze_score":0})
++    assert a["signal_score"]==4
++    assert a["signal_score_basis"]["risk_positive_credit"]==0
++
++@pytest.mark.parametrize("squeeze",[True,-1,101,float("nan"),float("inf"),"bad",None])
++def test_invalid_squeeze_cannot_inflate_fallback(squeeze):
++    a=c._fallback_analysis({"ticker":"ABC","signals":SIGNALS,"price":10,"squeeze_score":squeeze})
++    assert a["signal_score"]==4
++
++def test_valid_squeeze_and_label_count_unchanged():
++    a=c._fallback_analysis({"ticker":"ABC","signals":SIGNALS,"price":10,"risk_score":0,"squeeze_score":60})
++    assert a["signal_score"]==6
++    b=c._fallback_analysis({"ticker":"ABC","signals":"MOMENTUM","price":10})
++    assert b["signal_score"]==1
++
++def test_native_risk_basis_identifies_missing_fundamentals_not_verified_low():
++    risk=r.compute_risk({"price":10},[],None,None,0)
++    assert risk["score"]==0
++    basis=risk["risk_basis"]
++    assert basis["scale"]=="CORE_ADDITIVE_0_8"
++    assert basis["adverse_factors_measured"]==0
++    assert basis["coverage"]=="NO_NUMERIC_ADVERSE_FACTOR_EVIDENCE"
++    assert basis["cross_strategy_comparability_verified"] is False
++
++def test_fully_populated_native_risk_records_scale_and_coverage():
++    low,high=risks()
++    assert low["risk_basis"]["adverse_factors_measured"]==5
++    assert high["risk_basis"]["adverse_factors_measured"]==5
++    out=pm.evaluate_rows([row(candidate("HIGH",high),{"signal_score":4})],equity=1000)[0]
++    assert out["numeric_score_evidence"]["fields"]["risk_score"]["basis"]["scale"]=="CORE_ADDITIVE_0_8"
++    assert any("not comparable" in note for note in out["cautions"])
++
++@pytest.mark.asyncio
++async def test_existing_cached_model_analysis_is_not_rewritten(monkeypatch):
++    model={"ticker":"ABC","signal_score":8,"thesis":"Original model evidence"}
++    monkeypatch.setattr(c,"get_cached",AsyncMock(return_value={"analysis":model}))
++    monkeypatch.setattr(c,"_call_claude",AsyncMock(side_effect=AssertionError("No external call")))
++    out=await c.analyze_batch([candidate("ABC",risks()[1])])
++    assert out[0]["signal_score"]==8 and out[0]["cached"] is True
++
++def test_merged_score_does_not_claim_original_fallback_as_source_of_specialist_score():
++    low,high=risks()
++    core=candidate("ABC",low)
++    a=c._fallback_analysis(core)
++    core=row(core,a)
++    specialist={"ticker":"ABC","scanner_family":"LOTTERY","signal_score":9,
++                "source_scan":"specialist","risk":{"score":55},"signals":["D"],"price":10}
++    merged=pm._merge_strategy_rows([core],[specialist])[0]
++    out=pm.evaluate_rows([merged],equity=1000)[0]["numeric_score_evidence"]
++    assert out["signal_score_basis"] is None
++    assert out["source_fields"][0]["signal_score_basis"]["source"]=="DETERMINISTIC_FALLBACK"
++
++def test_specialist_prior_and_legacy_numeric_score_not_claimed_comparable():
++    from services import pm_numeric_evidence as pne
++    assert "basis" not in pne.risk_field({"risk":{"score":55}})
++    assert "basis" not in pne.risk_field({"risk":{"score":0}})
