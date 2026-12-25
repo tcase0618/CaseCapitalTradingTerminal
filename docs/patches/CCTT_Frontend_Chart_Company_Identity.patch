@@ -1,0 +1,610 @@
+--- a/backend/services/options_engine.py
++++ b/backend/services/options_engine.py
+@@ -71,6 +71,20 @@
+         return int(float(v))
+     except (TypeError, ValueError):
+         return default
++
++
++def _flow_count_observed(normalized, *raw_values) -> bool:
++    """Require an explicit nonnegative integral source count matching the legacy normalized value."""
++    present = [value for value in raw_values if value is not None]
++    if not present:
++        return False
++    try:
++        return all(not isinstance(value, bool) and isinstance(value, (str, int, float))
++                   and math.isfinite(float(value)) and float(value) >= 0
++                   and float(value).is_integer() and float(value) == normalized
++                   for value in present)
++    except (ValueError, TypeError, OverflowError):
++        return False
+ 
+ 
+ def _safe_float(v, default: float = 0.0) -> float:
+@@ -234,6 +248,8 @@
+                 "impliedVolatility": _safe_float(snap.get("impliedVolatility")),
+                 "openInterest": _safe_int(snap.get("openInterest"), -1),
+                 "volume": _safe_int(daily.get("v") or trade.get("s") or 0),
++                "flowVolumeObserved": _flow_count_observed(_safe_int(daily.get("v") or trade.get("s") or 0), daily.get("v")),
++                "flowOiObserved": _flow_count_observed(_safe_int(snap.get("openInterest"), -1), snap.get("openInterest")),
+                 "delta": provider_delta,
+                 "deltaSource": "alpaca_greeks" if provider_delta else "unavailable",
+                 "gamma": _safe_float(greeks.get("gamma")),
+@@ -361,6 +377,8 @@
+                 "impliedVolatility": _safe_float(item.get("impliedVolatility") or item.get("iv")),
+                 "openInterest": _safe_int(item.get("openInterest") or item.get("oi"), -1),
+                 "volume": _safe_int(item.get("volume") or item.get("dayVolume")),
++                "flowVolumeObserved": _flow_count_observed(_safe_int(item.get("volume") or item.get("dayVolume")), item.get("volume"), item.get("dayVolume")),
++                "flowOiObserved": _flow_count_observed(_safe_int(item.get("openInterest") or item.get("oi"), -1), item.get("openInterest"), item.get("oi")),
+                 "delta": _safe_float(item.get("delta")),
+                 "deltaSource": "public_greeks" if item.get("delta") is not None else "unavailable",
+                 "gamma": _safe_float(item.get("gamma")),
+@@ -820,15 +838,33 @@
+ def _detect_unusual_flow_from_chain(ticker: str, chain: dict | None) -> dict[str, Any]:
+     """Detect unusual options activity vs open interest baseline from an existing chain."""
+     if not chain:
+-        return {"unusual_calls": False, "unusual_puts": False, "call_sweep": False,
++        return {"flow_evidence": "UNAVAILABLE", "unusual_calls": False, "unusual_puts": False, "call_sweep": False,
+                 "total_call_volume": 0, "total_put_volume": 0,
+                 "call_put_ratio": 0.0, "flow_bias": "NEUTRAL"}
+     try:
+         calls = chain["calls"]; puts = chain["puts"]
+         if calls is None or puts is None:
+-            return {"unusual_calls": False, "unusual_puts": False, "call_sweep": False,
++            return {"flow_evidence": "UNAVAILABLE", "unusual_calls": False, "unusual_puts": False, "call_sweep": False,
+                     "total_call_volume": 0, "total_put_volume": 0,
+                     "call_put_ratio": 0.0, "flow_bias": "NEUTRAL"}
++        # A reporting receipt only; preserve existing numeric outputs for
++        # strategy consumers. Missing/malformed observations are not measured zero.
++        observed = False
++        try:
++            observed = all(
++                len(frame) > 0 and all(
++                    key in frame.columns and all(value is True for value in frame[key].tolist())
++                    for key in ("flowVolumeObserved", "flowOiObserved")
++                ) and all(
++                    key in frame.columns and all(
++                        isinstance(value, (int, float)) and not isinstance(value, bool)
++                        and math.isfinite(value) and value >= 0
++                        for value in frame[key].tolist()
++                    ) for key in ("volume", "openInterest")
++                ) for frame in (calls, puts)
++            )
++        except Exception:
++            observed = False
+         cv = _safe_int(calls["volume"].fillna(0).sum()) if "volume" in calls.columns else 0
+         pv = _safe_int(puts["volume"].fillna(0).sum()) if "volume" in puts.columns else 0
+         coi = _safe_int(calls["openInterest"].fillna(0).sum()) if "openInterest" in calls.columns else 0
+@@ -846,6 +882,7 @@
+         else:
+             bias = "NEUTRAL"
+         return {
++            "flow_evidence": "OBSERVED" if observed else "UNAVAILABLE",
+             "unusual_calls": bool(unusual_c),
+             "unusual_puts": bool(unusual_p),
+             "call_sweep": bool(call_sweep),
+@@ -860,7 +897,7 @@
+         }
+     except Exception as e:
+         logger.warning("detect_unusual_flow failed for %s: %s", ticker, e)
+-        return {"unusual_calls": False, "unusual_puts": False, "call_sweep": False,
++        return {"flow_evidence": "UNAVAILABLE", "unusual_calls": False, "unusual_puts": False, "call_sweep": False,
+                 "total_call_volume": 0, "total_put_volume": 0,
+                 "call_put_ratio": 0.0, "flow_bias": "NEUTRAL"}
+ 
+--- /dev/null
++++ b/backend/tests/test_option_flow_display_evidence.py
+@@ -0,0 +1,24 @@
++import pandas as pd
++import pytest
++from services.options_engine import _detect_unusual_flow_from_chain, _flow_count_observed
++
++@pytest.mark.parametrize("chain", [None, {"calls":None,"puts":None}, {"calls":pd.DataFrame({"strike":[1]}),"puts":pd.DataFrame({"strike":[1]})}, {"calls":pd.DataFrame({"volume":[None],"openInterest":[1]}),"puts":pd.DataFrame({"volume":[0],"openInterest":[1]})}])
++def test_unobserved_flow_is_not_current_neutral_evidence(chain):
++    result = _detect_unusual_flow_from_chain("TEST", chain)
++    assert result["flow_evidence"] == "UNAVAILABLE"
++
++def test_measured_zero_is_observed_and_preserves_legacy_values():
++    df = pd.DataFrame({"volume":[0],"openInterest":[10],"flowVolumeObserved":[True],"flowOiObserved":[True]})
++    result = _detect_unusual_flow_from_chain("TEST", {"calls":df,"puts":df})
++    assert result["flow_evidence"] == "OBSERVED"
++    assert result["flow_bias"] == "NEUTRAL"
++    assert result["total_call_volume"] == result["total_put_volume"] == 0
++
++
++@pytest.mark.parametrize("normalized,raw,expected", [(0,(None,),False),(0,(0,),True),(0,(False,),False),(5,(0,5),False),(2,(2.5,),False),(6,("6",),True),(1,(float("nan"),),False),(3,(None,3),True)])
++def test_source_counts_not_fallback_or_conflicting_alias(normalized,raw,expected):
++    assert _flow_count_observed(normalized,*raw) is expected
++
++def test_normalized_zero_without_raw_source_receipt_is_unknown():
++    df = pd.DataFrame({"volume":[0],"openInterest":[10]})
++    assert _detect_unusual_flow_from_chain("TEST", {"calls":df,"puts":df})["flow_evidence"] == "UNAVAILABLE"
+--- a/frontend/src/components/TickerPage.jsx
++++ b/frontend/src/components/TickerPage.jsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useRef, useState } from "react";
++import { useEffect, useState } from "react";
+ import { useParams, Link } from "react-router-dom";
+ import axios from "axios";
+ import { API } from "../config";
+@@ -10,8 +10,18 @@
+ const list = value => Array.isArray(value) ? value.filter(item => item != null) : [];
+ const priceText = value => value != null && value !== "" && Number.isFinite(Number(value)) ? Number(value).toFixed(2) : "—";
+ 
++const isRecord = value => value != null && typeof value === "object" && !Array.isArray(value);
++const symbolOf = value => typeof value === "string" ? value.trim().toUpperCase() : "";
++const matches = (payload, ticker) => isRecord(payload) && symbolOf(payload.ticker) === ticker;
++const valid = (payload, ticker) => matches(payload, ticker) && payload.ok !== false && !payload.error;
++
+ export default function TickerPage() {
+-  const { ticker } = useParams();
++  const ticker = symbolOf(useParams().ticker);
++  if (!/^[A-Z][A-Z0-9.-]{0,14}$/.test(ticker)) return <CrtShell title="COMPANY PROFILE"><div role="status">Invalid company symbol.</div></CrtShell>;
++  // Unmount the old company's entire evidence frame synchronously on route change.
++  return <TickerProfile key={ticker} ticker={ticker} />;
++}
++function TickerProfile({ ticker }) {
+   const [refreshVersion, setRefreshVersion] = useState(0);
+   useDisplayRefresh(() => setRefreshVersion(value => value + 1));
+   const [data, setData] = useState(null);
+@@ -24,46 +34,65 @@
+   const [accountant, setAccountant] = useState(null);
+   const [accountantStatus, setAccountantStatus] = useState("loading");
+   const [loadError, setLoadError] = useState(false);
++  const [primaryLoading, setPrimaryLoading] = useState(true);
+   const [sourceStatus, setSourceStatus] = useState({ options: "loading", flow: "loading", freeData: "loading" });
+-  const profileTicker = useRef(null);
+-
+   useEffect(() => {
+-    if (!ticker) return undefined;
+-    const changedTicker = profileTicker.current !== ticker;
+-    profileTicker.current = ticker;
+     const controller = new AbortController();
+     let active = true;
+-    const request = (path) => axios.get(`${API}${path}`, { signal: controller.signal, timeout: 12000 }).then(response => {
+-      if (!active) throw new axios.CanceledError("Ticker changed");
+-      return response;
++    const pathTicker = encodeURIComponent(ticker);
++    const request = path => axios.get(`${API}${path}`, { signal: controller.signal, timeout: 12000 }).then(response => {
++      if (!active) throw new Error("Ticker request superseded");
++      return response.data;
+     });
+-    setLoadError(false);
++    setLoadError(false); setPrimaryLoading(true);
+     setSourceStatus({ options: "loading", flow: "loading", freeData: "loading" });
+-    if (changedTicker) {
+-      setData(null); setOpts(null); setFlow(null); setFreeData(null); setKronos(null);
+-      setPmDossier(null); setAccountant(null);
+-    }
++    // Secondary research must not remain presented as current during a refresh.
++    setOpts(null); setFlow(null); setFreeData(null); setKronos(null);
++    setPmDossier(null); setAccountant(null);
+     setDossierStatus("loading"); setAccountantStatus("loading");
+-    request(`/ticker/${ticker}`).then(r => setData(r.data)).catch(error => {
+-      if (active && error.name !== "CanceledError") { setData(previous => previous || { ticker }); setLoadError(true); }
+-    });
++    request(`/ticker/${pathTicker}`).then(payload => {
++      if (!active) return;
++      if (!valid(payload, ticker)) throw new Error("Company receipt unavailable");
++      setData(payload);
++    }).catch(() => { if (active) { setData(previous => previous || { ticker }); setLoadError(true); } }).finally(() => { if (active) setPrimaryLoading(false); });
+     const sourceState = (key, value) => { if (active) setSourceStatus(previous => ({ ...previous, [key]: value })); };
+-    request(`/options/${ticker}`).then(r => { setOpts(r.data?.options); sourceState("options", "ready"); }).catch(() => sourceState("options", "unavailable"));
+-    request(`/flow/${ticker}`).then(r => { setFlow(r.data?.flow); sourceState("flow", "ready"); }).catch(() => sourceState("flow", "unavailable"));
+-    request(`/data/free/ticker/${ticker}`).then(r => { setFreeData(r.data); sourceState("freeData", r.data && r.data.ok !== false ? "ready" : "unavailable"); }).catch(() => sourceState("freeData", "unavailable"));
+-    request(`/kronos/battle_card/${ticker}`).then(r => setKronos(r.data)).catch(error => { if (active && error.name !== "CanceledError") setKronos({ error: error.message }); });
+-    request(`/pm/company/${ticker}?limit=12`).then(r => {
+-      setPmDossier(r.data);
+-      setDossierStatus("ready");
+-    }).catch(error => {
+-      if (active && error.name !== "CanceledError") setDossierStatus("unavailable");
+-    });
+-    request(`/research/accountant/${ticker}`).then(r => {
+-      setAccountant(r.data);
+-      setAccountantStatus(r.data?.ok ? "ready" : "unavailable");
+-    }).catch(error => {
+-      if (active && error.name !== "CanceledError") setAccountantStatus("unavailable");
+-    });
++    request(`/options/${pathTicker}`).then(payload => {
++      if (!active) return;
++      if (!valid(payload, ticker) || !isRecord(payload.options) || typeof payload.options.strategy !== "string") throw new Error("Options receipt unavailable");
++      setOpts(payload.options); sourceState("options", "ready");
++    }).catch(() => sourceState("options", "unavailable"));
++    request(`/flow/${pathTicker}`).then(payload => {
++      if (!active) return;
++      if (!valid(payload, ticker) || !isRecord(payload.flow) || payload.flow.flow_evidence !== "OBSERVED" || typeof payload.flow.flow_bias !== "string") throw new Error("Flow receipt unavailable");
++      setFlow(payload.flow); sourceState("flow", "ready");
++    }).catch(() => sourceState("flow", "unavailable"));
++    request(`/data/free/ticker/${pathTicker}`).then(payload => {
++      if (!active) return;
++      if (!valid(payload, ticker) || payload.ok !== true || !Array.isArray(payload.sources)) throw new Error("Source bundle unavailable");
++      setFreeData(payload); sourceState("freeData", "ready");
++    }).catch(() => sourceState("freeData", "unavailable"));
++    request(`/kronos/battle_card/${pathTicker}`).then(payload => {
++      if (!active) return;
++      if (!valid(payload, ticker) || payload.ok !== true || !isRecord(payload.battle_card) || symbolOf(payload.battle_card.ticker) !== ticker) throw new Error("Kronos receipt unavailable");
++      setKronos(payload);
++    }).catch(() => { if (active) setKronos({error:"Kronos receipt unavailable"}); });
++    request(`/pm/company/${pathTicker}?limit=12`).then(payload => {
++      if (!active) return;
++      // The actual backend returns ok:false for a confirmed empty dossier.
++      const empty = matches(payload,ticker) && payload.ok === false && payload.data_role === "pm_memory_and_decision_audit" &&
++        payload.profile === null && Array.isArray(payload.decisions) && !payload.decisions.length &&
++        Array.isArray(payload.observations) && !payload.error;
++      const accepted = valid(payload,ticker) && payload.ok === true && Array.isArray(payload.decisions) &&
++        (payload.profile == null || (isRecord(payload.profile) && symbolOf(payload.profile.ticker) === ticker)) &&
++        payload.decisions.every(row => isRecord(row) && symbolOf(row.ticker) === ticker);
++      if (!empty && !accepted) throw new Error("PM receipt unavailable");
++      setPmDossier(payload); setDossierStatus("ready");
++    }).catch(() => { if (active) setDossierStatus("unavailable"); });
++    request(`/research/accountant/${pathTicker}`).then(payload => {
++      if (!active) return;
++      if (!valid(payload,ticker) || payload.ok !== true) throw new Error("Accountant receipt unavailable");
++      setAccountant(payload); setAccountantStatus("ready");
++    }).catch(() => { if (active) setAccountantStatus("unavailable"); });
+     return () => { active = false; controller.abort(); };
+   }, [ticker, refreshVersion]);
+ 
+@@ -73,7 +102,7 @@
+     </CrtShell>
+   );
+ 
+-  const t = data.ticker || ticker?.toUpperCase();
++  const t = ticker;
+   const risk = data.risk || {};
+   const targets = data.targets || {};
+   const sq = data.squeeze || {};
+@@ -104,6 +133,7 @@
+           </span>
+         </div>
+       }>
++      {primaryLoading && <div role="status" style={{color:muted}}>Refreshing company data; prior displayed values may be outdated.</div>}
+       {loadError && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>Company data unavailable or refresh failed. Prior displayed values may be outdated; missing prices and signals are not zero results.</div>}
+       <TradingViewMiniChart ticker={t} companyName={companyName} />
+ 
+@@ -133,8 +163,8 @@
+                   letterSpacing: "0.08em", fontWeight: 700,
+                 }}>{s}</span>
+               ))}
+-              {(!data.signals || data.signals.length === 0) && (
+-                <span style={{ color: muted, fontSize: 12 }}>None in latest scan</span>
++              {(!Array.isArray(data.signals) || data.signals.length === 0) && (
++                <span style={{ color: muted, fontSize: 12 }}>{Array.isArray(data.signals) ? "None in latest scan" : "Signal history unavailable"}</span>
+               )}
+             </div>
+           </Card>
+@@ -172,8 +202,8 @@
+               <>
+                 <Row k="STRATEGY" v={(opts.strategy_name || opts.strategy || "—").toUpperCase()} c={accent} />
+                 <Row k="DIRECTION" v={opts.direction || "—"} />
+-                <Row k="IV RANK" v={`${opts.iv_rank || "—"}% (${opts.iv_label || "—"})`}
+-                     c={opts.iv_rank < 30 ? "#4ade80" : opts.iv_rank > 70 ? "#f87171" : accent} />
++                <Row k="IV RANK" v={`${opts.iv_rank ?? "—"}% (${opts.iv_label || "—"})`}
++                     c={opts.iv_rank == null ? muted : opts.iv_rank < 30 ? "#4ade80" : opts.iv_rank > 70 ? "#f87171" : accent} />
+                 <Row k="CRUSH RISK" v={opts.crush_risk || "—"}
+                      c={opts.crush_risk === "SEVERE" ? "#f87171"
+                          : opts.crush_risk === "HIGH" ? "#fb923c"
+@@ -225,10 +255,10 @@
+                 <Row k="FLOW BIAS" v={flow.flow_bias}
+                      c={flow.flow_bias === "BULLISH" ? "#4ade80"
+                          : flow.flow_bias === "BEARISH" ? "#f87171" : accent} />
+-                <Row k="CALL VOLUME" v={flow.total_call_volume?.toLocaleString() || 0} />
+-                <Row k="PUT VOLUME" v={flow.total_put_volume?.toLocaleString() || 0} />
+-                <Row k="C/P RATIO" v={flow.call_put_ratio || 0} c={accent} />
+-                <Row k="CALL VOL/OI" v={flow.call_volume_ratio || 0} />
++                <Row k="CALL VOLUME" v={flow.total_call_volume?.toLocaleString() ?? "—"} />
++                <Row k="PUT VOLUME" v={flow.total_put_volume?.toLocaleString() ?? "—"} />
++                <Row k="C/P RATIO" v={flow.call_put_ratio ?? "—"} c={accent} />
++                <Row k="CALL VOL/OI" v={flow.call_volume_ratio ?? "—"} />
+                 {flow.call_sweep && (
+                   <div style={{ marginTop: 12, padding: "8px 12px",
+                                  background: "rgba(45,212,191,0.07)",
+@@ -246,7 +276,7 @@
+             <Row k="FIRST ALERT PRICE" v={data.first_alert?.price ? `$${Number(data.first_alert.price).toFixed(2)}` : "—"} />
+             <Row k="SINCE FIRST ALERT" v={data.change_since_first_alert_pct != null ? `${data.change_since_first_alert_pct >= 0 ? "+" : ""}${data.change_since_first_alert_pct}%` : "—"}
+                  c={pctColor(data.change_since_first_alert_pct)} />
+-            <Row k="TIMES IN SCAN" v={data.times_found || 1} />
++            <Row k="TIMES IN SCAN" v={data.times_found ?? "—"} />
+             <Row k="RETURN 7D" v={pnl.return_7d != null ? `${pnl.return_7d >= 0 ? "+" : ""}${pnl.return_7d}%` : "—"}
+                  c={pctColor(pnl.return_7d)} />
+             <Row k="RETURN 30D" v={pnl.return_30d != null ? `${pnl.return_30d >= 0 ? "+" : ""}${pnl.return_30d}%` : "—"}
+@@ -289,7 +319,7 @@
+             <div style={{ borderRight: hairline, paddingRight: 16 }}>
+               <div style={{ color: actionColor, fontSize: 18, fontWeight: 900, letterSpacing: "0.1em" }}>{action}</div>
+               <div style={{ color: dim, fontSize: 10, letterSpacing: "0.12em", marginTop: 8 }}>PM SCORE</div>
+-              <div style={{ color: "#fff", fontFamily: "Courier New", fontWeight: 800, fontSize: 20 }}>{Number(profile.latest_pm_score || 0).toFixed(1)}</div>
++              <div style={{ color: "#fff", fontFamily: "Courier New", fontWeight: 800, fontSize: 20 }}>{profile.latest_pm_score == null ? "—" : Number(profile.latest_pm_score).toFixed(1)}</div>
+               {profile.latest_portfolio_score != null && <>
+                 <div style={{ color: dim, fontSize: 10, letterSpacing: "0.12em", marginTop: 8 }}>PORTFOLIO SCORE</div>
+                 <div style={{ color: profile.latest_portfolio_state === "HOLD" ? "#4ade80" : accent, fontFamily: "Courier New", fontWeight: 800, fontSize: 16 }}>
+--- a/frontend/src/components/TickerDisplay.test.jsx
++++ b/frontend/src/components/TickerDisplay.test.jsx
+@@ -83,3 +83,51 @@
+   await act(async () => root.render(<KronosTickerForecastBox data={{ price: 100 }} kronos={{ ok: true, battle_card: { forecast_pct: 7 } }} />));
+   expect(container.textContent).toContain("No supplied forecast ranges available");
+ });
++
++test.each([{ok:false,ticker:"AAA",price:999},{ticker:"BBB",price:999},{}])("rejects mismatched or failed primary data %j", async payload => {
++  axios.get.mockImplementation(url=>Promise.resolve({data:url==="/api/ticker/AAA"?payload:{}}));
++  await act(async()=>{root.render(<TickerPage/>);await flush()});
++  expect(container.textContent).toContain("Company data unavailable");
++  expect(container.textContent).not.toContain("$999.00");
++  expect(container.textContent).not.toContain("None in latest scan");
++});
++test("soft failure cannot erase last valid primary or fabricate successful secondary sources", async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url==="/api/ticker/AAA"?{ticker:"AAA",price:12.5,signals:[]}:{}}));
++  await act(async()=>{root.render(<TickerPage/>);await flush()});
++  axios.get.mockImplementation(url=>Promise.resolve({data:{ok:false,ticker:"AAA",price:999,options:{strategy:"FALSE STRATEGY"},flow:{flow_bias:"BULLISH"}}}));
++  await act(async()=>{window.dispatchEvent(new Event(DISPLAY_REFRESH_EVENT));await flush()});
++  expect(container.textContent).toContain("$12.50");
++  expect(container.textContent).not.toContain("$999.00");
++  expect(container.textContent).toContain("Prior displayed values may be outdated");
++  expect(container.textContent).toContain("Options source unavailable");
++  expect(container.textContent).toContain("Flow source unavailable");
++  expect(container.textContent).toContain("PM decision history is temporarily unavailable");
++  expect(container.textContent).not.toContain("FALSE STRATEGY");
++});
++test("valid empty PM dossier, zero IV and observed zero volume preserve their meaning", async()=>{
++  const data={
++    "/api/ticker/AAA":{ticker:"AAA",price:12.5,signals:[],times_found:0},
++    "/api/options/AAA":{ticker:"AAA",options:{strategy:"NONE",iv_rank:0,iv_label:"LOW"}},
++    "/api/flow/AAA":{ticker:"AAA",flow:{flow_evidence:"OBSERVED",flow_bias:"NEUTRAL",total_call_volume:0,total_put_volume:0,call_put_ratio:0}},
++    "/api/pm/company/AAA?limit=12":{ok:false,ticker:"AAA",profile:null,decisions:[],observations:[],data_role:"pm_memory_and_decision_audit"},
++  };
++  axios.get.mockImplementation(url=>Promise.resolve({data:data[url]||{}}));
++  await act(async()=>{root.render(<TickerPage/>);await flush()});
++  expect(container.textContent).toContain("No PM dossier exists yet.");
++  expect(container.textContent).toContain("0% (LOW)");
++  expect(container.textContent).toContain("NEUTRAL");
++  expect(container.textContent).toContain("TIMES IN SCAN0");
++});
++test("legacy neutral zeros without observed flow receipt are unavailable",async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/ticker/AAA")?{ticker:"AAA",price:1}:url.includes("/flow/AAA")?{ticker:"AAA",flow:{flow_bias:"NEUTRAL",total_call_volume:0,total_put_volume:0}}:{}}));
++  await act(async()=>{root.render(<TickerPage/>);await flush()});
++  expect(container.textContent).toContain("Flow source unavailable");
++  expect(container.textContent).not.toContain("FLOW BIASNEUTRAL");
++});
++test("wrong ticker secondary data is rejected even with a good primary",async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url==="/api/ticker/AAA"?{ticker:"AAA",price:12.5}:url.includes("/options/")?{ticker:"BBB",options:{strategy:"BAD DONOR"}}:url.includes("/flow/")?{ticker:"BBB",flow:{flow_evidence:"OBSERVED",flow_bias:"BULLISH"}}:{}}));
++  await act(async()=>{root.render(<TickerPage/>);await flush()});
++  expect(container.textContent).not.toContain("BAD DONOR");
++  expect(container.textContent).toContain("Options source unavailable");
++  expect(container.textContent).toContain("Flow source unavailable");
++});
+--- a/frontend/src/components/TradingViewMiniChart.jsx
++++ b/frontend/src/components/TradingViewMiniChart.jsx
+@@ -1,4 +1,4 @@
+-import { useMemo } from "react";
++import { useMemo, useState } from "react";
+ import { tokens } from "./CrtShell";
+ 
+ const { accent, dim, muted, cardBg, pageBg, hairline } = tokens;
+@@ -10,11 +10,12 @@
+     .toUpperCase();
+ }
+ 
+-export default function TradingViewMiniChart({ ticker, companyName = "", height = 460 }) {
++export default function TradingViewMiniChart({ ticker, companyName = "", height = 460, underlying = false }) {
++  const [reload, setReload] = useState(0);
+   const symbol = useMemo(() => cleanTicker(ticker), [ticker]);
+   const displayName = companyName || `$${symbol}`;
+   const frameUrl = useMemo(() => {
+-    if (!symbol) return "";
++    if (!/^[A-Z][A-Z0-9.-]{0,14}$/.test(symbol)) return "";
+     const params = new URLSearchParams({
+       frameElementId: `casecap-tv-${symbol}`,
+       symbol,
+@@ -36,13 +37,13 @@
+     return `https://s.tradingview.com/widgetembed/?${params.toString()}`;
+   }, [symbol]);
+ 
+-  if (!symbol) return null;
++  if (!frameUrl) return <div role="status" style={{color:muted}}>Chart symbol unavailable.</div>;
+ 
+   return (
+     <div
+       className="corner-brackets fade-in"
+       style={{
+-        height: `clamp(360px, 52vh, ${height}px)`,
++        height: `clamp(${Math.min(360,height)}px, 52vh, ${height}px)`,
+         marginBottom: 20,
+         background: `linear-gradient(180deg, ${cardBg} 0%, ${pageBg} 180%)`,
+         border: hairline,
+@@ -79,7 +80,7 @@
+           zIndex: 2,
+         }}
+       >
+-        <span style={{ color: accent }}>MARKET CHART</span>
++        <span style={{ color: accent }}>{underlying ? "UNDERLYING CHART" : "MARKET CHART"}</span>
+         <span style={{ color: dim }}>/</span>
+         <span
+           style={{
+@@ -94,7 +95,13 @@
+         </span>
+         <span style={{ color: dim, marginLeft: "auto" }}>${symbol}</span>
+       </div>
++      <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",padding:"4px 10px",fontSize:10,color:muted}}>
++        <span>External chart · Symbol resolution not verified</span>
++        <button type="button" onClick={()=>setReload(value=>value+1)}>Retry chart</button>
++        <a href={`https://www.tradingview.com/chart/?symbol=${encodeURIComponent(symbol)}`} target="_blank" rel="noopener noreferrer">Open chart</a>
++      </div>
+       <iframe
++        key={`${symbol}:${reload}`}
+         id={`casecap-tv-${symbol}`}
+         title={`${symbol} TradingView chart`}
+         src={frameUrl}
+--- a/frontend/src/components/OptionsDeskPage.jsx
++++ b/frontend/src/components/OptionsDeskPage.jsx
+@@ -775,17 +775,19 @@
+   );
+ }
+ 
+-function PositionProfileCard({ position, trade, risk }) {
++export function PositionProfileCard({ position, trade, risk }) {
+   if (!position) return <div style={{ color: muted, padding: 20 }}>Click an open option position to open its profile.</div>;
+   const symbol = position.symbol || trade?.symbol || "";
+-  const ticker = trade?.ticker || parseOptionRoot(symbol);
++  const root = parseOptionRoot(symbol);
++  const donor = typeof trade?.ticker === "string" ? trade.ticker.trim().toUpperCase() : "";
++  const ticker = root && (!donor || donor === root) ? root : "";
+   const exit = risk?.ratchet || trade?.exit_policy || {};
+   const pnlPct = risk?.pnl_pct ?? (finiteNumber(position.unrealized_plpc) == null ? null : finiteNumber(position.unrealized_plpc) * 100);
+   const nextTier = nextRatchetTier(exit);
+   return (
+     <div>
+       <div style={{ marginBottom: 12 }}>
+-        <TradingViewMiniChart ticker={ticker} companyName={`$${symbol}`} height={260} />
++        <TradingViewMiniChart ticker={ticker} companyName={ticker ? `$${ticker} · underlying for ${symbol}` : ""} height={260} underlying />
+       </div>
+       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 12 }}>
+         <MiniStat label="CONTRACT" value={symbol} color={accent} />
+--- a/frontend/src/components/KronosPage.jsx
++++ b/frontend/src/components/KronosPage.jsx
+@@ -549,9 +549,12 @@
+ }
+ 
+ function KronosTerminalChart({ choice, choices, candles, candleSuite, forecast, loading, onSelect }) {
+-  const rows = buildTerminalChartRows(candles, forecast);
+-  const candleRows = records(candleSuite?.timeframes);
+-  const primary = candleSuite?.primary || candleRows.find(r => r?.ok);
++  const symbol = choice?.ticker || "SPY";
++  const priceReceipt = chartReceipt(candles,symbol);
++  const suiteReceipt = candleSuiteReceipt(candleSuite,symbol);
++  const rows = buildTerminalChartRows(priceReceipt, forecast);
++  const candleRows = records(suiteReceipt?.timeframes);
++  const primary = suiteReceipt?.primary || candleRows.find(r => r?.ok);
+   const color = forecast?.color || accent2;
+   const last = rows.filter(r => r.actual != null).slice(-1)[0];
+   return (
+@@ -579,7 +582,7 @@
+             <div style={candlePredictionPanel}>
+               <div style={sectionLabel}>KRONOS NEXT CANDLE</div>
+               <div style={{ color: marketColor(primary?.direction), fontSize: 30, fontWeight: 900, letterSpacing: "0.08em", marginTop: 10 }}>
+-                {primary?.direction || "CHECKING"} {signed(primary?.forecast_pct)}%
++                {primary?.direction || (loading ? "CHECKING" : "UNAVAILABLE")} {signed(primary?.forecast_pct)}%
+               </div>
+               <div style={probGrid}>
+                 <MiniProb label="UP" value={primary?.probabilities?.up} color="#4ade80" />
+@@ -600,14 +603,14 @@
+                 <PlanRow k="ATR / Noise" v={`${num(primary?.features?.atr_pct, 2)}% / ${num(primary?.noise_band_pct, 2)}%`} />
+                 <PlanRow k="RSI / VWAP" v={`${num(primary?.features?.rsi14, 1)} / ${signed(primary?.features?.vwap_distance_pct)}%`} />
+                 <PlanRow k="Volume Z" v={primary?.features?.volume_z ?? "-"} color={Number(primary?.features?.volume_z || 0) >= 1 ? "#4ade80" : muted} />
+-                <PlanRow k="Source" v={primary?.provider || "raw_ohlcv"} color={primary?.degraded ? "#fbbf24" : "#4ade80"} />
++                <PlanRow k="Source" v={primary?.provider || "UNAVAILABLE"} color={!primary || primary.degraded ? "#fbbf24" : "#4ade80"} />
+               </div>
+             </div>
+           </div>
+           <CandleHorizonTable rows={candleRows} />
+           <div style={chartBox(430)}>
+             {loading ? (
+-              <div style={loadingText}>LOADING LSE PRICE TAPE...</div>
++              <div style={loadingText}>LOADING PRICE HISTORY...</div>
+             ) : rows.length ? (
+               <ResponsiveContainer width="100%" height="100%">
+                 <LineChart data={rows} margin={{ top: 12, right: 18, left: 0, bottom: 0 }}>
+@@ -630,7 +633,7 @@
+                 </LineChart>
+               </ResponsiveContainer>
+             ) : (
+-              <div style={loadingText}>NO LSE CANDLE HISTORY RETURNED FOR THIS SYMBOL.</div>
++              <div style={loadingText}>PRICE HISTORY UNAVAILABLE OR NO VERIFIED ROWS FOR THIS SYMBOL.</div>
+             )}
+           </div>
+           <div style={explainText}>
+@@ -1225,6 +1228,7 @@
+ 
+ function buildChartForecast(choice, forecasts, market) {
+   if (!choice || choice.key === "SPY") {
++    if (market?.ok !== true || normalizeTicker(market.symbol) !== "SPY") return {};
+     const base = numberish(market?.forecast_pct);
+     const low = numberish(market?.cone_low_pct);
+     const high = numberish(market?.cone_high_pct);
+@@ -1242,6 +1246,25 @@
+   };
+ }
+ 
++// Endpoint contracts: SPY history is ticker-labelled; LSE candles and
++// candle engine are symbol-labelled. A response for another symbol is unusable.
++export function chartReceipt(payload, ticker) {
++  if (!isRecord(payload) || payload.ok !== true || payload.error || payload.degraded ||
++      normalizeTicker(payload.ticker ?? payload.symbol) !== ticker ||
++      (payload.ticker != null && normalizeTicker(payload.ticker) !== ticker) ||
++      (payload.symbol != null && normalizeTicker(payload.symbol) !== ticker) ||
++      !Array.isArray(payload.rows) || payload.rows.some(row => !isRecord(row) ||
++        [row.ticker,row.symbol].some(value => value != null && normalizeTicker(value) !== ticker))) return null;
++  return payload;
++}
++export function candleSuiteReceipt(payload,ticker) {
++  if (!isRecord(payload) || payload.ok !== true || payload.error || normalizeTicker(payload.symbol) !== ticker ||
++      !Array.isArray(payload.timeframes) || !payload.timeframes.every(row=>isRecord(row) && normalizeTicker(row.symbol)===ticker) ||
++      !isRecord(payload.primary) || payload.primary.ok !== true || payload.primary.degraded ||
++      normalizeTicker(payload.primary.symbol)!==ticker) return null;
++  return payload;
++}
++
+ function buildTerminalChartRows(payload, forecast) {
+   const historical = normalizeRows(payload).map(normalizeCandle).filter(Boolean).sort((a, b) => a.timestamp.localeCompare(b.timestamp)).slice(-95);
+   if (!historical.length) return [];
+@@ -1261,9 +1284,9 @@
+ function normalizeCandle(row, i = 0) {
+   if (!row) return null;
+   const close = numberish(row.close ?? row.c ?? row.price ?? row.value ?? row.last);
+-  if (close == null) return null;
++  if (close == null || close <= 0 || !(row.date || row.timestamp || row.time || row.datetime || row.t)) return null;
+   return {
+-    label: shortDate(row.date || row.timestamp || row.time || row.datetime || row.t || i),
++    label: shortDate(row.date || row.timestamp || row.time || row.datetime || row.t),
+     timestamp: String(row.date || row.timestamp || row.time || row.datetime || row.t || ""),
+     close,
+     volume: numberish(row.volume ?? row.v),
+--- /dev/null
++++ b/frontend/src/components/ChartIdentity.test.jsx
+@@ -0,0 +1,48 @@
++import React, {act} from "react";
++import {createRoot} from "react-dom/client";
++import TradingViewMiniChart from "./TradingViewMiniChart";
++import { PositionProfileCard } from "./OptionsDeskPage";
++import { chartReceipt, candleSuiteReceipt } from "./KronosPage";
++jest.mock("./CrtShell",()=>({tokens:{},CrtShell:({children})=><main>{children}</main>,Card:({children})=><section>{children}</section>,Stat:()=>null}));
++let root, el;
++beforeEach(()=>{global.IS_REACT_ACT_ENVIRONMENT=true;el=document.createElement("div");document.body.append(el);root=createRoot(el)});
++afterEach(async()=>{await act(async()=>root.unmount());el.remove()});
++test("widget has explicit independently unverified chart and a safe direct link",async()=>{
++ await act(async()=>root.render(<TradingViewMiniChart ticker="AAA" companyName="Company"/>));
++ expect(el.textContent).toContain("External chart");
++ expect(el.textContent).toContain("Symbol resolution not verified");
++ expect(new URL(el.querySelector("iframe").src).searchParams.get("symbol")).toBe("AAA");
++ expect(el.querySelector("a").href).toContain("tradingview.com/chart/");
++ await act(async()=>el.querySelector("button").click());
++ expect(el.querySelector("iframe")).not.toBeNull();
++});
++test("malformed symbols do not create iframe or link",async()=>{
++ await act(async()=>root.render(<TradingViewMiniChart ticker="BAD/OTHER"/>));
++ expect(el.querySelector("iframe")).toBeNull();
++ expect(el.textContent).toContain("Chart symbol unavailable");
++});
++test("options profile labels underlying chart and rejects conflicting contract identity",async()=>{
++ const position={symbol:"AAA271217C00010000"};
++ await act(async()=>root.render(<PositionProfileCard position={position} trade={{ticker:"AAA"}}/>));
++ expect(el.textContent).toContain("UNDERLYING CHART");
++ expect(new URL(el.querySelector("iframe").src).searchParams.get("symbol")).toBe("AAA");
++ await act(async()=>root.render(<PositionProfileCard position={position} trade={{ticker:"BBB"}}/>));
++ expect(el.querySelector("iframe")).toBeNull();
++ expect(el.textContent).toContain("Chart symbol unavailable");
++});
++test("Kronos price history is scoped to the selected symbol and rejects failed rows",()=>{
++ const good={ok:true,ticker:"SPY",rows:[{date:"2026-12-24",close:12}]};
++ expect(chartReceipt(good,"SPY")).toEqual(good);
++ expect(chartReceipt(good,"AAA")).toBeNull();
++ expect(chartReceipt({...good,ok:false},"SPY")).toBeNull();
++ expect(chartReceipt({...good,rows:[{date:"2026-12-24",close:12,symbol:"AAA"}]},"SPY")).toBeNull();
++});
++test("Kronos candle suite cannot borrow another ticker's primary or timeframes",()=>{
++ const row={ok:true,symbol:"AAA",timeframe:"5m",direction:"UP"};
++ const suite={ok:true,symbol:"AAA",primary:row,timeframes:[row]};
++ expect(candleSuiteReceipt(suite,"AAA")).toEqual(suite);
++ expect(candleSuiteReceipt(suite,"SPY")).toBeNull();
++ const mixed={...suite,primary:{...row,symbol:"BBB"},timeframes:[row,{...row,symbol:"BBB"}]};
++ expect(candleSuiteReceipt(mixed,"AAA")).toBeNull();
++ expect(candleSuiteReceipt({...suite,ok:false},"AAA")).toBeNull();
++});
