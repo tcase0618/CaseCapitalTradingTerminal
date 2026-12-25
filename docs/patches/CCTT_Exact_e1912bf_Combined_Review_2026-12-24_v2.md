@@ -6,8 +6,8 @@
 
 - Main base: `e1912bf355d35ea90cb60c1aa492509fa64229f4`. Daily P&L V4 is already present; do NOT apply V4 again.
 - Reported running release / GitHub deployment checkpoint: `2f1d7981c367a119184c48b1330cdd2105232189`. This is not an independently verified current VPS SHA.
-- Review artifact source: T-Dot `a240ca9e14dc9b903034504158d524146cd7c754`.
-- Twenty-four ordered artifacts. All 24 GitHub blob identities matched verified local hashes. Rebuilt the first 15 from exact main; artifacts 16–24 each apply cleanly to the previously verified stack and all changed files match their tested candidates. Use the ordered artifacts below, not the older 15-artifact consolidated alternative.
+- Review artifact source: T-Dot `73df150c4ec9b38c1045428f2d1ffc12d05f65f5`.
+- Twenty-five ordered artifacts. All 25 GitHub blob identities matched verified local hashes. Rebuilt the first 15 from exact main; artifacts 16–25 each apply cleanly to the previously verified stack and all changed files match their tested candidates. Use the ordered artifacts below, not the older 15-artifact consolidated alternative.
 - Integrated exit tests: three former strict xfail regressions now pass; stale pre-poll quantity cannot overwrite receipt progress or release an unresolved emergency intent, and legacy partial-phase residual quantity and execution price calculation are covered. Still no claim of actual live-account reconciliation or profitable strategy.
 
 ## Exact ordered artifact ledger
@@ -45,6 +45,8 @@ All files are in `docs/patches/` at the immutable review source above. SHA256 en
 
 | 24 | `CCTT_Case_Confidence_Basis_after_exact_e1912bf.patch` | `8f5d38967fa360b33895e50fd6c67d0e93217c5c217285cb198f5b4e2af0ceea` | `9cdb1c42636a1c23198de55d54edf1a03a1102d1` |
 
+| 25 | `CCTT_Public_Protection_Analytics_after_exact_e1912bf.patch` | `c32c0b0a17cb9b604d5a33912359e1ec71aab5c5d1fef36750e6df77ecc49e47` | `eacf6ffce70bbb5bd6cbc5539d9a2ffffc8aea4e` |
+
 ## Reconstruct an isolated review tree
 
 Have a local authorized checkout that already contains both commits. The following is local-only preparation, not a push, restart, or deployment. Use an empty disposable directory. Abort on any mismatch or apply failure; never force conflicts, and never apply this to the VPS.
@@ -52,7 +54,7 @@ Have a local authorized checkout that already contains both commits. The followi
 ```bash
 set -euo pipefail
 BASE=e1912bf355d35ea90cb60c1aa492509fa64229f4
-REVIEW=a240ca9e14dc9b903034504158d524146cd7c754
+REVIEW=73df150c4ec9b38c1045428f2d1ffc12d05f65f5
 REPO="$(git rev-parse --show-toplevel)"
 WORK="$(mktemp -d)"
 mkdir "$WORK/source" "$WORK/patches"
@@ -82,6 +84,7 @@ PATCHES=(
   'CCTT_Learning_Score_Basis_after_exact_e1912bf.patch'
   'CCTT_Trade_Score_Basis_after_exact_e1912bf.patch'
   'CCTT_Case_Confidence_Basis_after_exact_e1912bf.patch'
+  'CCTT_Public_Protection_Analytics_after_exact_e1912bf.patch'
 )
 for p in "${PATCHES[@]}"; do
     git -C "$REPO" show "$REVIEW:docs/patches/$p" > "$WORK/patches/$p"
@@ -112,7 +115,7 @@ Save the above as a separate test plugin `controlled_test_session.py` outside th
 
 ## Verification and release boundary
 
-- Full combined offline run: 2,144 passed, 14 skipped, 154 deselected, 126 subtests passed; zero xfails. Artifact 16 added 20 passing provenance assertions/tests, including 14 delayed-poll receipt cases that failed against the prior stack. Previous 243 frontend tests and production build passed on the earlier rebase, not rerun for the latest backend-only integration.
+- Full combined offline run: 2,156 passed, 14 skipped, 154 deselected, 126 subtests passed; zero xfails. Artifact 16 added 20 passing provenance assertions/tests, including 14 delayed-poll receipt cases that failed against the prior stack. 243 frontend tests and production build passed on the independent 24-artifact reconstruction; artifact 25 has no frontend changes.
 - Six overlapping changes were resolved individually, retaining strict recovery-key receipt validation, account-binding/retry durability and conditional progress updates.
 - Evidence still missing: independently bound current-account snapshot, actual original/replacement order disposition and working quantity, live post-poll confirmation, exact deployed-version preflight, and production approval. A 404 replacement lookup is ambiguous, not proof of rejection; fractional holdings may legitimately require monitored exits rather than broker-native stops.
 - Older cross-collection phase ledger atomicity remains a separate review topic. Artifact 16 distinguishes broker fill times from polling/observation time, refuses missing or conflicting timing without invalidating known cash or share quantities, and leaves direct receipt hold-time learning unverified until posted accounting. Legacy poll timestamps are not trusted. No claim of actual giveback timing or live causality.
@@ -124,4 +127,5 @@ Save the above as a separate test plugin `controlled_test_session.py` outside th
 - Artifact 22 retains the incumbent learning-weight read with explicit code-default, reported stored, duplicate-key, out-of-bounds, custom-key and incomplete-read provenance. Scanner records actual raw label/conditional bonus contributions and repeated keys; unique-key sensitivity is shadow-only and withheld for ambiguous weight sources. PM checks matched reported score and original signal set, distinguishing inherited or unbound scores. No new reads, weight writes, actual score/approval changes or validated learning claim. Thirteen baseline fixtures lacked the source evidence, 15 new tests pass including review faults and wrapper retention. Do not interpret the deduplicated score as independently validated evidence.
 - Artifact 23 exposes heterogeneous trade-score origins: independent Trade Floor weight sum (one incumbent read; falsey mapping keys and repeated-key sensitivity), specialist native score transformed into two PM inputs, pharma event score transformed into two, earnings setup score copied into three. PM reports numeric donor matches, ties, missing or unverified sources, mixed donors and shared native input point totals without changing legacy scores, approvals or allocation. It does not assert scale comparability or propose a replacement score. Eleven baseline fixtures lacked source evidence; 13 new tests pass including reporting fault invariance. Retains original provenance in normalized PM observations and research episodes.
 - Artifact 24 captures actual case/confidence heuristic inputs: native contribution, label count versus independent evidence, missing/alternate/stale quote age, mark and dilution coverage, applied data penalties, and heuristic confidence rather than probability. Reports incumbent Lottery learning duplicate/conflicting/undersampled matching segment records, actual delta and cap exceedance without asserting a validated training prior. PM checks selected values against the reported packet and retains it in observations/episodes. No change to legacy scores, data penalty, confidence, allocation, learning state or execution. Thirteen baseline fixtures lacked evidence; 14 new tests pass including fault invariance. Missing age and local filing nonmatch are not verified quality.
+- Artifact 25 repairs read-only execution analytics: a stored order ID plus SUBMITTED flag on a historical filled record (including closed lots) was reported as protection coverage. Historical flag count/rate now explicitly describes that sample; deprecated ambiguous coverage fields are null. Separate recent saved open-lot classifications require a successful <=900-second reconciliation, unchanged state during the read, consistent counts and fewer than 500 rows; unavailable/capped/inconsistent/stale evidence is unknown. Native and monitored categories stay separate; no assertion of current account-bound coverage, no new broker calls or order behavior changes. Ten baseline regressions failed; twelve new tests pass on the full stack. **Do not apply artifact 25 as a standalone repair on exact main + #13.** That subset specifically failed the below-stop-floor test (1,740 passed, 1 failed); the current working-stop floor and pending replacement checks from the earlier exit stack are a functional prerequisite. Account identity artifact 13 alone remains the verified narrow candidate. No frontend consumer of the deprecated API fields was found in this repository; external clients need compatibility review.
 - Do not infer a trading edge from software tests; no live strategy rollout is approved by this manifest.
