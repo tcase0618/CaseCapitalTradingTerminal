@@ -1,0 +1,238 @@
+diff --git a/backend/services/usaspending.py b/backend/services/usaspending.py
+--- a/backend/services/usaspending.py
++++ b/backend/services/usaspending.py
+@@ -204,6 +204,13 @@
+         return None
+ 
+ 
++class _AwardPage(list):
++    """Keep the existing list interface and retain explicit page completeness."""
++    def __init__(self, rows, complete):
++        super().__init__(rows)
++        self.complete = complete
++
++
+ async def fetch_awards(start: date, end: date, min_amount: float, limit: int = 100,
+                        page: int = 1) -> list[dict[str, Any]]:
+     payload = {
+@@ -218,7 +225,11 @@
+     }
+     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+         data = await _post(client, "/search/spending_by_award/", payload)
+-    return (data or {}).get("results", []) if data else []
++    rows = data.get("results") if isinstance(data, dict) else None
++    metadata = data.get("page_metadata") if isinstance(data, dict) else None
++    complete = (isinstance(rows, list) and len(rows) <= limit and
++                isinstance(metadata, dict) and metadata.get("hasNext") is False)
++    return _AwardPage(rows if isinstance(rows, list) else [], complete)
+ 
+ 
+ async def fetch_recipient_history(recipient_name: str, lookback_days: int = 365,
+@@ -279,6 +290,79 @@
+ 
+ 
+ # ---------- Signal computation ----------
++def _contract_surge_comparison(rows30, rows90, page30, page90, today):
++    """Read-only comparable returned award values, not contract obligations.
++
++    The actual legacy detector uses a lower threshold in its recent numerator
++    than its historical denominator. Compare only the common threshold on
++    explicitly complete pages, using exact date buckets and reconciled overlap.
++    Do not interpret the performance start date as a publication timestamp.
++    """
++    result = {
++        "authority": "SHADOW_ONLY",
++        "date_basis": "PERIOD_OF_PERFORMANCE_START_NOT_PUBLICATION",
++        "scope": "MAPPED_RECIPIENT_RETURNED_AWARD_VALUES",
++        "common_min_amount": 10_000_000,
++        "recent_total": None,
++        "prior_30d_average": None,
++        "would_meet_legacy_threshold": None,
++        "recent_page_complete": getattr(page30, "complete", False) is True,
++        "long_page_complete": getattr(page90, "complete", False) is True,
++    }
++    def stop(status):
++        return {**result, "status": status}
++    if not (result["recent_page_complete"] and result["long_page_complete"]):
++        return stop("PAGE_INCOMPLETE_OR_UNKNOWN")
++    recipients = {_normalize(r.get("recipient")) for r in [*rows30, *rows90]}
++    if len(recipients) != 1 or "" in recipients:
++        return stop("RECIPIENT_SCOPE_UNVERIFIED")
++    def index(rows, floor):
++        out = {}
++        for r in rows:
++            aid, agency = r.get("award_id"), r.get("agency")
++            try:
++                start = date.fromisoformat(str(r.get("start"))[:10])
++                amount = float(r.get("amount"))
++            except (TypeError, ValueError, OverflowError):
++                return None, "AWARD_FIELDS_UNVERIFIED"
++            if (not isinstance(aid, str) or not aid.strip() or
++                not isinstance(agency, str) or not agency.strip() or
++                not math.isfinite(amount) or amount < floor or start > today):
++                return None, "AWARD_FIELDS_UNVERIFIED"
++            identity = (agency, start, amount)
++            if aid in out and out[aid] != identity:
++                return None, "AWARD_IDENTITY_CONFLICT"
++            out[aid] = identity
++        return out, None
++    short, issue = index(rows30, 5_000_000)
++    if issue:
++        return stop(issue)
++    long, issue = index(rows90, 10_000_000)
++    if issue:
++        return stop(issue)
++    # Inclusive exact 30/60 calendar-day intervals; the original query's
++    # extra boundary day can be returned, but is not counted twice.
++    recent_start, prior_start = today - timedelta(days=29), today - timedelta(days=89)
++    short_recent = {k: v for k, v in short.items()
++                    if v[1] >= recent_start and v[2] >= result["common_min_amount"]}
++    long_recent = {k: v for k, v in long.items() if v[1] >= recent_start}
++    if short_recent != long_recent:
++        return stop("OVERLAP_NOT_RECONCILED")
++    # Check shared rows outside the recent interval as well; provider
++    # revisions cannot be counted as two awards or as clean baseline evidence.
++    if any(short[k] != long[k] for k in short.keys() & long.keys()):
++        return stop("OVERLAP_NOT_RECONCILED")
++    recent = sum(v[2] for v in long_recent.values())
++    prior = sum(v[2] for v in long.values() if prior_start <= v[1] < recent_start) / 2
++    if not math.isfinite(recent) or not math.isfinite(prior):
++        return stop("AWARD_FIELDS_UNVERIFIED")
++    result.update(recent_total=recent, prior_30d_average=prior)
++    if prior <= 0:
++        return stop("NO_POSITIVE_PRIOR_BASELINE")
++    return {**result, "status": "COMPARABLE_RETURNED_AWARDS",
++            "would_meet_legacy_threshold": recent >= 10_000_000 and recent >= 1.4 * prior}
++
++
+ async def detect_gov_signals() -> dict[str, Any]:
+     """Returns {ticker: {signals: [...], contracts: [...], gov_summary: {...}}}
+     for tickers that match any of the 5 gov signals."""
+@@ -358,6 +442,9 @@
+             "gov_summary": {
+                 "total_30d": total_30,
+                 "prior_30d_avg": prior_avg_30,
++                "contract_surge_comparison": _contract_surge_comparison(
++                    rows30, rows90, awards_30d, awards_90d, today
++                ),
+                 "agencies_30d": sorted(list(agencies_30)),
+                 "biggest_award": big_single,
+                 "recipient_name": public_recipients.get(ticker),
+diff --git a/backend/tests/test_government_surge_comparability.py b/backend/tests/test_government_surge_comparability.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_government_surge_comparability.py
+@@ -0,0 +1,113 @@
++import asyncio
++from datetime import date,timedelta
++import pytest
++from services import usaspending as gov
++
++TODAY=date.today()
++def award(id, amount, days=5, recipient="LEIDOS", agency="AGENCY"):
++    return {"Award ID":id,"Award Amount":amount,"Recipient Name":recipient,"Awarding Agency":agency,
++            "Period of Performance Start Date":(TODAY-timedelta(days=days)).isoformat()}
++
++def page(rows, next_page=False):
++    return {"results":rows,"page_metadata":{"hasNext":next_page}}
++
++def run(monkeypatch, recent, long):
++    calls=[]
++    async def post(client,path,payload):
++        calls.append(payload)
++        assert path=="/search/spending_by_award/"
++        floor=payload["filters"]["award_amounts"][0]["lower_bound"]
++        return recent if floor==5_000_000 else long
++    async def history(*a,**k): return []
++    async def obligations(*a,**k): return {}
++    monkeypatch.setattr(gov,"_post",post)
++    monkeypatch.setattr(gov,"fetch_recipient_history",history)
++    monkeypatch.setattr(gov,"fetch_agency_obligations_by_month",obligations)
++    result=asyncio.run(gov.detect_gov_signals())
++    assert len(calls)==2
++    return result["by_ticker"]["LDOS"]
++
++def test_different_floors_can_create_false_surge(monkeypatch):
++    old=award("O",20_000_000,days=40)
++    recent=[award(str(i),6_000_000) for i in range(3)]
++    row=run(monkeypatch,page(recent),page([old]))
++    assert "CONTRACT_SURGE" in row["signals"] # legacy discovery and score unchanged
++    e=row["gov_summary"]["contract_surge_comparison"]
++    assert e["status"]=="COMPARABLE_RETURNED_AWARDS"
++    assert e["common_min_amount"]==10_000_000
++    assert e["recent_total"]==0 and e["prior_30d_average"]==10_000_000
++    assert e["would_meet_legacy_threshold"] is False
++    assert e["authority"]=="SHADOW_ONLY"
++    assert row["contracts"]
++
++def test_exact_boundary_and_matching_overlap(monkeypatch):
++    r=award("R",30_000_000,days=29)
++    cutoff=award("B",10_000_000,days=30)
++    prior=award("O",20_000_000,days=89)
++    outside=award("X",90_000_000,days=90)
++    row=run(monkeypatch,page([r,cutoff]),page([r,cutoff,prior,outside]))
++    e=row["gov_summary"]["contract_surge_comparison"]
++    assert e["status"]=="COMPARABLE_RETURNED_AWARDS"
++    assert e["recent_total"]==30_000_000 and e["prior_30d_average"]==15_000_000
++    assert e["would_meet_legacy_threshold"] is True
++    assert e["date_basis"]=="PERIOD_OF_PERFORMANCE_START_NOT_PUBLICATION"
++
++@pytest.mark.parametrize("case,status",[
++    ("truncated","PAGE_INCOMPLETE_OR_UNKNOWN"),
++    ("metadata","PAGE_INCOMPLETE_OR_UNKNOWN"),
++    ("failure","PAGE_INCOMPLETE_OR_UNKNOWN"),
++    ("mismatch","OVERLAP_NOT_RECONCILED"),
++    ("missing","OVERLAP_NOT_RECONCILED"),
++    ("conflict","AWARD_IDENTITY_CONFLICT"),
++    ("bad_date","AWARD_FIELDS_UNVERIFIED"),
++    ("alias","RECIPIENT_SCOPE_UNVERIFIED"),
++    ("low_floor","AWARD_FIELDS_UNVERIFIED"),
++    ("zero_prior","NO_POSITIVE_PRIOR_BASELINE"),
++])
++def test_unverified_comparison_never_gets_numeric_qualification(monkeypatch,case,status):
++    r=award("R",30_000_000);o=award("O",20_000_000,days=40)
++    recent=page([r]);long=page([r,o])
++    if case=="truncated":long=page([r,o],True)
++    if case=="metadata":long={"results":[r,o]}
++    if case=="failure":long=None
++    if case=="mismatch":long=page([{**r,"Award Amount":40_000_000},o])
++    if case=="missing":long=page([o])
++    if case=="conflict":long=page([r,o,{**o,"Award Amount":40_000_000}])
++    if case=="bad_date":long=page([r,{**o,"Period of Performance Start Date":"unknown"}])
++    if case=="alias":long=page([r,{**o,"Recipient Name":"LEIDOS SUBSIDIARY"}])
++    if case=="low_floor":long=page([r,{**o,"Award Amount":6_000_000}])
++    if case=="zero_prior":long=page([r])
++    row=run(monkeypatch,recent,long)
++    e=row["gov_summary"]["contract_surge_comparison"]
++    assert e["status"]==status
++    assert e["would_meet_legacy_threshold"] is None
++    assert row["contracts"]
++
++def test_identical_duplicate_award_values_are_counted_once_in_shadow(monkeypatch):
++    r=award("R",30_000_000); o=award("O",20_000_000,days=40)
++    row=run(monkeypatch,page([r,r]),page([r,r,o,o]))
++    e=row["gov_summary"]["contract_surge_comparison"]
++    assert e["recent_total"]==30_000_000 and e["prior_30d_average"]==10_000_000
++    assert row["gov_summary"]["total_30d"]==60_000_000 # legacy total deliberately untouched
++    assert e["would_meet_legacy_threshold"] is True
++
++def test_low_threshold_short_page_without_metadata_is_not_complete(monkeypatch):
++    r=award("R",30_000_000);o=award("O",20_000_000,days=40)
++    row=run(monkeypatch,{"results":[r]},page([r,o]))
++    assert row["gov_summary"]["contract_surge_comparison"]["status"]=="PAGE_INCOMPLETE_OR_UNKNOWN"
++    assert "CONTRACT_SURGE" in row["signals"]
++
++def test_shadow_comparison_does_not_change_risk_targets_or_analyst_prompt(monkeypatch):
++    from services import risk_target, claude_service, portfolio_manager
++    r=award("R",30_000_000);o=award("O",20_000_000,days=40)
++    row=run(monkeypatch,page([r]),page([r,o]))
++    summary=row["gov_summary"]
++    bare={k:v for k,v in summary.items() if k!="contract_surge_comparison"}
++    funds={"market_cap":500_000_000,"trailing_revenue":80_000_000,"price":10}
++    signals=row["signals"]
++    assert risk_target.compute_risk(funds,signals,summary,None,0)==risk_target.compute_risk(funds,signals,bare,None,0)
++    assert risk_target.compute_targets(funds,signals,summary)==risk_target.compute_targets(funds,signals,bare)
++    raw={**row,"ticker":"LDOS"}
++    old={**raw,"gov_summary":bare}
++    assert portfolio_manager._has_anchor_signal(signals,raw)==portfolio_manager._has_anchor_signal(signals,old)
++    assert claude_service._build_prompt([raw])==claude_service._build_prompt([old])
