@@ -1,0 +1,528 @@
+--- a/backend/services/saved_protection.py
++++ b/backend/services/saved_protection.py
+@@ -1,91 +1,208 @@
+-"""Read-only evidence for Public protection cards; never submits or refreshes orders."""
++"""Read-only saved Public protection evidence; never refreshes or submits orders."""
++from collections import Counter
+ from datetime import datetime, timezone
+-from collections import Counter
+ import math
++import re
++
+ from .db import get_db
+ from .public_sessions import session_now
+ 
++
+ def age(value, now):
+     try:
+-        t=datetime.fromisoformat(str(value).replace("Z","+00:00"))
+-        if t.tzinfo is None:return None
+-        d=(now-t.astimezone(timezone.utc)).total_seconds()
+-        return d if d>=0 else None
+-    except (TypeError,ValueError):return None
++        t = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
++        if t.tzinfo is None:
++            return None
++        d = (now - t.astimezone(timezone.utc)).total_seconds()
++        return d if d >= 0 else None
++    except (TypeError, ValueError):
++        return None
++
+ 
+ def number(v):
++    if isinstance(v, bool):
++        return None
+     try:
+-        a=float(v)
++        a = float(v)
+         return a if math.isfinite(a) else None
+-    except (TypeError,ValueError):return None
++    except (TypeError, ValueError):
++        return None
++
++
++def _fresh_at(value, now, snapshot_age, limit=180):
++    a = age(value, now)
++    # The ledger cannot be newer than the saved broker response it supports.
++    return a is not None and snapshot_age <= a <= limit
++
++
++def _same(a, b):
++    return math.isclose(a, b, rel_tol=0, abs_tol=1e-8)
++
++
++def _remaining(order):
++    total = number(order.get("qty"))
++    raw_filled = order.get("filled_quantity")
++    raw_remaining = order.get("remaining_quantity")
++    filled = number(raw_filled)
++    remaining = number(raw_remaining)
++    if total is None or total <= 0 or (raw_filled is not None and filled is None) or (raw_remaining is not None and remaining is None):
++        return None
++    if filled is not None and not 0 <= filled <= total:
++        return None
++    if remaining is None and filled is not None:
++        remaining = total - filled
++    if remaining is None or not 0 < remaining <= total:
++        return None
++    if filled is not None and not _same(total - filled, remaining):
++        return None
++    # Public native stops support whole shares only.
++    return remaining if _same(remaining, round(remaining)) else None
++
++
++def _monitor_status(row, qty, floor, now, snapshot_age):
++    from .public_execution import _exit_order_shape, _monitored_exit_max_age_seconds
++
++    plan = row.get("pm_ratchet_plan")
++    reference = row.get("pm_last_ratchet_reference")
++    check = row.get("pm_last_ratchet_check")
++    if (not isinstance(plan, dict) or plan.get("enabled") is not True or floor is None
++            or not _fresh_at(check, now, snapshot_age, min(180, _monitored_exit_max_age_seconds()))
++            or not isinstance(reference, dict)):
++        return "MONITOR_STALE_OR_INCOMPLETE"
++    mark = number(reference.get("price"))
++    basis = reference.get("price_basis")
++    if (mark is None or mark <= 0 or basis not in ("PUBLIC_FRESH_BID", "PUBLIC_FRESH_LAST_TRADE_LIMIT")
++            or not _fresh_at(reference.get("timestamp"), now, age(check, now), 90)):
++        return "MONITOR_STALE_OR_INCOMPLETE"
++    if mark <= floor:
++        return "MONITOR_BREACH_OBSERVED"
++    shape, _ = _exit_order_shape(qty, now=now)
++    if not shape or not _same(number(shape.get("quantity")) or 0, qty):
++        return "MONITOR_SESSION_INELIGIBLE"
++    return "MONITORED_ONLY" if basis == "PUBLIC_FRESH_BID" else "MONITORED_LAST_TRADE_ONLY"
++
++
++def _unverified(snap, reason):
++    return {"ok": False, "status": "UNVERIFIED", "observed_at": snap.get("snapshot_at"),
++            "account_status": "UNVERIFIED", "rows": [], "count": None, "reason": reason}
++
+ 
+ def build(snapshot, trades, now):
+-    # A saved account snapshot and a ledger's synthetic stop are not a
+-    # broker-native stop confirmation. Match the broker/order evidence.
+-    snap=snapshot if isinstance(snapshot,dict) else {}
+-    eq=snap.get("equities") or {}
+-    positions=eq.get("positions");orders=eq.get("open_orders")
+-    a=age(snap.get("snapshot_at"),now)
+-    ready=(a is not None and a<=180 and eq.get("broker")=="public" and isinstance(positions,list)
+-           and isinstance(orders,list) and snap.get("protection_unverified") is not True
+-           and eq.get("status")!="UNVERIFIED" and eq.get("position_count")==len(positions))
++    snap = snapshot if isinstance(snapshot, dict) else {}
++    eq = snap.get("equities") or {}
++    positions, orders = eq.get("positions"), eq.get("open_orders")
++    a = age(snap.get("snapshot_at"), now)
++    ready = (a is not None and a <= 180 and eq.get("broker") == "public"
++             and isinstance(positions, list) and isinstance(orders, list)
++             and snap.get("protection_unverified") is not True and eq.get("status") == "OBSERVED"
++             and type(eq.get("position_count")) is int and eq["position_count"] == len(positions)
++             and type(eq.get("open_order_count")) is int and eq["open_order_count"] == len(orders))
+     if not ready:
+-        return {"ok":False,"status":"UNVERIFIED","observed_at":snap.get("snapshot_at"),"rows":[],"count":None,
+-                "reason":"Public broker snapshot missing, stale, incomplete or unavailable"}
+-    ledger=[r for r in trades if isinstance(r,dict) and r.get("broker_base")=="public" and r.get("status")=="OPEN"]
+-    count=Counter(str(r.get("ticker") or "").upper() for r in ledger)
+-    position_count=Counter(str(r.get("symbol") or "").upper() for r in positions if isinstance(r,dict))
+-    out=[]
++        return _unverified(snap, "Public broker snapshot missing, stale, incomplete or unavailable")
++    account = eq.get("account") or {}
++    if account.get("account_identity_status") == "CONFLICT":
++        return _unverified(snap, "Saved Public account identity conflicts")
++    key = account.get("account_key")
++    account_bound = (account.get("account_identity_status") == "MATCHED_RESPONSE"
++                     and isinstance(key, str) and re.fullmatch(r"[0-9a-f]{20}", key)
++                     and _fresh_at(account.get("account_received_at"), now, a))
++    account_status = "MATCHED_RESPONSE" if account_bound else "UNVERIFIED"
++    evidence_age = age(account.get("account_received_at"), now) if account_bound else a
++    if any(not isinstance(p, dict) or not isinstance(p.get("symbol"), str)
++           or not p["symbol"].strip() or number(p.get("qty")) is None or number(p["qty"]) <= 0
++           for p in positions):
++        return _unverified(snap, "Malformed saved position record")
++    if any(not isinstance(o, dict) for o in orders):
++        return _unverified(snap, "Malformed saved order record")
++    ledger = [r for r in trades if isinstance(r, dict) and r.get("broker_base") == "public" and r.get("status") == "OPEN"]
++    count = Counter(str(r.get("ticker") or "").upper() for r in ledger)
++    position_count = Counter(p["symbol"].upper() for p in positions)
++    order_ids = Counter(str(o.get("id") or "") for o in orders)
++    out = []
+     for pos in positions:
+-        if not isinstance(pos,dict):
+-            return {"ok":False,"status":"UNVERIFIED","observed_at":snap.get("snapshot_at"),"rows":[],"count":None,"reason":"Malformed position record"}
+-        t=str(pos.get("symbol") or "").upper()
+-        qty=number(pos.get("qty"))
+-        r=next((r for r in ledger if str(r.get("ticker") or "").upper()==t),{})
+-        rqty=number(r.get("qty_remaining"))
+-        match=bool(t and count[t]==1 and position_count[t]==1 and qty is not None and qty>0 and rqty is not None and math.isclose(qty,rqty,abs_tol=1e-8))
+-        candidates=[o for o in orders if isinstance(o,dict) and str(o.get("symbol") or "").upper()==t and str(o.get("id") or "")==str(r.get("protective_order_id") or "") and r.get("protective_order_id")]
+-        o=candidates[0] if len(candidates)==1 else {}
+-        checked=r.get("protective_order_checked_at") or r.get("protective_order_verified_at")
+-        check_age=age(checked,now)
+-        monitor_age=age(r.get("pm_last_ratchet_check"),now)
+-        order_qty=number(o.get("qty"))
+-        native=bool(match and o and str(o.get("side") or "").upper()=="SELL" and str(o.get("status") or "").upper() in ("NEW","OPEN","WORKING") and str(o.get("type") or "").upper() in ("STOP","STOP_LIMIT") and order_qty is not None and 0 < order_qty <= qty+1e-8 and check_age is not None and check_age<=180)
+-        mg=snap.get("management") or {}
+-        coverage=mg.get("protection_coverage") or {}
+-        # Aggregate coverage isn't per-position confirmation; a monitored
+-        # synthetic stop is explicitly labeled, not described as broker-native.
+-        pending=bool(r.get("emergency_exit_order_id") or r.get("public_phase_order_id") or r.get("emergency_exit_triggered_at"))
+-        status="UNVERIFIED"
+-        ledger_stop=number(r.get("current_stop") or r.get("pm_active_stop")) if match else None
+-        native_price=number(o.get("stop_price")) if native else None
+-        if match:
+-            if pending:status="EXIT_PENDING_OR_TRIGGERED"
+-            elif native:
+-                if native_price is None or native_price<=0:status="BROKER_ORDER_PRICE_UNVERIFIED"
+-                elif ledger_stop is not None and native_price < ledger_stop-1e-8:status="BROKER_STOP_BELOW_LEDGER"
+-                elif order_qty < qty-1e-8:status="BROKER_STOP_PARTIAL_QUANTITY"
+-                elif session_now(now)!="CORE":status="BROKER_STOP_QUEUED_CORE_ONLY"
+-                else:status="BROKER_ORDER_OBSERVED"
+-            elif r.get("protection_state")=="MONITORED_EXIT_ONLY" and monitor_age is not None and monitor_age<=180 and mg.get("ok") is True and coverage.get("unprotected_open")==0 and (number(coverage.get("verified_monitored_open")) or 0)>0:status="MONITORED_ONLY"
+-            elif r.get("protection_state")=="MONITORED_EXIT_ONLY":status="MONITOR_STALE_OR_INCOMPLETE"
+-            else:status="NO_VERIFIED_STOP"
+-        out.append({"ticker":t,"qty":qty,"status":status,"ledger_stop":ledger_stop,
+-                    "peak":number(r.get("peak_price_since_entry")) if match else None,"ratchet_level":number(r.get("pm_ratchet_level")) if match else None,
+-                    "native_stop_price":native_price,"native_order_id":str(o.get("id")) if native else None,
+-                    "native_stop_qty":order_qty if native else None,
+-                    "uncovered_qty":max(0,qty-order_qty) if native else qty,
+-                    "monitor_at":r.get("pm_last_ratchet_check") if match else None,"order_checked_at":checked if match else None,
+-                    "pending_exit":pending if match else None})
+-    return {"ok":True,"status":"SAVED_EVIDENCE","observed_at":snap.get("snapshot_at"),"rows":out,"count":len(out),
+-            "reason":"Saved observations only; limit or stop execution not guaranteed."}
++        t = pos["symbol"].upper()
++        qty = number(pos["qty"])
++        r = next((r for r in ledger if str(r.get("ticker") or "").upper() == t), {})
++        rqty = number(r.get("qty_remaining"))
++        match = (count[t] == 1 and position_count[t] == 1 and rqty is not None and _same(qty, rqty)
++                 and r.get("fill_status") in ("FILLED", "PARTIALLY_FILLED"))
++        lot_bound = (match and account_bound and r.get("accounting_account_key") == key
++                     and r.get("accounting_entry_verified") is True
++                     and isinstance(r.get("broker_entry_transaction_ids"), list)
++                     and bool(r["broker_entry_transaction_ids"]))
++        pending = bool(r.get("emergency_exit_order_id") or r.get("public_phase_order_id")
++                       or r.get("emergency_exit_triggered_at") or r.get("emergency_exit_reconcile_pending"))
++        stops = [number(r.get(k)) for k in ("current_stop", "pm_active_stop", "stop_price")]
++        floor = max((v for v in stops if v is not None and v > 0), default=None) if lot_bound else None
++        native_price = native_qty = native_id = None
++        checked = r.get("protective_order_checked_at") or r.get("protective_order_verified_at")
++        oid = str(r.get("protective_order_id") or "")
++        status = "UNVERIFIED"
++        if not account_bound:
++            status = "ACCOUNT_UNVERIFIED"
++        elif match and not lot_bound:
++            status = "LOT_ACCOUNT_UNVERIFIED"
++        elif lot_bound:
++            if pending:
++                status = "EXIT_PENDING_OR_TRIGGERED"
++            elif r.get("protective_replace_pending"):
++                status = "PROTECTIVE_REPLACEMENT_PENDING"
++            elif oid and order_ids[oid]:
++                o = next(o for o in orders if str(o.get("id") or "") == oid)
++                if order_ids[oid] != 1 or str(o.get("symbol") or "").upper() != t or str(o.get("side") or "").upper() != "SELL" or str(o.get("type") or "").upper() not in ("STOP", "STOP_LIMIT"):
++                    status = "BROKER_ORDER_ID_UNVERIFIED"
++                elif not _fresh_at(checked, now, evidence_age, 90):
++                    status = "BROKER_ORDER_CHECK_UNVERIFIED"
++                elif str(o.get("status") or "").upper() not in ("NEW", "OPEN", "WORKING", "ACCEPTED"):
++                    status = "BROKER_ORDER_STATUS_UNVERIFIED"
++                else:
++                    native_id, native_price, native_qty = oid, number(o.get("stop_price")), _remaining(o)
++                    if native_price is None or native_price <= 0 or floor is None:
++                        status = "BROKER_ORDER_PRICE_UNVERIFIED"
++                    elif native_price < round(floor, 4 if floor < 1 else 2) - 1e-8:
++                        status = "BROKER_STOP_BELOW_LEDGER"
++                    elif native_qty is None:
++                        status = "BROKER_ORDER_QUANTITY_UNVERIFIED"
++                    elif native_qty > qty + 1e-8:
++                        status = "BROKER_STOP_OVERSIZED_QUANTITY"
++                    elif native_qty < qty - 1e-8:
++                        status = "BROKER_STOP_PARTIAL_QUANTITY"
++                    elif str(o.get("session") or "").upper() != "CORE":
++                        status = "BROKER_ORDER_SESSION_UNVERIFIED"
++                    elif session_now(now) != "CORE":
++                        status = "BROKER_STOP_QUEUED_CORE_ONLY"
++                    else:
++                        status = "BROKER_ORDER_OBSERVED"
++            elif oid and str(r.get("protective_order_status") or "").upper() not in ("REJECTED", "FAILED", "CANCELLED", "CANCELED", "EXPIRED"):
++                status = "BROKER_ORDER_DISPOSITION_UNVERIFIED"
++            elif r.get("protection_state") == "MONITORED_EXIT_ONLY":
++                status = _monitor_status(r, qty, floor, now, evidence_age)
++            else:
++                status = "NO_VERIFIED_STOP"
++        out.append({"ticker": t, "qty": qty, "status": status, "ledger_stop": floor,
++                    "peak": number(r.get("peak_price_since_entry")) if lot_bound else None,
++                    "ratchet_level": number(r.get("pm_ratchet_level")) if lot_bound else None,
++                    "native_stop_price": native_price, "native_order_id": native_id,
++                    "native_stop_qty": native_qty,
++                    "uncovered_qty": max(0, qty - native_qty) if native_qty is not None and native_qty <= qty else None,
++                    "monitor_at": r.get("pm_last_ratchet_check") if lot_bound else None,
++                    "order_checked_at": checked if lot_bound else None,
++                    "pending_exit": pending if lot_bound else None})
++    return {"ok": True, "status": "SAVED_EVIDENCE", "observed_at": snap.get("snapshot_at"),
++            "account_status": account_status, "rows": out, "count": len(out),
++            "reason": "Saved observations only; not live confirmation or guaranteed execution."}
++
+ 
+ async def latest():
+     try:
+-        db=get_db()
+-        snap=await db.bot_state.find_one({"_id":"live_position_snapshot_latest"},{"_id":0})
+-        trades=await db.tf_trades.find({"broker_base":"public","status":"OPEN"},{"_id":0}).to_list(501)
+-        if len(trades)>500:return {"ok":False,"status":"UNVERIFIED","rows":[],"count":None,"reason":"Trade ledger limit exceeded"}
+-        return build(snap,trades,datetime.now(timezone.utc))
++        db = get_db()
++        snap = await db.bot_state.find_one({"_id": "live_position_snapshot_latest"}, {"_id": 0})
++        trades = await db.tf_trades.find({"broker_base": "public", "status": "OPEN"}, {"_id": 0}).to_list(501)
++        if len(trades) > 500:
++            return _unverified(snap or {}, "Trade ledger limit exceeded")
++        after = await db.bot_state.find_one({"_id": "live_position_snapshot_latest"}, {"_id": 0})
++        if after != snap:
++            return _unverified(snap or {}, "Saved snapshot changed during ledger read")
++        return build(snap, trades, datetime.now(timezone.utc))
+     except Exception:
+-        return {"ok":False,"status":"UNVERIFIED","rows":[],"count":None,"reason":"Saved protection source unavailable"}
++        return _unverified({}, "Saved protection source unavailable")
+--- a/backend/tests/test_saved_protection.py
++++ b/backend/tests/test_saved_protection.py
+@@ -1,10 +1,10 @@
+ from datetime import datetime,timezone
+ from services.saved_protection import build
+-NOW=datetime(2026,12,20,15,0,tzinfo=timezone.utc)
+-STAMP="2026-12-20T14:59:00Z"
++NOW=datetime(2026,12,21,15,0,tzinfo=timezone.utc)
++STAMP="2026-12-21T14:59:30Z"
+ def setup():
+- s={"snapshot_at":STAMP,"equities":{"broker":"public","position_count":1,"positions":[{"symbol":"VBIO","qty":3}],"open_orders":[]},"management":{"ok":True,"protection_coverage":{"unprotected_open":0,"verified_monitored_open":1}}}
+- r={"ticker":"VBIO","broker_base":"public","status":"OPEN","qty_remaining":3,"current_stop":1.35,"peak_price_since_entry":1.8,"pm_ratchet_level":10,"protection_state":"MONITORED_EXIT_ONLY","pm_last_ratchet_check":STAMP}
++ s={"snapshot_at":STAMP,"equities":{"status":"OBSERVED","broker":"public","account":{"account_key":"a"*20,"account_identity_status":"MATCHED_RESPONSE","account_received_at":STAMP},"open_order_count":0,"position_count":1,"positions":[{"symbol":"VBIO","qty":3}],"open_orders":[]},"management":{"ok":True,"protection_coverage":{"unprotected_open":0,"verified_monitored_open":1}}}
++ r={"ticker":"VBIO","broker_base":"public","status":"OPEN","fill_status":"FILLED","accounting_account_key":"a"*20,"accounting_entry_verified":True,"broker_entry_transaction_ids":["entry"],"pm_ratchet_plan":{"enabled":True},"pm_last_ratchet_reference":{"price":1.8,"price_basis":"PUBLIC_FRESH_BID","timestamp":STAMP},"qty_remaining":3,"current_stop":1.35,"peak_price_since_entry":1.8,"pm_ratchet_level":10,"protection_state":"MONITORED_EXIT_ONLY","pm_last_ratchet_check":STAMP}
+  return s,r
+ def test_monitored_not_broker_native():
+  s,r=setup();x=build(s,[r],NOW);a=x["rows"][0];assert a["status"]=="MONITORED_ONLY" and a["native_stop_price"] is None and a["ledger_stop"]==1.35
+@@ -14,19 +14,21 @@
+  s,r=setup();r["qty_remaining"]=2;assert build(s,[r],NOW)["rows"][0]["status"]=="UNVERIFIED";s["equities"]["broker"]="alpaca";assert not build(s,[r],NOW)["ok"]
+ def test_observed_native_stop_only_with_exact_order():
+  s,r=setup();r.update(protective_order_id="test-order",protective_order_checked_at=STAMP)
+- s["equities"]["open_orders"]=[{"symbol":"VBIO","id":"test-order","side":"SELL","type":"STOP_LIMIT","status":"WORKING","qty":3,"stop_price":1.2}]
++ s["equities"]["open_orders"]=[{"symbol":"VBIO","id":"test-order","side":"SELL","type":"STOP_LIMIT","status":"WORKING","qty":3,"filled_quantity":0,"remaining_quantity":3,"session":"CORE","stop_price":1.2}]
++ s["equities"]["open_order_count"]=1
+  a=build(s,[r],NOW)["rows"][0];assert a["status"]=="BROKER_STOP_BELOW_LEDGER" and a["native_stop_price"]==1.2 and a["ledger_stop"]==1.35
+ def test_pending_exit_not_healthy():
+  s,r=setup();r["emergency_exit_order_id"]="test-exit";assert build(s,[r],NOW)["rows"][0]["status"]=="EXIT_PENDING_OR_TRIGGERED"
+ def test_stale_monitor_degrades():
+  s,r=setup();r["pm_last_ratchet_check"]="2026-12-19T15:00:00Z";assert build(s,[r],NOW)["rows"][0]["status"]=="MONITOR_STALE_OR_INCOMPLETE"
+-def test_missing_aggregate_monitor_receipt_not_verified():
++def test_per_lot_report_does_not_require_aggregate_monitor_receipt():
+  s,r=setup();s["management"].pop("protection_coverage")
+- assert build(s,[r],NOW)["rows"][0]["status"]=="MONITOR_STALE_OR_INCOMPLETE"
++ assert build(s,[r],NOW)["rows"][0]["status"]=="MONITORED_ONLY"
+ def test_duplicate_holdings_cannot_match_unique_trade():
+  s,r=setup();s["equities"]["positions"]*=2;s["equities"]["position_count"]=2
+  assert all(x["status"]=="UNVERIFIED" for x in build(s,[r],NOW)["rows"])
+ def test_native_order_unknown_price_not_claimed_aligned():
+  s,r=setup();r.update(protective_order_id="test-order",protective_order_checked_at=STAMP)
+- s["equities"]["open_orders"]=[{"symbol":"VBIO","id":"test-order","side":"SELL","type":"STOP_LIMIT","status":"WORKING","qty":3}]
++ s["equities"]["open_orders"]=[{"symbol":"VBIO","id":"test-order","side":"SELL","type":"STOP_LIMIT","status":"WORKING","qty":3,"filled_quantity":0,"remaining_quantity":3,"session":"CORE"}]
++ s["equities"]["open_order_count"]=1
+  assert build(s,[r],NOW)["rows"][0]["status"]=="BROKER_ORDER_PRICE_UNVERIFIED"
+--- /dev/null
++++ b/backend/tests/test_saved_protection_account_evidence.py
+@@ -0,0 +1,148 @@
++from datetime import datetime, timezone, timedelta
++from copy import deepcopy
++import pytest
++from services.saved_protection import build
++
++NOW=datetime(2026,12,21,15,0,tzinfo=timezone.utc)
++STAMP="2026-12-21T14:59:30Z"
++KEY="a"*20
++
++def setup(qty=3):
++    snap={"snapshot_at":STAMP,"equities":{"status":"OBSERVED","broker":"public","position_count":1,
++          "open_order_count":0,"positions":[{"symbol":"TEST","qty":qty}],"open_orders":[],
++          "account":{"account_key":KEY,"account_identity_status":"MATCHED_RESPONSE","account_received_at":STAMP}},
++          "management":{"ok":True,"protection_coverage":{"unprotected_open":0,"verified_monitored_open":1}}}
++    trade={"ticker":"TEST","broker_base":"public","status":"OPEN","fill_status":"FILLED","qty_remaining":qty,
++           "current_stop":9,"pm_active_stop":9.5,"accounting_account_key":KEY,"accounting_entry_verified":True,
++           "broker_entry_transaction_ids":["entry-1"],"pm_ratchet_plan":{"enabled":True},
++           "protection_state":"MONITORED_EXIT_ONLY","pm_last_ratchet_check":STAMP,
++           "pm_last_ratchet_reference":{"timestamp":STAMP,"price":10,"price_basis":"PUBLIC_FRESH_BID"}}
++    return snap,trade
++
++def native(s,r,**overrides):
++    r.update(protective_order_id="stop",protective_order_checked_at=STAMP,protection_state="BROKER_NATIVE")
++    order={"symbol":"TEST","id":"stop","side":"SELL","type":"STOP_LIMIT","status":"WORKING",
++           "qty":3,"filled_quantity":0,"remaining_quantity":3,"stop_price":9.5,"session":"CORE",**overrides}
++    s["equities"].update(open_orders=[order],open_order_count=1)
++
++def row(s,r,now=NOW):
++    return build(s,[r],now)["rows"][0]
++
++@pytest.mark.parametrize("identity",["REQUEST_SCOPED_ONLY","UNKNOWN",None])
++def test_account_unconfirmed_never_claims_native(identity):
++    s,r=setup();native(s,r);s["equities"]["account"]["account_identity_status"]=identity
++    assert row(s,r)["status"]=="ACCOUNT_UNVERIFIED"
++
++def test_conflicting_snapshot_not_readable_as_current_account():
++    s,r=setup();s["equities"]["account"]["account_identity_status"]="CONFLICT"
++    result=build(s,[r],NOW)
++    assert not result["ok"] and result["count"] is None
++
++def test_wrong_lot_account_does_not_borrow_matching_ticker():
++    s,r=setup();native(s,r);r["accounting_account_key"]="b"*20
++    assert row(s,r)["status"]=="LOT_ACCOUNT_UNVERIFIED"
++
++def test_missing_lot_binding_never_claims_monitor():
++    s,r=setup();r.pop("accounting_entry_verified")
++    assert row(s,r)["status"]=="LOT_ACCOUNT_UNVERIFIED"
++
++def test_floor_max_not_current_stop_first():
++    s,r=setup();native(s,r,stop_price=9.25)
++    a=row(s,r)
++    assert a["status"]=="BROKER_STOP_BELOW_LEDGER" and a["ledger_stop"]==9.5
++
++def test_pending_replacement_not_healthy():
++    s,r=setup();native(s,r);r["protective_replace_pending"]={"request_id":"replacement"}
++    assert row(s,r)["status"]=="PROTECTIVE_REPLACEMENT_PENDING"
++
++def test_remaining_not_original_quantity():
++    s,r=setup();native(s,r,filled_quantity=1,remaining_quantity=2)
++    a=row(s,r)
++    assert a["status"]=="BROKER_STOP_PARTIAL_QUANTITY" and a["native_stop_qty"]==2
++
++def test_remaining_unknown_or_inconsistent_never_full():
++    for fields in ({"filled_quantity":None,"remaining_quantity":None},{"filled_quantity":1,"remaining_quantity":3}):
++        s,r=setup();native(s,r,**fields)
++        assert row(s,r)["status"]=="BROKER_ORDER_QUANTITY_UNVERIFIED"
++
++def test_oversized_native_order_not_healthy():
++    s,r=setup();native(s,r,qty=4,remaining_quantity=4)
++    assert row(s,r)["status"]=="BROKER_STOP_OVERSIZED_QUANTITY"
++
++def test_native_session_unknown_not_claimed():
++    s,r=setup();native(s,r,session=None)
++    assert row(s,r)["status"]=="BROKER_ORDER_SESSION_UNVERIFIED"
++
++def test_monitor_each_lot_not_aggregate():
++    s,r=setup();r["pm_ratchet_plan"]["enabled"]=False
++    assert row(s,r)["status"]=="MONITOR_STALE_OR_INCOMPLETE"
++    r["pm_ratchet_plan"]["enabled"]=True
++    s["management"]={"ok":False,"protection_coverage":{"unprotected_open":1,"verified_monitored_open":0}}
++    assert row(s,r)["status"]=="MONITORED_ONLY"
++
++def test_fractional_monitor_core_only_full_cover():
++    s,r=setup(.5)
++    assert row(s,r)["status"]=="MONITORED_ONLY"
++    at=datetime(2026,12,21,13,0,tzinfo=timezone.utc)
++    stamp=(at-timedelta(seconds=30)).isoformat()
++    s["snapshot_at"]=s["equities"]["account"]["account_received_at"]=stamp
++    r["pm_last_ratchet_check"]=r["pm_last_ratchet_reference"]["timestamp"]=stamp
++    assert row(s,r,at)["status"]=="MONITOR_SESSION_INELIGIBLE"
++
++def test_monitor_requires_fresh_price_and_no_known_breach():
++    s,r=setup();r["pm_last_ratchet_reference"]["timestamp"]="2026-12-21T14:55:00Z"
++    assert row(s,r)["status"]=="MONITOR_STALE_OR_INCOMPLETE"
++    s,r=setup();r["pm_last_ratchet_reference"]["price"]=9
++    assert row(s,r)["status"]=="MONITOR_BREACH_OBSERVED"
++
++def test_newer_ledger_than_snapshot_is_not_same_observation():
++    s,r=setup();native(s,r);r["protective_order_checked_at"]=NOW.isoformat()
++    assert row(s,r)["status"]=="BROKER_ORDER_CHECK_UNVERIFIED"
++
++def test_duplicate_order_id_does_not_establish_identity():
++    s,r=setup();native(s,r);s["equities"]["open_orders"].append(dict(s["equities"]["open_orders"][0],symbol="OTHER"))
++    s["equities"]["open_order_count"]=2
++    assert row(s,r)["status"]=="BROKER_ORDER_ID_UNVERIFIED"
++
++def test_unverified_empty_not_verified_account():
++    s,r=setup();s["equities"].update(position_count=0,positions=[])
++    s["equities"]["account"]["account_identity_status"]="REQUEST_SCOPED_ONLY"
++    x=build(s,[],NOW)
++    assert x["account_status"]=="UNVERIFIED" and x["count"]==0
++
++def test_fresh_bound_native_observation():
++    s,r=setup();native(s,r)
++    a=row(s,r)
++    assert a["status"]=="BROKER_ORDER_OBSERVED" and a["native_stop_qty"]==3
++
++def test_order_list_count_mismatch_unverified():
++    s,r=setup();s["equities"]["open_order_count"]=1
++    assert not build(s,[r],NOW)["ok"]
++
++def test_later_snapshot_write_does_not_refresh_earlier_broker_receipt():
++    s,r=setup();native(s,r)
++    s["equities"]["account"]["account_received_at"]="2026-12-21T14:59:00Z"
++    assert row(s,r)["status"]=="BROKER_ORDER_CHECK_UNVERIFIED"
++
++def test_unknown_outstanding_native_order_does_not_borrow_monitor_status():
++    s,r=setup();r.update(protective_order_id="missing",protective_order_status="WORKING")
++    assert row(s,r)["status"]=="BROKER_ORDER_DISPOSITION_UNVERIFIED"
++    r["protective_order_status"]="REJECTED"
++    assert row(s,r)["status"]=="MONITORED_ONLY"
++
++def test_last_trade_is_not_executable_bid():
++    s,r=setup();r["pm_last_ratchet_reference"]["price_basis"]="PUBLIC_FRESH_LAST_TRADE_LIMIT"
++    assert row(s,r)["status"]=="MONITORED_LAST_TRADE_ONLY"
++
++@pytest.mark.asyncio
++async def test_raced_saved_snapshot_not_used(monkeypatch):
++    from types import SimpleNamespace
++    from unittest.mock import AsyncMock
++    from services import saved_protection as sp
++    s,r=setup();after=deepcopy(s);after["snapshot_at"]=NOW.isoformat()
++    db=SimpleNamespace(bot_state=SimpleNamespace(find_one=AsyncMock(side_effect=[s,after])),
++        tf_trades=SimpleNamespace(find=lambda *args:SimpleNamespace(to_list=AsyncMock(return_value=[r]))))
++    monkeypatch.setattr(sp,"get_db",lambda:db)
++    result=await sp.latest()
++    assert result["status"]=="UNVERIFIED" and result["count"] is None
++    assert "changed" in result["reason"]
+--- a/frontend/src/components/PublicProtection.jsx
++++ b/frontend/src/components/PublicProtection.jsx
+@@ -6,16 +6,17 @@
+ const fmt=v => typeof v==="number" && Number.isFinite(v) ? v.toFixed(2) : "UNKNOWN";
+ const validStamp=(v, now=Date.now()) => typeof v==="string" && /(?:Z|[+-]\d\d:\d\d)$/.test(v) && !Number.isNaN(Date.parse(v)) && now-Date.parse(v)>=0 && now-Date.parse(v)<=180000;
+ export function ProtectionEvidence({data,error,now=Date.now()}) {
+-  const verified=!error && data?.ok===true && data?.status==="SAVED_EVIDENCE" && validStamp(data?.observed_at, now) && Array.isArray(data?.rows) && data.count===data.rows.length;
++  const verified=!error && data?.ok===true && data?.status==="SAVED_EVIDENCE" && validStamp(data?.observed_at, now) && Array.isArray(data?.rows) && data.count===data.rows.length && ["MATCHED_RESPONSE","UNVERIFIED"].includes(data.account_status);
+   const rows=verified ? data.rows : [];
+-  const valid=verified && rows.every(r=>r && typeof r.ticker==="string" && typeof r.status==="string");
++  const valid=verified && rows.every(r=>r && typeof r.ticker==="string" && typeof r.status==="string" && (data.account_status==="MATCHED_RESPONSE" || r.status==="ACCOUNT_UNVERIFIED"));
+   return <Card title="PUBLIC PROTECTION · SAVED EVIDENCE">
+     {!valid ? <div role="status" style={{color:"#fbbf24"}}>UNVERIFIED — Public protection evidence missing, stale, or unavailable. This is not zero exposure.</div>
+-      : <div role="status" style={{color:tokens.muted}}>{rows.length===0?"Verified empty saved broker snapshot":`${rows.length} saved Public position observations`} · {data.observed_at} · Not a guaranteed fill.</div>}
++      : <div role="status" style={{color:tokens.muted}}>{rows.length===0?(data.account_status==="MATCHED_RESPONSE"?"No positions in matched saved response":"No positions in unverified saved response; not proof of an empty account"):`${rows.length} saved Public position observations`} · {data.observed_at} · Saved evidence only; not live confirmation or guaranteed execution.</div>}
++    {valid && data.account_status!=="MATCHED_RESPONSE" && <div role="status" style={{color:"#fbbf24"}}>UNVERIFIED account identity — protection cannot be confirmed.</div>}
+     {valid && rows.length>0 && <div style={{display:"grid",gap:8,marginTop:8}}>
+       {rows.map((r,i)=><div key={`${r.ticker}-${i}`} style={{display:"flex",flexWrap:"wrap",gap:"6px 12px",borderTop:tokens.hairline,paddingTop:8,fontSize:11}}>
+          <strong style={{color:tokens.labelLight}}>{r.ticker}</strong><span style={{color:"#fbbf24"}}>{r.status.replaceAll("_"," ")}</span>
+-         <span>Ledger stop {fmt(r.ledger_stop)}</span><span>Observed native stop {fmt(r.native_stop_price)}</span><span>Peak {fmt(r.peak)}</span><span>Ratchet {fmt(r.ratchet_level)}</span>
++         <span>Held quantity {fmt(r.qty)}</span><span>Ledger floor {fmt(r.ledger_stop)}</span><span>Observed native stop {fmt(r.native_stop_price)}</span><span>Native remaining quantity {fmt(r.native_stop_qty)}</span><span>Peak {fmt(r.peak)}</span><span>Ratchet {fmt(r.ratchet_level)}</span>
+          <span style={{color:tokens.muted}}>Monitor {r.monitor_at||"UNKNOWN"} · Order check {r.order_checked_at||"UNKNOWN"}</span>
+       </div>)}
+     </div>}
+--- a/frontend/src/components/PublicProtection.test.jsx
++++ b/frontend/src/components/PublicProtection.test.jsx
+@@ -4,7 +4,21 @@
+ jest.mock("../hooks/useDisplayResource", () => ({ __esModule: true, default: jest.fn() }));
+ jest.mock("./CrtShell", () => ({ Card: ({ title, children }) => <section>{title}{children}</section>, tokens: {} }));
+ const now=Date.parse("2026-12-20T15:00:00Z");
+-const data={ok:true,status:"SAVED_EVIDENCE",observed_at:"2026-12-20T14:59:00Z",count:1,rows:[{ticker:"VBIO",status:"MONITORED_ONLY",ledger_stop:1.35,peak:1.8}]};
+-test("shows monitored status separate from native price",()=>{const h=renderToStaticMarkup(<ProtectionEvidence data={data} now={now}/>);expect(h).toContain("MONITORED ONLY");expect(h.replace(/<!-- -->/g,"")).toContain("Ledger stop 1.35");expect(h.replace(/<!-- -->/g,"")).toContain("Observed native stop UNKNOWN");});
++const data={ok:true,status:"SAVED_EVIDENCE",account_status:"MATCHED_RESPONSE",observed_at:"2026-12-20T14:59:00Z",count:1,rows:[{ticker:"VBIO",status:"MONITORED_ONLY",ledger_stop:1.35,peak:1.8}]};
++test("shows monitored status separate from native price",()=>{const h=renderToStaticMarkup(<ProtectionEvidence data={data} now={now}/>);expect(h).toContain("MONITORED ONLY");expect(h.replace(/<!-- -->/g,"")).toContain("Ledger floor 1.35");expect(h.replace(/<!-- -->/g,"")).toContain("Observed native stop UNKNOWN");});
+ test("stale or unavailable evidence isn't called empty",()=>{const h=renderToStaticMarkup(<ProtectionEvidence data={data} now={now+3600000}/>);expect(h).toContain("UNVERIFIED");expect(h).not.toContain("VBIO");});
+-test("only fresh explicit empty state is empty",()=>{const h=renderToStaticMarkup(<ProtectionEvidence data={{...data,rows:[],count:0}} now={now}/>);expect(h).toContain("Verified empty saved broker snapshot");});
++test("only fresh explicit empty state is empty",()=>{const h=renderToStaticMarkup(<ProtectionEvidence data={{...data,rows:[],count:0}} now={now}/>);expect(h).toContain("No positions in matched saved response");});
++
++test("legacy server evidence with no account status is not current confirmation",()=>{
++ const old={...data};delete old.account_status;
++ const h=renderToStaticMarkup(<ProtectionEvidence data={old} now={now}/>);
++ expect(h).toContain("UNVERIFIED");expect(h).not.toContain("MONITORED ONLY");
++});
++test("unverified account empty does not imply zero holdings",()=>{
++ const h=renderToStaticMarkup(<ProtectionEvidence data={{...data,account_status:"UNVERIFIED",rows:[],count:0}} now={now}/>);
++ expect(h).toContain("not proof of an empty account");expect(h).toContain("UNVERIFIED account identity");
++});
++test("inconsistent account envelope cannot show a healthy row",()=>{
++ const h=renderToStaticMarkup(<ProtectionEvidence data={{...data,account_status:"UNVERIFIED"}} now={now}/>);
++ expect(h).toContain("UNVERIFIED");expect(h).not.toContain("MONITORED ONLY");
++});
