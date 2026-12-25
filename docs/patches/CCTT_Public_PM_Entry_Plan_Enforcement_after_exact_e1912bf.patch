@@ -1,0 +1,163 @@
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -1990,8 +1990,15 @@
+             except Exception:
+                 logger.exception("PM entry repricing preview unavailable; order rules unchanged")
+                 entry_reprice_preview = {"authority": "SHADOW_ONLY", "status": "UNKNOWN", "reason": "preview_error"}
++            from . import pm_entry_plan_enforcement
++            plan_check = pm_entry_plan_enforcement.review(row, price, entry_reprice_preview)
++            plan_check["enforced"] = pm_entry_plan_enforcement.enabled()
++            if plan_check["enforced"] and plan_check["status"] == "REVALIDATE":
++                rejected.append({"ticker": ticker, "reason": plan_check["reason"],
++                                 "entry_plan_check": plan_check, "entry_reprice_preview": entry_reprice_preview})
++                continue
+             client_id = execution_safety.stable_client_order_id("public_pm", cycle_id or "", ticker, amount, prefix="public")
+-            claim = await execution_safety.claim_execution_intent(scope="public_equity", client_order_id=client_id, symbol=ticker, side="buy", metadata={"amount": amount, "price": price, "cycle_id": cycle_id, "entry_reprice_preview": entry_reprice_preview})
++            claim = await execution_safety.claim_execution_intent(scope="public_equity", client_order_id=client_id, symbol=ticker, side="buy", metadata={"amount": amount, "price": price, "cycle_id": cycle_id, "entry_reprice_preview": entry_reprice_preview, "entry_plan_check": plan_check})
+             if not claim.get("ok"):
+                 rejected.append({"ticker": ticker, "reason": claim.get("reason") or "duplicate_execution_intent"})
+                 continue
+@@ -2046,6 +2053,7 @@
+                 ratchet_plan=ratchet_plan,
+             )
+             entry_decision["entry_reprice_preview"] = entry_reprice_preview
++            entry_decision["entry_plan_check"] = plan_check
+             await get_db().tf_trades.insert_one(stamped({
+                 "client_order_id": client_id, "public_order_id": order_id, "broker_base": BROKER_BASE,
+                 "ticker": ticker, "instrument": "EQUITY", "notional": amount, "allocation_usd": amount,
+--- /dev/null
++++ b/backend/services/pm_entry_plan_enforcement.py
+@@ -0,0 +1,43 @@
++"""Opt-in final Public BUY limit enforcement for existing PM decisions.
++
++No new score, permission, quote call, order shape, or exit behavior. A
++contradiction waits for a fresh PM decision; missing evidence is not a new
++veto. The flag must be separately authorized before any production use.
++"""
++import os
++
++from .pm_entry_reprice import numeric
++
++
++def enabled():
++    return os.getenv("PUBLIC_PM_ENTRY_PLAN_ENFORCEMENT", "false").strip().lower() in {"1", "true", "yes", "on"}
++
++
++def review(row, limit, preview):
++    px = numeric(limit)
++    low, high = numeric(row.get("entry_low")), numeric(row.get("entry_high"))
++    mark, target, stop = (numeric(row.get(k)) for k in ("price", "target", "stop"))
++    proxy = bool(row.get("target_is_proxy")) or row.get("target_source") == "thesis_lane_proxy_pending_validation"
++    packet = {
++        "status": "NO_KNOWN_CONTRADICTION", "reason": None,
++        "limit": px, "entry_ceiling": None, "structural_target": None,
++        "frozen_reprice_status": (preview or {}).get("status"),
++    }
++    if px is None or px <= 0:
++        return {**packet, "status": "UNKNOWN"}
++    # A real explicit PM band, not a made-up percentage off a stale mark.
++    if low is not None and high is not None and 0 < low <= high:
++        packet["entry_ceiling"] = high
++        if px > high:
++            return {**packet, "status": "REVALIDATE", "reason": "public_pm_entry_above_approved_band"}
++    # The explicit structural target was above the original approved mark.
++    # Proxy/no-target lanes retain their existing separate authorization.
++    if not proxy and row.get("target_is_proxy") is False and all(v is not None for v in (mark, target, stop)) and 0 < stop < mark < target:
++        packet["structural_target"] = target
++        if px >= target:
++            return {**packet, "status": "REVALIDATE", "reason": "public_pm_entry_at_or_above_structural_target"}
++    # Only exact original-policy replay, never a new criterion or a guessed
++    # original profile. The preview does not downgrade or resize any order.
++    if (preview or {}).get("status") == "REVALIDATE":
++        return {**packet, "status": "REVALIDATE", "reason": "public_pm_entry_requires_fresh_pm"}
++    return packet
+--- a/backend/tests/test_public_execution_helpers.py
++++ b/backend/tests/test_public_execution_helpers.py
+@@ -876,7 +876,15 @@
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_public_late_quote_repricing_preview_does_not_change_order(monkeypatch):
++@pytest.mark.parametrize("enforce,quote_price,band,expected_reason", [
++    (False, 10.5, (9.9, 10.1), None),
++    (True, 10.5, (9.9, 10.1), "public_pm_entry_above_approved_band"),
++    (True, 12.0, (None, None), "public_pm_entry_at_or_above_structural_target"),
++    (True, 10.5, (None, None), "public_pm_entry_requires_fresh_pm"),
++    (True, 10.0, (9.9, 10.1), None),
++    (True, 9.85, (9.9, 10.1), None),
++])
++async def test_public_late_quote_repricing_preview_does_not_change_order(monkeypatch,enforce,quote_price,band,expected_reason):
+     class FakeClient:
+         def __init__(self):
+             self.submitted = []
+@@ -894,7 +902,7 @@
+             return {"accounts": [{"accountId": "acct-1", "tradePermissions": "FULL"}]}
+ 
+         async def quotes(self, symbols):
+-            row = {"symbol": "AAPL", "bid": 10.49, "ask": 10.50, "quoteTime": datetime.now(timezone.utc).isoformat()}
++            row = {"symbol": "AAPL", "bid": quote_price, "ask": quote_price, "quoteTime": datetime.now(timezone.utc).isoformat()}
+             return {"quotes": [row]}
+ 
+         async def submit_equity_order(self, **kwargs):
+@@ -925,21 +933,29 @@
+     monkeypatch.setenv("LOTTERY_DAY2_LIVE_AUTOMATION_ENABLED", "true")
+     monkeypatch.setenv("LOTTERY_DAY2_MIN_PM_SCORE", "60")
+ 
++    monkeypatch.setenv("PUBLIC_PM_ENTRY_PLAN_ENFORCEMENT", "true" if enforce else "false")
+     pm_row = portfolio_manager.evaluate_rows([{
+         "ticker":"AAPL","price":10,"target_blended":12,"stop_loss":9,
+         "scanner_family":"CORE","signals":["a","b","c","d"],"trade_score":30,
+         "signal_score":10,"learning_score":6,"squeeze":{"score":50},"risk":{"score":20},
+         "price_timestamp":"2026-12-21T15:00:00Z","target_source":"structural",
+-        "entry_low":9.9,"entry_high":10.1,
++        "entry_low":band[0],"entry_high":band[1],
+     }],equity=1000,mode="BALANCED")[0]
+     assert pm_row["action"]=="ACCUMULATE"
+     pm_row["allocation_usd"]=6
+     result=await public_execution.execute_pm_equity([pm_row],cycle_id="cycle-1")
++    if expected_reason:
++        assert result["executed"] == [] and fake_client.submitted == []
++        assert result["rejected"][0]["reason"] == expected_reason
++        assert fake_trades.docs == []
++        return
+     # Reproduces the existing contract gap: stable final quotes are accepted.
+     # The candidate computes the previous PM criteria, but is NOT active.
+     assert len(result["executed"])==1 and result["rejected"]==[]
+     assert len(fake_client.submitted)==1
+-    assert fake_client.submitted[0]["limit_price"]==10.5
++    assert fake_client.submitted[0]["limit_price"]==quote_price
++    if enforce:
++        return
+     preview=fake_trades.docs[0]["entry_decision"]["entry_reprice_preview"]
+     assert preview["authority"]=="SHADOW_ONLY"
+     assert preview["status"]=="REVALIDATE"
+--- /dev/null
++++ b/backend/tests/test_pm_entry_plan_enforcement.py
+@@ -0,0 +1,27 @@
++import pytest
++from services import pm_entry_plan_enforcement as gate
++
++@pytest.mark.parametrize("row,px,preview,reason",[
++    ({"entry_low":9,"entry_high":10},10,{},None),
++    ({"entry_low":9,"entry_high":10},10.01,{},"public_pm_entry_above_approved_band"),
++    ({"entry_low":9,"entry_high":10},8.99,{},None),
++    ({"entry_low":11,"entry_high":10},10.01,{},None),
++    ({"entry_low":True,"entry_high":10},10.01,{},None),
++    ({"entry_low":9,"entry_high":float("inf")},10.01,{},None),
++    ({"price":10,"stop":9,"target":12,"target_is_proxy":False},12,{},"public_pm_entry_at_or_above_structural_target"),
++    ({"price":10,"stop":9,"target":12,"target_is_proxy":True},12,{},None),
++    ({"price":10,"stop":9,"target":12,"target_is_proxy":False,"target_source":"thesis_lane_proxy_pending_validation"},12,{},None),
++    ({"price":10,"stop":9,"target":12},12,{},None),
++    ({},12,{"status":"UNKNOWN"},None),
++    ({},12,{"status":"REVALIDATE"},"public_pm_entry_requires_fresh_pm"),
++])
++def test_explicit_plan_not_invented(row,px,preview,reason):
++    result=gate.review(row,px,preview)
++    assert result["reason"]==reason
++    assert (result["status"]=="REVALIDATE")==bool(reason)
++
++def test_opt_in(monkeypatch):
++    monkeypatch.delenv("PUBLIC_PM_ENTRY_PLAN_ENFORCEMENT",raising=False)
++    assert not gate.enabled()
++    monkeypatch.setenv("PUBLIC_PM_ENTRY_PLAN_ENFORCEMENT","true")
++    assert gate.enabled()
