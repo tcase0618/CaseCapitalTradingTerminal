@@ -1,0 +1,251 @@
+diff --git a/backend/services/pm_regime_anchor_review.py b/backend/services/pm_regime_anchor_review.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/pm_regime_anchor_review.py
+@@ -0,0 +1,88 @@
++"""Prospective shadow evidence for the existing PM regime exception.
++
++This diagnostic never authorizes an action: it freezes the original action
++before the regime gate and compares the same score and risk/reward with the
++legacy anchor removed. The counterfactual does not alter portfolio allocation.
++"""
++from math import isfinite
++
++
++def _mapping(value):
++    return value if isinstance(value, dict) else {}
++
++
++def _number(value):
++    if isinstance(value, bool):
++        return None
++    try:
++        n = float(value)
++        return n if isfinite(n) else None
++    except (ValueError, TypeError, OverflowError):
++        return None
++
++
++def review(row, signals, *, pre_action, action, score, rr, regime, profile):
++    from . import portfolio_manager as pm
++    # This is the exact current legacy predicate, not an improved buyer rule.
++    labels = {str(label).strip().upper() for label in signals}
++    summary_fields = [key for key in ("insider_summary", "gov_summary", "contracts") if row.get(key)]
++    hits = sorted(label for label in labels if any(token in label.lower() for token in
++                  ("insider", "contract", "gov", "pead", "post_earnings")))
++    pead = _mapping(row.get("pead"))
++    legacy_anchor = pm._has_anchor_signal(signals, row)
++    without = {**row, "insider_summary": None, "gov_summary": None, "contracts": None, "pead": None}
++    # Only the legacy anchor inputs are neutralized. In particular the
++    # original Lottery classification, raised-bar profile and score remain.
++    no_anchor_action, no_anchor_note = pm._regime_adjusted_action(
++        pre_action, score, rr, [], without, regime, profile)
++    details = []
++    reaction = _number(pead.get("reaction_pct"))
++    bearish = ("PEAD_BEARISH_CONFIRMED" in labels or "PEAD_BEARISH" in labels or
++               (pead.get("active") is True and (pead.get("direction") == "BEARISH" or
++                (pead.get("direction") == "BULLISH" and reaction is not None and reaction < 0))))
++    if ("PEAD_BULLISH_CONFIRMED" in labels and pead.get("active") is True and
++        pead.get("direction") == "BULLISH" and pead.get("source") == "earnings_engine" and
++        pead.get("signal") == "PEAD_BULLISH_CONFIRMED" and reaction is not None and reaction >= 2):
++        details.append("REPORTED_BULLISH_PEAD_PACKET")
++    purchases = _mapping(_mapping(row.get("insider_summary")).get("purchase_evidence"))
++    n, owners = _number(purchases.get("unique_reported_purchase_rows")), _number(purchases.get("distinct_reported_owner_names"))
++    if ("INSIDER_CLUSTER_BUY" in labels and
++        purchases.get("purchase_type_basis") == "REPORTED_P_CODE_NOT_VENUE_VERIFICATION" and
++        n is not None and owners is not None and n.is_integer() and owners.is_integer() and 2 <= owners <= n):
++        details.append("REPORTED_INSIDER_PURCHASE_ROWS")
++    gov = _mapping(row.get("gov_summary"))
++    comp = _mapping(gov.get("contract_surge_comparison"))
++    if ("CONTRACT_SURGE" in labels and comp.get("status") == "COMPARABLE_RETURNED_AWARDS" and
++        comp.get("would_meet_legacy_threshold") is True):
++        details.append("REPORTED_GOV_COMPARABLE_VALUES")
++    agencies = gov.get("new_agencies")
++    if ("NEW_WINNER" in labels and gov.get("new_winner_history_status") == "AVAILABLE" and
++        isinstance(agencies, list) and agencies and all(isinstance(a, str) and a.strip() for a in agencies)):
++        details.append("REPORTED_GOV_RECIPIENT_NOVELTY")
++    if bearish:
++        status = "DIRECTION_CONFLICT"
++    elif not legacy_anchor:
++        status = "NO_LEGACY_ANCHOR"
++    elif details:
++        status = "REPORTED_SOURCE_PACKET"
++    else:
++        status = "LABEL_OR_SUMMARY_ONLY"
++    return {
++        "version": "regime_anchor_shadow_v1",
++        "authority": "SHADOW_ONLY",
++        "stage": "PRE_PORTFOLIO_CONSTRAINT",
++        "regime": (regime or {}).get("status"),
++        "legacy_anchor": legacy_anchor,
++        "legacy_substring_matches": hits,
++        "legacy_nonempty_summary_fields": summary_fields,
++        "evidence_status": status,
++        "reported_source_packets": details,
++        # The retained scanner packets do not independently establish
++        # publication time, owner identity, award announcement, or novelty.
++        "verified_publication_time": False,
++        "pre_regime_action": pre_action,
++        "action_with_legacy_anchor": action,
++        "action_without_anchor": no_anchor_action,
++        "without_anchor_note": no_anchor_note,
++        "depends_on_anchor": action != no_anchor_action,
++    }
+diff --git a/backend/services/portfolio_manager.py b/backend/services/portfolio_manager.py
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -538,7 +538,17 @@
+         action = _action(score, rr, len(set(_signals(row))), risk_score, row_profile)
+         reasons, cautions = _reasons(row, action, rr, upside, risk_score, score=score, profile=row_profile)
+         signals = _signals(row)
++        pre_regime_action = action
+         action, regime_note = _regime_adjusted_action(action, score, rr, signals, row, regime, row_profile)
++        # Pure shadow counterfactual; never consulted for sizing or routing.
++        anchor_review = None
++        try:
++            from . import pm_regime_anchor_review
++            anchor_review = pm_regime_anchor_review.review(
++                row, signals, pre_action=pre_regime_action, action=action,
++                score=score, rr=rr, regime=regime, profile=row_profile)
++        except Exception:
++            logger.exception("PM regime anchor review unavailable; allocation unchanged")
+         if regime_note:
+             cautions.append(regime_note)
+         sizing = _sizing(action, score, price, stop, equity, row_profile, row, sizing_policy=sizing_policy)
+@@ -610,6 +620,7 @@
+             "learning_score": row.get("learning_score"),
+             "sector": row.get("sector"),
+             "regime": (regime or {}).get("status"),
++            "regime_anchor_review": anchor_review,
+             "regime_playbook": (regime or {}).get("playbook"),
+             "reasons": reasons,
+             "cautions": cautions,
+diff --git a/backend/services/pm_brain.py b/backend/services/pm_brain.py
+--- a/backend/services/pm_brain.py
++++ b/backend/services/pm_brain.py
+@@ -95,6 +95,7 @@
+         "score_breakdown": row.get("score_breakdown") or {},
+         "price_evidence": row.get("price_evidence") or {"status": "UNVERIFIED_MARK"},
+         "regime": row.get("regime"),
++        "regime_anchor_review": row.get("regime_anchor_review") if isinstance(row.get("regime_anchor_review"), dict) else None,
+         "case_score": _num(row.get("case_score")),
+         "strategy_confidence": _num(row.get("strategy_confidence")),
+         "route": row.get("route") or row.get("preferred_route"),
+diff --git a/backend/services/strategy_evidence.py b/backend/services/strategy_evidence.py
+--- a/backend/services/strategy_evidence.py
++++ b/backend/services/strategy_evidence.py
+@@ -93,6 +93,7 @@
+                     "scoring_version": row.get("scoring_version") or "LEGACY_UNVERSIONED",
+                     "mode": row.get("mode") or "UNKNOWN", "regime": row.get("regime") or "UNKNOWN",
+                     "price_evidence": row.get("price_evidence") or {"status": "UNVERIFIED_LEGACY_MARK"},
++                    "regime_anchor_review": row.get("regime_anchor_review") if isinstance(row.get("regime_anchor_review"), dict) else None,
+                     "return_basis": "observed_signal_mark_to_exact_session_close",
+                     "research_only": True, "version": VERSION,
+                 })
+diff --git a/backend/tests/test_pm_regime_anchor_review.py b/backend/tests/test_pm_regime_anchor_review.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_pm_regime_anchor_review.py
+@@ -0,0 +1,102 @@
++from copy import deepcopy
++import pytest
++from services import portfolio_manager as pm, pm_brain
++
++
++def row(**extra):
++    return dict(ticker="SYNTH",price=10,stop_loss=8,target_blended=16,scanner_family="CORE",source_scan="core",
++                risk={"score":15},trade_score=50,signal_score=10,learning_score=10,squeeze={"score":80},
++                strategy_case={"case_score":80,"confidence":.8}, **extra)
++
++
++@pytest.mark.parametrize("extras",[
++    {"signals":["CONTRACT_RISK","MOMENTUM","VOLUME"]},
++    {"signals":["INSIDER_SELL","MOMENTUM","VOLUME"]},
++    {"signals":["GOV_UNKNOWN","MOMENTUM","VOLUME"]},
++    {"signals":["MOMENTUM","VOLUME","ATTENTION"],"insider_summary":{"buy_count":0}},
++    {"signals":["MOMENTUM","VOLUME","ATTENTION"],"gov_summary":{"new_winner_history_status":"UNAVAILABLE_OR_INCOMPLETE"}},
++    {"signals":["MOMENTUM","VOLUME","ATTENTION"],"contracts":[{"amount":0}]},
++])
++def test_legacy_false_anchor_red_starter_is_recorded_not_changed(extras):
++    r=row(**extras)
++    original=deepcopy(r)
++    rec=pm.evaluate_rows([r],equity=1000,regime={"status":"red"})[0]
++    assert rec["action"]=="STARTER" and rec["allocation_usd"]>0
++    e=rec["regime_anchor_review"]
++    assert e["authority"]=="SHADOW_ONLY"
++    assert e["stage"]=="PRE_PORTFOLIO_CONSTRAINT"
++    assert e["legacy_anchor"] is True
++    assert e["evidence_status"]=="LABEL_OR_SUMMARY_ONLY"
++    assert e["action_with_legacy_anchor"]=="STARTER"
++    assert e["action_without_anchor"]=="WATCH"
++    assert e["depends_on_anchor"] is True
++    assert r==original
++
++
++@pytest.mark.parametrize("extras,status",[
++    ({"signals":["PEAD_BULLISH_CONFIRMED","MOMENTUM","VOLUME"],"pead":{"active":True,"direction":"BULLISH","source":"earnings_engine","signal":"PEAD_BULLISH_CONFIRMED","reaction_pct":3}},"REPORTED_SOURCE_PACKET"),
++    ({"signals":["insider_cluster_buy","MOMENTUM","VOLUME"],"insider_summary":{"purchase_evidence":{"purchase_type_basis":"REPORTED_P_CODE_NOT_VENUE_VERIFICATION","unique_reported_purchase_rows":3,"distinct_reported_owner_names":2}}},"REPORTED_SOURCE_PACKET"),
++    ({"signals":["CONTRACT_SURGE","MOMENTUM","VOLUME"],"gov_summary":{"contract_surge_comparison":{"status":"COMPARABLE_RETURNED_AWARDS","would_meet_legacy_threshold":True}}},"REPORTED_SOURCE_PACKET"),
++    ({"signals":["NEW_WINNER","MOMENTUM","VOLUME"],"gov_summary":{"new_winner_history_status":"AVAILABLE","new_agencies":["TEST"]}},"REPORTED_SOURCE_PACKET"),
++    ({"signals":["PEAD_BEARISH_CONFIRMED","MOMENTUM","VOLUME"],"pead":{"active":True,"direction":"BEARISH","source":"earnings_engine","signal":"PEAD_BEARISH_CONFIRMED"}},"DIRECTION_CONFLICT"),
++    ({"signals":["PEAD_BULLISH_CONFIRMED","MOMENTUM","VOLUME"],"pead":{"active":True,"direction":"BULLISH","source":"earnings_engine","signal":"PEAD_BULLISH_CONFIRMED","reaction_pct":-3}},"DIRECTION_CONFLICT"),
++])
++def test_source_packet_is_distinguished_without_granting_authority(extras,status):
++    rec=pm.evaluate_rows([row(**extras)],equity=1000,regime={"status":"red"})[0]
++    e=rec["regime_anchor_review"]
++    assert e["evidence_status"]==status
++    assert e["verified_publication_time"] is False
++    assert e["action_without_anchor"]=="WATCH"
++    assert rec["action"]=="STARTER"
++
++
++def test_downtrend_counterfactual_preserves_existing_raised_bar():
++    r=row(signals=["CONTRACT_RISK","MOMENTUM","VOLUME"])
++    r["trade_score"]=100;r["learning_score"]=100;r["signal_score"]=100
++    rec=pm.evaluate_rows([r],equity=1000,regime={"status":"downtrend"})[0]
++    e=rec["regime_anchor_review"]
++    assert rec["action"]=="ACCUMULATE"
++    assert e["action_without_anchor"]=="STARTER"
++    assert e["depends_on_anchor"] is True
++
++
++def test_green_and_unanchored_are_not_flagged_as_anchor_dependent():
++    for status in ("green","red","unknown"):
++        rec=pm.evaluate_rows([row(signals=["MOMENTUM","VOLUME","ATTENTION"])],equity=1000,regime={"status":status})[0]
++        e=rec["regime_anchor_review"]
++        assert e["legacy_anchor"] is False and not e["depends_on_anchor"]
++        assert e["action_with_legacy_anchor"]==e["action_without_anchor"]
++        assert e["evidence_status"]=="NO_LEGACY_ANCHOR"
++
++
++def test_observation_retains_frozen_review_and_final_action_separately():
++    rec=pm.evaluate_rows([row(signals=["CONTRACT_RISK","MOMENTUM","VOLUME"])],equity=1000,regime={"status":"red"})[0]
++    rec["action"]="WATCH" # subsequent portfolio/execution constraint
++    obs=pm_brain.build_observation(rec,cycle_id="test",observed_at="2026-12-21T15:00:00+00:00")
++    assert obs["regime_anchor_review"]==rec["regime_anchor_review"]
++    assert obs["regime_anchor_review"]["action_with_legacy_anchor"]=="STARTER"
++    assert obs["action"]=="WATCH"
++    old=pm_brain.build_observation({"ticker":"SYNTH","action":"STARTER"},cycle_id="legacy",observed_at="2026-12-21T15:00:00+00:00")
++    assert old["regime_anchor_review"] is None
++
++def test_shadow_failure_does_not_change_legacy_allocation(monkeypatch):
++    from services import pm_regime_anchor_review
++    r=row(signals=["CONTRACT_RISK","MOMENTUM","VOLUME"])
++    baseline=pm.evaluate_rows([r],equity=1000,regime={"status":"red"})[0]
++    def fail(*a,**k):
++        raise ValueError("synthetic reporting fault")
++    monkeypatch.setattr(pm_regime_anchor_review,"review",fail)
++    result=pm.evaluate_rows([r],equity=1000,regime={"status":"red"})[0]
++    assert result["regime_anchor_review"] is None
++    assert {k:v for k,v in result.items() if k!="regime_anchor_review"}=={k:v for k,v in baseline.items() if k!="regime_anchor_review"}
++
++
++def test_research_episode_keeps_anchor_review_without_filling_legacy_unknown():
++    from services import strategy_evidence
++    rec=pm.evaluate_rows([row(signals=["CONTRACT_RISK","MOMENTUM","VOLUME"])],equity=1000,regime={"status":"red"})[0]
++    obs=pm_brain.build_observation(rec,cycle_id="test",observed_at="2026-12-21T15:00:00+00:00")
++    episodes,_=strategy_evidence.episodes([obs])
++    assert episodes and all(e["regime_anchor_review"]==rec["regime_anchor_review"] for e in episodes)
++    del obs["regime_anchor_review"]
++    episodes,_=strategy_evidence.episodes([obs])
++    assert episodes and all(e["regime_anchor_review"] is None for e in episodes)
