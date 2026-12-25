@@ -1,0 +1,143 @@
+--- a/frontend/src/components/KronosPage.jsx
++++ b/frontend/src/components/KronosPage.jsx
+@@ -624,7 +624,7 @@
+                   <XAxis dataKey="label" stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} minTickGap={22} />
+                   <YAxis stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} domain={["auto", "auto"]} tickFormatter={v => `$${Number(v).toFixed(0)}`} />
+                   <Tooltip contentStyle={tooltipStyle} formatter={(v, name) => [Array.isArray(v) ? v.map(x => `$${Number(x).toFixed(2)}`).join(" - ") : `$${Number(v).toFixed(2)}`, name]} />
+-                  <ReferenceLine x="NOW" stroke={accent} strokeDasharray="4 4" />
++                  {rows.some(row => row.label === "INPUT") && <ReferenceLine x="INPUT" stroke={accent} strokeDasharray="4 4" />}
+                   <Area type="monotone" dataKey="coneRange" name="cone" fill="url(#kronosConeFill)" stroke="transparent" connectNulls dot={false} />
+                   <Line type="monotone" dataKey="actual" name="actual" stroke={labelLight} strokeWidth={2.2} dot={false} connectNulls />
+                   <Line type="monotone" dataKey="base" name="kronos base" stroke={color} strokeWidth={3} dot={false} connectNulls />
+@@ -638,6 +638,9 @@
+           </div>
+           <div style={explainText}>
+             TradingView is the human chart. Kronos analyzes raw OHLCV candles underneath it, then keeps the portfolio forecast engine separate from candle prediction.
++            {rows.some(row=>row.label==="INPUT") && <div>
++              Forecast input (not an actual history point): {forecast?.inputAsOf || "time unavailable"} · {forecast?.inputSource || "source unavailable"} · target {forecast?.targetAt || "time unavailable"}.
++            </div>}
+           </div>
+         </div>
+         <div style={chartSelectorRail}>
+@@ -1232,7 +1235,7 @@
+     const base = numberish(market?.forecast_pct);
+     const low = numberish(market?.cone_low_pct);
+     const high = numberish(market?.cone_high_pct);
+-    return { basePct: base, lowPct: low, highPct: high, anchorPrice: market?.last_price, horizon: market?.target_at || "UNAVAILABLE", color: marketColor(market?.direction) || accent2 };
++    return { basePct: base, lowPct: low, highPct: high, anchorPrice: market?.last_price, inputAsOf: market?.input_asof, targetAt: market?.target_at, inputSource: market?.provider || market?.source, horizon: market?.target_at || "UNAVAILABLE", color: marketColor(market?.direction) || accent2 };
+   }
+   const tickerRows = forecasts.filter(f => f.ticker === choice.ticker);
+   const best = tickerRows.sort((a, b) => (b.edgeScore || 0) - (a.edgeScore || 0))[0] || {};
+@@ -1241,6 +1244,7 @@
+     lowPct: numberish(best.bearMove),
+     highPct: numberish(best.bullMove),
+     anchorPrice: best.anchor_price,
++    inputAsOf: best.input_asof, targetAt: best.target_at, inputSource: best.provider || null,
+     horizon: best.horizon || "POSITION WINDOW",
+     color: best.color || choice.color || accent,
+   };
+@@ -1265,7 +1269,7 @@
+   return payload;
+ }
+ 
+-function buildTerminalChartRows(payload, forecast) {
++export function buildTerminalChartRows(payload, forecast) {
+   const historical = normalizeRows(payload).map(normalizeCandle).filter(Boolean).sort((a, b) => a.timestamp.localeCompare(b.timestamp)).slice(-95);
+   if (!historical.length) return [];
+   const rows = historical.map(r => ({ label: r.label, actual: r.close, base: null, low: null, high: null, coneRange: null }));
+@@ -1273,21 +1277,22 @@
+   const base = numberish(forecast?.basePct);
+   const low = numberish(forecast?.lowPct);
+   const high = numberish(forecast?.highPct);
+-  if (anchorPrice == null || base == null || low == null || high == null) return rows;
++  if (anchorPrice == null || anchorPrice <= 0 || base == null || low == null || high == null || low > base || high < base || low <= -100) return rows;
+   const lo = anchorPrice * (1 + low / 100);
+   const hi = anchorPrice * (1 + high / 100);
+-  return [...rows, { label: "INPUT", actual: anchorPrice, base: anchorPrice, low: anchorPrice, high: anchorPrice, coneRange: [anchorPrice, anchorPrice] },
+-    { label: "TARGET", actual: null, base: anchorPrice * (1 + base / 100), low: lo, high: hi, coneRange: [lo, hi] }];
+-}
+-
+-
+-function normalizeCandle(row, i = 0) {
++  return [...rows, { label: "INPUT", actual: null, base: anchorPrice, low: anchorPrice, high: anchorPrice, coneRange: [anchorPrice, anchorPrice], inputAsOf: forecast?.inputAsOf || null, inputSource: forecast?.inputSource || null },
++    { label: "TARGET", actual: null, base: anchorPrice * (1 + base / 100), low: lo, high: hi, coneRange: [lo, hi], targetAt: forecast?.targetAt || null }];
++}
++
++
++function normalizeCandle(row) {
+   if (!row) return null;
+   const close = numberish(row.close ?? row.c ?? row.price ?? row.value ?? row.last);
+-  if (close == null || close <= 0 || !(row.date || row.timestamp || row.time || row.datetime || row.t)) return null;
++  const date = candleDate(row.date || row.timestamp || row.time || row.datetime || row.t);
++  if (close == null || close <= 0 || !date) return null;
+   return {
+-    label: shortDate(row.date || row.timestamp || row.time || row.datetime || row.t),
+-    timestamp: String(row.date || row.timestamp || row.time || row.datetime || row.t || ""),
++    label: date.label,
++    timestamp: date.sortKey,
+     close,
+     volume: numberish(row.volume ?? row.v),
+   };
+@@ -1395,11 +1400,19 @@
+   };
+ }
+ 
+-function shortDate(v) {
+-  if (typeof v === "number" && v < 1000) return `T-${v}`;
+-  const d = new Date(v);
+-  if (Number.isNaN(d.getTime())) return String(v || "").slice(0, 10);
+-  return d.toLocaleDateString("en-US", { month: "2-digit", day: "2-digit" });
++// Daily endpoints return a session label, not a UTC-midnight instant.
++function candleDate(value) {
++  if (typeof value !== "string") return null;
++  const day = value.match(/^(\d{4}-\d{2}-\d{2})(?:$|T)/)?.[1];
++  if (!day) return null;
++  const midnight = new Date(`${day}T00:00:00Z`);
++  if (!Number.isFinite(midnight.getTime()) || midnight.toISOString().slice(0,10) !== day) return null;
++  if (value === day) return { label: `${day.slice(5,7)}/${day.slice(8,10)}`, sortKey: day };
++  // Only timezone-bound instants have an unambiguous exchange-local date.
++  if (!/T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/.test(value)) return null;
++  const instant = new Date(value);
++  if (!Number.isFinite(instant.getTime())) return null;
++  return {label: instant.toLocaleDateString("en-US",{timeZone:"America/New_York",month:"2-digit",day:"2-digit"}),sortKey:instant.toISOString()};
+ }
+ 
+ function buildScenario(item) {
+--- a/frontend/src/components/ChartIdentity.test.jsx
++++ b/frontend/src/components/ChartIdentity.test.jsx
+@@ -2,7 +2,7 @@
+ import {createRoot} from "react-dom/client";
+ import TradingViewMiniChart from "./TradingViewMiniChart";
+ import { PositionProfileCard } from "./OptionsDeskPage";
+-import { chartReceipt, candleSuiteReceipt } from "./KronosPage";
++import { chartReceipt, candleSuiteReceipt, buildTerminalChartRows } from "./KronosPage";
+ jest.mock("./CrtShell",()=>({tokens:{},CrtShell:({children})=><main>{children}</main>,Card:({children})=><section>{children}</section>,Stat:()=>null}));
+ let root, el;
+ beforeEach(()=>{global.IS_REACT_ACT_ENVIRONMENT=true;el=document.createElement("div");document.body.append(el);root=createRoot(el)});
+@@ -46,3 +46,26 @@
+  expect(candleSuiteReceipt(mixed,"AAA")).toBeNull();
+  expect(candleSuiteReceipt({...suite,ok:false},"AAA")).toBeNull();
+ });
++
++test.each(["America/New_York","America/Los_Angeles"])("date-only session close retains its date in %s", zone=>{
++ const orig=Date.prototype.toLocaleDateString;
++ const spy=jest.spyOn(Date.prototype,"toLocaleDateString").mockImplementation(function(locale,opts){return orig.call(this,locale,{...opts,timeZone:zone})});
++ try {
++   const rows=buildTerminalChartRows({ok:true,ticker:"SPY",rows:[{date:"2026-12-24",close:100}]},null);
++   expect(rows[0]).toMatchObject({label:"12/24",actual:100});
++ } finally {spy.mockRestore()}
++});
++test("forecast input is separately sourced, never an actual historical print",()=>{
++ const rows=buildTerminalChartRows({rows:[{date:"2026-12-24",close:100}]},{anchorPrice:110,basePct:5,lowPct:-2,highPct:8,inputAsOf:"2026-12-24T18:00:00Z",targetAt:"2026-12-28T14:35:00Z"});
++ expect(rows.map(r=>r.actual)).toEqual([100,null,null]);
++ expect(rows[1]).toMatchObject({label:"INPUT",base:110,inputAsOf:"2026-12-24T18:00:00Z"});
++ expect(rows[2]).toMatchObject({label:"TARGET",targetAt:"2026-12-28T14:35:00Z"});
++});
++test("invalid session dates and ambiguous naive timestamps are not chart observations",()=>{
++ const rows=buildTerminalChartRows({rows:[{date:"2026-02-30",close:120},{timestamp:"2026-12-24T13:00:00",close:130},{date:"2026-12-24",close:100}]},null);
++ expect(rows.map(r=>r.actual)).toEqual([100]);
++});
++test("timestamped rows use exchange Eastern date, not desktop timezone",()=>{
++ const rows=buildTerminalChartRows({rows:[{timestamp:"2026-12-25T01:00:00Z",close:100}]},null);
++ expect(rows[0].label).toBe("12/24");
++});
