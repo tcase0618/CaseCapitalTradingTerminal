@@ -1,0 +1,186 @@
+--- a/frontend/src/desktopAxiosBridge.js
++++ b/frontend/src/desktopAxiosBridge.js
+@@ -12,15 +12,14 @@
+   return invokePromise;
+ }
+ 
+-function shouldBridge(url = "") {
++export function shouldBridge(config) {
+   try {
+-    const parsed = new URL(url, "http://127.0.0.1:8001");
++    const parsed = new URL(config.url || "", config.baseURL || "http://127.0.0.1:8001");
+     const isApiPath = parsed.pathname === "/api" || parsed.pathname.startsWith("/api/");
+-    const isLocalBackend = ["127.0.0.1", "localhost"].includes(parsed.hostname);
++    const isLocalBackend = ["127.0.0.1", "localhost"].includes(parsed.hostname)
++      && parsed.protocol === "http:" && parsed.port === "8001";
+     return isApiPath && isLocalBackend;
+-  } catch {
+-    return url.includes("/api/") || url.endsWith("/api");
+-  }
++  } catch { return false; }
+ }
+ 
+ function buildBackendPath(config) {
+@@ -44,6 +43,13 @@
+   return `${parsed.pathname}${query ? `?${query}` : ""}`;
+ }
+ 
++export function bridgeAuthorization(config) {
++  // Axios v1 uses AxiosHeaders; accept its plain-object form for compatibility.
++  const header = config.headers?.get?.("Authorization") ??
++    Object.entries(config.headers || {}).find(([key]) => key.toLowerCase() === "authorization")?.[1];
++  return typeof header === "string" && header.startsWith("Bearer ") && !/[\r\n]/.test(header) ? header : null;
++}
++
+ function normalizeBody(data) {
+   if (data == null) return null;
+   if (typeof data === "string") return data;
+@@ -51,7 +57,7 @@
+ }
+ 
+ axios.defaults.adapter = async config => {
+-  if (!isDesktop() || !shouldBridge(config.url || "")) {
++  if (!isDesktop() || !shouldBridge(config)) {
+     const adapter = typeof defaultAdapter === "function" ? defaultAdapter : axios.getAdapter(defaultAdapter);
+     return adapter(config);
+   }
+@@ -59,11 +65,13 @@
+   const method = (config.method || "get").toUpperCase();
+   const path = buildBackendPath(config);
+   const body = normalizeBody(config.data);
+-  const requestKey = `${method} ${path}`;
++  const authorization = bridgeAuthorization(config);
++  // Coalescing is scoped to the actual authenticated transport identity.
++  const requestKey = JSON.stringify([method, path, authorization]);
+ 
+   const run = async () => {
+     const invoke = await getInvoke();
+-    const response = await invoke("backend_request", { method, path, body });
++    const response = await invoke("backend_request", { method, path, body, authorization });
+ 
+     let data = response.body;
+     if (typeof data === "string" && data.length) {
+--- /dev/null
++++ b/frontend/src/desktopAxiosBridge.test.js
+@@ -0,0 +1,34 @@
++import axios from "axios";
++import {shouldBridge,bridgeAuthorization} from "./desktopAxiosBridge";
++const mockInvoke=jest.fn();
++jest.mock("@tauri-apps/api/core",()=>({invoke:(...args)=>mockInvoke(...args)}),{virtual:true});
++jest.mock("axios",()=>({defaults:{adapter:async()=>({data:{remote:true}}),validateStatus:s=>s===200},AxiosError:Error}));
++beforeEach(()=>{mockInvoke.mockReset();window.__TAURI_INTERNALS__={};});
++afterEach(()=>{delete window.__TAURI_INTERNALS__});
++test("only actual loopback API base may reach native bridge",()=>{
++ expect(shouldBridge({url:"/api/status",baseURL:"http://localhost:8001"})).toBe(true);
++ expect(shouldBridge({url:"/api/status",baseURL:"https://remote.example"})).toBe(false);
++ expect(shouldBridge({url:"http://localhost:9000/api/status"})).toBe(false);
++ expect(shouldBridge({url:"https://localhost:8001/api/status"})).toBe(false);
++});
++test("forward auth from AxiosHeaders while rejecting control characters",()=>{
++ expect(bridgeAuthorization({headers:{get:()=>"Bearer synthetic"}})).toBe("Bearer synthetic");
++ expect(bridgeAuthorization({headers:{authorization:"Bearer synthetic"}})).toBe("Bearer synthetic");
++ expect(bridgeAuthorization({headers:{Authorization:"Bearer x\r\ny"}})).toBeNull();
++});
++test("native adapter passes bearer for local operator but not remote and anonymous",async()=>{
++ mockInvoke.mockResolvedValue({status:200,body:'{"ok":true}'});
++ await axios.defaults.adapter({url:"http://127.0.0.1:8001/api/scan/latest",method:"get",headers:{Authorization:"Bearer operator-A"}});
++ expect(mockInvoke).toHaveBeenCalledWith("backend_request",{method:"GET",path:"/api/scan/latest",body:null,authorization:"Bearer operator-A"});
++ await axios.defaults.adapter({url:"http://127.0.0.1:8001/api/status",method:"get",headers:{}});
++ expect(mockInvoke.mock.calls[1][1].authorization).toBeNull();
++ const remote=await axios.defaults.adapter({url:"/api/status",baseURL:"https://remote.example",method:"get",headers:{Authorization:"Bearer remote"}});
++ expect(remote.data.remote).toBe(true);expect(mockInvoke).toHaveBeenCalledTimes(2);
++});
++test("concurrent reads never share across two operator tokens",async()=>{
++ let release;mockInvoke.mockImplementation(()=>new Promise(resolve=>{const prev=release;release=()=>{prev?.();resolve({status:200,body:"{}"});}}));
++ const a=axios.defaults.adapter({url:"/api/status",headers:{Authorization:"Bearer A"}});
++ const b=axios.defaults.adapter({url:"/api/status",headers:{Authorization:"Bearer B"}});
++ for(let i=0;i<30;i++)await Promise.resolve();
++ expect(mockInvoke).toHaveBeenCalledTimes(2);release();await Promise.all([a,b]);
++});
+--- a/frontend/src-tauri/src/lib.rs
++++ b/frontend/src-tauri/src/lib.rs
+@@ -107,7 +107,7 @@
+ }
+ 
+ #[tauri::command]
+-fn backend_request(method: String, path: String, body: Option<String>) -> Result<BackendHttpResponse, String> {
++fn backend_request(method: String, path: String, body: Option<String>, authorization: Option<String>) -> Result<BackendHttpResponse, String> {
+     let method = method.to_uppercase();
+     let mut path = path;
+     if !path.starts_with('/') {
+@@ -116,7 +116,7 @@
+     if !path.starts_with("/api/") && path != "/api" {
+         return Err(format!("Refusing non-api backend path: {path}"));
+     }
+-    backend_http_request(&method, &path, body.as_deref()).map_err(|error| error.to_string())
++    backend_http_request(&method, &path, body.as_deref(), authorization.as_deref()).map_err(|error| error.to_string())
+ }
+ 
+ fn take_backend_child(backend: &BackendProcess) -> Option<Child> {
+@@ -271,18 +271,33 @@
+     response.starts_with("HTTP/1.1 200") && response.contains("\"online\":true")
+ }
+ 
+-fn backend_http_request(method: &str, path: &str, body: Option<&str>) -> std::io::Result<BackendHttpResponse> {
++fn format_backend_http_request(method: &str, path: &str, body: Option<&str>, authorization: Option<&str>) -> std::io::Result<String> {
++    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid local API request");
++    if !matches!(method, "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS")
++        || !(path == "/api" || path.starts_with("/api/"))
++        || path.chars().any(|c| c.is_control() || c.is_whitespace()) {
++        return Err(invalid());
++    }
++    let auth_header = match authorization {
++        Some(value) if value.starts_with("Bearer ") && value.len() > 7
++            && !value.chars().any(|c| c.is_control()) =>
++            format!("Authorization: {value}\r\n"),
++        Some(_) => return Err(invalid()),
++        None => String::new(),
++    };
++    let body = body.unwrap_or("");
++    Ok(format!(
++        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:8001\r\nConnection: close\r\nAccept: application/json\r\nContent-Type: application/json\r\n{auth_header}Content-Length: {}\r\n\r\n{}",
++        body.as_bytes().len(), body
++    ))
++}
++
++fn backend_http_request(method: &str, path: &str, body: Option<&str>, authorization: Option<&str>) -> std::io::Result<BackendHttpResponse> {
++    let request = format_backend_http_request(method, path, body, authorization)?;
+     let address = SocketAddr::from(([127, 0, 0, 1], 8001));
+     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))?;
+     stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+-
+-    let body = body.unwrap_or("");
+-    let request = format!(
+-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:8001\r\nConnection: close\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+-        body.as_bytes().len(),
+-        body
+-    );
+     stream.write_all(request.as_bytes())?;
+ 
+     let mut raw = Vec::new();
+@@ -390,3 +405,24 @@
+         let _ = writeln!(file, "{:?} {}", std::time::SystemTime::now(), message);
+     }
+ }
++
++#[cfg(test)]
++mod backend_bridge_request_tests {
++    use super::format_backend_http_request;
++
++    #[test]
++    fn preserves_operator_authorization_and_anonymous_reads() {
++        let request = format_backend_http_request("GET", "/api/scan/latest", None, Some("Bearer synthetic-token")).unwrap();
++        assert!(request.contains("Authorization: Bearer synthetic-token\r\n"));
++        let anonymous = format_backend_http_request("GET", "/api/status", None, None).unwrap();
++        assert!(!anonymous.contains("Authorization:"));
++    }
++
++    #[test]
++    fn rejects_request_line_and_header_injection() {
++        assert!(format_backend_http_request("GET", "/api/status", None, Some("Bearer token\r\nX-Fake: 1")).is_err());
++        assert!(format_backend_http_request("GET", "/api/status\r\nX-Fake: 1", None, None).is_err());
++        assert!(format_backend_http_request("GET\r\n", "/api/status", None, None).is_err());
++        assert!(format_backend_http_request("GET", "/other", None, None).is_err());
++    }
++}
