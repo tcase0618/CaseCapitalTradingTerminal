@@ -1,0 +1,290 @@
+--- a/frontend/src/components/KronosPage.jsx
++++ b/frontend/src/components/KronosPage.jsx
+@@ -59,7 +59,7 @@
+   const [disagreements, setDisagreements] = useState(null);
+   const [tab, setTab] = useState("FORECAST");
+   const [selectedKey, setSelectedKey] = useState(null);
+-  const [selectedContext, setSelectedContext] = useState(null);
++  const [contextReceipt, setSelectedContext] = useState(null);
+   const [chartKey, setChartKey] = useState("SPY");
+   const [chartCandles, setChartCandles] = useState(null);
+   const [candleSuite, setCandleSuite] = useState(null);
+@@ -176,7 +176,9 @@
+     return () => { cancelled = true; controller.abort(); };
+   }, [selected?.ticker, lastSync, tab, visibleVersion]);
+ 
+-  const stats = useMemo(() => summarizeForecasts(activeForecasts, lseHealth, selectedContext), [activeForecasts, lseHealth, selectedContext]);
++  // Bind data during render, before the effect clears the previous selection.
++  const selectedContext = contextReceipt?.ticker === selected?.ticker ? contextReceipt : null;
++  const stats = useMemo(() => summarizeForecasts(activeForecasts, lseHealth), [activeForecasts, lseHealth]);
+   const scenario = selectedFull ? buildScenario(selectedFull) : [];
+   const radarRows = buildRadar(activeForecasts);
+   const tripwires = activeForecasts.filter(f => f.tripwires.length > 0);
+@@ -333,7 +335,8 @@
+           setDraft={setSandboxDraft}
+           run={() => runSandbox(sandboxDraft)}
+           loading={sandboxLoading}
+-          data={sandbox}
++          data={sandbox?.ticker === sandboxSymbol ? sandbox : null}
++          symbol={sandboxSymbol}
+         />
+       )}
+ 
+@@ -658,10 +661,11 @@
+   );
+ }
+ 
+-function SandboxView({ draft, setDraft, run, loading, data }) {
+-  const candles = normalizeRows(data?.candles).map(normalizeCandle).filter(Boolean).sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+-  const flow = normalizeRows(data?.flow);
+-  const stats = sandboxStats(candles, flow);
++function SandboxView({ draft, setDraft, run, loading, data, symbol }) {
++  const candles = contextCandles(data?.candles, symbol) ?? [];
++  const flow = contextFlow(data?.flow, symbol);
++  const profile = contextProfile(data?.profile, symbol);
++  const stats = sandboxStats(candles);
+   const macroTone = inferMacroTone(data?.macro);
+   return (
+     <div style={{ display: "grid", gap: 22 }}>
+@@ -685,7 +689,7 @@
+       </Card>
+ 
+       <div style={sandboxGrid}>
+-        <Card title={`SANDBOX CHART / ${data?.ticker || "SPY"}`} accentColor={accent2}>
++        <Card title={`SANDBOX CHART / ${symbol}`} accentColor={accent2}>
+           <div style={chartBox(360)}>
+             {candles.length ? (
+               <ResponsiveContainer width="100%" height="100%">
+@@ -710,16 +714,16 @@
+         <Card title="SANDBOX READOUT" accentColor={accent}>
+           <div style={miniGrid}>
+             <Mini label="LAST CLOSE" value={stats.last == null ? "-" : `$${stats.last.toFixed(2)}`} color={labelLight} />
+-            <Mini label="20D MOVE" value={fmtPct(stats.move20)} color={pctColor(stats.move20)} />
+-            <Mini label="90D RANGE" value={stats.range == null ? "-" : `${stats.range.toFixed(1)}%`} color={accent2} />
+-            <Mini label="FLOW ROWS" value={flow.length} color={flow.length ? "#fbbf24" : muted} />
++            <Mini label="20-BAR MOVE" value={fmtPct(stats.move20)} color={pctColor(stats.move20)} />
++            <Mini label="UP TO 90-BAR CLOSE RANGE" value={stats.range == null ? "-" : `${stats.range.toFixed(1)}%`} color={accent2} />
++            <Mini label="FLOW ROWS" value={flow == null ? "UNKNOWN" : flow.length} color={flow?.length ? "#fbbf24" : muted} />
+             <Mini label="MACRO" value={macroTone.label} color={macroTone.color} />
+             <Mini label="SYNC" value={fmtTime(data?.syncedAt)} color={accent} />
+           </div>
+           <div style={commandRows}>
+-            <PlanRow k="Profile" v={data?.profile?.error ? "LSE profile degraded" : "LSE profile linked"} color={data?.profile?.error ? "#fbbf24" : "#4ade80"} />
+-            <PlanRow k="Tape Source" v="London Strategic Edge candles" color={accent2} />
+-            <PlanRow k="Options Source" v={flow.length ? "LSE options flow linked" : "No LSE flow rows returned"} color={flow.length ? "#fbbf24" : muted} />
++            <PlanRow k="Profile" v={profile} color={profile === "LSE profile linked" ? accent2 : muted} />
++            <PlanRow k="Tape Source" v={candles.length ? `LSE · ${candles.length} observed close${candles.length === 1 ? "" : "s"} · coverage unverified` : "Candle receipt unavailable or empty"} color={muted} />
++            <PlanRow k="Options Source" v={flow == null ? "Flow unavailable" : flow.length ? "LSE flow receipt · coverage unverified" : "Confirmed empty flow receipt"} color={flow?.length ? "#fbbf24" : muted} />
+             <PlanRow k="Sandbox Use" v="Idea testing and forecast comparison only" color="#a78bfa" />
+           </div>
+         </Card>
+@@ -875,7 +879,7 @@
+ }
+ 
+ function CommandCard({ item, context }) {
+-  const candles = normalizeRows(context?.candles).slice().sort((a, b) => String(a.timestamp || a.date || "").localeCompare(String(b.timestamp || b.date || ""))).slice(-40);
++  const candles = (contextCandles(context?.candles, item.ticker) ?? []).slice(-40);
+   const spark = candles.length ? candles.map((r, i) => ({
+     i,
+     close: numberish(r.close ?? r.c ?? r.price ?? r.value),
+@@ -887,7 +891,7 @@
+         <Mini label="PM ROUTE" value={item.pmAction} color={routeColor(item.pmAction)} />
+         <Mini label="CAPITAL" value={fmtMoney(item.marketValue)} color={labelLight} />
+         <Mini label="UNREALIZED" value={fmtPct(item.unrealizedPct)} color={pctColor(item.unrealizedPct)} />
+-        <Mini label="RISK STATE" value={item.tripwires.length ? "WATCH" : "CLEAR"} color={item.tripwires.length ? "#fbbf24" : "#4ade80"} />
++        <Mini label="RECORDED FLAGS" value={item.tripwires.length ? "WATCH" : "NONE SHOWN"} color={item.tripwires.length ? "#fbbf24" : muted} />
+       </div>
+       <div style={chartBox(220)}>
+         <ResponsiveContainer width="100%" height="100%">
+@@ -910,7 +914,7 @@
+         <PlanRow k="Kronos Read" v={item.bias} color={item.color} />
+         <PlanRow k="PM Agreement" v={item.aligned ? "ALIGNED" : "CONFLICT / WATCH"} color={item.aligned ? "#4ade80" : "#fbbf24"} />
+         <PlanRow k="Known Catalysts" v={item.catalysts.length ? item.catalysts.join(", ") : "No mapped catalyst"} />
+-        <PlanRow k="Data Context" v={context?.loading ? "Loading LSE context" : context?.profile?.error ? "LSE profile degraded" : context?.profile?.ok ? "LSE profile linked" : "LSE profile unavailable"} color={context?.profile?.error ? "#fbbf24" : accent2} />
++        <PlanRow k="Data Context" v={context?.loading ? "Loading LSE context" : contextProfile(context?.profile, item.ticker)} color={muted} />
+       </div>
+       <ForecastStack item={item} />
+     </div>
+@@ -1089,7 +1093,7 @@
+ 
+ function TripwireDeck({ rows }) {
+   if (!rows.length) {
+-    return <div style={{ color: "#4ade80", padding: 22, fontSize: 13, letterSpacing: "0.08em" }}>NO ACTIVE TRIPWIRES DETECTED.</div>;
++    return <div style={{ color: muted, padding: 22, fontSize: 13, letterSpacing: "0.08em" }}>NO RECORDED TRIPWIRES SHOWN. RISK CLEARANCE NOT VERIFIED.</div>;
+   }
+   return (
+     <div style={{ overflowX: "auto" }}>
+@@ -1114,13 +1118,14 @@
+ }
+ 
+ function OptionsFlow({ context }) {
+-  const rows = normalizeRows(context?.flow).slice(0, 8);
++  const rows = contextFlow(context?.flow, context?.ticker);
+   if (context?.loading) return <div style={{ color: muted, padding: 20 }}>Loading selected ticker options flow...</div>;
+-  if (!rows.length) return <div style={{ color: muted, padding: 20 }}>No selected-ticker options flow available from the current data source.</div>;
++  if (rows == null) return <div style={{ color: muted, padding: 20 }}>Selected-ticker options flow unavailable.</div>;
++  if (!rows.length) return <div style={{ color: muted, padding: 20 }}>Confirmed empty selected-ticker options flow receipt.</div>;
+   return (
+     <div style={{ display: "grid", gap: 8 }}>
+-      {rows.map((r, i) => {
+-        const premium = numberish(r.premium || r.total_premium || r.notional || r.value);
++      {rows.slice(0, 8).map((r, i) => {
++        const premium = numberish(r.premium ?? r.total_premium ?? r.notional ?? r.value);
+         const side = String(r.side || r.sentiment || r.option_type || r.type || "FLOW").toUpperCase();
+         const color = side.includes("CALL") || side.includes("BULL") ? "#4ade80" : side.includes("PUT") || side.includes("BEAR") ? "#f87171" : accent;
+         return (
+@@ -1312,7 +1317,7 @@
+   };
+ }
+ 
+-function sandboxStats(candles, flow) {
++function sandboxStats(candles) {
+   const last = candles.slice(-1)[0]?.close ?? null;
+   const prev20 = candles.length > 20 ? candles[candles.length - 21]?.close : null;
+   const closes = candles.map(c => c.close).filter(v => v != null).slice(-90);
+@@ -1321,8 +1326,7 @@
+   return {
+     last,
+     move20: last != null && prev20 ? ((last - prev20) / prev20) * 100 : null,
+-    range: last != null && high != null && low != null ? ((high - low) / last) * 100 : null,
+-    flowRows: flow.length,
++    range: closes.length >= 2 && last != null && high != null && low != null ? ((high - low) / last) * 100 : null,
+   };
+ }
+ 
+@@ -1445,7 +1449,10 @@
+ }
+ 
+ function inferMacroTone(macro) {
+-  const rows = normalizeRows(macro);
++  if (!isRecord(macro) || macro.ok !== true || macro.error || macro.degraded || (isRecord(macro.errors) && Object.keys(macro.errors).length) ||
++      !Array.isArray(macro.economic_calendar) || !Array.isArray(macro.bond_yields) ||
++      [...macro.economic_calendar, ...macro.bond_yields].some(row => !isRecord(row))) return { label: "UNKNOWN", detail: "macro receipt unavailable or partial", color: muted };
++  const rows = [...macro.economic_calendar, ...macro.bond_yields];
+   const text = JSON.stringify(rows.slice(0, 20)).toLowerCase();
+   if (text.includes("risk") || text.includes("inflation") || text.includes("yield")) return { label: "WATCH", detail: "macro flags", color: "#fbbf24" };
+   if (rows.length) return { label: "ONLINE", detail: `${rows.length} rows`, color: accent2 };
+@@ -1455,6 +1462,51 @@
+ 
+ function auditItem(label, value, color) {
+   return { label, value, color };
++}
++
++// LSE wrappers bind the request scope, not feed completeness or freshness.
++const matchingIdentity = (value, ticker) => typeof value === "string" && Boolean(ticker) && normalizeTicker(value) === ticker;
++const matchingAliases = (row, ticker, aliases) => aliases.every(key => row[key] == null || matchingIdentity(row[key], ticker));
++function contextCandles(payload, ticker) {
++  if (!chartReceipt(payload, ticker) || payload.timeframe !== "1d") return null;
++  const rows = payload.rows.map(normalizeCandle);
++  if (rows.some(row => !row)) return null;
++  // One daily observation per exchange session. Ambiguous duplicates must
++  // not inflate the lookback or produce a false return.
++  const dates = rows.map(row => {
++    if (row.timestamp.length === 10) return row.timestamp;
++    const parts = new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date(row.timestamp));
++    return ["year","month","day"].map(type => parts.find(part => part.type === type).value).join("-");
++  });
++  if (new Set(dates).size !== rows.length) return null;
++  return rows.sort((a,b) => a.timestamp.localeCompare(b.timestamp));
++}
++function contextFlow(payload, ticker) {
++  if (!isRecord(payload) || payload.ok !== true || payload.error || payload.degraded ||
++      !matchingIdentity(payload.underlying,ticker) || !Array.isArray(payload.rows)) return null;
++  const valid = row => {
++    if (!isRecord(row) || !matchingAliases(row,ticker,["underlying","underlying_symbol","underlying_ticker"])) return false;
++    return ["symbol","ticker","contract"].every(key => {
++      if (row[key] == null) return true;
++      if (typeof row[key] !== "string") return false;
++      const compact = row[key].toUpperCase().replace(/^O:/,"").replace(/\s+/g,"");
++      const root = compact.match(/^([A-Z0-9.]{1,6})\d{6}[CP]\d{8}$/)?.[1];
++      return root ? root === ticker : key === "contract" || matchingIdentity(row[key],ticker);
++    });
++  };
++  return payload.rows.every(valid) ? payload.rows : null;
++}
++function contextProfile(payload, ticker) {
++  if (!isRecord(payload) || !matchingIdentity(payload.symbol,ticker) || payload.error ||
++      !matchingAliases(payload,ticker,["symbol","ticker"]) || !isRecord(payload.errors)) return "LSE profile unavailable";
++  const buckets = ["company_profiles","fundamentals","financial_reports"];
++  const valid = buckets.filter(key => !payload.errors[key] && Array.isArray(payload[key]) &&
++    payload[key].every(row => isRecord(row) && matchingAliases(row,ticker,["symbol","ticker"]) &&
++      [row.symbol,row.ticker].some(value => matchingIdentity(value,ticker))));
++  const populated = valid.filter(key => payload[key].length > 0);
++  if (!populated.length) return payload.ok === true && !payload.degraded && valid.length === buckets.length ? "LSE profile receipt empty" : "LSE profile unavailable";
++  return payload.ok === true && !payload.degraded && valid.length === buckets.length && !Object.keys(payload.errors).length
++    ? "LSE profile linked" : "LSE profile partial / unverified";
+ }
+ 
+ function normalizeRows(payload) {
+--- a/frontend/src/components/ResearchTabsDisplayAudit.test.jsx
++++ b/frontend/src/components/ResearchTabsDisplayAudit.test.jsx
+@@ -197,3 +197,69 @@
+  expect(container.querySelector('[data-testid="qc-gate-decision"]').style.color).toBe("rgb(239, 68, 68)");
+  expect(container.querySelector('[data-testid="qc-metric-BLOCKERS"]').textContent).toContain("BLOCKERS1");
+ });
++
++test("Kronos Sandbox rejects wrong ticker and soft-error evidence instead of green linked or zero flow", async () => {
++  fixtures["/data/lse/ticker/SPY"] = {ok:true,symbol:"OTHER",company_profiles:[{symbol:"OTHER"}],fundamentals:[],financial_reports:[],errors:{}};
++  fixtures["/data/lse/candles/SPY?timeframe=1d&limit=120&order=desc"] = {ok:false,symbol:"SPY",rows:[{date:"2026-10-07",close:123.45}]};
++  fixtures["/data/lse/options_flow?underlying=SPY&limit=80&max_dte=120"] = {ok:true,underlying:"OTHER",rows:[{underlying:"OTHER",contract:"OTHER261218C00100000"}]};
++  fixtures["/data/lse/macro?limit=80"] = {ok:false,economic_calendar:[{title:"inflation risk"}],bond_yields:[],errors:{economic_calendar:"unavailable",bond_yields:"unavailable"}};
++  await render(KronosPage); await click("SANDBOX");
++  expect(container.textContent).not.toContain("LSE profile linked");
++  expect(container.textContent).not.toContain("$123.45");
++  expect(container.textContent).toContain("Flow unavailable");
++  expect(container.textContent).not.toContain("MACROWATCH");
++});
++
++test("Kronos Sandbox distinguishes verified empty flow from malformed or foreign rows", async () => {
++  fixtures["/data/lse/ticker/SPY"] = {ok:true,symbol:"SPY",company_profiles:[{symbol:"SPY"}],fundamentals:[],financial_reports:[],errors:{}};
++  fixtures["/data/lse/candles/SPY?timeframe=1d&limit=120&order=desc"] = {ok:true,symbol:"SPY",timeframe:"1d",rows:[{date:"2026-10-07",close:123.45}]};
++  fixtures["/data/lse/options_flow?underlying=SPY&limit=80&max_dte=120"] = {ok:true,underlying:"SPY",rows:[]};
++  await render(KronosPage); await click("SANDBOX");
++  expect(container.textContent).toContain("LSE profile linked");
++  expect(container.textContent).toContain("$123.45");
++  expect(container.textContent).toContain("Confirmed empty flow receipt");
++  expect(container.textContent).toContain("1 observed close");
++  fixtures["/data/lse/options_flow?underlying=SPY&limit=80&max_dte=120"] = {ok:true,underlying:"SPY",rows:[{underlying:"SPY",symbol:"OTHER261218C00010000"}]};
++  await click("RUN LSE MODEL");
++  expect(container.textContent).toContain("Flow unavailable");
++  expect(container.textContent).not.toContain("Confirmed empty flow receipt");
++});
++
++test("Kronos forecast selection rejects foreign flow despite matching outer receipt", async () => {
++  fixtures["/kronos/forecast"] = {forecasts:[{ticker:"AAA",instrument:"EQUITY",forecast_bias:"BULLISH",tripwires:[],catalysts:[]}],generated_at:"2026-10-08T14:00:00Z"};
++  fixtures["/data/lse/options_flow?underlying=AAA&limit=40&max_dte=90"]={ok:true,underlying:"AAA",rows:[{underlying:"BBB",contract:"BBB261218C00010000",premium:1234}]};
++  await render(KronosPage);
++  expect(container.textContent).not.toContain("BBB261218C00010000");
++  expect(container.textContent).toContain("Selected-ticker options flow unavailable");
++});
++
++test("Kronos Sandbox shows partial profile and refuses duplicated daily bars", async () => {
++  fixtures["/data/lse/ticker/SPY"] = {ok:false,degraded:true,symbol:"SPY",company_profiles:[{symbol:"SPY"}],fundamentals:[],financial_reports:[],errors:{fundamentals:"offline"}};
++  fixtures["/data/lse/candles/SPY?timeframe=1d&limit=120&order=desc"] = {ok:true,symbol:"SPY",timeframe:"1d",rows:[{date:"2026-10-07",close:123.45},{timestamp:"2026-10-07T20:00:00Z",close:123.45}]};
++  await render(KronosPage); await click("SANDBOX");
++  expect(container.textContent).toContain("LSE profile partial / unverified");
++  expect(container.textContent).not.toContain("$123.45");
++});
++
++test("Kronos Sandbox pending symbol follows submitted ticker, old response cannot replace it", async () => {
++  const pending=[];
++  axios.get.mockImplementation((url,opts)=>url.includes("/data/lse/ticker/") ? new Promise(resolve=>pending.push({url,opts,resolve})) : respond(url));
++  await render(KronosPage); await click("SANDBOX");
++  expect(pending).toHaveLength(1);
++  const input=container.querySelector('input[placeholder="SPY"]');
++  await act(async()=>{
++    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(input,"AAA");
++    input.dispatchEvent(new Event("input",{bubbles:true}));
++    input.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}));
++    await flush();
++  });
++  // Input and submit are separate user interactions in React.
++  if (pending.length === 1) await act(async()=>{input.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}));await flush()});
++  expect(pending.length).toBeGreaterThanOrEqual(2);
++  expect(pending.at(-1).url).toContain("/AAA");
++  expect(pending[0].opts.signal.aborted).toBe(true);
++  expect(container.textContent).toContain("SANDBOX CHART / AAA");
++  await act(async()=>{pending[0].resolve({data:{ok:true,symbol:"SPY",company_profiles:[{symbol:"SPY"}],fundamentals:[],financial_reports:[],errors:{}}});await flush()});
++  expect(container.textContent).toContain("SANDBOX CHART / AAA");
++  expect(container.textContent).not.toContain("LSE profile linked");
++});
