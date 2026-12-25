@@ -1,0 +1,245 @@
+--- a/backend/services/equity_sizing.py
++++ b/backend/services/equity_sizing.py
+@@ -38,3 +38,17 @@
+             "removed_caps": ["position", "single_name_stop_risk", "sector", "gross_deployment"] if policy == FIXED else [],
+             "cash_buying_power_check": True, "entry_count_cap": None,
+             "exit_and_ratchet_rules_changed": False}
++
++
++def approved_amount(row, *, original=False):
++    """An action label is not spending authority; never coerce a missing or
++    malformed amount into a ticket. Explicit prior zero never falls back."""
++    key = "pre_execution_allocation_usd" if original and "pre_execution_allocation_usd" in row else "allocation_usd"
++    value = row.get(key)
++    if isinstance(value, bool):
++        return 0.0
++    try:
++        amount = float(value)
++    except (ValueError, TypeError, OverflowError):
++        return 0.0
++    return amount if math.isfinite(amount) and amount > 0 else 0.0
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -1185,10 +1185,15 @@
+         # to distinguish a genuinely weak WATCH from a funded candidate that
+         # was temporarily demoted only because the current book has no cash.
+         row.setdefault("pre_execution_action", row.get("action"))
+-        row.setdefault("pre_execution_allocation_usd", row.get("allocation_usd"))
++        row.setdefault("pre_execution_allocation_usd", equity_sizing.approved_amount(row))
++        funded = equity_sizing.approved_amount(row) > 0 and equity_sizing.approved_amount(row, original=True) > 0
+         ticker = str(row.get("ticker") or "").upper()
+         reason = None
+-        if ticker in held:
++        if not funded:
++            reason = "PM allocation missing, invalid or zero; fresh funded approval required"
++            blocked["invalid_pm_allocation"] = blocked.get("invalid_pm_allocation", 0) + 1
++            row["pre_execution_allocation_usd"] = 0.0
++        elif ticker in held:
+             reason = "already held in Public equity book"
+             blocked["existing_position"] += 1
+         elif cash < 0:
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -111,10 +111,10 @@
+ 
+ 
+ def _allocation(row: dict[str, Any]) -> float:
+-    value = _num(row.get("allocation_usd"))
+-    if not math.isfinite(value) or value <= 0:
++    from . import equity_sizing
++    value = equity_sizing.approved_amount(row)
++    if not value or not equity_sizing.approved_amount(row, original=True):
+         return 0.0
+-    from . import equity_sizing
+     if equity_sizing.live_policy() == equity_sizing.FIXED:
+         return equity_sizing.ORDER_USD
+     if row.get("sizing_policy") == equity_sizing.PROFILE:
+--- a/backend/services/pm_rebalance.py
++++ b/backend/services/pm_rebalance.py
+@@ -11,7 +11,7 @@
+ from datetime import datetime, timezone
+ from typing import Any
+ 
+-from . import execution_safety, portfolio_manager, public_api, public_execution, safety
++from . import equity_sizing, execution_safety, portfolio_manager, public_api, public_execution, safety
+ from .db import get_db, stamped
+ 
+ BROKER_BASE = "public"
+@@ -68,6 +68,17 @@
+     return str(row.get("pre_execution_action") or row.get("action") or "").upper()
+ 
+ 
++def _candidate_amount(row: dict[str, Any]) -> float:
++    original = equity_sizing.approved_amount(row, original=True)
++    # Only a previously funded WATCH can use the frozen pre-cash amount.
++    # An actionable row must still carry a positive current approval.
++    if str(row.get("action") or "").upper() in {"ACCUMULATE", "STARTER"}:
++        return original if equity_sizing.approved_amount(row) > 0 else 0.0
++    if str(row.get("action") or "").upper() == "WATCH":
++        return original if "pre_execution_allocation_usd" in row else 0.0
++    return 0.0
++
++
+ def _candidate_score(row: dict[str, Any]) -> float:
+     """Comparable PM edge for incumbent-versus-replacement decisions."""
+     return round(
+@@ -85,6 +96,7 @@
+         ticker
+         and ticker not in held
+         and _candidate_action(row) in {"ACCUMULATE", "STARTER"}
++        and _candidate_amount(row) > 0
+         and route != "OPTION"
+         and not bool(row.get("target_is_proxy"))
+         and str(row.get("target_source") or "") != "thesis_lane_proxy_pending_validation"
+@@ -256,8 +268,16 @@
+             continue
+         # Restore the original PM approval. Cash constraints are intentionally
+         # re-evaluated by execute_pm_equity using the broker's current book.
++        approved = _candidate_amount(candidate)
++        if approved <= 0 or _candidate_action(candidate) not in {"STARTER", "ACCUMULATE"}:
++            reason = "replacement_missing_valid_pm_allocation"
++            await db.pm_rebalance_intents.update_one({"intent_id": intent.get("intent_id")}, {"$set": {
++                "status": "BUY_BLOCKED_INVALID_APPROVAL", "terminal_reason": reason,
++                "last_checked_at": datetime.now(timezone.utc).isoformat()}})
++            result["errors"].append({"intent_id": intent.get("intent_id"), "reason": reason})
++            continue
+         candidate["action"] = _candidate_action(candidate)
+-        candidate["allocation_usd"] = max(6.0, _num(candidate.get("pre_execution_allocation_usd") or candidate.get("allocation_usd"), 6.0))
++        candidate["allocation_usd"] = max(6.0, approved)
+         buy = await public_execution.execute_pm_equity([candidate], cycle_id=f"rebalance:{intent.get('intent_id')}")
+         submitted = (buy.get("executed") or [])
+         if submitted:
+--- a/backend/services/pm_portfolio.py
++++ b/backend/services/pm_portfolio.py
+@@ -10,7 +10,7 @@
+ from datetime import datetime, timezone
+ from typing import Any
+ 
+-from . import portfolio_manager, public_execution
++from . import equity_sizing, portfolio_manager, public_execution
+ from .db import get_db, stamped
+ 
+ BROKER_BASE = "public"
+@@ -69,6 +69,8 @@
+         return False, "options_route_not_an_equity_replacement"
+     if row.get("equity_execution_blocker"):
+         return False, "equity_execution_blocked"
++    if not equity_sizing.approved_amount(row, original=True) or not equity_sizing.approved_amount(row):
++        return False, "missing_valid_pm_allocation"
+     if bool(row.get("target_is_proxy")):
+         return False, "target_is_proxy"
+     if public_execution._stop_price(row) <= 0:
+@@ -88,7 +90,7 @@
+             "candidate_edge": candidate_edge(row),
+             "pm_action": _action(row),
+             "pm_score": _num(row.get("pm_score")),
+-            "allocation_usd": _num(row.get("pre_execution_allocation_usd") or row.get("allocation_usd")),
++            "allocation_usd": equity_sizing.approved_amount(row, original=True),
+             "strategy_lanes": list(row.get("strategy_lanes") or []),
+             "executable": eligible,
+             "exclusion_reason": reason,
+--- a/backend/tests/test_pm_portfolio.py
++++ b/backend/tests/test_pm_portfolio.py
+@@ -11,6 +11,7 @@
+         "strategy_confidence": 0.8,
+         "risk_reward": 3.0,
+         "action": action,
++        "allocation_usd": 6.0,
+         "route": "EQUITY",
+         "stop": 9.0,
+         "target": 15.0,
+--- /dev/null
++++ b/backend/tests/test_pm_funding_authority.py
+@@ -0,0 +1,92 @@
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++
++from services import equity_sizing, pm_rebalance, pm_portfolio, portfolio_manager as pm
++from services import public_execution as ex, trading_halts as th
++from test_public_halt_receipt import mock_dispatch
++from test_equity_sizing_policy import strong
++
++BOOK = {"broker": "public", "equity": 100, "cash_buying_power": 100, "positions": []}
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("amount", [0,-1,None,"bad",float("nan"),float("inf"),True])
++async def test_book_and_dispatch_do_not_fund_invalid_allocation(monkeypatch,amount):
++    client,rows,claim,stored=mock_dispatch(monkeypatch)
++    monkeypatch.setattr(th,"fetch_halts",AsyncMock(return_value={"ok":True,"halts":[]}))
++    rows[0]["allocation_usd"]=amount
++    pm._apply_equity_book_constraints(rows, BOOK)
++    result=await ex.execute_pm_equity(rows,cycle_id="funding-review")
++    assert {p["symbol"] for p in client.submitted}=={"DEF"}
++    assert rows[0]["action"]=="WATCH" and rows[0]["allocation_usd"]==0
++    assert not pm_rebalance._eligible_candidate(rows[0],set())
++    assert claim.await_count==stored.await_count==1
++    assert len(result["executed"])==1
++
++@pytest.mark.asyncio
++async def test_zero_profile_sizing_does_not_become_fixed_buy(monkeypatch):
++    client,_,claim,stored=mock_dispatch(monkeypatch)
++    monkeypatch.setattr(th,"fetch_halts",AsyncMock(return_value={"ok":True,"halts":[]}))
++    rows=pm.evaluate_rows([strong("ABC")],equity=100,regime={"status":"green"},
++        profile_override={"max_position_pct":0},sizing_policy=equity_sizing.PROFILE)
++    assert rows[0]["allocation_usd"]==0
++    pm._apply_equity_book_constraints(rows,BOOK)
++    await ex.execute_pm_equity(rows,cycle_id="funding-profile")
++    assert not client.submitted and claim.await_count==stored.await_count==0
++
++@pytest.mark.parametrize("value",[0,None,-1,"bad",float("nan"),float("inf"),True])
++def test_bad_original_funding_cannot_rank_or_rotate(value):
++    row={"ticker":"ABC","action":"STARTER","pre_execution_action":"STARTER",
++        "pre_execution_allocation_usd":value,"allocation_usd":6,"stop":9,"price":10,"pm_score":95}
++    assert not pm_rebalance._eligible_candidate(row,set())
++    assert not pm_portfolio.build_opportunity_queue([row],set())[0]["executable"]
++
++@pytest.mark.parametrize("value",[0,None,-1,"bad",float("nan"),float("inf"),True])
++@pytest.mark.asyncio
++async def test_invalid_persisted_replacement_never_reaches_dispatch(monkeypatch,value):
++    intent={"intent_id":"i","status":"SELL_FILLED","candidate":{"ticker":"ABC",
++        "action":"WATCH","pre_execution_action":"STARTER","pre_execution_allocation_usd":value,"allocation_usd":0}}
++    class Intents:
++        def find(self,*a,**k): return SimpleNamespace(to_list=AsyncMock(return_value=[intent]))
++        async def update_one(self,q,update): intent.update(update["$set"])
++    monkeypatch.setattr(pm_rebalance,"get_db",lambda:SimpleNamespace(pm_rebalance_intents=Intents()))
++    execute=AsyncMock(return_value={"executed":[{"order_id":"would-buy"}]})
++    monkeypatch.setattr(ex,"execute_pm_equity",execute)
++    await pm_rebalance._reconcile_intents(object())
++    execute.assert_not_awaited()
++    assert intent["status"]=="BUY_BLOCKED_INVALID_APPROVAL"
++
++def test_valid_positive_funding_still_normalizes_and_cash_short_can_rotate():
++    row={"ticker":"ABC","action":"STARTER","allocation_usd":2,"stop":9,"price":10,"pm_score":95}
++    funded=dict(row)
++    pm._apply_equity_book_constraints([funded],BOOK)
++    assert funded["allocation_usd"]==6 and funded["action"]=="STARTER"
++    pm._apply_equity_book_constraints([row],{**BOOK,"cash_buying_power":3})
++    assert row["action"]=="WATCH" and pm_rebalance._eligible_candidate(row,set())
++
++@pytest.mark.parametrize("amount",[True,False,float("nan"),None,0,"bad"])
++def test_direct_public_amount_rejects_nonmoney(monkeypatch,amount):
++    monkeypatch.setenv("EQUITY_SIZING_POLICY",equity_sizing.FIXED)
++    assert ex._allocation({"allocation_usd":amount})==0
++
++def test_missing_current_amount_without_prior_is_not_rebalance_authority():
++    row={"ticker":"ABC","action":"STARTER","stop":9,"pm_score":95}
++    assert not pm_rebalance._eligible_candidate(row,set())
++    assert not pm_portfolio.build_opportunity_queue([row],set())[0]["executable"]
++    pm._apply_equity_book_constraints([row],BOOK)
++    assert row["allocation_usd"]==0 and row["action"]=="WATCH"
++
++def test_actionable_row_with_stale_original_positive_but_zero_current_not_eligible():
++    row={"ticker":"ABC","action":"STARTER","pre_execution_action":"STARTER",
++         "pre_execution_allocation_usd":6,"allocation_usd":0,"stop":9,"pm_score":95}
++    assert not pm_rebalance._eligible_candidate(row,set())
++    assert ex._allocation(row)==0
++
++def test_fixed_positive_string_and_unrelated_options_unchanged(monkeypatch):
++    monkeypatch.setenv("EQUITY_SIZING_POLICY",equity_sizing.FIXED)
++    row={"ticker":"ABC","action":"STARTER","allocation_usd":"6","price":10,"stop":9}
++    option={"ticker":"OPT","action":"STARTER","route":"OPTION","allocation_usd":0}
++    pm._apply_equity_book_constraints([row,option],BOOK)
++    assert row["allocation_usd"]==ex._allocation(row)==6
++    assert option=={"ticker":"OPT","action":"STARTER","route":"OPTION","allocation_usd":0}
