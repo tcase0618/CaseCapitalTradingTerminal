@@ -1,0 +1,362 @@
+--- a/backend/services/learning_engine.py
++++ b/backend/services/learning_engine.py
+@@ -117,13 +117,25 @@
+ 
+ async def get_weights() -> dict[str, float]:
+     """Returns flat dict {weight_key: current_value} for scanner consumption."""
++    weights, _ = await get_weight_snapshot()
++    return weights
++
++
++async def get_weight_snapshot() -> tuple[dict[str, float], dict[str, Any] | None]:
++    """Read the exact incumbent weights once; review provenance has no authority."""
+     db = get_db()
+     rows = await db.learning_weights.find({}, {"_id": 0}).to_list(100)
+     out = {r["weight_key"]: r["current_value"] for r in rows}
+     # Fill any missing keys with defaults (in case a new signal was added)
+     for k, cfg in DEFAULT_WEIGHTS.items():
+         out.setdefault(k, cfg["value"])
+-    return out
++    evidence = None
++    try:
++        from . import learning_score_basis
++        evidence = learning_score_basis.snapshot(out, rows, DEFAULT_WEIGHTS)
++    except Exception:
++        logger.exception("Learning weight provenance unavailable; incumbent map unchanged")
++    return out, evidence
+ 
+ 
+ async def reset_weights() -> int:
+--- a/backend/services/scanner.py
++++ b/backend/services/scanner.py
+@@ -22,6 +22,27 @@
+ 
+ def _execution_enabled() -> bool:
+     return os.environ.get("ENABLE_TRADE_EXECUTION", "false").strip().lower() in {"1", "true", "yes", "on"}
++
++
++def _learning_score_with_review(row, live_weights, weight_evidence):
++    """Preserve the current raw label/bonus sum; audit its exact sources."""
++    contribution_keys = list(row["signals"])
++    if row.get("congress_summary") and row["congress_summary"].get("any_committee_match"):
++        contribution_keys.append("committee_match_bonus")
++    if (row.get("squeeze") or {}).get("score", 0) >= 65:
++        contribution_keys.append("squeeze_bonus")
++    # Same sequential addition order as incumbent implementation.
++    learning_score = sum(live_weights.get(s, 0) for s in row["signals"])
++    for key in contribution_keys[len(row["signals"]):]:
++        learning_score += live_weights.get(key, 0)
++    review = None
++    try:
++        from . import learning_score_basis
++        review = learning_score_basis.scanner_review(
++            row["signals"], contribution_keys, live_weights, weight_evidence, learning_score)
++    except Exception:
++        logger.exception("Learning score basis unavailable; score unchanged")
++    return learning_score, review
+ 
+ 
+ def _scan_signature(rows: list[dict[str, Any]]) -> str:
+@@ -342,7 +363,7 @@
+     fy_active = time_target.fiscal_year_multiplier_active()
+     _ = fy_active  # used for scan_doc below
+     # Load live learning weights for this scan
+-    live_weights = await learning_engine.get_weights()
++    live_weights, weight_evidence = await learning_engine.get_weight_snapshot()
+ 
+     for c in enriched:
+         a = by_t.get(c["ticker"])
+@@ -359,11 +380,7 @@
+         # AXIOM Learning Engine — additive points per signal from live weights
+         # Capped at 10 so existing dashboards keep the 0-10 scale; the raw
+         # learning_score is also surfaced separately for the Learning UI.
+-        learning_score = sum(live_weights.get(s, 0) for s in c["signals"])
+-        if c.get("congress_summary") and (c["congress_summary"].get("any_committee_match")):
+-            learning_score += live_weights.get("committee_match_bonus", 0)
+-        if (c.get("squeeze") or {}).get("score", 0) >= 65:
+-            learning_score += live_weights.get("squeeze_bonus", 0)
++        learning_score, learning_basis = _learning_score_with_review(c, live_weights, weight_evidence)
+         # Re-compute time target now that we have catalyst
+         tt = time_target.compute_time_target(c["signals"], a.get("catalyst_date", ""))
+         # Stop loss: Claude or computed fallback
+@@ -381,6 +398,7 @@
+             "signals": c["signals"],
+             "signal_score": score,
+             "learning_score": round(learning_score, 1),
++            "learning_score_basis": learning_basis,
+             "fy_multiplier_applied": fy_applied,
+             "thesis": a.get("thesis", ""),
+             "entry_low": a.get("entry_low"),
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -184,6 +184,7 @@
+         "signal_score": round(score / 10.0, 2),
+         "trade_score": round(score / 2.5, 2),
+         "learning_score": row.get("learning_score") or 0,
++        "learning_score_basis": row.get("learning_score_basis"),
+         "signals": signals,
+         "evidence_signals": signals,
+         "provenance": {
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -557,6 +557,12 @@
+                 rr=rr, rr_points=breakdown["risk_reward_component"])
+         except Exception:
+             logger.exception("PM target basis review unavailable; allocation unchanged")
++        learning_review = None
++        try:
++            from . import learning_score_basis
++            learning_review = learning_score_basis.pm_review(row, signals, breakdown["learning_component"])
++        except Exception:
++            logger.exception("PM learning score review unavailable; allocation unchanged")
+         if regime_note:
+             cautions.append(regime_note)
+         sizing = _sizing(action, score, price, stop, equity, row_profile, row, sizing_policy=sizing_policy)
+@@ -630,6 +636,7 @@
+             "regime": (regime or {}).get("status"),
+             "regime_anchor_review": anchor_review,
+             "target_basis_review": target_review,
++            "learning_basis_review": learning_review,
+             "regime_playbook": (regime or {}).get("playbook"),
+             "reasons": reasons,
+             "cautions": cautions,
+--- a/backend/services/pm_brain.py
++++ b/backend/services/pm_brain.py
+@@ -97,6 +97,7 @@
+         "regime": row.get("regime"),
+         "regime_anchor_review": row.get("regime_anchor_review") if isinstance(row.get("regime_anchor_review"), dict) else None,
+         "target_basis_review": row.get("target_basis_review") if isinstance(row.get("target_basis_review"), dict) else None,
++        "learning_basis_review": row.get("learning_basis_review") if isinstance(row.get("learning_basis_review"), dict) else None,
+         "case_score": _num(row.get("case_score")),
+         "strategy_confidence": _num(row.get("strategy_confidence")),
+         "route": row.get("route") or row.get("preferred_route"),
+--- a/backend/services/strategy_evidence.py
++++ b/backend/services/strategy_evidence.py
+@@ -95,6 +95,7 @@
+                     "price_evidence": row.get("price_evidence") or {"status": "UNVERIFIED_LEGACY_MARK"},
+                     "regime_anchor_review": row.get("regime_anchor_review") if isinstance(row.get("regime_anchor_review"), dict) else None,
+                     "target_basis_review": row.get("target_basis_review") if isinstance(row.get("target_basis_review"), dict) else None,
++                    "learning_basis_review": row.get("learning_basis_review") if isinstance(row.get("learning_basis_review"), dict) else None,
+                     "return_basis": "observed_signal_mark_to_exact_session_close",
+                     "research_only": True, "version": VERSION,
+                 })
+--- /dev/null
++++ b/backend/services/learning_score_basis.py
+@@ -0,0 +1,76 @@
++"""Read-only provenance for incumbent weights and repeated contribution keys."""
++from collections import Counter
++from datetime import datetime, timezone
++from .strategy_source_integrity import finite
++
++def snapshot(weights, rows, defaults):
++    grouped = {}
++    for row in rows:
++        grouped.setdefault(row["weight_key"], []).append(row)
++    sources = {}
++    for key, value in weights.items():
++        matches = grouped.get(key, [])
++        cfg = defaults.get(key)
++        num = finite(value)
++        if not matches:
++            status = "CODE_DEFAULT"
++        elif len(matches) > 1:
++            status = "DUPLICATE_STORED_KEY"
++        elif num is None:
++            status = "INVALID_STORED_WEIGHT"
++        elif not cfg:
++            status = "UNVERSIONED_CUSTOM_KEY"
++        elif not cfg["min"] <= num <= cfg["max"]:
++            status = "STORED_OUTSIDE_CODE_BOUNDS"
++        else:
++            status = "REPORTED_STORED_WEIGHT"
++        sources[key] = {
++            "status": status, "effective_value": num,
++            "stored_values": [finite(row.get("current_value")) for row in matches],
++            "reported_update_time": str(matches[-1]["last_updated"]) if matches and matches[-1].get("last_updated") else None,
++        }
++    return {"version":"learning_weight_basis_v1", "observed_at":datetime.now(timezone.utc).isoformat(),
++            "possibly_truncated":len(rows)>=100, "sources":sources, "training_validated":False}
++
++def scanner_review(labels, keys, weights, evidence, legacy):
++    counts = Counter(keys)
++    sources = {}
++    for key in counts:
++        if key not in weights:
++            source = {"status":"UNWEIGHTED_LABEL","effective_value":0}
++        else:
++            source = ((evidence or {}).get("sources") or {}).get(key)
++            if not source or source.get("effective_value") != finite(weights[key]):
++                source = {"status":"UNVERIFIED_WEIGHT_SOURCE","effective_value":finite(weights[key])}
++        sources[key] = {**source,"count":counts[key]}
++    comparable = bool(evidence) and not evidence.get("possibly_truncated") and all(
++        v["status"] in {"CODE_DEFAULT","REPORTED_STORED_WEIGHT","UNWEIGHTED_LABEL"}
++        for v in sources.values())
++    unique = round(sum(weights.get(k,0) for k in counts),1) if comparable else None
++    return {"version":"learning_score_basis_v1","authority":"SHADOW_ONLY",
++            "status":"REPORTED_WEIGHT_SUM" if comparable else "WEIGHT_SOURCE_UNVERIFIED",
++            "weight_observed_at":(evidence or {}).get("observed_at"),
++            "training_validated":False, "labels":list(labels),
++            "conditional_bonus_keys":keys[len(labels):], "contributions":sources,
++            "repeated_contribution_keys":{k:n for k,n in counts.items() if n>1},
++            "reported_score":round(legacy,1),
++            "unique_contribution_score":unique,
++            "legacy_pm_points":min(10,max(0,round(legacy,1))),
++            "unique_pm_points":min(10,max(0,unique)) if unique is not None else None,
++            "not_independent_signal_verification":True}
++
++def pm_review(row, signals, points):
++    packet = row.get("learning_score_basis")
++    if not isinstance(packet,dict) or packet.get("version")!="learning_score_basis_v1":
++        packet = None
++        status = "NO_WEIGHT_PACKET"
++    elif finite(row.get("learning_score")) != finite(packet.get("reported_score")):
++        status = "UNMATCHED_LEARNING_SCORE"
++    elif set(signals) != set(packet.get("labels") or []):
++        status = "INHERITED_PACKET_SIGNAL_SET_CHANGED"
++    else:
++        status = "MATCHED_REPORTED_WEIGHT_PACKET"
++    return {"authority":"SHADOW_ONLY","status":status,"packet":packet,
++            "legacy_pm_points":points,"training_validated":False,
++            "unique_pm_points":packet.get("unique_pm_points") if status=="MATCHED_REPORTED_WEIGHT_PACKET" else None,
++            "not_a_replacement_score":True}
+--- /dev/null
++++ b/backend/tests/test_learning_score_basis.py
+@@ -0,0 +1,138 @@
++import asyncio
++from copy import deepcopy
++from types import SimpleNamespace
++
++import pytest
++from services import learning_engine, scanner, portfolio_manager as pm, pm_brain, strategy_evidence
++
++class ReadOnlyWeights:
++    def __init__(self, rows):
++        self.rows = rows
++        self.reads = 0
++    def find(self, q, projection):
++        assert q == {} and projection == {"_id": 0}
++        self.reads += 1
++        return self
++    async def to_list(self, limit):
++        return deepcopy(self.rows[:limit])
++
++def snapshot(monkeypatch, rows):
++    collection = ReadOnlyWeights(rows)
++    monkeypatch.setattr(learning_engine, "get_db", lambda: SimpleNamespace(learning_weights=collection))
++    weights, evidence = asyncio.run(learning_engine.get_weight_snapshot())
++    assert collection.reads == 1
++    return weights, evidence
++
++def test_missing_defaults_are_not_learned(monkeypatch):
++    weights, evidence = snapshot(monkeypatch, [])
++    assert weights == {k:c["value"] for k,c in learning_engine.DEFAULT_WEIGHTS.items()}
++    assert evidence["sources"]["CALL_SWEEP"]["status"] == "CODE_DEFAULT"
++    assert not evidence["training_validated"]
++
++def test_duplicate_stored_key_retains_legacy_but_not_verified(monkeypatch):
++    weights, evidence = snapshot(monkeypatch, [
++        {"weight_key":"CALL_SWEEP","current_value":6,"last_updated":"old"},
++        {"weight_key":"CALL_SWEEP","current_value":12,"last_updated":"new"},
++    ])
++    assert weights["CALL_SWEEP"] == 12
++    assert evidence["sources"]["CALL_SWEEP"]["status"] == "DUPLICATE_STORED_KEY"
++    assert evidence["sources"]["CALL_SWEEP"]["stored_values"] == [6,12]
++    assert evidence["sources"]["CALL_SWEEP"]["effective_value"] == 12
++
++def test_stored_outside_configured_bounds_and_unknown_key(monkeypatch):
++    weights, e = snapshot(monkeypatch,[{"weight_key":"CALL_SWEEP","current_value":77},{"weight_key":"CUSTOM","current_value":9}])
++    assert weights["CALL_SWEEP"]==77 and weights["CUSTOM"]==9
++    assert e["sources"]["CALL_SWEEP"]["status"]=="STORED_OUTSIDE_CODE_BOUNDS"
++    assert e["sources"]["CUSTOM"]["status"]=="UNVERSIONED_CUSTOM_KEY"
++
++@pytest.mark.parametrize("labels,bonus,squeeze,legacy,unique",[
++    (["CALL_SWEEP","CALL_SWEEP"],False,0,24,12),
++    (["committee_match_bonus"],True,0,4,2),
++    (["squeeze_bonus"],False,70,12,6),
++    (["MOMENTUM_STACK","MOMENTUM_STACK"],False,0,8,4),
++    (["UNKNOWN"],False,0,0,0),
++])
++def test_exact_legacy_score_and_duplicate_sensitivity(monkeypatch,labels,bonus,squeeze,legacy,unique):
++    weights,e=snapshot(monkeypatch,[])
++    row={"signals":labels,"congress_summary":{"any_committee_match":bonus},"squeeze":{"score":squeeze}}
++    old=deepcopy(row)
++    score,p=scanner._learning_score_with_review(row,weights,e)
++    assert score==legacy and row==old
++    assert p["authority"]=="SHADOW_ONLY" and p["reported_score"]==legacy
++    assert p["unique_contribution_score"]==unique
++    assert p["legacy_pm_points"]==min(10,legacy)
++    assert p["unique_pm_points"]==min(10,unique)
++    assert p["training_validated"] is False
++
++def test_duplicate_db_weight_disallows_comparable_counterfactual(monkeypatch):
++    weights,e=snapshot(monkeypatch,[{"weight_key":"MOMENTUM_STACK","current_value":3},{"weight_key":"MOMENTUM_STACK","current_value":4}])
++    score,p=scanner._learning_score_with_review({"signals":["MOMENTUM_STACK","MOMENTUM_STACK"]},weights,e)
++    assert score==8 and p["unique_contribution_score"] is None
++    assert p["status"]=="WEIGHT_SOURCE_UNVERIFIED"
++
++def test_limit_is_not_full_receipt(monkeypatch):
++    weights,e=snapshot(monkeypatch,[{"weight_key":"K"+str(i),"current_value":1} for i in range(100)])
++    assert e["possibly_truncated"] is True
++    assert len(weights)>=100
++
++def pm_row():
++    return dict(ticker="SYNTH",price=10,stop_loss=9,target_blended=14,scanner_family="CORE",
++                signals=["MOMENTUM_STACK"],risk={"score":2},trade_score=42,signal_score=6)
++
++def test_pm_tracks_exact_source_and_inherited_score(monkeypatch):
++    weights,e=snapshot(monkeypatch,[])
++    row=pm_row(); score,p=scanner._learning_score_with_review(row,weights,e)
++    row.update(learning_score=score,learning_score_basis=p)
++    rec=pm.evaluate_rows([row])[0]
++    assert rec["learning_basis_review"]["status"]=="MATCHED_REPORTED_WEIGHT_PACKET"
++    assert rec["learning_basis_review"]["legacy_pm_points"]==rec["score_breakdown"]["learning_component"]
++    assert rec["learning_basis_review"]["packet"]==p
++    row["signals"].append("CALL_SWEEP")
++    assert pm.evaluate_rows([row])[0]["learning_basis_review"]["status"]=="INHERITED_PACKET_SIGNAL_SET_CHANGED"
++    row["learning_score"]=9
++    assert pm.evaluate_rows([row])[0]["learning_basis_review"]["status"]=="UNMATCHED_LEARNING_SCORE"
++
++def test_legacy_or_earnings_setup_score_is_not_weight_packet():
++    for score in [0,20]:
++        rec=pm.evaluate_rows([{**pm_row(),"learning_score":score}])[0]
++        assert rec["learning_basis_review"]["status"]=="NO_WEIGHT_PACKET"
++        assert rec["learning_basis_review"]["packet"] is None
++
++def test_observation_keeps_review(monkeypatch):
++    weights,e=snapshot(monkeypatch,[])
++    row=pm_row();score,p=scanner._learning_score_with_review(row,weights,e)
++    rec=pm.evaluate_rows([{**row,"learning_score":score,"learning_score_basis":p}])[0]
++    obs=pm_brain.build_observation(rec,cycle_id="test",observed_at="2026-12-21T15:00:00+00:00")
++    assert obs["learning_basis_review"]==rec["learning_basis_review"]
++    episodes,_=strategy_evidence.episodes([obs])
++    assert episodes and all(i["learning_basis_review"]==rec["learning_basis_review"] for i in episodes)
++    del obs["learning_basis_review"]
++    episodes,_=strategy_evidence.episodes([obs])
++    assert all(i["learning_basis_review"] is None for i in episodes)
++
++def test_reporting_faults_do_not_change_incumbent_map_or_score(monkeypatch):
++    from services import learning_score_basis
++    def fail(*a,**k):
++        raise RuntimeError("synthetic review fault")
++    monkeypatch.setattr(learning_score_basis,"snapshot",fail)
++    weights,e=snapshot(monkeypatch,[])
++    assert e is None and weights["MOMENTUM_STACK"]==4
++    monkeypatch.setattr(learning_score_basis,"scanner_review",fail)
++    score,p=scanner._learning_score_with_review({"signals":["MOMENTUM_STACK","MOMENTUM_STACK"]},weights,e)
++    assert score==8 and p is None
++    row={**pm_row(),"learning_score":score}
++    before=pm.evaluate_rows([row])[0]
++    monkeypatch.setattr(learning_score_basis,"pm_review",fail)
++    after=pm.evaluate_rows([row])[0]
++    assert after["learning_basis_review"] is None
++    assert {k:v for k,v in before.items() if k!="learning_basis_review"}=={k:v for k,v in after.items() if k!="learning_basis_review"}
++
++def test_wrapper_retains_packet_for_independent_lane(monkeypatch):
++    from services import strategy_screeners
++    weights,e=snapshot(monkeypatch,[])
++    row=pm_row(); score,p=scanner._learning_score_with_review(row,weights,e)
++    wrapped=strategy_screeners._base_row(row={**row,"learning_score":score,"learning_score_basis":p},
++        screener_id="synthetic",family="CORE",lane="CORE",score=75)
++    retained=pm._entry_source_row(wrapped)
++    assert "raw_source" not in retained and retained["learning_score_basis"]==p
++    assert pm.evaluate_rows([retained])[0]["learning_basis_review"]["status"]=="MATCHED_REPORTED_WEIGHT_PACKET"
