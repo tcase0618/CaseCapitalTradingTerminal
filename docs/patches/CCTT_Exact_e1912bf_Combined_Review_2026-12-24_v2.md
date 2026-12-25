@@ -6,8 +6,8 @@
 
 - Main base: `e1912bf355d35ea90cb60c1aa492509fa64229f4`. Daily P&L V4 is already present; do NOT apply V4 again.
 - Reported running release / GitHub deployment checkpoint: `2f1d7981c367a119184c48b1330cdd2105232189`. This is not an independently verified current VPS SHA.
-- Review artifact source: T-Dot `c09fd7d058d4c85c05bc39981c97ddfaa1dfeccb`.
-- Seventeen ordered artifacts. All 17 GitHub blob identities matched verified local hashes. Rebuilt the first 15 from exact main; artifacts 16 and 17 each apply cleanly to the previously verified stack and all changed files match their tested candidates. Use the ordered artifacts below, not the older 15-artifact consolidated alternative.
+- Review artifact source: T-Dot `6e20c571d6e4ffbaa3688b5d7a6421c1c6b8a50e`.
+- Eighteen ordered artifacts. All 18 GitHub blob identities matched verified local hashes. Rebuilt the first 15 from exact main; artifacts 16–18 each apply cleanly to the previously verified stack and all changed files match their tested candidates. Use the ordered artifacts below, not the older 15-artifact consolidated alternative.
 - Integrated exit tests: three former strict xfail regressions now pass; stale pre-poll quantity cannot overwrite receipt progress or release an unresolved emergency intent, and legacy partial-phase residual quantity and execution price calculation are covered. Still no claim of actual live-account reconciliation or profitable strategy.
 
 ## Exact ordered artifact ledger
@@ -33,6 +33,7 @@ All files are in `docs/patches/` at the immutable review source above. SHA256 en
 | 15 | `CCTT_Integrated_Exit_Receipt_Review_after_exact_e1912bf.patch` | `2e5f1b3ae824150af9335aa11cb60f4127384a5059fa79d35d1025682c7c1ee4` | `08ab0bbe61a07eac3cc778d4f05c1416372e9712` |
 | 16 | `CCTT_Exit_Timestamp_Provenance_after_exact_e1912bf.patch` | `49762becf9506e77762d6d920a0543750c6af64f970dafbdd0725491e51e2b73` | `8afff53697afa0b62b45478fb1905c86a3ce8c52` |
 | 17 | `CCTT_Government_Novelty_Provenance_after_exact_e1912bf.patch` | `74fe9e5a50851f2b2dca859ad4b6cc9a994b12952d83e64f87ffb148947516a9` | `bce9bb16bdaa7dcf4276a76bc3168b516abdfc36` |
+| 18 | `CCTT_Contract_Surge_Comparability_after_exact_e1912bf.patch` | `f083d40dd4c1ef39fb6455f3b5a8c7f9561c51c10f8df8b5ca2eb4c02056e955` | `84ff4b10f1dc97813cc3af5ff0dc0ef4e18676f9` |
 
 ## Reconstruct an isolated review tree
 
@@ -41,7 +42,7 @@ Have a local authorized checkout that already contains both commits. The followi
 ```bash
 set -euo pipefail
 BASE=e1912bf355d35ea90cb60c1aa492509fa64229f4
-REVIEW=c09fd7d058d4c85c05bc39981c97ddfaa1dfeccb
+REVIEW=6e20c571d6e4ffbaa3688b5d7a6421c1c6b8a50e
 REPO="$(git rev-parse --show-toplevel)"
 WORK="$(mktemp -d)"
 mkdir "$WORK/source" "$WORK/patches"
@@ -64,6 +65,7 @@ PATCHES=(
   'CCTT_Integrated_Exit_Receipt_Review_after_exact_e1912bf.patch'
   'CCTT_Exit_Timestamp_Provenance_after_exact_e1912bf.patch'
   'CCTT_Government_Novelty_Provenance_after_exact_e1912bf.patch'
+  'CCTT_Contract_Surge_Comparability_after_exact_e1912bf.patch'
 )
 for p in "${PATCHES[@]}"; do
     git -C "$REPO" show "$REVIEW:docs/patches/$p" > "$WORK/patches/$p"
@@ -94,9 +96,10 @@ Save the above as a separate test plugin `controlled_test_session.py` outside th
 
 ## Verification and release boundary
 
-- Full combined offline run: 2,041 passed, 14 skipped, 154 deselected, 126 subtests passed; zero xfails. Artifact 16 added 20 passing provenance assertions/tests, including 14 delayed-poll receipt cases that failed against the prior stack. Previous 243 frontend tests and production build passed on the earlier rebase, not rerun for the latest backend-only integration.
+- Full combined offline run: 2,056 passed, 14 skipped, 154 deselected, 126 subtests passed; zero xfails. Artifact 16 added 20 passing provenance assertions/tests, including 14 delayed-poll receipt cases that failed against the prior stack. Previous 243 frontend tests and production build passed on the earlier rebase, not rerun for the latest backend-only integration.
 - Six overlapping changes were resolved individually, retaining strict recovery-key receipt validation, account-binding/retry durability and conditional progress updates.
 - Evidence still missing: independently bound current-account snapshot, actual original/replacement order disposition and working quantity, live post-poll confirmation, exact deployed-version preflight, and production approval. A 404 replacement lookup is ambiguous, not proof of rejection; fractional holdings may legitimately require monitored exits rather than broker-native stops.
 - Older cross-collection phase ledger atomicity remains a separate review topic. Artifact 16 distinguishes broker fill times from polling/observation time, refuses missing or conflicting timing without invalidating known cash or share quantities, and leaves direct receipt hold-time learning unverified until posted accounting. Legacy poll timestamps are not trusted. No claim of actual giveback timing or live causality.
 - Artifact 17 corrects the existing government NEW_WINNER source contract: prior recipient history includes sub-$5M awards, explicit complete-page status is required, exact recipient/award identity and dates must reconcile, and contradictory or missing evidence cannot assert novelty. The $5M current award threshold and discovery records remain. No additional provider requests, no proof of publication timing, issuer-wide novelty, or directional edge. Six new regression cases failed the previous stack; eight additional tests pass (including two incomplete-page fixtures). Review the provider coverage impact before release.
+- Artifact 18 retains explicit page completeness for existing award pulls and adds shadow-only CONTRACT_SURGE comparability using a common $10M floor, exact 30/60-day performance-start buckets, one mapped recipient, matched overlap, and identity deduplication. Incomplete, contradictory, or zero prior coverage does not emit a numeric qualification. Period-of-performance start dates are not publication dates; returned award values are not incremental obligations. No extra calls, no discovery/legacy score/target/analyst-prompt changes. Twelve synthetic cases failed the previous stack; 15 additional tests pass including downstream invariance. Before any scoring use, verify actual provider coverage and independent directional performance.
 - Do not infer a trading edge from software tests; no live strategy rollout is approved by this manifest.
