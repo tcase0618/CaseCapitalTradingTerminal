@@ -1,0 +1,359 @@
+diff --git a/backend/services/scrapers.py b/backend/services/scrapers.py
+--- a/backend/services/scrapers.py
++++ b/backend/services/scrapers.py
+@@ -3,7 +3,8 @@
+ import asyncio
+ import logging
+ import re
+-from datetime import datetime, timezone
++from datetime import date, datetime, timedelta, timezone
++from decimal import Decimal, InvalidOperation
+ from typing import Any
+ from urllib.parse import parse_qs, urlparse
+ 
+@@ -44,6 +45,106 @@
+     if not ticker or not label or ticker != label[-1] or not TICKER_RE.fullmatch(ticker):
+         return None
+     return ticker
++
++
++def _purchase_number(value: str, *, money: bool = False) -> Decimal | None:
++    # Never strip parentheses or minus signs into positive money (sale/expense).
++    prefix = r"\+?\$?" if money else r"\+?"
++    if not re.fullmatch(prefix + r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?", value.strip()):
++        return None
++    try:
++        n = Decimal(value.strip().lstrip("+").lstrip("$").replace(",", ""))
++        # Bound extreme malformed values so legacy float output stays finite.
++        return n if Decimal(0) < n <= Decimal("1e15") else None
++    except InvalidOperation:
++        return None
++
++
++def _reported_purchase_groups(table, observed_at, days, *, ticker=None, limit=None):
++    """Count explicitly reported P-code, positive-value rows from the sampled page.
++
++    Display names and economic fingerprints are conservative proxies, not
++    verified SEC owner or transaction IDs. Filing date display is not an
++    independently verified publication timestamp, and P does not prove venue.
++    """
++    groups = {}
++    cutoff = observed_at.date() - timedelta(days=days)
++    raw_seen = 0
++    for tr in (table.find("tbody") or table).find_all("tr"):
++        cells = tr.find_all("td")
++        if len(cells) < 13:
++            continue
++        symbol = _safe_text(cells[3]).upper()
++        if not TICKER_RE.fullmatch(symbol) or (ticker is not None and symbol != ticker):
++            continue
++        if limit is not None and raw_seen >= limit:
++            break
++        raw_seen += 1
++        group = groups.setdefault(symbol, {"rows": {}, "invalid": 0, "duplicates": 0})
++        owner = _safe_text(cells[5])
++        name = " ".join(owner.casefold().split())
++        code = " ".join(_safe_text(cells[7]).upper().split())
++        filing = _safe_text(cells[1])
++        trade = _safe_text(cells[2])
++        price = _purchase_number(_safe_text(cells[8]), money=True)
++        qty = _purchase_number(_safe_text(cells[9]))
++        value = _purchase_number(_safe_text(cells[12]), money=True)
++        try:
++            filing_day = datetime.fromisoformat(filing).date()
++            trade_day = date.fromisoformat(trade)
++        except (ValueError, TypeError):
++            filing_day = trade_day = None
++        if (code not in {"P", "P - PURCHASE"} or not name or
++            not all(x is not None for x in (price, qty, value, filing_day, trade_day)) or
++            not cutoff <= filing_day <= observed_at.date() or trade_day > filing_day):
++            group["invalid"] += 1
++            continue
++        # Same economic row reappearing/reordered on a page must not multiply
++        # the counted purchases. Do not claim distinct SEC transaction IDs.
++        key = (name, trade_day, price, qty, value)
++        sample = {
++            "ticker": symbol, "company": _safe_text(cells[4]), "insider": owner,
++            "title": _safe_text(cells[6]), "trade_type": _safe_text(cells[7]),
++            "price": _safe_text(cells[8]), "qty": _safe_text(cells[9]),
++            "value": _safe_text(cells[12]), "filing_date": filing, "trade_date": trade,
++        }
++        if key in group["rows"]:
++            group["duplicates"] += 1
++            # Retain latest reported filing display, without claiming its time
++            # zone or an actual SEC publication instant.
++            if filing <= group["rows"][key]["filing_date"]:
++                continue
++        group["rows"][key] = sample
++
++    out = {}
++    for symbol, group in groups.items():
++        rows = group["rows"]
++        if not rows:
++            continue
++        samples = sorted(rows.values(), key=lambda r: r["filing_date"], reverse=True)
++        out[symbol] = {
++            "ticker": symbol, "company": samples[0]["company"],
++            "insider_count": len({key[0] for key in rows}),
++            "buy_count": len(rows),
++            "total_value_usd": round(float(sum(key[4] for key in rows)), 2),
++            "latest_filing": samples[0]["filing_date"],
++            "samples": samples[:3],
++            "purchase_evidence": {
++                "identity_basis": "NORMALIZED_DISPLAY_NAME_NOT_SEC_OWNER_ID",
++                "filing_time_basis": "SOURCE_DISPLAY_UNVERIFIED_TIMEZONE",
++                "purchase_type_basis": "REPORTED_P_CODE_NOT_VENUE_VERIFICATION",
++                "coverage": "SAMPLED_PAGE_NOT_COMPLETE_HISTORY",
++                "observed_at": observed_at.isoformat(),
++                "filing_window_days": days,
++                "unique_reported_purchase_rows": len(rows),
++                "distinct_reported_owner_names": len({key[0] for key in rows}),
++                "earliest_trade_date": min(key[1] for key in rows).isoformat(),
++                "latest_trade_date": max(key[1] for key in rows).isoformat(),
++                "duplicate_rows_excluded": group["duplicates"],
++                "invalid_rows_excluded": group["invalid"],
++            },
++        }
++    return out
+ 
+ 
+ # ---------- OpenInsider: cluster buys ----------
+@@ -56,73 +157,20 @@
+         "grp=0&nfl=&nfh=&nil=&nih=&nol=&noh=&v2l=&v2h=&"
+         "oc2l=&oc2h=&sortcol=0&cnt=200&page=1"
+     )
+-    rows: list[dict[str, Any]] = []
+     try:
+         async with httpx.AsyncClient(headers=HEADERS, timeout=TIMEOUT, follow_redirects=True) as client:
+             r = await client.get(url)
+             r.raise_for_status()
++        observed_at = datetime.now(timezone.utc)
+         soup = _soup(r.text)
+         table = soup.find("table", class_="tinytable")
+         if not table or not table.find("tbody"):
+             return []
+-        for tr in table.find("tbody").find_all("tr"):
+-            cols = tr.find_all("td")
+-            if len(cols) < 13:
+-                continue
+-            ticker = _safe_text(cols[3]).upper()
+-            if not TICKER_RE.match(ticker):
+-                continue
+-            rows.append({
+-                "ticker": ticker,
+-                "company": _safe_text(cols[4]),
+-                "insider": _safe_text(cols[5]),
+-                "title": _safe_text(cols[6]),
+-                "trade_type": _safe_text(cols[7]),
+-                "price": _safe_text(cols[8]),
+-                "qty": _safe_text(cols[9]),
+-                "value": _safe_text(cols[12]),
+-                "filing_date": _safe_text(cols[1]),
+-            })
+-            if len(rows) >= limit * 4:
+-                break
++        groups = _reported_purchase_groups(table, observed_at, 90, limit=limit * 4)
+     except Exception as e:
+         logger.warning("OpenInsider scrape failed: %s", e)
+         return []
+-
+-    agg: dict[str, dict[str, Any]] = {}
+-    for r0 in rows:
+-        t = r0["ticker"]
+-        a = agg.setdefault(t, {
+-            "ticker": t,
+-            "company": r0["company"],
+-            "insiders": set(),
+-            "buy_count": 0,
+-            "total_value": 0.0,
+-            "latest_filing": r0["filing_date"],
+-            "samples": [],
+-        })
+-        a["insiders"].add(r0["insider"])
+-        a["buy_count"] += 1
+-        try:
+-            v = float(r0["value"].replace("$", "").replace(",", "").replace("+", ""))
+-        except ValueError:
+-            v = 0.0
+-        a["total_value"] += v
+-        if len(a["samples"]) < 3:
+-            a["samples"].append(r0)
+-
+-    clusters = []
+-    for t, a in agg.items():
+-        if len(a["insiders"]) >= 2:
+-            clusters.append({
+-                "ticker": t,
+-                "company": a["company"],
+-                "insider_count": len(a["insiders"]),
+-                "buy_count": a["buy_count"],
+-                "total_value_usd": round(a["total_value"], 2),
+-                "latest_filing": a["latest_filing"],
+-                "samples": a["samples"],
+-            })
++    clusters = [a for a in groups.values() if a["insider_count"] >= 2]
+     clusters.sort(key=lambda x: (x["insider_count"], x["total_value_usd"]), reverse=True)
+     return clusters[:limit]
+ 
+@@ -400,31 +448,9 @@
+     except Exception as e:
+         logger.debug("openinsider_for_ticker %s: %s", ticker, e)
+         return None
+-    buys: list[float] = []
+-    latest_filing = None
+-    for tr in (table.find("tbody") or table).find_all("tr"):
+-        cells = tr.find_all("td")
+-        if len(cells) < 13:
+-            continue
+-        try:
+-            filing = cells[1].get_text(strip=True)
+-            value = cells[12].get_text(strip=True)
+-            # Value column like "$1,234,567" or "($1,234,567)" — strip
+-            v_clean = re.sub(r"[^\d.\-]", "", value.replace(",", ""))
+-            v = float(v_clean) if v_clean else 0.0
+-            buys.append(v)
+-            if latest_filing is None or filing > latest_filing:
+-                latest_filing = filing
+-        except Exception:
+-            continue
+-    if not buys:
+-        return None
+-    return {
+-        "ticker": ticker.upper(),
+-        "buy_count": len(buys),
+-        "total_value_usd": round(sum(buys), 2),
+-        "latest_filing": latest_filing,
+-    }
++    groups = _reported_purchase_groups(table, datetime.now(timezone.utc), days,
++                                       ticker=ticker.upper())
++    return groups.get(ticker.upper())
+ 
+ 
+ 
+diff --git a/backend/services/scanner.py b/backend/services/scanner.py
+--- a/backend/services/scanner.py
++++ b/backend/services/scanner.py
+@@ -56,6 +56,7 @@
+             "buy_count": c.get("buy_count"),
+             "total_value_usd": c.get("total_value_usd"),
+             "latest_filing": c.get("latest_filing"),
++            "purchase_evidence": c.get("purchase_evidence"),
+         }
+ 
+     for s in raw.get("high_short_interest", []):
+diff --git a/backend/services/risk_target.py b/backend/services/risk_target.py
+--- a/backend/services/risk_target.py
++++ b/backend/services/risk_target.py
+@@ -89,7 +89,7 @@
+ 
+     if insider_buys and insider_buys > 0:
+         score -= 1
+-        factors.append(f"Insider open-market buying ({insider_buys}) [-]")
++        factors.append(f"Insider reported purchase rows ({insider_buys}) [-]")
+ 
+     agencies = (gov or {}).get("agencies_30d") or []
+     if len(agencies) >= 3:
+diff --git a/backend/tests/test_insider_purchase_source.py b/backend/tests/test_insider_purchase_source.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_insider_purchase_source.py
+@@ -0,0 +1,99 @@
++import asyncio
++from datetime import datetime,timezone,timedelta
++import pytest
++from services import scrapers,scanner
++
++TODAY=datetime.now(timezone.utc).date()
++def row(owner="Alice", kind="P - Purchase", ticker="TEST", qty="+1,000", value="+$10,000",
++        price="$10.00", filed=None, trade=None):
++    filed=filed or TODAY.isoformat()+" 08:00:00"
++    trade=trade or (TODAY-timedelta(days=1)).isoformat()
++    cells=["",filed,trade,ticker,"Test Co",owner,"Director",kind,price,qty,"+1,000","0%",value]
++    return "<tr>"+"".join(f"<td>{c}</td>" for c in cells)+"</tr>"
++
++def mock_page(monkeypatch,rows):
++    class Resp:
++        status_code=200
++        text='<table class="tinytable"><tbody>'+''.join(rows)+'</tbody></table>'
++        def raise_for_status(self): pass
++    class Client:
++        def __init__(self,*a,**k):pass
++        async def __aenter__(self):return self
++        async def __aexit__(self,*a):pass
++        async def get(self,*a,**k):return Resp()
++    monkeypatch.setattr(scrapers.httpx,"AsyncClient",Client)
++
++@pytest.mark.parametrize("bad",[
++    row(owner="Bob",kind="S - Sale",value="-$10,000",qty="-1,000"),
++    row(owner="Bob",kind="A - Grant"),
++    row(owner="Bob",kind="M - Exercise"),
++    row(owner="Bob",value="($10,000)"),
++    row(owner="Bob",qty="-1,000"),
++    row(owner="Bob",filed="not a date"),
++    row(owner="Bob",filed=(TODAY+timedelta(days=1)).isoformat()+" 08:00:00"),
++    row(owner="Bob",filed=(TODAY-timedelta(days=91)).isoformat()+" 08:00:00",trade=(TODAY-timedelta(days=92)).isoformat()),
++    row(owner="Bob",trade=(TODAY+timedelta(days=1)).isoformat()),
++    row(owner="  ALICE  "),
++    row(owner=""),
++])
++def test_nonpurchase_or_unverified_second_owner_never_creates_cluster(monkeypatch,bad):
++    mock_page(monkeypatch,[row(),bad])
++    assert asyncio.run(scrapers.fetch_openinsider_cluster_buys())==[]
++
++def test_cluster_counts_unique_purchase_rows_and_real_latest_filing(monkeypatch):
++    early=(TODAY-timedelta(days=2)).isoformat()+" 08:00:00"
++    trade=(TODAY-timedelta(days=3)).isoformat()
++    a=row(filed=early,trade=trade)
++    mock_page(monkeypatch,[a,a,row(owner="Bob"),row(owner="Bob",kind="S - Sale",qty="-1,000",value="-$10,000")])
++    result=asyncio.run(scrapers.fetch_openinsider_cluster_buys())[0]
++    assert result["insider_count"]==2 and result["buy_count"]==2
++    assert result["total_value_usd"]==20000
++    assert result["latest_filing"]==TODAY.isoformat()+" 08:00:00"
++    e=result["purchase_evidence"]
++    assert e["identity_basis"]=="NORMALIZED_DISPLAY_NAME_NOT_SEC_OWNER_ID"
++    assert e["filing_time_basis"]=="SOURCE_DISPLAY_UNVERIFIED_TIMEZONE"
++    assert e["purchase_type_basis"]=="REPORTED_P_CODE_NOT_VENUE_VERIFICATION"
++    assert e["unique_reported_purchase_rows"]==2
++    assert e["distinct_reported_owner_names"]==2
++    assert e["earliest_trade_date"]==trade
++    assert e["latest_trade_date"]==(TODAY-timedelta(days=1)).isoformat()
++    assert e["duplicate_rows_excluded"]==1
++    assert e["invalid_rows_excluded"]==1
++    # survive scanner aggregation, independent of old count
++    market=scanner._aggregate_market_signals({"insider_clusters":[result]})
++    assert market["TEST"]["insider_summary"]["purchase_evidence"]==e
++
++def test_single_ticker_path_excludes_sales_unrelated_symbols_and_duplicates(monkeypatch):
++    mock_page(monkeypatch,[row(),row(),row(owner="Bob",kind="S - Sale",qty="-1,000",value="-$10,000"),
++                          row(owner="Other",ticker="OTHER"),row(owner="Bob",value="($10,000)")])
++    result=asyncio.run(scrapers.fetch_openinsider_for_ticker("TEST"))
++    assert result["buy_count"]==1
++    assert result["total_value_usd"]==10000
++    assert result["purchase_evidence"]["unique_reported_purchase_rows"]==1
++
++def test_single_ticker_only_nonpurchase_is_not_positive_evidence(monkeypatch):
++    mock_page(monkeypatch,[row(kind="S - Sale",value="-$10,000",qty="-1,000")])
++    assert asyncio.run(scrapers.fetch_openinsider_for_ticker("TEST")) is None
++
++def test_sale_does_not_supply_core_anchor_or_pharma_buy_count(monkeypatch):
++    from services import portfolio_manager,pharma
++    mock_page(monkeypatch,[row(kind="S - Sale",owner="Alice",value="-$10,000",qty="-1,000"),
++                           row(kind="S - Sale",owner="Bob",value="-$10,000",qty="-1,000")])
++    raw={"insider_clusters":asyncio.run(scrapers.fetch_openinsider_cluster_buys()),
++         "high_short_interest":[{"ticker":"TEST"}]}
++    candidate=scanner._aggregate_market_signals(raw)["TEST"]
++    assert candidate["signals"]==["high_short_interest"]
++    assert scanner._insider_buys(candidate)==0
++    assert not portfolio_manager._has_anchor_signal(candidate["signals"],candidate)
++    assert pharma.score_insider(asyncio.run(scrapers.fetch_openinsider_for_ticker("TEST")))==pharma.score_insider(None)
++
++def test_ticker_window_and_amended_duplicate_preserve_latest_display(monkeypatch):
++    early=(TODAY-timedelta(days=2)).isoformat()+" 08:00:00"
++    trade=(TODAY-timedelta(days=3)).isoformat()
++    stale=(TODAY-timedelta(days=61)).isoformat()+" 08:00:00"
++    mock_page(monkeypatch,[row(filed=early,trade=trade),row(trade=trade),
++                          row(owner="Bob",filed=stale,trade=(TODAY-timedelta(days=62)).isoformat())])
++    result=asyncio.run(scrapers.fetch_openinsider_for_ticker("TEST",days=60))
++    assert result["buy_count"]==1 and result["latest_filing"]==TODAY.isoformat()+" 08:00:00"
++    assert result["purchase_evidence"]["duplicate_rows_excluded"]==1
++    assert result["purchase_evidence"]["invalid_rows_excluded"]==1
