@@ -1,0 +1,426 @@
+Evidence,Workspace_or_source_file,HTTP_method,Backend_route,Observed_mock_calls,Status,Notes
+DOM mock request,/,GET,/api/activity,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/admin/integration_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/admin/price_source,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/data_quality/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/portfolio_manager/latest,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/position_monitor/latest,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/position_monitor/public_protection,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/scan/funnel/today,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/scan/latest,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/system/health,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/telegram/events,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/trade_floor/positions,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/activity,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/alerts,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/congress/recent,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/contracts,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/fy/status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/scan/latest,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/scan/preview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/scan/replay_calendar,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/scan/tabs,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/scheduler/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/squeeze/leaderboard/top,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/scanner,GET,/api/watchlist,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/early-finding,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/early-finding,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/early-finding,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/early-finding,GET,/api/scan/early_finding,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/early-finding,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/early-finding,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/early-finding,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/early-finding,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/early-finding,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/early-finding,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/lottery,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/lottery,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/lottery,GET,/api/lottery/board,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/lottery,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/lottery,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/lottery,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/lottery,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/lottery,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/lottery,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/lottery,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/pharma,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/pharma,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/pharma,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/pharma,GET,/api/pharma/active,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/pharma,GET,/api/pharma/fda_calendar,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/pharma,GET,/api/pharma/pdufa,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/pharma,GET,/api/pharma/shocks,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/pharma,GET,/api/pharma/track_record,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/pharma,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/pharma,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/pharma,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/pharma,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/pharma,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/pharma,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/options_desk/account,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/options_desk/candidates,2,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/options_desk/orders,8,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/options_desk/positions,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/portfolio_manager/backtest,2,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/portfolio_manager/equity-shadow/status,2,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/portfolio_manager/forward-holds/status,2,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/portfolio_manager/latest,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/portfolio_manager/learning/status,2,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/portfolio_manager/options/backtest,2,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/portfolio_manager/options/latest,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/portfolio_manager/options/learning/status,2,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/portfolio_manager/rulesets,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/position_monitor/public_protection,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/public/accounting/daily-pnl,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/scan/latest,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/signals/benchmark_curve,2,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/system/health,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/trade_journal/overview,2,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/portfolio-manager,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/trade-floor,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/trade-floor,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/trade-floor,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/trade-floor,GET,/api/position_monitor/public_protection,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/trade-floor,GET,/api/trade_floor/account,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/trade-floor,GET,/api/trade_floor/history,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/trade-floor,GET,/api/trade_floor/positions,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/trade-floor,GET,/api/trade_floor/regime,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/trade-floor,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/trade-floor,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/trade-floor,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/trade-floor,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/trade-floor,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/options_desk/account,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/options_desk/candidates,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/options_desk/expectancy,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/options_desk/leaps,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/options_desk/orders,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/options_desk/positions,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/options_desk/risk,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/options_desk/tail,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/options_desk/trades,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/options-desk,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/admin/price_source,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/backtest/summary,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/edge/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/performance/summary,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/signals/benchmark_curve,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/signals/curve,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/signals/options_curve,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/signals/options_gap,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/signals/tracker,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/performance,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/learning,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/learning,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/learning,GET,/api/learning/combos,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/learning,GET,/api/learning/preview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/learning,GET,/api/learning/signal_stats,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/learning,GET,/api/learning/status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/learning,GET,/api/learning/weight_history,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/learning,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/learning,GET,/api/research/strategy-evidence,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/learning,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/learning,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/learning,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/learning,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/learning,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/learning,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/tf-engine,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/tf-engine,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/tf-engine,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/tf-engine,GET,/api/trade_floor/engine/combos,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/tf-engine,GET,/api/trade_floor/engine/status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/tf-engine,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/tf-engine,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/tf-engine,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/tf-engine,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/tf-engine,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/tf-engine,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/contracts,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/data/free/catalog,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/data/free/fred/latest/{series_id},18,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/data/lse/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/georisk/live,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/news_intel/latest,18,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/portfolio_manager/latest,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/scan/latest,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/sec/filings,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/trade_floor/positions,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/v32/dark_horse,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/v32/macro,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/v32/x_factor,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/intel,GET,/api/v32/x_factor/discoveries,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/contracts,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/contracts,GET,/api/contracts,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/contracts,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/contracts,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/contracts,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/contracts,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/contracts,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/contracts,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/contracts,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/contracts,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/sec,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/sec,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/sec,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/sec,GET,/api/sec/filings,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/sec,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/sec,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/sec,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/sec,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/sec,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/sec,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/earnings,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/earnings,GET,/api/data/lse/health,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/earnings,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/earnings,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/earnings,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/earnings,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/earnings,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/earnings,GET,/api/v32/earnings_week,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/earnings,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/earnings,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/earnings,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/georisk,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/georisk,GET,/api/data/lse/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/georisk,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/georisk,GET,/api/georisk/live,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/georisk,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/georisk,GET,/api/trade_floor/positions,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/georisk,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/georisk,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/georisk,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/georisk,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/georisk,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/georisk,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/macro,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/macro,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/macro,GET,/api/macro/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/macro,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/macro,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/macro,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/macro,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/macro,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/macro,GET,/api/v32/macro,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/macro,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/data/lse/candles/{symbol},2,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/data/lse/health,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/data/lse/macro,8,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/data/lse/options_flow,2,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/data/lse/ticker/{symbol},2,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/kronos/accuracy,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/kronos/calendar,2,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/kronos/candle_forecast/{symbol},8,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/kronos/disagreements,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/kronos/forecast,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/kronos/learning,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/kronos/positions,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/kronos/status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/options_desk/positions,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/options_desk/risk,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/options_desk/trades,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/portfolio_manager/latest,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/price/history/{ticker},8,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/scan/latest,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/signals/tracker,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/kronos,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/case-court,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/case-court,GET,/api/case_court/latest,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/case-court,GET,/api/case_court/record,2,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/case-court,GET,/api/case_court/sessions,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/case-court,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/case-court,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/case-court,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/case-court,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/case-court,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/case-court,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/case-court,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/case-court,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/audit-logs,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/audit-logs,GET,/api/audit_logs,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/audit-logs,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/audit-logs,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/audit-logs,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/audit-logs,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/audit-logs,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/audit-logs,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/audit-logs,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/audit-logs,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/quality,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/quality,GET,/api/data_quality/events,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/quality,GET,/api/data_quality/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/quality,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/quality,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/quality,GET,/api/scheduler/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/quality,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/quality,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/quality,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/quality,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/quality,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/quality,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/truth-review,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/truth-review,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/truth-review,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/truth-review,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/truth-review,GET,/api/truth_review/ledger,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/truth-review,GET,/api/truth_review/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/truth-review,GET,/api/truth_review/packets,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/truth-review,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/truth-review,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/truth-review,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/truth-review,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/truth-review,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/admin/integration_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/admin/pipeline_criteria,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/data_truth/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/desktop/diagnostics,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/desktop/update_strategy,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/research/dashboard,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/telegram/events,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/settings,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/ticker/:ticker,GET,/api/admin/trading_status,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/ticker/:ticker,GET,/api/data/free/ticker/{ticker},6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/ticker/:ticker,GET,/api/execution_gate/overview,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/ticker/:ticker,GET,/api/flow/{ticker},6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/ticker/:ticker,GET,/api/kronos/battle_card/{ticker},6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/ticker/:ticker,GET,/api/news_intel/latest,12,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/ticker/:ticker,GET,/api/options/{ticker},6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/ticker/:ticker,GET,/api/pm/company/{ticker},6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/ticker/:ticker,GET,/api/research/accountant/{ticker},6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/ticker/:ticker,GET,/api/ticker/{ticker},6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/ticker/:ticker,GET,/api/trade_floor/regime,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/ticker/:ticker,GET,/api/v32/conviction,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/ticker/:ticker,GET,/api/v32/dark_horse,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/ticker/:ticker,GET,/api/v32/lottery/current,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/ticker/:ticker,GET,/api/v32/macro,6,REGISTERED,Fixture response only; no production backend/provider contacted
+DOM mock request,/ticker/:ticker,GET,/api/v32/x_factor,6,REGISTERED,Fixture response only; no production backend/provider contacted
+Static binding,frontend/src/components/CaseCourtPage.jsx:48,POST,/api/case_court/refresh,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/CommandCenterPage.jsx:36,POST,/api/scan/full_terminal,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/CommandCenterPage.jsx:43,POST,/api/scan/run,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/CommandCenterPage.jsx:44,POST,/api/scan/gov,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/CommandCenterPage.jsx:45,POST,/api/pharma/scan,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/CommandCenterPage.jsx:46,POST,/api/pharma/shocks/scan,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/CommandCenterPage.jsx:47,POST,/api/lottery/scan,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/CommandCenterPage.jsx:51,POST,/api/scan/dispatch,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/CommandCenterPage.jsx:57,POST,/api/learning/run,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/CommandCenterPage.jsx:58,POST,/api/pnl/refresh,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/CommandCenterPage.jsx:59,POST,/api/backtest/seed,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/CommandCenterPage.jsx:402,POST,/api/admin/backend_refresh,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/Dashboard.jsx:205,POST,/api/scan/run,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/Dashboard.jsx:219,POST,/api/scan/dispatch,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/Dashboard.jsx:232,POST,/api/watchlist,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/Dashboard.jsx:234,DELETE,/api/watchlist/{ticker},,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/Dashboard.jsx:237,POST,/api/alerts,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/Dashboard.jsx:240,DELETE,/api/alerts/{ticker},,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/EarningsPage.jsx:116,POST,/api/v32/earnings_divergences/dispatch,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/EarningsPage.jsx:129,POST,/api/v32/earnings_pm/route,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/IntelPage.jsx:448,POST,/api/watchlist,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/KronosPage.jsx:119,POST,/api/kronos/refresh,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/LearningPage.jsx:38,POST,/api/learning/run,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/LearningPage.jsx:50,POST,/api/learning/reset,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/LotteryPage.jsx:61,POST,/api/lottery/scan,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/LotteryPage.jsx:78,POST,/api/lottery/ticket,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/LotteryPage.jsx:101,POST,/api/lottery/ticket/settle,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/LotteryPage.jsx:502,POST,/api/lottery/learning/run,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/OptionsDeskPage.jsx:120,POST,/api/options_desk/candidates/refresh,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/OptionsDeskPage.jsx:136,POST,/api/options_desk/execute,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/OptionsDeskPage.jsx:150,POST,/api/options_desk/risk/check,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/OptionsDeskPage.jsx:165,POST,/api/options_desk/sync,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/OptionsDeskPage.jsx:180,POST,/api/options_desk/tail/refresh,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/OptionsDeskPage.jsx:196,POST,/api/options_desk/tail/execute,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/OptionsDeskPage.jsx:271,POST,/api/options_desk/leaps/refresh,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/PerformancePage.jsx:81,POST,/api/backtest/seed,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/PerformancePage.jsx:93,POST,/api/admin/refresh_prices,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/PharmaPage.jsx:147,POST,/api/pharma/scan,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/PharmaPage.jsx:148,POST,/api/pharma/shocks/scan,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/PortfolioManagerPage.jsx:1469,POST,/api/portfolio_manager/rulesets,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/PortfolioManagerPage.jsx:1504,POST,/api/portfolio_manager/rulesets,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/PortfolioManagerPage.jsx:1540,POST,/api/portfolio_manager/rulesets/{ruleset_id}/activate,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/PortfolioManagerPage.jsx:1667,POST,/api/trade_floor/sync,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/QualityPage.jsx:100,POST,/api/data_quality/refresh,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/QualityPage.jsx:120,POST,/api/data_quality/remediate,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/QualityPage.jsx:140,POST,/api/scheduler/watchdog,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/QualityPage.jsx:154,POST,/api/scheduler/repair/{job_key},,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/SECPage.jsx:39,POST,/api/sec/poll,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/SettingsPage.jsx:75,POST,/api/admin/backend_refresh,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/SettingsPage.jsx:124,POST,/api/learning/run,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/SettingsPage.jsx:133,POST,/api/learning/reset,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/SettingsPage.jsx:141,POST,/api/pnl/refresh,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/SettingsPage.jsx:148,POST,/api/backtest/seed,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/StartupGate.jsx:200,POST,/api/auth/login,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/StartupGate.jsx:232,POST,/api/auth/preview,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/TFEnginePage.jsx:35,POST,/api/trade_floor/engine/recalibrate,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/TruthReviewPage.jsx:75,POST,/api/truth_review/refresh,,REGISTERED,Method/path contract only; not a real operation
+Static binding,frontend/src/components/TruthReviewPage.jsx:90,POST,/api/truth_review/weekly_packet,,REGISTERED,Method/path contract only; not a real operation
+Resolved dynamic binding,CrtShell,POST,/api/admin/halt,,REGISTERED,Expanded named control; no real operation
+Resolved dynamic binding,CrtShell,POST,/api/admin/resume,,REGISTERED,Expanded named control; no real operation
+Resolved dynamic binding,SettingsPage,POST,/api/telegram/events/flush_scan,,REGISTERED,Expanded named control; no real operation
+Resolved dynamic binding,SettingsPage,POST,/api/telegram/events/qc,,REGISTERED,Expanded named control; no real operation
+Resolved dynamic binding,SettingsPage,POST,/api/telegram/events/daily_report,,REGISTERED,Expanded named control; no real operation
+Resolved dynamic binding,SettingsPage,POST,/api/telegram/events/weekly_report,,REGISTERED,Expanded named control; no real operation
