@@ -6,8 +6,8 @@
 
 - Main base: `e1912bf355d35ea90cb60c1aa492509fa64229f4`. Daily P&L V4 is already present; do NOT apply V4 again.
 - Reported running release / GitHub deployment checkpoint: `2f1d7981c367a119184c48b1330cdd2105232189`. This is not an independently verified current VPS SHA.
-- Review artifact source: T-Dot `730d993d8a3044d9abca9fea870535883195c8af`.
-- Forty ordered artifacts. All 40 GitHub blob identities matched verified local hashes. Rebuilt the first 15 from exact main; artifacts 16–40 each apply cleanly to the previously verified stack and all changed files match their tested candidates. Use the ordered artifacts below, not the older 15-artifact consolidated alternative.
+- Review artifact source: T-Dot `6a1fcf5d6cab5f9bfad27fca2766e44f00a96dcd`.
+- Forty-one ordered artifacts. All 41 GitHub blob identities matched verified local hashes. Rebuilt the first 15 from exact main; artifacts 16–41 each apply cleanly to the previously verified stack and all changed files match their tested candidates. Use the ordered artifacts below, not the older 15-artifact consolidated alternative.
 - Integrated exit tests: three former strict xfail regressions now pass; stale pre-poll quantity cannot overwrite receipt progress or release an unresolved emergency intent, and legacy partial-phase residual quantity and execution price calculation are covered. Still no claim of actual live-account reconciliation or profitable strategy.
 
 ## Exact ordered artifact ledger
@@ -63,6 +63,7 @@ All files are in `docs/patches/` at the immutable review source above. SHA256 en
 | 38 | `CCTT_Frontend_Public_Session_Window_Receipt.patch` | `ccb54bb22d32802dd569a14987955d4c238d0d4b8bee11520b4d220c22b6e1af` | `8ccb255958f3c1ca7ed197163c23045ccc5fd0ab` |
 | 39 | `CCTT_Frontend_Chart_Company_Identity.patch` | `98a6d92c1c5c31863225b3fb584bf761052b4896df0c2011287862314062acd1` | `124124a8631b8df322911671f40b7fc6b5da9397` |
 | 40 | `CCTT_Kronos_Historical_Chart_Time_Basis.patch` | `3d279c94dabb42b376d5bc60c9ade948d17fa59c225ade565df097160f9507c6` | `42a2b670bc9ba77f0f873d6f965a9b287e152daf` |
+| 41 | `CCTT_Frontend_Chart_History_Receipt.patch` | `f310af14f0ba23b896e8c1b73f7b8f6100e574962ee5a2c610c53dcaf55afe8c` | `92633c2d2a3a253d76966ac89a5354eda2418606` |
 
 ## Reconstruct an isolated review tree
 
@@ -71,45 +72,59 @@ Have a local authorized checkout that already contains both commits. The followi
 ```bash
 set -euo pipefail
 BASE=e1912bf355d35ea90cb60c1aa492509fa64229f4
-REVIEW=23ac75359e19ca43f9638e6ac93861016a4d9f76
+REVIEW=6a1fcf5d6cab5f9bfad27fca2766e44f00a96dcd
 REPO="$(git rev-parse --show-toplevel)"
 WORK="$(mktemp -d)"
 mkdir "$WORK/source" "$WORK/patches"
 git archive "$BASE" | tar -xf - -C "$WORK/source"
-PATCHES=(
-  'CCTT_PM_Entry_Repair_exact_2f1d798_review.patch'
-  'CCTT_Strategy_Source_Integrity_exact_2f1d798_review.patch'
-  'CCTT_PM_Direction_Integrity_exact_2f1d798_review.patch'
-  'CCTT_Lottery_Risk_Evidence_exact_2f1d798_review.patch'
-  'CCTT_Grade_A_exit_reconciliation_main_2f1d798_v4.patch'
-  'CCTT_Options_Lane_Source_exact_2f1d798_review.patch'
-  'CCTT_Day2_Sequence_Evidence_exact_2f1d798_review.patch'
-  'CCTT_Ratchet_Closed_Lot_Evidence_exact_2f1d798_review.patch'
-  'CCTT_Public_Outcome_Evidence_exact_2f1d798_review.patch'
-  'CCTT_Public_Posted_Exit_Price_exact_2f1d798_review.patch'
-  'CCTT_Public_Direct_Exit_Receipt_exact_2f1d798_offline_review.patch'
-  'CCTT_Public_Protective_Reconciliation_Plan_exact_2f1d798_offline_review.patch'
-  'CCTT_Daily_PnL_Account_Identity_exact_e1912bf_review.patch'
-  'CCTT_Shadow_Signal_Integrity_exact_e1912bf_review.patch'
-  'CCTT_Integrated_Exit_Receipt_Review_after_exact_e1912bf.patch'
-  'CCTT_Exit_Timestamp_Provenance_after_exact_e1912bf.patch'
-  'CCTT_Government_Novelty_Provenance_after_exact_e1912bf.patch'
-  'CCTT_Contract_Surge_Comparability_after_exact_e1912bf.patch'
-  'CCTT_Insider_Purchase_Source_after_exact_e1912bf.patch'
-  'CCTT_PM_Regime_Anchor_Evidence_after_exact_e1912bf.patch'
-  'CCTT_PM_Target_Basis_Evidence_after_exact_e1912bf.patch'
-  'CCTT_Learning_Score_Basis_after_exact_e1912bf.patch'
-  'CCTT_Trade_Score_Basis_after_exact_e1912bf.patch'
-  'CCTT_Case_Confidence_Basis_after_exact_e1912bf.patch'
-  'CCTT_Public_Protection_Analytics_after_exact_e1912bf.patch'
-  'CCTT_Saved_Protection_Account_Evidence_after_exact_e1912bf.patch'
-  'CCTT_Public_Portfolio_Membership_after_exact_e1912bf.patch'
-)
-for p in "${PATCHES[@]}"; do
+while read -r expected blob p; do
     git -C "$REPO" show "$REVIEW:docs/patches/$p" > "$WORK/patches/$p"
-    # Compare sha256sum and git hash-object with the ordered ledger above.
+    printf '%s  %s\n' "$expected" "$WORK/patches/$p" | sha256sum -c -
+    test "$(git hash-object "$WORK/patches/$p")" = "$blob"
     (cd "$WORK/source"; git apply --check "$WORK/patches/$p"; git apply "$WORK/patches/$p")
-done
+done <<'PATCH_LEDGER'
+616152c0313e78ab77b93540ae7a9f578d170544e19ae665a64c4fb20ccbf496 29dbb9a769d755515d3161d5b52c2ec8da7206a2 CCTT_PM_Entry_Repair_exact_2f1d798_review.patch
+1e47cd9108d11a30de60a8088ec5ab7b7e56f13f013b340d640363a5f6fe2e51 c087527007dfefbaf59ed9e37ec7825dd04813e8 CCTT_Strategy_Source_Integrity_exact_2f1d798_review.patch
+34090e2cd5d85e779c4bc8142d12b6f398c9626eff7f7bbb1bc50b77ff1d8fb0 7a26f5cac16df61d0aa287c4c71b0272ec646ee8 CCTT_PM_Direction_Integrity_exact_2f1d798_review.patch
+6cae0ea8f42d19b3b79140f98f2c2eba2348ac1ded11a2aee52bd6cae2f20bd9 96fb28b6fcaf8758b96f1e37e88a49b2bfbb6e28 CCTT_Lottery_Risk_Evidence_exact_2f1d798_review.patch
+d8aecaceb55935b3bcebad03046482f63bd3e1a632f02bf807a80c3606563012 f83dedeec4496537606bd5b977547dad8c02ccd6 CCTT_Grade_A_exit_reconciliation_main_2f1d798_v4.patch
+86697ca1e695030b0720223a249e620e0a673488e331fcb84f22c2c255462638 ed43dfe41d259ad47f5e1e38d76280d10087dcbe CCTT_Options_Lane_Source_exact_2f1d798_review.patch
+eea1a38505d1a6bed55de73dfead5b388795888c41eabacc76e4f3aeb94be570 59cdccd04d6e3b0362ec1fd96aec584237d7c8de CCTT_Day2_Sequence_Evidence_exact_2f1d798_review.patch
+74582f86a66a239983641a7a1568b41438dcb14af1993b5c9a09c28a40609d5e de78495167415ccd23e09cf772756edde98c0281 CCTT_Ratchet_Closed_Lot_Evidence_exact_2f1d798_review.patch
+33ed7c41857c64b11638ec2e2436ee7a434791a1cde380a8350e1ac8d3c65037 916a677ec6e0353191e3d01b07dcb8da30aefd3b CCTT_Public_Outcome_Evidence_exact_2f1d798_review.patch
+df2a64107c72ddb3a53ae4673c1b9c083e430a617ee4d82e27070f6642530a75 d0d2d1bf95fd66adafeca119cc1e6da0e7797aef CCTT_Public_Posted_Exit_Price_exact_2f1d798_review.patch
+3bdc280c162da93c4cd3cc504587a4e07c967332fd53453af71e86c5702eaae0 9209c09588f931781a5adbd0f9db3b1f3941f88a CCTT_Public_Direct_Exit_Receipt_exact_2f1d798_offline_review.patch
+75d44927f9705b207d5b261b768845c3b0f6cbf8199f9ba8160596ae64a25e8a 253c1fda268f7cc93f751613311cc5a2ab150934 CCTT_Public_Protective_Reconciliation_Plan_exact_2f1d798_offline_review.patch
+d4246e47386b9810f9b7efb72506ff2a29915f075b527d3d1e78592b4d73ec68 0761345c54ca78a557357fb4dbdd34ac418f5912 CCTT_Daily_PnL_Account_Identity_exact_e1912bf_review.patch
+1b16858755656798a27fc585d028baec71016152bc3de1172113235e5fd4eaf2 e5c6ea4a8bf5bccc986f55baf5a20ca5adc64d7b CCTT_Shadow_Signal_Integrity_exact_e1912bf_review.patch
+2e5f1b3ae824150af9335aa11cb60f4127384a5059fa79d35d1025682c7c1ee4 08ab0bbe61a07eac3cc778d4f05c1416372e9712 CCTT_Integrated_Exit_Receipt_Review_after_exact_e1912bf.patch
+49762becf9506e77762d6d920a0543750c6af64f970dafbdd0725491e51e2b73 8afff53697afa0b62b45478fb1905c86a3ce8c52 CCTT_Exit_Timestamp_Provenance_after_exact_e1912bf.patch
+74fe9e5a50851f2b2dca859ad4b6cc9a994b12952d83e64f87ffb148947516a9 bce9bb16bdaa7dcf4276a76bc3168b516abdfc36 CCTT_Government_Novelty_Provenance_after_exact_e1912bf.patch
+f083d40dd4c1ef39fb6455f3b5a8c7f9561c51c10f8df8b5ca2eb4c02056e955 84ff4b10f1dc97813cc3af5ff0dc0ef4e18676f9 CCTT_Contract_Surge_Comparability_after_exact_e1912bf.patch
+d486ef7221bbd14ec44bc39c304abbc98fa49c65fd7c8c7fd94ad226e652b304 552fab5872a2589b235dc523eef47a6aef613051 CCTT_Insider_Purchase_Source_after_exact_e1912bf.patch
+a7193a789765bbe6deed0136229850e6b05e21183d8202db9f6b2dfc935d0742 7899cbada943196466dfccca15e9b30d19264087 CCTT_PM_Regime_Anchor_Evidence_after_exact_e1912bf.patch
+efae8cc93901efcb89a49d09b6bec418034c033cd818b35732d42d5fbe8b25a5 8a4d1cf13f428ccf34f48db918fca8f9254c99ca CCTT_PM_Target_Basis_Evidence_after_exact_e1912bf.patch
+aae90f4e2d0c2cb4cba12bb5cfdf326c97663720514c67ce86689bb9e3cd7557 b60029ee0b5b58dd69ec56bf88333cf801b7eb7f CCTT_Learning_Score_Basis_after_exact_e1912bf.patch
+556ce64e5f081de25fd07b7fd816784177db358035027cbcfbad0083db822c79 11b69c8ce48fa836008a6c6f2b6af368e4d0e2cb CCTT_Trade_Score_Basis_after_exact_e1912bf.patch
+8f5d38967fa360b33895e50fd6c67d0e93217c5c217285cb198f5b4e2af0ceea 9cdb1c42636a1c23198de55d54edf1a03a1102d1 CCTT_Case_Confidence_Basis_after_exact_e1912bf.patch
+c32c0b0a17cb9b604d5a33912359e1ec71aab5c5d1fef36750e6df77ecc49e47 eacf6ffce70bbb5bd6cbc5539d9a2ffffc8aea4e CCTT_Public_Protection_Analytics_after_exact_e1912bf.patch
+b81fdc1515e6df9c43f90a76c5f55973d085901c469db51f0b9c011d5c423c3f cbe49fd1eb3d54cec2bf4aae58f78ef814192d72 CCTT_Saved_Protection_Account_Evidence_after_exact_e1912bf.patch
+0deadbe398fd25db3bf6e9253dca643343e68ce6a6157ed4a586077adc490873 49c8f88933f9d5af5a894c6141b482c417c8fc7b CCTT_Public_Portfolio_Membership_after_exact_e1912bf.patch
+4b06da4323ea625f0fc33e4c6bbc5970e2a990a172e834f7b8e07b54b41dd9be 9fc1edb27b97528fc485c37f5f626cf7f4b9b01f CCTT_Public_PM_Entry_Plan_Enforcement_after_exact_e1912bf.patch
+1db61e33a1615e866629e4bf53f1f690ee9f67e303c1eb9a726de0b8bbc8f852 f13603540c3f7d6aafe796f199835323f0e7bf72 CCTT_CommandCenter_Public_Risk_Identity_after_exact_e1912bf.patch
+ca618e4e115854440e70b30cd0a8f6b7cd05b26c67ea96a5b4d520d16ac95448 6deea2ce0d54c7ced7ca029f0d753e2d8ae0d9a4 CCTT_PM_Label_Qualification_Integrity_after_exact_e1912bf.patch
+6d9024b6859e8ea537d98aaa6f5ef47c9c9c77dacc5d8b4d8cdfbd013e5e27ef 68367822a63c2e3afd12558fe85174bafdf104e6 CCTT_Lottery_Halt_Qualification_after_exact_e1912bf.patch
+0ff45b8606b3926323e6f81d38e3dfbdfaa13d528d62eff461c4f03f56bbede2 560e1719eb5f38a46252980412d387c983e29dc2 CCTT_Public_Halt_Receipt_Integrity_after_exact_e1912bf.patch
+2467061289edc4b14a2e9cce3416bb2388d347b1c18a43383f42bd4d768b144c c4d6cedd804c13a04c107b5613180115c7ae1d7e CCTT_PM_Numeric_Qualification_Integrity_after_exact_e1912bf.patch
+623a587d8b8dcdbaf2264eca9828d913c619ff2dddd0ec5747fa97098cea28d9 eb69a8b3d89ffcd716021186ddf89553363a0a16 CCTT_PM_Funding_Authority_after_exact_e1912bf.patch
+4455bd9324e2b0d748ebd233ad9e34c77145bcaf480a6c61edc82dc184885b01 36d2b9db4168acb0c9484eb95b8e431385570184 CCTT_PM_Fallback_Risk_Credit_after_exact_e1912bf.patch
+bab50e33839ee094838b51c4bb0fe4f493b6bfe34adcb6e9db1e7e7213d09873 9ba052f8d0f1a0c7e4e5bc7f2953e1a9d3beecd1 CCTT_Frontend_Connectivity_Review_after_exact_e1912bf.patch
+c60bed6fd37b9af0c572311bc41e112962228e51a83a72296db6a461b460de97 f755e695006af3168a16a6a6116f162217b1fe05 CCTT_Frontend_Evidence_Receipt_Continuity.patch
+ccb54bb22d32802dd569a14987955d4c238d0d4b8bee11520b4d220c22b6e1af 8ccb255958f3c1ca7ed197163c23045ccc5fd0ab CCTT_Frontend_Public_Session_Window_Receipt.patch
+98a6d92c1c5c31863225b3fb584bf761052b4896df0c2011287862314062acd1 124124a8631b8df322911671f40b7fc6b5da9397 CCTT_Frontend_Chart_Company_Identity.patch
+3d279c94dabb42b376d5bc60c9ade948d17fa59c225ade565df097160f9507c6 42a2b670bc9ba77f0f873d6f965a9b287e152daf CCTT_Kronos_Historical_Chart_Time_Basis.patch
+f310af14f0ba23b896e8c1b73f7b8f6100e574962ee5a2c610c53dcaf55afe8c 92633c2d2a3a253d76966ac89a5354eda2418606 CCTT_Frontend_Chart_History_Receipt.patch
+PATCH_LEDGER
 ```
 
 Run tests using the repository's approved offline environment; never configure broker credentials or live execution for this review. For reproducibility only, the controlled test-session fixture below freezes the implicit clock in three ordinary-session mock test files. This avoids the genuine Dec 24 early-close entry hold creating the same 93 calendar-dependent failures in both baseline and candidate. Explicit timestamp arguments and the separate holiday tests remain unchanged; runtime source and broker flags are not modified.
@@ -134,7 +149,7 @@ Save the above as a separate test plugin `controlled_test_session.py` outside th
 
 ## Verification and release boundary
 
-- Full combined offline run: 2,396 passed, 14 skipped, 154 deselected, 126 subtests passed; zero xfails. Artifact 16 added 20 passing provenance assertions/tests, including 14 delayed-poll receipt cases that failed against the prior stack. 269 frontend tests passed across 30 suites and the optimized production build compiled for the 29-artifact stack; #30 changes backend only.
+- Full combined offline run through #41: 2,427 passed, 14 skipped, 154 deselected, 126 subtests passed. 477 frontend tests across 34 suites and optimized production build. Independent reporting/frontend subset exact main+#13+#26+#27+#29+#36–41: 1,816 backend, 475 frontend tests and optimized production build. These are offline fixture results, not a verified live system.
 - Six overlapping changes were resolved individually, retaining strict recovery-key receipt validation, account-binding/retry durability and conditional progress updates.
 - Evidence still missing: independently bound current-account snapshot, actual original/replacement order disposition and working quantity, live post-poll confirmation, exact deployed-version preflight, and production approval. A 404 replacement lookup is ambiguous, not proof of rejection; fractional holdings may legitimately require monitored exits rather than broker-native stops.
 - Older cross-collection phase ledger atomicity remains a separate review topic. Artifact 16 distinguishes broker fill times from polling/observation time, refuses missing or conflicting timing without invalidating known cash or share quantities, and leaves direct receipt hold-time learning unverified until posted accounting. Legacy poll timestamps are not trusted. No claim of actual giveback timing or live causality.
@@ -162,4 +177,6 @@ Save the above as a separate test plugin `controlled_test_session.py` outside th
 - Artifact 38, shared Public equity calendar-window display. Previously desktop and mobile derived a market LIVE label from weekday/time only, including Christmas and after the 13:00 early close; mobile ENABLED color also compared to LIVE. Existing authenticated trading-status read now adds a timestamped calendar model receipt using the existing pure Public session schedule, with distinct CORE, EXTENDED, OVERNIGHT, CLOSED and UNKNOWN states and early-close entry hold. It does not verify broker/account/instrument eligibility or authorize orders. Missing, invalid, future or expired receipts become UNKNOWN on both widths (30-second expiry); ET clock remains separate. No new polling route or broker call; no trading authority change. 10 backend and 11 frontend new tests; initial 10+11 fail against previous source including missing receipt selectors. All 144 page mounts and 90 tab interactions rechecked in both builds: 48 closed fixtures, 96 unavailable/unknown fixtures; 2,298 mock GETs across 115 routes, zero unexpected mutations or crashes. Combined 2,406 backend/14 skipped/154 deselected/126 subtests; 459 frontend/33 suites and production build. Independently tested narrow exact main+#13+#26+#27+#29+#36+#37+#38: 1,795 backend/14 skipped/153 deselected/126 subtests; 457 frontend/33 suites and production build. All five changed paths cleanly replayed byte-matched. Real browser, native and live VPS/provider verification remain outstanding.
 - Artifact 39 company profile and chart evidence. Previously a mismatched or HTTP 200 false company payload could replace the requested company's data, secondary missing/mismatched data could appear ready, and missing option chain/normalized default-zero volume could display neutral flow. Keyed profile frame binds route, canonical matching primary/secondary receipts, aborts old requests, preserves only valid same-symbol primary on refresh failure with stale warning; confirmed empty PM dossier distinguished from failed receipt. Measured zero IV, volume and scan counts preserved, missing values not zero/one. Added explicit raw volume/OI observation flags in existing Alpaca/Public option chain normalization and additive flow_evidence field; no new polling/provider calls, numeric flow signals or execution-rule changes; source rows missing/fallback/conflicting/defaulted counts are unknown, not measured neutral. Options chart explicitly underlying and rejects conflict with OCC contract root; TradingView external bare-symbol resolution unverified, safe retry/open link, malformed ticker no iframe. Kronos chart consumes only matching successful price and candle-suite receipts, wrong-symbol rows/primary rejected, failed SPY forecast no cone, unavailable source not green. 5 initial backend and 12 frontend failures; 14 new backend and 12 frontend tests. Combined 2,420 backend/14 skipped/154 deselected/126 subtests; 471 frontend/34 suites and optimized build. Narrow exact main+#13+#26+#27+#29+#36+#37+#38+#39: 1,809 backend/14 skipped/153 deselected/126 subtests, 469 frontend/34 suites and build. Both 144 mocked workspace mounts, 90 internal tab interactions, 2,298 GETs/115 runtime paths, zero crashes/unexpected mutations; 8 changed paths clean replay byte identical. Live chart/provider/exchange resolution and actual deployed/native verification not established. Laptop offline despite specific read-only live audit authorization; no changes to live account or order behavior.
 - Artifact 40 Kronos chart time/basis. Reproduced date-only Dec24 close incorrectly displaying Dec23 in Eastern/Pacific local formatting; separately actual $100 close with $110 forecast anchor incorrectly plotted $110 as an actual point. Explicit daily session dates retained; timezone-aware timestamp dates use Eastern exchange display, invalid date or ambiguous naive timestamp not observations. Forecast input and target remain separate from historical actual line; source/as-of/target explicitly unavailable if not retained; input marker no longer called NOW. Four initial regressions, five added tests, full 476 frontend/34 suites and optimized build; narrow exact main+#13+#26+#27+#29+#36+#37+#38+#39+#40 474 frontend/34 suites and build. Both 144 mock mounts,90 internal tabs,2298 GETs115 paths, no unexpected writes/crashes. Two files replay byte-identical; backend 2,420 full/1,809 narrow unchanged, no forecast-model/price source/strategy behavior change. SPY history cache coverage and actual provider provenance remain separate leads. Production audit: reported checkpoint Quality overview can write events and repull stale snapshots, execution-gate GET can persist truth, GeoRisk GET refresh writes snapshot. No unfiltered live navigation: classify by verified source, allow only truly read-only normal calls, intercept effectful/unclassified requests in fixture layout if supported, otherwise inspect already-rendered state or use isolated test source. No live access verified.
+- Artifact 41, Kronos chart history request scope and source receipt. Reproduced a 5-bar strategy cache satisfying a 140-day chart request and a configured provider chain masquerading as the actual provider. Display-only chart history separately caches exact symbol/request size, using an explicit PostgreSQL composite natural key with snapshot-only writes (no historical event accumulation). Existing strategy get_history/cache and numeric behavior unchanged. The original Public-then-Massive route is retained; first display request for an uncached scope may require a normal history fetch, no new polling or provider. Receipt identifies actual provider, observed count, date range, fetch time, cache state and provider-specific request basis (Public daily bar cap; Massive calendar lookback plus ten days); never asserts complete data. Unverified legacy receipts do not present source or completeness as known. Invalid prices, conflicting response labels, and unavailable source do not become observations. UI distinguishes received and shown rows. Three initial backend regression failures; seven new backend tests and one frontend test. Full 2,427 backend/14 skipped/154 deselected/126 subtests, 477 frontend/34 suites and build; independently applied narrow exact main+#13+#26+#27+#29+#36–41: 1,816 backend/14 skipped/153 deselected/126 subtests, 475 frontend/34 suites and build. Both 144 workspace mounts, 90 tab interactions, 2,298 mock GETs/115 paths, zero unexpected mutations/crashes/missing routes. Six touched paths byte-matched independently within each full/narrow base. Native/live/browser/provider verification remains pending; no orders or deployment.
+- Repaired reconstruction command: all 41 ledger entries and immutable source now included, with automatic SHA256 and Git blob verification. The old shell snippet stopped at 27 despite a 40-entry ledger; do not use it.
 - Do not infer a trading edge from software tests; no live strategy rollout is approved by this manifest.
