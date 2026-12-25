@@ -2019,6 +2019,8 @@ async def reconcile() -> dict[str, Any]:
             {"broker_base": BROKER_BASE, "status": "OPEN", "protective_order_id": {"$exists": True, "$ne": None}},
             {"_id": 0},
         ).to_list(500)
+        receipt_remaining = {}
+        unverified_receipts = set()
         for trade in protective_trades:
             protective_id = trade.get("protective_order_id")
             try:
@@ -2033,9 +2035,25 @@ async def reconcile() -> dict[str, Any]:
             protective_status = str(protective.get("status") or protective.get("orderStatus") or "").upper()
             if _num(protective.get("filledQuantity") or protective.get("filled_quantity")) > 0:
                 cumulative_exit_qty = _num(protective.get("filledQuantity") or protective.get("filled_quantity"))
-                exit_price = _num(protective.get("averagePrice") or protective.get("average_price") or protective.get("limitPrice") or protective.get("limit_price"))
+                exit_price = _num(protective.get("averagePrice") or protective.get("average_price"))
                 prior_exit_qty = _num(trade.get("protective_filled_qty"))
+                order_basis = _num(trade.get("protective_order_qty"), _qty(trade) + prior_exit_qty)
+                if _num(trade.get("qty_total")) > 0:
+                    order_basis = min(order_basis, _num(trade.get("qty_total")))
+                if cumulative_exit_qty > order_basis + 1e-8 or exit_price <= 0:
+                    reason = "protective_fill_exceeds_lot" if cumulative_exit_qty > order_basis + 1e-8 else "protective_fill_price_unverified"
+                    unverified_receipts.add(trade.get("client_order_id"))
+                    await db.tf_trades.update_one(
+                        {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
+                        {"$set": {"protective_order_status": protective_status,
+                                  "protective_receipt_reason": reason,
+                                  "broker_exit_verified": False, "broker_exit_price": None,
+                                  "realized_pnl": None, "realized_pl_pct": None}})
+                    await _record_exit_attempt_blocked(_symbol(trade), reason)
+                    poll_errors += 1
+                    continue
                 exit_qty = max(0.0, cumulative_exit_qty - prior_exit_qty)
+                receipt_remaining[trade.get("client_order_id")] = min(_qty(trade), max(0.0, order_basis - cumulative_exit_qty))
                 if exit_qty <= 0 or exit_price <= 0:
                     await db.tf_trades.update_one(
                         {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
@@ -2046,8 +2064,8 @@ async def reconcile() -> dict[str, Any]:
                 # The portfolio snapshot may already include these fills.
                 # Derive from the sell order's original quantity, not from a
                 # holding that has already been reduced by the same fill.
-                order_basis = _num(trade.get("protective_order_qty"), _qty(trade) + prior_exit_qty)
                 remaining = min(_qty(trade), max(0.0, order_basis - cumulative_exit_qty))
+                receipt_remaining[trade.get("client_order_id")] = remaining
                 update = {
                     "protective_order_status": protective_status,
                     "protective_filled_qty": cumulative_exit_qty,
@@ -2113,6 +2131,10 @@ async def reconcile() -> dict[str, Any]:
         rows = await db.tf_trades.find({"broker_base": BROKER_BASE, "status": "OPEN"}, {"_id": 0}).to_list(500)
         updated = closed = 0
         for trade in rows:
+            if trade.get("client_order_id") in unverified_receipts:
+                # A stale portfolio snapshot cannot resolve a contradictory or
+                # unpriced receipt. Keep the lot open for reconciliation.
+                continue
             ticker = _symbol(trade)
             position = positions.get(ticker)
             if position:
@@ -2124,7 +2146,7 @@ async def reconcile() -> dict[str, Any]:
                     {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
                     {"$set": {
                         "fill_status": "FILLED" if qty > 0 else trade.get("fill_status", "PENDING"),
-                        "qty_remaining": qty,
+                        "qty_remaining": min(qty, receipt_remaining.get(trade.get("client_order_id"), qty)),
                         "qty_total": max(qty, _num(trade.get("qty_total"))),
                         "filled_avg_price": _num(trade.get("filled_avg_price")) or unit_cost,
                         "broker_cost_basis_unit": unit_cost,

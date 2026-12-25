@@ -76,6 +76,40 @@ def lifecycle(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("receipt,expected", [
+    ({"status": "FILLED", "filledQuantity": 2, "limitPrice": 8}, 2),
+    ({"status": "FILLED", "filledQuantity": 3, "averagePrice": 8}, 2),
+    ({"status": "PARTIALLY_FILLED", "filledQuantity": 0.4, "averagePrice": 8}, 1.6),
+])
+async def test_direct_receipt_does_not_invent_or_overwrite_lot(lifecycle, monkeypatch, receipt, expected):
+    trade, _, client, _ = lifecycle
+    trade.update(protective_order_id="direct", protective_order_qty=2,
+                 protective_stop_price=9, protective_filled_qty=0)
+    client.orders["direct"] = receipt
+    closes = []
+    alerts = []
+    async def close(**kwargs):
+        closes.append(kwargs)
+    async def alert(*args):
+        alerts.append(args)
+    monkeypatch.setattr(lottery, "close_filled_lottery_entry", close)
+    monkeypatch.setattr(public_execution, "_record_exit_attempt_blocked", alert)
+    await public_execution.reconcile()
+    assert trade["status"] == "OPEN"
+    assert trade["qty_remaining"] == expected
+    if "averagePrice" not in receipt or receipt["filledQuantity"] > 2:
+        assert not trade.get("broker_exit_verified")
+        assert trade.get("broker_exit_price") is None
+        assert trade.get("realized_pnl") is None
+        assert closes == []
+        assert alerts
+    else:
+        await public_execution.reconcile()
+        assert trade["qty_remaining"] == expected
+        assert len(closes) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["CANCELLED", "CANCELED", "EXPIRED", "REJECTED", "FAILED"])
 async def test_terminal_partial_entry_has_protection(lifecycle, status):
     trade, _, client, _ = lifecycle
