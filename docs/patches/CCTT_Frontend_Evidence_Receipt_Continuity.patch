@@ -1,0 +1,713 @@
+--- a/frontend/src/components/IntelPage.jsx
++++ b/frontend/src/components/IntelPage.jsx
+@@ -162,7 +162,8 @@
+   const [lanesOpen, setLanesOpen] = useState(false);
+   const [laneLimit, setLaneLimit] = useState(24);
+   const [selected, setSelected] = useState(null);
+-  const [watching, setWatching] = useState(null);
++  const [watching, setWatching] = useState(() => new Set());
++  const watchPending = useRef(new Set());
+   const [lastError, setLastError] = useState("");
+   const [failedFeeds, setFailedFeeds] = useState([]);
+   const mounted = useRef(false);
+@@ -443,14 +444,19 @@
+   }, [intel]);
+ 
+   const addToWatchlist = async (ticker) => {
++    const expected = typeof ticker === "string" ? ticker.trim().toUpperCase().replace(/^\$+/, "") : "";
++    if (!expected || watchPending.current.has(expected)) return;
++    watchPending.current.add(expected);
++    setWatching(new Set(watchPending.current));
+     try {
+-      setWatching(ticker);
+-      await axios.post(`${API}/watchlist`, { ticker });
+-      toast.success(`Added ${ticker} to watchlist`);
++      const { data } = await axios.post(`${API}/watchlist`, { ticker: expected });
++      if (data?.ok !== true || data.ticker !== expected) throw new Error("Watchlist receipt missing or mismatched");
++      toast.success(`Added ${expected} to watchlist`);
+     } catch {
+-      toast.error(`Could not add ${ticker}`);
++      toast.error(`Could not confirm ${expected} was added; check the watchlist before retrying`);
+     } finally {
+-      setWatching(null);
++      watchPending.current.delete(expected);
++      if (mounted.current) setWatching(new Set(watchPending.current));
+     }
+   };
+ 
+@@ -602,7 +608,7 @@
+                     selected={selected === row.ticker}
+                     onSelect={() => setSelected(selected === row.ticker ? null : row.ticker)}
+                     onWatch={() => addToWatchlist(row.ticker)}
+-                    watching={watching === row.ticker}
++                    watching={watching.has(String(row.ticker || "").trim().toUpperCase().replace(/^\$+/, ""))}
+                   />
+                 ))}
+               </div>
+--- a/frontend/src/components/IntelTabDisplayAudit.test.jsx
++++ b/frontend/src/components/IntelTabDisplayAudit.test.jsx
+@@ -108,7 +108,7 @@
+ 
+ test("watch remains an explicit single watchlist POST", async () => {
+   fixtures["/scan/latest"] = { results: [{ ticker: "WATCHME" }] };
+-  axios.post.mockResolvedValue({ data: {} });
++  axios.post.mockResolvedValue({ data: { ok: true, ticker: "WATCHME" } });
+   await act(async () => root.render(<IntelPage />));
+   await clickText("EXPAND"); await clickText("WATCH");
+   expect(axios.post).toHaveBeenCalledTimes(1);
+@@ -133,3 +133,20 @@
+   expect(configs.every(config => config.signal.aborted)).toBe(true);
+   root = createRoot(container);
+ });
++
++test.each([{ok:false,reason:"write rejected"},{ok:true,ticker:"OTHER"},{ok:true},{}])("watchlist only reports success for matching receipt: %j", async data=>{
++  fixtures["/scan/latest"]={results:[{ticker:"WATCHME"}]};
++  axios.post.mockResolvedValueOnce({data});
++  await act(async()=>root.render(<IntelPage/>));
++  await clickText("EXPAND");await clickText("WATCH");
++  const {toast}=require("sonner");
++  expect(toast.success).not.toHaveBeenCalled();
++  expect(toast.error).toHaveBeenCalled();
++});
++test("matching watchlist receipt reports success",async()=>{
++  fixtures["/scan/latest"]={results:[{ticker:"WATCHME"}]};
++  axios.post.mockResolvedValueOnce({data:{ok:true,ticker:"WATCHME"}});
++  await act(async()=>root.render(<IntelPage/>));
++  await clickText("EXPAND");await clickText("WATCH");
++  expect(require("sonner").toast.success).toHaveBeenCalledWith("Added WATCHME to watchlist");
++});
+--- a/frontend/src/components/TruthReviewPage.jsx
++++ b/frontend/src/components/TruthReviewPage.jsx
+@@ -20,6 +20,8 @@
+ const texts = value => Array.isArray(value) ? value.filter(item => typeof item === "string") : [];
+ const text = value => typeof value === "string" || (typeof value === "number" && Number.isFinite(value)) || isValidElement(value) ? value : "--";
+ const numeric = value => value == null || typeof value === "boolean" || String(value).trim() === "" ? null : Number.isFinite(Number(value)) ? Number(value) : null;
++const reportShape = value => isRecord(value) && value.ok !== false && isRecord(value.overall)
++  && isRecord(value.systems) && isRecord(value.investor_packet);
+ const columns = width => `repeat(auto-fit, minmax(min(${width}px, 100%), 1fr))`;
+ 
+ export default function TruthReviewPage() {
+@@ -30,6 +32,8 @@
+   const [refreshing, setRefreshing] = useState(false);
+   const [packetBusy, setPacketBusy] = useState(false);
+   const [displayError, setDisplayError] = useState("");
++  const [readFailed, setReadFailed] = useState(false);
++  const manualPending = useRef(false);
+   const mounted = useRef(false);
+   const pending = useRef(null);
+   const nextReadAt = useRef(0);
+@@ -39,7 +43,7 @@
+   useEffect(() => { setPackets(records(packetDisplay.data?.packets)); }, [packetDisplay.data, packetDisplay.updatedAt]);
+ 
+   const load = useCallback(async (force = false) => {
+-    if (!mounted.current || (!force && (document.visibilityState === "hidden" || Date.now() < nextReadAt.current)) || pending.current) return;
++    if (manualPending.current || !mounted.current || (!force && (document.visibilityState === "hidden" || Date.now() < nextReadAt.current)) || pending.current) return;
+     nextReadAt.current = Date.now() + 60000;
+     const controller = new AbortController();
+     pending.current = controller;
+@@ -48,9 +52,15 @@
+       // The review calls QC/execution producers internally. Preserve its
+       // cadence and persist:false rather than treating it as a pure cache read.
+       const response = await axios.get(`${API}/truth_review/overview`, { params: { persist: false }, timeout: 20000, signal: controller.signal });
+-      if (mounted.current && !controller.signal.aborted) { setData(response.data); setDisplayError(""); }
++      if (mounted.current && !controller.signal.aborted) {
++        if (!reportShape(response.data)) throw new Error("Invalid Truth Review report");
++        setData(response.data); setReadFailed(false); setDisplayError("");
++      }
+     } catch (error) {
+-      if (mounted.current && !controller.signal.aborted) setDisplayError("Truth overview could not refresh. Last loaded values may be outdated.");
++      if (mounted.current && !controller.signal.aborted) {
++        setReadFailed(true);
++        setDisplayError("Truth overview could not refresh. Last loaded values may be outdated.");
++      }
+     } finally {
+       if (pending.current === controller) pending.current = null;
+       if (mounted.current && !controller.signal.aborted) setLoading(false);
+@@ -69,33 +79,51 @@
+   useDisplayRefresh(() => load(true));
+ 
+   const refresh = async () => {
+-    if (refreshing) return;
++    if (manualPending.current) return;
++    manualPending.current = true;
++    pending.current?.abort();
++    pending.current = null;
+     setRefreshing(true);
+     try {
+       const { data: result } = await axios.post(`${API}/truth_review/refresh`, null, { timeout: 30000 });
+-      if (result?.ok !== true || !isRecord(result.overview)) throw new Error("Missing Truth Review receipt");
+-      setData(result.overview);
+-      await load(true);
++      if (result?.ok !== true || !reportShape(result.overview)) throw new Error("Missing Truth Review receipt");
++      if (!mounted.current) return;
++      setData(result.overview); setReadFailed(false); setDisplayError("");
++      // The write already returned the new overview; refresh actual persisted
++      // ledger/packet reads instead of re-reading the overview alone.
++      await Promise.allSettled([ledgerDisplay.refreshAfterMutation(), packetDisplay.refreshAfterMutation()]);
+     } catch (error) {
++      setReadFailed(true);
+       setDisplayError(`Truth Review refresh not confirmed: ${error.message || "unknown outcome"}`);
+     } finally {
+-      setRefreshing(false);
++      manualPending.current = false;
++      nextReadAt.current = Date.now() + 60000;
++      setLoading(false); setRefreshing(false);
+     }
+   };
+ 
+   const packet = async () => {
+-    if (packetBusy) return;
++    if (manualPending.current) return;
++    manualPending.current = true;
++    pending.current?.abort();
++    pending.current = null;
+     setPacketBusy(true);
+     try {
+       const { data: result } = await axios.post(`${API}/truth_review/weekly_packet`, null, { timeout: 30000 });
+       if (result?.ok !== true || typeof result.packet_type !== "string" || !Number.isFinite(Date.parse(result.generated_at)))
+         throw new Error("Missing weekly packet receipt");
+-      setPackets([result, ...packets].slice(0, 8));
+-      await load(true);
++      if (!mounted.current) return;
++      setPackets(previous => [result, ...previous.filter(row => row.generated_at !== result.generated_at || row.week_of !== result.week_of)].slice(0, 8));
++      if (reportShape(result)) { setData(result); setReadFailed(false); }
++      setDisplayError("");
++      await Promise.allSettled([packetDisplay.refreshAfterMutation(), ledgerDisplay.refreshAfterMutation()]);
+     } catch (error) {
++      setReadFailed(true);
+       setDisplayError(`Weekly packet not confirmed: ${error.message || "unknown outcome"}`);
+     } finally {
+-      setPacketBusy(false);
++      manualPending.current = false;
++      nextReadAt.current = Date.now() + 60000;
++      setLoading(false); setPacketBusy(false);
+     }
+   };
+ 
+@@ -104,6 +132,11 @@
+   const investor = data?.investor_packet || {};
+   const holes = texts(overall.holes);
+   const score = numeric(overall.score);
++  const gate = typeof systems.qc?.gate_decision === "string" ? systems.qc.gate_decision.toUpperCase() : null;
++  const gateTone = readFailed || !gate || gate === "UNKNOWN" ? muted : gate === "PASS" ? green :
++    gate === "BLOCK" || gate === "SCOPED_BLOCK" ? red : amber;
++  const currentScoreTone = readFailed || !gate || gate === "UNKNOWN" ? muted :
++    gate !== "PASS" ? amber : scoreTone(score);
+   const malformed = [
+     ["holes", data, overall.holes, item => typeof item === "string"], ["proof points", data, investor.proof_points, item => typeof item === "string"],
+     ["next actions", data, investor.recommended_next_actions, item => typeof item === "string"], ["scheduler jobs", systems.scheduler, systems.scheduler?.jobs],
+@@ -117,11 +150,11 @@
+       title="TRUTH REVIEW"
+       headerRight={
+         <div style={{ display: "flex", gap: 10, flexWrap: "wrap", justifyContent: "flex-end" }}>
+-          <button onClick={packet} disabled={packetBusy} style={secondaryButton}>
++          <button onClick={packet} disabled={packetBusy || refreshing} style={secondaryButton}>
+             <Send size={15} className={packetBusy ? "spin" : ""} />
+             {packetBusy ? "PACKING" : "GENERATE PACKET"}
+           </button>
+-          <button onClick={refresh} disabled={refreshing} style={primaryButton}>
++          <button onClick={refresh} disabled={packetBusy || refreshing} style={primaryButton}>
+             <RefreshCw size={15} className={refreshing ? "spin" : ""} />
+             {refreshing ? "REFRESHING" : "REFRESH TRUTH"}
+           </button>
+@@ -143,16 +176,17 @@
+           </div>
+           <div style={scoreCard}>
+             <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+-              <ShieldCheck size={30} color={score >= 85 ? green : score >= 70 ? amber : red} />
++              <ShieldCheck size={30} color={currentScoreTone} />
+               <div>
+-                <div style={label}>READINESS SCORE</div>
+-                <div style={{ ...scoreValue, color: scoreTone(score) }}>{score == null ? "UNAVAILABLE" : `${score.toFixed(1)} / 100`}</div>
++                <div data-testid="truth-score-state" style={label}>{readFailed ? "LAST REPORTED READINESS SCORE" : "READINESS SCORE"}</div>
++                <div style={{ ...scoreValue, color: currentScoreTone }}>{score == null ? "UNAVAILABLE" : `${score.toFixed(1)} / 100`}</div>
+               </div>
+             </div>
+-            <div style={{ ...rating, color: scoreTone(score), borderColor: `${scoreTone(score)}66` }}>
++            <div style={{ ...rating, color: currentScoreTone, borderColor: `${currentScoreTone}66` }}>
+               {text(overall.rating)}
+             </div>
+             <div style={packetLine}>{text(investor.headline)}</div>
++            <div style={{ color: muted, fontSize: 11 }}>Reported {shortStamp(data?.generated_at)} · readiness score is not execution clearance.</div>
+           </div>
+         </section>
+ 
+@@ -161,7 +195,8 @@
+           <Metric label="OPTIONS CLOSED" value={systems.options?.realized?.sample ?? "--"} sub={`AVG ${pct(systems.options?.realized?.avg_pct)}`} color={metricTone(systems.options?.realized?.avg_pct)} />
+           <Metric label="CASE COURT" value={systems.case_court?.record?.graded ?? "--"} sub="FORWARD GRADED" color={accent2} />
+           <Metric label="KRONOS W/R" value={pct(systems.kronos?.direction_win_rate)} sub={`${systems.kronos?.calendar_days_scored ?? "--"} DAYS`} color={metricTone(numeric(systems.kronos?.direction_win_rate) == null ? null : numeric(systems.kronos.direction_win_rate) - 50)} />
+-          <Metric label="QC GATE" value={systems.qc?.gate_decision || "--"} sub={systems.qc?.truth_grade || "TRUTH"} color={systems.qc?.gate_decision === "BLOCK" ? red : systems.qc?.gate_decision === "WATCH" ? amber : systems.qc?.gate_decision ? green : muted} />
++          <Metric label="QC GATE" value={readFailed ? "UNVERIFIED" : gate || "--"}
++            sub={readFailed ? `Last reported: ${gate || "unknown"}` : systems.qc?.truth_grade || "TRUTH"} color={gateTone} />
+           <Metric label="LEDGER" value={Array.isArray(ledgerDisplay.data?.events) ? records(ledger).length : "--"} sub="RECENT EVENTS" color={accent} />
+         </section>
+ 
+@@ -220,8 +255,8 @@
+           ]} />
+           <SystemCard title="QC / EXECUTION" data={[
+             ["Truth", `${systems.qc?.truth_grade || "-"} / ${systems.qc?.truth_decision || "-"}`],
+-            ["Equity", typeof systems.qc?.execution?.equity_execution_enabled !== "boolean" ? "UNAVAILABLE" : systems.qc.execution.equity_execution_enabled ? "ON" : "OFF"],
+-            ["Options", typeof systems.qc?.execution?.options_execution_enabled !== "boolean" ? "UNAVAILABLE" : systems.qc.execution.options_execution_enabled ? "ON" : "OFF"],
++            ["Equity", readFailed ? "UNVERIFIED" : typeof systems.qc?.execution?.equity_execution_enabled !== "boolean" ? "UNAVAILABLE" : systems.qc.execution.equity_execution_enabled ? "ON" : "OFF"],
++            ["Options", readFailed ? "UNVERIFIED" : typeof systems.qc?.execution?.options_execution_enabled !== "boolean" ? "UNAVAILABLE" : systems.qc.execution.options_execution_enabled ? "ON" : "OFF"],
+             ["Blockers", Array.isArray(systems.qc?.blockers) ? systems.qc.blockers.length : "--"],
+           ]} />
+         </section>
+@@ -244,7 +279,9 @@
+                 </tbody>
+               </table>
+             </div>
+-            {!topLedger.length && <Empty text="No ledger events yet. Hit Refresh Truth to seed the ledger from existing systems." />}
++            {!topLedger.length && <Empty text={ledgerDisplay.error || !Array.isArray(ledgerDisplay.data?.events)
++              ? "Ledger events unavailable; no empty result confirmed."
++              : "No ledger events yet. Hit Refresh Truth to seed the ledger from existing systems."} />}
+           </Card>
+ 
+           <Card title="SCHEDULER / PACKETS">
+@@ -267,7 +304,9 @@
+                   <strong style={{ color: scoreTone(numeric(row.overall?.score)) }}>{text(row.overall?.rating)} {text(row.overall?.score)}/100</strong>
+                 </div>
+               ))}
+-              {!packets.length && <Empty text="No weekly truth packets generated yet." />}
++              {!packets.length && <Empty text={packetDisplay.error || !Array.isArray(packetDisplay.data?.packets)
++                ? "Weekly packet history unavailable; no empty result confirmed."
++                : "No weekly truth packets generated yet."} />}
+             </div>
+           </Card>
+         </section>
+@@ -332,9 +371,9 @@
+ 
+ function Metric({ label, value, sub, color }) {
+   return (
+-    <div style={metric}>
++    <div data-testid={`truth-metric-${label}`} style={metric}>
+       <div style={labelStyle}>{label}</div>
+-      <div style={{ ...metricValue, color }}>{text(value)}</div>
++      <div data-testid="truth-metric-value" style={{ ...metricValue, color }}>{text(value)}</div>
+       <div style={metricSub}>{sub}</div>
+     </div>
+   );
+--- a/frontend/src/components/QualityPage.jsx
++++ b/frontend/src/components/QualityPage.jsx
+@@ -50,6 +50,8 @@
+   const [watchdogRunning, setWatchdogRunning] = useState(false);
+   const [repairing, setRepairing] = useState("");
+   const [displayError, setDisplayError] = useState("");
++  const [readFailed, setReadFailed] = useState(false);
++  const manualPending = useRef(false);
+   const mounted = useRef(false);
+   const pending = useRef(null);
+   const nextReadAt = useRef(0);
+@@ -59,7 +61,7 @@
+   useEffect(() => { setEvents(records(eventDisplay.data?.events)); }, [eventDisplay.data, eventDisplay.updatedAt]);
+ 
+   const load = useCallback(async () => {
+-    if (!mounted.current || document.visibilityState === "hidden" || pending.current || Date.now() < nextReadAt.current) return;
++    if (manualPending.current || !mounted.current || document.visibilityState === "hidden" || pending.current || Date.now() < nextReadAt.current) return;
+     nextReadAt.current = Date.now() + 30000;
+     const controller = new AbortController();
+     pending.current = controller;
+@@ -70,12 +72,15 @@
+       const response = await axios.get(`${API}/data_quality/overview`, { timeout: 14000, signal: controller.signal });
+       if (mounted.current && !controller.signal.aborted) {
+         if (!recordQualityReport(response.data)) throw new Error("Unrecognized QC report");
+-        setData(response.data); setDisplayError("");
++        setData(response.data); setReadFailed(false); setDisplayError("");
+       }
+     } catch (error) {
+-      if (mounted.current && !controller.signal.aborted) setDisplayError(error.message === "Unrecognized QC report"
+-        ? "QC overview returned unavailable or malformed lists. Last loaded values may be outdated."
+-        : "QC overview could not refresh. Last loaded values may be outdated.");
++      if (mounted.current && !controller.signal.aborted) {
++        setReadFailed(true);
++        setDisplayError(error.message === "Unrecognized QC report"
++          ? "QC overview returned unavailable or malformed lists. Last loaded values may be outdated."
++          : "QC overview could not refresh. Last loaded values may be outdated.");
++      }
+     } finally {
+       if (pending.current === controller) pending.current = null;
+       if (mounted.current && !controller.signal.aborted) setLoading(false);
+@@ -93,70 +98,83 @@
+ 
+   useDisplayRefresh(() => { nextReadAt.current = 0; load(); });
+ 
++  const beginAction = () => {
++    if (manualPending.current) return false;
++    manualPending.current = true;
++    pending.current?.abort();
++    pending.current = null;
++    return true;
++  };
++  const finishAction = () => {
++    manualPending.current = false;
++    nextReadAt.current = Date.now()+30000;
++    setLoading(false);
++  };
++  const refreshAuxiliary = () => Promise.allSettled([schedulerDisplay.refreshAfterMutation(), eventDisplay.refreshAfterMutation()]);
+   const repull = async () => {
+-    if (repulling) return;
++    if (!beginAction()) return;
+     setRepulling(true);
+     try {
+       const { data: fresh } = await axios.post(`${API}/data_quality/refresh`);
+       if (!recordQualityReport(fresh)) throw new Error("QC report missing");
+-      setData(fresh);
+-      const [schedulerRows, eventRows] = await Promise.all([
+-        axios.get(`${API}/scheduler/overview`, { timeout: 8000 }).then(r => r.data).catch(() => null),
+-        axios.get(`${API}/data_quality/events`, { params: { limit: 25 }, timeout: 8000 }).then(r => r.data).catch(() => ({ events: [] })),
+-      ]);
+-      setScheduler(schedulerRows);
+-      setEvents(eventRows.events || []);
++      if (!mounted.current) return;
++      setData(fresh); setReadFailed(false); setDisplayError("");
++      await refreshAuxiliary();
+     } catch (error) {
++      if (error.message !== "Cancelled") setReadFailed(true);
+       setDisplayError(`Action not confirmed: ${error.message || "unknown outcome"}`);
+     } finally {
++      finishAction();
+       setRepulling(false);
+     }
+   };
+ 
+   const remediate = async () => {
+-    if (remediating) return;
++    if (!beginAction()) return;
+     setRemediating(true);
+     try {
+       const { data: result } = await guardedPost(`${API}/data_quality/remediate`, null, { params: { limit: 18 } });
+       if (!recordQualityReport(result.overview)) throw new Error("Remediation report missing");
+-      setData(result.overview);
+-      const [schedulerRows, eventRows] = await Promise.all([
+-        axios.get(`${API}/scheduler/overview`, { timeout: 8000 }).then(r => r.data).catch(() => null),
+-        axios.get(`${API}/data_quality/events`, { params: { limit: 25 }, timeout: 8000 }).then(r => r.data).catch(() => ({ events: [] })),
+-      ]);
+-      setScheduler(schedulerRows);
+-      setEvents(eventRows.events || []);
++      if (!mounted.current) return;
++      setData(result.overview); setReadFailed(false); setDisplayError("");
++      await refreshAuxiliary();
+     } catch (error) {
++      if (error.message !== "Cancelled") setReadFailed(true);
+       setDisplayError(`Action not confirmed: ${error.message || "unknown outcome"}`);
+     } finally {
++      finishAction();
+       setRemediating(false);
+     }
+   };
+ 
+   const runWatchdog = async () => {
+-    if (watchdogRunning) return;
++    if (!beginAction()) return;
+     setWatchdogRunning(true);
+     try {
+       await guardedPost(`${API}/scheduler/watchdog`, null, { params: { auto_fix: true, max_repairs: 8, critical_only: false } });
+-      const { data: schedulerRows } = await axios.get(`${API}/scheduler/overview`, { timeout: 8000 });
+-      setScheduler(schedulerRows);
++      setReadFailed(true); // repair may change QC state; await next QC observation
++      await refreshAuxiliary();
+     } catch (error) {
++      if (error.message !== "Cancelled") setReadFailed(true);
+       setDisplayError(`Action not confirmed: ${error.message || "unknown outcome"}`);
+     } finally {
++      finishAction();
+       setWatchdogRunning(false);
+     }
+   };
+ 
+   const repairSource = async (key) => {
+-    if (!key || repairing) return;
++    if (!key || !beginAction()) return;
+     setRepairing(key);
+     try {
+       await guardedPost(`${API}/scheduler/repair/${encodeURIComponent(key)}`);
+-      const { data: schedulerRows } = await axios.get(`${API}/scheduler/overview`, { timeout: 8000 });
+-      setScheduler(schedulerRows);
++      setReadFailed(true); // repair may change QC state; await next QC observation
++      await refreshAuxiliary();
+     } catch (error) {
++      if (error.message !== "Cancelled") setReadFailed(true);
+       setDisplayError(`Repair not confirmed: ${error.message || "unknown outcome"}`);
+     } finally {
++      finishAction();
+       setRepairing("");
+     }
+   };
+@@ -172,7 +190,7 @@
+   const fallback = checks.filter(c => c.status === "FALLBACK");
+   const warnings = checks.filter(c => c.status === "WARN" || texts(c.warnings).length);
+   const gateKnown = typeof data?.trading_gate?.decision === "string";
+-  const gateOk = gateKnown && data.trading_gate.decision === "ALLOW" && blockersKnown && blockers.length === 0;
++  const gateOk = !readFailed && gateKnown && data.trading_gate.decision === "ALLOW" && blockersKnown && blockers.length === 0;
+   const remediation = data?.remediation || {};
+   const attempts = records(remediation.attempts);
+   const malformed = [
+@@ -230,9 +248,9 @@
+       <div style={{ display: "grid", gap: 18 }}>
+         <DataConfidenceStrip
+           items={[
+-            { label: "Trading Gate", value: data?.trading_gate?.decision || "CHECKING" },
+-            { label: "Execution Score", value: data?.execution_score == null ? "--" : `${data.execution_score}`, color: data?.execution_score >= 100 ? "#4ade80" : data?.execution_score >= 65 ? "#fbbf24" : "#f87171" },
+-            { label: "Critical Checks", value: Array.isArray(data?.checks) ? `${critical.filter(c => c.status === "LIVE" || c.status === "PASS").length}/${critical.length}` : "--", color: !Array.isArray(data?.checks) ? muted : critical.every(c => !c.blocks_trading) ? "#4ade80" : "#f87171" },
++            { label: "Trading Gate", value: readFailed ? "UNVERIFIED" : data?.trading_gate?.decision || "CHECKING" },
++            { label: "Execution Score", value: data?.execution_score == null ? "--" : readFailed ? `LAST ${data.execution_score}` : `${data.execution_score}`, color: readFailed ? muted : data?.execution_score >= 100 ? "#4ade80" : data?.execution_score >= 65 ? "#fbbf24" : "#f87171" },
++            { label: "Critical Checks", value: Array.isArray(data?.checks) ? `${critical.filter(c => c.status === "LIVE" || c.status === "PASS").length}/${critical.length}` : "--", color: readFailed || !Array.isArray(data?.checks) ? muted : critical.every(c => !c.blocks_trading) ? "#4ade80" : "#f87171" },
+             { label: "Fallbacks", value: Array.isArray(data?.checks) ? fallback.length : "--", color: fallback.length ? "#fbbf24" : muted, detail: "display-only tolerated" },
+             { label: "Warnings", value: Array.isArray(data?.checks) ? warnings.length : "--", color: warnings.length ? "#fbbf24" : muted },
+             { label: "Auto Remediation", value: remediation.pending_count == null ? "UNAVAILABLE" : remediation.pending_count ? "PENDING" : "CLEAR", detail: shortStamp(remediation.last_run_at) },
+@@ -252,7 +270,8 @@
+               {gateOk ? <ShieldCheck size={28} color={accent2} /> : <ShieldAlert size={28} color="#ef4444" />}
+               <div>
+                 <div style={gateLabel}>TRADING GATE</div>
+-                <div data-testid="qc-gate-decision" style={{ ...gateValue, color: !gateKnown ? muted : gateOk ? accent2 : "#ef4444" }}>{text(data?.trading_gate?.decision)}</div>
++                <div data-testid="qc-gate-decision" style={{ ...gateValue, color: readFailed || !gateKnown ? muted : gateOk ? accent2 : "#ef4444" }}>{readFailed ? "UNVERIFIED" : text(data?.trading_gate?.decision)}</div>
++                {readFailed && <div style={{ color: muted }}>Last reported: {text(data?.trading_gate?.decision)}</div>}
+               </div>
+             </div>
+             <div style={gatePolicy}>{text(data?.trading_gate?.policy)}</div>
+@@ -261,7 +280,7 @@
+         </section>
+ 
+         <section style={metricsGrid}>
+-          <Metric label="EXECUTION SCORE" value={loading ? "--" : `${data?.execution_score ?? "--"}`} sub={data?.trading_gate?.decision || "GATE"} color={(data?.execution_score || 0) >= 100 ? "#4ade80" : "#fbbf24"} />
++          <Metric label="EXECUTION SCORE" value={loading ? "--" : `${data?.execution_score ?? "--"}`} sub={readFailed ? "LAST REPORTED" : data?.trading_gate?.decision || "GATE"} color={readFailed ? muted : (data?.execution_score || 0) >= 100 ? "#4ade80" : "#fbbf24"} />
+           <Metric label="DATA QUALITY" value={loading ? "--" : `${data?.data_score ?? data?.score ?? "--"}`} sub="ALL SOURCES" color={accent} />
+           <Metric label="CRITICAL SCORE" value={loading ? "--" : `${data?.critical_score ?? "--"}`} sub={`${critical.length} CRITICAL`} color={accent2} />
+           <Metric label="BLOCKERS" value={blockersKnown ? blockers.length : "--"} sub="TRADING IMPACT" color={blockers.length ? "#ef4444" : muted} />
+@@ -357,7 +376,8 @@
+                 <span style={{ color: muted }}>{e.force_refreshed ? "force refresh" : "passive check"}</span>
+               </div>
+             ))}
+-            {!events.length && <Empty text="No QC events yet." />}
++            {!events.length && <Empty text={eventDisplay.error || !Array.isArray(eventDisplay.data?.events)
++              ? "QC event history unavailable; no empty result confirmed." : "No QC events yet."} />}
+           </div>
+         </Card>
+       </div>
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -143,8 +143,6 @@
+   const [status, setStatus] = useState(null);
+   const [scan, setScan] = useState(null);
+   const [activity, setActivity] = useState([]);
+-  const [watchlist, setWatchlist] = useState([]);
+-  const [alerts, setAlerts] = useState([]);
+   const [contracts, setContracts] = useState([]);
+   const [congress, setCongress] = useState([]);
+   const [squeezeLb, setSqueezeLb] = useState([]);
+@@ -159,16 +157,12 @@
+   const [dispatching, setDispatching] = useState(false);
+   const [selected, setSelected] = useState(null);
+ 
+-  const [tInput, setTInput] = useState("");
+-  const [aTicker, setATicker] = useState("");
+-  const [aPrice, setAPrice] = useState("");
+-
+   const [openPanel, setOpenPanel] = useState(null);
+   const [sidebarOpen, setSidebarOpen] = useState(false);
+ 
+   const displayReads = useMemo(() => [
+       ["/status", setStatus, 15000], ["/scan/latest", setScan, 15000],
+-      ["/activity?limit=20", data => setActivity(Array.isArray(data) ? data : []), 15000], ["/watchlist", data => setWatchlist(Array.isArray(data) ? data : []), 15000], ["/alerts", data => setAlerts(Array.isArray(data) ? data : []), 15000],
++      ["/activity?limit=20", data => setActivity(Array.isArray(data) ? data : []), 15000],
+       ["/contracts?days=90&min_amount=1000000", data => setContracts(data.contracts || []), 300000],
+       ["/congress/recent?days=30", data => setCongress(Array.isArray(data) ? data : []), 300000], ["/squeeze/leaderboard/top?limit=10", data => setSqueezeLb(Array.isArray(data) ? data : []), 60000],
+       ["/fy/status", setFyStatus, 300000], ["/scan/preview", setPreview, 60000], ["/scan/tabs", setScanTabs, 15000],
+@@ -224,20 +218,6 @@
+     }
+     setDispatching(false);
+   };
+-
+-  const fireToast = (cmd) => toast(`COMMAND DISPATCHED — ${cmd}`);
+-
+-  const addWatch = async () => {
+-    if (!tInput.trim()) return;
+-    try { await axios.post(`${API}/watchlist`, { ticker: tInput.trim() }); setTInput(""); refresh(true); } catch {}
+-  };
+-  const removeWatch = async (t) => { await axios.delete(`${API}/watchlist/${t}`); refresh(true); };
+-  const addAlert = async () => {
+-    if (!aTicker.trim() || !aPrice) return;
+-    try { await axios.post(`${API}/alerts`, { ticker: aTicker.trim(), target_price: parseFloat(aPrice) });
+-          setATicker(""); setAPrice(""); refresh(true); } catch {}
+-  };
+-  const removeAlert = async (t) => { await axios.delete(`${API}/alerts/${t}`); refresh(true); };
+ 
+   const results = useMemo(() => {
+     const r = [...((scan && scan.results) || [])];
+--- a/frontend/src/components/ScannerDisplay.test.jsx
++++ b/frontend/src/components/ScannerDisplay.test.jsx
+@@ -120,7 +120,9 @@
+   expect(axios.get).not.toHaveBeenCalled();
+   visibility.mockReturnValue("visible");
+   await act(async () => { document.dispatchEvent(new Event("visibilitychange")); await flush(); });
+-  expect(axios.get).toHaveBeenCalledTimes(13);
++  expect(axios.get).toHaveBeenCalledTimes(11);
++  expect(axios.get.mock.calls.map(([url]) => url)).not.toContain("/api/watchlist");
++  expect(axios.get.mock.calls.map(([url]) => url)).not.toContain("/api/alerts");
+   expect(container.querySelector('[data-testid="result-row-AAA"]')).not.toBeNull();
+   expect(axios.get.mock.calls.every(([url]) => !url.includes("force"))).toBe(true);
+ });
+--- /dev/null
++++ b/frontend/src/components/FrontendEvidenceReceipts.test.jsx
+@@ -0,0 +1,114 @@
++import React,{act} from "react";
++import {createRoot} from "react-dom/client";
++import axios from "axios";
++import QualityPage from "./QualityPage";
++import TruthReviewPage from "./TruthReviewPage";
++import {displayResource} from "../hooks/useDisplayResource";
++import {DISPLAY_REFRESH_EVENT} from "../hooks/useDisplayRefresh";
++jest.mock("../config",()=>({API:"/api"}));
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn(),defaults:{headers:{common:{}}}}));
++jest.mock("./CrtShell",()=>({CrtShell:({children,headerRight})=><main>{headerRight}{children}</main>,tokens:{}}));
++jest.mock("./Institutional",()=>({DataConfidenceStrip:({items})=><div>{items.map(item=><span key={item.label}>{item.label}: {item.value}</span>)}</div>,InstitutionalEmpty:({title,detail})=><div>{title}{detail}</div>}));
++let container,root,serial=0,fixtures;
++const flush=async()=>{for(let i=0;i<100;i++)await Promise.resolve()};
++const render=async Page=>act(async()=>{root.render(<Page/>);await flush()});
++const click=async name=>act(async()=>{const b=[...container.querySelectorAll("button")].find(x=>x.textContent.trim()===name);expect(b).toBeDefined();b.click();await flush()});
++const sync=async()=>act(async()=>{window.dispatchEvent(new Event(DISPLAY_REFRESH_EVENT));await flush()});
++const report=(score=95,gate="PASS")=>({ok:true,generated_at:"2026-12-25T15:00:00Z",overall:{score,rating:"OPERATIONAL",holes:[]},systems:{qc:{gate_decision:gate,execution:{equity_execution_enabled:true,options_execution_enabled:true}},scheduler:{jobs:[]}},investor_packet:{proof_points:[],recommended_next_actions:[]}});
++const qc=(decision="ALLOW")=>({ok:decision==="ALLOW",generated_at:"2026-12-25T15:00:00Z",execution_score:decision==="ALLOW"?100:0,checks:[],trading_gate:{decision,blockers:[]},remediation:{attempts:[]}});
++beforeEach(()=>{
++  jest.useFakeTimers();jest.setSystemTime(new Date("2026-12-25T15:00:00Z"));
++  global.IS_REACT_ACT_ENVIRONMENT=true;
++  sessionStorage.clear();axios.defaults.headers.common.Authorization="receipt-"+serial++;displayResource("/reset").dispose();
++  fixtures={"/truth_review/overview":report(),"/truth_review/ledger?limit=80":{ok:true,events:[]},"/truth_review/packets?limit=8":{ok:true,packets:[]},
++  "/data_quality/overview":qc(),"/scheduler/overview":{jobs:[],rows:[]},"/data_quality/events?limit=25":{ok:true,events:[]}};
++  axios.get.mockReset();axios.post.mockReset();
++  axios.get.mockImplementation(async url=>({data:fixtures[url.slice(4)]??{}}));
++  container=document.createElement("div");document.body.append(container);root=createRoot(container);
++});
++afterEach(async()=>{await act(async()=>{root.unmount();await flush()});container.remove();jest.useRealTimers();jest.restoreAllMocks()});
++test("Truth failed overview keeps historical score but marks current gate unverified",async()=>{
++ await render(TruthReviewPage);
++ expect(container.textContent).toContain("95.0 / 100");
++ fixtures["/truth_review/overview"]={ok:false,reason:"database unavailable"};
++ await sync();
++ expect(container.textContent).toContain("95.0 / 100");
++ expect(container.querySelector('[data-testid="truth-display-warning"]').textContent).toContain("outdated");
++ expect(container.querySelector('[data-testid="truth-score-state"]').textContent).toContain("LAST REPORTED");
++ expect(container.querySelector('[data-testid="truth-metric-QC GATE"]').textContent).toContain("UNVERIFIED");
++});
++test.each(["SCOPED_BLOCK","WATCH","UNKNOWN"])("Truth gate %s is never green",async gate=>{
++ fixtures["/truth_review/overview"]=report(95,gate);
++ await render(TruthReviewPage);
++ expect(container.querySelector('[data-testid="truth-metric-QC GATE"]').textContent).toContain(gate);
++ expect(container.querySelector('[data-testid="truth-metric-QC GATE"]').querySelector('[data-testid="truth-metric-value"]').style.color).not.toBe("rgb(74, 222, 128)");
++});
++test("Quality failed read does not display old ALLOW as current green authority",async()=>{
++ await render(QualityPage);expect(container.querySelector('[data-testid="qc-gate-decision"]').textContent).toBe("ALLOW");
++ axios.get.mockImplementation(async url=>{if(url.includes("/data_quality/overview"))throw new Error("offline");return {data:fixtures[url.slice(4)]??{}}});
++ await sync();
++ expect(container.querySelector('[data-testid="qc-gate-decision"]').textContent).toContain("UNVERIFIED");
++ expect(container.querySelector('[data-testid="qc-gate-decision"]').style.color).not.toBe("rgb(94, 234, 212)");
++ expect(container.textContent).toContain("Last reported: ALLOW");
++});
++test("Truth manual refresh reads the actual ledger again and displays returned event",async()=>{
++ await render(TruthReviewPage);
++ axios.post.mockResolvedValueOnce({data:{ok:true,overview:report(90),ledger:{ok:true}}});
++ fixtures["/truth_review/ledger?limit=80"]={ok:true,events:[{event_id:"fresh",ticker:"FRESHLEDGER",type:"scan_pick",payload:{}}]};
++ await click("REFRESH TRUTH");
++ expect(container.textContent).toContain("FRESHLEDGER");
++ expect(axios.get.mock.calls.filter(([url])=>url.includes("/truth_review/ledger")).length).toBe(2);
++});
++test("Truth packet refresh reloads persisted packets without pretending old cached empty list is current",async()=>{
++ await render(TruthReviewPage);
++ const packet={ok:true,packet_type:"weekly_truth_review",week_of:"2026-12-21",generated_at:"2026-12-25T15:01:00Z",overall:{score:90,rating:"OPERATIONAL"}};
++ axios.post.mockResolvedValueOnce({data:packet});fixtures["/truth_review/packets?limit=8"]={ok:true,packets:[packet]};
++ await click("GENERATE PACKET");
++ expect(axios.get.mock.calls.filter(([url])=>url.includes("/truth_review/packets")).length).toBe(2);
++ expect(container.textContent).toContain("OPERATIONAL 90");
++});
++test("QC repull failure in auxiliary events retains saved data and shows independent warning",async()=>{
++ fixtures["/data_quality/events?limit=25"]={events:[{key:"event-1",generated_at:"2026-12-25T15:00:00Z",summary:{blockers:7}}]};
++ await render(QualityPage);
++ axios.post.mockResolvedValueOnce({data:qc("SCOPED_BLOCK")});
++ axios.get.mockImplementation(async url=>{if(url.includes("/data_quality/events"))throw new Error("offline");return {data:fixtures[url.slice(4)]??{}}});
++ await click("INSTANT REPULL");
++ expect(container.querySelector('[data-testid="qc-gate-decision"]').textContent).toBe("SCOPED_BLOCK");
++ expect(container.querySelector('[data-testid="quality-display-warning"]').textContent).toContain("event data could not refresh");
++ expect(container.textContent).toContain("7 blockers");
++});
++
++test("older in-flight QC response cannot overwrite a confirmed manual repull",async()=>{
++ let release;
++ axios.get.mockImplementation(url=>url.includes("/data_quality/overview")?new Promise(resolve=>{release=resolve;}):Promise.resolve({data:fixtures[url.slice(4)]??{}}));
++ await render(QualityPage);
++ const signal=axios.get.mock.calls.find(([url])=>url.includes("/data_quality/overview"))[1].signal;
++ axios.post.mockResolvedValueOnce({data:qc("SCOPED_BLOCK")});
++ await click("INSTANT REPULL");
++ expect(signal.aborted).toBe(true);
++ await act(async()=>{release({data:qc("ALLOW")});await flush()});
++ expect(container.querySelector('[data-testid="qc-gate-decision"]').textContent).toBe("SCOPED_BLOCK");
++});
++test("older in-flight truth read cannot replace confirmed manual receipt",async()=>{
++ let release;
++ axios.get.mockImplementation(url=>url.includes("/truth_review/overview")?new Promise(resolve=>{release=resolve;}):Promise.resolve({data:fixtures[url.slice(4)]??{}}));
++ await render(TruthReviewPage);
++ const signal=axios.get.mock.calls.find(([url])=>url.includes("/truth_review/overview"))[1].signal;
++ axios.post.mockResolvedValueOnce({data:{ok:true,overview:report(72,"BLOCK"),ledger:{ok:true}}});
++ await click("REFRESH TRUTH");
++ expect(signal.aborted).toBe(true);
++ await act(async()=>{release({data:report(99)});await flush()});
++ expect(container.textContent).toContain("72.0 / 100");
++ expect(container.textContent).not.toContain("99.0 / 100");
++});
++
++test("initial auxiliary failures are not displayed as confirmed empty histories",async()=>{
++ axios.get.mockImplementation(async url=>{
++   if (url.includes("/truth_review/ledger") || url.includes("/truth_review/packets"))throw new Error("offline");
++   return {data:fixtures[url.slice(4)]??{}};
++ });
++ await render(TruthReviewPage);
++ expect(container.textContent).toContain("Ledger events unavailable");
++ expect(container.textContent).toContain("Weekly packet history unavailable");
++ expect(container.textContent).not.toContain("No weekly truth packets generated yet");
++});
+--- a/frontend/src/hooks/useDisplayResource.js
++++ b/frontend/src/hooks/useDisplayResource.js
+@@ -153,6 +153,13 @@
+   const resource = {
+     getSnapshot: () => snapshot,
+     refresh,
++    async refreshAfterMutation() {
++      // A read that started before a confirmed mutation cannot acknowledge
++      // the resulting state. Cancel/discard it, then read again.
++      const old = pending;
++      if (old) { controller?.abort(); await old; }
++      return refresh(true, 2);
++    },
+     isIdle: () => !listeners.size && !pending,
+     idleSince: () => idleAt,
+     subscribe(listener, subscriberInterval = interval, priority = 0) {
+@@ -209,5 +216,6 @@
+   const subscribe = useCallback(listener => resource.subscribe(listener, interval, priority), [resource, interval, priority]);
+   const state = useSyncExternalStore(subscribe, resource.getSnapshot, resource.getSnapshot);
+   const refresh = useCallback(() => resource.refresh(true), [resource]);
+-  return { ...state, loading: state.data == null && !state.error, refresh };
+-}
++  const refreshAfterMutation = useCallback(() => resource.refreshAfterMutation(), [resource]);
++  return { ...state, loading: state.data == null && !state.error, refresh, refreshAfterMutation };
++}
+--- a/frontend/src/hooks/useDisplayResource.test.js
++++ b/frontend/src/hooks/useDisplayResource.test.js
+@@ -346,3 +346,19 @@
+   blockers.forEach(resource => resource.dispose());
+   abandoned.dispose(); survivor.dispose();
+ });
++
++test("post-mutation refresh discards a pending pre-mutation read even if transport ignores abort",async()=>{
++  const r=make();
++  let resolveOld;
++  axios.get.mockImplementationOnce(()=>new Promise(resolve=>{resolveOld=resolve;}))
++    .mockResolvedValueOnce({data:{count:2}});
++  const before=r.refresh();await flush();
++  const signal=axios.get.mock.calls[0][1].signal;
++  await r.refreshAfterMutation();
++  expect(signal.aborted).toBe(true);
++  expect(axios.get).toHaveBeenCalledTimes(2);
++  expect(r.getSnapshot().data).toEqual({count:2});
++  resolveOld({data:{count:1}});await before;await flush();
++  expect(r.getSnapshot().data).toEqual({count:2});
++  r.dispose();
++});
