@@ -1,0 +1,361 @@
+--- a/backend/services/saved_protection.py
++++ b/backend/services/saved_protection.py
+@@ -2,6 +2,8 @@
+ from collections import Counter
+ from datetime import datetime, timezone
+ import math
++import hashlib
++import json
+ import re
+ 
+ from .db import get_db
+@@ -86,6 +88,31 @@
+ def _unverified(snap, reason):
+     return {"ok": False, "status": "UNVERIFIED", "observed_at": snap.get("snapshot_at"),
+             "account_status": "UNVERIFIED", "rows": [], "count": None, "reason": reason}
++
++
++def snapshot_binding(snapshot):
++    """Opaque receipt-local comparison token; no added account or order IDs.
++
++    Both saved read endpoints calculate it from the same observed Public
++    arrays and receipt metadata. A reread, account switch or changed array
++    cannot silently join on ticker alone.
++    """
++    try:
++        eq = snapshot.get("equities") or {}
++        account = eq.get("account") or {}
++        key = account.get("account_key")
++        if (eq.get("broker") != "public" or eq.get("status") != "OBSERVED"
++                or snapshot.get("protection_unverified") is True
++                or account.get("account_identity_status") != "MATCHED_RESPONSE"
++                or not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{20}", key)
++                or not snapshot.get("snapshot_at") or not account.get("account_received_at")
++                or snapshot_status(eq) != (CONSISTENT, CONSISTENT)):
++            return None
++        payload = json.dumps({"snapshot_at": snapshot["snapshot_at"], "equities": eq},
++                             sort_keys=True, separators=(",", ":"), default=str)
++        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
++    except (TypeError, ValueError, AttributeError):
++        return None
+ 
+ 
+ def build(snapshot, trades, now):
+@@ -193,6 +220,7 @@
+                     "pending_exit": pending if lot_bound else None})
+     return {"ok": True, "status": "SAVED_EVIDENCE", "observed_at": snap.get("snapshot_at"),
+             "account_status": account_status, "rows": out, "count": len(out),
++            "snapshot_binding": snapshot_binding(snap) if account_bound else None,
+             "reason": "Saved observations only; not live confirmation or guaranteed execution."}
+ 
+ 
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -397,7 +397,8 @@
+                 "db_reason": database_failure_reason(exc), "protection_unverified": True,
+                 "snapshot_at": None, "totals": None, "equities": {}, "options": {}}
+     if row:
+-        return {"ok": True, **row}
++        from services.saved_protection import snapshot_binding
++        return {"ok": True, **row, "public_protection_binding": snapshot_binding(row)}
+     return {"ok": False, "status": "MISSING", "snapshot_at": None, "totals": None, "equities": {}, "options": {}}
+ 
+ 
+--- a/backend/tests/test_saved_protection_account_evidence.py
++++ b/backend/tests/test_saved_protection_account_evidence.py
+@@ -150,3 +150,28 @@
+     result=await sp.latest()
+     assert result["status"]=="UNVERIFIED" and result["count"] is None
+     assert "changed" in result["reason"]
++
++def test_snapshot_binding_matches_exact_public_receipt_and_distinguishes_accounts():
++    from services.saved_protection import snapshot_binding
++    s,r=setup();native(s,r)
++    saved=build(s,[r],NOW)
++    assert saved["snapshot_binding"]==snapshot_binding(s)
++    assert len(saved["snapshot_binding"])==64 and KEY not in saved["snapshot_binding"]
++    other=deepcopy(s);other["equities"]["account"]["account_key"]="b"*20
++    assert snapshot_binding(other)!=snapshot_binding(s)
++    changed=deepcopy(s);changed["equities"]["open_orders"][0]["stop_price"]=8
++    assert snapshot_binding(changed)!=snapshot_binding(s)
++    changed=deepcopy(s);changed["snapshot_at"]=NOW.isoformat()
++    assert snapshot_binding(changed)!=snapshot_binding(s)
++    changed=deepcopy(s);changed["equities"]["account"]["account_identity_status"]="UNVERIFIED"
++    assert snapshot_binding(changed) is None
++
++@pytest.mark.asyncio
++async def test_position_monitor_uses_same_snapshot_binding(monkeypatch):
++    import server
++    from types import SimpleNamespace
++    from unittest.mock import AsyncMock
++    s,r=setup();native(s,r);saved=build(s,[r],NOW)
++    monkeypatch.setattr(server,"get_db",lambda:SimpleNamespace(bot_state=SimpleNamespace(find_one=AsyncMock(return_value=s))))
++    data=await server.position_monitor_latest()
++    assert data["public_protection_binding"]==saved["snapshot_binding"]
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -1,4 +1,5 @@
+-import PublicProtection from "./PublicProtection";
++import { ProtectionEvidence } from "./PublicProtection";
++import useDisplayResource from "../hooks/useDisplayResource";
+ import { guardedPost } from "./guardedPost";
+ import { useEffect, useMemo, useRef, useState } from "react";
+ import { Download, Search, RefreshCw } from "lucide-react";
+@@ -112,6 +113,14 @@
+ }
+ 
+ function riskLevel(pos) {
++  if (pos?.asset_class === "public_equity") {
++    const status = pos.public_protection_status;
++    if (status === "MONITOR_BREACH_OBSERVED") return { label: "STOP", color: "#f87171" };
++    if (status === "BROKER_ORDER_OBSERVED") return { label: "OBSERVED", color: "#7d8796" };
++    if (["MONITORED_ONLY", "MONITORED_LAST_TRADE_ONLY"].includes(status)) return { label: "MONITOR", color: "#fbbf24" };
++    if (status && status !== "UNVERIFIED" && status !== "ACCOUNT_UNVERIFIED" && status !== "LOT_ACCOUNT_UNVERIFIED") return { label: "CHECK", color: "#fbbf24" };
++    return { label: "UNKNOWN", color: "#fbbf24" };
++  }
+   if (pos?.below_stop) return { label: "STOP", color: "#f87171" };
+   if (pos?.instrument === "OPTION") {
+     const plpc = positionReturnPct(pos);
+@@ -136,6 +145,14 @@
+ }
+ 
+ function stopDistanceLabel(pos) {
++  if (pos?.asset_class === "public_equity") {
++    const labels = {
++      BROKER_ORDER_OBSERVED: "SAVED NATIVE", MONITORED_ONLY: "SAVED MONITOR",
++      MONITORED_LAST_TRADE_ONLY: "SAVED LAST TRADE", MONITOR_BREACH_OBSERVED: "SAVED BREACH",
++      BROKER_STOP_PARTIAL_QUANTITY: "SAVED PARTIAL", BROKER_STOP_QUEUED_CORE_ONLY: "SAVED CORE ONLY",
++    };
++    return labels[pos.public_protection_status] || "STOP UNVERIFIED";
++  }
+   if (pos?.instrument === "OPTION") {
+     const plpc = positionReturnPct(pos);
+     return plpc == null ? "OPT MARK" : `${plpc >= 0 ? "+" : ""}${plpc.toFixed(2)}% P/L`;
+@@ -147,6 +164,7 @@
+ }
+ 
+ function stopDistanceColor(pos) {
++  if (pos?.asset_class === "public_equity") return riskLevel(pos).color;
+   if (pos?.below_stop) return "#f87171";
+   if (pos?.instrument === "OPTION") {
+     const plpc = positionReturnPct(pos);
+@@ -175,24 +193,61 @@
+   return m ? m[1] : String(symbol || "").toUpperCase();
+ }
+ 
+-export function buildCommandPositions(tradeFloor, monitor) {
++function freshSavedStamp(value, now, seconds=180) {
++  return typeof value === "string" && /(?:Z|[+-]\d\d:\d\d)$/.test(value)
++    && Number.isFinite(Date.parse(value)) && now-Date.parse(value)>=0 && now-Date.parse(value)<=seconds*1000;
++}
++
++function savedPublicRow(monitor, protection, position, error, now) {
++  if (error || !portfolioDisplayLoaded(monitor) || monitor.protection_unverified === true
++      || protection?.ok !== true || protection.status !== "SAVED_EVIDENCE"
++      || protection.account_status !== "MATCHED_RESPONSE"
++      || !/^[0-9a-f]{64}$/.test(monitor.public_protection_binding || "")
++      || protection.snapshot_binding !== monitor.public_protection_binding
++      || protection.observed_at !== monitor.snapshot_at || !freshSavedStamp(protection.observed_at, now)
++      || !Array.isArray(protection.rows) || protection.count !== protection.rows.length
++      || protection.count !== monitor.equities.positions.length) return null;
++  const key = r => typeof r?.ticker === "string" ? r.ticker.toUpperCase() : "";
++  if (protection.rows.some(r=>!key(r)) || new Set(protection.rows.map(key)).size !== protection.rows.length) return null;
++  const match = protection.rows.find(r => key(r) === position.symbol);
++  if (!match || typeof match.status !== "string" || typeof match.qty !== "number"
++      || !Number.isFinite(match.qty) || Math.abs(match.qty-position.qty)>1e-8) return null;
++  if (match.status === "BROKER_ORDER_OBSERVED" &&
++      (!freshSavedStamp(match.order_checked_at, now, 90) || typeof match.native_stop_price !== "number"
++       || !Number.isFinite(match.native_stop_price) || match.native_stop_price <= 0
++       || typeof match.native_stop_qty !== "number" || !Number.isFinite(match.native_stop_qty)
++       || Math.abs(match.native_stop_qty-position.qty)>1e-8)) return null;
++  if (["MONITORED_ONLY","MONITORED_LAST_TRADE_ONLY","MONITOR_BREACH_OBSERVED"].includes(match.status)
++      && !freshSavedStamp(match.monitor_at, now)) return null;
++  return match;
++}
++
++export function buildCommandPositions(tradeFloor, monitor, protection=null, readError=false, now=Date.now()) {
+   const equityStops = new Map(
+     (tradeFloor?.live_alpaca || []).map(p => [String(p.symbol || p.ticker || "").toUpperCase(), p]),
+   );
+-  const equities = ((Array.isArray(monitor?.equities?.positions) ? monitor.equities.positions : tradeFloor?.live_alpaca) || [])
+-    .map(p => {
+-      const symbol = String(p.symbol || p.ticker || "").toUpperCase();
+-      const stopRow = equityStops.get(symbol) || {};
+-      return {
+-        ...stopRow,
+-        ...p,
+-        symbol,
+-        display_symbol: symbol,
+-        route_symbol: symbol,
+-        instrument: "EQUITY",
+-        position_kind: "EQ",
+-      };
+-    });
++  const publicBook = monitor?.equities?.broker === "public";
++  const equityRows = Array.isArray(monitor?.equities?.positions) ? monitor.equities.positions : publicBook ? [] : tradeFloor?.live_alpaca || [];
++  const equities = equityRows.map(p => {
++    const symbol = String(p.symbol || p.ticker || "").toUpperCase();
++    const publicRow=publicBook || p.asset_class==="public_equity";
++    const saved=publicRow && publicBook ? savedPublicRow(monitor,protection,{...p,symbol},readError,now) : null;
++    // No field from an Alpaca paper holding (including cost or market value)
++    // can fill a missing field in a Public position. Only the same bound
++    // Public receipt can supply a saved protection observation.
++    const stopRow=publicRow ? {} : equityStops.get(symbol) || {};
++    return {
++      ...stopRow, ...p, symbol, display_symbol:symbol, route_symbol:symbol,
++      instrument:"EQUITY", position_kind:publicRow ? "PUBLIC" : "ALPACA",
++      ...(publicRow ? {
++        asset_class:"public_equity", current_stop:saved?.status==="BROKER_ORDER_OBSERVED" ? saved.native_stop_price : null,
++        dist_to_stop_pct:null, below_stop:saved?.status==="MONITOR_BREACH_OBSERVED",
++        public_protection_status:saved?.status || "UNVERIFIED",
++        public_protection_observed_at:saved ? protection.observed_at : null,
++        protection_basis:saved?.status==="BROKER_ORDER_OBSERVED" ? "SAVED_PUBLIC_NATIVE_STOP" : saved ? "SAVED_PUBLIC_EVIDENCE_ONLY" : "UNVERIFIED",
++      } : {}),
++    };
++  });
+   const options = (monitor?.options?.positions || []).map(p => {
+     const symbol = String(p.symbol || "").toUpperCase();
+     const root = optionRoot(symbol);
+@@ -295,10 +350,9 @@
+   const { refresh, states: readStates, refreshing: displayRefreshing, loading: initialLoad, updatedAt: lastUpdated } = display;
+   const loadWarning = display.failed ? `${display.failed} DATA REQUEST(S) FAILED - LAST LOADED VALUES MAY BE OUTDATED` : "";
+ 
+-  const livePositions = useMemo(
+-    () => buildCommandPositions(tradeFloor, positionMonitor),
+-    [tradeFloor, positionMonitor],
+-  );
++  const protectionRead=useDisplayResource(`${API}/position_monitor/public_protection`,60000);
++  const livePositions=buildCommandPositions(tradeFloor,positionMonitor,protectionRead.data,
++    Boolean(protectionRead.error || readStates["/position_monitor/latest"]?.error));
+   const portfolioLoaded = portfolioDisplayLoaded(positionMonitor, tradeFloor);
+   const portfolioTotals = useMemo(() => ({
+     marketValue: knownTotal(livePositions, "market_value"),
+@@ -395,7 +449,7 @@
+         ]}
+       />
+ 
+-      <PublicProtection />
++      <ProtectionEvidence data={protectionRead.data} error={protectionRead.error} />
+       {positionMonitor?.equities?.broker === "public" && !portfolioLoaded && <div role="status" style={{color:"#fbbf24"}}>Public portfolio membership unverified. Returned rows may be incomplete; totals unavailable.</div>}
+       <section className="workspace-overview" aria-label="Portfolio overview">
+         <div><span>HELD POSITIONS</span><strong>{portfolioLoaded ? livePositions.length : "--"}</strong><small>Equities + paper options</small></div>
+@@ -582,7 +636,7 @@
+     optionCount: positions.filter(p => p.instrument === "OPTION").length,
+   }), [positions, loaded]);
+   const exportRows = () => {
+-    const fields = ["symbol", "instrument", "qty", "market_value", "unrealized_pl", "current_stop", "dist_to_stop_pct"];
++    const fields = ["symbol", "instrument", "qty", "market_value", "unrealized_pl", "current_stop", "dist_to_stop_pct", "public_protection_status", "public_protection_observed_at", "protection_basis"];
+     const escape = value => `"${String(value ?? "").replace(/"/g, '""').replace(/^[=+@-]/, "'$&")}"`;
+     const csv = [fields, ...sortedRows.map(row => fields.map(field => row[field]))].map(row => row.map(escape).join(",")).join("\r\n");
+     const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8;" }));
+@@ -619,7 +673,7 @@
+             <span>{fmtQty(p.qty ?? p.quantity)}</span>
+             <span>{fmtMoney2(p.market_value).replace("+", "")}</span>
+             <span style={{ color: pl == null ? muted : pl >= 0 ? "#4ade80" : "#f87171" }}>{fmtMoney2(pl)}</span>
+-            <span title={p.current_stop ? `Stop $${Number(p.current_stop).toFixed(2)}` : "No stop ledger record"} style={{ color: stopDistanceColor(p) }}>{stopDistanceLabel(p)}</span>
++            <span title={p.asset_class==="public_equity" ? `${p.public_protection_status || "UNVERIFIED"}${p.current_stop ? " · Saved native stop $"+Number(p.current_stop).toFixed(4):""} · Not live confirmation` : p.current_stop ? `Stop $${Number(p.current_stop).toFixed(2)}` : "No stop ledger record"} style={{ color: stopDistanceColor(p) }}>{stopDistanceLabel(p)}</span>
+             <span style={{ ...riskBadge, background: `${risk.color}cc`, color: "#06100b" }}>{risk.label}</span>
+           </Link>
+         );
+@@ -654,7 +708,9 @@
+ 
+ function positionRiskRank(pos) {
+   const label = riskLevel(pos).label;
+-  if (label === "STOP" || label === "HIGH") return 3;
++  if (label === "STOP" || label === "HIGH" || label==="CHECK") return 3;
++  if (pos?.asset_class==="public_equity" && label==="UNKNOWN") return 3;
++  if (label==="MONITOR") return 2;
+   if (label === "MED") return 2;
+   if (label === "LOW") return 1;
+   return 0;
+--- a/frontend/src/components/Workbench.test.jsx
++++ b/frontend/src/components/Workbench.test.jsx
+@@ -80,3 +80,88 @@
+   expect(html).not.toContain("RESUME");
+   expect(html).not.toContain("BUY");
+ });
++
++const savedNow=Date.parse("2026-12-21T15:00:00Z");
++const savedAt="2026-12-21T14:59:30Z";
++const binding="a".repeat(64);
++const legacy={live_alpaca:[{symbol:"SAME",qty:99,current_stop:1.23,dist_to_stop_pct:50,below_stop:false,market_value:999,unrealized_pl:999}]};
++const position={symbol:"SAME",qty:3,asset_class:"public_equity",market_value:30,unrealized_pl:2};
++function publicSnapshot(overrides={}) {
++  return {snapshot_at:savedAt,public_protection_binding:binding,equities:{broker:"public",status:"OBSERVED",
++    account:{account_identity_status:"MATCHED_RESPONSE"},positions:[position],position_count:1,open_orders:[],open_order_count:0,
++    membership_evidence:{scope:"RECEIVED_LISTS_ONLY",positions_status:"CONSISTENT_RECEIVED_LIST",orders_status:"CONSISTENT_RECEIVED_LIST",
++      raw_position_count:1,normalized_position_count:1,raw_order_count:0,normalized_open_order_count:0,terminal_order_count:0},
++    ...overrides}};
++}
++function protection(status="BROKER_ORDER_OBSERVED",overrides={}) {
++  return {ok:true,status:"SAVED_EVIDENCE",observed_at:savedAt,snapshot_binding:binding,account_status:"MATCHED_RESPONSE",count:1,
++    rows:[{ticker:"SAME",qty:3,status,ledger_stop:9.5,native_stop_price:9.5,native_stop_qty:3,order_checked_at:savedAt,monitor_at:savedAt,...overrides}]};
++}
++
++test("Public risk does not borrow Alpaca same-symbol price, stop, risk or quantity", () => {
++  const rows=buildCommandPositions(legacy,publicSnapshot(),null,false,savedNow);
++  expect(rows[0]).toMatchObject({qty:3,market_value:30,unrealized_pl:2,current_stop:null,dist_to_stop_pct:null,below_stop:false,public_protection_status:"UNVERIFIED"});
++  const html=render(<PositionHeat positions={rows}/>);
++  expect(html).toContain("STOP UNVERIFIED");
++  expect(html).not.toContain("Stop $1.23");
++  expect(html).not.toContain(">LOW<");
++});
++
++test("unavailable Public positions cannot fall back to Alpaca", () => {
++  expect(buildCommandPositions(legacy,publicSnapshot({positions:null}))).toEqual([]);
++});
++
++test.each([
++  ["BROKER_ORDER_OBSERVED","SAVED NATIVE","OBSERVED"],
++  ["MONITORED_ONLY","SAVED MONITOR","MONITOR"],
++  ["MONITORED_LAST_TRADE_ONLY","SAVED LAST TRADE","MONITOR"],
++  ["MONITOR_BREACH_OBSERVED","SAVED BREACH","STOP"],
++  ["BROKER_STOP_PARTIAL_QUANTITY","SAVED PARTIAL","CHECK"],
++  ["BROKER_STOP_QUEUED_CORE_ONLY","SAVED CORE ONLY","CHECK"],
++])("matched saved Public %s is distinguished from a live stop", (status,label,risk) => {
++  const rows=buildCommandPositions(legacy,publicSnapshot(),protection(status),false,savedNow);
++  expect(rows[0].public_protection_status).toBe(status);
++  expect(rows[0].current_stop).toBe(status==="BROKER_ORDER_OBSERVED"?9.5:null);
++  const html=render(<PositionHeat positions={rows}/>);
++  expect(html).toContain(label);
++  expect(html).toContain(">"+risk+"<");
++  expect(html).not.toContain("Stop $1.23");
++});
++
++test.each([
++  ["different snapshot",{snapshot_binding:"b".repeat(64)},false,savedNow],
++  ["unbound snapshot",{snapshot_binding:null},false,savedNow],
++  ["different receipt time",{observed_at:"2026-12-21T14:59:31Z"},false,savedNow],
++  ["failed response",{},true,savedNow],
++  ["stale response",{},false,savedNow+180000],
++  ["future response",{},false,savedNow-60000],
++  ["unverified account",{account_status:"UNVERIFIED"},false,savedNow],
++  ["wrong quantity",{rows:[{ticker:"SAME",qty:4,status:"BROKER_ORDER_OBSERVED",native_stop_price:9.5}]},false,savedNow],
++  ["duplicate row",{count:2,rows:[{ticker:"SAME",qty:3,status:"BROKER_ORDER_OBSERVED"},{ticker:"SAME",qty:3,status:"BROKER_ORDER_OBSERVED"}]},false,savedNow],
++])("%s never turns Public risk into a healthy stop", (_label,override,error,now) => {
++  const rows=buildCommandPositions(legacy,publicSnapshot(),{...protection(),...override},error,now);
++  expect(rows[0]).toMatchObject({current_stop:null,public_protection_status:"UNVERIFIED"});
++});
++
++test("Alpaca-only equity still gets its own stop and options preserve their own marks", () => {
++  const rows=buildCommandPositions(legacy,{equities:{broker:"alpaca",positions:[{symbol:"SAME",qty:3}]},options:{positions:[{symbol:"SAME260101C00100000",unrealized_plpc:.1}]}});
++  expect(rows[0].current_stop).toBe(1.23);
++  expect(rows[1]).toMatchObject({instrument:"OPTION",unrealized_plpc:.1});
++});
++
++test("Public rows reject incomplete received membership even with matching binding", () => {
++  const rows=buildCommandPositions(legacy,publicSnapshot({position_count:2}),protection(),false,savedNow);
++  expect(rows[0]).toMatchObject({current_stop:null,public_protection_status:"UNVERIFIED"});
++});
++
++test("expired native check, partial quantity masquerading as native and invalid price are unknown", () => {
++  for (const invalid of [{order_checked_at:"2026-12-21T14:58:00Z"},{native_stop_qty:2},{native_stop_price:0}]) {
++    const rows=buildCommandPositions(legacy,publicSnapshot(),protection("BROKER_ORDER_OBSERVED",invalid),false,savedNow);
++    expect(rows[0]).toMatchObject({current_stop:null,public_protection_status:"UNVERIFIED"});
++  }
++});
++
++test("raw Public position risk fields cannot override missing saved evidence", () => {
++  const rows=buildCommandPositions(legacy,publicSnapshot({positions:[{...position,below_stop:true,current_stop:4,dist_to_stop_pct:-10}]}),null,false,savedNow);
++  expect(rows[0]).toMatchObject({current_stop:null,dist_to_stop_pct:null,below_stop:false,public_protection_status:"UNVERIFIED"});
++});
