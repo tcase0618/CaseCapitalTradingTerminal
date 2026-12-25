@@ -1,0 +1,298 @@
+--- a/backend/services/strategy_ideology.py
++++ b/backend/services/strategy_ideology.py
+@@ -7,6 +7,9 @@
+ from __future__ import annotations
+ 
+ from typing import Any
++import logging
++
++logger = logging.getLogger(__name__)
+ 
+ 
+ IDEOLOGY_VERSION = "strategy-ideology-v1.0"
+@@ -199,7 +202,7 @@
+     if data_penalty:
+         confidence -= min(0.22, data_penalty / 100.0)
+     confidence = round(max(0.15, min(float(ideology["max_confidence"]), confidence)), 2)
+-    return {
++    result = {
+         "version": IDEOLOGY_VERSION,
+         "strategy_id": ideology["strategy_id"],
+         "family": family,
+@@ -217,9 +220,29 @@
+         "max_sleeve_risk_pct": ideology["max_sleeve_risk_pct"],
+         "invalidation": ideology["invalidation"],
+     }
+-
+-
+-def apply_lottery_learning(
++    try:
++        from . import case_confidence_basis
++        result["case_basis_review"] = case_confidence_basis.case_review(
++            row, native, evidence_count, data_penalty, ideology["max_confidence"], result)
++    except Exception:
++        logger.exception("Case confidence provenance unavailable; score unchanged")
++        result["case_basis_review"] = None
++    return result
++
++
++def apply_lottery_learning(case, *, native_score, row, learned_config):
++    result = _apply_lottery_learning(case, native_score=native_score, row=row, learned_config=learned_config)
++    try:
++        from . import case_confidence_basis
++        result["lottery_learning_basis_review"] = case_confidence_basis.learning_review(
++            case, result, native_score, row, learned_config, get(case.get("strategy_id"))["max_confidence"])
++    except Exception:
++        logger.exception("Lottery learning provenance unavailable; case unchanged")
++        result["lottery_learning_basis_review"] = None
++    return result
++
++
++def _apply_lottery_learning(
+     case: dict[str, Any],
+     *,
+     native_score: float,
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -569,6 +569,12 @@
+             trade_review = trade_score_basis.pm_review(row, breakdown)
+         except Exception:
+             logger.exception("PM trade score basis unavailable; allocation unchanged")
++        case_review = None
++        try:
++            from . import case_confidence_basis
++            case_review = case_confidence_basis.pm_review(row, breakdown)
++        except Exception:
++            logger.exception("PM case confidence basis unavailable; allocation unchanged")
+         if regime_note:
+             cautions.append(regime_note)
+         sizing = _sizing(action, score, price, stop, equity, row_profile, row, sizing_policy=sizing_policy)
+@@ -644,6 +650,7 @@
+             "target_basis_review": target_review,
+             "learning_basis_review": learning_review,
+             "trade_basis_review": trade_review,
++            "case_confidence_basis_review": case_review,
+             "regime_playbook": (regime or {}).get("playbook"),
+             "reasons": reasons,
+             "cautions": cautions,
+--- a/backend/services/pm_brain.py
++++ b/backend/services/pm_brain.py
+@@ -99,6 +99,7 @@
+         "target_basis_review": row.get("target_basis_review") if isinstance(row.get("target_basis_review"), dict) else None,
+         "learning_basis_review": row.get("learning_basis_review") if isinstance(row.get("learning_basis_review"), dict) else None,
+         "trade_basis_review": row.get("trade_basis_review") if isinstance(row.get("trade_basis_review"), dict) else None,
++        "case_confidence_basis_review": row.get("case_confidence_basis_review") if isinstance(row.get("case_confidence_basis_review"), dict) else None,
+         "case_score": _num(row.get("case_score")),
+         "strategy_confidence": _num(row.get("strategy_confidence")),
+         "route": row.get("route") or row.get("preferred_route"),
+--- a/backend/services/strategy_evidence.py
++++ b/backend/services/strategy_evidence.py
+@@ -97,6 +97,7 @@
+                     "target_basis_review": row.get("target_basis_review") if isinstance(row.get("target_basis_review"), dict) else None,
+                     "learning_basis_review": row.get("learning_basis_review") if isinstance(row.get("learning_basis_review"), dict) else None,
+                     "trade_basis_review": row.get("trade_basis_review") if isinstance(row.get("trade_basis_review"), dict) else None,
++                    "case_confidence_basis_review": row.get("case_confidence_basis_review") if isinstance(row.get("case_confidence_basis_review"), dict) else None,
+                     "return_basis": "observed_signal_mark_to_exact_session_close",
+                     "research_only": True, "version": VERSION,
+                 })
+--- /dev/null
++++ b/backend/services/case_confidence_basis.py
+@@ -0,0 +1,83 @@
++"""Evidence completeness and incumbent heuristic confidence audit only."""
++from collections import Counter
++from .strategy_source_integrity import finite
++
++def case_review(row, native, label_count, data_penalty, cap, result):
++    age = finite(row.get("quote_age_seconds"))
++    alt = finite(row.get("price_age_seconds"))
++    if age is None or age < 0:
++        age_status = "ALTERNATE_AGE_NOT_CONSUMED" if alt is not None and alt >= 0 else "AGE_UNKNOWN"
++    else:
++        age_status = "REPORTED_OVER_900_SECONDS" if age > 900 else "REPORTED_AT_MOST_900_SECONDS"
++    price = finite(row.get("price"))
++    dilution = row.get("dilution") or {}
++    dilution_status = ("REPORTED_ACTIVE" if dilution.get("active") else
++                       "NO_REPORTED_MATCH_COVERAGE_UNVERIFIED" if "active" in dilution else "UNKNOWN")
++    return {
++        "version":"case_confidence_basis_v1","authority":"SHADOW_ONLY",
++        "native_score":native,"native_case_points":round(native*.72,6),
++        "native_confidence_increment":round(min(.16,native/100*.16),6),
++        "label_count":label_count,"label_independence_verified":False,
++        "price_status":"REPORTED_MARK" if price is not None and price>0 else "MISSING_OR_INVALID_MARK",
++        "quote_age_status":age_status,"consumed_quote_age_seconds":age,
++        "alternate_price_age_seconds":alt,"quote_publication_timestamp":row.get("price_timestamp"),
++        "dilution_status":dilution_status,"reported_dilution_coverage":dilution.get("coverage_status"),
++        "data_penalty":data_penalty,"data_quality_reported":result["data_quality"],
++        "quality_verified":False,"confidence_is_probability":False,
++        "strategy_confidence_cap":cap,"result_case_score":result["case_score"],
++        "result_confidence":result["confidence"],
++    }
++
++def learning_review(case, result, native, row, config, cap):
++    config = config or {}
++    adjustment = result.get("learning_adjustment") or {}
++    active = bool(adjustment.get("active"))
++    bucket = "90+" if native>=90 else "80-89" if native>=80 else "70-79" if native>=70 else "60-69" if native>=60 else "<60"
++    triggers = {str(x).upper() for x in (row.get("triggers") or row.get("signals") or [])}
++    catalyst = "PHARMA_FDA" if {"PHARMA/FDA","PDUFA","FDA_CALENDAR"} & triggers else "ATTENTION" if {"ATTENTION","X_FACTOR"} & triggers else "UNCLASSIFIED"
++    def matches(name):
++        return [x for x in (config.get(name) or []) if active and
++                ((x.get("dimension")=="score_bucket" and x.get("segment")==bucket) or
++                 (x.get("dimension")=="catalyst_class" and x.get("segment")==catalyst))]
++    preferred, penalized = matches("preferred_segments"),matches("penalized_segments")
++    def key(x):return (x.get("dimension"),x.get("segment"))
++    a,b = Counter(map(key,preferred)),Counter(map(key,penalized))
++    dup = sorted(k for k in a.keys()|b.keys() if a[k]>1 or b[k]>1)
++    rows = preferred+penalized
++    return {
++        "version":"lottery_learning_basis_v1","authority":"SHADOW_ONLY","active":active,
++        "reported_config_version":config.get("version"),"reported_total_sample_count":config.get("sample_count"),
++        "preferred_matching_count":len(preferred),"penalized_matching_count":len(penalized),
++        "matched_segment_under_sample_count":sum((finite(x.get("n")) is None or finite(x.get("n"))<10) for x in rows),
++        "duplicate_matching_segments":[list(k) for k in dup],
++        "conflicting_matching_segments":[list(k) for k in sorted(a.keys()&b.keys())],
++        "matched_segments":[{"dimension":x.get("dimension"),"segment":x.get("segment"),"reported_n":finite(x.get("n")),"reported_ev":finite(x.get("ev"))} for x in rows],
++        "applied_delta":adjustment.get("delta",0),
++        "base_case_score":case.get("case_score"),"base_confidence":case.get("confidence"),
++        "result_case_score":result.get("case_score"),"result_confidence":result.get("confidence"),
++        "strategy_confidence_cap":cap,"above_strategy_confidence_cap":result.get("confidence",0)>cap,
++        "training_validated":False,"confidence_is_probability":False,
++    }
++
++def pm_review(row, breakdown):
++    case = row.get("strategy_case") or {}
++    baseline = case.get("case_basis_review")
++    learned = case.get("lottery_learning_basis_review")
++    packet = learned if isinstance(learned,dict) else baseline
++    selected_case=finite(row.get("case_score") or case.get("case_score"))
++    selected_confidence=finite(row.get("strategy_confidence") or case.get("confidence"))
++    if not isinstance(packet,dict):
++        status="NO_CASE_PACKET"
++    elif (selected_case,selected_confidence)!=(finite(packet.get("result_case_score")),finite(packet.get("result_confidence"))):
++        status="UNMATCHED_SELECTED_VALUES"
++    else:
++        status="MATCHED_REPORTED_CASE_PACKET"
++    return {"authority":"SHADOW_ONLY","status":status,"heuristic_confidence_not_probability":True,
++            "quality_verified":False,"training_validated":False,
++            "baseline":baseline if isinstance(baseline,dict) else None,
++            "learning":learned if isinstance(learned,dict) else None,
++            "selected_case":selected_case,"selected_confidence":selected_confidence,
++            "case_points":breakdown["strategy_case_component"],
++            "confidence_points":breakdown["strategy_confidence_component"],
++            "low_confidence_penalty":breakdown["low_confidence_penalty"],
++            "no_replacement_score_or_action":True}
+--- /dev/null
++++ b/backend/tests/test_case_confidence_basis.py
+@@ -0,0 +1,112 @@
++from copy import deepcopy
++import pytest
++from services import strategy_ideology as si, strategy_screeners as ss, portfolio_manager as pm, pm_brain, strategy_evidence
++
++def case(row,score=80):
++    return si.case_score(strategy_id="lottery_red_green",native_score=score,row=row,family="LOTTERY",lane="RED_GREEN")
++
++def test_missing_quote_age_does_not_mean_verified_quality():
++    unknown=case({"price":10,"signals":["A","B"]})
++    stale=case({"price":10,"signals":["A","B"],"quote_age_seconds":901})
++    assert unknown["data_quality"]==100 and stale["data_quality"]==92
++    assert unknown["case_score"]>stale["case_score"]
++    u=unknown["case_basis_review"];s=stale["case_basis_review"]
++    assert u["quote_age_status"]=="AGE_UNKNOWN" and s["quote_age_status"]=="REPORTED_OVER_900_SECONDS"
++    assert u["quality_verified"] is False and u["confidence_is_probability"] is False
++    assert u["data_penalty"]==0 and s["data_penalty"]==8
++
++@pytest.mark.parametrize("extras,status",[
++    ({"quote_age_seconds":0},"REPORTED_AT_MOST_900_SECONDS"),
++    ({"quote_age_seconds":-3},"AGE_UNKNOWN"),
++    ({"quote_age_seconds":900},"REPORTED_AT_MOST_900_SECONDS"),
++    ({"quote_age_seconds":None,"price_age_seconds":1000},"ALTERNATE_AGE_NOT_CONSUMED"),
++])
++def test_quote_status_reports_only_actual_consumed_field(extras,status):
++    c=case({"price":10,**extras})
++    assert c["case_basis_review"]["quote_age_status"]==status
++    assert not c["case_basis_review"]["quality_verified"]
++
++def test_local_dilution_absence_and_label_count_not_verified():
++    c=case({"price":10,"signals":["A","A","B"],"triggers":["B","C"],"dilution":{"active":False,"coverage_status":"UNVERIFIED_LOCAL_QUERY"}})
++    e=c["case_basis_review"]
++    assert e["label_count"]==3
++    assert e["label_independence_verified"] is False
++    assert e["dilution_status"]=="NO_REPORTED_MATCH_COVERAGE_UNVERIFIED"
++    assert e["native_case_points"]==57.6
++    assert e["native_confidence_increment"]==.128
++
++def test_known_dilution_and_missing_mark_capture_applied_penalty():
++    c=case({"price":None,"dilution":{"active":True}})
++    e=c["case_basis_review"]
++    assert e["data_penalty"]==24 and e["price_status"]=="MISSING_OR_INVALID_MARK"
++    assert e["dilution_status"]=="REPORTED_ACTIVE"
++    assert e["data_quality_reported"]==76
++
++def test_duplicate_learning_evidence_and_config_cap_excess_not_promoted():
++    c=case({"price":10,"signals":["A","B","C","D","E","F"],"components":{"rvol":20}},90)
++    item={"dimension":"score_bucket","segment":"90+","n":2,"ev":30}
++    config={"sample_count":10,"preferred_segments":[item,item,item],"version":"synthetic"}
++    updated=si.apply_lottery_learning(c,native_score=90,row={},learned_config=config)
++    assert updated["confidence"]>si.get("lottery_red_green")["max_confidence"]
++    e=updated["lottery_learning_basis_review"]
++    assert e["preferred_matching_count"]==3
++    assert e["duplicate_matching_segments"]==[["score_bucket","90+"]]
++    assert e["matched_segment_under_sample_count"]==3
++    assert e["above_strategy_confidence_cap"] is True
++    assert e["training_validated"] is False and e["applied_delta"]==12
++
++def test_conflicting_learning_records_are_explicit():
++    c=case({"price":10},80)
++    item={"dimension":"score_bucket","segment":"80-89","n":12,"ev":20}
++    updated=si.apply_lottery_learning(c,native_score=80,row={},learned_config={"sample_count":20,"preferred_segments":[item],"penalized_segments":[{**item,"ev":-20}]})
++    e=updated["lottery_learning_basis_review"]
++    assert e["conflicting_matching_segments"]==[["score_bucket","80-89"]]
++    assert updated["learning_adjustment"]["delta"]==-1
++
++@pytest.mark.parametrize("config",[None,{"sample_count":0},{"sample_count":9}])
++def test_neutral_learning_reports_no_active_priors(config):
++    c=case({"price":10},80)
++    out=si.apply_lottery_learning(c,native_score=80,row={},learned_config=config)
++    e=out["lottery_learning_basis_review"]
++    assert not e["active"] and e["applied_delta"]==0
++    assert c["case_score"]==out["case_score"] and c["confidence"]==out["confidence"]
++
++def test_pm_review_preserves_original_packet_and_unknown_legacy():
++    r=ss._base_row(row={"ticker":"SYNTH","price":10,"stop_loss":9,"target_blended":14,"signals":["A","B"]},
++        screener_id="lottery_red_green",family="LOTTERY",lane="RED_GREEN",score=80)
++    result=pm.evaluate_rows([r])[0]
++    e=result["case_confidence_basis_review"]
++    assert e["status"]=="MATCHED_REPORTED_CASE_PACKET"
++    assert e["heuristic_confidence_not_probability"] is True
++    assert e["case_points"]==result["score_breakdown"]["strategy_case_component"]
++    obs=pm_brain.build_observation(result,cycle_id="test",observed_at="2026-12-21T15:00:00+00:00")
++    assert obs["case_confidence_basis_review"]==e
++    episodes,_=strategy_evidence.episodes([obs])
++    assert episodes and all(i["case_confidence_basis_review"]==e for i in episodes)
++    del obs["case_confidence_basis_review"]
++    episodes,_=strategy_evidence.episodes([obs])
++    assert all(i["case_confidence_basis_review"] is None for i in episodes)
++    r["case_score"]+=5
++    assert pm.evaluate_rows([r])[0]["case_confidence_basis_review"]["status"]=="UNMATCHED_SELECTED_VALUES"
++
++def test_review_fault_does_not_change_case_learning_or_pm(monkeypatch):
++    from services import case_confidence_basis
++    row={"price":10,"signals":["A","B"],"quote_age_seconds":901}
++    c=case(row)
++    config={"sample_count":10,"min_ticket_score":90}
++    before=si.apply_lottery_learning(c,native_score=80,row=row,learned_config=config)
++    def fail(*a,**k):raise ValueError("synthetic review error")
++    monkeypatch.setattr(case_confidence_basis,"case_review",fail)
++    after=case(row)
++    assert after["case_basis_review"] is None
++    assert {k:v for k,v in c.items() if k!="case_basis_review"}=={k:v for k,v in after.items() if k!="case_basis_review"}
++    monkeypatch.setattr(case_confidence_basis,"learning_review",fail)
++    after=si.apply_lottery_learning(c,native_score=80,row=row,learned_config=config)
++    assert after["lottery_learning_basis_review"] is None
++    assert {k:v for k,v in before.items() if k!="lottery_learning_basis_review"}=={k:v for k,v in after.items() if k!="lottery_learning_basis_review"}
++    r={"ticker":"SYNTH","price":10,"stop_loss":9,"target_blended":14,"signals":["A","B"],"strategy_case":c}
++    before=pm.evaluate_rows([r])[0]
++    monkeypatch.setattr(case_confidence_basis,"pm_review",fail)
++    after=pm.evaluate_rows([r])[0]
++    assert after["case_confidence_basis_review"] is None
++    assert {k:v for k,v in before.items() if k!="case_confidence_basis_review"}=={k:v for k,v in after.items() if k!="case_confidence_basis_review"}
