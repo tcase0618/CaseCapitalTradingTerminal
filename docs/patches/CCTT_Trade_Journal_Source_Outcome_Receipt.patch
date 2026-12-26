@@ -1,0 +1,1123 @@
+--- a/backend/services/trade_journal.py
++++ b/backend/services/trade_journal.py
+@@ -1,322 +1,309 @@
+-"""Algorithmic trade journal.
+-
+-This journal is a deterministic event ledger. It summarizes PM decisions,
+-Trade Floor execution records, ratchet events, phase outcomes, and signal
+-performance without calling an LLM or inventing missing results.
++"""Read-only journal: saved PM snapshots, matched scan-mark proxies and mixed-broker records.
++
++Neither a candidate return nor a saved terminal record is a current account statement.
+ """
+ from __future__ import annotations
+ 
+-from collections import defaultdict
++from collections import Counter, defaultdict
+ from datetime import datetime, timezone
++from math import isfinite, isclose
+ from typing import Any
++from zoneinfo import ZoneInfo
+ 
+ from . import portfolio_manager
+ from .db import get_db
+-from .pm_learning import _date_key, _ret_basis
++from .market_dates import add_trading_days
++
++ET = ZoneInfo("America/New_York")
++HORIZON = 7
+ 
+ 
+ def _now() -> str:
+     return datetime.now(timezone.utc).isoformat()
+ 
+ 
+-def _num(value: Any, default: float = 0.0) -> float:
++def _num(value):
++    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
++        return None
+     try:
+-        if value is None or value == "":
+-            return default
+-        return float(value)
+-    except (TypeError, ValueError):
+-        return default
+-
+-
+-def _pct(value: Any) -> float | None:
+-    if value is None:
++        n = float(value)
++        return n if isfinite(n) else None
++    except (ValueError, TypeError, OverflowError):
++        return None
++
++
++def _positive(value):
++    n = _num(value)
++    return n if n is not None and n > 0 else None
++
++
++def _text(value):
++    return value.strip() if isinstance(value, str) and value.strip() else None
++
++
++def _stamp(value):
++    if not isinstance(value, str):
+         return None
+     try:
+-        return round(float(value), 2)
+-    except (TypeError, ValueError):
+-        return None
+-
+-
+-def _lesson_for_decision(row: dict[str, Any], ret: float | None) -> str:
+-    action = row.get("action")
+-    allocation = _num(row.get("allocation_usd"))
++        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return dt if dt.tzinfo is not None else None
++    except (ValueError, TypeError):
++        return None
++
++
++def _date_key(value):
++    dt = _stamp(value)
++    return dt.astimezone(ET).date() if dt else None
++
++
++def _records(value):
++    return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
++
++
++def _strings(value):
++    return [x for x in value if _text(x)] if isinstance(value, list) else []
++
++
++def _mapping(value):
++    return value if isinstance(value, dict) else {}
++
++
++def _lane(row):
++    selected = _mapping(row.get("entry_strategy"))
++    if selected:
++        ids = [_text(v) for v in (selected.get("screener_id"), selected.get("strategy_id")) if v is not None]
++        if ids and all(v == ids[0] for v in ids) and ids[0] and selected.get("action") == row.get("action"):
++            return ids[0]
++        return None
++    sources = row.get("scanner_sources")
++    def normal(v): return "CORE" if v in {"CORE", "core_scan"} else v
++    ids = {normal(v) for v in _strings(sources)}
++    explicit = _text(row.get("source_scan"))
++    if sources is not None and (not isinstance(sources, list) or len(_strings(sources)) != len(sources)):
++        return None
++    if explicit:
++        ids.add(normal(explicit))
++    return next(iter(ids)) if len(ids) == 1 else None
++
++
++async def _perf_for(db, row, plan, now, cache):
++    """Only a uniquely matching immutable scan observation, fixed seven-session horizon.
++
++    The daily signal ledger is keyed by ticker/date/screener, and may represent
++    another scan or mark. Never borrow it for an individual PM snapshot.
++    """
++    ticker, lane = _text(row.get("ticker")), _lane(row)
++    scan = plan.get("scan_finished_at")
++    scan_dt, decision_dt = _stamp(scan), _stamp(plan.get("generated_at"))
++    mark = _positive(row.get("price"))
++    if not ticker or not lane or not scan_dt or not decision_dt or not scan_dt <= decision_dt <= now or mark is None:
++        return None
++    key = (ticker, lane, scan, mark)
++    if key in cache:
++        return cache[key]
++    target = add_trading_days(scan_dt.astimezone(ET).date(), HORIZON)
++    if target >= now.astimezone(ET).date():
++        cache[key] = None
++        return None
++    query = {"ticker": ticker, "screener_id": lane, "observed_at": scan}
++    rows = await db.strategy_observations.find(query, {"_id":0,"ticker":1,"screener_id":1,"observed_at":1,
++        "observation_id":1,"cycle_id":1,"entry_price":1,"return_7d":1,"return_7d_close":1,"return_7d_date":1,"return_status":1}).to_list(2)
++    answer = None
++    if len(rows) == 1:
++        obs = rows[0]
++        ret, close = _num(obs.get("return_7d")), _positive(obs.get("return_7d_close"))
++        if (all(obs.get(k)==v for k,v in query.items()) and _text(obs.get("observation_id")) and _text(obs.get("cycle_id"))
++                and _positive(obs.get("entry_price")) == mark and obs.get("return_7d_date") == target.isoformat()
++                and obs.get("return_status") in (None,"GRADED_AVAILABLE_HORIZONS")
++                and ret is not None and close is not None and .25 <= close/mark <= 4
++                and isclose(ret, (close/mark-1)*100, abs_tol=.005+(.00005/mark)*100, rel_tol=0)):
++            answer = ret
++    cache[key] = answer
++    return answer
++
++
++def _lesson(row, ret, recomputed=False):
++    if recomputed:
++        return "Current-rule research replay; not a saved decision or executed order."
+     if ret is None:
+-        if allocation > 0:
+-            return "Awaiting return data; keep this in active evidence until the outcome matures."
+-        return "No matured return yet; preserve the reject/watch decision for future false-negative review."
+-    if allocation > 0 and ret > 0:
+-        return "PM approved and the signal worked; candidate for rule reinforcement."
+-    if allocation > 0 and ret <= 0:
+-        return "PM approved but outcome was weak; review sizing, stop distance, and setup quality."
+-    if action in {"WATCH", "REJECT"} and ret > 5:
+-        return "False-negative candidate; PM was too strict or missed a catalyst."
+-    if action in {"WATCH", "REJECT"} and ret <= 0:
+-        return "Good pass; PM avoided a weak setup."
+-    return "Needs more evidence."
+-
+-
+-def _trade_lesson(trade: dict[str, Any]) -> str:
+-    status = trade.get("status") or "UNKNOWN"
+-    realized = _pct(trade.get("realized_pct"))
+-    if status == "OPEN":
+-        return "Open evidence item; track ratchets, current stop, and rule obedience."
+-    if realized is None:
+-        return "Closed trade lacks realized return; verify exit price and entry reference."
+-    if realized > 0:
+-        return "Winner; compare final exit to PM target and peak gain to find missed upside."
+-    return "Loser; compare drawdown, stop behavior, and market regime at entry."
+-
+-
+-async def _perf_for(db, ticker: str, date: str | None) -> tuple[float | None, str | None]:
+-    if not ticker or not date:
+-        return None, None
+-    perf = await db.signal_performance.find_one(
+-        {"ticker": ticker, "date": date},
+-        {"_id": 0, "return_7d": 1, "return_30d": 1, "return_90d": 1},
+-    )
+-    return _ret_basis(perf)
+-
+-
+-def _bucket() -> dict[str, Any]:
+-    return {"n": 0, "wins": 0, "avg_return": 0.0, "pnl": 0.0}
+-
+-
+-def _add_bucket(bucket: dict[str, Any], ret: float | None, pnl: float | None = None) -> None:
+-    if ret is None:
+-        return
+-    n = bucket["n"]
+-    bucket["n"] = n + 1
+-    bucket["wins"] += 1 if ret > 0 else 0
+-    bucket["avg_return"] = ((bucket["avg_return"] * n) + ret) / (n + 1)
+-    bucket["pnl"] += _num(pnl)
+-
+-
+-def _final_bucket(key: str, bucket: dict[str, Any]) -> dict[str, Any]:
+-    n = bucket["n"]
+-    return {
+-        "key": key,
+-        "samples": n,
+-        "win_rate": round(bucket["wins"] / n, 3) if n else None,
+-        "avg_return": round(bucket["avg_return"], 2),
+-        "pnl": round(bucket["pnl"], 2),
+-    }
++        return "Exact seven-session scan-mark outcome unavailable; no realized trade inference."
++    if _text(row.get("action")) in {"WATCH","REJECT"}:
++        return "Positive proxy; review missed opportunity, not a proven missed fill." if ret > 5 else "Scan-mark proxy only; no verified avoided loss."
++    return "Scan-mark research return, not realized broker performance."
++
++
++def _broker(row):
++    value = row.get("broker_base")
++    if value == "public":
++        return "PUBLIC"
++    if value in ("https://paper-api.alpaca.markets","https://api.alpaca.markets","https://paper-api.alpaca.markets/v2","https://api.alpaca.markets/v2"):
++        return "LEGACY_ALPACA"
++    return "UNKNOWN"
++
++
++def _valid_ids(value):
++    return isinstance(value,list) and bool(value) and all(_text(v) for v in value) and len(set(value))==len(value)
++
++
++def _public_evidence(trade, owners, clients):
++    # Saved posted economic receipts, not an authenticated live account balance.
++    ids, exits = trade.get("broker_entry_transaction_ids"), trade.get("broker_exit_transaction_ids")
++    key, client = _text(trade.get("accounting_account_key")), _text(trade.get("client_order_id"))
++    cost, proceeds = _positive(trade.get("filled_entry_cash_cost")), _num(trade.get("broker_exit_proceeds"))
++    pnl, ret = _num(trade.get("realized_pnl")), _num(trade.get("realized_pl_pct"))
++    if (trade.get("status") != "CLOSED" or not key or not client or clients[(key,client)] != 1
++            or trade.get("accounting_entry_verified") is not True or trade.get("accounting_verified") is not True
++            or trade.get("broker_exit_verified") is not True or trade.get("broker_exit_unconfirmed") is not False
++            or trade.get("accounting_match_status") != "MATCHED"
++            or not _valid_ids(ids) or not _valid_ids(exits) or any(owners[(key,x)] != 1 for x in ids)
++            or set(ids) & set(exits) or cost is None or proceeds is None or proceeds < 0 or pnl is None or ret is None
++            or not isclose(pnl, proceeds-cost, abs_tol=.005, rel_tol=0)
++            or not isclose(ret, (proceeds-cost)/cost*100, abs_tol=.005, rel_tol=0)):
++        return None,None
++    return pnl,ret
++
++
++def _bucket():
++    return {"n":0,"wins":0,"sum":0.0}
++
++
++def _add_bucket(bucket,ret):
++    if ret is not None:
++        bucket["n"]+=1
++        bucket["wins"]+=int(ret>0)
++        bucket["sum"]+=ret
++
++
++def _final_bucket(key,bucket,kind):
++    n=bucket["n"]
++    return {"key":key,"samples":n,"win_rate":round(bucket["wins"]/n,3) if n else None,
++        "avg_return":round(bucket["sum"]/n,2) if n else None,"pnl":None,"outcome_kind":kind}
+ 
+ 
+ async def overview(limit_scans: int = 120, limit_trades: int = 200) -> dict[str, Any]:
+-    db = get_db()
+-    # Replaying 120 full scan snapshots on every journal page view needlessly
+-    # loaded tens of megabytes into the VPS. The PM cycle artifacts preserve
+-    # the decisions needed for this report in a much smaller persisted form.
+-    pm_history = await db.portfolio_manager_history.find({}, {"_id": 0}).sort("generated_at", -1).to_list(limit_scans)
+-    latest_scan = await db.scan_results.find_one({}, {"_id": 0}, sort=[("finished_at", -1)]) or {}
+-    trades = await db.tf_trades.find({}, {"_id": 0}).sort("submitted_at", -1).to_list(limit_trades)
+-    phase_outcomes = await db.tf_phase_outcomes.find({}, {"_id": 0}).sort("closed_at", -1).to_list(limit_trades)
+-    ratchets = await db.pm_ratchet_events.find({}, {"_id": 0}).sort("created_at", -1).to_list(limit_trades)
+-    signal_perf_count = await db.signal_performance.count_documents({})
+-
+-    latest_date = _date_key(latest_scan)
+-    try:
+-        from . import pm_rules
+-        ruleset = await pm_rules.get_ruleset()
+-        profile_override = await pm_rules.profile_override_for("BALANCED")
+-    except Exception:
+-        ruleset = {"ruleset_id": "pm-default-v1", "name": "PM Default v1"}
+-        profile_override = {}
+-    latest_pm = (pm_history[0].get("recommendations") or []) if pm_history else portfolio_manager.evaluate_rows(
+-        latest_scan.get("results") or [],
+-        equity=portfolio_manager.DEFAULT_EQUITY,
+-        mode="BALANCED",
+-        profile_override=profile_override,
+-    )
+-
+-    capsules: list[dict[str, Any]] = []
+-    rejected: list[dict[str, Any]] = []
+-    for row in latest_pm[:60]:
+-        ret, basis = await _perf_for(db, row["ticker"], latest_date)
+-        item = {
+-            "date": latest_date,
+-            "ticker": row["ticker"],
+-            "action": row["action"],
+-            "pm_score": row.get("pm_score"),
+-            "risk_reward": row.get("risk_reward"),
+-            "allocation_usd": row.get("allocation_usd"),
+-            "risk_usd": row.get("risk_usd"),
+-            "sector": row.get("sector") or "Unknown",
+-            "ratchet_profile": (row.get("ratchet_plan") or {}).get("profile") or "OFF",
+-            "ruleset_id": ruleset.get("ruleset_id"),
+-            "ruleset_name": ruleset.get("name"),
+-            "signals": row.get("signals") or [],
+-            "reasons": row.get("reasons") or [],
+-            "cautions": row.get("cautions") or [],
+-            "outcome_return": ret,
+-            "outcome_basis": basis,
+-            "lesson": _lesson_for_decision(row, ret),
+-        }
++    db=get_db()
++    now=_stamp(_now()) or datetime.now(timezone.utc)
++    pm_history=_records(await db.portfolio_manager_history.find({},{"_id":0}).sort("generated_at",-1).to_list(limit_scans))
++    latest_scan=await db.scan_results.find_one({},{"_id":0},sort=[("finished_at",-1)]) or {}
++    trades=_records(await db.tf_trades.find({},{"_id":0}).sort("submitted_at",-1).to_list(limit_trades))
++    phase_outcomes=_records(await db.tf_phase_outcomes.find({},{"_id":0}).sort("closed_at",-1).to_list(limit_trades))
++    ratchets=_records(await db.pm_ratchet_events.find({},{"_id":0}).sort("created_at",-1).to_list(limit_trades))
++    signal_perf_count=await db.signal_performance.count_documents({})
++    # Do not call get_ruleset/profile_override_for: they initialize/write defaults.
++    state=await db.pm_rulesets_state.find_one({"_id":"active"},{"_id":0,"ruleset_id":1}) or {}
++    active_id=_text(state.get("ruleset_id"))
++    active=await db.pm_rulesets.find_one({"ruleset_id":active_id},{"_id":0,"ruleset_id":1,"name":1}) if active_id else None
++    active=_mapping(active) if _mapping(active).get("ruleset_id")==active_id else {}
++    latest=pm_history[0] if pm_history else {}
++    recomputed=not pm_history
++    if recomputed:
++        # Preserve useful discovery context, explicitly not historical PM authority.
++        latest_rows=portfolio_manager.evaluate_rows(_records(latest_scan.get("results")),equity=portfolio_manager.DEFAULT_EQUITY,mode="BALANCED")
++    else:
++        latest_rows=_records(latest.get("recommendations"))
++    scan_stamp=latest_scan.get("finished_at") if recomputed else latest.get("scan_finished_at")
++    date=_date_key(scan_stamp)
++    cache={}
++    capsules=[]
++    for row in latest_rows[:60]:
++        if not _text(row.get("ticker")):
++            continue
++        ret=None if recomputed else await _perf_for(db,row,latest,now,cache)
++        # Only historical ruleset metadata if actually saved, not today's active version.
++        saved_rules=_mapping(latest.get("ruleset"))
++        item={"date":date.isoformat() if date else None,"scan_finished_at":scan_stamp if _stamp(scan_stamp) else None,
++            "decision_at":latest.get("generated_at") if not recomputed and _stamp(latest.get("generated_at")) else None,
++            "decision_source":"RECOMPUTED_RESEARCH" if recomputed else "SAVED_PM_SNAPSHOT",
++            "ticker":row["ticker"],"action":_text(row.get("action")),"pm_score":_num(row.get("pm_score")),
++            "risk_reward":_num(row.get("risk_reward")),"allocation_usd":_num(row.get("allocation_usd")),"risk_usd":_num(row.get("risk_usd")),
++            "sector":_text(row.get("sector")) or "Unknown","ratchet_profile":_text(_mapping(row.get("ratchet_plan")).get("profile")),
++            "ruleset_id":None if recomputed else _text(saved_rules.get("ruleset_id")),
++            "ruleset_name":None if recomputed else _text(saved_rules.get("name")),
++            "signals":_strings(row.get("signals")),"reasons":_strings(row.get("reasons")),"cautions":_strings(row.get("cautions")),
++            "outcome_return":ret,"outcome_basis":"7d" if ret is not None else None,
++            "outcome_kind":"SCAN_MARK_PROXY" if ret is not None else "UNVERIFIED",
++            "lesson":_lesson(row,ret,recomputed)}
+         capsules.append(item)
+-        if row["action"] in {"WATCH", "REJECT"}:
+-            rejected.append(item)
+-
+-    universe_rows: list[dict[str, Any]] = []
+-    for row in (latest_scan.get("results") or [])[:18]:
+-        ticker = str(row.get("ticker") or "").upper()
+-        if not ticker:
+-            continue
+-        modes = {}
+-        for mode in ("RISK_OFF", "CONSERVATIVE", "BALANCED", "AGGRESSIVE"):
+-            replay = portfolio_manager.evaluate_rows([row], equity=portfolio_manager.DEFAULT_EQUITY, mode=mode)
+-            pm_row = replay[0] if replay else {}
+-            modes[mode] = {
+-                "action": pm_row.get("action"),
+-                "allocation_usd": pm_row.get("allocation_usd"),
+-                "risk_usd": pm_row.get("risk_usd"),
+-                "ratchet": (pm_row.get("ratchet_plan") or {}).get("profile") or "OFF",
+-            }
+-        universe_rows.append({"ticker": ticker, "modes": modes})
+-
+-    evidence: list[dict[str, Any]] = []
+-    trade_by_ticker = {str(t.get("ticker") or "").upper(): t for t in trades}
+-    for trade in trades[:80]:
+-        evidence.append({
+-            "type": "TRADE",
+-            "ticker": trade.get("ticker"),
+-            "date": trade.get("submitted_at"),
+-            "status": trade.get("status"),
+-            "pm_action": trade.get("pm_action"),
+-            "pm_score": trade.get("pm_score"),
+-            "entry": trade.get("entry_price_ref") or trade.get("limit_price"),
+-            "exit": trade.get("exit_price"),
+-            "realized_pct": _pct(trade.get("realized_pct")),
+-            "ratchet_profile": ((trade.get("pm_ratchet_plan") or {}).get("profile") or "OFF"),
+-            "lesson": _trade_lesson(trade),
+-        })
++    rejected=[r for r in capsules if r["action"] in {"WATCH","REJECT"}]
++    universe=[]
++    for row in _records(latest_scan.get("results"))[:18]:
++        ticker=_text(row.get("ticker"))
++        if not ticker: continue
++        modes={}
++        for mode in ("RISK_OFF","CONSERVATIVE","BALANCED","AGGRESSIVE"):
++            replay=portfolio_manager.evaluate_rows([row],equity=portfolio_manager.DEFAULT_EQUITY,mode=mode)
++            pm=replay[0] if replay else {}
++            modes[mode]={"action":pm.get("action"),"allocation_usd":_num(pm.get("allocation_usd")),
++                "risk_usd":_num(pm.get("risk_usd")),"ratchet":_mapping(pm.get("ratchet_plan")).get("profile")}
++        universe.append({"ticker":ticker,"modes":modes,"decision_source":"RECOMPUTED_RESEARCH"})
++    owners,clients=Counter(),Counter()
++    for row in trades:
++        if _broker(row)=="PUBLIC":
++            key=_text(row.get("accounting_account_key"))
++            clients[(key,_text(row.get("client_order_id")))]+=1
++            for tx in _strings(row.get("broker_entry_transaction_ids")):owners[(key,tx)]+=1
++    evidence=[]
++    public_posted=0
++    for row in trades:
++        broker=_broker(row)
++        pnl,ret=_public_evidence(row,owners,clients) if broker=="PUBLIC" else (None,None)
++        public_posted+=int(ret is not None)
++        legacy_ret=_num(row.get("realized_pct")) if broker=="LEGACY_ALPACA" and row.get("status")=="CLOSED" else None
++        kind="PUBLIC_POSTED_SAVED" if ret is not None else "PUBLIC_UNVERIFIED" if broker=="PUBLIC" else "LEGACY_REPORTED" if broker=="LEGACY_ALPACA" else "UNVERIFIED"
++        evidence.append({"type":"TRADE","ticker":_text(row.get("ticker")),"date":_text(row.get("submitted_at")),
++            "status":_text(row.get("status")),"broker_source":broker,"pm_action":_text(row.get("pm_action")),"pm_score":_num(row.get("pm_score")),
++            "entry":None, # Posted cash cost alone does not establish the gross unit fill price.
++            "exit":_positive(row.get("broker_exit_price")) if ret is not None and row.get("broker_exit_price_verified") is True and row.get("broker_exit_price_basis")=="POSTED_GROSS_PRINCIPAL_FIFO" else None,
++            "posted_cost":_positive(row.get("filled_entry_cash_cost")) if ret is not None else None,
++            "posted_proceeds":_num(row.get("broker_exit_proceeds")) if ret is not None else None,
++            "realized_pct":ret,"realized_pnl":pnl,"outcome_return":legacy_ret,"outcome_kind":kind,
++            "ratchet_profile":_text(_mapping(row.get("pm_ratchet_plan")).get("profile")),
++            "lesson":"Saved posted cash result; not a current account statement or exit-cause proof." if ret is not None else
++                "Legacy reported return; not verified Public execution." if legacy_ret is not None else "Broker outcome unverified; saved order/position status alone is not a fill."})
+     if not evidence:
+         for row in capsules[:20]:
+-            evidence.append({
+-                "type": "PM_DECISION",
+-                "ticker": row["ticker"],
+-                "date": row["date"],
+-                "status": "PENDING_TRADE",
+-                "pm_action": row["action"],
+-                "pm_score": row["pm_score"],
+-                "entry": None,
+-                "exit": None,
+-                "realized_pct": row["outcome_return"],
+-                "ratchet_profile": row["ratchet_profile"],
+-                "lesson": row["lesson"],
+-            })
+-
+-    dna_stats: dict[str, dict[str, Any]] = defaultdict(_bucket)
+-    pain_stats: dict[str, dict[str, Any]] = defaultdict(_bucket)
+-    decision_count = 0
+-    accepted_count = 0
+-    pending_outcomes = 0
+-    matured_outcomes = 0
+-    missed_winners = 0
+-    avoided_losers = 0
+-
++            evidence.append({"type":"PM_DECISION","ticker":row["ticker"],"date":row["date"],"status":row["decision_source"],
++                "broker_source":"NONE","pm_action":row["action"],"pm_score":row["pm_score"],"entry":None,"exit":None,"realized_pct":None,"realized_pnl":None,
++                "outcome_return":row["outcome_return"],"outcome_kind":row["outcome_kind"],"ratchet_profile":row["ratchet_profile"],"lesson":row["lesson"]})
++    dna,pain,phase=defaultdict(_bucket),defaultdict(_bucket),defaultdict(_bucket)
++    decisions=accepted=pending=matured=missed=avoided=watch=0
+     for plan in pm_history:
+-        date = _date_key({"finished_at": plan.get("scan_finished_at")})
+-        pm_rows = plan.get("recommendations") or []
+-        if not date or not pm_rows:
+-            continue
+-        decision_count += len(pm_rows)
+-        for row in pm_rows:
+-            accepted = row["action"] in {"ACCUMULATE", "STARTER"} and _num(row.get("allocation_usd")) > 0
+-            if accepted:
+-                accepted_count += 1
+-            ret, _basis = await _perf_for(db, row["ticker"], date)
++        for row in _records(plan.get("recommendations")):
++            if not _text(row.get("ticker")): continue
++            decisions+=1
++            action=_text(row.get("action"))
++            is_watch=action in {"WATCH","REJECT"}
++            watch+=int(is_watch)
++            approved=action in {"ACCUMULATE","STARTER"} and _positive(row.get("allocation_usd")) is not None
++            accepted+=int(approved)
++            ret=await _perf_for(db,row,plan,now,cache)
+             if ret is None:
+-                pending_outcomes += 1
+-            else:
+-                matured_outcomes += 1
+-            if not accepted and ret is not None and ret > 5:
+-                missed_winners += 1
+-            if not accepted and ret is not None and ret <= 0:
+-                avoided_losers += 1
+-            dna = "|".join([
+-                (row.get("sector") or "Unknown").title(),
+-                row["action"],
+-                (row.get("ratchet_plan") or {}).get("profile") or "OFF",
+-            ])
+-            _add_bucket(dna_stats[dna], ret)
+-            for sig in row.get("signals") or ["NO_SIGNAL"]:
+-                _add_bucket(pain_stats[str(sig)], ret)
+-
+-    for outcome in phase_outcomes:
+-        ret = _pct(outcome.get("final_realized_pct"))
+-        _add_bucket(pain_stats[f"close:{outcome.get('close_reason') or 'UNKNOWN'}"], ret)
+-
+-    dna_rows = [_final_bucket(k, v) for k, v in dna_stats.items()]
+-    dna_rows.sort(key=lambda r: (r["samples"], r["avg_return"]), reverse=True)
+-    pain_rows = [_final_bucket(k, v) for k, v in pain_stats.items()]
+-    pain_rows.sort(key=lambda r: (r["samples"], -abs(r["avg_return"])), reverse=True)
+-
+-    trade_count = len(trades)
+-    closed_trades = [t for t in trades if t.get("status") == "CLOSED"]
+-    open_trades = [t for t in trades if t.get("status") == "OPEN"]
+-    obedience_checks = 0
+-    obedience_pass = 0
+-    for trade in trades:
+-        pm_plan = trade.get("pm_plan") or {}
+-        if pm_plan:
+-            obedience_checks += 1
+-            if trade.get("pm_action") in {"ACCUMULATE", "STARTER"} and _num(trade.get("notional")) <= _num(pm_plan.get("allocation_usd"), 10**9):
+-                obedience_pass += 1
+-
+-    recommendations = []
+-    if matured_outcomes < 30:
+-        recommendations.append("Needs more matured outcomes before promoting or demoting PM rules.")
+-    if missed_winners:
+-        recommendations.append(f"Review {missed_winners} rejected/watch names that later moved more than 5%.")
+-    if avoided_losers:
+-        recommendations.append(f"PM avoided {avoided_losers} weak rejected/watch outcomes.")
+-    if not trades:
+-        recommendations.append("No Trade Floor records yet; journal is operating from PM decisions and scan evidence only.")
+-    if ratchets:
+-        recommendations.append("Ratchet events are available; compare stop raises against final exits.")
+-
+-    credible_data_sources = [
+-        {"name": "London Strategic Edge", "use": "Primary historical candles, macro context, option chains, flow, financial reports, and ratio enrichment.", "cost": "configured API key"},
+-        {"name": "SEC EDGAR", "use": "Official filings, company facts, insider forms, share count, debt, revenue history.", "cost": "free"},
+-        {"name": "FRED", "use": "Macro regime: rates, CPI, labor, credit spreads, yield curve.", "cost": "free API key"},
+-        {"name": "Alpha Vantage", "use": "Daily indicators and backup quote/fundamental fields with strict caching.", "cost": "free tier"},
+-        {"name": "Alpaca", "use": "Account, fills, orders, positions, execution truth.", "cost": "broker API"},
+-        {"name": "Internal Case Cap DB", "use": "PM decisions, rejected trades, ratchets, outcomes, learning feedback.", "cost": "owned data"},
+-    ]
+-
+-    return {
+-        "generated_at": _now(),
+-        "source_counts": {
+-            "scan_results": len(pm_history),
+-            "signal_performance": signal_perf_count,
+-            "tf_trades": trade_count,
+-            "tf_journal": await db.tf_journal.count_documents({}),
+-            "tf_phase_outcomes": len(phase_outcomes),
+-            "pm_ratchet_events": len(ratchets),
+-        },
+-        "summary": {
+-            "decision_count": decision_count,
+-            "accepted_count": accepted_count,
+-            "rejected_or_watch": max(0, decision_count - accepted_count),
+-            "matured_outcomes": matured_outcomes,
+-            "pending_outcomes": pending_outcomes,
+-            "actual_trades": trade_count,
+-            "open_trades": len(open_trades),
+-            "closed_trades": len(closed_trades),
+-            "missed_winners": missed_winners,
+-            "avoided_losers": avoided_losers,
+-            "system_obedience": round(obedience_pass / obedience_checks, 3) if obedience_checks else None,
+-            "active_ruleset_id": ruleset.get("ruleset_id"),
+-            "active_ruleset_name": ruleset.get("name"),
+-        },
+-        "decision_time_capsules": capsules[:24],
+-        "rejected_graveyard": rejected[:24],
+-        "alternate_universe": universe_rows,
+-        "evidence_locker": evidence[:80],
+-        "trade_dna": dna_rows[:24],
+-        "pain_map": pain_rows[:24],
+-        "rule_feedback": recommendations,
+-        "credible_data_sources": credible_data_sources,
+-        "ratchet_events": ratchets[:30],
+-        "phase_outcomes": phase_outcomes[:30],
+-    }
++                pending+=1
++                continue
++            matured+=1
++            missed+=int(is_watch and ret>5)
++            avoided+=int(is_watch and ret<0)
++            key="|".join([(_text(row.get("sector")) or "Unknown").title(),_text(action) or "UNKNOWN",_text(_mapping(row.get("ratchet_plan")).get("profile")) or "UNKNOWN"])
++            _add_bucket(dna[key],ret)
++            for sig in set(_strings(row.get("signals"))) or {"NO_REPORTED_SIGNAL"}:_add_bucket(pain[sig],ret)
++    for row in phase_outcomes:
++        ret=_num(row.get("final_realized_pct"))
++        if ret is not None:_add_bucket(phase["phase:"+(_text(row.get("close_reason")) or "UNKNOWN")],ret)
++    dna_rows=sorted([_final_bucket(k,v,"SCAN_MARK_PROXY") for k,v in dna.items()],key=lambda r:r["samples"],reverse=True)
++    pain_rows=sorted([_final_bucket(k,v,"SCAN_MARK_PROXY") for k,v in pain.items()]+[_final_bucket(k,v,"PHASE_REPORTED_UNVERIFIED") for k,v in phase.items()],key=lambda r:r["samples"],reverse=True)
++    counts=Counter(_broker(r) for r in trades)
++    return {"ok":True,"generated_at":now.isoformat(),
++        "source_receipt":{"version":1,"account_continuity":"NOT_VERIFIED","trade_scope":"BOUNDED_MIXED_BROKER_SAVED_RECORDS","proxy_basis":"EXACT_SCAN_MARK_7_SESSION","decision_source":"RECOMPUTED_RESEARCH" if recomputed else "SAVED_PM_SNAPSHOT","limit_scans":limit_scans,"limit_trades":limit_trades},
++        "source_counts":{"pm_history_snapshots":len(pm_history),"signal_performance":signal_perf_count,"tf_trades":len(trades),"tf_journal":await db.tf_journal.count_documents({}),"tf_phase_outcomes":len(phase_outcomes),"pm_ratchet_events":len(ratchets)},
++        "summary":{"decision_count":decisions,"accepted_count":accepted,"rejected_or_watch":watch,"matured_outcomes":matured,"pending_outcomes":pending,
++            "actual_trades":len(trades),"open_trades":sum(r.get("status")=="OPEN" for r in trades),"closed_trades":sum(r.get("status")=="CLOSED" for r in trades),
++            "public_records":counts["PUBLIC"],"public_posted_closed":public_posted,"legacy_alpaca_records":counts["LEGACY_ALPACA"],"unknown_broker_records":counts["UNKNOWN"],
++            "missed_winners":missed,"avoided_losers":avoided,"system_obedience":None,"active_ruleset_id":_text(active.get("ruleset_id")),"active_ruleset_name":_text(active.get("name"))},
++        "decision_time_capsules":capsules[:24],"rejected_graveyard":rejected[:24],"alternate_universe":universe,"evidence_locker":evidence[:80],
++        "trade_dna":dna_rows[:24],"pain_map":pain_rows[:24],
++        "rule_feedback":["Fixed seven-session scan-mark returns are research proxies, not fills or realized P&L.","Historical ruleset is unknown unless saved with the decision; current rules cannot be backfilled.","Saved Public posted rows are a bounded historical subset; account continuity and exit causality are not verified."],
++        "credible_data_sources":[{"name":"Saved PM snapshots","use":"Reported decisions; not broker orders.","cost":"owned data"},
++            {"name":"Strategy observations","use":"Exact scan time, lane, entry mark and seven-session close proxy.","cost":"owned data"},
++            {"name":"Public posted accounting","use":"Saved matched cash receipts; current account not verified here.","cost":"broker history"},
++            {"name":"Legacy Alpaca/phase records","use":"Historical reports; not current Public execution.","cost":"owned data"}],
++        "ratchet_events":ratchets[:30],"phase_outcomes":phase_outcomes[:30]}
+--- /dev/null
++++ b/backend/tests/test_trade_journal_receipts.py
+@@ -0,0 +1,157 @@
++from datetime import datetime, timezone
++from types import SimpleNamespace
++
++import pytest
++from services import trade_journal as journal, pm_rules
++
++SCAN="2026-12-01T15:00:00Z"
++DECISION="2026-12-01T15:02:00Z"
++NEW_SCAN="2026-12-02T15:00:00Z"
++TARGET="2026-12-10"
++NOW="2026-12-26T12:00:00Z"
++
++class Collection:
++    def __init__(self, rows=()):
++        self.rows=list(rows)
++        self.reads=[]
++    def find(self, query, projection):
++        self.reads.append(query.copy())
++        return Cursor([r.copy() for r in self.rows if all(r.get(k)==v for k,v in query.items())])
++    async def find_one(self,query,projection,sort=None):
++        return next(iter(self.find(query,projection).rows),None)
++    async def count_documents(self,query):
++        return len(self.find(query,{}).rows)
++
++class Cursor:
++    def __init__(self,rows):self.rows=rows
++    def sort(self,*args):return self
++    async def to_list(self,n):return self.rows[:n]
++
++def pm_row(**kw):
++    return {"ticker":"AAA","action":"STARTER","allocation_usd":6,"price":10,"scanner_sources":["CORE"],"source_scan":"CORE","pm_score":70,**kw}
++
++def obs(**kw):
++    return {"ticker":"AAA","observed_at":SCAN,"screener_id":"CORE","observation_id":"obs1","cycle_id":"c1","entry_price":10,"return_7d":10,"return_7d_close":11,"return_7d_date":TARGET,**kw}
++
++def posted(**kw):
++    return {"ticker":"AAA","broker_base":"public","status":"CLOSED","client_order_id":"unique-a","public_order_id":"p1",
++            "accounting_account_key":"acctmasked","accounting_match_status":"MATCHED","accounting_verified":True,"accounting_entry_verified":True,
++            "broker_exit_verified":True,"broker_exit_unconfirmed":False,"broker_entry_transaction_ids":["buy1"],"broker_exit_transaction_ids":["sell1"],
++            "filled_entry_cash_cost":10,"broker_exit_proceeds":11,"realized_pnl":1,"realized_pl_pct":10,
++            "filled_avg_price":10,"exit_price":11,"realized_pct":-99,**kw}
++
++@pytest.fixture
++def db(monkeypatch):
++    db=SimpleNamespace(**{key:Collection() for key in ("portfolio_manager_history","scan_results","tf_trades","tf_phase_outcomes","pm_ratchet_events","signal_performance","strategy_observations","tf_journal","pm_rulesets","pm_rulesets_state")})
++    db.portfolio_manager_history.rows=[{"scan_finished_at":SCAN,"generated_at":DECISION,"recommendations":[pm_row()]}]
++    db.scan_results.rows=[{"finished_at":NEW_SCAN,"results":[]}]
++    db.strategy_observations.rows=[obs()]
++    db.signal_performance.rows=[{"ticker":"AAA","date":"2026-12-02","return_30d":99},{"ticker":"AAA","date":"2026-12-01","return_30d":-70}]
++    db.pm_rulesets_state.rows=[{"_id":"active","ruleset_id":"CURRENT"}]
++    db.pm_rulesets.rows=[{"ruleset_id":"CURRENT","name":"Current Rules"}]
++    monkeypatch.setattr(journal,"get_db",lambda:db)
++    monkeypatch.setattr(journal,"_now",lambda:NOW)
++    async def current(*args,**kwargs): return {"ruleset_id":"CURRENT","name":"Current Rules"}
++    async def override(*args,**kwargs): return {}
++    monkeypatch.setattr(pm_rules,"get_ruleset",current)
++    monkeypatch.setattr(pm_rules,"profile_override_for",override)
++    return db
++
++@pytest.mark.asyncio
++async def test_capsule_binds_saved_scan_and_price_not_latest_date_or_current_rules(db):
++    r=await journal.overview()
++    c=r["decision_time_capsules"][0]
++    assert c["date"]=="2026-12-01" and c["decision_at"]==DECISION
++    assert c["ruleset_id"] is None and c["decision_source"]=="SAVED_PM_SNAPSHOT"
++    assert c["outcome_return"]==10 and c["outcome_basis"]=="7d" and c["outcome_kind"]=="SCAN_MARK_PROXY"
++    assert r["summary"]["matured_outcomes"]==1
++    assert r["evidence_locker"][0]["realized_pct"] is None
++    assert r["evidence_locker"][0]["outcome_return"]==10
++    assert db.signal_performance.reads==[{}] # count only, never an arbitrary same-day return.
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("change",[
++    {"observed_at":NEW_SCAN},{"screener_id":"lottery_other"},{"entry_price":9},
++    {"return_7d":True},{"return_7d":float("nan")},{"return_7d":90},
++    {"return_7d_date":"2026-12-11"},{"return_7d_close":None},{"return_status":"PRICE_BASIS_REQUIRES_REVIEW"}
++])
++async def test_unbound_or_invalid_observations_never_grade_a_pm_decision(db,change):
++    db.strategy_observations.rows=[obs(**change)]
++    r=await journal.overview()
++    assert r["decision_time_capsules"][0]["outcome_return"] is None
++    assert r["summary"]["matured_outcomes"]==0 and r["summary"]["pending_outcomes"]==1
++
++@pytest.mark.asyncio
++async def test_duplicate_observation_or_ambiguous_merged_lane_is_unknown(db):
++    db.strategy_observations.rows=[obs(),obs(observation_id="other")]
++    assert (await journal.overview())["decision_time_capsules"][0]["outcome_return"] is None
++    db.strategy_observations.rows=[obs()]
++    db.portfolio_manager_history.rows[0]["recommendations"]=[pm_row(scanner_sources=["core_scan","lottery_other"])]
++    assert (await journal.overview())["decision_time_capsules"][0]["outcome_return"] is None
++
++@pytest.mark.asyncio
++async def test_zero_proxy_is_observed_and_no_fake_dollar_pnl(db):
++    db.strategy_observations.rows=[obs(return_7d=0,return_7d_close=10)]
++    r=await journal.overview()
++    assert r["decision_time_capsules"][0]["outcome_return"]==0
++    assert r["trade_dna"][0]["pnl"] is None
++    assert r["trade_dna"][0]["avg_return"]==0
++    assert r["summary"]["avoided_losers"]==0
++
++@pytest.mark.asyncio
++async def test_mixed_broker_records_and_public_posted_result_are_distinguished(db):
++    db.tf_trades.rows=[posted(),posted(ticker="BBB",client_order_id="b",public_order_id="p2",broker_entry_transaction_ids=["buy2"],accounting_verified=False),
++                       {"ticker":"CCC","broker_base":"https://paper-api.alpaca.markets","status":"CLOSED","realized_pct":3},
++                       {"ticker":"DDD","status":"OPEN"}]
++    r=await journal.overview()
++    e={x["ticker"]:x for x in r["evidence_locker"]}
++    assert e["AAA"]["realized_pct"]==10 and e["AAA"]["realized_pnl"]==1
++    assert e["AAA"]["outcome_kind"]=="PUBLIC_POSTED_SAVED"
++    assert e["BBB"]["realized_pct"] is None and e["BBB"]["outcome_kind"]=="PUBLIC_UNVERIFIED"
++    assert e["CCC"]["realized_pct"] is None and e["CCC"]["outcome_return"]==3
++    assert e["CCC"]["outcome_kind"]=="LEGACY_REPORTED"
++    assert e["DDD"]["broker_source"]=="UNKNOWN"
++    assert r["summary"]["public_posted_closed"]==1
++    assert r["source_receipt"]["account_continuity"]=="NOT_VERIFIED"
++    assert "acctmasked" not in str(r)
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("change",[
++    {"broker_exit_verified":False},{"accounting_account_key":None},{"accounting_match_status":"CONFLICT"},
++    {"broker_exit_transaction_ids":[]},{"filled_entry_cash_cost":True},{"realized_pl_pct":-5},
++    {"realized_pnl":0},{"broker_exit_unconfirmed":True},
++])
++async def test_public_missing_or_contradictory_posted_evidence_is_unknown(db,change):
++    db.tf_trades.rows=[posted(**change)]
++    r=await journal.overview()
++    assert r["evidence_locker"][0]["realized_pct"] is None
++    assert r["summary"]["public_posted_closed"]==0
++
++@pytest.mark.asyncio
++async def test_duplicate_owner_cannot_double_count_saved_public_receipt(db):
++    db.tf_trades.rows=[posted(),posted(client_order_id="other",public_order_id="p2")]
++    r=await journal.overview()
++    assert r["summary"]["public_posted_closed"]==0
++
++@pytest.mark.asyncio
++async def test_recomputed_fallback_not_saved_approval_and_no_ruleset_initialization(db,monkeypatch):
++    db.portfolio_manager_history.rows=[]
++    db.scan_results.rows=[{"finished_at":NEW_SCAN,"results":[{"ticker":"AAA"}]}]
++    monkeypatch.setattr(journal.portfolio_manager,"evaluate_rows",lambda *a,**k:[pm_row()])
++    async def forbidden(*a,**k): raise AssertionError("write-capable ruleset API")
++    monkeypatch.setattr(pm_rules,"ensure_default",forbidden)
++    monkeypatch.setattr(pm_rules,"get_ruleset",forbidden)
++    r=await journal.overview()
++    c=r["decision_time_capsules"][0]
++    assert c["decision_source"]=="RECOMPUTED_RESEARCH" and c["decision_at"] is None
++    assert c["outcome_return"] is None and r["summary"]["decision_count"]==0
++
++@pytest.mark.asyncio
++async def test_cash_receipt_does_not_certify_estimated_unit_prices(db):
++    db.tf_trades.rows=[posted(exit_price=123,filled_avg_price=456,broker_exit_price=11,broker_exit_price_verified=False)]
++    e=(await journal.overview())["evidence_locker"][0]
++    assert e["entry"] is None and e["exit"] is None
++    assert e["posted_cost"]==10 and e["posted_proceeds"]==11
++    db.tf_trades.rows=[posted(exit_price=123,broker_exit_price=11,broker_exit_price_verified=True,broker_exit_price_basis="POSTED_GROSS_PRINCIPAL_FIFO")]
++    e=(await journal.overview())["evidence_locker"][0]
++    assert e["exit"]==11 and e["entry"] is None
+--- a/frontend/src/components/TradeJournalPage.jsx
++++ b/frontend/src/components/TradeJournalPage.jsx
+@@ -1,3 +1,4 @@
++import { reportedNumber, reportedPrice } from "./ScannerEntryEvidence";
+ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+ import axios from "axios";
+ import { API } from "../config";
+@@ -7,6 +8,30 @@
+ 
+ const { accent, accent2, dim, muted, labelLight, hairline, cardBg } = tokens;
+ const list = value => Array.isArray(value) ? value.filter(item => item != null) : [];
++const record = value => value != null && typeof value==="object" && !Array.isArray(value);
++const rowsOk = value => Array.isArray(value) && value.every(record);
++const keys=["decision_time_capsules","rejected_graveyard","alternate_universe","evidence_locker","credible_data_sources","rule_feedback","trade_dna","pain_map"];
++const cell = v => typeof v==="string" || (typeof v==="number" && Number.isFinite(v)) ? v : "UNKNOWN";
++const fixed = (v,d=2) => reportedNumber(v)==null ? "UNKNOWN" : reportedNumber(v).toFixed(d);
++const money = (v,d=2) => reportedNumber(v)==null ? "UNKNOWN" : "$"+reportedNumber(v).toFixed(d);
++const pct = v => reportedNumber(v)==null?"UNKNOWN":`${reportedNumber(v)>=0?"+":""}${reportedNumber(v).toFixed(2)}%`;
++const validJournal = p => record(p) && p.ok===true && !p.error && p.source_receipt?.version===1 &&
++  p.source_receipt?.trade_scope==="BOUNDED_MIXED_BROKER_SAVED_RECORDS" && record(p.summary) && record(p.source_counts) &&
++  keys.every(k=>k==="rule_feedback"?Array.isArray(p[k]) && p[k].every(v=>typeof v==="string"):rowsOk(p[k]));
++const validOrders = p => record(p) && p.ok!==false && !p.error && p.route?.ok===true && rowsOk(p.orders) &&
++  p.order_fetch_receipt?.status==="VERIFIED" && p.order_fetch_receipt?.http_status===200 &&
++  p.order_fetch_receipt?.returned_rows===p.orders.length && p.order_fetch_receipt?.status_filter==="all" &&
++  Number.isInteger(p.order_fetch_receipt?.requested_limit) && p.orders.length<=p.order_fetch_receipt.requested_limit;
++const validCandidates = p => record(p) && p.ok!==false && !p.error && rowsOk(p.candidates) && record(p.summary) &&
++  typeof p.generated_at==="string" && Number.isFinite(Date.parse(p.generated_at));
++const outcome = row => {
++  const kind=row.outcome_kind, value=kind==="PUBLIC_POSTED_SAVED"?row.realized_pct:row.outcome_return;
++  if (reportedNumber(value)==null) return "OUTCOME UNKNOWN";
++  if (kind==="PUBLIC_POSTED_SAVED") return "PUBLIC POSTED SAVED "+pct(value);
++  if (kind==="SCAN_MARK_PROXY") return "SCAN-MARK PROXY "+pct(value);
++  if (kind==="LEGACY_REPORTED") return "LEGACY REPORTED "+pct(value);
++  return "OUTCOME UNKNOWN";
++};
+ 
+ const th = { padding: "10px 8px", fontSize: 10, color: dim, letterSpacing: "0.14em", fontWeight: 400, textAlign: "left" };
+ const td = { padding: "10px 8px", color: labelLight, letterSpacing: "0.04em", fontSize: 12, verticalAlign: "top" };
+@@ -27,29 +52,32 @@
+   const [tab, setTab] = useState("CAPSULES");
+   const [loading, setLoading] = useState(false);
+   const [error, setError] = useState(null);
++  const [fresh, setFresh] = useState({journal:false,orders:false,candidates:false});
+   const controllerRef = useRef(null);
+ 
+   const load = useCallback(async () => {
+     controllerRef.current?.abort();
+     const controller = new AbortController(); controllerRef.current = controller;
+     setLoading(true);
++    setFresh({journal:false,orders:false,candidates:false});
+     setError(null);
+     try {
+       const results = await Promise.allSettled(["/trade_journal/overview", "/options_desk/orders", "/options_desk/candidates"].map(path => axios.get(`${API}${path}`, { signal: controller.signal, timeout: 20000 })));
+       if (controller.signal.aborted) return;
+-      if (results[0].status === "fulfilled") {
+-        const payload = results[0].value.data || {};
+-        const normalized = { ...payload };
+-        for (const key of ["decision_time_capsules", "rejected_graveyard", "alternate_universe", "evidence_locker", "credible_data_sources", "rule_feedback", "trade_dna", "pain_map"]) normalized[key] = list(payload[key]);
+-        normalized.decision_time_capsules = normalized.decision_time_capsules.map(row => ({ ...row, reasons: list(row.reasons), cautions: list(row.cautions) }));
++      const [journalResult,ordersResult,candidatesResult]=results.map(result=>result.status==="fulfilled"?result.value.data:null);
++      const status={journal:validJournal(journalResult),orders:validOrders(ordersResult),candidates:validCandidates(candidatesResult)};
++      setFresh(status);
++      if (status.journal) {
++        const normalized={...journalResult};
++        normalized.decision_time_capsules=normalized.decision_time_capsules.map(row=>({...row,reasons:list(row.reasons).filter(v=>typeof v==="string"),cautions:list(row.cautions).filter(v=>typeof v==="string")}));
+         setJournal(normalized);
+       }
+-      if (results[1].status === "fulfilled" || results[2].status === "fulfilled") setOptionsJournal(previous => ({
+-        orders: results[1].status === "fulfilled" ? list(results[1].value.data?.orders) : previous?.orders,
+-        candidates: results[2].status === "fulfilled" ? list(results[2].value.data?.candidates) : previous?.candidates,
+-        summary: results[2].status === "fulfilled" ? results[2].value.data?.summary || {} : previous?.summary,
++      if (status.orders || status.candidates) setOptionsJournal(previous=>({
++        orders:status.orders?ordersResult.orders:previous?.orders,
++        candidates:status.candidates?candidatesResult.candidates:previous?.candidates,
++        summary:status.candidates?candidatesResult.summary:previous?.summary,
+       }));
+-      if (results.some(result => result.status === "rejected")) setError("Journal refresh incomplete. Available prior data is retained; missing sources are not empty results.");
++      if (!status.journal || !status.orders || !status.candidates) setError("Journal refresh incomplete. Available prior data is retained; missing sources are not empty results.");
+     } catch (err) {
+       if (!controller.signal.aborted) setError(err?.response?.data?.detail || err?.message || "Trade journal unavailable");
+     } finally {
+@@ -104,13 +132,13 @@
+           { label: "Orders", value: optionsJournal?.orders?.length ?? "--", color: accent },
+           { label: "Candidates", value: optionsJournal?.candidates?.length ?? "--", color: accent2 },
+           { label: "Source", value: "OPTIONS DESK", detail: "separate account records" },
+-          { label: "Mode", value: "APPEND", color: "#4ade80" },
++          { label: "Receipt", value: fresh.orders && fresh.candidates ? "REPORTED" : "UNVERIFIED", color: muted },
+         ] : [
+           { label: "PM Decisions", value: summary.decision_count ?? "--", color: accent },
+           { label: "Matured", value: summary.matured_outcomes ?? "--", color: accent2 },
+           { label: "Pending", value: summary.pending_outcomes ?? "--", color: "#fbbf24" },
+           { label: "Evidence Rows", value: journal?.evidence_locker?.length ?? "--" },
+-          { label: "Mode", value: "APPEND", color: "#4ade80" },
++          { label: "Receipt", value: fresh.journal ? "SAVED RECORDS" : "UNVERIFIED", color: muted },
+         ]}
+       />
+ 
+@@ -122,17 +150,21 @@
+         </Card>
+       )}
+ 
+-      {instrument === "OPTIONS" && <OptionsJournalView data={optionsJournal} />}
++      {instrument === "OPTIONS" && <OptionsJournalView data={optionsJournal} fresh={fresh} />}
+ 
+       {instrument === "EQUITIES" && (
+         <>
++      <div role="status" style={{color:muted,marginBottom:10}}>ACCOUNT CONTINUITY NOT VERIFIED · bounded mixed-broker saved records, not current Public account totals. Seven-session scan-mark proxies are not realized trades.</div>
++      {journal && !fresh.journal && <div role="status" style={{color:muted}}>LAST LOADED · Journal receipt is not current.</div>}
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label="PM DECISIONS" value={summary.decision_count ?? "--"} sub={`${summary.accepted_count ?? "--"} ACCEPTED`} color={accent} accentBar />
+         <Stat label="REJECT/WATCH" value={summary.rejected_or_watch ?? "--"} sub="FALSE-NEGATIVE WATCH" color="#fbbf24" />
+         <Stat label="MATURED" value={summary.matured_outcomes ?? "--"} sub={`${summary.pending_outcomes ?? "--"} PENDING`} color={accent2} />
+-        <Stat label="TRADES" value={summary.actual_trades ?? "--"} sub={`${summary.open_trades ?? "--"} OPEN / ${summary.closed_trades ?? "--"} CLOSED`} color={labelLight} />
+-        <Stat label="MISSED WINNERS" value={summary.missed_winners ?? "--"} sub="REJECTED +5%" color="#f87171" />
+-        <Stat label="AVOIDED LOSERS" value={summary.avoided_losers ?? "--"} sub="GOOD PASSES" color="#4ade80" />
++        <Stat label="SAVED TRADE RECORDS" value={summary.actual_trades ?? "--"} sub="BOUNDED MIXED BROKERS" color={labelLight} />
++        <Stat label="PUBLIC POSTED CLOSED" value={summary.public_posted_closed ?? "--"} sub="SAVED MATCHED RECEIPTS ONLY" color={labelLight} />
++        <Stat label="LEGACY ALPACA RECORDS" value={summary.legacy_alpaca_records ?? "--"} color={muted} />
++        <Stat label="POSITIVE PASSED PROXIES" value={summary.missed_winners ?? "--"} sub="SCAN PROXY >5%" color="#f87171" />
++        <Stat label="NEGATIVE PASSED PROXIES" value={summary.avoided_losers ?? "--"} sub="NEGATIVE SCAN PROXY" color="#4ade80" />
+       </div>
+ 
+       <Card title="DATA SOURCE LEDGER" accentColor={accent2}>
+@@ -140,7 +172,7 @@
+           {Object.entries(counts).map(([k, v]) => (
+             <div key={k} style={{ border: hairline, padding: 10, background: "#050509" }}>
+               <div style={{ color: dim, fontSize: 10, letterSpacing: "0.14em" }}>{k.toUpperCase()}</div>
+-              <div className="num" style={{ color: accent, fontSize: 20, fontWeight: 800, marginTop: 4 }}>{v}</div>
++              <div className="num" style={{ color: accent, fontSize: 20, fontWeight: 800, marginTop: 4 }}>{cell(v)}</div>
+             </div>
+           ))}
+         </div>
+@@ -205,13 +237,14 @@
+         <div style={{ color: ACTION_COLOR[row.action] || labelLight, fontWeight: 900, fontSize: 11, letterSpacing: "0.14em" }}>{row.action}</div>
+       </div>
+       <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8, marginTop: 10 }}>
+-        <Mini label="SCORE" value={Number(row.pm_score || 0).toFixed(1)} />
+-        <Mini label="R/R" value={Number(row.risk_reward || 0).toFixed(2)} />
+-        <Mini label="ALLOC" value={`$${Number(row.allocation_usd || 0).toFixed(0)}`} />
+-        <Mini label="RATCHET" value={row.ratchet_profile || "OFF"} />
++        <Mini label="SCORE" value={fixed(row.pm_score,1)} />
++        <Mini label="R/R" value={fixed(row.risk_reward)} />
++        <Mini label="ALLOC" value={money(row.allocation_usd,0)} />
++        <Mini label="RATCHET" value={row.ratchet_profile || "UNKNOWN"} />
+       </div>
+       <div style={{ color: dim, fontSize: 10, letterSpacing: "0.1em", marginTop: 8 }}>
+-        RULESET: <span style={{ color: accent2 }}>{row.ruleset_name || row.ruleset_id || "PM Default"}</span>
++        {row.decision_source==="RECOMPUTED_RESEARCH"?"RECOMPUTED RESEARCH":row.decision_source==="SAVED_PM_SNAPSHOT"?"SAVED PM SNAPSHOT":"DECISION SOURCE UNKNOWN"} · {cell(row.decision_at)}<br/>
++        RULESET: <span style={{ color: accent2 }}>{cell(row.ruleset_name || row.ruleset_id)}</span><br/>{outcome(row)}
+       </div>
+       <div style={{ color: muted, fontSize: 11, lineHeight: 1.6, marginTop: 10 }}>
+         {(row.reasons || []).slice(0, 2).map((x, i) => <div key={i}>{x}</div>)}
+@@ -226,7 +259,7 @@
+ 
+ function Graveyard({ rows }) {
+   const sorted = useMemo(() => {
+-    return [...rows].sort((a, b) => Number(b.outcome_return || -999) - Number(a.outcome_return || -999));
++    return [...rows].sort((a, b) => (reportedNumber(b.outcome_return) ?? -Infinity) - (reportedNumber(a.outcome_return) ?? -Infinity));
+   }, [rows]);
+   return (
+     <Card title="REJECTED TRADE GRAVEYARD">
+@@ -237,9 +270,9 @@
+             r.date || "--",
+             `$${r.ticker}`,
+             r.action,
+-            Number(r.pm_score || 0).toFixed(1),
+-            Number(r.risk_reward || 0).toFixed(2),
+-            r.outcome_return == null ? "PENDING" : `${r.outcome_return >= 0 ? "+" : ""}${Number(r.outcome_return).toFixed(2)}% ${r.outcome_basis || ""}`,
++            fixed(r.pm_score,1),
++            fixed(r.risk_reward),
++            outcome(r),
+             r.lesson,
+           ])}
+         />
+@@ -250,7 +283,7 @@
+ 
+ function AltUniverse({ rows }) {
+   return (
+-    <Card title="ALTERNATE UNIVERSE REPLAY">
++    <Card title="ALTERNATE UNIVERSE REPLAY · RECOMPUTED RESEARCH">
+       {!rows.length ? <Empty text="No replay rows available." /> : (
+         <div style={{ overflowX: "auto" }}>
+           <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 1040 }}>
+@@ -269,8 +302,8 @@
+                     return (
+                       <td key={m} style={td}>
+                         <div style={{ color: ACTION_COLOR[x.action] || labelLight, fontWeight: 800 }}>{x.action || "--"}</div>
+-                        <div style={{ color: muted, marginTop: 4 }}>${Number(x.allocation_usd || 0).toFixed(0)} risk ${Number(x.risk_usd || 0).toFixed(0)}</div>
+-                        <div style={{ color: accent2, marginTop: 4 }}>{x.ratchet || "OFF"}</div>
++                        <div style={{ color: muted, marginTop: 4 }}>{money(x.allocation_usd,0)} risk {money(x.risk_usd,0)}</div>
++                        <div style={{ color: accent2, marginTop: 4 }}>{x.ratchet || "UNKNOWN"}</div>
+                       </td>
+                     );
+                   })}
+@@ -290,16 +323,19 @@
+       <Card title="EVIDENCE LOCKER">
+         {!rows.length ? <Empty text="No evidence rows yet." /> : (
+           <DataTable minWidth={980}
+-            head={["TYPE", "DATE", "TICKER", "STATUS", "PM", "ENTRY", "EXIT", "RESULT", "LESSON"]}
++            head={["TYPE", "BROKER", "DATE", "TICKER", "STATUS", "PM", "POSTED COST", "POSTED PROCEEDS", "VERIFIED EXIT PRICE", "RESULT BASIS", "POSTED NET P/L", "LESSON"]}
+             rows={rows.map(r => [
+               r.type,
++              r.broker_source || "UNKNOWN",
+               r.date ? String(r.date).slice(0, 10) : "--",
+               `$${r.ticker}`,
+               r.status || "--",
+-              `${r.pm_action || "--"} ${r.pm_score ? Number(r.pm_score).toFixed(1) : ""}`,
+-              r.entry == null ? "--" : `$${Number(r.entry).toFixed(2)}`,
+-              r.exit == null ? "--" : `$${Number(r.exit).toFixed(2)}`,
+-              r.realized_pct == null ? "PENDING" : `${r.realized_pct >= 0 ? "+" : ""}${Number(r.realized_pct).toFixed(2)}%`,
++              `${r.pm_action || "--"} ${fixed(r.pm_score,1)}`,
++              r.outcome_kind==="PUBLIC_POSTED_SAVED"?money(r.posted_cost):"UNKNOWN",
++              r.outcome_kind==="PUBLIC_POSTED_SAVED"?money(r.posted_proceeds):"UNKNOWN",
++              reportedPrice(r.exit)==null?"UNKNOWN":money(r.exit),
++              outcome(r),
++              r.outcome_kind==="PUBLIC_POSTED_SAVED"?money(r.realized_pnl):"UNKNOWN",
+               r.lesson,
+             ])}
+           />
+@@ -335,7 +371,7 @@
+   );
+ }
+ 
+-function OptionsJournalView({ data }) {
++function OptionsJournalView({ data, fresh }) {
+   const candidates = list(data?.candidates);
+   const orders = list(data?.orders);
+   const summary = data?.summary || {};
+@@ -347,7 +383,8 @@
+         <Stat label="ORDERS" value={data?.orders?.length ?? "--"} sub="PAPER DESK" color="#fbbf24" />
+         <Stat label="PASS/EQUITY" value={summary.pass != null && summary.equity != null ? Number(summary.pass) + Number(summary.equity) : "--"} sub="NOT OPTIONS" color={labelLight} />
+       </div>
+-      <Card title="OPTIONS EXECUTION LEDGER">
++      <Card title="OPTIONS ORDER RECORDS · RETURNED SCOPE">
++        {!fresh.orders && data?.orders && <div role="status">LAST LOADED · Order receipt unavailable.</div>}
+         <DataTable minWidth={980}
+           head={["SUBMITTED", "SYMBOL", "SIDE", "QTY", "TYPE", "LIMIT", "STATUS"]}
+           rows={orders.map(o => [
+@@ -360,23 +397,24 @@
+             o.status || "--",
+           ])}
+         />
+-        {!orders.length && <Empty text={data?.orders == null ? "Options order source unavailable." : "No paper options orders logged yet."} />}
++        {!orders.length && <Empty text={!fresh.orders ? "Options order source unavailable." : "No orders returned in this scope."} />}
+       </Card>
+       <Card title="OPTIONS PM DECISION CAPSULES">
++        {!fresh.candidates && data?.candidates && <div role="status">LAST LOADED · Candidate receipt unavailable.</div>}
+         <DataTable minWidth={1060}
+           head={["TICKER", "ROUTE", "STRATEGY", "PM", "R/R", "RISK", "READY", "LESSON"]}
+           rows={candidates.slice(0, 40).map(c => [
+             `$${c.ticker}`,
+             c.route,
+             c.strategy || "--",
+-            Number(c.pm_score || 0).toFixed(1),
+-            Number(c.risk_reward || 0).toFixed(2),
+-            `$${Number(c.risk_budget || 0).toFixed(2)}`,
+-            c.manual_fire_ready ? "YES" : "NO",
++            fixed(c.pm_score,1),
++            fixed(c.risk_reward),
++            money(c.risk_budget),
++            c.manual_fire_ready === true ? "YES" : c.manual_fire_ready === false ? "NO" : "UNKNOWN",
+             (c.blocked_reasons || c.route_reasons || ["Collect paper outcome data."])[0],
+           ])}
+         />
+-        {!candidates.length && <Empty text={data?.candidates == null ? "Options candidate source unavailable." : "No options candidates recorded yet."} />}
++        {!candidates.length && <Empty text={!fresh.candidates ? "Options candidate source unavailable." : "No options candidates returned."} />}
+       </Card>
+     </>
+   );
+@@ -386,13 +424,14 @@
+   if (!rows.length) return <Empty text={empty} />;
+   return (
+     <DataTable minWidth={620}
+-      head={["KEY", "N", "WIN", "AVG", "P/L"]}
++      head={["KEY", "BASIS", "N", "WIN", "AVG", "P/L"]}
+       rows={rows.map(r => [
+         r.key,
++        r.outcome_kind || "UNKNOWN",
+         r.samples,
+-        r.win_rate == null ? "--" : `${(r.win_rate * 100).toFixed(0)}%`,
+-        `${Number(r.avg_return || 0) >= 0 ? "+" : ""}${Number(r.avg_return || 0).toFixed(2)}%`,
+-        `${Number(r.pnl || 0) >= 0 ? "+" : "-"}$${Math.abs(Number(r.pnl || 0)).toFixed(2)}`,
++        reportedNumber(r.win_rate)==null?"UNKNOWN":`${(reportedNumber(r.win_rate)*100).toFixed(0)}%`,
++        pct(r.avg_return),
++        money(r.pnl),
+       ])}
+     />
+   );
+@@ -406,7 +445,7 @@
+         <tbody>
+           {rows.map((r, i) => (
+             <tr key={i} style={{ borderTop: hairline }}>
+-              {r.map((c, j) => <td key={j} style={{ ...td, color: j === 1 ? accent : labelLight }}>{c}</td>)}
++              {r.map((c, j) => <td key={j} style={{ ...td, color: j === 1 ? accent : labelLight }}>{cell(c)}</td>)}
+             </tr>
+           ))}
+         </tbody>
+--- a/frontend/src/components/TradeJournalDisplay.test.jsx
++++ b/frontend/src/components/TradeJournalDisplay.test.jsx
+@@ -34,3 +34,55 @@
+   expect(signal.aborted).toBe(true);
+   root = createRoot(container);
+ });
++
++const savedJournal=()=>({
++  ok:true,generated_at:"2026-12-26T12:00:00Z",
++  source_receipt:{version:1,account_continuity:"NOT_VERIFIED",trade_scope:"BOUNDED_MIXED_BROKER_SAVED_RECORDS",proxy_basis:"EXACT_SCAN_MARK_7_SESSION",decision_source:"SAVED_PM_SNAPSHOT"},
++  summary:{decision_count:2,accepted_count:1,rejected_or_watch:1,matured_outcomes:1,pending_outcomes:1,actual_trades:2,public_records:1,public_posted_closed:1,legacy_alpaca_records:1,unknown_broker_records:0},
++  source_counts:{pm_history_snapshots:2},decision_time_capsules:[{ticker:"AAA",date:"2026-12-01",decision_at:"2026-12-01T15:00:00Z",decision_source:"SAVED_PM_SNAPSHOT",action:"STARTER",pm_score:null,risk_reward:null,allocation_usd:0,ruleset_id:null,outcome_return:10,outcome_kind:"SCAN_MARK_PROXY",outcome_basis:"7d",lesson:"Scan mark proxy"}],
++  rejected_graveyard:[],alternate_universe:[],evidence_locker:[
++    {ticker:"AAA",type:"TRADE",broker_source:"PUBLIC",outcome_kind:"PUBLIC_POSTED_SAVED",realized_pct:10,realized_pnl:1},
++    {ticker:"BBB",type:"TRADE",broker_source:"LEGACY_ALPACA",outcome_kind:"LEGACY_REPORTED",outcome_return:3,realized_pct:null},
++    {ticker:"CCC",type:"PM_DECISION",broker_source:"NONE",outcome_kind:"SCAN_MARK_PROXY",outcome_return:0,realized_pct:null}
++  ],credible_data_sources:[],rule_feedback:[],trade_dna:[{key:"CORE",samples:1,win_rate:1,avg_return:0,pnl:null,outcome_kind:"SCAN_MARK_PROXY"}],pain_map:[]
++});
++const click=async label=>{const button=[...container.querySelectorAll("button")].find(x=>x.textContent===label);await act(async()=>{button.click();await flush()})};
++const optionOrders={orders:[],route:{ok:true},order_fetch_receipt:{status:"VERIFIED",returned_rows:0,status_filter:"all",requested_limit:100,http_status:200}};
++const optionCandidates={generated_at:"2026-12-26T12:00:00Z",candidates:[],summary:{total:0}};
++test("journal clearly separates saved decisions, scan proxies and posted Public rows",async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("trade_journal")?savedJournal():url.endsWith("/orders")?optionOrders:optionCandidates}));
++  await act(async()=>{root.render(<TradeJournalView/>);await flush()});
++  expect(container.textContent).toContain("SAVED TRADE RECORDS");
++  expect(container.textContent).toContain("PUBLIC POSTED CLOSED1");
++  expect(container.textContent).toContain("ACCOUNT CONTINUITY NOT VERIFIED");
++  expect(container.textContent).toContain("SCOREUNKNOWN");
++  expect(container.textContent).toContain("ALLOC$0");
++  expect(container.textContent).toContain("RULESET: UNKNOWN");
++  expect(container.textContent).toContain("SCAN-MARK PROXY");
++  await click("EVIDENCE");
++  expect(container.textContent).toContain("PUBLIC POSTED SAVED");
++  expect(container.textContent).toContain("LEGACY REPORTED");
++  expect(container.textContent).toContain("SCAN-MARK PROXY +0.00%");
++  await click("DNA");
++  expect(container.textContent).toContain("SCAN_MARK_PROXY");
++  expect(container.textContent).not.toContain("+$0.00");
++});
++test("soft HTTP 200 failures retain last evidence but mark it stale; empty is not zero",async()=>{
++  let failed=false;
++  axios.get.mockImplementation(url=>Promise.resolve({data:failed?{ok:false,orders:[],candidates:[]}:url.includes("trade_journal")?savedJournal():url.endsWith("/orders")?optionOrders:optionCandidates}));
++  await act(async()=>{root.render(<TradeJournalView/>);await flush()});
++  failed=true;await click("REFRESH JOURNAL");
++  expect(container.textContent).toContain("JOURNAL SYNC DEGRADED");
++  expect(container.textContent).toContain("PUBLIC POSTED CLOSED1");
++  expect(container.textContent).toContain("LAST LOADED");
++  await click("OPTIONS");
++  expect(container.textContent).toContain("LAST LOADED");
++  expect(container.textContent).not.toContain("No paper options orders logged yet.");
++});
++test("unverified initial option order receipt is unavailable, never a confirmed zero",async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("trade_journal")?savedJournal():url.endsWith("/orders")?{orders:[],route:{ok:true},order_fetch_receipt:{status:"UNAVAILABLE"}}:optionCandidates}));
++  await act(async()=>{root.render(<TradeJournalView/>);await flush()});
++  await click("OPTIONS");
++  expect(container.textContent).toContain("Options order source unavailable.");
++  expect(container.textContent).not.toContain("No paper options orders logged yet.");
++});
