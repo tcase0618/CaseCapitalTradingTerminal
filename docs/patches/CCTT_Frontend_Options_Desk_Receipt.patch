@@ -1,0 +1,576 @@
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -423,14 +423,23 @@
+ 
+ async def orders(status: str = "all", limit: int = 100) -> dict[str, Any]:
+     route = options_account_route_guard()
++    receipt = {"status": "UNAVAILABLE", "returned_rows": None, "observed_at": _now(),
++               "status_filter": status, "requested_limit": limit}
+     if not route.get("ok"):
+-        return {"orders": [], "configured": configured(), "route": route}
++        return {"orders": [], "configured": configured(), "route": route, "order_fetch_receipt": receipt}
+     try:
+         async with httpx.AsyncClient(timeout=15.0, headers=_options_headers()) as client:
+             r = await client.get(f"{_options_trade_base()}/v2/orders", params={"status": status, "limit": limit})
+-        return {"orders": r.json() if r.status_code == 200 else [], "configured": True, "route": route}
++        raw = r.json() if r.status_code == 200 else []
++        receipt.update(http_status=r.status_code, observed_at=_now())
++        if r.status_code == 200:
++            valid = isinstance(raw, list) and all(isinstance(row, dict)
++                and isinstance(row.get("symbol"), str) and row["symbol"].strip()
++                and isinstance(row.get("id"), str) and row["id"].strip() for row in raw)
++            receipt.update(status="VERIFIED" if valid else "UNVERIFIED", returned_rows=len(raw) if valid else None)
++        return {"orders": raw, "configured": True, "route": route, "order_fetch_receipt": receipt}
+     except Exception:
+-        return {"orders": [], "configured": True, "route": route}
++        return {"orders": [], "configured": True, "route": route, "order_fetch_receipt": receipt}
+ 
+ 
+ async def account_identity() -> dict[str, Any]:
+@@ -3006,9 +3015,14 @@
+             else:
+                 errors.append({"symbol": symbol, "reason": result.get("reason"), "detail": result.get("detail")})
+         checks.append(check)
++    checked_at = _now()
++    position_receipt = pos.get("position_fetch_receipt")
++    position_route = pos.get("route")
+     await db.options_desk_risk_checks.insert_one(stamped({
+         "ok": True,
+-        "checked_at": _now(),
++        "checked_at": checked_at,
++        "position_fetch_receipt": position_receipt,
++        "position_route": position_route,
+         "enforce_hard_stop": enforce_hard_stop,
+         "hard_stop_pct": OPTIONS_HARD_STOP_PCT,
+         "positions_checked": len(checks),
+@@ -3019,7 +3033,10 @@
+     }))
+     if closed:
+         await log_activity(f"Options risk monitor closed {len(closed)} hard-stop position(s)", "warn", {"closed": closed})
+-    return {"ok": True, "positions_checked": len(checks), "closed": closed, "pending_closes": pending_closes, "errors": errors, "checks": checks}
++    return {"ok": True, "checked_at": checked_at, "position_fetch_receipt": position_receipt,
++            "position_route": position_route,
++            "hard_stop_pct": OPTIONS_HARD_STOP_PCT, "enforce_hard_stop": enforce_hard_stop,
++            "positions_checked": len(checks), "closed": closed, "pending_closes": pending_closes, "errors": errors, "checks": checks}
+ 
+ 
+ async def sync() -> dict[str, Any]:
+--- /dev/null
++++ b/backend/tests/test_frontend_options_desk_receipt.py
+@@ -0,0 +1,42 @@
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import options_desk as desk
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("code,raw,state,count",[(200,[],"VERIFIED",0),(503,[],"UNAVAILABLE",None),(200,{"error":"invalid"},"UNVERIFIED",None),(200,[{"symbol":"AAA","id":"one"}],"VERIFIED",1),(200,[{"symbol":"AAA"}],"UNVERIFIED",None)])
++async def test_orders_receipt_matches_scope_without_changing_legacy_rows(monkeypatch,code,raw,state,count):
++    monkeypatch.setattr(desk,"options_account_route_guard",lambda:{"ok":True,"paper_only":True})
++    monkeypatch.setattr(desk,"_options_headers",lambda:{})
++    monkeypatch.setattr(desk,"_options_trade_base",lambda:"https://fixture.invalid")
++    calls=[]
++    class Client:
++        def __init__(self,**kwargs): pass
++        async def __aenter__(self): return self
++        async def __aexit__(self,*args): pass
++        async def get(self,*args,**kwargs):
++            calls.append((args,kwargs))
++            return SimpleNamespace(status_code=code,json=lambda:raw)
++    monkeypatch.setattr(desk.httpx,"AsyncClient",Client)
++    result=await desk.orders(status="all",limit=100)
++    assert len(calls)==1 and calls[0][1]["params"]=={"status":"all","limit":100}
++    assert result["orders"]==(raw if code==200 else [])
++    rec=result["order_fetch_receipt"]
++    assert rec["status"]==state and rec["returned_rows"]==count
++    assert rec["status_filter"]=="all" and rec["requested_limit"]==100
++    assert rec["http_status"]==code
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("state,count",[("VERIFIED",0),("UNAVAILABLE",None)])
++async def test_monitor_retains_position_read_basis_even_when_no_checks(monkeypatch,state,count):
++    rec={"status":state,"returned_rows":count,"observed_at":"2026-10-08T14:59:00Z"}
++    insert=AsyncMock()
++    monkeypatch.setattr(desk,"positions",AsyncMock(return_value={"positions":[],"position_fetch_receipt":rec,"route":{"ok":True,"options_key_id":"mock","paper_only":True}}))
++    monkeypatch.setattr(desk,"get_db",lambda:SimpleNamespace(options_desk_risk_checks=SimpleNamespace(insert_one=insert)))
++    result=await desk.monitor_open_positions(enforce_hard_stop=False)
++    persisted=insert.await_args.args[0]
++    assert persisted["position_fetch_receipt"]==rec and result["position_fetch_receipt"]==rec
++    assert result["checked_at"]==persisted["checked_at"]
++    assert result["position_route"]==persisted["position_route"]=={"ok":True,"options_key_id":"mock","paper_only":True}
++    assert result["positions_checked"]==0
++    assert result["closed"]==[] and result["pending_closes"]==[]
+--- a/frontend/src/components/OptionsDeskPage.jsx
++++ b/frontend/src/components/OptionsDeskPage.jsx
+@@ -74,7 +74,14 @@
+     ready: readyRows.length,
+   };
+   const dataPolicy = candidates?.options_data_policy || {};
+-  const openPositions = deskRowsOnly(positions?.positions);
++  const positionsView = useBrokerListReceipt(positions,display.states["/options_desk/positions"]?.error,"positions");
++  const ordersView = useBrokerListReceipt(orders,display.states["/options_desk/orders"]?.error,"orders");
++  const openPositions = positionsView.rows;
++  const riskView = riskHistory(risk,riskRead.error);
++  const riskCount = riskView.coverage ? String(riskView.rows.length) : "UNKNOWN";
++  const accountLabel = account == null ? "UNAVAILABLE" :
++    display.states["/options_desk/account"]?.error ? "LAST LOADED" :
++    account.ok !== true ? "UNAVAILABLE" : account.paper_only === true && account.route?.ok === true && account.route?.paper_only === true ? "PAPER ACCOUNT" : "ACCOUNT ROUTE UNVERIFIED";
+   const tailRows = deskRowsOnly(tail?.candidates);
+   const tailReady = tailRows.filter(r => r.manual_fire_ready);
+   const selectedOpenPosition = openPositions.find(row => selectedPosition && row.symbol === selectedPosition.symbol) || openPositions[0] || null;
+@@ -85,9 +92,20 @@
+   }, [trades]);
+   const riskBySymbol = useMemo(() => {
+     const map = {};
+-    deskRowsOnly(risk?.checks).forEach(c => { if (c.symbol) map[c.symbol] = c; });
++    if (positionsView.state !== "CURRENT" || !riskView.coverage || riskRead.error || !sameRoute(risk?.position_route,positionsView.route)) return map;
++    const parentTime=Date.parse(risk.checked_at);
++    const observed=Date.parse(positionsView.receipt?.observed_at);
++    for (const position of openPositions) {
++      const matches=riskView.rows.filter(row=>row.symbol===position.symbol);
++      if (matches.length!==1 || openPositions.filter(row=>row.symbol===position.symbol).length!==1) continue;
++      const check=matches[0], qty=finiteNumber(position.qty), checked=Date.parse(check.checked_at);
++      if (qty==null || qty<=0 || finiteNumber(check.qty)!==qty || !validObservedAt(check.checked_at) ||
++          checked<Date.parse(risk.position_fetch_receipt.observed_at) || checked>parentTime ||
++          checked>observed || Date.now()-checked>120000) continue;
++      map[position.symbol]=check;
++    }
+     return map;
+-  }, [risk]);
++  }, [risk,riskView,openPositions,positionsView,riskRead.error]);
+ 
+   useEffect(() => {
+     const controller = new AbortController();
+@@ -149,7 +167,7 @@
+     try {
+       const r = await guardedPost(`${API}/options_desk/risk/check`);
+       setRisk(r.data);
+-      setMessage(`RISK CHECK: ${r.data.positions_checked || 0} POSITIONS / ${r.data.closed?.length || 0} CLOSE REQUESTS`);
++      setMessage("RISK CHECK: "+(riskHistory(r.data,false).coverage ? r.data.positions_checked : "UNKNOWN")+" RECORDED CHECKS / "+(Array.isArray(r.data.closed) ? r.data.closed.length : "UNKNOWN")+" REPORTED CLOSE REQUESTS (not fills)");
+       await load();
+     } catch (error) {
+       setMessage(`NOT CONFIRMED: ${error?.response?.data?.detail || error.message || "unknown outcome"}`);
+@@ -164,7 +182,7 @@
+     try {
+       const r = await guardedPost(`${API}/options_desk/sync`);
+       setRisk(r.data.risk);
+-      setMessage(`SYNC: ${r.data.fill?.upserted || 0} FILLS / ${r.data.risk?.positions_checked || 0} RISK CHECKS`);
++      setMessage("SYNC: "+(r.data.fill?.upserted ?? "UNKNOWN")+" RECORDED FILLS / "+(riskHistory(r.data.risk,false).coverage ? r.data.risk.positions_checked : "UNKNOWN")+" RISK CHECKS");
+       await load();
+     } catch (error) {
+       setMessage(`NOT CONFIRMED: ${error?.response?.data?.detail || error.message || "unknown outcome"}`);
+@@ -216,7 +234,7 @@
+       <DisplayFreshness updatedAt={display.states["/options_desk/candidates"]?.updatedAt} data={candidates} error={display.states["/options_desk/candidates"]?.error} refreshing={display.refreshing} onRefresh={load} />
+       {displayLoading && <div role="status" style={messageBox}>Loading options display...</div>}
+       <div style={notice}>
+-        SEPARATE PAPER OPTIONS ACCOUNT. PM ROUTES THE EXPRESSION. EQUITY TRADE FLOOR IS NOT CONNECTED TO THIS DESK.
++        OPTIONS DESK / PAPER ACCOUNT INTENDED. PM ROUTES THE EXPRESSION. EQUITY TRADE FLOOR IS SEPARATE. PAPER ROUTE MUST BE VERIFIED.
+       </div>
+ 
+       <div style={tabStrip}>
+@@ -228,16 +246,16 @@
+       </div>
+ 
+       <div className="options-stat-grid" style={{ display: "grid", gridTemplateColumns: "repeat(10, minmax(0, 1fr))", background: cardBg, border: hairline, marginBottom: 22 }}>
+-        <Stat label="DESK STATUS" value={account == null ? "UNAVAILABLE" : account.ok ? "PAPER ACCOUNT" : "DISABLED"} sub={account?.reason || "OPTIONS PAPER"} color={account == null ? muted : account.ok ? accent2 : "#f87171"} accentBar />
++        <Stat label="DESK STATUS" value={accountLabel} sub={account?.reason || "OPTIONS ROUTE"} color={accountLabel === "PAPER ACCOUNT" ? accent2 : muted} accentBar />
+         <Stat label="EQUITY BASIS" value={money(candidates?.options_equity_basis)} sub="OPTIONS PM" color={accent} />
+-        <Stat label="BUYING POWER" value={money(acct.buying_power)} sub={acct.status || "NO ACCOUNT"} color={accent2} />
++        <Stat label="BUYING POWER" value={accountLabel === "PAPER ACCOUNT" ? money(acct.buying_power) : "-"} sub={accountLabel === "PAPER ACCOUNT" ? (acct.status || "UNKNOWN") : accountLabel} color={accent2} />
+         <Stat label="READY" value={Array.isArray(candidates?.candidates) ? deskSummary.ready : "-"} sub={`${Array.isArray(candidates?.candidates) ? deskSummary.total : "-"} DESK CANDIDATES`} color="#4ade80" />
+         <Stat label="OPTION/BOTH" value={Array.isArray(candidates?.candidates) ? deskSummary.option + deskSummary.both : "-"} sub="PM ROUTED" color="#fbbf24" />
+-        <Stat label="DAILY PREMIUM" value={money(account?.daily_premium_used)} sub={`/ ${money(account?.daily_premium_cap)} CAP`} color="#fbbf24" />
++        <Stat label="DAILY PREMIUM" value={accountLabel==="PAPER ACCOUNT"?money(account?.daily_premium_used):"-"} sub={`/ ${money(account?.daily_premium_cap)} CAP`} color="#fbbf24" />
+         <Stat label="LIVE DATA" value={`${num(dataPolicy.alpaca_refreshes_used, 0)}/${num(dataPolicy.alpaca_refresh_limit, 0)}`} sub="SCORE-FIRST ALPACA" color={accent2} />
+         <Stat label="TAIL READY" value={Array.isArray(tail?.candidates) ? `${tailReady.length}/${tailRows.length}` : "-/-"} sub={`${num(tail?.status?.active_tail, 0)} ACTIVE`} color={tailReady.length ? "#4ade80" : "#fbbf24"} />
+-        <Stat label="HARD STOP" value="-25%" sub={`${num(risk?.positions_checked, 0)} OPEN CHECKED`} color="#f87171" />
+-        <Stat label="THETA WATCH" value={Array.isArray(risk?.checks) ? deskRowsOnly(risk.checks).filter(c => c.theta_status === "WATCH").length : "-"} sub="DECAY FLAGS" color="#fbbf24" />
++        <Stat label="RECORDED STOP THRESHOLD" value={riskView.recorded && finiteNumber(risk.hard_stop_pct)!=null ? risk.hard_stop_pct+"%" : "UNKNOWN"} sub={riskCount+" RECORDED CHECKS"} color={muted} />
++        <Stat label="THETA WATCH" value={riskView.coverage ? riskView.rows.filter(c => c.theta_status === "WATCH" && finiteNumber(c.theta)!=null).length : "UNKNOWN"} sub="RECORDED DECAY FLAGS" color="#fbbf24" />
+       </div>
+ 
+       <div style={dataPolicyBox}>
+@@ -247,11 +265,11 @@
+       <DataConfidenceStrip
+         title="OPTIONS DESK CONTROL CHECK"
+         items={[
+-          { label: "Account", value: account == null ? "UNAVAILABLE" : account.ok ? "PAPER ACCOUNT" : "DISABLED", detail: account?.reason || acct.status },
++          { label: "Account", value: accountLabel, detail: account?.reason || (accountLabel === "PAPER ACCOUNT" ? acct.status : "Route not verified") },
+           { label: "PM Routes", value: Array.isArray(candidates?.candidates) ? `${deskSummary.option + deskSummary.both}/${deskSummary.total}` : "UNAVAILABLE", color: deskSummary.option + deskSummary.both ? "#fbbf24" : muted, detail: "option or both" },
+           { label: "Manual Ready", value: Array.isArray(candidates?.candidates) ? `${deskSummary.ready}/${deskSummary.total}` : "UNAVAILABLE", color: deskSummary.ready ? "#4ade80" : muted },
+           { label: "Alpaca Chain Pulls", value: `${num(dataPolicy.alpaca_refreshes_used, 0)}/${num(dataPolicy.alpaca_refresh_limit, 0)}`, color: accent2 },
+-          { label: "Risk Sweep", value: `${num(risk?.positions_checked, 0)} checked`, color: "#f87171", detail: "25% mid-basis stop" },
++          { label: "Risk Sweep", value: riskCount+" recorded checks", color: muted, detail: riskView.label },
+           { label: "Expectancy", value: fmtExpectancy(expectancy?.grind), color: expectancyColor(expectancy?.grind), detail: `n=${num(expectancy?.grind?.sample_size, 0)}` },
+         ]}
+       />
+@@ -307,6 +325,7 @@
+         <Card title="OPEN OPTION POSITIONS" accentColor={accent2}>
+           <OpenPositionsTable
+             positions={openPositions}
++            view={positionsView}
+             selected={selectedOpenPosition}
+             riskBySymbol={riskBySymbol}
+             onSelect={setSelectedPosition}
+@@ -317,21 +336,23 @@
+             position={selectedOpenPosition}
+             trade={selectedOpenPosition ? tradeBySymbol[selectedOpenPosition.symbol] : null}
+             risk={selectedOpenPosition ? riskBySymbol[selectedOpenPosition.symbol] : null}
++            positionState={positionsView.state}
+           />
+         </Card>
+       </div>
+ 
+       <div className="options-owned-grid" style={deskGrid}>
+         <Card title="OPTIONS ORDERS" accentColor={accent}>
++          <div style={{color:muted,fontSize:11,marginBottom:8}}>{ordersView.label}</div>
+           <SimpleTable
+-            empty={Array.isArray(orders?.orders) ? "No options orders." : "Options orders unavailable."}
++            empty={ordersView.state === "CURRENT" ? "Verified empty order receipt (requested scope only)." : "Order receipt unavailable."}
+             head={["SYMBOL", "SIDE", "QTY", "TYPE", "STATUS"]}
+-            rows={deskRowsOnly(orders?.orders).slice(0, 12).map(o => [
++            rows={ordersView.rows.slice(0, 12).map(o => [
+               o.symbol,
+-              o.side,
+-              o.qty,
+-              o.type,
+-              o.status,
++              typeof o.side==="string"?o.side:"-",
++              finiteNumber(o.qty)==null?"-":o.qty,
++              typeof o.type==="string"?o.type:"-",
++              typeof o.status==="string"?o.status:"-",
+             ])}
+           />
+         </Card>
+@@ -351,17 +372,18 @@
+       </div>
+ 
+       <Card title="OPTIONS RISK MONITOR" accentColor="#f87171">
++        <div style={{color:muted,fontSize:11,marginBottom:8}}>{riskView.label}</div>
+         <SimpleTable
+-          empty="No open option contracts checked yet."
++          empty={riskView.coverage ? "0 recorded checks." : "Risk history unavailable or incomplete."}
+           head={["SYMBOL", "ENTRY", "CURRENT", "P/L %", "THETA", "FLOOR", "STATUS"]}
+-          rows={deskRowsOnly(risk?.checks).map(c => [
++          rows={riskView.rows.map(c => [
+             c.symbol,
+             money(c.entry_premium),
+             money(c.current_premium),
+-            `${num(c.pnl_pct, 2)}%`,
++            finiteNumber(c.pnl_pct)==null ? "-" : num(c.pnl_pct,2)+"%",
+             c.theta == null ? "-" : Number(c.theta).toFixed(4),
+-            `${num(c.ratchet?.locked_floor_pct, 1)}%`,
+-            c.hard_stop_triggered ? "HARD STOP" : c.theta_status || "OK",
++            finiteNumber(c.ratchet?.locked_floor_pct)==null ? "-" : num(c.ratchet.locked_floor_pct,1)+"%",
++            c.hard_stop_triggered === true ? "RECORDED HARD STOP" : finiteNumber(c.theta)!=null && c.theta_status === "WATCH" ? "RECORDED THETA WATCH" : "NO CURRENT CLEARANCE",
+           ])}
+         />
+       </Card>
+@@ -671,7 +693,7 @@
+       <LseOptionsIntel context={lseContext} ticket={ticket} />
+       <PlanRow k="Exit" v={exit.policy ? "NO TP / RATCHET" : "-"} color="#4ade80" />
+       <PlanRow k="Initial Floor" v={exit.initial_stop_pct != null ? `${exit.initial_stop_pct}%` : "-"} color="#f87171" />
+-      <PlanRow k="Locked Floor" v={exit.locked_floor_pct != null ? `${exit.locked_floor_pct}%` : "-"} color={accent} />
++      <PlanRow k="Locked Floor" v={finiteNumber(exit.locked_floor_pct)!=null ? `${exit.locked_floor_pct}%` : "-"} color={accent} />
+       {deskRowsOnly(exit.tiers).length > 0 && (
+         <div style={ratchetGrid}>
+           {deskRowsOnly(exit.tiers).map(t => (
+@@ -747,10 +769,57 @@
+   return [exp, strike ? `$${strike}` : null, type].filter(Boolean).join(" / ") || "-";
+ }
+ 
+-function OpenPositionsTable({ positions, selected, riskBySymbol, onSelect }) {
+-  if (!positions.length) return <div style={{ color: muted, padding: 20 }}>No open option positions.</div>;
++const validObservedAt = value => typeof value === "string" && /T.*(?:Z|[+-]\d{2}:\d{2})$/.test(value) &&
++  Number.isFinite(Date.parse(value)) && Date.parse(value)<=Date.now();
++const isDeskRecord = value => value && typeof value==="object" && !Array.isArray(value);
++const validCount = value => Number.isInteger(value) && value>=0;
++function brokerList(payload,kind) {
++  const rows=payload?.[kind], receipt=payload?.[kind==="positions"?"position_fetch_receipt":"order_fetch_receipt"];
++  const valid=payload?.configured===true && payload?.route?.ok===true && payload.ok!==false && !payload.error &&
++    receipt?.status==="VERIFIED" && receipt.http_status===200 && validObservedAt(receipt.observed_at) &&
++    validCount(receipt.returned_rows) && Array.isArray(rows) && rows.length===receipt.returned_rows &&
++    new Set(rows.map(row=>kind==="positions"?row?.symbol:row?.id)).size===rows.length &&
++    rows.every(row=>isDeskRecord(row) && typeof row.symbol==="string" && row.symbol.trim() &&
++      (kind==="positions" || typeof row.id==="string" && row.id.trim())) &&
++    (kind==="positions" || receipt.status_filter==="all" && validCount(receipt.requested_limit) && receipt.requested_limit>0 && rows.length<=receipt.requested_limit);
++  return valid ? {rows,receipt,route:payload.route} : null;
++}
++const sameRoute=(a,b)=>a?.ok===true && b?.ok===true && typeof a.options_key_id==="string" && a.options_key_id.trim() &&
++  typeof a.base_url==="string" && a.base_url.trim() && typeof a.paper_only==="boolean" &&
++  ["options_key_id","equity_key_id","base_url","paper_only"].every(key=>a[key]===b[key]);
++function useBrokerListReceipt(payload,failed,kind) {
++  const validated=useMemo(()=>brokerList(payload,kind),[payload,kind]);
++  const [lastGood,setLastGood]=useState(null);
++  useEffect(()=>{if(validated&&!failed)setLastGood(validated);else if(lastGood&&!sameRoute(payload?.route,lastGood.route))setLastGood(null)},[validated,failed,payload,lastGood]);
++  const current=validated&&!failed?validated:null;
++  const previous=lastGood&&sameRoute(payload?.route,lastGood.route)?lastGood:null;
++  const visible=current||previous;
++  const state=current?"CURRENT":previous?"LAST LOADED":"UNKNOWN";
++  const label=visible ? (state==="CURRENT"?"RETURNED RECEIPT":"LAST LOADED · source unavailable")+" · "+visible.receipt.returned_rows+" rows · "+visible.receipt.observed_at :
++    (kind==="positions"?"Position receipt unavailable.":"Order receipt unavailable.");
++  return {rows:visible?.rows||[],receipt:visible?.receipt,route:visible?.route,state,label};
++}
++function riskHistory(risk,failed) {
++  const recorded=isDeskRecord(risk) && risk.ok===true && !risk.error && validObservedAt(risk.checked_at) &&
++    Array.isArray(risk.checks) && validCount(risk.positions_checked) && risk.positions_checked===risk.checks.length &&
++    risk.checks.every(row=>isDeskRecord(row) && typeof row.symbol==="string" && row.symbol.trim());
++  const rows=recorded?risk.checks:[];
++  const receipt=risk?.position_fetch_receipt;
++  const coverage=recorded&&!failed && receipt?.status==="VERIFIED" && receipt.http_status===200 &&
++    validObservedAt(receipt.observed_at) && Date.parse(receipt.observed_at)<=Date.parse(risk.checked_at) &&
++    validCount(receipt.returned_rows) && receipt.returned_rows===rows.length && Array.isArray(risk.errors) && !risk.errors.length &&
++    new Set(rows.map(row=>row.symbol)).size===rows.length &&
++    rows.every(row=>validObservedAt(row.checked_at) && Date.parse(row.checked_at)<=Date.parse(risk.checked_at) &&
++      Date.parse(row.checked_at)>=Date.parse(receipt.observed_at) && finiteNumber(row.qty)>0);
++  const label=!recorded?"Risk history unavailable.":(failed?"LAST LOADED":"LAST RECORDED")+" · "+risk.checked_at+" · "+(coverage?rows.length+" recorded checks":"position coverage unknown")+" · not current protection";
++  return {recorded,coverage,rows,label};
++}
++
++function OpenPositionsTable({ positions, selected, riskBySymbol, onSelect, view }) {
++  if (!positions.length) return <div style={{ color: muted, padding: 20 }}>{view?.state==="CURRENT" ? "Verified empty position receipt." : "Position receipt unavailable."} {view?.label}</div>;
+   return (
+     <div style={{ overflowX: "auto" }}>
++      <div style={{color:muted,fontSize:11,marginBottom:8}}>{view?.label}</div>
+       <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 620 }}>
+         <thead><tr>{["SYMBOL", "QTY", "VALUE", "P/L", "RISK"].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
+         <tbody>
+@@ -760,11 +829,11 @@
+             return (
+               <tr key={p.symbol} onClick={() => onSelect(p)} style={{ borderTop: hairline, cursor: "pointer", background: isSelected ? "rgba(74,222,128,0.08)" : "transparent" }}>
+                 <td style={{ ...td, color: accent, fontWeight: 900 }}>{p.symbol}</td>
+-                <td style={td}>{p.qty}</td>
++                <td style={td}>{finiteNumber(p.qty)==null?"-":p.qty}</td>
+                 <td style={td}>{money(p.market_value)}</td>
+-                <td style={{ ...td, color: finiteNumber(p.unrealized_plpc) == null ? muted : Number(p.unrealized_plpc) >= 0 ? "#4ade80" : "#f87171" }}>{finiteNumber(p.unrealized_plpc) == null ? "-" : `${num(Number(p.unrealized_plpc) * 100, 2)}%`}</td>
+-                <td style={{ ...td, color: risk.hard_stop_triggered ? "#f87171" : risk.theta_status === "WATCH" ? "#fbbf24" : "#4ade80" }}>
+-                  {risk.hard_stop_triggered ? "HARD STOP" : risk.theta_status || "SYNC"}
++                <td style={{ ...td, color: view?.state!=="CURRENT" || finiteNumber(p.unrealized_plpc) == null ? muted : Number(p.unrealized_plpc) >= 0 ? "#4ade80" : "#f87171" }}>{finiteNumber(p.unrealized_plpc) == null ? "-" : `${num(Number(p.unrealized_plpc) * 100, 2)}%`}</td>
++                <td style={{ ...td, color: risk.hard_stop_triggered === true ? "#f87171" : muted }}>
++                  {risk.hard_stop_triggered === true ? "LAST RECORDED HARD STOP" : risk.theta_status === "WATCH" && finiteNumber(risk.theta)!=null ? "LAST RECORDED THETA WATCH" : "RISK MATCH UNKNOWN"}
+                 </td>
+               </tr>
+             );
+@@ -775,15 +844,18 @@
+   );
+ }
+ 
+-export function PositionProfileCard({ position, trade, risk }) {
++export function PositionProfileCard({ position, trade, risk, positionState="UNKNOWN" }) {
+   if (!position) return <div style={{ color: muted, padding: 20 }}>Click an open option position to open its profile.</div>;
+   const symbol = position.symbol || trade?.symbol || "";
+   const root = parseOptionRoot(symbol);
+   const donor = typeof trade?.ticker === "string" ? trade.ticker.trim().toUpperCase() : "";
+   const ticker = root && (!donor || donor === root) ? root : "";
+-  const exit = risk?.ratchet || trade?.exit_policy || {};
+-  const pnlPct = risk?.pnl_pct ?? (finiteNumber(position.unrealized_plpc) == null ? null : finiteNumber(position.unrealized_plpc) * 100);
+-  const nextTier = nextRatchetTier(exit);
++  const matchedRisk = positionState==="CURRENT" && risk?.symbol===position.symbol && finiteNumber(risk.qty)===finiteNumber(position.qty) &&
++    validObservedAt(risk.checked_at) ? risk : null;
++  const exit=isDeskRecord(matchedRisk?.ratchet) ? {...matchedRisk.ratchet,tiers:deskRowsOnly(matchedRisk.ratchet.tiers).filter(t=>finiteNumber(t.trigger_gain_pct)!=null&&finiteNumber(t.locked_gain_pct)!=null)} : {};
++  const pnlPct=finiteNumber(position.unrealized_plpc)==null?null:finiteNumber(position.unrealized_plpc)*100;
++  const pnlColor=pnlPct==null || positionState!=="CURRENT" ? muted : pnlPct>=0?"#4ade80":"#f87171";
++  const nextTier = finiteNumber(exit.peak_gain_pct)==null ? null : nextRatchetTier(exit);
+   return (
+     <div>
+       <div style={{ marginBottom: 12 }}>
+@@ -791,20 +863,20 @@
+       </div>
+       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 12 }}>
+         <MiniStat label="CONTRACT" value={symbol} color={accent} />
+-        <MiniStat label="STATUS" value={trade?.status || "UNKNOWN"} color={trade?.status ? accent2 : muted} />
+-        <MiniStat label="ENTRY" value={money(risk?.entry_premium ?? trade?.entry_premium ?? position.avg_entry_price)} />
+-        <MiniStat label="CURRENT" value={money(risk?.current_premium ?? trade?.current_premium ?? position.current_price)} color={Number(pnlPct) >= 0 ? "#4ade80" : "#f87171"} />
+-        <MiniStat label="P/L" value={`${num(pnlPct, 2)}%`} color={Number(pnlPct) >= 0 ? "#4ade80" : "#f87171"} />
+-        <MiniStat label="THETA" value={risk?.theta == null ? "-" : Number(risk.theta).toFixed(4)} color={risk?.theta_status === "WATCH" ? "#fbbf24" : labelLight} />
+-      </div>
+-      <PlanRow k="Qty" v={position.qty || trade?.qty || "-"} />
+-      <PlanRow k="Strike" v={trade?.strike || optionStrike(symbol) || "-"} />
+-      <PlanRow k="Expiration" v={trade?.expiration || optionExpiration(symbol) || "-"} />
+-      <PlanRow k="Hard Stop" v="-20%" color="#f87171" />
+-      <PlanRow k="Locked Floor" v={exit.locked_floor_pct != null ? `${exit.locked_floor_pct}%` : "-"} color={accent} />
+-      <PlanRow k="Floor Premium" v={money(exit.floor_premium)} color={accent} />
+-      <PlanRow k="Peak Premium" v={money(exit.peak_premium)} color="#4ade80" />
+-      <PlanRow k="Next Tier" v={nextTier ? `+${nextTier.trigger_gain_pct}% -> +${nextTier.locked_gain_pct}%` : "MAX LOCK"} color="#fbbf24" />
++        <MiniStat label="POSITION RECEIPT" value={positionState} color={muted} />
++        <MiniStat label="ENTRY" value={money(position.avg_entry_price)} />
++        <MiniStat label="CURRENT" value={money(position.current_price)} color={pnlColor} />
++        <MiniStat label="P/L" value={pnlPct==null?"-":num(pnlPct,2)+"%"} color={pnlColor} />
++        <MiniStat label="THETA" value={finiteNumber(matchedRisk?.theta)==null ? "-" : Number(matchedRisk.theta).toFixed(4)} color={matchedRisk?.theta_status === "WATCH" ? "#fbbf24" : labelLight} />
++      </div>
++      <PlanRow k="Qty" v={finiteNumber(position.qty)==null?"-":position.qty} />
++      <PlanRow k="Strike" v={optionStrike(symbol) || "-"} />
++      <PlanRow k="Expiration" v={optionExpiration(symbol) || "-"} />
++      <PlanRow k="LAST RECORDED STOP THRESHOLD" v={finiteNumber(matchedRisk?.hard_stop_pct)==null?"-":matchedRisk.hard_stop_pct+"%"} color={muted} />
++      <PlanRow k="RECORDED LOCKED FLOOR" v={finiteNumber(exit.locked_floor_pct)!=null ? `${exit.locked_floor_pct}%` : "-"} color={accent} />
++      <PlanRow k="RECORDED FLOOR PREMIUM" v={money(exit.floor_premium)} color={accent} />
++      <PlanRow k="RECORDED PEAK PREMIUM" v={money(exit.peak_premium)} color="#4ade80" />
++      <PlanRow k="RECORDED NEXT TIER" v={nextTier && finiteNumber(exit.peak_gain_pct)!=null ? `+${nextTier.trigger_gain_pct}% -> +${nextTier.locked_gain_pct}%` : "UNKNOWN"} color="#fbbf24" />
+       {deskRowsOnly(exit.tiers).length > 0 && (
+         <div style={ratchetGrid}>
+           {deskRowsOnly(exit.tiers).map(t => (
+@@ -816,7 +888,7 @@
+         </div>
+       )}
+       <div style={{ color: muted, fontSize: 12, lineHeight: 1.6, marginTop: 12 }}>
+-        {risk?.hard_stop_triggered ? "Hard stop is triggered. Monitor will submit a close while enforcement is active." : "Profile tracks fill price, live premium, theta decay, and the active no-TP ratchet floor."}
++        {matchedRisk ? "LAST RECORDED "+(matchedRisk.hard_stop_triggered===true?"HARD STOP":"RISK")+" · "+matchedRisk.checked_at+". Historical monitor evidence only; broker working protection and execution unverified." : "RISK MATCH UNKNOWN. No current protection or close receipt inferred."}
+       </div>
+     </div>
+   );
+--- a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
++++ b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+@@ -170,3 +170,90 @@
+   expect(axios.post).not.toHaveBeenCalled();
+   confirmation.mockRestore();
+ });
++
++const stampedAt="2026-10-08T14:59:00Z";
++const posSymbol="AAA261218C00100000";
++const posRow={symbol:posSymbol,qty:"2",avg_entry_price:"1.00",current_price:"1.50",unrealized_plpc:"0.5",market_value:"300"};
++const deskRoute={ok:true,paper_only:true,options_key_id:"mock-route",base_url:"https://fixture.invalid"};
++const posReceipt=(rows,status="VERIFIED")=>({configured:true,route:deskRoute,positions:rows,position_fetch_receipt:{status,http_status:status==="VERIFIED"?200:503,returned_rows:status==="VERIFIED"?rows.length:null,observed_at:stampedAt}});
++const orderReceipt=(rows,status="VERIFIED")=>({configured:true,route:deskRoute,orders:rows,order_fetch_receipt:{status,http_status:status==="VERIFIED"?200:503,returned_rows:status==="VERIFIED"?rows.length:null,observed_at:stampedAt,status_filter:"all",requested_limit:100}});
++const riskReceipt=(checks,overrides={})=>({ok:true,position_route:deskRoute,checked_at:stampedAt,positions_checked:checks.length,checks,errors:[],position_fetch_receipt:{status:"VERIFIED",http_status:200,returned_rows:checks.length,observed_at:stampedAt},hard_stop_pct:-25,...overrides});
++const checkRow={symbol:posSymbol,qty:2,checked_at:stampedAt,entry_premium:9,current_premium:8,pnl_pct:-88,theta_status:"WATCH",theta:-0.08,hard_stop_triggered:true,hard_stop_pct:-25,ratchet:{locked_floor_pct:15,peak_gain_pct:25,tiers:[{trigger_gain_pct:30,locked_gain_pct:20}]}};
++const deskData=(overrides)=>{axios.get.mockImplementation(url=>Promise.resolve({data:overrides[url.replace("/api/options_desk/","")]??fixture(url)}));};
++const sectionText=label=>[...container.querySelectorAll("section")].find(el=>el.querySelector("h2")?.textContent===label)?.textContent;
++
++test("HTTP failures and no risk snapshot are not empty account proofs",async()=>{
++  deskData({positions:posReceipt([],"UNAVAILABLE"),orders:orderReceipt([],"UNAVAILABLE"),risk:{ok:true,checked_at:null,positions_checked:0,checks:[]}});
++  await mount();
++  expect(sectionText("OPEN OPTION POSITIONS")).toContain("Position receipt unavailable");
++  expect(sectionText("OPTIONS ORDERS")).toContain("Order receipt unavailable");
++  expect(sectionText("OPTIONS RISK MONITOR")).toContain("Risk history unavailable");
++  expect(container.textContent).not.toContain("No open option positions.");
++  expect(container.textContent).not.toContain("No options orders.");
++});
++
++test("verified empty returns remain observed zero, scoped to the request",async()=>{
++  deskData({positions:posReceipt([]),orders:orderReceipt([]),risk:riskReceipt([])});
++  await mount();
++  expect(sectionText("OPEN OPTION POSITIONS")).toContain("Verified empty position receipt");
++  expect(sectionText("OPTIONS ORDERS")).toContain("Verified empty order receipt");
++  expect(sectionText("OPTIONS RISK MONITOR")).toContain("0 recorded checks");
++});
++
++test("matching historical risk does not replace observed broker price or promise a close",async()=>{
++  deskData({positions:posReceipt([posRow]),orders:orderReceipt([]),risk:riskReceipt([checkRow])});
++  await mount();
++  const profile=sectionText("POSITION PROFILE");
++  expect(profile).toContain("$1.50");
++  expect(profile).toContain("50.00%");
++  expect(profile).not.toContain("$8.00");
++  expect(profile).not.toContain("-88.00%");
++  expect(profile).toContain("LAST RECORDED");
++  expect(profile).not.toContain("Monitor will submit");
++  expect(profile).not.toContain("Hard Stop-20%");
++});
++
++test("duplicate or wrong-quantity risk checks cannot attach a floor to the position",async()=>{
++  deskData({positions:posReceipt([posRow]),orders:orderReceipt([]),risk:riskReceipt([checkRow,{...checkRow,qty:1,ratchet:{locked_floor_pct:90}}])});
++  await mount();
++  const profile=sectionText("POSITION PROFILE");
++  expect(profile).toContain("RISK MATCH UNKNOWN");
++  expect(profile).not.toContain("90%");
++  expect(profile).not.toContain("MAX LOCK");
++});
++
++test("last loaded positions retained but marked after a later broker read fails",async()=>{
++  deskData({positions:posReceipt([posRow]),orders:orderReceipt([]),risk:riskReceipt([checkRow])});
++  await mount();
++  deskData({positions:posReceipt([],"UNAVAILABLE"),orders:orderReceipt([],"UNAVAILABLE"),risk:riskReceipt([checkRow])});
++  await advance(30000);
++  expect(sectionText("OPEN OPTION POSITIONS")).toContain("LAST LOADED");
++  expect(sectionText("OPEN OPTION POSITIONS")).toContain(posSymbol);
++  expect(sectionText("POSITION PROFILE")).not.toContain("LAST RECORDED HARD STOP");
++});
++
++test("malformed receipt count never displays a current position or order",async()=>{
++  const bad=posReceipt([posRow]);bad.position_fetch_receipt.returned_rows=0;
++  const invalid=orderReceipt([{symbol:posSymbol,id:"order1"}]);invalid.order_fetch_receipt.returned_rows=0;
++  deskData({positions:bad,orders:invalid});
++  await mount();
++  expect(sectionText("OPEN OPTION POSITIONS")).toContain("Position receipt unavailable");
++  expect(sectionText("OPEN OPTION POSITIONS")).not.toContain(posSymbol);
++  expect(sectionText("OPTIONS ORDERS")).toContain("Order receipt unavailable");
++  expect(sectionText("OPTIONS ORDERS")).not.toContain(posSymbol);
++});
++
++test("risk from a different route is not attributed even with same contract and quantity",async()=>{
++  deskData({positions:posReceipt([posRow]),risk:riskReceipt([checkRow],{position_route:{...deskRoute,options_key_id:"other-account"}})});
++  await mount();
++  expect(sectionText("POSITION PROFILE")).toContain("RISK MATCH UNKNOWN");
++  expect(sectionText("POSITION PROFILE")).not.toContain("LAST RECORDED HARD STOP");
++});
++
++test("genuine zero P/L is visible while missing quotes remain unknown",async()=>{
++  deskData({positions:posReceipt([{...posRow,current_price:null,unrealized_plpc:0}]),risk:riskReceipt([])});
++  await mount();
++  expect(sectionText("POSITION PROFILE")).toContain("P/L0.00%");
++  expect(sectionText("POSITION PROFILE")).toContain("CURRENT-");
++  expect(sectionText("POSITION PROFILE")).not.toContain("MAX LOCK");
++});
+--- a/frontend/src/components/KronosPage.jsx
++++ b/frontend/src/components/KronosPage.jsx
+@@ -1181,6 +1181,7 @@
+ function kronosAuditView({scan,pm,equityPositions,optionPositions,optionRisk,tracker,lseHealth,statusView,states={}}) {
+   const count = (label, path, valid, rows, suffix) => sourceValue(label,valid && recordList(rows) ? `${rows.length} ${suffix}` : null, states[path]?.error);
+   const posReceipt=optionPositions?.position_fetch_receipt;
++  const riskReceipt=optionRisk?.position_fetch_receipt;
+   return {
+     snapshot:statusView.health, map:statusView.pm,
+     scan:count("Latest Scan","/scan/latest",readable(scan) && observedTime(scan.finished_at),scan?.results,"returned rows"),
+@@ -1190,7 +1191,9 @@
+       posReceipt?.status === "VERIFIED" && posReceipt.http_status === 200 && observedTime(posReceipt.observed_at) && measuredCount(posReceipt.returned_rows) &&
+       posReceipt.returned_rows === optionPositions.positions?.length,optionPositions?.positions,"returned rows"),
+     risk:count("Options Risk","/options_desk/risk",readable(optionRisk) && optionRisk.ok === true && observedTime(optionRisk.checked_at) &&
+-      measuredCount(optionRisk.positions_checked) && optionRisk.positions_checked === optionRisk.checks?.length && Array.isArray(optionRisk.errors) && optionRisk.errors.length === 0,optionRisk?.checks,"recorded checks"),
++      riskReceipt?.status === "VERIFIED" && riskReceipt.http_status === 200 && observedTime(riskReceipt.observed_at) &&
++      Date.parse(riskReceipt.observed_at) <= Date.parse(optionRisk.checked_at) && measuredCount(riskReceipt.returned_rows) &&
++      riskReceipt.returned_rows === optionRisk.positions_checked && measuredCount(optionRisk.positions_checked) && optionRisk.positions_checked === optionRisk.checks?.length && Array.isArray(optionRisk.errors) && optionRisk.errors.length === 0,optionRisk?.checks,"recorded checks"),
+     tracker:count("P/L Memory","/signals/tracker?limit=250",readable(tracker) && measuredCount(tracker.total) && tracker.total === tracker.rows?.length,tracker?.rows,"returned rows"),
+     lse:sourceValue("LSE Feed",readable(lseHealth) && lseHealth.ok === true && lseHealth.configured === true &&
+       measuredCount(lseHealth.sample_rows) && lseHealth.sample_rows > 0 ? "PROBE OK" : lseHealth?.ok === false ? "DEGRADED" : null,states["/data/lse/health"]?.error),
+--- a/frontend/src/components/ResearchTabsDisplayAudit.test.jsx
++++ b/frontend/src/components/ResearchTabsDisplayAudit.test.jsx
+@@ -287,7 +287,7 @@
+   fixtures["/portfolio_manager/latest"]={generated_at:"2026-10-08T14:00:00Z",scan_finished_at:"2026-10-08T13:59:00Z",recommendations:[]};
+   fixtures["/kronos/positions"]={ok:true,broker:"public",asof:"2026-10-08T14:00:00Z",positions:[]};
+   fixtures["/options_desk/positions"]={configured:true,route:{ok:true},positions:[],position_fetch_receipt:{status:"VERIFIED",http_status:200,returned_rows:0,observed_at:"2026-10-08T14:00:00Z"}};
+-  fixtures["/options_desk/risk"]={ok:true,checked_at:"2026-10-08T14:00:00Z",positions_checked:0,checks:[],errors:[]};
++  fixtures["/options_desk/risk"]={ok:true,checked_at:"2026-10-08T14:00:00Z",positions_checked:0,checks:[],errors:[],position_fetch_receipt:{status:"VERIFIED",http_status:200,returned_rows:0,observed_at:"2026-10-08T14:00:00Z"}};
+   fixtures["/signals/tracker?limit=250"]={rows:[],total:0};
+   await render(KronosPage);
+   expect(valueInAudit("Kronos PM Map")).toBe("EMPTY · 0/0");
+@@ -319,3 +319,9 @@
+   await render(KronosPage);
+   for (const name of ["Kronos PM Map","Latest Scan","Options Positions","Options Risk","P/L Memory"]) expect(valueInAudit(name)).toBe("UNKNOWN");
+ });
++
++test("Kronos recorded zero risk checks cannot establish empty holdings after a failed position fetch",async()=>{
++  fixtures["/options_desk/risk"]={ok:true,checked_at:"2026-10-08T14:00:00Z",positions_checked:0,checks:[],errors:[],position_fetch_receipt:{status:"UNAVAILABLE",http_status:503,returned_rows:null,observed_at:"2026-10-08T14:00:00Z"}};
++  await render(KronosPage);
++  expect(valueInAudit("Options Risk")).toBe("UNKNOWN");
++});
+--- a/frontend/src/components/PageAuditOct12.test.jsx
++++ b/frontend/src/components/PageAuditOct12.test.jsx
+@@ -68,14 +68,15 @@
+ 
+ test("options zero buying power remains zero and absent fill status stays unknown", async () => {
+   axios.get.mockImplementation(url => Promise.resolve({ data:
+-    url.endsWith("/account") ? { ok: true, account: { buying_power: 0 } } :
+-    url.endsWith("/positions") ? { positions: [{ symbol: "AAPL261218C00200000", unrealized_plpc: null }] } : {} }));
++    url.endsWith("/account") ? { ok: true, paper_only:true, route:{ok:true,paper_only:true}, account: { buying_power: 0 } } :
++    url.endsWith("/positions") ? { configured:true, route:{ok:true,paper_only:true}, positions: [{ symbol: "AAPL261218C00200000", unrealized_plpc: null }], position_fetch_receipt:{status:"VERIFIED",http_status:200,returned_rows:1,observed_at:new Date().toISOString()} } : {} }));
+   await mount(OptionsDeskPage);
+   expect(container.querySelector('[data-stat="BUYING POWER"]').textContent).toContain("$0.00");
+   const profile = [...container.querySelectorAll("section")].find(node => node.textContent.includes("POSITION PROFILE"));
+   expect(profile.textContent).toContain("UNKNOWN");
+   expect(profile.textContent).not.toContain("LIVE");
+-  expect(profile.textContent).toContain("P/L-%");
++  expect(profile.textContent).toContain("P/L-");
++  expect(profile.textContent).not.toContain("P/L0.00%");
+ });
+ 
+ test("options sorting and filtering do not alter source-selected execution ticket", async () => {
