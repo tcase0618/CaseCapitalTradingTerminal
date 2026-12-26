@@ -1,0 +1,671 @@
+--- /dev/null
++++ b/backend/services/retained_performance.py
+@@ -0,0 +1,232 @@
++"""Passive HTTP performance evidence; no provider, learning, or order writes."""
++from collections import Counter, defaultdict
++from datetime import timedelta
++from zoneinfo import ZoneInfo
++import re
++from . import pnl_tracker as p
++from .market_dates import add_trading_days, is_trading_day
++
++BASIS = "RETAINED_GRADED_SIGNAL_OBSERVATIONS_NOT_FILLS"
++ET = ZoneInfo("America/New_York")
++HORIZONS = (7,30,90)
++LIMIT = 5000
++
++def label(v):
++    return v if isinstance(v,str) and re.fullmatch(r"[A-Za-z0-9 ._&/():+-]{1,100}",v) and v.strip() else None
++
++def ticker(v):
++    return v if isinstance(v,str) and re.fullmatch(r"[A-Z0-9][A-Z0-9.-]{0,15}",v) else None
++
++def identity(r):
++    if not isinstance(r,dict): return None
++    t,d,s=ticker(r.get("ticker")),p._display_day(r.get("date")),label(r.get("screener_id"))
++    return (t,d,s) if t and d and s else None
++
++def combo(s):
++    if not isinstance(s,list) or not s or len(s)>100 or any(label(x) is None for x in s):
++        return None
++    return tuple(sorted(set(s)))
++
++def distribution(v):
++    n=len(v)
++    mean=round(sum(v)/n,4) if n else None
++    ordered=sorted(v)
++    med=round((ordered[(n-1)//2]+ordered[n//2])/2,4) if n else None
++    return {"n":n,"avg_pct":mean,"median_pct":med,"expectancy_pct":mean,
++            "wins":sum(x>0 for x in v),"losses":sum(x<0 for x in v),"flat":sum(x==0 for x in v),
++            "win_rate_pct":round(sum(x>0 for x in v)/n*100,2) if n else None,
++            "best_pct":max(v) if n else None,"worst_pct":min(v) if n else None,
++            "sharpe":{"value":None,"n":n,"reason":"not_an_independent_period_return_series"}}
++
++async def _rows(collection,sort):
++    rows=await collection.find({},{"_id":0}).sort(sort).to_list(LIMIT+1)
++    if not isinstance(rows,list): raise ValueError("unavailable")
++    return rows[:LIMIT],len(rows)>LIMIT
++
++async def _daily(db, now):
++    rows,truncated=await _rows(db.signal_performance,[("date",-1),("ticker",1),("screener_id",1)])
++    today=now.astimezone(ET).date()
++    cutoffs={h:add_trading_days(today,-h) for h in HORIZONS}
++    ids=Counter(identity(r) for r in rows if isinstance(r,dict) and r.get("synthetic") is not True)
++    candidates=[]
++    synthetic=[]
++    for r in rows:
++        if not isinstance(r,dict): continue
++        if r.get("synthetic") is True:
++            synthetic.append(r); continue
++        if r.get("synthetic") not in (None,False) or type(r.get("synthetic")) not in (bool,type(None)): continue
++        k=identity(r)
++        entry=p._display_number(r.get("entry_price"))
++        if not k or ids[k]!=1 or not entry or entry<=0 or k[1]>=today or not is_trading_day(k[1]): continue
++        stamp=r.get("observed_at")
++        ts=p._display_instant(stamp)
++        if stamp is not None and (not ts or ts>now or ts.astimezone(ET).date()!=k[1]): continue
++        cycle=r.get("cycle_id")
++        obs_id=p._observation_id(cycle_id=cycle,ticker=k[0],screener_id=k[2]) if isinstance(cycle,str) and cycle else None
++        candidates.append((k,r,obs_id))
++    # The daily record's signals are overwritten on later scans while entry is
++    # frozen. Group only when the original immutable observation matches.
++    observations={}
++    keys={o for _,_,o in candidates if o}
++    if keys:
++        try:
++            raw=await db.strategy_observations.find({"observation_id":{"$in":sorted(keys)}},{"_id":0}).to_list(2*len(keys)+1)
++            if not isinstance(raw,list) or len(raw)>2*len(keys): raise ValueError("ambiguous observations")
++            counts=Counter(x.get("observation_id") for x in raw if isinstance(x,dict) and isinstance(x.get("observation_id"),str))
++            observations={x["observation_id"]:x for x in raw if isinstance(x,dict) and isinstance(x.get("observation_id"),str) and counts[x["observation_id"]]==1 and x["observation_id"] in keys}
++        except Exception:
++            pass
++    values={h:[] for h in HORIZONS}
++    eligible=Counter()
++    combos=defaultdict(lambda: defaultdict(list))
++    signals=defaultdict(list)
++    unbound=Counter()
++    for k,r,oid in candidates:
++        o=observations.get(oid) or {}
++        tags=combo(o.get("signals")) if (o.get("ticker")==k[0] and o.get("screener_id")==k[2]
++                and o.get("cycle_id")==r.get("cycle_id") and o.get("observed_at")==r.get("observed_at")
++                and isinstance(o.get("observed_at"),str) and p._display_number(o.get("entry_price"))==r["entry_price"]) else None
++        for h in HORIZONS:
++            if k[1]>=cutoffs[h]: continue
++            eligible[h]+=1
++            v=p._display_number(r.get(f"return_{h}d"))
++            if v is None or not -75.01<=v<=300.01 or r.get(f"return_{h}d_source")!="Public_exact_session_close": continue
++            values[h].append(v)
++            if not tags: unbound[h]+=1; continue
++            combos[tags][h].append(v)
++            if h==30:
++                for tag in tags: signals[tag].append(v)
++    combo_rows=[]
++    for tags,horizons in combos.items():
++        d={h:distribution(horizons[h]) for h in HORIZONS}
++        combo_rows.append({"combo":" + ".join(tags),"n":d[30]["n"],"n_7d":d[7]["n"],"n_30d":d[30]["n"],"n_90d":d[90]["n"],
++                           "avg_7d":d[7]["avg_pct"],"avg_30d":d[30]["avg_pct"],"avg_90d":d[90]["avg_pct"],
++                           "win_rate_30d":d[30]["win_rate_pct"],"wins":d[30]["wins"],"losses":d[30]["losses"],"flat":d[30]["flat"],
++                           "best":d[30]["best_pct"],"worst":d[30]["worst_pct"]})
++    combo_rows.sort(key=lambda x:(-x["n_30d"],x["combo"]))
++    forward={}
++    for h in HORIZONS:
++        d=distribution(values[h])
++        forward[f"{h}d"]={"terminal":d,"spy":None,"alpha_vs_spy":None,
++                          "coverage":{"eligible_n":eligible[h],"terminal_n":d["n"],"ungraded_n":eligible[h]-d["n"],
++                                      "unbound_signal_n":unbound[h],"spy_n":None,"alpha_n":None}}
++    risk_rows=[{"signal":k,**distribution(v)} for k,v in signals.items()]
++    risk_rows.sort(key=lambda x:(-x["n"],x["signal"]))
++    return {"examined":len(rows),"truncated":truncated,"valid_identities":len(candidates),"synthetic_rows":len(synthetic),
++            "forward":forward,"signals_30d":risk_rows[:30],"combos":combo_rows,"synthetic":synthetic}
++
++async def _saved_regime(db,now):
++    try:
++        from . import market_regime
++        row=await db.bot_state.find_one({"_id":market_regime.SNAPSHOT_ID},{"_id":0,"snapshot":1})
++        s=(row or {}).get("snapshot") or {}
++        stamp=p._display_instant(s.get("checked_at"))
++        if not stamp or stamp>now or not market_regime._verified(s): return None
++        return {"status":s["status"],"playbook":label(s.get("playbook")),"checked_at":stamp.isoformat(),
++                "basis":"SAVED_HISTORICAL_REGIME_NOT_CURRENT_CLEARANCE"}
++    except Exception: return None
++
++async def _options(db):
++    rows,truncated=await _rows(db.options_performance,[("date",-1),("observation_id",1)])
++    groups=defaultdict(lambda: [0,0,0])
++    for r in rows:
++        if not isinstance(r,dict): continue
++        k=label(r.get("strategy_type")) or "UNKNOWN"
++        g=groups[k];g[0]+=1
++        g[1]+=r.get("estimated_return_proxy") is not None
++        g[2]+=r.get("estimated_return_actual") is not None
++    # Current producer does not retain observation timestamp/contract-price
++    # receipts for these outcome fields; actual fetch is a stub returning None.
++    # Counts are presence only, not verified option fills or measured returns.
++    return {"status":"SAVED_FIELD_COUNTS_ONLY","examined":len(rows),"truncated":truncated,
++            "by_strategy":[{"strategy":k,"n":v[0],"proxy_field_count":v[1],"actual_field_count":v[2],
++                            "avg_return_proxy":None,"avg_return_actual":None,"avg_iv_at_entry":None,"win_rate_actual":None}
++                           for k,v in sorted(groups.items())],"by_crush_risk":[]}
++
++async def _posted_trades(db):
++    from . import public_accounting
++    rows,truncated=await _rows(db.tf_trades,[("submitted_at",-1),("client_order_id",1)])
++    def key(r):
++        if not isinstance(r,dict) or r.get("broker_base")!="public": return None
++        a,b=r.get("accounting_account_key"),r.get("client_order_id")
++        return (a,b) if isinstance(a,str) and a and isinstance(b,str) and b else None
++    counts=Counter(key(r) for r in rows)
++    def ids(r,field):
++        v=r.get(field)
++        if not isinstance(v,list) or not v or not all(isinstance(x,str) and x for x in v) or len(set(v))!=len(v):
++            return []
++        return v
++    buy_counts=Counter((key(r)[0],i) for r in rows if key(r) for i in ids(r,"broker_entry_transaction_ids"))
++    vals=[]
++    closed=0
++    accounts=set()
++    for r in rows:
++        if not isinstance(r,dict) or str(r.get("status") or "").upper() not in {"CLOSED","FILLED_CLOSED","EXITED"}: continue
++        closed+=1
++        k=key(r)
++        if (not k or counts[k]!=1 or r.get("accounting_match_status")!="MATCHED"
++                or r.get("accounting_entry_verified") is not True
++                or r.get("accounting_version")!=public_accounting.VERSION
++                or r.get("realized_pnl_source")!=public_accounting.VERSION): continue
++        buys=ids(r,"broker_entry_transaction_ids");sells=ids(r,"broker_exit_transaction_ids")
++        if not buys or not sells or set(buys)&set(sells) or any(buy_counts[(k[0],i)]!=1 for i in buys): continue
++        if (str(r.get("status") or "").upper()!="CLOSED" or r.get("broker_exit_verified") is not True
++                or r.get("accounting_verified") is not True
++                or r.get("broker_exit_unconfirmed") is not None and r.get("broker_exit_unconfirmed") is not False): continue
++        pnl=p._display_number(r.get("realized_pnl"))
++        pct=p._display_number(r.get("realized_pl_pct"))
++        cost=p._display_number(r.get("filled_entry_cash_cost"))
++        proceeds=p._display_number(r.get("broker_exit_proceeds"))
++        if pnl is None or pct is None or cost is None or cost<=0 or proceeds is None or proceeds<0: continue
++        if abs((proceeds-cost)-pnl)>.011 or abs((proceeds-cost)/cost*100-pct)>.011: continue
++        accounts.add(k[0]);vals.append(pct)
++    return {"basis":"SAVED_PUBLIC_POSTED_CLOSED_ROWS_NOT_CURRENT_ACCOUNT_RETURN","total_records":len(rows),
++            "closed_records":closed,"closed_with_pct":len(vals) if len(accounts)<=1 else None,"truncated":truncated,
++            "distribution":distribution(vals) if len(accounts)<=1 else None,"by_regime":[],"multiple_account_basis":len(accounts)>1}
++
++def _receipt(now):
++    return {"basis":BASIS,"display_only":True,"observed_at":now.isoformat(),"status":"UNAVAILABLE","sample_limit":LIMIT}
++
++async def display():
++    now=p._now();db=p.get_db()
++    receipt=_receipt(now)
++    proof={"latest_regime":await _saved_regime(db,now),"latest_scan_tags":{},"forward":{},"signals_30d":[],"trades":None,
++           "notes":["Saved research observations, not trades. Exact-session close source is retained metadata, not independent price verification.",
++                    "No matched SPY entry-time basis. Alpha and Sharpe unavailable. Original signal tags require matching immutable scan evidence.",
++                    "Mature coverage and actual measured counts differ; repeated symbols and overlapping holding periods are not independent trials."]}
++    result={"ok":True,"display_receipt":receipt,"signals":[],"options":{"status":"UNAVAILABLE","by_strategy":[],"by_crush_risk":[]},"proof":proof}
++    try:
++        d=await _daily(db,now)
++        receipt.update(status="SAVED_SAMPLE",examined=d["examined"],truncated=d["truncated"],valid_identities=d["valid_identities"],synthetic_excluded=d["synthetic_rows"])
++        result["signals"]=d["combos"];proof.update(forward=d["forward"],signals_30d=d["signals_30d"])
++    except Exception:
++        pass
++    try: result["options"]=await _options(db)
++    except Exception: pass
++    try: proof["trades"]=await _posted_trades(db)
++    except Exception: pass
++    return result
++
++async def backtest_display():
++    now=p._now();receipt=_receipt(now)
++    out={"ok":False,"display_receipt":receipt,"forward":[],"synthetic":[],"forward_count":None,"synthetic_count":None}
++    try:
++        d=await _daily(p.get_db(),now)
++        # Old seed uses transaction date plus calendar days/nearest future
++        # close, not announcement time/exact target. Keep a clearly separate
++        # saved synthetic sample; not an actionable historical replay.
++        r=d["synthetic"]; keys=Counter((x.get("ticker"),x.get("date")) for x in r if ticker(x.get("ticker")) and p._display_day(x.get("date")))
++        groups=defaultdict(list)
++        for x in r:
++            t=ticker(x.get("ticker"));day=p._display_day(x.get("date"))
++            entry=p._display_number(x.get("entry_price"));v=p._display_number(x.get("return_30d"));tags=combo(x.get("signals"))
++            if t and day and keys[(t,x["date"])]==1 and day<now.astimezone(ET).date()-timedelta(days=30) and entry and entry>0 and v is not None and v>=-100 and tags and x.get("synthetic_source")=="congress_curated":
++                groups[tags].append(v)
++        syn=[]
++        for tags,vals in sorted(groups.items()):
++            dist=distribution(vals);syn.append({"combo":" + ".join(tags),"n":dist["n"],"avg_30d":dist["avg_pct"],"win_rate_30d":dist["win_rate_pct"],"best":dist["best_pct"],"worst":dist["worst_pct"]})
++        receipt.update(status="SAVED_SAMPLE",examined=d["examined"],truncated=d["truncated"],
++                       synthetic_basis="LEGACY_TRANSACTION_DATE_CALENDAR_WINDOW_NEAREST_CLOSE_UNVERIFIED")
++        return {**out,"ok":True,"forward":[x for x in d["combos"] if x["n_30d"]],"synthetic":syn,
++                "forward_count":d["forward"]["30d"]["terminal"]["n"],"synthetic_count":len(r)}
++    except Exception: return out
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -1038,13 +1038,8 @@
+ 
+ @api.get("/performance/summary")
+ async def performance_summary():
+-    from services import metrics, pnl_tracker
+-    proof, sig, opt = await asyncio.gather(
+-        metrics.summary(),
+-        pnl_tracker.performance_by_signals(),
+-        pnl_tracker.options_performance_summary(),
+-    )
+-    return {"signals": sig, "options": opt, "proof": proof}
++    from services import retained_performance
++    return await retained_performance.display()
+ 
+ 
+ @api.get("/performance/audit")
+@@ -1243,8 +1238,8 @@
+ 
+ @api.get("/backtest/summary")
+ async def backtest_summary():
+-    from services import backtest as _bt
+-    return await _bt.backtest_summary()
++    from services import retained_performance
++    return await retained_performance.backtest_display()
+ 
+ 
+ @api.post("/pnl/refresh")
+--- /dev/null
++++ b/backend/tests/test_retained_performance.py
+@@ -0,0 +1,106 @@
++from datetime import datetime,timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock,MagicMock
++import pytest
++import server
++from services import pnl_tracker as p,metrics,backtest,trade_floor,pricer
++
++NOW=datetime(2026,12,26,18,tzinfo=timezone.utc)
++def coll(rows):
++    c=MagicMock();c.sort.return_value=c;c.to_list=AsyncMock(return_value=rows)
++    return SimpleNamespace(find=MagicMock(return_value=c),find_one=AsyncMock(return_value=None),update_one=AsyncMock())
++
++def signal(t="AAA",d="2026-09-01",**kw):
++    return {"ticker":t,"date":d,"screener_id":"CORE","entry_price":10,"cycle_id":"cy",
++            "observed_at":d+"T15:00:00Z","signals":["LATER"],"return_7d":0,"return_7d_source":"Public_exact_session_close",
++            "return_30d":20,"return_30d_source":"Public_exact_session_close","return_90d":50,"return_90d_source":"Public_exact_session_close",**kw}
++
++def obs(r,**kw):
++    return {"observation_id":p._observation_id(cycle_id=r["cycle_id"],ticker=r["ticker"],screener_id=r["screener_id"]),
++            **{k:r[k] for k in ("ticker","screener_id","cycle_id","observed_at","entry_price")},"signals":["ORIGINAL","ORIGINAL"],**kw}
++
++def trade(**kw):
++    oid=kw.get("client_order_id","PRIVATE_ORDER")
++    return {"accounting_version":"public-cash-accounting-v2","realized_pnl_source":"public-cash-accounting-v2","accounting_entry_verified":True,"broker_entry_transaction_ids":[oid+"-BUY"],"broker_exit_transaction_ids":[oid+"-SELL"],"broker_base":"public","accounting_account_key":"SECRET_ACCOUNT","client_order_id":"PRIVATE_ORDER","status":"CLOSED",
++            "broker_exit_verified":True,"accounting_verified":True,"accounting_match_status":"MATCHED","filled_entry_cash_cost":10,
++            "broker_exit_proceeds":11,"realized_pnl":1,"realized_pl_pct":10,**kw}
++
++def setup(monkeypatch,signals=(),observations=(),options=(),trades=()):
++    db=SimpleNamespace(signal_performance=coll(list(signals)),strategy_observations=coll(list(observations)),options_performance=coll(list(options)),
++                       tf_trades=coll(list(trades)),bot_state=coll([]),scan_results=coll([]))
++    for svc in (p,metrics,backtest): monkeypatch.setattr(svc,"get_db",lambda:db)
++    monkeypatch.setattr(p,"_now",lambda:NOW)
++    prices=AsyncMock(return_value=10);regime=AsyncMock(return_value={"status":"green"})
++    monkeypatch.setattr(pricer,"get_close_on_date",prices);monkeypatch.setattr(trade_floor,"regime_status",regime)
++    return db,prices,regime
++
++@pytest.mark.asyncio
++async def test_summary_passive_and_frozen_tags(monkeypatch):
++    r=signal();db,price,regime=setup(monkeypatch,[r],[obs(r)])
++    result=await server.performance_summary()
++    assert result["display_receipt"]["display_only"] is True
++    proof=result["proof"]
++    assert proof["forward"]["7d"]["terminal"]["flat"]==1
++    assert proof["forward"]["30d"]["terminal"]["avg_pct"]==20
++    assert proof["forward"]["30d"]["alpha_vs_spy"] is None
++    assert proof["forward"]["90d"]["terminal"]["n"]==0
++    assert result["signals"][0]["combo"]=="ORIGINAL"
++    assert result["signals"][0]["n_7d"]==1 and result["signals"][0]["n_90d"]==0
++    assert proof["signals_30d"][0]["n"]==1
++    price.assert_not_awaited();regime.assert_not_awaited();db.bot_state.update_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_synthetic_duplicate_immature_and_unbound_excluded(monkeypatch):
++    rows=[signal("AAA"),signal("AAA"),signal("BBB",synthetic=True),signal("CCC",d="2026-12-23"),signal("DDD",return_30d_source="legacy"),signal("EEE")]
++    setup(monkeypatch,rows)
++    result=await server.performance_summary()
++    cov=result["proof"]["forward"]["30d"]["coverage"]
++    assert cov=={"eligible_n":2,"terminal_n":1,"ungraded_n":1,"unbound_signal_n":1,"spy_n":None,"alpha_n":None}
++    assert result["signals"]==[] and result["proof"]["signals_30d"]==[]
++    assert result["display_receipt"]["synthetic_excluded"]==1
++
++@pytest.mark.asyncio
++async def test_options_legacy_outcome_fields_are_not_broker_return(monkeypatch):
++    setup(monkeypatch,options=[{"strategy_type":"LONG_CALL","estimated_return_actual":1000,"estimated_return_proxy":400},
++                               {"strategy_type":"LONG_CALL","estimated_return_actual":None}])
++    r=await server.performance_summary()
++    x=r["options"]["by_strategy"][0]
++    assert x["n"]==2 and x["actual_field_count"]==1 and x["proxy_field_count"]==1
++    assert x["avg_return_actual"] is None and x["avg_return_proxy"] is None and x["win_rate_actual"] is None
++    assert r["options"]["by_crush_risk"]==[]
++
++@pytest.mark.asyncio
++async def test_posted_cash_receipts_not_legacy_status_or_cross_account(monkeypatch):
++    db,_,_=setup(monkeypatch,trades=[trade(),trade(client_order_id="OTHER",accounting_verified=False),trade(client_order_id="THIRD",broker_exit_verified=False),trade(client_order_id="FOURTH",broker_exit_proceeds=15)])
++    r=await server.performance_summary()
++    t=r["proof"]["trades"]
++    assert t["closed_records"]==4 and t["closed_with_pct"]==1 and t["distribution"]["avg_pct"]==10
++    assert "SECRET_ACCOUNT" not in str(r) and "PRIVATE_ORDER" not in str(r)
++    db.tf_trades=coll([trade(),trade(accounting_account_key="SECOND",client_order_id="SECOND")])
++    r=await server.performance_summary()
++    assert r["proof"]["trades"]["distribution"] is None
++
++@pytest.mark.asyncio
++async def test_backtest_separates_saved_synthetic_and_mature_original(monkeypatch):
++    r=signal();syn=signal("BBB",synthetic=True,synthetic_source="congress_curated",return_30d=100)
++    setup(monkeypatch,[r,syn,signal("CCC",return_30d_source="legacy")],[obs(r)])
++    result=await server.backtest_summary()
++    assert result["forward"][0]["combo"]=="ORIGINAL" and result["forward_count"]==1
++    assert result["synthetic"][0]["avg_30d"]==100
++    assert result["display_receipt"]["synthetic_basis"].startswith("LEGACY_TRANSACTION_DATE")
++
++@pytest.mark.asyncio
++async def test_failed_signal_read_does_not_hide_options_or_forge_zero(monkeypatch):
++    db,price,regime=setup(monkeypatch,options=[{"strategy_type":"LONG_CALL"}])
++    db.signal_performance.find.side_effect=RuntimeError("SECRET")
++    r=await server.performance_summary()
++    assert r["display_receipt"]["status"]=="UNAVAILABLE" and r["proof"]["forward"]=={}
++    assert r["options"]["examined"]==1 and "SECRET" not in str(r)
++    price.assert_not_awaited();regime.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_duplicate_posted_buy_receipt_not_double_counted(monkeypatch):
++    setup(monkeypatch,trades=[trade(),trade(client_order_id="DUP",broker_entry_transaction_ids=["PRIVATE_ORDER-BUY"])])
++    r=await server.performance_summary()
++    assert r["proof"]["trades"]["closed_with_pct"]==0
++    assert r["proof"]["trades"]["distribution"]["avg_pct"] is None
+--- a/frontend/src/components/PerformancePage.jsx
++++ b/frontend/src/components/PerformancePage.jsx
+@@ -116,11 +116,17 @@
+     setRefreshingPrices(false);
+   };
+ 
+-  const signals = perf?.signals || [];
+-  const options = perf?.options || {};
+-  const proof = perf?.proof || null;
+-  const fwd = backtest?.forward || [];
+-  const syn = backtest?.synthetic || [];
++  const verifiedSummary = perf?.ok === true && perf?.display_receipt?.display_only === true &&
++    perf.display_receipt.basis === "RETAINED_GRADED_SIGNAL_OBSERVATIONS_NOT_FILLS";
++  const savedSignals = verifiedSummary && perf.display_receipt.status === "SAVED_SAMPLE";
++  const verifiedBacktest = backtest?.ok === true && backtest?.display_receipt?.display_only === true &&
++    backtest.display_receipt.basis === "RETAINED_GRADED_SIGNAL_OBSERVATIONS_NOT_FILLS" &&
++    backtest.display_receipt.status === "SAVED_SAMPLE";
++  const signals = savedSignals && Array.isArray(perf.signals) ? perf.signals.filter(x=>x && typeof x.combo==="string") : [];
++  const options = verifiedSummary && perf.options?.status==="SAVED_FIELD_COUNTS_ONLY" ? perf.options : {};
++  const proof = verifiedSummary ? perf.proof : null;
++  const fwd = verifiedBacktest && Array.isArray(backtest.forward) ? backtest.forward.filter(x=>x && typeof x.combo==="string") : [];
++  const syn = verifiedBacktest && Array.isArray(backtest.synthetic) ? backtest.synthetic.filter(x=>x && typeof x.combo==="string") : [];
+ 
+   return (
+     <CrtShell title="PERFORMANCE TRACKER"
+@@ -154,7 +160,7 @@
+           { label: "Price Source", value: priceRead.loading ? "CHECKING" : priceSourceLabel, color: priceSource?.finnhub_available || priceSource?.massive_available ? "#4ade80" : "#fbbf24" },
+           { label: "Signals", value: tracker?.tracked ?? "--", detail: trackerVerified ? "retained mark comparisons" : "legacy/unverified receipt" },
+           { label: "Benchmark", value: benchmarkCurve?.benchmark || "SPY", color: accent },
+-          { label: "Forward Proof", value: proof?.sample_size ?? (Array.isArray(proof?.rows) ? proof.rows.length : "--"), color: accent2 },
++          { label: "Forward Proof", value: proof?.forward?.["30d"]?.terminal?.n ?? "--", color: accent2 },
+           { label: "Edge State", value: edge?.display_receipt?.display_only === true ? "HISTORICAL" : "UNVERIFIED" },
+         ]}
+       />
+@@ -169,13 +175,25 @@
+               color="#4ade80" sub="SAVED MARK COMPARISON" />
+         <Stat label="WORST PICK" value={trackerVerified && tracker?.worst ? `${tracker.worst.ticker} ${fmt(tracker.worst.gain_pct)}%` : "—"}
+               color="#f87171" sub="SAVED MARK COMPARISON" />
+-        <Stat label="SIGNAL COMBOS" value={Array.isArray(perf?.signals) ? perf.signals.length : "--"} sub="WITH 7/30/90D" />
+-        <Stat label="REPLAY SOURCE" value="LSE" sub="ALPACA BACKUP" color={accent} />
++        <Stat label="SIGNAL COMBOS" value={savedSignals ? signals.length : "--"} sub="WITH 7/30/90D" />
++        <Stat label="REPLAY SOURCE" value="RETAINED" sub="SOURCE VARIES BY RECEIPT" color={accent} />
+       </div>
+ 
+       {/* ACTIVE vs CLOSED — v5.0 split */}
+       <EdgeProofCard edge={edge} failed={Boolean(edgeRead.error)} loading={edgeRead.loading} />
+       <ForwardProofCard proof={proof} />
++      <div role="note" style={{color:muted,fontSize:11,marginBottom:12}}>
++        {savedSignals ? `Saved daily records examined: ${perf.display_receipt.examined ?? "—"}; synthetic excluded: ${perf.display_receipt.synthetic_excluded ?? "—"}.${perf.display_receipt.truncated ? " Bounded sample; additional records exist." : ""}` :
++          "Performance summary unavailable or legacy/unverified."}
++      </div>
++      <Card title="PUBLIC POSTED CLOSED-TRADE SAMPLE">
++        <div style={{color:muted,padding:10,fontSize:12}}>Saved cash-reconciled closed rows only; not current account return, not a portfolio-weighted return. Other brokers and unverified receipts excluded.</div>
++        <div style={{display:"flex",gap:22,flexWrap:"wrap",padding:10}}>
++          <Metric label="MEASURED / CLOSED RECORDS" value={`${proof?.trades?.closed_with_pct ?? "—"} / ${proof?.trades?.closed_records ?? "—"}`} color={muted}/>
++          <Metric label="AVG CLOSED ROW" value={pctText(proof?.trades?.distribution?.avg_pct)} color={pctColor(proof?.trades?.distribution?.avg_pct)}/>
++          <Metric label="W / L / FLAT" value={proof?.trades?.distribution?.n ? `${proof.trades.distribution.wins} / ${proof.trades.distribution.losses} / ${proof.trades.distribution.flat}` : "—"} color={muted}/>
++        </div>
++      </Card>
+ 
+       <div data-testid="tracker-receipt" style={{color:muted,fontSize:11,marginBottom:12}}>
+         {trackerRead.error ? "Last read failed; retained data may be outdated. " : ""}
+@@ -326,16 +344,16 @@
+       />
+ 
+ 
+-      <Card title="SIGNAL PERFORMANCE — RETURNS BY COMBINATION">
++      <Card title="SAVED SIGNAL RETURNS — ORIGINAL COMBINATION">
+         {signals.length === 0 ? (
+           <div style={{ color: muted, fontSize: 13, padding: "8px 0" }}>
+-            No completed trades yet. Returns populate 7/30/90 days after each scan.
++            No verified original signal-combination attribution available. Overall graded observations may still exist.
+           </div>
+         ) : (
+           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+             <thead>
+               <tr style={{ color: dim, letterSpacing: "0.12em", textAlign: "left" }}>
+-                <th style={th}>COMBO</th><th style={th}>N</th><th style={th}>AVG 7D</th>
++                <th style={th}>COMBO</th><th style={th}>N 7 / 30 / 90 SESSIONS</th><th style={th}>AVG 7D</th>
+                 <th style={th}>AVG 30D</th><th style={th}>AVG 90D</th><th style={th}>WIN RATE</th>
+               </tr>
+             </thead>
+@@ -343,11 +361,11 @@
+               {signals.slice(0, 30).map((s, i) => (
+                 <tr key={i} style={{ borderTop: hairline }}>
+                   <td style={{ ...td, color: accent }}>{s.combo.replace(/\+/g, " + ")}</td>
+-                  <td style={td}>{s.n}</td>
+-                  <td style={{ ...td, color: pctColor(s.avg_7d) }}>{fmt(s.avg_7d)}%</td>
+-                  <td style={{ ...td, color: pctColor(s.avg_30d) }}>{fmt(s.avg_30d)}%</td>
+-                  <td style={{ ...td, color: pctColor(s.avg_90d) }}>{fmt(s.avg_90d)}%</td>
+-                  <td style={{ ...td, color: "#4ade80", fontWeight: 700 }}>{s.win_rate_30d != null ? `${s.win_rate_30d}%` : "—"}</td>
++                  <td style={td}>{s.n_7d ?? "—"} / {s.n_30d ?? "—"} / {s.n_90d ?? "—"}</td>
++                  <td style={{ ...td, color: pctColor(s.avg_7d) }}>{pctText(s.avg_7d)}</td>
++                  <td style={{ ...td, color: pctColor(s.avg_30d) }}>{pctText(s.avg_30d)}</td>
++                  <td style={{ ...td, color: pctColor(s.avg_90d) }}>{pctText(s.avg_90d)}</td>
++                  <td style={{ ...td, color: pctColor(Number.isFinite(s.win_rate_30d)?s.win_rate_30d-50:null), fontWeight: 700 }}>{Number.isFinite(s.win_rate_30d) ? `${s.win_rate_30d}%` : "—"}</td>
+                 </tr>
+               ))}
+             </tbody>
+@@ -355,63 +373,24 @@
+         )}
+       </Card>
+ 
+-      <Card title="OPTIONS PERFORMANCE BY STRATEGY">
+-        {(!options.by_strategy || options.by_strategy.length === 0) ? (
+-          <div style={{ color: muted, fontSize: 13 }}>
+-            Options P&L data accumulates 3 days post-pick. Both proxy (Δ × stock move) and
+-            actual price refetches are logged.
+-          </div>
+-        ) : (
+-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+-            <thead>
+-              <tr style={{ color: dim, letterSpacing: "0.12em", textAlign: "left" }}>
+-                <th style={th}>STRATEGY</th><th style={th}>N</th>
+-                <th style={th}>AVG ACTUAL</th><th style={th}>AVG PROXY</th>
+-                <th style={th}>AVG IV@ENTRY</th><th style={th}>WIN RATE</th>
+-              </tr>
+-            </thead>
+-            <tbody>
+-              {options.by_strategy.map((r) => (
+-                <tr key={r.strategy} style={{ borderTop: hairline }}>
+-                  <td style={{ ...td, color: accent }}>{r.strategy}</td>
+-                  <td style={td}>{r.n}</td>
+-                  <td style={{ ...td, color: pctColor(r.avg_return_actual) }}>{fmt(r.avg_return_actual)}%</td>
+-                  <td style={{ ...td, color: pctColor(r.avg_return_proxy) }}>{fmt(r.avg_return_proxy)}%</td>
+-                  <td style={td}>{r.avg_iv_at_entry || "—"}</td>
+-                  <td style={td}>{r.win_rate_actual != null ? `${r.win_rate_actual}%` : "—"}</td>
+-                </tr>
+-              ))}
+-            </tbody>
+-          </table>
+-        )}
+-        {options.by_crush_risk && options.by_crush_risk.length > 0 && (
+-          <div style={{ marginTop: 16, paddingTop: 14, borderTop: hairline }}>
+-            <div style={{ fontSize: 10, color: dim, letterSpacing: "0.14em", marginBottom: 10 }}>
+-              {"// BY IV CRUSH RISK LEVEL"}
+-            </div>
+-            {options.by_crush_risk.map((r) => (
+-              <div key={r.crush_risk} className="performance-grid-risk" style={{
+-                display: "grid", gridTemplateColumns: "120px 60px 100px 100px",
+-                fontSize: 12, padding: "6px 0", color: labelLight,
+-              }}>
+-                <span style={{ color: r.crush_risk === "SEVERE" ? "#f87171"
+-                                    : r.crush_risk === "HIGH" ? "#fb923c"
+-                                    : r.crush_risk === "LOW" ? "#4ade80" : accent }}>
+-                  {r.crush_risk}</span>
+-                <span>n={r.n}</span>
+-                <span style={{ color: pctColor(r.avg_return) }}>{fmt(r.avg_return)}%</span>
+-                <span>WR {r.win_rate}%</span>
+-              </div>
+-            ))}
+-          </div>
+-        )}
++      <Card title="OPTIONS OUTCOME EVIDENCE BY STRATEGY">
++        <div role="note" style={{color:muted,fontSize:11,padding:10}}>Saved outcome field counts only. No timestamped exact option-mark or broker-fill outcome receipt in this ledger; actual returns and win rate are unverified. Proxy fields may use different observation dates.</div>
++        {Array.isArray(options.by_strategy) && options.by_strategy.length ? (
++          <div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",fontSize:12}}>
++            <thead><tr><th style={th}>STRATEGY</th><th style={th}>SAVED ROWS</th><th style={th}>PROXY FIELD PRESENT</th><th style={th}>ESTIMATED ACTUAL FIELD PRESENT</th><th style={th}>VERIFIED RETURNS</th></tr></thead>
++            <tbody>{options.by_strategy.filter(r=>r && typeof r.strategy==="string").map(r=><tr key={r.strategy} style={{borderTop:hairline}}>
++              <td style={td}>{r.strategy}</td><td style={td}>{r.n ?? "—"}</td><td style={td}>{r.proxy_field_count ?? "—"}</td><td style={td}>{r.actual_field_count ?? "—"}</td><td style={td}>UNVERIFIED</td>
++            </tr>)}</tbody>
++          </table></div>
++        ):<div style={{color:muted,padding:12}}>Saved option outcome evidence unavailable or empty.</div>}
++        {options.truncated && <div style={{color:muted}}>Bounded sample; additional records exist.</div>}
+       </Card>
+ 
+-      <Card title="BACKTEST — SYNTHETIC CONGRESS REPLAY">
++      <Card title="BACKTEST — LEGACY SYNTHETIC CONGRESS REPLAY">
++        <div role="note" style={{color:muted,fontSize:11,padding:8}}>Saved transaction-date calendar-window estimates; disclosure-time availability and exact price dates unverified. Not live fills or an actionable historical replay.</div>
+         {syn.length === 0 ? (
+           <div style={{ color: muted, fontSize: 13 }}>
+-            Run [SEED BACKTEST] above to populate synthetic returns from the curated
+-            congressional trading dataset replayed against historical yfinance prices.
++            No verified saved legacy synthetic sample available. Explicit seed remains separate.
+           </div>
+         ) : (
+           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+@@ -438,7 +417,7 @@
+       </Card>
+ 
+       {fwd.length > 0 && (
+-        <Card title="BACKTEST — FORWARD LIVE SCANS">
++        <Card title="BACKTEST — SAVED FORWARD SIGNAL OBSERVATIONS">
+           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+             <thead>
+               <tr style={{ color: dim, letterSpacing: "0.12em", textAlign: "left" }}>
+@@ -544,43 +523,43 @@
+ function ForwardProofCard({ proof }) {
+   const f30 = proof?.forward?.["30d"] || {};
+   const terminal = f30.terminal || {};
+-  const alpha = f30.alpha_vs_spy || {};
++  
+   const regime = proof?.latest_regime || {};
+-  const tags = proof?.latest_scan_tags || {};
+-  const regimeColor = regime.status === "green" ? "#4ade80"
+-    : regime.status === "downtrend" ? "#fbbf24"
+-    : regime.status === "red" || regime.status === "doomsday" ? "#f87171"
+-    : muted;
+-  return (
+-    <Card title="FORWARD METRICS ENGINE / SPY PROOF LAYER" accentColor={regimeColor}>
++  
++  const regimeColor = muted;
++  return (
++    <Card title="SAVED FORWARD METRICS / RESEARCH EVIDENCE" accentColor={regimeColor}>
+       {!proof ? (
+-        <div style={{ color: muted, fontSize: 12, padding: 10 }}>Loading forward metrics...</div>
++        <div style={{ color: muted, fontSize: 12, padding: 10 }}>Forward evidence unavailable or legacy/unverified.</div>
+       ) : (
+         <div style={{ display: "grid", gap: 12 }}>
+           <div className="performance-grid-six" style={{ display: "grid", gridTemplateColumns: "repeat(6, minmax(0, 1fr))", gap: 8 }}>
+-            <MiniEdge label="REGIME" value={(regime.status || "UNKNOWN").toUpperCase()} color={regimeColor} />
+-            <MiniEdge label="PLAYBOOK" value={regime.playbook || "--"} color={regimeColor} />
+-            <MiniEdge label="30D N" value={terminal.n ?? 0} color={(terminal.n || 0) >= 50 ? "#4ade80" : "#fbbf24"} />
+-            <MiniEdge label="30D EXPECT" value={`${fmt(terminal.expectancy_pct)}%`} color={pctColor(terminal.expectancy_pct)} />
+-            <MiniEdge label="ALPHA/SPY" value={`${fmt(alpha.expectancy_pct)}%`} color={pctColor(alpha.expectancy_pct)} />
+-            <MiniEdge label="PEAD" value={tags.pead_confirmed ?? 0} color={accent} />
++            <MiniEdge label="SAVED REGIME" value={typeof regime.status==="string" ? regime.status.toUpperCase() : "UNKNOWN"} color={regimeColor} />
++            <MiniEdge label="REGIME CHECKED" value={regime.checked_at || "—"} color={regimeColor} />
++            <MiniEdge label="30D MEASURED / ELIGIBLE" value={`${terminal.n ?? "—"} / ${f30.coverage?.eligible_n ?? "—"}`} color={muted} />
++            <MiniEdge label="30D EXPECT" value={pctText(terminal.expectancy_pct)} color={pctColor(terminal.expectancy_pct)} />
++            <MiniEdge label="MATCHED ALPHA/SPY" value="UNVERIFIED" color={muted} />
++            <MiniEdge label="30D UNBOUND TAGS" value={f30.coverage?.unbound_signal_n ?? "—"} color={muted} />
++          </div>
++          <div role="note" style={{color:muted,fontSize:11}}>
++            {["7d","30d","90d"].map(h=>`${h}: ${proof.forward?.[h]?.coverage?.terminal_n ?? "—"}/${proof.forward?.[h]?.coverage?.eligible_n ?? "—"} measured`).join(" · ")}. Session horizons; retained source metadata, not actual fills. Saved regime is not current clearance.
+           </div>
+           <div className="performance-grid-two" style={{ display: "grid", gridTemplateColumns: "1.3fr 1fr", gap: 10 }}>
+             <div style={edgePanel}>
+-              <div style={edgeLabel}>TOP 30D SIGNAL PROOF</div>
+-              {(proof.signals_30d || []).slice(0, 6).map((r, i) => (
++              <div style={edgeLabel}>ORIGINAL SIGNAL TAGS / 30 SESSIONS</div>
++              {(Array.isArray(proof.signals_30d)?proof.signals_30d.filter(r=>r && typeof r.signal==="string"):[]).slice(0, 6).map((r, i) => (
+                 <div key={`${r.signal}-${i}`} className="performance-grid-proof" style={{ display: "grid", gridTemplateColumns: "1fr 54px 70px 70px", gap: 8, borderTop: i ? hairline : "none", padding: "7px 0", fontSize: 11 }}>
+                   <span style={{ color: labelLight, overflowWrap: "anywhere" }}>{r.signal}</span>
+                   <span style={{ color: muted, textAlign: "right" }}>n={r.n}</span>
+-                  <span style={{ color: pctColor(r.win_rate_pct - 50), textAlign: "right" }}>{Number(r.win_rate_pct || 0).toFixed(1)}%</span>
++                  <span style={{ color: pctColor(r.win_rate_pct - 50), textAlign: "right" }}>{Number.isFinite(r.win_rate_pct)?r.win_rate_pct.toFixed(1)+"%":"—"}</span>
+                   <span style={{ color: pctColor(r.expectancy_pct), textAlign: "right" }}>{fmt(r.expectancy_pct)}%</span>
+                 </div>
+               ))}
+-              {!(proof.signals_30d || []).length && <div style={edgeSub}>Waiting on 30D forward rows.</div>}
++              {!(proof.signals_30d || []).length && <div style={edgeSub}>No verified matched original signal tags.</div>}
+             </div>
+             <div style={edgePanel}>
+               <div style={edgeLabel}>ENGINE NOTES</div>
+-              {(proof.notes || []).map((n, i) => (
++              {(Array.isArray(proof.notes)?proof.notes.filter(n=>typeof n==="string"):[]).map((n, i) => (
+                 <div key={i} style={{ color: muted, fontSize: 10, lineHeight: 1.45, marginBottom: 6 }}>{n}</div>
+               ))}
+             </div>
+@@ -618,6 +597,7 @@
+   );
+ }
+ 
++const pctText = v => Number.isFinite(v) ? fmt(v)+"%" : "—";
+ const fmt = (v) => v == null ? "—" : `${v >= 0 ? "+" : ""}${Number(v).toFixed(1)}`;
+ const pctColor = (v) => v == null ? muted : v > 0 ? "#4ade80" : v < 0 ? "#f87171" : labelLight;
+ 
+--- a/frontend/src/components/PerformanceDisplay.test.jsx
++++ b/frontend/src/components/PerformanceDisplay.test.jsx
+@@ -34,7 +34,7 @@
+ let serial = 0;
+ const flush = async () => { for (let step = 0; step < 80; step += 1) await Promise.resolve(); };
+ const fixture = url => {
+-  if (url.includes("/performance/summary")) return { signals: [], options: { by_crush_risk: [{ crush_risk: "LOW", n: 2, avg_return: 4, win_rate: 50 }] },
++  if (url.includes("/performance/summary")) return { ok:true, display_receipt:{display_only:true,basis:"RETAINED_GRADED_SIGNAL_OBSERVATIONS_NOT_FILLS",status:"SAVED_SAMPLE",examined:2,synthetic_excluded:0}, signals: [], options: { status:"SAVED_FIELD_COUNTS_ONLY", by_strategy: [{strategy:"LONG_CALL",n:2,proxy_field_count:1,actual_field_count:1}] },
+     proof: { signals_30d: [{ signal: "long_signal_label", n: 2, win_rate_pct: 50, expectancy_pct: 4 }] } };
+   if (url.includes("/signals/tracker")) return { ok:true, display_receipt:{display_only:true,basis:"RETAINED_SIGNAL_MARK_NOT_FILL"}, tracked: 7, total: 7, winners: 4, losers: 3, avg_gain_pct: 5, rows: [] };
+   if (url.includes("/admin/price_source")) return { source: "finnhub", finnhub_available: true };
+@@ -156,7 +156,8 @@
+   await renderPage();
+   const page = container.querySelector(".performance-display");
+   expect(page.querySelectorAll(".performance-grid-six")).toHaveLength(2);
+-  expect(page.querySelector(".performance-grid-risk").textContent).toContain("WR 50%");
++  expect(page.textContent).toContain("OPTIONS OUTCOME EVIDENCE BY STRATEGY");
++  expect(page.textContent).toContain("LONG_CALL");
+   expect(page.querySelector(".performance-grid-proof").textContent).toContain("long_signal_label");
+   expect(page.querySelector("style").textContent).toContain(".performance-display .performance-grid-six");
+   expect(page.querySelector("style").textContent).toContain("@media (max-width: 600px)");
+@@ -272,3 +273,18 @@
+   expect(container.textContent).toContain("MEASURED / ELIGIBLE1 / 2");
+   expect(container.textContent).not.toContain("999");
+ });
++
++test("legacy performance and backtest responses cannot assert profits or option win rates",async()=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/performance/summary")?{signals:[{combo:"FAKE",avg_30d:999}],options:{by_strategy:[{strategy:"FAKE",avg_return_actual:999}]},proof:{forward:{"30d":{terminal:{expectancy_pct:999}}}}}:url.includes("/backtest/summary")?{synthetic:[{combo:"FAKE",avg_30d:999}],forward:[{combo:"FAKE",avg_30d:999}]}:fixture(url)}));
++ await renderPage();
++ expect(container.textContent).not.toContain("999");
++ expect(container.textContent).not.toContain("FAKE");
++ expect(container.textContent).toContain("Performance summary unavailable or legacy/unverified.");
++});
++test("verified signal counts and option field presence do not become actual returns",async()=>{
++ await renderPage();
++ expect(container.textContent).toContain("ESTIMATED ACTUAL FIELD PRESENT");
++ expect(container.textContent).toContain("UNVERIFIED");
++ expect(container.textContent).toContain("MATCHED ALPHA/SPYUNVERIFIED");
++ expect(container.textContent).not.toContain("AVG ACTUAL");
++});
