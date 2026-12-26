@@ -1,0 +1,371 @@
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -2147,12 +2147,65 @@
+     }
+ 
+ 
+-def _order_fill_price(order: dict[str, Any]) -> float:
+-    return _safe_float(order.get("filled_avg_price")) or _safe_float(order.get("limit_price"))
+-
+-
+-def _order_fill_qty(order: dict[str, Any]) -> int:
+-    return max(0, _safe_int(order.get("filled_qty")))
++def _order_fill_price(order: dict[str, Any]) -> float | None:
++    """Executed average only; a submitted limit is not a fill receipt."""
++    value = order.get("filled_avg_price")
++    if isinstance(value, bool):
++        return None
++    try:
++        n = float(value)
++        return n if math.isfinite(n) and n > 0 else None
++    except (TypeError, ValueError, OverflowError):
++        return None
++
++
++def _contract_quantity(value: Any) -> int | None:
++    from decimal import Decimal, InvalidOperation
++    if isinstance(value, bool):
++        return None
++    try:
++        n = Decimal(str(value))
++        return int(n) if n.is_finite() and 0 <= n <= 2**53-1 and n == n.to_integral_value() else None
++    except (InvalidOperation, TypeError, ValueError, OverflowError):
++        return None
++
++
++def _order_fill_qty(order: dict[str, Any]) -> int | None:
++    return _contract_quantity(order.get("filled_qty"))
++
++
++def _actual_option_fill(order: dict[str, Any]) -> tuple[str, int | None, float | None]:
++    """Classify returned order evidence, not complete history or broker lot identity."""
++    status = str(order.get("status") or "").lower()
++    side = str(order.get("side") or "").lower()
++    order_id = order.get("id")
++    symbol = order.get("symbol")
++    if (not isinstance(order_id, str) or not order_id or order_id.strip() != order_id
++            or not isinstance(symbol, str) or symbol != symbol.strip() or not _parse_occ_symbol(symbol)
++            or side not in {"buy", "sell"}):
++        return "order_identity_invalid", None, None
++    qty = _order_fill_qty(order)
++    price = _order_fill_price(order)
++    fill_states = {"filled", "partially_filled", "canceled", "cancelled", "expired"}
++    no_fill_states = {"new", "accepted", "pending_new", "accepted_for_bidding", "rejected", "canceled", "cancelled", "expired", "pending_cancel", "pending_replace", "replaced", "done_for_day", "stopped", "suspended", "calculated", "held"}
++    if qty is None:
++        # A missing quantity is not an explicit zero (including canceled orders).
++        return "actual_fill_quantity_unknown", None, None
++    if qty == 0:
++        raw_price = order.get("filled_avg_price")
++        if status in no_fill_states and (raw_price in (None, "") or _contract_quantity(raw_price) == 0):
++            return "NO_FILL", 0, None
++        return "zero_fill_contradicts_order", None, None
++    if status not in fill_states:
++        return "positive_fill_status_unverified", None, None
++    requested = _contract_quantity(order.get("qty"))
++    if order.get("qty") is not None and (requested is None or requested < qty
++            or (status == "filled" and requested != qty)
++            or (status == "partially_filled" and requested == qty)):
++        return "requested_and_filled_quantity_conflict", None, None
++    if price is None:
++        return "actual_average_fill_price_unknown", None, None
++    return "ACTUAL_FILL", qty, price
+ 
+ 
+ def _sync_route_key(payload: dict[str, Any]) -> tuple | None:
+@@ -2309,7 +2362,8 @@
+         # still runs via its existing path; no buy/sell orders are submitted here.
+         result = {"ok": False, "reason": "options_fill_reconciliation_deferred", **basis,
+                   "upserted": 0, "closed": 0, "ignored": 0, "active_symbols": None,
+-                  "fill_notifications": 0, "fill_message_sent": False}
++                  "fill_notifications": 0, "fill_message_sent": False,
++                  "fill_receipt_status": "UNVERIFIED", "unverified_fill_count": None, "deferred_fill_count": None}
+         await db.options_desk_fill_sync.insert_one(stamped({**result, "synced_at": _now(), "position_symbols": None}))
+         return result
+     position_by_symbol = {
+@@ -2326,24 +2380,33 @@
+     ignored = 0
+     fill_notifications: list[dict[str, Any]] = []
+     fill_order_ids: list[str] = []
+-    for order in live_orders.get("orders") or []:
+-        symbol = str(order.get("symbol") or "").upper()
++    # Classify the returned book before any ledger writes. A contradictory
++    # order for one contract may invalidate allocations against its other
++    # orders, but must not suppress an independent contract or risk monitor.
++    inspected = []
++    fill_issues = []
++    blocked_symbols = set()
++    for order in live_orders["orders"]:
++        symbol = order["symbol"].strip().upper()
+         parsed = _parse_occ_symbol(symbol)
+-        if not parsed:
++        if not parsed and str(order.get("asset_class") or "").lower() not in {"us_option", "option", "options"}:
+             ignored += 1
++            continue
++        result, filled_qty, fill_price = _actual_option_fill(order)
++        if result not in {"ACTUAL_FILL", "NO_FILL"}:
++            blocked_symbols.add(symbol)
++            fill_issues.append({"order_id": order["id"], "symbol": symbol, "reason": result})
++        inspected.append((order, symbol, parsed, result, filled_qty, fill_price))
++    deferred_fill_count = 0
++    for order, symbol, parsed, receipt_status, filled_qty, fill_price in inspected:
++        if receipt_status != "ACTUAL_FILL":
++            ignored += 1
++            continue
++        if symbol in blocked_symbols:
++            deferred_fill_count += 1
+             continue
+         status = str(order.get("status") or "").lower()
+         side = str(order.get("side") or "").lower()
+-        filled_qty = _order_fill_qty(order)
+-        # A filled order normally has filled_qty. Never treat the requested
+-        # quantity as filled for partial/cancelled orders; that overstates
+-        # positions and can create phantom exits.
+-        if filled_qty <= 0 and status == "filled":
+-            filled_qty = max(0, _safe_int(order.get("qty")))
+-        fill_price = _order_fill_price(order)
+-        if filled_qty <= 0 or fill_price <= 0 or status not in {"filled", "partially_filled", "canceled", "cancelled", "expired"}:
+-            ignored += 1
+-            continue
+         if side == "buy":
+             local_order = await db.options_desk_orders.find_one({"order.id": order.get("id")}, {"_id": 0})
+             existing = await db.options_desk_trades.find_one({"entry_order_id": order.get("id")}, {"_id": 0})
+@@ -2405,7 +2468,7 @@
+                 "expiration": parsed["expiration"],
+                 "qty": filled_qty,
+                 "entry_premium": round(mid_at_fill, 2),
+-                "fill_price": round(fill_price, 2),
++                "fill_price": fill_price,
+                 "mid_at_fill": round(mid_at_fill, 2),
+                 "spread_at_fill": pricing_truth.get("spread_at_fill"),
+                 "spread_cost_paid": pricing_truth.get("spread_cost_paid"),
+@@ -2483,7 +2546,7 @@
+                 partial = {
+                     "exit_order_id": order.get("id"),
+                     "qty": qty_for_pnl,
+-                    "exit_premium": round(fill_price, 2),
++                    "exit_premium": fill_price,
+                     "exit_mid": round(exit_mid, 2),
+                     "exit_filled_at": order.get("filled_at") or order.get("updated_at"),
+                     "realized_pnl": realized,
+@@ -2507,7 +2570,7 @@
+                         **trade,
+                         "status": "closed",
+                         "exit_order_id": order.get("id"),
+-                        "exit_premium": round(fill_price, 2),
++                        "exit_premium": fill_price,
+                         "exit_mid": round(exit_mid, 2),
+                         "exit_filled_at": order.get("filled_at") or order.get("updated_at"),
+                         "exit_order": order,
+@@ -2553,17 +2616,19 @@
+                 {"entry_order_id": {"$in": fill_order_ids}},
+                 {"$set": {"telegram.fill_sent": True, "telegram.fill_sent_at": _now()}},
+             )
++    outcome = {**basis, "ok": not fill_issues,
++               "fill_receipt_status": "UNVERIFIED" if fill_issues else "VERIFIED_RETURNED_SCOPE",
++               "unverified_fill_count": len(fill_issues), "deferred_fill_count": deferred_fill_count,
++               "fill_receipt_issues": fill_issues,
++               "upserted": upserted, "closed": closed, "ignored": ignored,
++               "fill_notifications": len(fill_notifications), "fill_message_sent": fill_message_sent,
++               "active_symbols": sorted(position_symbols)}
++    if fill_issues:
++        outcome.update(coverage="UNVERIFIED", reason="actual_option_fill_receipt_unverified")
+     await db.options_desk_fill_sync.insert_one(stamped({
+-        **basis, "ok": True,
+-        "synced_at": _now(),
+-        "upserted": upserted,
+-        "closed": closed,
+-        "ignored": ignored,
+-        "fill_notifications": len(fill_notifications),
+-        "fill_message_sent": fill_message_sent,
+-        "position_symbols": sorted(position_symbols),
++        **outcome, "synced_at": _now(), "position_symbols": sorted(position_symbols),
+     }))
+-    return {"ok": True, **basis, "upserted": upserted, "closed": closed, "ignored": ignored, "fill_notifications": len(fill_notifications), "fill_message_sent": fill_message_sent, "active_symbols": sorted(position_symbols)}
++    return outcome
+ 
+ 
+ async def trades(limit: int = 100, sync_live: bool = True) -> dict[str, Any]:
+@@ -2571,9 +2636,25 @@
+         await sync_fills()
+     db = get_db()
+     rows = await db.options_desk_trades.find({}, {"_id": 0}).sort("last_synced_at", -1).to_list(limit)
++    latest = await db.options_desk_fill_sync.find_one({}, {"_id": 0, "ok": 1,
++        "fill_receipt_status": 1, "unverified_fill_count": 1, "deferred_fill_count": 1,
++        "synced_at": 1}, sort=[("synced_at", -1)]) or {}
++    observed = _parse_dt(latest.get("synced_at"))
++    counts = [latest.get("unverified_fill_count"), latest.get("deferred_fill_count")]
++    # Historical receipt only. Never infer verified current execution or a
++    # successful empty sync from legacy rows or an absent receipt.
++    observed_valid = bool(observed and observed.tzinfo and observed <= datetime.now(timezone.utc))
++    known_counts = all(type(n) is int and n >= 0 for n in counts)
++    verified = (observed_valid and known_counts and counts == [0, 0] and latest.get("ok") is True
++                and latest.get("fill_receipt_status") == "VERIFIED_RETURNED_SCOPE")
++    evidence = {"status": "VERIFIED_RETURNED_SCOPE" if verified else "UNVERIFIED",
++                "observed_at": latest.get("synced_at") if observed_valid else None,
++                "unverified_fill_count": counts[0] if observed_valid and known_counts else None,
++                "deferred_fill_count": counts[1] if observed_valid and known_counts else None}
+     return {
+         "ok": True,
+         "generated_at": _now(),
++        "fill_sync_evidence": evidence,
+         "trades": rows,
+         "active": sum(1 for r in rows if r.get("status") == "active"),
+         "closed": sum(1 for r in rows if r.get("status") == "closed"),
+--- /dev/null
++++ b/backend/tests/test_options_actual_fill_receipts.py
+@@ -0,0 +1,93 @@
++"""Mock-only actual fill evidence regression tests."""
++from unittest.mock import AsyncMock
++from types import SimpleNamespace
++import pytest
++from services import options_desk as desk
++from test_options_sync_coverage import BUY, POS, SYMBOL, ROUTE, packet, stub
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad", [
++    {"filled_avg_price":None,"limit_price":"1.25"},
++    {"filled_avg_price":"NaN"}, {"filled_avg_price":"Infinity"},
++    {"filled_avg_price":True}, {"filled_avg_price":"0"},
++    {"filled_qty":None,"qty":"2"}, {"filled_qty":"0","qty":"2"},
++    {"filled_qty":"1.5"}, {"filled_qty":"NaN"}, {"filled_qty":"Infinity"},
++    {"filled_qty":True}, {"filled_qty":"-1"}, {"filled_qty":"3","qty":"2"},
++    {"filled_qty":"1","qty":"2"}, {"side":"unknown"},
++    {"id":" buy-1 "}, {"status":"partially_filled","filled_qty":"0"},
++])
++async def test_missing_or_invalid_actual_fill_never_updates_ledgers(monkeypatch,bad):
++    db=stub(monkeypatch,packet("positions",[POS]),packet("orders",[{**BUY,**bad}]))
++    result=await desk.sync_fills()
++    assert result["ok"] is False and result["fill_receipt_status"]=="UNVERIFIED"
++    assert result["unverified_fill_count"]==1 and result["upserted"]==0
++    db.options_desk_trades.update_one.assert_not_awaited()
++    db.options_desk_orders.update_one.assert_not_awaited()
++    desk._option_snapshot.assert_not_awaited()
++    from services import lottery
++    lottery.record_filled_lottery_entry.assert_not_awaited()
++    assert db.options_desk_fill_sync.insert_one.await_args.args[0]["unverified_fill_count"]==1
++
++@pytest.mark.asyncio
++async def test_unknown_sell_does_not_allocate_or_close_existing_lot(monkeypatch):
++    sell={**BUY,"side":"sell","id":"sell-1","filled_avg_price":None,"limit_price":"2.10"}
++    db=stub(monkeypatch,packet("positions",[POS]),packet("orders",[sell]))
++    db.options_desk_trades.find=lambda *a,**k: SimpleNamespace(to_list=AsyncMock(return_value=[{"_id":"lot","qty":2,"entry_premium":1.25,"fill_price":1.25}]))
++    result=await desk.sync_fills()
++    assert not result["ok"] and result["closed"]==0
++    db.options_desk_trades.update_one.assert_not_awaited()
++    desk._option_snapshot.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_bad_contract_quarantined_without_suppressing_independent_valid_fill(monkeypatch):
++    other={**BUY,"symbol":"BBB261218C00100000","id":"buy-b"}
++    invalid={**BUY,"side":"sell","id":"sell-1","filled_avg_price":None,"limit_price":"2.10"}
++    db=stub(monkeypatch,packet("positions",[POS,{**POS,"symbol":other["symbol"]}]),packet("orders",[BUY,invalid,other]))
++    result=await desk.sync_fills()
++    assert not result["ok"] and result["upserted"]==1
++    assert result["deferred_fill_count"]==1 and result["unverified_fill_count"]==1
++    assert db.options_desk_trades.update_one.await_args.args[0]=={"entry_order_id":"buy-b"}
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("order,expected", [
++    ({**BUY,"qty":"2"},1),
++    ({**BUY,"status":"partially_filled","qty":"4"},1),
++    ({**BUY,"status":"canceled","qty":"4"},1),
++    ({**BUY,"status":"canceled","filled_qty":"0","filled_avg_price":None},0),
++    ({**BUY,"status":"new","filled_qty":"0","filled_avg_price":None},0),
++])
++async def test_verified_actual_or_explicit_zero_receipts_preserved(monkeypatch,order,expected):
++    db=stub(monkeypatch,packet("positions",[POS]),packet("orders",[order]))
++    result=await desk.sync_fills()
++    assert result["ok"] and result["fill_receipt_status"]=="VERIFIED_RETURNED_SCOPE"
++    assert result["upserted"]==expected
++    if expected:
++        trade=db.options_desk_trades.update_one.await_args.args[1]["$set"]
++        assert trade["fill_price"]==1.25 and trade["qty"]==2
++
++@pytest.mark.asyncio
++async def test_saved_fill_review_reported_not_fabricated_empty(monkeypatch):
++    db=stub(monkeypatch,packet("positions",[POS]))
++    db.options_desk_trades.find=lambda *a,**k: SimpleNamespace(sort=lambda *a: SimpleNamespace(to_list=AsyncMock(return_value=[])))
++    db.options_desk_fill_sync.find_one.return_value={"ok":False,"fill_receipt_status":"UNVERIFIED","unverified_fill_count":2,"deferred_fill_count":1,"synced_at":desk._now()}
++    result=await desk.trades(sync_live=False)
++    assert result["fill_sync_evidence"]["status"]=="UNVERIFIED"
++    assert result["fill_sync_evidence"]["unverified_fill_count"]==2
++    desk.orders.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_average_fill_keeps_actual_precision_not_limit_or_rounded_mark(monkeypatch):
++    order={**BUY,"filled_avg_price":"1.2345","limit_price":"1.30"}
++    db=stub(monkeypatch,packet("positions",[POS]),packet("orders",[order]))
++    result=await desk.sync_fills()
++    assert result["ok"]
++    row=db.options_desk_trades.update_one.await_args.args[1]["$set"]
++    assert row["fill_price"]==1.2345
++
++@pytest.mark.asyncio
++async def test_unavailable_list_not_verified_empty_fill_evidence(monkeypatch):
++    db=stub(monkeypatch,packet("positions",[],status="UNAVAILABLE",http_status=503))
++    result=await desk.sync_fills()
++    assert result["fill_receipt_status"]=="UNVERIFIED"
++    assert result["unverified_fill_count"] is None and result["deferred_fill_count"] is None
++    db.options_desk_trades.update_one.assert_not_awaited()
+--- a/backend/tests/test_options_ratchet_continuity.py
++++ b/backend/tests/test_options_ratchet_continuity.py
+@@ -46,12 +46,17 @@
+     if mutation == "qty": desk.positions.return_value = packet("positions", [{**POS, "qty": "1"}])
+     if mutation == "missing_fill": desk.orders.return_value = packet("orders", [{**BUY, "filled_avg_price": None, "limit_price": "1.25"}])
+     if mutation == "foreign_symbol": prior["symbol"] = "BBB261218C00100000"
+-    if mutation == "competing_order": desk.orders.return_value = packet("orders", [BUY, {**BUY, "id": "buy-2", "status": "new", "filled_qty": "0"}])
++    if mutation == "competing_order": desk.orders.return_value = packet("orders", [BUY, {**BUY, "id": "buy-2", "status": "new", "filled_qty": "0", "filled_avg_price": None}])
+     if mutation == "full_page": desk.orders.return_value = packet("orders", [BUY], requested_limit=1)
+     if mutation == "stale_quote": desk._option_snapshot.return_value["quote_time"] = "2000-01-01T00:00:00Z"
+     if mutation == "closed_trade": prior["status"] = "closed"
+     if mutation == "changed_basis": db.options_desk_orders.find_one.return_value["fresh_preflight"]["snapshot"]["bid"] = 1.14
+-    await desk.sync_fills(limit=1 if mutation == "full_page" else 500)
++    result = await desk.sync_fills(limit=1 if mutation == "full_page" else 500)
++    if mutation == "missing_fill":
++        assert not result["ok"] and result["unverified_fill_count"] == 1
++        assert db.options_desk_trades.update_one.await_count == 1
++        desk.close.assert_not_awaited()
++        return
+     shadow = db.options_desk_trades.update_one.await_args.args[1]["$set"]["ratchet_continuity"]
+     assert shadow.get("carried_prior_peak") is not True
+     assert not shadow.get("candidate") or shadow["candidate"]["peak_premium"] < 2.5
+--- a/frontend/src/components/OptionsDeskPage.jsx
++++ b/frontend/src/components/OptionsDeskPage.jsx
+@@ -357,6 +357,15 @@
+           />
+         </Card>
+         <Card title="FILL SYNC" accentColor={accent2}>
++          <div style={{color:muted,fontSize:11,marginBottom:8}}>
++            {trades?.fill_sync_evidence?.status === "VERIFIED_RETURNED_SCOPE" && trades?.fill_sync_evidence?.unverified_fill_count === 0 && trades?.fill_sync_evidence?.deferred_fill_count === 0
++              ? "LAST RECORDED FILL RECEIPTS VERIFIED · RETURNED SCOPE ONLY"
++              : "LAST FILL RECEIPT COVERAGE UNKNOWN"}
++            {Number.isInteger(trades?.fill_sync_evidence?.unverified_fill_count) && trades.fill_sync_evidence.unverified_fill_count > 0
++              ? " · "+trades.fill_sync_evidence.unverified_fill_count+" UNVERIFIED RECEIPTS" : ""}
++            {Number.isInteger(trades?.fill_sync_evidence?.deferred_fill_count) && trades.fill_sync_evidence.deferred_fill_count > 0
++              ? " · "+trades.fill_sync_evidence.deferred_fill_count+" DEFERRED ASSOCIATED FILLS" : ""}
++          </div>
+           <SimpleTable
+             empty={Array.isArray(trades?.trades) ? "No synced option fills yet." : "Option fills unavailable."}
+             head={["SYMBOL", "STATUS", "ENTRY", "CURRENT", "P/L", "RATCHET REVIEW"]}
+--- a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
++++ b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+@@ -354,3 +354,19 @@
+   expect(sectionText("FILL SYNC")).toContain("CONTINUITY UNKNOWN");
+   expect(sectionText("FILL SYNC")).not.toContain("SHADOW FLOOR REGRESSION");
+ });
++
++test("invalid actual fill receipts remain visible even with an empty saved ledger",async()=>{
++  deskData({"trades?sync_live=false":{trades:[],fill_sync_evidence:{status:"UNVERIFIED",unverified_fill_count:2,deferred_fill_count:1}}});
++  await mount();
++  expect(sectionText("FILL SYNC")).toContain("LAST FILL RECEIPT COVERAGE UNKNOWN");
++  expect(sectionText("FILL SYNC")).toContain("2 UNVERIFIED RECEIPTS");
++  expect(sectionText("FILL SYNC")).toContain("1 DEFERRED ASSOCIATED FILLS");
++});
++test("verified returned scope and genuine zero still distinguished from legacy missing receipt",async()=>{
++  deskData({"trades?sync_live=false":{trades:[],fill_sync_evidence:{status:"VERIFIED_RETURNED_SCOPE",unverified_fill_count:0,deferred_fill_count:0}}});
++  await mount();
++  expect(sectionText("FILL SYNC")).toContain("LAST RECORDED FILL RECEIPTS VERIFIED");
++  deskData({"trades?sync_live=false":{trades:[]}});
++  await advance(60000);
++  expect(sectionText("FILL SYNC")).toContain("LAST FILL RECEIPT COVERAGE UNKNOWN");
++});
