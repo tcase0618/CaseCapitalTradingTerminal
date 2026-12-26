@@ -1,0 +1,591 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -437,7 +437,7 @@
+ @api.get("/data_quality/overview")
+ async def data_quality_overview(force_refresh: bool = False):
+     from services import data_quality
+-    return await data_quality.overview(force_refresh=force_refresh)
++    return await data_quality.display_overview(force_refresh=force_refresh)
+ 
+ 
+ @api.post("/data_quality/refresh")
+--- a/backend/services/data_quality.py
++++ b/backend/services/data_quality.py
+@@ -8,6 +8,8 @@
+ 
+ import asyncio
+ import logging
++import math
++from collections import Counter
+ import os
+ from datetime import datetime, timezone
+ from typing import Any
+@@ -914,3 +916,200 @@
+     limit = max(1, min(int(limit or 100), 500))
+     rows = await db.data_quality_events.find({}, {"_id": 0}).sort("created_at", -1).to_list(limit)
+     return {"ok": True, "count": len(rows), "events": rows}
++
++async def display_overview(force_refresh: bool = False) -> dict[str, Any]:
++    """Read retained QC evidence; no probe, refresh, event or trading decision.
++
++    Source receipts are independently timed. They do not represent one
++    synchronized whole-terminal observation or a current execution gate.
++    """
++    now = _now()
++    sources: dict[str, str] = {}
++    checks: list[dict[str, Any]] = []
++    payload = {"ok": True, "display_receipt": {"display_only": True,
++                "source": "RETAINED_QC_SOURCES", "observed_at": now.isoformat(),
++                "force_refresh_ignored": bool(force_refresh), "sources": sources},
++               "generated_at": None, "score": None, "data_score": None,
++               "execution_score": None, "critical_score": None, "summary": None,
++               "trading_gate": {"decision": "UNKNOWN", "blockers": None,
++                                "policy": "Passive retained evidence; no current execution authorization."},
++               "checks": checks, "saved_report": None, "latest_positions": None,
++               "remediation": None}
++    def stamp(value):
++        if not isinstance(value, str) or "T" not in value:
++            return None
++        try:
++            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
++            return dt if dt.tzinfo is not None and dt <= now else None
++        except (ValueError, OverflowError):
++            return None
++    def age(dt):
++        return round((now-dt).total_seconds()/60, 2) if dt is not None else None
++    async def read(key, fetch):
++        try:
++            value = await fetch(get_db())
++            sources[key] = "RETAINED" if isinstance(value, dict) and value else "MISSING" if value is None or value == {} else "UNVERIFIED"
++            return value if isinstance(value, dict) else None
++        except Exception:
++            sources[key] = "UNAVAILABLE"
++            return None
++    def row(key,label,source,dt,limit,detail,*,critical=True,status=None,**extra):
++        elapsed=age(dt)
++        if elapsed is None:
++            shown="UNVERIFIED"
++        elif status in ("DOWN","MISSING","FALLBACK","WARN","UNVERIFIED"):
++            shown=status
++        elif elapsed>limit or status=="STALE":
++            shown="STALE"
++        else:
++            shown="SAVED"
++        return {"key":key,"label":label,"source":source,"status":shown,
++                "score":None,"critical":critical,"blocks_trading":None,
++                "execution_scopes":None,"fetched_at":dt.isoformat() if dt else None,
++                "age_minutes":elapsed,"detail":detail,"warnings":[],
++                "auto_fix":"review_saved_evidence","display_only":True,**extra}
++    def saved_score(v):
++        return (isinstance(v,(int,float)) and not isinstance(v,bool) and
++                0 <= v <= 100 and math.isfinite(v))
++    pos = await read("live_positions",lambda db:db.bot_state.find_one({"_id":"live_position_snapshot_latest"},{"_id":0}))
++    t=stamp((pos or {}).get("snapshot_at"))
++    detail="Retained position scope unavailable"
++    valid_membership=False
++    try:
++        from .public_membership import CONSISTENT, snapshot_status
++        eq=(pos or {}).get("equities")
++        valid_membership=bool(t and isinstance(eq,dict) and eq.get("broker")=="public" and snapshot_status(eq)==(CONSISTENT,CONSISTENT))
++        if t:
++            # Only previous, saved totals; do not infer zero from a failed
++            # scope or certify current account/positions.
++            display = _display_snapshot_totals(pos) if valid_membership else {"snapshot_at":t.isoformat(),"totals":{},"equities":{},"options":{}}
++            display["totals"]=dict(display.get("totals") or {})
++            opt=pos.get("options")
++            totals=pos.get("totals")
++            def count_matches(book, count_key, list_key):
++                return isinstance(book,dict) and type(book.get(count_key)) is int and isinstance(book.get(list_key),list) and book[count_key]==len(book[list_key]) and all(isinstance(v,dict) for v in book[list_key])
++            combined = (valid_membership and pos.get("ok") is True and pos.get("status")=="OBSERVED"
++                        and count_matches(opt,"position_count","positions") and count_matches(opt,"open_order_count","open_orders")
++                        and isinstance(totals,dict) and type(totals.get("positions")) is int and type(totals.get("open_orders")) is int
++                        and totals["positions"]==eq["position_count"]+opt["position_count"]
++                        and totals["open_orders"]==eq["open_order_count"]+opt["open_order_count"])
++            if not combined:
++                display["totals"]={}
++                display["options"]={}
++            # Older snapshot producer sums missing marks as zero. Require
++            # the retained row values and reported totals to reconcile.
++            def amount(v):
++                if isinstance(v,bool) or not isinstance(v,(int,float,str)) or isinstance(v,str) and not v.strip():
++                    return None
++                try:
++                    n=float(v)
++                    return n if math.isfinite(n) else None
++                except (ValueError,TypeError,OverflowError):
++                    return None
++            def reconciled(book,key):
++                if not isinstance(book,dict) or not isinstance(book.get("positions"),list):
++                    return None
++                vals=[amount(p.get(key)) if isinstance(p,dict) else None for p in book["positions"]]
++                reported=amount(book.get(key))
++                if reported is None or any(v is None for v in vals):
++                    return None
++                try:
++                    return reported if abs(math.fsum(vals)-reported)<=.011 else None
++                except (ValueError,OverflowError):
++                    return None
++            for key in ("unrealized_pl","market_value"):
++                eq_amount=reconciled(eq,key) if valid_membership else None
++                opt_amount=reconciled(opt,key) if combined else None
++                if key=="unrealized_pl":
++                    if isinstance(display.get("equities"),dict):display["equities"][key]=eq_amount
++                    if isinstance(display.get("options"),dict) and combined:display["options"][key]=opt_amount
++                if combined:
++                    total_amount=amount(totals.get(key))
++                    if eq_amount is None or opt_amount is None or total_amount is None or abs(eq_amount+opt_amount-total_amount)>.022:
++                        display["totals"].pop(key,None)
++            payload["latest_positions"]=display
++            detail="Retained reported book; scope and prices not independently verified" if combined else "Retained membership/combined scope unverified; totals withheld"
++            valid_membership=combined
++    except Exception:
++        valid_membership=False
++        payload["latest_positions"]=None
++    if pos and not valid_membership: sources["live_positions"]="UNVERIFIED"
++    checks.append(row("live_positions","Retained Position Snapshot","bot_state.live_position_snapshot_latest",t,CRITICAL_MAX_AGE_MINUTES["live_positions"],detail,status=None if valid_membership else "UNVERIFIED"))
++    risk=await read("options_risk",lambda db:db.options_desk_risk_checks.find_one({},{"_id":0},sort=[("checked_at",-1)]))
++    ev=describe_options_risk(risk,now)
++    t=stamp(ev.get("source_observed_at"))
++    verified=ev["state"]=="VERIFIED_RETURNED_SCOPE"
++    if risk and not verified: sources["options_risk"]="UNVERIFIED"
++    checks.append(row("options_risk","Options Risk Marks","options_desk_risk_checks",t,CRITICAL_MAX_AGE_MINUTES["options_risk"],ev["detail"],
++                      status=None if verified else "UNVERIFIED",evidence=ev))
++    scan=await read("latest_scan",lambda db:db.scan_results.find_one({},{"_id":0,"finished_at":1,"results":1},sort=[("finished_at",-1)]))
++    t=stamp((scan or {}).get("finished_at"))
++    results=(scan or {}).get("results")
++    count=len(results) if t and isinstance(results,list) and all(isinstance(x,dict) for x in results) else None
++    if scan and count is None: sources["latest_scan"]="UNVERIFIED"
++    checks.append(row("latest_scan","Retained Scanner Evidence","scan_results",t,CRITICAL_MAX_AGE_MINUTES["latest_scan"],
++                      f"{count} retained scan rows" if count is not None else "Retained scan rows unavailable",status=None if count is not None else "UNVERIFIED"))
++    cache=await read("integrations",lambda db:db.bot_state.find_one({"_id":"data_quality_integrations_cache"},{"_id":0}))
++    ct=stamp((cache or {}).get("generated_at"))
++    raw=(cache or {}).get("rows")
++    if not ct or not isinstance(raw,list) or not raw:
++        if sources["integrations"]=="RETAINED":
++            sources["integrations"]="UNVERIFIED"
++        checks.append(row("integrations","Retained Integration Receipts","bot_state.data_quality_integrations_cache",None,30,"No usable retained provider rows"))
++    else:
++        keys=Counter(x.get("key") for x in raw if isinstance(x,dict) and isinstance(x.get("key"),str))
++        bad=0
++        for x in raw:
++            if (not isinstance(x,dict) or not isinstance(x.get("key"),str) or not x["key"].startswith("integration:")
++                or keys[x["key"]]!=1 or not isinstance(x.get("label"),str) or
++                type(x.get("critical")) is not bool or x.get("status") not in ("LIVE","DOWN","STALE","MISSING","FALLBACK","WARN")):
++                bad+=1
++                continue
++            t=stamp(x.get("fetched_at"))
++            if t is not None and t>ct:
++                t=None
++            reported=x["status"]
++            item=row(x["key"],x["label"],"bot_state.data_quality_integrations_cache",t,30,
++                     x.get("detail") if isinstance(x.get("detail"),str) else "Retained provider evidence",
++                     critical=x["critical"],status=reported,reported_status=reported,
++                     reported_score=x.get("score") if saved_score(x.get("score")) else None,
++                     cache_generated_at=ct.isoformat())
++            item["warnings"]=[w for w in (x.get("warnings") or []) if isinstance(w,str)] if isinstance(x.get("warnings"),list) else []
++            checks.append(item)
++        if bad:
++            sources["integrations"]="PARTIAL"
++            checks.append(row("integrations_invalid","Malformed retained integration rows","bot_state.data_quality_integrations_cache",None,30,f"{bad} malformed/duplicate rows omitted"))
++    event=await read("saved_report",lambda db:db.data_quality_events.find_one({"event_type":"quality_overview"},{"_id":0},sort=[("generated_at",-1)]))
++    if event:
++        t=stamp(event.get("generated_at"))
++        gate=event.get("trading_gate")
++        summary=event.get("summary")
++        if isinstance(gate,dict) and isinstance(summary,dict):
++            blockers=gate.get("blockers")
++            n=summary.get("blockers")
++            decision=gate.get("decision")
++            if (t and event.get("event_type")=="quality_overview" and saved_score(event.get("score")) and saved_score(event.get("critical_score"))
++                and saved_score(gate.get("execution_score")) and type(n) is int and n>=0 and isinstance(blockers,list)
++                and len(blockers)==n and all(isinstance(x,dict) for x in blockers)
++                and decision in ("ALLOW","BLOCK","SCOPED_BLOCK") and (decision=="ALLOW")== (n==0)
++                and type(summary.get("total_checks")) is int and type(summary.get("critical_checks")) is int
++                and 0<=n<=summary["critical_checks"]<=summary["total_checks"]
++                and (decision!="ALLOW" or gate["execution_score"]==100)
++                and (decision!="BLOCK" or gate["execution_score"]==0)
++                and (decision!="SCOPED_BLOCK" or 0<gate["execution_score"]<100)):
++                payload["saved_report"]={"generated_at":t.isoformat(),"decision":decision,"score":event["score"],
++                    "critical_score":event["critical_score"],"execution_score":gate["execution_score"],"blockers":n,
++                    "source":"data_quality_events.quality_overview"}
++        if payload["saved_report"] is None:
++            sources["saved_report"]="UNVERIFIED"
++    repair=await read("remediation",lambda db:db.data_quality_events.find_one({"event_type":"quality_remediation"},{"_id":0},sort=[("created_at",-1)]))
++    if repair:
++        t=stamp(repair.get("created_at") or repair.get("generated_at"))
++        attempts=repair.get("attempts")
++        if t and isinstance(attempts,list) and all(isinstance(x,dict) for x in attempts):
++            # Retained attempts are not a new repair result or current clearance.
++            payload["remediation"]={"last_run_at":t.isoformat(),"attempts_count":len(attempts),
++                "attempts":attempts[:20],"saved_only":True}
++        else:
++            sources["remediation"]="UNVERIFIED"
++    return payload
+--- /dev/null
++++ b/backend/tests/test_quality_passive_display.py
+@@ -0,0 +1,152 @@
++from copy import deepcopy
++from datetime import datetime,timezone,timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++import server
++from services import data_quality as qc, scheduler, options_desk, integration_status
++
++def time(age=1):
++    return (datetime.now(timezone.utc)-timedelta(minutes=age)).isoformat()
++
++def record():
++    stamp=time()
++    return {"event_type":"quality_overview","generated_at":stamp,"score":87,"critical_score":91,
++            "trading_gate":{"decision":"ALLOW","execution_score":100,"blockers":[]},
++            "summary":{"total_checks":4,"critical_checks":3,"blockers":0}}
++
++def setup(monkeypatch,cache=None,positions=None,risk=None,scan=None,event=None):
++    docs={"data_quality_integrations_cache":cache,"live_position_snapshot_latest":positions}
++    db=SimpleNamespace(bot_state=SimpleNamespace(find_one=AsyncMock(side_effect=lambda filt,*a,**k:docs.get(filt["_id"])),update_one=AsyncMock()),
++        scan_results=SimpleNamespace(find_one=AsyncMock(return_value=scan)),
++        options_desk_risk_checks=SimpleNamespace(find_one=AsyncMock(return_value=risk)),
++        data_quality_events=SimpleNamespace(find_one=AsyncMock(side_effect=lambda filt,*a,**k:event if filt["event_type"]=="quality_overview" else None),insert_one=AsyncMock()))
++    monkeypatch.setattr(qc,"get_db",lambda:db)
++    repull=AsyncMock(return_value={})
++    monitor=AsyncMock(return_value={})
++    probe=AsyncMock(return_value=[])
++    monkeypatch.setattr(scheduler,"persist_live_position_snapshot",repull)
++    monkeypatch.setattr(options_desk,"monitor_open_positions",monitor)
++    monkeypatch.setattr(integration_status,"integration_status",probe)
++    return db,repull,monitor,probe
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("force",[False,True])
++async def test_empty_retained_scope_never_runs_live_qc(monkeypatch,force):
++    db,repull,monitor,probe=setup(monkeypatch)
++    r=await server.data_quality_overview(force_refresh=force)
++    assert r["display_receipt"]["display_only"] is True
++    assert r["display_receipt"]["force_refresh_ignored"] is force
++    assert r["trading_gate"]["decision"]=="UNKNOWN"
++    assert r["score"] is None and r["execution_score"] is None
++    assert r["trading_gate"]["blockers"] is None
++    assert r["summary"] is None
++    assert r["display_receipt"]["sources"]["integrations"]=="MISSING"
++    assert all(row["status"]=="UNVERIFIED" for row in r["checks"])
++    for call in (repull,monitor,probe,db.bot_state.update_one,db.data_quality_events.insert_one):
++        call.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_retained_times_and_old_gate_separated(monkeypatch):
++    stamp=time(1); old=time(45)
++    cache={"generated_at":stamp,"rows":[{"key":"integration:alpaca","label":"Alpaca","source":"alpaca","status":"LIVE","fetched_at":old,"critical":True,"blocks_trading":False,"score":100,"warnings":[]},
++    {"key":"integration:edgar","label":"EDGAR","source":"edgar","status":"DOWN","fetched_at":stamp,"critical":False,"blocks_trading":False,"score":0,"warnings":[]}]}
++    risk={"checked_at":stamp,"checks":[],"positions_checked":0,"ok":False}
++    scan={"finished_at":stamp,"results":[]}
++    pos={"snapshot_at":stamp,"equities":{"broker":"public"},"totals":{"positions":0,"open_orders":0}}
++    event=record(); before=deepcopy([cache,risk,scan,pos,event])
++    db,repull,monitor,probe=setup(monkeypatch,cache,pos,risk,scan,event)
++    r=await server.data_quality_overview()
++    by={x["key"]:x for x in r["checks"]}
++    assert by["integration:alpaca"]["status"]=="STALE"
++    assert by["integration:edgar"]["status"]=="DOWN"
++    assert by["options_risk"]["evidence"]["state"]=="UNVERIFIED"
++    assert by["options_risk"]["status"]=="UNVERIFIED"
++    assert by["latest_scan"]["detail"]=="0 retained scan rows"
++    assert r["latest_positions"]["totals"]=={}
++    assert r["saved_report"]["generated_at"]==event["generated_at"]
++    assert r["saved_report"]["decision"]=="ALLOW" and r["score"] is None
++    assert r["trading_gate"]["decision"]=="UNKNOWN"
++    assert [cache,risk,scan,pos,event]==before
++    for call in (repull,monitor,probe,db.bot_state.update_one,db.data_quality_events.insert_one): call.assert_not_awaited()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad",["future","naive","malformed","conflict"])
++async def test_invalid_source_time_or_saved_score_cannot_be_green(monkeypatch,bad):
++    stamp=time()
++    cache={"generated_at":stamp,"rows":[{"key":"integration:alpaca","label":"Alpaca","status":"LIVE","fetched_at":stamp,"critical":True,"blocks_trading":False,"score":100,"warnings":[]}]}
++    event=record()
++    if bad=="future":cache["rows"][0]["fetched_at"]=time(-5)
++    elif bad=="naive":cache["rows"][0]["fetched_at"]="2026-12-26T14:00:00"
++    elif bad=="malformed":cache["rows"].append(dict(cache["rows"][0]))
++    elif bad=="conflict":event["summary"]["blockers"]=1
++    db,*_=setup(monkeypatch,cache=cache,event=event)
++    r=await server.data_quality_overview()
++    if bad=="conflict":assert r["saved_report"] is None
++    else:assert not any(x["key"]=="integration:alpaca" and x["status"]=="SAVED" for x in r["checks"])
++    assert r["trading_gate"]["decision"]=="UNKNOWN"
++
++@pytest.mark.asyncio
++async def test_independent_source_error_retains_other_rows(monkeypatch):
++    db,*_=setup(monkeypatch,scan={"finished_at":time(),"results":[{"ticker":"AAA"}]},event=record())
++    db.options_desk_risk_checks.find_one.side_effect=RuntimeError("offline")
++    r=await server.data_quality_overview()
++    assert r["display_receipt"]["sources"]["options_risk"]=="UNAVAILABLE"
++    assert next(x for x in r["checks"] if x["key"]=="latest_scan")["detail"]=="1 retained scan rows"
++    assert r["saved_report"]["decision"]=="ALLOW"
++
++@pytest.mark.asyncio
++async def test_manual_post_still_invokes_incumbent_refresh(monkeypatch):
++    original=AsyncMock(return_value={"ok":True,"checks":[]})
++    monkeypatch.setattr(qc,"overview",original)
++    assert await server.data_quality_refresh()=={"ok":True,"checks":[]}
++    original.assert_awaited_once_with(force_refresh=True)
++
++@pytest.mark.asyncio
++async def test_verified_empty_option_scope_retains_zero_without_current_gate(monkeypatch):
++    stamp=time()
++    risk={"checked_at":stamp,"ok":True,"positions_checked":0,"checks":[],"errors":[],
++          "position_coverage":"VERIFIED_RETURNED_SCOPE","position_route":{"ok":True,"options_key_id":"fixture","base_url":"https://fixture.invalid","paper_only":True},
++          "position_fetch_receipt":{"observed_at":stamp,"status":"VERIFIED","http_status":200,"returned_rows":0}}
++    setup(monkeypatch,risk=risk)
++    r=await server.data_quality_overview()
++    option=next(x for x in r["checks"] if x["key"]=="options_risk")
++    assert option["status"]=="SAVED"
++    assert option["evidence"]["verified_checks"]==0
++    assert r["trading_gate"]["decision"]=="UNKNOWN"
++
++@pytest.mark.asyncio
++async def test_combined_totals_require_reported_snapshot_membership_and_counts(monkeypatch):
++    stamp=time()
++    eq={"broker":"public","status":"OBSERVED","position_count":0,"open_order_count":0,"positions":[],"open_orders":[],
++        "membership_evidence":{"positions_status":"CONSISTENT_RECEIVED_LIST","orders_status":"CONSISTENT_RECEIVED_LIST",
++            "raw_position_count":0,"normalized_position_count":0,"raw_order_count":0,"normalized_open_order_count":0,
++            "terminal_order_count":0,"scope":"RECEIVED_LISTS_ONLY"}}
++    pos={"snapshot_at":stamp,"status":"OBSERVED","ok":True,"equities":eq,
++         "options":{"position_count":0,"open_order_count":0,"positions":[],"open_orders":[]},"totals":{"positions":0,"open_orders":0,"unrealized_pl":0}}
++    setup(monkeypatch,positions=pos)
++    r=await server.data_quality_overview()
++    assert r["latest_positions"]["totals"]["positions"]==0
++    pos["options"]["position_count"]=1
++    r=await server.data_quality_overview()
++    assert r["latest_positions"]["totals"]=={}
++    assert r["display_receipt"]["sources"]["live_positions"]=="UNVERIFIED"
++
++@pytest.mark.asyncio
++async def test_saved_missing_position_mark_does_not_become_zero_pnl(monkeypatch):
++    stamp=time()
++    eq={"broker":"public","status":"OBSERVED","position_count":0,"open_order_count":0,"positions":[],"open_orders":[],"unrealized_pl":0,
++        "membership_evidence":{"positions_status":"CONSISTENT_RECEIVED_LIST","orders_status":"CONSISTENT_RECEIVED_LIST",
++            "raw_position_count":0,"normalized_position_count":0,"raw_order_count":0,"normalized_open_order_count":0,
++            "terminal_order_count":0,"scope":"RECEIVED_LISTS_ONLY"}}
++    pos={"snapshot_at":stamp,"status":"OBSERVED","ok":True,"equities":eq,
++         "options":{"position_count":1,"open_order_count":0,"positions":[{"symbol":"TEST","unrealized_pl":None}],"open_orders":[],"unrealized_pl":0},"totals":{"positions":1,"open_orders":0,"unrealized_pl":0}}
++    setup(monkeypatch,positions=pos)
++    r=await server.data_quality_overview()
++    assert r["latest_positions"]["totals"]["positions"]==1
++    assert "unrealized_pl" not in r["latest_positions"]["totals"]
++    assert r["latest_positions"]["equities"]["unrealized_pl"]==0
++    assert r["latest_positions"]["options"]["unrealized_pl"] is None
++    pos["options"]["positions"][0]["unrealized_pl"]=0
++    r=await server.data_quality_overview()
++    assert r["latest_positions"]["totals"]["unrealized_pl"]==0
+--- a/frontend/src/components/QualityPage.jsx
++++ b/frontend/src/components/QualityPage.jsx
+@@ -68,8 +68,7 @@
+     pending.current = controller;
+     setLoading(true);
+     try {
+-      // This GET can repull execution evidence and record QC events. Keep its
+-      // original cadence; do not place it in the shared display cache.
++      // Passive QC receipt; explicit controls below are the only refresh actions here.
+       const response = await axios.get(`${API}/data_quality/overview`, { timeout: 14000, signal: controller.signal });
+       if (mounted.current && !controller.signal.aborted) {
+         if (!recordQualityReport(response.data)) throw new Error("Unrecognized QC report");
+@@ -181,6 +180,8 @@
+   };
+ 
+   const checks = useMemo(() => records(data?.checks), [data]);
++  const passive = data?.display_receipt?.display_only === true;
++  const savedReport = passive ? data.saved_report : null;
+   const critical = checks.filter(c => c.critical);
+   // API returns full blocker objects, not just string labels.
+   const validBlocker = item => typeof item === "string" || (isRecord(item) &&
+@@ -193,11 +194,11 @@
+   const warnings = checks.filter(c => c.status === "WARN" || texts(c.warnings).length || optionsRiskUnverified(c));
+   const currentCritical = critical.filter(c=>["LIVE","PASS"].includes(riskEvidenceStatus(c))).length;
+   const gateKnown = typeof data?.trading_gate?.decision === "string";
+-  const gateOk = !evidenceUnknown && !readFailed && gateKnown && data.trading_gate.decision === "ALLOW" && blockersKnown && blockers.length === 0;
++  const gateOk = !passive && !evidenceUnknown && !readFailed && gateKnown && data.trading_gate.decision === "ALLOW" && blockersKnown && blockers.length === 0;
+   const remediation = data?.remediation || {};
+   const attempts = records(remediation.attempts);
+   const malformed = [
+-    ["checks", data, data?.checks], ["blockers", data, data?.trading_gate?.blockers, validBlocker],
++    ["checks", data, data?.checks], ["blockers", passive ? null : data, data?.trading_gate?.blockers, validBlocker],
+     ["remediation attempts", data?.remediation, remediation.attempts],
+     ["scheduler rows", scheduler, scheduler?.rows], ["scheduler jobs", scheduler, scheduler?.jobs],
+     ["events", eventDisplay.data, eventDisplay.data?.events],
+@@ -250,14 +251,15 @@
+         />
+       ) : (
+       <div style={{ display: "grid", gap: 18 }}>
++        {passive && <div role="status" style={{color:"#fbbf24"}}>PASSIVE QC · retained source evidence only; no current execution authorization. {savedReport ? `Last saved QC: ${savedReport.decision} · ${savedReport.execution_score} execution / ${savedReport.score} data · ${savedReport.generated_at}` : "Saved QC report unavailable."} {Object.entries(data.display_receipt.sources || {}).map(([key,value])=>key+": "+value).join(" · ")}</div>}
+         {evidenceUnknown && <div role="status" style={{color:"#fbbf24"}}>Options risk coverage unverified. Gate and scores are reported policy results, not verified protection.</div>}
+         <DataConfidenceStrip
+           items={[
+             { label: "Trading Gate", value: readFailed ? "UNVERIFIED" : data?.trading_gate?.decision || "CHECKING" },
+-            { label: "Execution Score", value: data?.execution_score == null ? "--" : readFailed ? `LAST ${data.execution_score}` : `${data.execution_score}`, color: readFailed ? muted : evidenceUnknown ? "#fbbf24" : data?.execution_score >= 100 ? "#4ade80" : data?.execution_score >= 65 ? "#fbbf24" : "#f87171" },
+-            { label: "Critical Checks", value: Array.isArray(data?.checks) ? `${currentCritical}/${critical.length}` : "--", color: readFailed || !Array.isArray(data?.checks) ? muted : critical.some(c=>c.blocks_trading)?"#f87171":evidenceUnknown?"#fbbf24":"#4ade80" },
+-            { label: "Fallbacks", value: Array.isArray(data?.checks) ? fallback.length : "--", color: fallback.length ? "#fbbf24" : muted, detail: "display-only tolerated" },
+-            { label: "Warnings", value: Array.isArray(data?.checks) ? warnings.length : "--", color: warnings.length ? "#fbbf24" : muted },
++            { label: "Execution Score", value: data?.execution_score == null ? "--" : readFailed ? `LAST ${data.execution_score}` : `${data.execution_score}`, color: passive || readFailed ? muted : evidenceUnknown ? "#fbbf24" : data?.execution_score >= 100 ? "#4ade80" : data?.execution_score >= 65 ? "#fbbf24" : "#f87171" },
++            { label: "Critical Checks", value: !passive && Array.isArray(data?.checks) ? `${currentCritical}/${critical.length}` : "--", color: passive || readFailed || !Array.isArray(data?.checks) ? muted : critical.some(c=>c.blocks_trading)?"#f87171":evidenceUnknown?"#fbbf24":"#4ade80" },
++            { label: "Fallbacks", value: !passive && Array.isArray(data?.checks) ? fallback.length : "--", color: fallback.length ? "#fbbf24" : muted, detail: "display-only tolerated" },
++            { label: "Warnings", value: !passive && Array.isArray(data?.checks) ? warnings.length : "--", color: warnings.length ? "#fbbf24" : muted },
+             { label: "Auto Remediation", value: remediation.pending_count == null ? "UNAVAILABLE" : remediation.pending_count ? "PENDING" : "CLEAR", detail: shortStamp(remediation.last_run_at) },
+           ]}
+         />
+@@ -267,7 +269,7 @@
+             <div style={eyebrow}>QC CONTROL ROOM</div>
+             <h1 style={h1}>Data quality before execution.</h1>
+             <p style={sub}>
+-              Fresh cached authority first. Critical stale data gets repulled directly. Display-only fallbacks never slow the order path.
++              {passive ? "Display reads retained source receipts only. Use Instant Repull or Auto Fix Degraded for an explicit refresh." : "Fresh cached authority first. Critical stale data gets repulled directly. Display-only fallbacks never slow the order path."}
+             </p>
+           </div>
+           <div style={{ ...gateCard, borderColor: gateOk ? "rgba(94,234,212,0.55)" : "rgba(239,68,68,0.65)" }}>
+@@ -285,15 +287,15 @@
+         </section>
+ 
+         <section style={metricsGrid}>
+-          <Metric label="EXECUTION SCORE" value={loading ? "--" : `${data?.execution_score ?? "--"}`} sub={readFailed ? "LAST REPORTED" : evidenceUnknown ? "REPORTED · COVERAGE UNKNOWN" : data?.trading_gate?.decision || "GATE"} color={readFailed ? muted : evidenceUnknown ? "#fbbf24" : (data?.execution_score || 0) >= 100 ? "#4ade80" : "#fbbf24"} />
+-          <Metric label="DATA QUALITY" value={loading ? "--" : `${data?.data_score ?? data?.score ?? "--"}`} sub={evidenceUnknown?"REPORTED · COVERAGE UNKNOWN":"ALL SOURCES"} color={accent} />
+-          <Metric label="CRITICAL SCORE" value={loading ? "--" : `${data?.critical_score ?? "--"}`} sub={evidenceUnknown?"REPORTED · COVERAGE UNKNOWN":`${critical.length} CRITICAL`} color={evidenceUnknown?"#fbbf24":accent2} />
++          <Metric label="EXECUTION SCORE" value={loading ? "--" : `${data?.execution_score ?? "--"}`} sub={passive ? "CURRENT UNKNOWN" : readFailed ? "LAST REPORTED" : evidenceUnknown ? "REPORTED · COVERAGE UNKNOWN" : data?.trading_gate?.decision || "GATE"} color={passive || readFailed ? muted : evidenceUnknown ? "#fbbf24" : (data?.execution_score || 0) >= 100 ? "#4ade80" : "#fbbf24"} />
++          <Metric label="DATA QUALITY" value={loading ? "--" : `${data?.data_score ?? data?.score ?? "--"}`} sub={passive?"CURRENT UNKNOWN":evidenceUnknown?"REPORTED · COVERAGE UNKNOWN":"ALL SOURCES"} color={accent} />
++          <Metric label="CRITICAL SCORE" value={loading ? "--" : `${data?.critical_score ?? "--"}`} sub={passive?"CURRENT UNKNOWN":evidenceUnknown?"REPORTED · COVERAGE UNKNOWN":`${critical.length} CRITICAL`} color={evidenceUnknown?"#fbbf24":accent2} />
+           <Metric label="BLOCKERS" value={blockersKnown ? blockers.length : "--"} sub="TRADING IMPACT" color={blockers.length ? "#ef4444" : muted} />
+-          <Metric label="WARNINGS" value={Array.isArray(data?.checks) ? warnings.length : "--"} sub="REVIEW" color={warnings.length ? "#fbbf24" : muted} />
+-          <Metric label="FALLBACKS" value={Array.isArray(data?.checks) ? fallback.length : "--"} sub="DISPLAY-ONLY RISK" color={fallback.length ? "#f59e0b" : muted} />
++          <Metric label="WARNINGS" value={!passive && Array.isArray(data?.checks) ? warnings.length : "--"} sub="REVIEW" color={warnings.length ? "#fbbf24" : muted} />
++          <Metric label="FALLBACKS" value={!passive && Array.isArray(data?.checks) ? fallback.length : "--"} sub="DISPLAY-ONLY RISK" color={fallback.length ? "#f59e0b" : muted} />
+         </section>
+ 
+-        <Card title="AUTO REMEDIATION">
++        <Card title={passive ? "SAVED REMEDIATION HISTORY" : "AUTO REMEDIATION"}>
+           <div style={remediationHeader}>
+             <div>
+               <div style={metricLabel}>LAST RUN</div>
+@@ -318,11 +320,11 @@
+                 <span style={{ ...badge, color: outcomeTone(a.outcome), borderColor: `${outcomeTone(a.outcome)}66`, background: `${outcomeTone(a.outcome)}12` }}>{String(text(a.outcome)).toUpperCase()}</span>
+                 <div style={{ ...qDetail, fontSize: 11 }}>{a.detail || "-"}</div>
+                 <div style={{ color: a.blocks_trading_after ? "#ef4444" : a.key==="options_risk" && a.after_evidence?.state!=="VERIFIED_RETURNED_SCOPE"?"#fbbf24":"#4ade80", fontSize: 11, fontWeight: 900 }}>
+-                  {a.blocks_trading_after ? "BLOCKS" : a.trading_impact || "NO BLOCK"}
++                  {passive ? "SAVED ATTEMPT" : a.blocks_trading_after ? "BLOCKS" : a.trading_impact || "NO BLOCK"}
+                 </div>
+               </div>
+             ))}
+-            {!attempts.length && <InstitutionalEmpty title="No remediation history yet." detail="Use Auto Fix Degraded to probe warnings, stale sources, and fallbacks." />}
++            {!attempts.length && <InstitutionalEmpty title={passive ? "Retained remediation history unavailable." : "No remediation history yet."} detail="Use Auto Fix Degraded to probe warnings, stale sources, and fallbacks." />}
+           </div>
+         </Card>
+ 
+@@ -333,11 +335,11 @@
+               {!critical.length && <Empty text="No critical checks returned." />}
+             </div>
+           </Card>
+-          <Card title="LIVE POSITION AUTHORITY">
++          <Card title={passive ? "RETAINED REPORTED POSITION SNAPSHOT" : "LIVE POSITION AUTHORITY"}>
+             <div style={positionGrid}>
+               <PositionTile label="TOTAL POS" value={data?.latest_positions?.totals?.positions ?? "-"} />
+               <PositionTile label="OPEN ORDERS" value={data?.latest_positions?.totals?.open_orders ?? "-"} />
+-              <PositionTile label="TOTAL U/P&L" value={money(data?.latest_positions?.totals?.unrealized_pl)} color={(data?.latest_positions?.totals?.unrealized_pl || 0) >= 0 ? "#4ade80" : "#ef4444"} />
++              <PositionTile label="TOTAL U/P&L" value={money(data?.latest_positions?.totals?.unrealized_pl)} color={passive || numeric(data?.latest_positions?.totals?.unrealized_pl)==null ? muted : data.latest_positions.totals.unrealized_pl >= 0 ? "#4ade80" : "#ef4444"} />
+               <PositionTile label="EQUITY U/P&L" value={money(data?.latest_positions?.equities?.unrealized_pl)} />
+               <PositionTile label="OPTIONS U/P&L" value={money(data?.latest_positions?.options?.unrealized_pl)} />
+               <PositionTile label="SNAPSHOT" value={shortTime(data?.latest_positions?.snapshot_at)} />
+@@ -358,9 +360,9 @@
+                   <tr key={row.key} style={{ borderTop: hairline }}>
+                     <Td strong>{row.label}</Td>
+                     <Td><Badge status={riskEvidenceStatus(row)} /></Td>
+-                    <Td color={optionsRiskUnverified(row)?muted:tone(row.status)}>{optionsRiskUnverified(row)?`${row.score} (reported)`:row.score}</Td>
++                    <Td color={row.display_only||optionsRiskUnverified(row)?muted:tone(row.status)}>{row.display_only ? text(row.reported_score) : optionsRiskUnverified(row)?`${row.score} (reported)`:row.score}</Td>
+                     <Td>{fmtAge(row.age_minutes)}</Td>
+-                    <Td color={row.blocks_trading ? "#ef4444" : optionsRiskUnverified(row)?"#fbbf24":"#4ade80"}>{row.blocks_trading ? "BLOCK" : optionsRiskUnverified(row)?"UNVERIFIED":row.critical ? "CLEAR" : "DISPLAY"}</Td>
++                    <Td color={row.display_only ? muted : row.blocks_trading ? "#ef4444" : optionsRiskUnverified(row)?"#fbbf24":"#4ade80"}>{row.display_only ? "SAVED ONLY" : row.blocks_trading ? "BLOCK" : optionsRiskUnverified(row)?"UNVERIFIED":row.critical ? "CLEAR" : "DISPLAY"}</Td>
+                     <Td color={optionsRiskUnverified(row)?"#fbbf24":row.auto_fix === "none_needed" ? "#4ade80" : accent}>{optionsRiskUnverified(row)?"CHECK COVERAGE":String(text(row.auto_fix)).replaceAll("_", " ").toUpperCase()}</Td>
+                     <Td muted>{[riskEvidenceDetail(row)||text(row.detail), ...texts(row.warnings)].filter(Boolean).join(" / ") || "-"}</Td>
+                   </tr>
+@@ -446,12 +448,12 @@
+     <div style={qrow}>
+       <div>
+         <div style={qTitle}>{text(row.label)}</div>
+-        <div style={qDetail}>{text(row.source)} / attempt age {fmtAge(row.age_minutes)}{riskEvidenceDetail(row)&&` / ${riskEvidenceDetail(row)}`}</div>
++        <div style={qDetail}>{text(row.source)} / {row.display_only ? "saved source age" : "attempt age"} {fmtAge(row.age_minutes)}{riskEvidenceDetail(row)&&` / ${riskEvidenceDetail(row)}`}</div>
+       </div>
+       <Badge status={riskEvidenceStatus(row)} />
+-      <div style={{ ...qScore, color: optionsRiskUnverified(row)?muted:tone(row.status) }}>{optionsRiskUnverified(row)?`${row.score} (reported)`:text(row.score)}</div>
+-      <div style={{ color: row.blocks_trading ? "#ef4444" : optionsRiskUnverified(row)?"#fbbf24":"#4ade80", fontSize: 11, fontWeight: 800 }}>
+-        {row.blocks_trading ? "BLOCK" : optionsRiskUnverified(row)?"UNVERIFIED":"CLEAR"}
++      <div style={{ ...qScore, color: row.display_only||optionsRiskUnverified(row)?muted:tone(row.status) }}>{row.display_only ? text(row.reported_score) : optionsRiskUnverified(row)?`${row.score} (reported)`:text(row.score)}</div>
++      <div style={{ color: row.display_only ? muted : row.blocks_trading ? "#ef4444" : optionsRiskUnverified(row)?"#fbbf24":"#4ade80", fontSize: 11, fontWeight: 800 }}>
++        {row.display_only ? "SAVED ONLY" : row.blocks_trading ? "BLOCK" : optionsRiskUnverified(row)?"UNVERIFIED":"CLEAR"}
+       </div>
+     </div>
+   );
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -435,6 +435,7 @@
+       {loadWarning && <div style={{ marginBottom: 12, padding: "10px 14px", border: "1px solid #f87171", color: "#f87171", background: "rgba(248,113,113,0.08)", fontSize: 11, letterSpacing: "0.08em" }}>{loadWarning}</div>}
+       <DisplayReadStatus sources={displayReads} states={readStates} />
+       {Array.isArray(qualityOverview?.checks) && qualityOverview.checks.some(optionsRiskUnverified) && <div role="status" style={{color:"#fbbf24",marginBottom:12}}>Options risk coverage unverified. Reported execution score is not verified protection.</div>}
++      {qualityOverview?.display_receipt?.display_only === true && <div role="status" style={{color:"#fbbf24",marginBottom:12}}>QC RETAINED EVIDENCE · current quality/gate unverified. {qualityOverview.saved_report ? `Last saved QC: ${qualityOverview.saved_report.decision} · ${qualityOverview.saved_report.generated_at}` : "Saved QC report unavailable."}</div>}
+       {qualityOverview?.ok === false && <div style={{ marginBottom: 12, padding: "10px 14px", border: "1px solid #fbbf24", color: "#fbbf24", background: "rgba(251,191,36,0.08)", fontSize: 11, letterSpacing: "0.08em" }}>
+         DATA READINESS: {qualityOverview?.trading_gate?.decision || "CHECK"} {qualityOverview?.trading_gate?.reason ? `| ${qualityOverview.trading_gate.reason}` : "| inspect QUALITY for source-level detail"}
+       </div>}
+@@ -445,8 +446,8 @@
+           { label: "Portfolio Manager", value: pmState.value, color: pmState.color },
+           { label: "Trade Floor", value: tradeFloorState.value, color: tradeFloorState.color },
+           { label: "Execution Gate", value: gateDecision, color: gateColor },
+-          { label: "Execution Score", value: qualityOverview?.execution_score == null ? "--" : qualityOverview.execution_score, color: Array.isArray(qualityOverview?.checks) && qualityOverview.checks.some(optionsRiskUnverified) ? "#fbbf24" : Number(qualityOverview?.execution_score || 0) >= 100 ? "#4ade80" : "#fbbf24" },
+-          { label: "Data Quality", value: qualityOverview?.data_score ?? qualityOverview?.score ?? "CHECKING" },
++          { label: "Execution Score", value: qualityOverview?.execution_score == null ? "--" : qualityOverview.execution_score, color: qualityOverview?.display_receipt?.display_only === true || Array.isArray(qualityOverview?.checks) && qualityOverview.checks.some(optionsRiskUnverified) ? "#fbbf24" : Number(qualityOverview?.execution_score || 0) >= 100 ? "#4ade80" : "#fbbf24" },
++          { label: "Data Quality", value: qualityOverview?.display_receipt?.display_only === true ? "UNKNOWN" : qualityOverview?.data_score ?? qualityOverview?.score ?? "CHECKING" },
+           { label: "Last Complete Sync (ET)", value: lastUpdated ? fmtTime(lastUpdated) : "--", color: loadWarning ? "#fbbf24" : accent2 },
+         ]}
+       />
+@@ -745,7 +746,8 @@
+ 
+ function QualityMatrix({ integrations, qualityOverview, priceSource }) {
+   const rows = integrations || [];
+-  const score = qualityOverview?.score ?? qualityOverview?.overall_quality_score ?? "--";
++  const passive=qualityOverview?.display_receipt?.display_only === true;
++  const score = passive ? qualityOverview?.saved_report?.score ?? "--" : qualityOverview?.score ?? qualityOverview?.overall_quality_score ?? "--";
+   return (
+     <div className="command-quality-matrix">
+       <DataTableShell minWidth={760}>
+@@ -766,7 +768,7 @@
+         })}
+       </DataTableShell>
+       {!rows.length && <Empty text="No quality integrations loaded." />}
+-      <div style={qualityScore}>{Array.isArray(qualityOverview?.checks) && qualityOverview.checks.some(optionsRiskUnverified) ? "REPORTED QUALITY SCORE · COVERAGE UNKNOWN" : "OVERALL QUALITY SCORE"} <span>{score} / 100</span></div>
++      <div style={qualityScore}>{passive ? "LAST SAVED QUALITY SCORE · NOT CURRENT" : Array.isArray(qualityOverview?.checks) && qualityOverview.checks.some(optionsRiskUnverified) ? "REPORTED QUALITY SCORE · COVERAGE UNKNOWN" : "OVERALL QUALITY SCORE"} <span>{score} / 100</span></div>
+       <div style={{ ...rejectionTitle, marginTop: 9, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+         PRICE SOURCE:
+         <SourceBadge source={priceSource?.provider || priceSource?.source || "--"} status={priceSource?.provider || priceSource?.source ? "CONFIGURED" : "UNKNOWN"} />
+--- a/frontend/src/components/FrontendEvidenceReceipts.test.jsx
++++ b/frontend/src/components/FrontendEvidenceReceipts.test.jsx
+@@ -157,3 +157,27 @@
+   expect(container.textContent).toContain("Options risk coverage unverified");
+   expect(container.textContent).toContain("no scoped receipt");
+ });
++
++test("passive QC shows previous ALLOW as saved, never a current score or clear source",async()=>{
++  fixtures["/data_quality/overview"]={display_receipt:{display_only:true,sources:{integrations:"MISSING",options_risk:"RETAINED"}},checks:[{...failedRiskRow,display_only:true,status:"UNVERIFIED",score:null,blocks_trading:null}],score:null,execution_score:null,trading_gate:{decision:"UNKNOWN",blockers:null},saved_report:{decision:"ALLOW",score:98,execution_score:100,generated_at:"2026-12-25T14:00:00Z"},remediation:null};
++  await render(QualityPage);
++  expect(container.querySelector('[data-testid="qc-gate-decision"]').textContent).toBe("UNKNOWN");
++  expect(container.textContent).toContain("Last saved QC: ALLOW");
++  expect(container.textContent).toContain("no current execution authorization");
++  expect(container.textContent).toContain("integrations: MISSING");
++  const row=[...container.querySelectorAll("tr")].find(r=>r.textContent.includes("Options Risk Marks"));
++  expect(row.textContent).toContain("SAVED ONLY");
++  expect(row.textContent).not.toContain("CLEAR");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++test("passive QC missing history does not manufacture a clear or empty receipt, explicit repull still works",async()=>{
++  fixtures["/data_quality/overview"]={display_receipt:{display_only:true,sources:{live_positions:"MISSING"}},checks:[],trading_gate:{decision:"UNKNOWN",blockers:null},score:null};
++  await render(QualityPage);
++  expect(container.textContent).toContain("Saved QC report unavailable");
++  expect(container.textContent).toContain("Retained remediation history unavailable");
++  expect(container.querySelector('[data-testid="qc-gate-decision"]').textContent).toBe("UNKNOWN");
++  axios.post.mockResolvedValueOnce({data:qc("SCOPED_BLOCK")});
++  await click("INSTANT REPULL");
++  expect(container.querySelector('[data-testid="qc-gate-decision"]').textContent).toBe("SCOPED_BLOCK");
++  expect(axios.post.mock.calls[0][0]).toBe("/api/data_quality/refresh");
++});
