@@ -1,0 +1,328 @@
+--- /dev/null
++++ b/frontend/src/components/ScannerEntryEvidence.js
+@@ -0,0 +1,47 @@
++// Saved scanner rows are research, not broker orders or current PM authorization.
++// A quote is never an entry plan. Do not assemble a band from different receipts.
++const record = value => value != null && typeof value === "object" && !Array.isArray(value);
++const symbol = value => typeof value === "string" ? value.trim().toUpperCase() : "";
++export function reportedNumber(value) {
++  if (typeof value !== "number" && (typeof value !== "string" || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim()))) return null;
++  const n = Number(value);
++  return Number.isFinite(n) ? n : null;
++}
++export function reportedPrice(value) {
++  const n = reportedNumber(value);
++  return n != null && n > 0 ? n : null;
++}
++const hasBand = o => record(o) && (o.entry_low != null || o.entry_high != null);
++const band = o => {
++  const low=reportedPrice(o.entry_low), high=reportedPrice(o.entry_high);
++  return low != null && high != null && low <= high ? [low, high] : null;
++};
++const unknown = status => ({status, low:null, high:null});
++export function scannerBand(row) {
++  if (!record(row) || row.ok === false || row.error || row.degraded) return unknown("UNKNOWN");
++  const nested=row.entry_plan, context=[row.ticker,row.symbol,row.underlying].filter(v=>v!=null).map(symbol);
++  if (context.some(v=>!v || v!==context[0])) return unknown("CONFLICT");
++  if (nested != null && !record(nested)) return unknown("UNKNOWN");
++  if (record(nested) && [nested.ticker,nested.symbol,nested.underlying].filter(v=>v!=null).some(v=>!context[0] || symbol(v)!==context[0])) return unknown("CONFLICT");
++  const top=hasBand(row), inner=hasBand(nested);
++  const a=top ? band(row) : null, b=inner ? band(nested) : null;
++  if ((top && !a) || (inner && !b)) return unknown("UNKNOWN");
++  if (a && b && (a[0]!==b[0] || a[1]!==b[1])) return unknown("CONFLICT");
++  const pair=a || b;
++  return pair ? {status:"REPORTED",low:pair[0],high:pair[1]} : unknown("UNKNOWN");
++}
++export const bandText = receipt => receipt.status === "REPORTED" ? `$${receipt.low} – $${receipt.high}` : receipt.status;
++
++export function scannerScore(row) {
++  const fields=[["pm_score","REPORTED PM SCORE"],["case_score","CASE SCORE"],["score","SOURCE SCORE"],["signal_score","SIGNAL SCORE"],["binary_event_score","EVENT SCORE"],["candidate_quality_score","QUALITY SCORE"]];
++  for (const [key,label] of fields) {
++    if (row[key] == null) continue;
++    const value=reportedNumber(row[key]);
++    return {label,value:value!=null && value>=0 && value<=(key==="signal_score"?10:100)?value:null};
++  }
++  return {label:"SOURCE SCORE",value:null};
++}
++export function scannerTargetLabel(row) {
++  if (row.target_is_proxy === true || row.target_source === "thesis_lane_proxy_pending_validation") return "PROXY TARGET";
++  return "RESEARCH TARGET";
++}
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -1,3 +1,4 @@
++import { scannerBand, bandText, reportedPrice, reportedNumber, scannerScore, scannerTargetLabel } from "./ScannerEntryEvidence";
+ import { useEffect, useMemo, useState } from "react";
+ import { Link } from "react-router-dom";
+ import axios from "axios";
+@@ -457,7 +458,7 @@
+                       textDecoration: "none", fontFamily: "Courier New",
+                     }}>${r.ticker}</Link>
+                     {r.fy_multiplier_applied && <span style={{ fontSize: 9, color: accent, marginLeft: 10 }}>FY×1.5</span>}
+-                    <span style={{ fontSize: 13, color: dim, marginLeft: 10 }}>{r.sector || ""}</span>
++                    <span style={{ fontSize: 13, color: dim, marginLeft: 10 }}>{r.sector || ""}</span><span style={{ fontSize: 10, color: muted, marginLeft: 8 }}>RESEARCH ONLY</span>
+                     <span style={{ fontSize: 13, color: labelLight, marginLeft: 10, fontFamily: "Courier New" }}>{fmtPrice(r.price)}</span>
+                     {r.options?.crush_risk === "SEVERE" || r.options?.crush_risk === "HIGH" ? (
+                       <span style={{
+@@ -485,7 +486,7 @@
+                     display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden",
+                   }}>{r.thesis}</div>
+                   <div style={{ display: "flex", gap: 18, flexWrap: "wrap", fontSize: 10, color: dim, letterSpacing: "0.08em" }}>
+-                    <span>ENTRY <span style={{ color: labelLight }}>{fmtPrice(r.entry_low)}–{fmtPrice(r.entry_high)}</span></span>
++                    <span>SCANNER ENTRY BAND <span style={{ color: labelLight }}>{bandText(scannerBand(r))}</span></span>
+                     {tt.target_date && <span>HOLD <span style={{ color: labelLight }}>{tt.hold_period_low}–{tt.hold_period_high}d</span></span>}
+                     {sq.score != null && <span>SQUEEZE <span style={{ color: labelLight }}>{sq.score}/100</span></span>}
+                     {r.learning_score != null && <span>CASE SCORE <span style={{ color: accent, fontWeight: 700 }}>{r.learning_score}</span></span>}
+@@ -546,14 +547,15 @@
+ 
+                 {/* Target */}
+                 <div style={{ padding: "14px 16px 14px 8px", display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
++                  <div style={{ fontSize: 10, color: muted }}>{scannerTargetLabel(r)}</div>
+                   <div style={{ fontSize: 24, fontWeight: 700, color: targetColor, fontFamily: "Courier New", letterSpacing: "0.02em" }}>
+-                    {fmtPrice(tg.target_blended)}
++                    {fmtPrice(reportedPrice(tg.target_blended))}
+                   </div>
+                   <div style={{ fontSize: 12, color: targetColor, opacity: 0.6, fontWeight: 700 }}>{fmtPct(tg.upside_blended)}</div>
+                   {tt.target_date && (
+                     <div style={{ fontSize: 10, color: accent, letterSpacing: "0.06em" }}>TARGET — {tt.target_date}</div>
+                   )}
+-                  <div style={{ fontSize: 10, color: dim, letterSpacing: "0.06em" }}>ENTRY {fmtPrice(r.entry_low)} — {fmtPrice(r.entry_high)}</div>
++                  <div style={{ fontSize: 10, color: dim, letterSpacing: "0.06em" }}>SCANNER ENTRY BAND {bandText(scannerBand(r))}</div>
+                   <div style={{ fontSize: 10, color: "rgba(248,113,113,0.6)", letterSpacing: "0.06em" }}>STOP {fmtPrice(r.stop_loss)}</div>
+                   <div style={{
+                     fontSize: 10, padding: "3px 9px",
+@@ -902,14 +904,7 @@
+ }
+ 
+ function normalizeScannerPrice(value) {
+-  const n = Number(value);
+-  return Number.isFinite(n) && n > 0 ? n : null;
+-}
+-
+-function scannerRingScore(value) {
+-  const n = Number(value);
+-  if (!Number.isFinite(n)) return 0;
+-  return n > 10 ? Math.max(0, Math.min(10, n / 10)) : Math.max(0, Math.min(10, n));
++  return reportedPrice(value);
+ }
+ 
+ function scannerDisplayScore(value) {
+@@ -932,7 +927,8 @@
+   const targets = row.targets || {};
+   const squeeze = row.squeeze || {};
+   const timeTarget = row.time_target || {};
+-  const score = row.pm_score ?? row.case_score ?? row.score ?? row.signal_score ?? row.binary_event_score ?? row.candidate_quality_score;
++  const scoreReceipt = scannerScore(row);
++  const score = scoreReceipt.value;
+   const lotteryGate = view === "lottery" && row.signal_gate;
+   const lotteryFits = normalizeScannerSignals(row.strategy_fits);
+   const signalBand = row.signal_band || (
+@@ -955,8 +951,7 @@
+   const detail = row.thesis || row.company || row.company_name || row.drug || row.strategy || row.reason || row.judge?.detail || row.data_quality || `${view.toUpperCase()} scanner candidate`;
+   const target = targets.target_blended ?? row.target_blended ?? row.target_price ?? row.exit_plan?.target;
+   const upside = targets.upside_blended ?? row.upside_blended ?? row.expected_return_pct ?? row.forecast_pct;
+-  const entryLow = row.entry_low ?? row.entry_plan?.entry_low ?? row.price;
+-  const entryHigh = row.entry_high ?? row.entry_plan?.entry_high ?? row.price;
++  const entryBand = scannerBand(row);
+   const stop = row.stop_loss ?? row.stop ?? row.exit_plan?.stop ?? row.risk?.stop_loss;
+   const route = row.pm_route || row.route || row.final_route || row.instrument || scanner.family || view.toUpperCase();
+   const riskLevel = row.risk?.level || row.risk_level || (
+@@ -967,14 +962,15 @@
+   return {
+     ticker: String(ticker || "-").toUpperCase(),
+     score,
++    scoreLabel: scoreReceipt.label,
++    targetLabel: scannerTargetLabel(row),
+     action: String(action || "-").replace(/_/g, " "),
+     signals,
+     detail,
+     price: normalizeScannerPrice(row.price ?? row.current_price ?? row.underlying_price),
+     target: normalizeScannerPrice(target),
+     upside,
+-    entryLow: normalizeScannerPrice(entryLow),
+-    entryHigh: normalizeScannerPrice(entryHigh),
++    entryBand,
+     stop: normalizeScannerPrice(stop),
+     route: String(route || view).replace(/_/g, " "),
+     riskLevel,
+@@ -1054,8 +1050,7 @@
+       onMouseLeave={e => !isSel && (e.currentTarget.style.background = "transparent")}
+     >
+       <div style={{ padding: "16px 0 16px 16px", display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}>
+-        <ScoreRing score={m.score} max={Number(m.score) > 10 ? 100 : 10} />
+-        <StrengthBars score={scannerRingScore(m.score)} />
++        {m.score == null ? <span aria-label="Source score unavailable">—</span> : ["SIGNAL SCORE","REPORTED PM SCORE","CASE SCORE"].includes(m.scoreLabel) ? <><ScoreRing score={m.score} max={m.scoreLabel === "SIGNAL SCORE" ? 10 : 100} /><StrengthBars score={m.scoreLabel === "SIGNAL SCORE" ? m.score : m.score / 10} /></> : <span style={{color:muted}}>{scannerDisplayScore(m.score)}</span>}
+       </div>
+ 
+       <div style={{ padding: "14px 12px 14px 8px", minWidth: 0 }}>
+@@ -1064,7 +1059,7 @@
+             fontSize: 19, color: "#fff", fontWeight: 700, letterSpacing: "0.05em",
+             textDecoration: "none", fontFamily: "Courier New",
+           }}>${m.ticker}</Link>
+-          <span style={{ fontSize: 11, color: accent, letterSpacing: "0.1em", fontWeight: 900 }}>{m.route.toUpperCase()}</span>
++          <span style={{ fontSize: 11, color: accent, letterSpacing: "0.1em", fontWeight: 900 }}>{m.route.toUpperCase()}</span><span style={{ fontSize: 10, color: muted }}>RESEARCH ONLY</span>
+           <span style={{ fontSize: 13, color: labelLight, fontFamily: "Courier New" }}>{fmtPrice(m.price)}</span>
+           {m.dataQuality && <span style={{ fontSize: 10, color: muted, letterSpacing: "0.08em" }}>{String(m.dataQuality).toUpperCase()}</span>}
+         </div>
+@@ -1098,10 +1093,10 @@
+         }}>{m.detail}</div>
+ 
+         <div style={{ display: "flex", gap: 18, flexWrap: "wrap", fontSize: 10, color: dim, letterSpacing: "0.08em" }}>
+-          <span>ENTRY <span style={{ color: labelLight }}>{fmtPrice(m.entryLow)}-{fmtPrice(m.entryHigh)}</span></span>
++          <span>SCANNER ENTRY BAND <span style={{ color: labelLight }}>{bandText(m.entryBand)}</span></span>
+           {m.timeTarget.target_date && <span>HOLD <span style={{ color: labelLight }}>{m.timeTarget.hold_period_low}-{m.timeTarget.hold_period_high}d</span></span>}
+           {m.squeeze.score != null && <span>SQUEEZE <span style={{ color: labelLight }}>{m.squeeze.score}/100</span></span>}
+-          <span>CASE <span style={{ color: accent, fontWeight: 700 }}>{scannerDisplayScore(m.strategyCase.case_score ?? m.scanner.case_score ?? m.score)}</span></span>
++          <span>{m.scoreLabel} <span style={{ color: accent, fontWeight: 700 }}>{m.score == null ? "UNKNOWN" : scannerDisplayScore(m.score)}</span></span>
+           {scannerDisplayConfidence(m.strategyCase.confidence) != null && <span>CONF <span style={{ color: "#5eead4", fontWeight: 700 }}>{scannerDisplayConfidence(m.strategyCase.confidence)}%</span></span>}
+           {m.blocked.length ? <span>BLOCKERS <span style={{ color: "#f87171", fontWeight: 700 }}>{m.blocked.length}</span></span> : null}
+         </div>
+@@ -1163,17 +1158,19 @@
+       </div>
+ 
+       <div style={{ padding: "14px 16px 14px 8px", display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4, minWidth: 0, overflowWrap: "anywhere" }}>
++        <div style={{ fontSize: 10, color: muted }}>{m.targetLabel}</div>
+         <div style={{ fontSize: 24, fontWeight: 700, color: targetColor, fontFamily: "Courier New", letterSpacing: "0.02em", textAlign: "right" }}>
+-          {m.target ? fmtPrice(m.target) : m.action.toUpperCase()}
++          {m.target ? fmtPrice(m.target) : "—"}
+         </div>
+         <div style={{ fontSize: 12, color: targetColor, opacity: 0.72, fontWeight: 700 }}>
+-          {m.upside != null ? fmtPct(m.upside) : `SCORE ${scannerDisplayScore(m.score)}`}
++          {reportedNumber(m.upside) != null ? fmtPct(m.upside) : "UPSIDE UNKNOWN"}
+         </div>
+         {m.timeTarget.target_date && (
+           <div style={{ fontSize: 10, color: accent, letterSpacing: "0.06em" }}>TARGET - {m.timeTarget.target_date}</div>
+         )}
+-        <div style={{ fontSize: 10, color: dim, letterSpacing: "0.06em" }}>ENTRY {fmtPrice(m.entryLow)} - {fmtPrice(m.entryHigh)}</div>
+-        <div style={{ fontSize: 10, color: "rgba(248,113,113,0.6)", letterSpacing: "0.06em" }}>STOP {fmtPrice(m.stop)}</div>
++        <div style={{ fontSize: 10, color: dim, letterSpacing: "0.06em" }}>SCANNER ENTRY BAND {bandText(m.entryBand)}</div>
++        <div style={{ fontSize: 10, color: muted }}>SOURCE ACTION: {m.action.toUpperCase()}</div>
++        <div style={{ fontSize: 10, color: "rgba(248,113,113,0.6)", letterSpacing: "0.06em" }}>RESEARCH STOP {fmtPrice(m.stop)}</div>
+         <div style={{
+           fontSize: 10, padding: "3px 9px",
+           border: `0.5px solid ${(RISK_PILL[m.riskLevel] || RISK_PILL.MEDIUM).bd}`,
+--- a/frontend/src/components/ScannerDisplay.test.jsx
++++ b/frontend/src/components/ScannerDisplay.test.jsx
+@@ -238,3 +238,28 @@
+   expect(container.textContent).toContain("CASE COURT IS NOT PROVIDED BY THE SCANNER SNAPSHOT");
+   expect(container.querySelector('a[href="/case-court"]')).not.toBeNull();
+ });
++
++test.each([
++  [{price:10}, "SCANNER ENTRY BAND UNKNOWN"],
++  [{price:10,entry_low:9}, "SCANNER ENTRY BAND UNKNOWN"],
++  [{entry_low:true,entry_high:10}, "SCANNER ENTRY BAND UNKNOWN"],
++  [{entry_low:11,entry_high:10}, "SCANNER ENTRY BAND UNKNOWN"],
++  [{entry_low:9,entry_high:10,entry_plan:{entry_low:8,entry_high:10}}, "SCANNER ENTRY BAND CONFLICT"],
++  [{entry_low:9,entry_plan:{entry_high:10}}, "SCANNER ENTRY BAND UNKNOWN"],
++  [{entry_plan:{ticker:"OTHER",entry_low:9,entry_high:10}}, "SCANNER ENTRY BAND CONFLICT"],
++  [{entry_low:"9.25",entry_high:"10.5"}, "SCANNER ENTRY BAND $9.25 – $10.5"],
++  [{entry_plan:{entry_low:9,entry_high:10}}, "SCANNER ENTRY BAND $9 – $10"],
++])("scanner family displays only a supplied coherent research band: %j", async (fields, expected) => {
++  await act(async()=>{root.render(<ScannerSubtabPanel view="lottery" rows={[{...row("AAA"),...fields}]} />);await flush()});
++  expect(container.textContent).toContain(expected);
++  expect(container.textContent).toContain("RESEARCH ONLY");
++  expect(container.textContent).not.toContain("ENTRY $10-$10");
++});
++
++test("source action and score cannot appear as a current PM approval", async()=>{
++  await act(async()=>{root.render(<ScannerSubtabPanel view="lottery" rows={[{...row("AAA"),pm_score:90,action:"ACCUMULATE",target_price:12,target_is_proxy:true}]} />);await flush()});
++  expect(container.textContent).toContain("RESEARCH ONLY");
++  expect(container.textContent).toContain("REPORTED PM SCORE");
++  expect(container.textContent).toContain("SOURCE ACTION: ACCUMULATE");
++  expect(container.textContent).toContain("PROXY TARGET");
++});
+--- a/frontend/src/components/TickerPage.jsx
++++ b/frontend/src/components/TickerPage.jsx
+@@ -1,3 +1,4 @@
++import { scannerBand, bandText, scannerTargetLabel } from "./ScannerEntryEvidence";
+ import { useEffect, useState } from "react";
+ import { useParams, Link } from "react-router-dom";
+ import axios from "axios";
+@@ -214,10 +215,11 @@
+             </div>
+           </Card>
+ 
+-          <Card title="PRICE TARGETS">
+-            <Row k="ENTRY ZONE" v={`$${priceText(data.entry_low)} — $${priceText(data.entry_high)}`} />
++          <Card title="PRICE TARGETS · RESEARCH ONLY">
++            <div style={{ color: muted, fontSize: 10 }}>RESEARCH ONLY · Saved scanner evidence, not current PM authorization.</div>
++            <Row k="SCANNER ENTRY BAND" v={bandText(scannerBand(data))} />
+             <Row k="TARGET (BEAR)" v={`$${priceText(targets.target_low)}`} c="#f87171" />
+-            <Row k="TARGET (BLENDED)" v={`$${priceText(targets.target_blended)}`} c={accent}
++            <Row k={scannerTargetLabel(data) + " (BLENDED)"} v={`$${priceText(targets.target_blended)}`} c={accent}
+                  sub={targets.upside_blended != null ? `${targets.upside_blended >= 0 ? "+" : ""}${targets.upside_blended}%` : ""} />
+             <Row k="TARGET (BULL)" v={`$${priceText(targets.target_high)}`} c="#4ade80" />
+             <Row k="STOP LOSS" v={`$${priceText(data.stop_loss)}`} c="#f87171" />
+--- a/frontend/src/components/TickerDisplay.test.jsx
++++ b/frontend/src/components/TickerDisplay.test.jsx
+@@ -193,3 +193,10 @@
+   expect(container.textContent).toContain(label);
+   expect(container.textContent).not.toContain("SEC EDGAR | LIVE");
+ });
++
++test("company scan detail does not splice an incomplete band into a buy zone", async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url==="/api/ticker/AAA"?{ticker:"AAA",price:10,entry_low:9,entry_plan:{entry_high:10}}:{}}));
++  await act(async()=>{root.render(<TickerPage/>);await flush()});
++  expect(container.textContent).toContain("SCANNER ENTRY BANDUNKNOWN");
++  expect(container.textContent).toContain("RESEARCH ONLY");
++});
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -1,3 +1,4 @@
++import { scannerBand, bandText, reportedPrice, reportedNumber, scannerTargetLabel } from "./ScannerEntryEvidence";
+ import PublicProtection from "./PublicProtection";
+ import DailyPnL from "./DailyPnL";
+ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+@@ -678,6 +679,7 @@
+       </div>
+ 
+       <Card title={`EQUITIES FUND - ${rows.length} ROWS`}>
++        {plan && <div role="status" style={{ color: muted, fontSize: 11, marginBottom: 8 }}>RECOMMENDATION SNAPSHOT · {typeof plan.generated_at === "string" && /(?:Z|[+-]\d{2}:\d{2})$/.test(plan.generated_at) && Number.isFinite(Date.parse(plan.generated_at)) ? plan.generated_at : "Timestamp unknown"} · Not current execution authority. Entry bands are reported PM inputs, not confirmed broker orders.</div>}
+         {!plan ? (
+           <div style={{ color: muted, padding: 20 }}>No portfolio plan available.</div>
+         ) : !rows.length ? (
+@@ -692,7 +694,7 @@
+                   <th style={th}>PM SCORE</th>
+                   <th style={th}>ALLOC</th>
+                   <th style={th}>RISK</th>
+-                  <th style={th}>PRICE</th>
++                  <th style={th}>PM REFERENCE</th>
+                   <th style={th}>TARGET</th>
+                   <th style={th}>STOP</th>
+                   <th style={th}>RATCHET</th>
+@@ -711,9 +713,9 @@
+                     </td>
+                     <td style={td}>${Number(r.allocation_usd || 0).toFixed(2)}<br /><span style={{ color: muted }}>{Number(r.shares || 0).toFixed(4)} sh</span></td>
+                     <td style={{ ...td, color: "#fbbf24", fontWeight: 700 }}>${Number(r.risk_usd || 0).toFixed(2)}<br /><span style={{ color: muted }}>{Number(r.position_pct || 0).toFixed(2)}%</span></td>
+-                    <td style={td}>${Number(r.price || 0).toFixed(2)}</td>
+-                    <td style={{ ...td, color: "#4ade80" }}>${Number(r.target || 0).toFixed(2)}<br /><span style={{ color: muted }}>{Number(r.upside_pct || 0).toFixed(1)}%</span></td>
+-                    <td style={{ ...td, color: "#f87171" }}>${Number(r.stop || 0).toFixed(2)}<br /><span style={{ color: muted }}>{Number(r.downside_pct || 0).toFixed(1)}%</span></td>
++                    <td style={td}>{reportedPrice(r.price) == null ? "UNKNOWN" : `$${reportedPrice(r.price)}`}<br /><span style={{color:muted}}>PM REPORTED BAND {bandText(scannerBand(r))}</span><br/><span style={{color:muted}}>LANE {typeof r.entry_strategy?.strategy_id === "string" ? r.entry_strategy.strategy_id : typeof r.source_scan === "string" ? r.source_scan : "UNKNOWN"}</span></td>
++                    <td style={{ ...td, color: "#4ade80" }}><span style={{color:muted}}>{scannerTargetLabel(r)==="PROXY TARGET" ? "PROXY TARGET" : "REPORTED TARGET"}</span><br/>{reportedPrice(r.target)==null?"UNKNOWN":`$${reportedPrice(r.target)}`}<br /><span style={{ color: muted }}>{reportedNumber(r.upside_pct)==null?"UNKNOWN":`${reportedNumber(r.upside_pct).toFixed(1)}%`}</span></td>
++                    <td style={{ ...td, color: "#f87171" }}>{reportedPrice(r.stop)==null?"UNKNOWN":`$${reportedPrice(r.stop)}`}<br /><span style={{ color: muted }}>{reportedNumber(r.downside_pct)==null?"UNKNOWN":`${reportedNumber(r.downside_pct).toFixed(1)}%`}</span></td>
+                     <td style={{ ...td, color: r.ratchet_plan?.enabled ? accent : muted, fontWeight: 700 }}>
+                       {r.ratchet_plan?.enabled ? r.ratchet_plan.profile : "OFF"}
+                       {r.ratchet_plan?.enabled && (
+--- a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
++++ b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+@@ -184,3 +184,19 @@
+   expect(container.textContent).toContain("TOTAL FUND CAPITAL: --");
+   expect(container.textContent).not.toContain("NaN");
+ });
++
++test("PM snapshot preserves reported entry band without asserting current approval or fake prices", async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith("/portfolio_manager/latest")?{
++    recommendations:[{ticker:"AAA",action:"STARTER",price:10,entry_low:9,entry_high:10.1,source_scan:"CORE",pm_score:70,target_is_proxy:true,target:12},
++      {ticker:"BBB",action:"WATCH",price:11,entry_low:10,entry_plan:{entry_high:12},target:true}],
++    generated_at:"2026-10-08T14:59:00Z",summary:{},exposure:{}}:fixture(url)}));
++  await mount();
++  await click("EQUITIES");
++  await click("ALL");
++  expect(container.textContent).toContain("RECOMMENDATION SNAPSHOT");
++  expect(container.textContent).toContain("PM REPORTED BAND $9 – $10.1");
++  expect(container.textContent).toContain("PM REPORTED BAND UNKNOWN");
++  expect(container.textContent).toContain("PROXY TARGET");
++  expect(container.textContent).toContain("Not current execution authority");
++  expect(container.textContent).not.toContain("$1.00");
++});
