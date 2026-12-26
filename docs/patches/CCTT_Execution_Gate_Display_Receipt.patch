@@ -1,0 +1,465 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -485,7 +485,7 @@
+ @api.get("/execution_gate/overview")
+ async def execution_gate_overview(force_refresh: bool = False):
+     from services import execution_gate
+-    return await execution_gate.overview(force_refresh=force_refresh)
++    return await execution_gate.display_overview(force_refresh=force_refresh)
+ 
+ 
+ @api.get("/execution_gate/check")
+--- a/backend/services/execution_gate.py
++++ b/backend/services/execution_gate.py
+@@ -286,3 +286,98 @@
+                 if warning not in truth["warnings"]:
+                     truth["warnings"].append(warning)
+     return await check(scope="system", force_refresh=force_refresh, truth=truth, record=False)
++
++async def display_overview(force_refresh: bool = False) -> dict[str, Any]:
++    """A passive operator receipt, not an execution gate evaluation.
++
++    In particular an empty/stale cache must not fall through to _truth_snapshot
++    or check(). Actual order callers still use the incumbent gate path.
++    """
++    now = datetime.now(timezone.utc)
++    kills = kill_switch_state()
++    receipt = {"display_only": True, "status": "UNAVAILABLE",
++               "source": "bot_state.data_truth_latest", "generated_at": None,
++               "observed_at": now.isoformat(), "age_seconds": None,
++               "saved_decision": None, "saved_truth_grade": None,
++               "force_refresh_ignored": bool(force_refresh)}
++    payload = {"ok": True, "decision": "BLOCK" if kills["global"] else "UNKNOWN",
++               "scope": "SYSTEM_DISPLAY_ONLY", "display_receipt": receipt,
++               "kill_switches": kills, "kill_switch_source": "CURRENT_PROCESS_CONFIGURATION",
++               "generated_at": None, "saved_scope_counts": None,
++               "saved_scope_blockers": None, "saved_warnings": None,
++               "saved_execution": None}
++    try:
++        raw = await get_db().bot_state.find_one({"_id": "data_truth_latest"}, {"_id": 0})
++        if raw is None:
++            receipt["status"] = "NO_SAVED_TRUTH"
++            return payload
++        receipt["status"] = "UNVERIFIED_RECEIPT"
++        if not isinstance(raw, dict):
++            return payload
++        # Unlike the execution cache helper, never reinterpret a naive time.
++        ts = raw.get("generated_at")
++        if not isinstance(ts, str):
++            return payload
++        try:
++            generated = datetime.fromisoformat(ts.replace("Z", "+00:00"))
++        except (ValueError, OverflowError):
++            return payload
++        if generated.tzinfo is None or generated > now:
++            return payload
++        age = (now - generated).total_seconds()
++        receipt["generated_at"] = ts
++        receipt["age_seconds"] = round(age, 2)
++        decision, grade = raw.get("decision"), raw.get("truth_grade")
++        qc = raw.get("qc")
++        scoped = qc.get("scoped_blockers") if isinstance(qc, dict) else None
++        counts = qc.get("scoped_blocker_counts") if isinstance(qc, dict) else None
++        warnings = qc.get("warnings") if isinstance(qc, dict) else None
++        if not isinstance(scoped, dict) or not isinstance(counts, dict) or not isinstance(warnings, list):
++            return payload
++        def row_key(row):
++            if not isinstance(row, dict):
++                return None
++            name = row.get("key") or row.get("label")
++            return name if isinstance(name, str) and name.strip() else None
++        saved_counts, saved_rows = {}, {}
++        for scope in ("system", "equity", "options"):
++            n, rows = counts.get(scope), scoped.get(scope)
++            if (isinstance(n, bool) or not isinstance(n, int) or n < 0 or
++                not isinstance(rows, list) or len(rows) != min(n, 12) or
++                any(row_key(row) is None or row.get("blocks_trading") is not True for row in rows)):
++                return payload
++            saved_counts[scope] = n
++            saved_rows[scope] = [row_key(row) for row in rows]
++        if len(warnings) > 12 or any(row_key(row) is None for row in warnings):
++            return payload
++        if (decision not in ("PASS","WATCH","BLOCK") or grade not in ("A","B","C","D","F")
++            or raw.get("tradable") is not (decision != "BLOCK")
++            or (decision=="BLOCK") != bool(saved_counts["system"])
++            or (decision=="PASS" and grade not in ("A","B"))
++            or (decision=="WATCH" and grade not in ("C","D","F"))
++            or (decision=="BLOCK" and grade!="F")):
++            return payload
++        # The retained producer returns scoped counts and at most 12 details
++        # per scope. Keep that scope, never claim the list is complete.
++        payload["generated_at"] = ts
++        payload["saved_scope_counts"] = saved_counts
++        payload["saved_scope_blockers"] = saved_rows
++        payload["saved_warnings"] = [row_key(row) for row in warnings]
++        execution = raw.get("execution")
++        if isinstance(execution, dict):
++            payload["saved_execution"] = {key: execution.get(key) if isinstance(execution.get(key), bool) else None
++                for key in ("equity_execution_enabled", "options_execution_enabled")}
++        receipt["saved_decision"], receipt["saved_truth_grade"] = decision, grade
++        try:
++            ttl = int(os.environ.get("EXECUTION_GATE_OVERVIEW_CACHE_SECONDS", "300"))
++        except (ValueError, TypeError):
++            ttl = 0
++        receipt["max_age_seconds"] = ttl if ttl > 0 else None
++        persistence = raw.get("persistence")
++        if raw.get("ok") is not True or raw.get("refresh_error") or (isinstance(persistence, dict) and persistence.get("ok") is False):
++            receipt["status"] = "SAVED_DEGRADED"
++        else:
++            receipt["status"] = "SAVED_FRESH" if ttl > 0 and age <= ttl else "SAVED_STALE"
++    except Exception:
++        receipt["status"] = "UNAVAILABLE"
++    return payload
+--- /dev/null
++++ b/backend/tests/test_execution_gate_display_receipt.py
+@@ -0,0 +1,103 @@
++from copy import deepcopy
++from datetime import datetime, timezone, timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++import server
++from services import execution_gate as gate, data_truth
++
++def truth(age=10):
++    return {"ok":True,"generated_at":(datetime.now(timezone.utc)-timedelta(seconds=age)).isoformat(),
++            "decision":"PASS","truth_grade":"A","tradable":True,
++            "execution":{"equity_execution_enabled":True,"options_execution_enabled":False},
++            "qc":{"scoped_blockers":{"system":[],"equity":[],"options":[]},
++                  "scoped_blocker_counts":{"system":0,"equity":0,"options":0},"warnings":[]}}
++
++def fixture(monkeypatch,doc):
++    collection=SimpleNamespace(find_one=AsyncMock(return_value=doc),update_one=AsyncMock())
++    monkeypatch.setattr(gate,"get_db",lambda:SimpleNamespace(bot_state=collection))
++    refresh=AsyncMock(side_effect=AssertionError("display must not refresh"))
++    monkeypatch.setattr(data_truth,"overview",refresh)
++    monkeypatch.setenv("GLOBAL_EXECUTION_KILL","false")
++    monkeypatch.setenv("EXECUTION_GATE_OVERVIEW_CACHE_SECONDS","300")
++    return collection,refresh
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("force",[False,True])
++async def test_display_only_retained_truth_no_refresh_even_force(monkeypatch,force):
++    doc=truth()
++    coll,refresh=fixture(monkeypatch,doc)
++    before=deepcopy(doc)
++    r=await server.execution_gate_overview(force_refresh=force)
++    assert r["decision"]=="UNKNOWN" # never new decision from saved evidence
++    assert r["display_receipt"]["display_only"] is True
++    assert r["display_receipt"]["status"]=="SAVED_FRESH"
++    assert r["display_receipt"]["saved_decision"]=="PASS"
++    assert r["display_receipt"]["generated_at"]==doc["generated_at"]
++    assert r["saved_scope_counts"]=={"system":0,"equity":0,"options":0}
++    assert r["display_receipt"]["force_refresh_ignored"] is force
++    assert doc==before
++    coll.find_one.assert_awaited_once_with({"_id":"data_truth_latest"},{"_id":0})
++    coll.update_one.assert_not_awaited()
++    refresh.assert_not_awaited()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("kind,status",[
++    ("missing","NO_SAVED_TRUTH"),("stale","SAVED_STALE"),("future","UNVERIFIED_RECEIPT"),
++    ("naive","UNVERIFIED_RECEIPT"),("malformed","UNVERIFIED_RECEIPT"),("contradiction","UNVERIFIED_RECEIPT"),
++    ("invalid_count","UNVERIFIED_RECEIPT"),("malformed_warning","UNVERIFIED_RECEIPT"),("degraded","SAVED_DEGRADED"),
++    ("db_error","UNAVAILABLE")
++])
++async def test_stale_missing_or_malformed_never_current_pass(monkeypatch,kind,status):
++    doc=truth()
++    if kind=="missing":doc=None
++    elif kind=="stale":doc=truth(400)
++    elif kind=="future":doc=truth(-30)
++    elif kind=="naive":doc["generated_at"]="2026-12-24T15:00:00"
++    elif kind=="malformed":doc["qc"]={"scoped_blockers":{}}
++    elif kind=="contradiction":
++        doc["qc"]["scoped_blockers"]["system"]=[{"key":"bad","blocks_trading":True}]
++        doc["qc"]["scoped_blocker_counts"]["system"]=1
++    elif kind=="invalid_count":doc["qc"]["scoped_blocker_counts"]["equity"]=True
++    elif kind=="malformed_warning":doc["qc"]["warnings"]=[None]
++    elif kind=="degraded":doc["refresh_error"]="Timeout"
++    coll,refresh=fixture(monkeypatch,doc)
++    if kind=="db_error":coll.find_one.side_effect=RuntimeError("offline")
++    r=await server.execution_gate_overview()
++    assert r["decision"]=="UNKNOWN"
++    assert r["display_receipt"]["status"]==status
++    if status in ("NO_SAVED_TRUTH","UNVERIFIED_RECEIPT","UNAVAILABLE"):
++        assert r["saved_scope_counts"] is None
++        assert r["display_receipt"]["saved_decision"] is None
++    coll.update_one.assert_not_awaited()
++    refresh.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_saved_block_and_current_kill_are_independent(monkeypatch):
++    doc=truth(400)
++    doc.update(decision="BLOCK",truth_grade="F",tradable=False)
++    doc["qc"]["scoped_blockers"]["system"]=[{"key":"feed_down","blocks_trading":True}]
++    doc["qc"]["scoped_blocker_counts"]["system"]=1
++    coll,refresh=fixture(monkeypatch,doc)
++    r=await server.execution_gate_overview()
++    assert r["decision"]=="UNKNOWN"
++    assert r["display_receipt"]["saved_decision"]=="BLOCK"
++    assert r["saved_scope_blockers"]["system"]==["feed_down"]
++    assert r["kill_switches"]["global"] is False
++    monkeypatch.setenv("GLOBAL_EXECUTION_KILL","true")
++    coll.find_one.return_value=None
++    r=await server.execution_gate_overview()
++    assert r["decision"]=="BLOCK"
++    assert r["kill_switches"]["global"] is True
++    assert r["display_receipt"]["saved_decision"] is None
++    refresh.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_internal_gate_still_refreshes_and_checks(monkeypatch):
++    coll,_=fixture(monkeypatch,None)
++    service=AsyncMock(return_value=truth())
++    monkeypatch.setattr(data_truth,"overview",service)
++    r=await gate.overview(force_refresh=True)
++    assert r["decision"]=="PASS"
++    service.assert_awaited_once_with(force_refresh=True,persist=True)
++    coll.update_one.assert_not_awaited()
+--- /dev/null
++++ b/frontend/src/components/ExecutionGateReceipt.js
+@@ -0,0 +1,27 @@
++// The shared banner is a diagnostic, not a fresh order decision.
++export function executionGateDisplay(data, failed = false) {
++  const r = data?.display_receipt;
++  const stamp = value => typeof value === "string" && /(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value));
++  const valid = r?.display_only === true && r.source === "bot_state.data_truth_latest" && stamp(r.observed_at);
++  const scopes = ["system","equity","options"];
++  const countOk = scopes.every(key => {
++    const count = data?.saved_scope_counts?.[key], rows = data?.saved_scope_blockers?.[key];
++    return Number.isInteger(count) && count >= 0 && Array.isArray(rows) && rows.length === Math.min(count,12) && rows.every(x=>typeof x==="string" && x.trim());
++  });
++  const decision = r?.saved_decision, grade = r?.saved_truth_grade;
++  const gradeOk = (decision==="PASS" && ["A","B"].includes(grade)) ||
++    (decision==="WATCH" && ["C","D","F"].includes(grade)) || (decision==="BLOCK" && grade==="F");
++  const coherent = countOk && gradeOk && ((decision==="BLOCK") === (data.saved_scope_counts.system > 0));
++  const currentKill = valid && !failed && data?.kill_switch_source === "CURRENT_PROCESS_CONFIGURATION" && data?.kill_switches?.global === true;
++  const saved = valid && ["SAVED_FRESH","SAVED_STALE","SAVED_DEGRADED"].includes(r.status) &&
++    coherent && stamp(r.generated_at) && Date.parse(r.generated_at)<=Date.parse(r.observed_at);
++  let label = "UNKNOWN";
++  let color = "#fbbf24";
++  if (currentKill) { label = "GLOBAL KILL"; color = "#f87171"; }
++  else if (saved) {
++    const prefix = failed ? "LAST SAVED" : r.status === "SAVED_FRESH" ? "SAVED" : r.status === "SAVED_STALE" ? "STALE" : "DEGRADED";
++    label = prefix + " " + r.saved_decision;
++    if (r.saved_decision === "BLOCK") color = "#f87171";
++  }
++  return {label,color,saved,valid,currentKill,receipt:r};
++}
+--- a/frontend/src/components/CrtShell.jsx
++++ b/frontend/src/components/CrtShell.jsx
+@@ -4,6 +4,7 @@
+ import { Link, useLocation } from "react-router-dom";
+ import { useCallback, useEffect, useRef, useState } from "react";
+ import { guardedPost } from "./guardedPost";
++import { executionGateDisplay } from "./ExecutionGateReceipt";
+ import useDisplayResource, { refreshActiveDisplays } from "../hooks/useDisplayResource";
+ import { prefetchPage } from "../lib/pageRegistry";
+ import WorkspaceSearch from "./WorkspaceSearch";
+@@ -262,7 +263,8 @@
+   const regime = useDisplayResource(`${API}/trade_floor/regime`, 15000);
+   return {
+     trading: trading.error ? null : trading.data,
+-    gate: gate.error ? null : gate.data,
++    gate: gate.data,
++    gateFailed: Boolean(gate.error),
+     regime: regime.error ? null : regime.data,
+     loading: trading.loading || gate.loading || regime.loading,
+     error: trading.error || gate.error || regime.error,
+@@ -274,10 +276,11 @@
+ function ExecutionControlStrip({ safety }) {
+   const tradingKnown = typeof safety.trading?.trading_enabled === "boolean";
+   const tradingEnabled = safety.trading?.trading_enabled === true;
+-  const gateDecision = String(safety.gate?.decision || "SYNC").toUpperCase();
++  const gateView = executionGateDisplay(safety.gate, safety.gateFailed);
++  const gateDecision = gateView.label;
+   const regime = safety.regime || {};
+   const breaker = safety.trading?.daily_loss_breaker?.last_check || safety.trading?.daily_loss_breaker || {};
+-  const gateColor = gateDecision === "PASS" || gateDecision === "ALLOW" ? "#4ade80" : gateDecision === "WATCH" ? "#fbbf24" : "#f87171";
++  const gateColor = gateView.color;
+   const regimeText = regime.status ? `${String(regime.status).toUpperCase()}${regime.halt_new_entries ? " / HALT" : ""}` : "SYNC";
+   const regimeColor = regime.halt_new_entries || regime.status === "doomsday"
+     ? "#f87171"
+@@ -688,8 +691,8 @@
+               paddingLeft: 4, fontWeight: 700,
+             }}>{"// SYSTEM HEALTH"}</div>
+             <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 10 }}>
+-              <StatusRow label={safety.error ? "DISPLAY DEGRADED" : safety.loading ? "CONNECTING" : "STATUS LOADED"} color={safety.error ? "#fbbf24" : muted} />
+-              <StatusRow label={`GATE: ${safety.gate?.decision || "UNKNOWN"}`} color={["PASS", "ALLOW"].includes(safety.gate?.decision) ? "#4ade80" : muted} />
++              <StatusRow label={safety.error ? "DISPLAY DEGRADED" : safety.loading ? "CONNECTING" : executionGateDisplay(safety.gate, safety.gateFailed).saved ? "SAVED GATE RECEIPT" : "GATE UNVERIFIED"} color={safety.error ? "#fbbf24" : muted} />
++              <StatusRow label={`GATE: ${executionGateDisplay(safety.gate, safety.gateFailed).label}`} color={executionGateDisplay(safety.gate, safety.gateFailed).color} />
+             </div>
+           </div>
+ 
+@@ -824,9 +827,10 @@
+ function MobileCommandDeck({ title, activeNav, safety, alerts }) {
+   const now = useClock();
+   const market = getMarketStatus(safety.trading?.public_equity_session_window, now);
+-  const gate = String(safety.gate?.decision || "SYNC").toUpperCase();
++  const gateView = executionGateDisplay(safety.gate, safety.gateFailed);
++  const gate = gateView.label;
+   const trading = safety.trading?.trading_enabled === true ? "ENABLED" : safety.trading?.trading_enabled === false ? "HALT" : safety.error ? "UNVERIFIED" : "SYNC";
+-  const qcColor = gate === "PASS" || gate === "ALLOW" ? "#4ade80" : gate === "WATCH" ? "#fbbf24" : "#f87171";
++  const qcColor = gateView.color;
+   const ActiveIcon = activeNav?.Icon || Activity;
+   return (
+     <section className="mobile-command-deck" aria-label="Mobile command status">
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -1,6 +1,7 @@
+ import { ProtectionEvidence } from "./PublicProtection";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import { guardedPost } from "./guardedPost";
++import { executionGateDisplay } from "./ExecutionGateReceipt";
+ import { useEffect, useMemo, useRef, useState } from "react";
+ import { Download, Search, RefreshCw } from "lucide-react";
+ import useDisplayBatch from "../hooks/useDisplayBatch";
+@@ -364,8 +365,10 @@
+   const scannerState = missionState(initialLoad, health?.ready_for_scanning, "READY", "BLOCKED");
+   const pmState = missionState(initialLoad, health?.ready_for_pm, "READY", "WAITING");
+   const tradeFloorState = missionState(initialLoad, health?.ready_for_trade_floor, "ARMED", "OFFLINE");
+-  const gateDecision = String(executionGate?.decision || "--").toUpperCase();
+-  const gateColor = gateDecision === "PASS" ? "#4ade80" : gateDecision === "WATCH" ? "#fbbf24" : "#f87171";
++  const gateFailed = Boolean(readStates["/execution_gate/overview"]?.error);
++  const gateView = executionGateDisplay(executionGate, gateFailed);
++  const gateDecision = gateView.label;
++  const gateColor = gateView.color;
+   const topSignals = useMemo(() => {
+     const rows = [...(scan?.results || [])];
+     rows.sort((a, b) => (finiteValue(b.signal_score) ?? -Infinity) - (finiteValue(a.signal_score) ?? -Infinity));
+@@ -482,7 +485,7 @@
+         </OpsPanel>
+ 
+         <OpsPanel title="EXECUTION GATE" action={<Link to="/quality" style={tinyLink}>QUALITY</Link>}>
+-          <GateConsole executionGate={executionGate} gateDecision={gateDecision} gateColor={gateColor} />
++          <GateConsole executionGate={executionGate} failed={gateFailed} />
+         </OpsPanel>
+ 
+         <OpsPanel title="TOP SCANNER OUTPUT" action={<Link to="/scanner" style={tinyLink}>SCANNER</Link>}>
+@@ -822,18 +825,34 @@
+   );
+ }
+ 
+-function GateConsole({ executionGate, gateDecision, gateColor }) {
++export function GateConsole({ executionGate, failed = false }) {
++  const view = executionGateDisplay(executionGate, failed);
++  const receipt = view.receipt || {};
++  const counts = view.saved ? executionGate.saved_scope_counts : null;
++  const rows = view.saved ? executionGate.saved_scope_blockers : null;
++  const warnings = view.saved && Array.isArray(executionGate.saved_warnings) ? executionGate.saved_warnings.filter(x => typeof x === "string") : null;
++  const flags = view.saved ? executionGate.saved_execution : null;
++  const keys = ["system","equity","options"];
++  const validScope = key => Number.isInteger(counts?.[key]) && counts[key] >= 0 && Array.isArray(rows?.[key]);
++  // Counts first, so a long system list cannot hide other scopes.
++  const scope = keys.map(key => validScope(key) ? `${key.toUpperCase()}: ${counts[key]} saved blocker(s)` : key.toUpperCase()+": UNKNOWN")
++    .concat(keys.flatMap(key => validScope(key) ? rows[key].filter(x => typeof x === "string").map(x => key.toUpperCase()+": "+x) : []));
++  const config = view.valid && !failed && executionGate.kill_switch_source === "CURRENT_PROCESS_CONFIGURATION" ? executionGate.kill_switches : null;
+   return (
+     <div>
++      <div role="status" style={{color:view.color,marginBottom:8}}>
++        {view.label} · {view.valid ? receipt.status : "UNVERIFIED RECEIPT"} · {view.saved ? receipt.generated_at : "SAVED TIME UNKNOWN"} · No current execution authorization.
++      </div>
++      <div style={{color:muted,marginBottom:8}}>PROCESS KILL CONFIG AT READ · {receipt.observed_at || "UNKNOWN"} · {["global","equity","options"].map(key => key.toUpperCase()+" "+(typeof config?.[key] === "boolean" ? config[key] ? "ON" : "OFF" : "UNKNOWN")).join(" / ")}</div>
+       <div className="command-mini-grid command-mini-grid-4 command-gate-grid" style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 8 }}>
+-        <MiniMetric k="GATE" v={gateDecision} color={gateColor} />
+-        <MiniMetric k="TRUTH" v={executionGate?.truth_grade || "--"} color={gateColor} />
+-        <MiniMetric k="EQUITY" v={executionGate?.truth?.execution?.equity_execution_enabled == null ? "--" : executionGate.truth.execution.equity_execution_enabled ? "ON" : "OFF"} color={executionGate?.truth?.execution?.equity_execution_enabled ? "#4ade80" : muted} />
+-        <MiniMetric k="OPTIONS" v={executionGate?.truth?.execution?.options_execution_enabled == null ? "--" : executionGate.truth.execution.options_execution_enabled ? "ON" : "OFF"} color={executionGate?.truth?.execution?.options_execution_enabled ? "#4ade80" : muted} />
++        <MiniMetric k="GATE" v={view.label} color={view.color} />
++        <MiniMetric k="SAVED TRUTH" v={view.saved ? receipt.saved_truth_grade || "--" : "--"} color={muted} />
++        <MiniMetric k="SAVED EQUITY" v={typeof flags?.equity_execution_enabled === "boolean" ? flags.equity_execution_enabled ? "ON" : "OFF" : "--"} color={muted} />
++        <MiniMetric k="SAVED OPTIONS" v={typeof flags?.options_execution_enabled === "boolean" ? flags.options_execution_enabled ? "ON" : "OFF" : "--"} color={muted} />
+       </div>
+       <div className="command-mini-grid command-mini-grid-2" style={{ marginTop: 10, display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8 }}>
+-        <GateList title="BLOCKERS" rows={executionGate?.blockers || []} color="#f87171" empty={executionGate?.blockers ? "No active blockers." : "Blockers unavailable."} />
+-        <GateList title="WARNINGS" rows={executionGate?.warnings || []} color="#fbbf24" empty={executionGate?.warnings ? "No active warnings." : "Warnings unavailable."} />
++        <GateList title="SAVED BLOCKERS BY SCOPE" rows={scope} color="#f87171" empty="Saved blockers unavailable." />
++        <GateList title="SAVED WARNING DETAILS" rows={warnings || []} color="#fbbf24" empty={warnings ? "No warning details in saved receipt." : "Saved warnings unavailable."} />
+       </div>
+     </div>
+   );
+@@ -902,7 +921,7 @@
+       <div style={{ color, fontSize: 8, letterSpacing: "0.14em", fontWeight: 800 }}>{title}</div>
+       {!rows.length ? (
+         <div style={{ color: muted, fontSize: 10, marginTop: 10 }}>{empty}</div>
+-      ) : rows.slice(0, 5).map((row, i) => (
++      ) : rows.map((row, i) => (
+         <div key={`${row}-${i}`} style={{ color: labelLight, fontSize: 10, marginTop: 7, lineHeight: 1.35 }}>
+           {row}
+         </div>
+--- a/frontend/src/components/FrontendAuditOct12.test.jsx
++++ b/frontend/src/components/FrontendAuditOct12.test.jsx
+@@ -338,3 +338,31 @@
+     expect(tape.textContent).not.toContain("LIVE");
+   });
+ });
++
++test("desktop header and sidebar distinguish retained PASS from a live authorization", async () => {
++  const now=new Date().toISOString();
++  const data={decision:"UNKNOWN",display_receipt:{display_only:true,source:"bot_state.data_truth_latest",status:"SAVED_FRESH",saved_decision:"PASS",saved_truth_grade:"A",generated_at:now,observed_at:now},saved_scope_counts:{system:0,equity:0,options:0},saved_scope_blockers:{system:[],equity:[],options:[]}};
++  fixtures.set("/execution_gate/overview",loaded(data));
++  await mount(shell());
++  const strip=container.querySelector(".terminal-execution-strip");
++  expect(strip.textContent).toContain("SAVED PASS");
++  expect(container.querySelector(".sidebar-system-health").textContent).toContain("SAVED PASS");
++  fixtures.set("/execution_gate/overview",loaded({...data,display_receipt:{...data.display_receipt,status:"SAVED_STALE"}}));
++  await mount(shell());
++  expect(strip.textContent).toContain("STALE PASS");
++  fixtures.set("/execution_gate/overview",{...loaded(data),error:new Error("offline")});
++  await mount(shell());
++  expect(strip.textContent).toContain("LAST SAVED PASS");
++});
++
++test("mobile gate labels saved evidence and separately sourced global kill",async()=>{
++  window.innerWidth=390;
++  const now=new Date().toISOString();
++  const data={decision:"UNKNOWN",display_receipt:{display_only:true,source:"bot_state.data_truth_latest",status:"SAVED_STALE",saved_decision:"BLOCK",saved_truth_grade:"F",generated_at:now,observed_at:now},saved_scope_counts:{system:1,equity:0,options:0},saved_scope_blockers:{system:["feed"],equity:[],options:[]}};
++  fixtures.set("/execution_gate/overview",loaded(data));
++  await mount(shell());
++  expect(container.querySelector(".mobile-command-deck").textContent).toContain("STALE BLOCK");
++  fixtures.set("/execution_gate/overview",loaded({...data,decision:"BLOCK",kill_switch_source:"CURRENT_PROCESS_CONFIGURATION",kill_switches:{global:true}}));
++  await mount(shell());
++  expect(container.querySelector(".mobile-command-deck").textContent).toContain("GLOBAL KILL");
++});
+--- a/frontend/src/components/CommandCenterLayout.test.jsx
++++ b/frontend/src/components/CommandCenterLayout.test.jsx
+@@ -1,6 +1,6 @@
+ import React from "react";
+ import { renderToString } from "react-dom/server.node";
+-import { ScanFunnel, PositionHeat, portfolioDisplayLoaded } from "./CommandCenterPage";
++import { ScanFunnel, PositionHeat, portfolioDisplayLoaded, GateConsole } from "./CommandCenterPage";
+ 
+ jest.mock("./CrtShell", () => ({ tokens: { accent: "#d7bd68", accent2: "#7df7de", muted: "#7d8796", labelLight: "#ddd" }, CrtShell: ({ children }) => <div>{children}</div> }));
+ jest.mock("sonner", () => ({ toast: jest.fn() }));
+@@ -49,3 +49,31 @@
+   expect(html).toContain("UNKNOWN");
+   expect(html).toContain("disabled");
+ });
++
++test("saved gate evidence keeps system/equity/options blocker counts and configurations separate",()=>{
++  const receipt={decision:"UNKNOWN",display_receipt:{display_only:true,source:"bot_state.data_truth_latest",status:"SAVED_STALE",saved_decision:"PASS",saved_truth_grade:"A",generated_at:"2026-12-24T17:00:00Z",observed_at:"2026-12-24T18:00:00Z"},
++    saved_scope_counts:{system:0,equity:2,options:1},saved_scope_blockers:{system:[],equity:["price","halt"],options:["risk"]},saved_execution:{equity_execution_enabled:true,options_execution_enabled:false},
++    saved_warnings:[],kill_switches:{global:false,equity:true,options:false},kill_switch_source:"CURRENT_PROCESS_CONFIGURATION"};
++  const result=text(<GateConsole executionGate={receipt}/>);
++  expect(result).toContain("STALE PASS");
++  expect(result).toContain("SYSTEM: 0 saved blocker(s)");
++  expect(result).toContain("EQUITY: 2 saved blocker(s)");
++  expect(result).toContain("OPTIONS: 1 saved blocker(s)");
++  expect(result).toContain("OPTIONS: risk");
++  expect(result).toContain("EQUITY ON / OPTIONS OFF");
++  expect(result).toContain("No current execution authorization");
++  expect(result).not.toContain("No active blockers");
++});
++test("legacy bare PASS, absent truth and failed config are not displayed as current gate clearance",()=>{
++  const result=text(<GateConsole executionGate={{decision:"PASS",blockers:[],warnings:[]}}/>);
++  expect(result).toContain("UNVERIFIED RECEIPT");
++  expect(result).toContain("SYSTEM: UNKNOWN");
++  expect(result).not.toContain("PASS");
++  expect(result).not.toContain("No active blockers");
++});
++test("contradictory HTTP 200 PASS and known system blockers cannot be a saved clearance",()=>{
++  const data={decision:"UNKNOWN",display_receipt:{display_only:true,source:"bot_state.data_truth_latest",status:"SAVED_FRESH",saved_decision:"PASS",saved_truth_grade:"A",generated_at:"2026-12-24T17:00:00Z",observed_at:"2026-12-24T18:00:00Z"},saved_scope_counts:{system:1,equity:0,options:0},saved_scope_blockers:{system:["feed"],equity:[],options:[]}};
++  const result=text(<GateConsole executionGate={data}/>);
++  expect(result).not.toContain("SAVED PASS");
++  expect(result).toContain("SYSTEM: UNKNOWN");
++});
