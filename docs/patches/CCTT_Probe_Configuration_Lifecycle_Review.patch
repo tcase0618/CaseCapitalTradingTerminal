@@ -1,0 +1,286 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -687,6 +687,8 @@
+         "refreshed_at": datetime.now(timezone.utc).isoformat(),
+         "status": status_payload,
+         "health": health,
++        "configuration_receipt": {"basis": "RUNNING_PROCESS_CONFIGURATION", "reload_performed": False,
++                                  "configuration_changes": "APPROVED_DEPLOY_OR_RESTART"},
+         "integrations": integrations,
+         "jobs": integration_svc.scheduled_jobs(),
+         "commands": integration_svc.telegram_commands(),
+--- a/backend/services/integration_status.py
++++ b/backend/services/integration_status.py
+@@ -4,24 +4,14 @@
+ import os
+ import asyncio
+ from datetime import datetime, timezone
+-from pathlib import Path
+ from typing import Any
+ 
+ import httpx
+-from dotenv import load_dotenv
+ 
+ from .db import get_db
+-
+-BACKEND_DIR = Path(__file__).resolve().parents[1]
+-
+ 
+ def _now_iso() -> str:
+     return datetime.now(timezone.utc).isoformat()
+-
+-
+-def _refresh_env() -> None:
+-    """Let Settings reflect backend/.env edits without requiring a restart."""
+-    load_dotenv(BACKEND_DIR / ".env", override=True)
+ 
+ 
+ def _row(
+@@ -88,7 +78,10 @@
+     - unchecked: only checked inside scan runtime, not by this status endpoint
+     - down: missing config or failed probe
+     """
+-    _refresh_env()
++    # Provider checks use the existing running-process configuration.
++    # Reloading dotenv here would mutate runtime safety/credential settings
++    # while other modules retain import-time constants. Configuration changes
++    # belong to an approved deployment/restart, never an operational probe.
+     out: list[dict[str, Any]] = []
+ 
+     alpaca_ok = False
+--- a/backend/tests/test_integration_passive_display.py
++++ b/backend/tests/test_integration_passive_display.py
+@@ -21,12 +21,9 @@
+     monkeypatch.setattr(svc,"get_db",lambda:db)
+     monkeypatch.setattr(data_quality,"get_db",lambda:db)
+     env=Mock()
+-    def simulated_probe():
+-        env()
+-        return []
+-    active=AsyncMock(side_effect=simulated_probe)
+-    monkeypatch.setattr(svc,"_refresh_env",env)
+-    monkeypatch.setattr(svc,"load_dotenv",Mock(side_effect=AssertionError("no dotenv")))
++    active=AsyncMock(return_value=[])
++    monkeypatch.setattr(svc,"_refresh_env",env,raising=False)
++    monkeypatch.setattr(svc,"load_dotenv",Mock(side_effect=AssertionError("no dotenv")),raising=False)
+     monkeypatch.setattr(svc,"integration_status",active)
+     return db,env,active
+ 
+@@ -97,7 +94,7 @@
+     monkeypatch.setattr(pricer,"has_finnhub",lambda:False)
+     r=await server.admin_backend_refresh()
+     assert r["ok"] is True
+-    active.assert_awaited_once();env.assert_called_once()
++    active.assert_awaited_once();env.assert_not_called()
+ 
+ @pytest.mark.asyncio
+ async def test_explicit_quality_producer_keeps_existing_score_and_retains_original_quality(monkeypatch):
+--- /dev/null
++++ b/backend/tests/test_probe_configuration_lifecycle.py
+@@ -0,0 +1,121 @@
++import os
++from types import SimpleNamespace
++from unittest.mock import AsyncMock,Mock
++import pytest
++import server
++from services import (integration_status as svc, data_quality, data_truth, execution_gate, options_desk,
++    public_execution, public_api, accountant_research, finance_toolkit_source, pricer, london_strategic_edge,
++    trade_floor, system_health)
++
++def setup(monkeypatch):
++    # All probe dependencies are simulated. Never load any actual dotenv,
++    # use actual broker credentials, or transmit a request.
++    for key,val in {"GLOBAL_EXECUTION_KILL":"true","ENABLE_OPTIONS_EXECUTION":"false",
++          "PUBLIC_ALLOW_MONITORED_EXIT_ONLY":"false","APCA_API_KEY_ID":"fixture-key",
++          "APCA_API_SECRET_KEY":"fixture-secret","FINNHUB_API_KEY":"fixture",
++          "TELEGRAM_BOT_TOKEN":"fixture","PUBLIC_API_ENABLED":"false",
++          "PUBLIC_LIVE_EQUITY_ENABLED":"false","PUBLIC_RESEARCH_ONLY":"true",
++          "ENABLE_TRADE_EXECUTION":"false"}.items():
++        monkeypatch.setenv(key,val)
++    monkeypatch.setattr(options_desk,"OPTIONS_EXECUTION_ENABLED",False)
++    def malicious_fixture_reload(*args,**kwargs):
++        # Demonstrates how override=True changes runtime readers but not
++        # module-level constants. Synthetic in-process fixture only.
++        monkeypatch.setenv("GLOBAL_EXECUTION_KILL","false")
++        monkeypatch.setenv("ENABLE_OPTIONS_EXECUTION","true")
++        monkeypatch.setenv("PUBLIC_ALLOW_MONITORED_EXIT_ONLY","true")
++        return True
++    loader=Mock(side_effect=malicious_fixture_reload)
++    monkeypatch.setattr(svc,"load_dotenv",loader,raising=False)
++    ping=AsyncMock(return_value=True)
++    public=AsyncMock(return_value={"ok":True,"connected":True,"config":{"research_only":True}})
++    account=AsyncMock(return_value={"equity":100,"cash":50})
++    lse=AsyncMock(return_value={"ok":True})
++    monkeypatch.setattr(svc,"_ping",ping)
++    monkeypatch.setattr(svc,"_latest",AsyncMock(return_value=None))
++    monkeypatch.setattr(svc,"_last_activity",AsyncMock(return_value=None))
++    monkeypatch.setattr(public_api,"status",public)
++    monkeypatch.setattr(trade_floor,"get_account",account)
++    monkeypatch.setattr(accountant_research,"status",lambda:{"ok":True,"configured":True})
++    monkeypatch.setattr(finance_toolkit_source,"status",lambda:{"configured":True})
++    monkeypatch.setattr(pricer,"source_label",lambda:"alpaca_fixture")
++    monkeypatch.setattr(london_strategic_edge,"health_probe",lse)
++    db=SimpleNamespace(bot_state=SimpleNamespace(find_one=AsyncMock(return_value=None),update_one=AsyncMock()))
++    monkeypatch.setattr(data_quality,"get_db",lambda:db)
++    return loader,ping,public,account,lse,db
++
++def assert_configuration_unchanged(loader):
++    loader.assert_not_called()
++    assert os.environ["GLOBAL_EXECUTION_KILL"]=="true"
++    assert execution_gate.kill_switch_state()["global"] is True
++    assert os.environ["ENABLE_OPTIONS_EXECUTION"]=="false"
++    assert data_truth._execution_flags()["options_execution_enabled"] is False
++    assert options_desk.OPTIONS_EXECUTION_ENABLED is False
++    assert public_execution.monitored_exit_override_enabled() is False
++
++@pytest.mark.asyncio
++async def test_active_integration_probe_does_not_override_process_configuration(monkeypatch):
++    loader,ping,public,account,lse,db=setup(monkeypatch)
++    rows=await svc.integration_status()
++    assert_configuration_unchanged(loader)
++    assert len(rows)==19
++    assert next(x for x in rows if x["key"]=="alpaca")["quality"]=="live"
++    for call in (public,account,lse):call.assert_awaited_once()
++    assert ping.await_count>=7
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("force",[False,True])
++async def test_internal_qc_probe_preserves_config_and_cache(monkeypatch,force):
++    loader,ping,public,account,lse,db=setup(monkeypatch)
++    rows=await data_quality._integration_rows(force_probe=force)
++    assert_configuration_unchanged(loader)
++    assert len(rows)==19 and next(x for x in rows if x["key"]=="integration:alpaca")["status"]=="LIVE"
++    db.bot_state.update_one.assert_awaited_once()
++    public.assert_awaited_once()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("source",["telegram","usaspending"])
++async def test_explicit_source_remediation_probes_without_reload(monkeypatch,source):
++    loader,ping,public,account,lse,db=setup(monkeypatch)
++    r=await data_quality._attempt_remediation({"key":"integration:"+source,"source":source,"label":source,"status":"DOWN"})
++    assert_configuration_unchanged(loader)
++    assert r["outcome"]=="live"
++    public.assert_awaited_once()
++
++@pytest.mark.asyncio
++async def test_manual_backend_refresh_probes_running_process_not_env_file(monkeypatch):
++    loader,ping,public,account,lse,db=setup(monkeypatch)
++    monkeypatch.setattr(system_health,"overview",AsyncMock(return_value={}))
++    monkeypatch.setattr(server,"status",AsyncMock(return_value={"bot":{"online":True}}))
++    monkeypatch.setattr(server,"log_activity",AsyncMock())
++    monkeypatch.setattr(pricer,"has_massive",lambda:False)
++    monkeypatch.setattr(pricer,"has_finnhub",lambda:False)
++    r=await server.admin_backend_refresh()
++    assert_configuration_unchanged(loader)
++    assert r["ok"] and len(r["integrations"])==19
++    assert r["configuration_receipt"]=={"basis":"RUNNING_PROCESS_CONFIGURATION","reload_performed":False,"configuration_changes":"APPROVED_DEPLOY_OR_RESTART"}
++    public.assert_awaited_once()
++
++@pytest.mark.asyncio
++async def test_truth_aggregation_does_not_mutate_runtime_gate(monkeypatch):
++    from services import case_court,portfolio_manager,postgres_store
++    loader,ping,public,account,lse,db=setup(monkeypatch)
++    db.scan_results=SimpleNamespace(find_one=AsyncMock(return_value=None))
++    db.data_truth_snapshots=SimpleNamespace(insert_one=AsyncMock())
++    monkeypatch.setattr(data_truth,"get_db",lambda:db)
++    monkeypatch.setattr(data_quality,"_live_positions_row",AsyncMock(return_value=(data_quality._qc_row("live_positions","Positions","LIVE",critical=True,source="fixture"),{})))
++    monkeypatch.setattr(data_quality,"_options_risk_row",AsyncMock(return_value=data_quality._qc_row("options_risk","Risk","LIVE",critical=True,source="fixture")))
++    monkeypatch.setattr(data_quality,"_latest_scan_row",AsyncMock(return_value=data_quality._qc_row("latest_scan","Scan","LIVE",critical=True,source="fixture")))
++    monkeypatch.setattr(data_quality,"_latest_remediation",AsyncMock(return_value=None))
++    monkeypatch.setattr(portfolio_manager,"latest_portfolio_plan",AsyncMock(return_value={}))
++    monkeypatch.setattr(options_desk,"candidates",AsyncMock(return_value={}))
++    monkeypatch.setattr(case_court,"latest",AsyncMock(return_value={}))
++    monkeypatch.setattr(postgres_store,"mirror_document",AsyncMock())
++    monkeypatch.setattr(postgres_store,"upsert_snapshot",AsyncMock())
++    result=await data_truth.overview(force_refresh=False,persist=True)
++    assert_configuration_unchanged(loader)
++    assert result["execution"]["options_execution_enabled"] is False
++    assert result["persistence"]["ok"] is True
++    db.data_truth_snapshots.insert_one.assert_awaited_once()
++    assert db.bot_state.update_one.await_count==2 # retained integrations, then truth
++    public.assert_awaited_once()
+--- a/frontend/src/components/guardedPost.js
++++ b/frontend/src/components/guardedPost.js
+@@ -3,6 +3,7 @@
+ 
+ const pending = new Set();
+ export function scope(path, body, config) {
++  if (path === "/admin/backend_refresh") return "Refresh backend and provider diagnostics; configuration changes require an approved deployment or restart";
+   if (path === "/scan/full_terminal") return "Run a full terminal cycle including eligible orders and Telegram reports";
+   if (path === "/scan/run") return "Save a scan without placing orders and possibly send Telegram reports";
+   if (path === "/scan/dispatch") return "Send the latest scan report to Telegram";
+--- a/frontend/src/components/IntegrationReceipt.jsx
++++ b/frontend/src/components/IntegrationReceipt.jsx
+@@ -37,13 +37,17 @@
+   if (!stamp(data?.refreshed_at)||!Array.isArray(data?.integrations)) return null;
+   const rows=data.integrations.filter(x=>x && knownKeys.includes(x.key))
+     .map(x=>({key:x.key,quality:configurationOnly.includes(x.key)?"CONFIGURATION ONLY":qualitySet.includes(String(x.quality||"").toUpperCase())?String(x.quality).toUpperCase():"UNVERIFIED"}));
+-  return {at:data.refreshed_at,rows};
++  const config=data.configuration_receipt;
++  const configurationConfirmed=config?.basis==="RUNNING_PROCESS_CONFIGURATION" &&
++    config.reload_performed===false && config.configuration_changes==="APPROVED_DEPLOY_OR_RESTART";
++  return {at:data.refreshed_at,rows,configurationConfirmed};
+ }
+ 
+ export function ManualIntegrationReceipt({receipt}) {
+   if (!receipt) return null;
+   return <div role="status" data-testid="manual-integration-receipt" style={{color:"#fbbf24",fontSize:10,marginBottom:10,overflowWrap:"anywhere"}}>
+     <div>LAST EXPLICIT INTEGRATION PROBE · {receipt.at} · reported at action time only</div>
++    <div data-testid="manual-probe-configuration">{receipt.configurationConfirmed ? "Running configuration retained; changes require approved deployment or restart." : "Configuration reload status unverified."}</div>
+     <div>{receipt.rows.length?receipt.rows.map(row=>row.key+": "+row.quality).join(" · "):"No usable returned probe rows"}</div>
+   </div>;
+ }
+--- a/frontend/src/components/SettingsPage.jsx
++++ b/frontend/src/components/SettingsPage.jsx
+@@ -421,7 +421,7 @@
+               <button data-testid="settings-force-backend-boot" onClick={forceBootBackend} disabled={backendBooting || !canBootLocal} title={canBootLocal ? "Local desktop backend only" : "Not available for web or cloud backend"} style={btnDanger}>
+                 [ {backendBooting ? "BOOTING" : "FORCE BOOT BACKEND"} ]
+               </button>
+-              <button data-testid="settings-backend-link-refresh" onClick={refreshBackendLink} disabled={backendRefreshing} style={btnTeal}>
++              <button data-testid="settings-backend-link-refresh" title="Refresh running backend diagnostics; configuration changes require approved deployment or restart" onClick={refreshBackendLink} disabled={backendRefreshing} style={btnTeal}>
+                 [ {backendRefreshing ? "REFRESHING" : "BACKEND LINK REFRESH"} ]
+               </button>
+             </div>}>
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -452,7 +452,7 @@
+         <button type="button" className="workspace-icon-button" title="Reload displayed data" aria-label="Reload displayed data" aria-busy={displayRefreshing} disabled={displayRefreshing} onClick={() => refresh(true)}><RefreshCw size={15} /></button>
+       </div>
+       <div className={`command-control-grid command-center-grid workspace-view-${workspaceView}`} style={commandGrid}>
+-        <OpsPanel title="SCAN FUNNEL" sub="TODAY" action={<button data-testid="backend-refresh-command-center" onClick={refreshBackend} disabled={backendRefreshing} style={tinyButton(accent2)}>{backendRefreshing ? "SYNC" : "REFRESH"}</button>}>
++        <OpsPanel title="SCAN FUNNEL" sub="TODAY" action={<button data-testid="backend-refresh-command-center" title="Refresh running backend diagnostics; configuration changes require approved deployment or restart" onClick={refreshBackend} disabled={backendRefreshing} style={tinyButton(accent2)}>{backendRefreshing ? "SYNC" : "REFRESH"}</button>}>
+           <ScanFunnel scan={scan} scanFunnel={scanFunnel} pmSummary={pmSummary} gateDecision={gateDecision} livePositions={livePositions} />
+         </OpsPanel>
+ 
+--- a/frontend/src/components/SettingsDisplay.test.jsx
++++ b/frontend/src/components/SettingsDisplay.test.jsx
+@@ -285,9 +285,11 @@
+   await renderPage();
+   const confirm=jest.spyOn(window,"confirm").mockReturnValue(true);
+   explicitPosts=1;
+-  axios.post.mockResolvedValueOnce({data:{ok:true,refreshed_at:"2026-10-08T15:00:00Z",status:{bot:{online:true}},integrations:[{key:"alpaca",quality:"live",detail:"secret"}]}});
++  axios.post.mockResolvedValueOnce({data:{ok:true,refreshed_at:"2026-10-08T15:00:00Z",status:{bot:{online:true}},configuration_receipt:{basis:"RUNNING_PROCESS_CONFIGURATION",reload_performed:false,configuration_changes:"APPROVED_DEPLOY_OR_RESTART"},integrations:[{key:"alpaca",quality:"live",detail:"secret"}]}});
+   await act(async()=>{container.querySelector('[data-testid="settings-backend-link-refresh"]').click();await flush()});
+   expect(container.querySelector('[data-testid="manual-integration-receipt"]').textContent).toContain("alpaca: LIVE");
++  expect(container.querySelector('[data-testid="manual-probe-configuration"]').textContent).toContain("Running configuration retained");
++  expect(confirm.mock.calls[0][0]).toContain("approved deployment or restart");
+   expect(container.querySelector('[data-testid="manual-integration-receipt"]').textContent).not.toContain("secret");
+   expect(container.querySelector('[data-testid="integ-price_path"]').textContent).toContain("SAVED");
+   await advance(30000);
+@@ -302,3 +304,16 @@
+   expect(container.querySelector('[data-testid="integration-receipt"]').textContent).toContain("UNVERIFIED RECEIPT");
+   expect(container.querySelector('[data-testid="integ-price_path"]')).toBeNull();
+ });
++
++
++test("old manual response does not falsely confirm that configuration stayed unchanged",async()=>{
++  fixtures["/admin/integration_status"]=retainedIntegration();
++  await renderPage();
++  const confirm=jest.spyOn(window,"confirm").mockReturnValue(true);
++  explicitPosts=1;
++  axios.post.mockResolvedValueOnce({data:{ok:true,refreshed_at:"2026-10-08T15:00:00Z",status:{bot:{online:true}},integrations:[{key:"alpaca",quality:"live"}]}});
++  await act(async()=>{container.querySelector('[data-testid="settings-backend-link-refresh"]').click();await flush()});
++  expect(container.querySelector('[data-testid="manual-probe-configuration"]').textContent).toContain("Configuration reload status unverified");
++  expect(container.querySelector('[data-testid="manual-probe-configuration"]').textContent).not.toContain("Running configuration retained");
++  confirm.mockRestore();
++});
