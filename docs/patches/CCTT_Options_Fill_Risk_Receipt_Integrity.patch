@@ -1,0 +1,368 @@
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -7,6 +7,7 @@
+ 
+ import asyncio
+ import logging
++import math
+ import os
+ import re
+ import html
+@@ -2154,11 +2155,88 @@
+     return max(0, _safe_int(order.get("filled_qty")))
+ 
+ 
++def _sync_route_key(payload: dict[str, Any]) -> tuple | None:
++    """Masked route is a consistency check, not returned account identity."""
++    route = payload.get("route")
++    if not isinstance(route, dict) or route.get("ok") is not True:
++        return None
++    if not all(isinstance(route.get(k), str) and route[k].strip()
++               for k in ("options_key_id", "base_url")) or type(route.get("paper_only")) is not bool:
++        return None
++    return tuple(route.get(k) for k in ("options_key_id", "equity_key_id", "base_url", "paper_only"))
++
++
++def _receipt_readable(payload: dict[str, Any], kind: str) -> bool:
++    receipt = payload.get("position_fetch_receipt" if kind == "positions" else "order_fetch_receipt")
++    if not isinstance(receipt, dict) or payload.get("configured") is not True or not _sync_route_key(payload):
++        return False
++    timestamp = _parse_dt(receipt.get("observed_at"))
++    return bool(receipt.get("http_status") == 200 and receipt.get("status") in {"VERIFIED", "UNVERIFIED"} and timestamp and timestamp.tzinfo
++                and 0 <= (datetime.now(timezone.utc) - timestamp).total_seconds() <= 120
++                and isinstance(payload.get(kind), list))
++
++
++def _valid_option_position_row(row: Any) -> bool:
++    if not isinstance(row, dict) or not isinstance(row.get("symbol"), str) or not row["symbol"].strip():
++        return False
++    if row["symbol"] != row["symbol"].strip():
++        return False
++    if not _parse_occ_symbol(row["symbol"]):
++        return True  # non-option row, excluded from option reconciliation
++    value = row.get("qty")
++    if isinstance(value, bool):
++        return False
++    try:
++        n = float(value)
++        return math.isfinite(n) and n.is_integer() and n != 0
++    except (TypeError, ValueError, OverflowError):
++        return False
++
++
++def _list_reconciliation_issue(payload: dict[str, Any], kind: str, limit: int | None = None) -> str | None:
++    if not _receipt_readable(payload, kind):
++        return kind + "_receipt_unavailable"
++    rows = payload[kind]
++    receipt = payload["position_fetch_receipt" if kind == "positions" else "order_fetch_receipt"]
++    if receipt.get("status") != "VERIFIED" or type(receipt.get("returned_rows")) is not int or receipt["returned_rows"] != len(rows):
++        return kind + "_receipt_unverified"
++    if kind == "positions":
++        if not all(_valid_option_position_row(row) for row in rows):
++            return "positions_row_invalid"
++        ids = [row["symbol"].upper() for row in rows]
++    else:
++        if receipt.get("status_filter") != "all" or type(receipt.get("requested_limit")) is not int or receipt["requested_limit"] != limit or len(rows) > limit:
++            return "orders_scope_mismatch"
++        if not all(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip()
++                   and isinstance(row.get("symbol"), str) and row["symbol"].strip() for row in rows):
++            return "orders_row_invalid"
++        ids = [row["id"] for row in rows]
++    return kind + "_duplicate_identity" if len(set(ids)) != len(ids) else None
++
++
++def _sync_receipt_basis(pos: dict[str, Any], ords: dict[str, Any], limit: int) -> dict[str, Any]:
++    issues = [x for x in (_list_reconciliation_issue(pos, "positions"), _list_reconciliation_issue(ords, "orders", limit)) if x]
++    if _sync_route_key(pos) != _sync_route_key(ords):
++        issues.append("masked_route_mismatch")
++    return {"coverage": "UNVERIFIED" if issues else "VERIFIED_RETURNED_SCOPE",
++            "coverage_issues": issues, "position_fetch_receipt": pos.get("position_fetch_receipt"),
++            "order_fetch_receipt": ords.get("order_fetch_receipt")}
++
++
+ async def sync_fills(limit: int = 500) -> dict[str, Any]:
+     """Convert Alpaca option fills into durable Options Desk trade records."""
+     db = get_db()
+     live_orders = await orders(status="all", limit=limit)
+     live_positions = await positions()
++    basis = _sync_receipt_basis(live_positions, live_orders, limit)
++    if basis["coverage_issues"]:
++        # Defer ledger reconciliation only. The independent position monitor
++        # still runs via its existing path; no buy/sell orders are submitted here.
++        result = {"ok": False, "reason": "options_fill_reconciliation_deferred", **basis,
++                  "upserted": 0, "closed": 0, "ignored": 0, "active_symbols": None,
++                  "fill_notifications": 0, "fill_message_sent": False}
++        await db.options_desk_fill_sync.insert_one(stamped({**result, "synced_at": _now(), "position_symbols": None}))
++        return result
+     position_by_symbol = {
+         str(p.get("symbol") or "").upper(): p
+         for p in live_positions.get("positions") or []
+@@ -2393,6 +2471,7 @@
+                 {"$set": {"telegram.fill_sent": True, "telegram.fill_sent_at": _now()}},
+             )
+     await db.options_desk_fill_sync.insert_one(stamped({
++        **basis, "ok": True,
+         "synced_at": _now(),
+         "upserted": upserted,
+         "closed": closed,
+@@ -2401,7 +2480,7 @@
+         "fill_message_sent": fill_message_sent,
+         "position_symbols": sorted(position_symbols),
+     }))
+-    return {"ok": True, "upserted": upserted, "closed": closed, "ignored": ignored, "fill_notifications": len(fill_notifications), "fill_message_sent": fill_message_sent, "active_symbols": sorted(position_symbols)}
++    return {"ok": True, **basis, "upserted": upserted, "closed": closed, "ignored": ignored, "fill_notifications": len(fill_notifications), "fill_message_sent": fill_message_sent, "active_symbols": sorted(position_symbols)}
+ 
+ 
+ async def trades(limit: int = 100, sync_live: bool = True) -> dict[str, Any]:
+@@ -2767,12 +2846,26 @@
+     closed: list[dict[str, Any]] = []
+     pending_closes: list[dict[str, Any]] = []
+     errors: list[dict[str, Any]] = []
+-    for p in pos.get("positions") or []:
++    issue = _list_reconciliation_issue(pos, "positions")
++    if issue:
++        errors.append({"reason": issue, "scope": "position_coverage"})
++    # A partial but readable response can still contain an independent valid
++    # holding. Never run a position twice or infer absence from a failed read.
++    read_rows = pos["positions"] if _receipt_readable(pos, "positions") else []
++    identities: dict[str, int] = {}
++    for row in read_rows:
++        if isinstance(row, dict) and isinstance(row.get("symbol"), str):
++            symbol = row["symbol"].upper()
++            identities[symbol] = identities.get(symbol, 0) + 1
++    for p in read_rows:
++        if not _valid_option_position_row(p) or identities.get(p["symbol"].upper()) != 1:
++            continue
+         symbol = str(p.get("symbol") or "").upper()
+         if not _parse_occ_symbol(symbol):
+             continue
+         qty = _safe_int(p.get("qty"))
+         if qty <= 0:
++            errors.append({"symbol": symbol, "reason": "short_option_not_covered", "scope": "position_coverage"})
+             continue
+         snap = await _option_snapshot(symbol)
+         price_context = _option_position_context(p, snap)
+@@ -3018,8 +3111,10 @@
+     checked_at = _now()
+     position_receipt = pos.get("position_fetch_receipt")
+     position_route = pos.get("route")
++    coverage = "UNVERIFIED" if issue or any(e.get("scope") == "position_coverage" for e in errors) else "VERIFIED_RETURNED_SCOPE"
++    result_ok = coverage != "UNVERIFIED" and not errors
+     await db.options_desk_risk_checks.insert_one(stamped({
+-        "ok": True,
++        "ok": result_ok, "position_coverage": coverage,
+         "checked_at": checked_at,
+         "position_fetch_receipt": position_receipt,
+         "position_route": position_route,
+@@ -3032,8 +3127,9 @@
+         "checks": checks,
+     }))
+     if closed:
+-        await log_activity(f"Options risk monitor closed {len(closed)} hard-stop position(s)", "warn", {"closed": closed})
+-    return {"ok": True, "checked_at": checked_at, "position_fetch_receipt": position_receipt,
++        await log_activity(f"Options risk monitor reported {len(closed)} close request(s); fills unconfirmed", "warn", {"closed": closed})
++    return {"ok": result_ok, "position_coverage": coverage, "reason": issue or ("risk_check_errors" if errors else None),
++            "checked_at": checked_at, "position_fetch_receipt": position_receipt,
+             "position_route": position_route,
+             "hard_stop_pct": OPTIONS_HARD_STOP_PCT, "enforce_hard_stop": enforce_hard_stop,
+             "positions_checked": len(checks), "closed": closed, "pending_closes": pending_closes, "errors": errors, "checks": checks}
+@@ -3043,16 +3139,22 @@
+     db = get_db()
+     pos = await positions()
+     ords = await orders(status="all", limit=100)
++    basis = _sync_receipt_basis(pos, ords, 100)
+     fill = await sync_fills()
+     risk = await monitor_open_positions(enforce_hard_stop=True)
++    positions_ok = _list_reconciliation_issue(pos, "positions") is None
++    orders_ok = _list_reconciliation_issue(ords, "orders", 100) is None
++    ok = not basis["coverage_issues"] and fill.get("ok") is True and risk.get("ok") is True
++    result = {"ok": ok, **basis, "positions": len(pos["positions"]) if positions_ok else None,
++              "orders": len(ords["orders"]) if orders_ok else None, "fill": fill, "risk": risk}
++    if not ok:
++        result["coverage"] = "UNVERIFIED"
++        result["reason"] = "options_sync_incomplete"
+     await db.options_desk_sync.insert_one(stamped({
+-        "positions": pos.get("positions", []),
+-        "orders": ords.get("orders", []),
+-        "fill": fill,
+-        "risk": risk,
+-        "synced_at": _now(),
++        **result, "positions": pos["positions"] if positions_ok else None,
++        "orders": ords["orders"] if orders_ok else None, "synced_at": _now(),
+     }))
+-    return {"ok": True, "positions": len(pos.get("positions", [])), "orders": len(ords.get("orders", [])), "fill": fill, "risk": risk}
++    return result
+ 
+ 
+ async def latest_risk_check() -> dict[str, Any]:
+--- /dev/null
++++ b/backend/tests/test_options_sync_coverage.py
+@@ -0,0 +1,121 @@
++"""Offline fixtures: no orders, provider calls or real database."""
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++from datetime import datetime, timezone, timedelta
++
++import pytest
++from services import options_desk as desk
++
++SYMBOL="AAA261218C00100000"
++ROUTE={"ok":True,"options_key_id":"mock-key","equity_key_id":"other","base_url":"https://fixture.invalid","paper_only":True}
++BUY={"symbol":SYMBOL,"id":"buy-1","status":"filled","side":"buy","filled_qty":"2","filled_avg_price":"1.25","filled_at":"2026-10-08T14:00:00Z"}
++POS={"symbol":SYMBOL,"qty":"2","avg_entry_price":"1.25","current_price":"1.5"}
++
++def packet(kind, rows, *, status="VERIFIED", route=ROUTE, **receipt_fields):
++    receipt={"status":status,"returned_rows":len(rows) if isinstance(rows,list) else None,"observed_at":desk._now(),"http_status":200}
++    if kind=="orders":receipt.update(status_filter="all",requested_limit=500)
++    receipt.update(receipt_fields)
++    return {kind:rows,"route":route,"configured":True,("position" if kind=="positions" else "order")+"_fetch_receipt":receipt}
++
++def stub(monkeypatch, pos, order=None):
++    def col():
++        return SimpleNamespace(find_one=AsyncMock(return_value=None),update_one=AsyncMock(),update_many=AsyncMock(),insert_one=AsyncMock())
++    db=SimpleNamespace(options_desk_trades=col(),options_desk_orders=col(),options_desk_fill_sync=col(),options_desk_risk_checks=col(),options_desk_sync=col())
++    db.options_desk_trades.find_one.return_value={"status":"active","exit_policy":{"peak_premium":3},"telegram":{"fill_sent":True}}
++    monkeypatch.setattr(desk,"get_db",lambda:db)
++    monkeypatch.setattr(desk,"positions",AsyncMock(return_value=pos))
++    monkeypatch.setattr(desk,"orders",AsyncMock(return_value=order or packet("orders",[BUY])))
++    monkeypatch.setattr(desk,"_option_snapshot",AsyncMock(return_value={"ok":False}))
++    monkeypatch.setattr(desk,"_send_grouped_fill_message",AsyncMock(return_value=False))
++    from services import lottery
++    monkeypatch.setattr(lottery,"record_filled_lottery_entry",AsyncMock())
++    monkeypatch.setattr(desk,"close",AsyncMock(side_effect=AssertionError("no actual orders")))
++    return db
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("status,rows,kwargs",[
++    ("UNAVAILABLE",[],{"http_status":503}),
++    ("UNVERIFIED",[],{}),
++    ("VERIFIED",[],{"returned_rows":1}),
++    ("VERIFIED",[POS,POS],{}),
++    ("VERIFIED",[{**POS,"qty":"NaN"}],{}),
++    ("VERIFIED",[{**POS,"qty":True}],{}),
++    ("VERIFIED",[],{"observed_at":(datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()}),
++])
++async def test_fill_sync_does_not_rewrite_trade_on_unverified_position_book(monkeypatch,status,rows,kwargs):
++    db=stub(monkeypatch,packet("positions",rows,status=status,**kwargs))
++    result=await desk.sync_fills()
++    assert result["ok"] is False and result["active_symbols"] is None
++    assert result["coverage"]=="UNVERIFIED"
++    db.options_desk_trades.update_one.assert_not_awaited()
++    db.options_desk_orders.update_one.assert_not_awaited()
++    assert db.options_desk_fill_sync.insert_one.await_args.args[0]["coverage"]=="UNVERIFIED"
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("orders",[
++    packet("orders",[],status="UNAVAILABLE",http_status=503),
++    packet("orders",[BUY,BUY]),
++    packet("orders",[BUY],route={**ROUTE,"options_key_id":"other-key"}),
++    packet("orders",[BUY],status_filter="open"),
++])
++async def test_fill_sync_does_not_treat_failed_or_foreign_orders_as_valid(monkeypatch,orders):
++    db=stub(monkeypatch,packet("positions",[]),orders)
++    result=await desk.sync_fills()
++    assert result["ok"] is False and result["coverage"]=="UNVERIFIED"
++    db.options_desk_trades.update_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("rows,expected",[( [],"flat_no_position"),([POS],"active")])
++async def test_verified_books_preserve_incumbent_success(monkeypatch,rows,expected):
++    db=stub(monkeypatch,packet("positions",rows))
++    result=await desk.sync_fills()
++    assert result["ok"] is True and result["coverage"]=="VERIFIED_RETURNED_SCOPE"
++    assert db.options_desk_trades.update_one.await_args.args[1]["$set"]["status"]==expected
++    assert result["active_symbols"]==([SYMBOL] if rows else [])
++    desk.close.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_sync_reports_unknown_instead_of_empty_and_runs_independent_monitor(monkeypatch):
++    db=stub(monkeypatch,packet("positions",[],status="UNAVAILABLE",http_status=503),packet("orders",[],status="UNAVAILABLE",http_status=503,requested_limit=100))
++    monkeypatch.setattr(desk,"sync_fills",AsyncMock(return_value={"ok":False,"coverage":"UNVERIFIED","upserted":0}))
++    monkeypatch.setattr(desk,"monitor_open_positions",AsyncMock(return_value={"ok":False,"positions_checked":0}))
++    result=await desk.sync()
++    assert result["ok"] is False and result["positions"] is None and result["orders"] is None
++    desk.monitor_open_positions.assert_awaited_once_with(enforce_hard_stop=True)
++    assert db.options_desk_sync.insert_one.await_args.args[0]["coverage"]=="UNVERIFIED"
++
++@pytest.mark.asyncio
++async def test_risk_monitor_missing_book_is_not_success(monkeypatch):
++    db=stub(monkeypatch,packet("positions",[],status="UNAVAILABLE",http_status=503))
++    result=await desk.monitor_open_positions(enforce_hard_stop=False)
++    assert result["ok"] is False and result["position_coverage"]=="UNVERIFIED"
++    assert result["positions_checked"]==0 and result["errors"]
++    assert db.options_desk_risk_checks.insert_one.await_args.args[0]["ok"] is False
++    desk._option_snapshot.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_monitor_verified_empty_book_is_success(monkeypatch):
++    db=stub(monkeypatch,packet("positions",[]))
++    result=await desk.monitor_open_positions(enforce_hard_stop=False)
++    assert result["ok"] is True and result["position_coverage"]=="VERIFIED_RETURNED_SCOPE"
++    assert result["positions_checked"]==0 and not result["errors"]
++
++@pytest.mark.asyncio
++async def test_partial_book_does_not_suppress_independent_valid_risk_check(monkeypatch):
++    other={**POS,"symbol":"BBB261218C00100000"}
++    db=stub(monkeypatch,packet("positions",[POS,POS,other,{"symbol":"BAD261218C00100000","qty":"NaN"}],status="UNVERIFIED",returned_rows=None))
++    db.options_desk_trades.find_one.return_value=None
++    monkeypatch.setattr(desk,"_send_ratchet_message",AsyncMock(return_value=False))
++    result=await desk.monitor_open_positions(enforce_hard_stop=False)
++    assert result["ok"] is False and result["position_coverage"]=="UNVERIFIED"
++    assert [c["symbol"] for c in result["checks"]]==[other["symbol"]]
++    desk._option_snapshot.assert_awaited_once_with(other["symbol"])
++    desk.close.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_short_option_not_reported_as_reviewed_or_closed(monkeypatch):
++    db=stub(monkeypatch,packet("positions",[{**POS,"qty":"-2"}]))
++    result=await desk.monitor_open_positions(enforce_hard_stop=False)
++    assert not result["ok"] and result["position_coverage"]=="UNVERIFIED"
++    assert result["errors"]==[{"symbol":SYMBOL,"reason":"short_option_not_covered","scope":"position_coverage"}]
++    desk.close.assert_not_awaited()
+--- a/frontend/src/components/OptionsDeskPage.jsx
++++ b/frontend/src/components/OptionsDeskPage.jsx
+@@ -854,18 +854,18 @@
+   return {rows:visible?.rows||[],receipt:visible?.receipt,route:visible?.route,state,label};
+ }
+ function riskHistory(risk,failed) {
+-  const recorded=isDeskRecord(risk) && risk.ok===true && !risk.error && validObservedAt(risk.checked_at) &&
++  const recorded=isDeskRecord(risk) && typeof risk.ok==="boolean" && !risk.error && validObservedAt(risk.checked_at) &&
+     Array.isArray(risk.checks) && validCount(risk.positions_checked) && risk.positions_checked===risk.checks.length &&
+     risk.checks.every(row=>isDeskRecord(row) && typeof row.symbol==="string" && row.symbol.trim());
+   const rows=recorded?risk.checks:[];
+   const receipt=risk?.position_fetch_receipt;
+-  const coverage=recorded&&!failed && receipt?.status==="VERIFIED" && receipt.http_status===200 &&
++  const coverage=recorded&&risk.ok===true&&!failed && risk.position_coverage!=="UNVERIFIED" && receipt?.status==="VERIFIED" && receipt.http_status===200 &&
+     validObservedAt(receipt.observed_at) && Date.parse(receipt.observed_at)<=Date.parse(risk.checked_at) &&
+     validCount(receipt.returned_rows) && receipt.returned_rows===rows.length && Array.isArray(risk.errors) && !risk.errors.length &&
+     new Set(rows.map(row=>row.symbol)).size===rows.length &&
+     rows.every(row=>validObservedAt(row.checked_at) && Date.parse(row.checked_at)<=Date.parse(risk.checked_at) &&
+       Date.parse(row.checked_at)>=Date.parse(receipt.observed_at) && finiteNumber(row.qty)>0);
+-  const label=!recorded?"Risk history unavailable.":(failed?"LAST LOADED":"LAST RECORDED")+" · "+risk.checked_at+" · "+(coverage?rows.length+" recorded checks":"position coverage unknown")+" · not current protection";
++  const label=!recorded?"Risk history unavailable.":(failed||risk.ok===false?"LAST LOADED / DEGRADED":"LAST RECORDED")+" · "+risk.checked_at+" · "+(coverage?rows.length+" recorded checks":"position coverage unknown")+" · not current protection";
+   return {recorded,coverage,rows,label};
+ }
+ 
+--- a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
++++ b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+@@ -324,3 +324,20 @@
+   expect(intel()).toContain("$MSFT");expect(intel()).toContain("SYNCING");expect(intel()).not.toContain("0 / 0.25");
+   expect(axios.post).not.toHaveBeenCalled();
+ });
++
++test("degraded risk sweep retains partial recorded checks without claiming full coverage",async()=>{
++  deskData({positions:posReceipt([posRow]),risk:riskReceipt([checkRow],{ok:false,position_coverage:"UNVERIFIED",errors:[{reason:"positions_receipt_unverified"}]})});
++  await mount();
++  expect(sectionText("OPTIONS RISK MONITOR")).toContain("DEGRADED");
++  expect(sectionText("OPTIONS RISK MONITOR")).toContain("position coverage unknown");
++  expect(sectionText("OPTIONS RISK MONITOR")).toContain(posSymbol);
++  expect(sectionText("POSITION PROFILE")).toContain("RISK MATCH UNKNOWN");
++});
++test("incomplete fill sync does not toast a successful zero-fill refresh",async()=>{
++  const confirm=jest.spyOn(window,"confirm").mockReturnValue(true);
++  axios.post.mockResolvedValue({data:{ok:false,reason:"options_sync_incomplete",coverage:"UNVERIFIED",fill:{ok:false,upserted:0},risk:{ok:false,positions_checked:0}}});
++  await mount();await click("SYNC DESK");
++  expect(container.textContent).toContain("NOT CONFIRMED");
++  expect(container.textContent).not.toContain("SYNC: 0 RECORDED FILLS");
++  confirm.mockRestore();
++});
