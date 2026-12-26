@@ -1,0 +1,419 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -2774,7 +2774,7 @@
+ @api.get("/portfolio_manager/options/latest")
+ async def portfolio_manager_options_latest():
+     from services import options_desk
+-    return await options_desk.candidates()
++    return await options_desk.display_candidate_snapshot()
+ 
+ 
+ @api.get("/portfolio_manager/strategy-contracts/latest")
+@@ -2882,7 +2882,7 @@
+ @api.get("/options_desk/candidates")
+ async def options_desk_candidates():
+     from services import options_desk
+-    return await options_desk.candidates()
++    return await options_desk.display_candidate_snapshot()
+ 
+ 
+ @api.post("/options_desk/candidates/refresh")
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -1541,6 +1541,68 @@
+         "options_data_policy": _options_data_policy(alpaca_refreshes),
+         "summary": _summary(out),
+         "candidates": out,
++    }
++
++
++async def display_candidate_snapshot() -> dict[str, Any]:
++    """Read the retained queue only. Never run a scan, normalize qualification, or write.
++
++    An empty collection is not a retained successful zero-result build: the
++    existing producer deletes the queue before inserting and saves no empty receipt.
++    """
++    def instant(value):
++        dt = _parse_dt(value)
++        return dt if dt is not None and dt.tzinfo is not None else None
++
++    status = "UNAVAILABLE"
++    rows = []
++    latest = cached = generated = None
++    summary = {key: None for key in _summary([])}
++    try:
++        db = get_db()
++        raw = await db.options_desk_candidates.find({}, {"_id": 0}).sort("pm_score", -1).to_list(101)
++        scan = await db.scan_results.find_one({}, {"_id": 0, "finished_at": 1}, sort=[("finished_at", -1)])
++        latest = (scan or {}).get("finished_at")
++        if not raw:
++            status = "NO_RETAINED_ROWS"
++        elif len(raw) > 100 or any(
++            not isinstance(row, dict) or not isinstance(row.get("candidate_id"), str)
++            or not row["candidate_id"].strip() or not isinstance(row.get("ticker"), str)
++            or not row["ticker"].strip() or not isinstance(row.get("instrument", {}), dict)
++            for row in raw
++        ) or len({row["candidate_id"] for row in raw}) != len(raw):
++            status = "UNVERIFIED_ROWS"
++        else:
++            scans = [instant(row.get("scan_finished_at")) for row in raw]
++            times = [instant(row.get("generated_at")) for row in raw]
++            if None in scans or None in times or not instant(latest) or any(t < a for t, a in zip(times, scans)):
++                status = "UNVERIFIED_SCAN"
++            elif len(set(scans)) != 1:
++                status = "MIXED_SCAN"
++            else:
++                cached = raw[0]["scan_finished_at"]
++                generated = raw[times.index(max(times))]["generated_at"]
++                status = "RETAINED_MATCH" if scans[0] == instant(latest) else "RETAINED_STALE"
++            rows = [{**row, "saved_manual_fire_ready": row.get("manual_fire_ready"),
++                     "manual_fire_ready": None, "display_only": True} for row in raw]
++            summary = _summary(rows)
++            # Saved decision evidence is not a fresh execution qualification.
++            for key in ("ready", "execution_grade", "blocked"):
++                summary[key] = None
++    except Exception:
++        logger.warning("Retained options candidate snapshot unavailable")
++        rows = []
++        summary = {key: None for key in _summary([])}
++        status = "UNAVAILABLE"
++    return {
++        "generated_at": generated,
++        "scan_finished_at": cached,
++        "snapshot_receipt": {"status": status, "display_only": True,
++                             "latest_scan_finished_at": latest,
++                             "retained_scan_finished_at": cached,
++                             "observed_at": _now()},
++        "summary": summary,
++        "candidates": rows,
+     }
+ 
+ 
+--- /dev/null
++++ b/backend/tests/test_options_display_snapshot.py
+@@ -0,0 +1,69 @@
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++from copy import deepcopy
++
++import pytest
++from services import options_desk as desk
++import server
++
++SCAN="2026-12-24T17:00:00Z"
++NEWER="2026-12-24T18:00:00Z"
++ROW={"ticker":"AAA","candidate_id":"one","route":"OPTION","manual_fire_ready":True,
++     "scan_finished_at":SCAN,"generated_at":"2026-12-24T17:01:00Z","instrument":{}}
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("endpoint",[server.options_desk_candidates,server.portfolio_manager_options_latest])
++@pytest.mark.parametrize("rows,latest,expected", [
++    ([ROW],SCAN,"RETAINED_MATCH"),
++    ([ROW],NEWER,"RETAINED_STALE"),
++    ([],SCAN,"NO_RETAINED_ROWS"),
++    ([ROW],None,"UNVERIFIED_SCAN"),
++    ([ROW,{**ROW,"candidate_id":"two","scan_finished_at":NEWER,"generated_at":"2026-12-24T18:01:00Z"} ],NEWER,"MIXED_SCAN"),
++    ([{**ROW,"generated_at":None}],SCAN,"UNVERIFIED_SCAN"),
++])
++async def test_display_reads_do_not_refresh_or_requalify(monkeypatch,endpoint,rows,latest,expected):
++    rows=deepcopy(rows)
++    original=deepcopy(rows)
++    query=Mock()
++    query.sort.return_value=query
++    query.to_list=AsyncMock(return_value=rows)
++    coll=Mock()
++    coll.find.return_value=query
++    scan=SimpleNamespace(find_one=AsyncMock(return_value={"finished_at":latest} if latest else None))
++    monkeypatch.setattr(desk,"get_db",lambda:SimpleNamespace(options_desk_candidates=coll,scan_results=scan))
++    build=AsyncMock(return_value={"refreshed":True})
++    normalize=Mock(side_effect=AssertionError("display must not requalify"))
++    monkeypatch.setattr(desk,"build_candidates",build)
++    monkeypatch.setattr(desk,"_normalize_candidate_execution_state",normalize)
++    result=await endpoint()
++    assert result["snapshot_receipt"]["status"]==expected
++    assert result["snapshot_receipt"]["display_only"] is True
++    assert result["generated_at"] is None or result["generated_at"]==ROW["generated_at"]
++    assert result["summary"]["ready"] is None
++    if not rows: assert result["summary"]["total"] is None
++    assert all(r["manual_fire_ready"] is None for r in result["candidates"])
++    assert rows==original
++    build.assert_not_awaited()
++    normalize.assert_not_called()
++    assert [call[0] for call in coll.mock_calls]==["find","find().sort","find().to_list"]
++
++@pytest.mark.asyncio
++async def test_internal_candidate_refresh_unchanged(monkeypatch):
++    query=Mock()
++    query.sort.return_value=query
++    query.to_list=AsyncMock(return_value=[])
++    monkeypatch.setattr(desk,"get_db",lambda:SimpleNamespace(options_desk_candidates=SimpleNamespace(find=Mock(return_value=query))))
++    build=AsyncMock(return_value={"refreshed":True})
++    monkeypatch.setattr(desk,"build_candidates",build)
++    assert await desk.candidates()=={"refreshed":True}
++    build.assert_awaited_once_with(persist=True)
++
++@pytest.mark.asyncio
++async def test_display_db_failure_is_unknown_without_refresh(monkeypatch):
++    monkeypatch.setattr(desk,"get_db",Mock(side_effect=RuntimeError("offline")))
++    build=AsyncMock()
++    monkeypatch.setattr(desk,"build_candidates",build)
++    data=await server.options_desk_candidates()
++    assert data["snapshot_receipt"]["status"]=="UNAVAILABLE"
++    assert data["summary"]["total"] is None
++    build.assert_not_awaited()
+--- a/frontend/src/components/OptionsDeskPage.jsx
++++ b/frontend/src/components/OptionsDeskPage.jsx
+@@ -63,7 +63,9 @@
+     ? deskRows.find(row => row.candidate_id === selected.candidate_id)
+     : readyRows[0] || deskRows[0];
+   const accountEvidenceReady = account?.ok === true && !display.states["/options_desk/account"]?.error;
+-  const deskExecutionReady = accountEvidenceReady && !display.states["/options_desk/candidates"]?.error;
++  const savedQueue = candidates?.snapshot_receipt?.display_only === true;
++  const queueUnavailable = savedQueue && candidates?.summary?.total == null;
++  const deskExecutionReady = accountEvidenceReady && !savedQueue && !display.states["/options_desk/candidates"]?.error;
+   const tailExecutionReady = accountEvidenceReady && !display.states["/options_desk/tail"]?.error;
+   const acct = account?.account || {};
+   const deskSummary = {
+@@ -232,6 +234,7 @@
+       }>
+       <style>{optionsResponsiveCss}</style>
+       <DisplayFreshness updatedAt={display.states["/options_desk/candidates"]?.updatedAt} data={candidates} error={display.states["/options_desk/candidates"]?.error} refreshing={display.refreshing} onRefresh={load} />
++      {savedQueue && <div role="status" style={notice}>RETAINED QUEUE · {candidates.snapshot_receipt.status} · {candidates.generated_at || "SCAN TIME UNKNOWN"} · Saved evidence only. Use REFRESH CANDIDATES for a fresh ticket.</div>}
+       {displayLoading && <div role="status" style={messageBox}>Loading options display...</div>}
+       <div style={notice}>
+         OPTIONS DESK / PAPER ACCOUNT INTENDED. PM ROUTES THE EXPRESSION. EQUITY TRADE FLOOR IS SEPARATE. PAPER ROUTE MUST BE VERIFIED.
+@@ -249,10 +252,10 @@
+         <Stat label="DESK STATUS" value={accountLabel} sub={account?.reason || "OPTIONS ROUTE"} color={accountLabel === "PAPER ACCOUNT" ? accent2 : muted} accentBar />
+         <Stat label="EQUITY BASIS" value={money(candidates?.options_equity_basis)} sub="OPTIONS PM" color={accent} />
+         <Stat label="BUYING POWER" value={accountLabel === "PAPER ACCOUNT" ? money(acct.buying_power) : "-"} sub={accountLabel === "PAPER ACCOUNT" ? (acct.status || "UNKNOWN") : accountLabel} color={accent2} />
+-        <Stat label="READY" value={Array.isArray(candidates?.candidates) ? deskSummary.ready : "-"} sub={`${Array.isArray(candidates?.candidates) ? deskSummary.total : "-"} DESK CANDIDATES`} color="#4ade80" />
+-        <Stat label="OPTION/BOTH" value={Array.isArray(candidates?.candidates) ? deskSummary.option + deskSummary.both : "-"} sub="PM ROUTED" color="#fbbf24" />
++        <Stat label="READY" value={!savedQueue && Array.isArray(candidates?.candidates) ? deskSummary.ready : "UNKNOWN"} sub={`${!queueUnavailable && Array.isArray(candidates?.candidates) ? deskSummary.total : "-"} DESK CANDIDATES`} color="#4ade80" />
++        <Stat label="OPTION/BOTH" value={!queueUnavailable && Array.isArray(candidates?.candidates) ? deskSummary.option + deskSummary.both : "-"} sub="PM ROUTED" color="#fbbf24" />
+         <Stat label="DAILY PREMIUM" value={accountLabel==="PAPER ACCOUNT"?money(account?.daily_premium_used):"-"} sub={`/ ${money(account?.daily_premium_cap)} CAP`} color="#fbbf24" />
+-        <Stat label="LIVE DATA" value={`${num(dataPolicy.alpaca_refreshes_used, 0)}/${num(dataPolicy.alpaca_refresh_limit, 0)}`} sub="SCORE-FIRST ALPACA" color={accent2} />
++        <Stat label="LIVE DATA" value={savedQueue ? "UNKNOWN" : `${num(dataPolicy.alpaca_refreshes_used, 0)}/${num(dataPolicy.alpaca_refresh_limit, 0)}`} sub="SCORE-FIRST ALPACA" color={accent2} />
+         <Stat label="TAIL READY" value={Array.isArray(tail?.candidates) ? `${tailReady.length}/${tailRows.length}` : "-/-"} sub={`${num(tail?.status?.active_tail, 0)} ACTIVE`} color={tailReady.length ? "#4ade80" : "#fbbf24"} />
+         <Stat label="RECORDED STOP THRESHOLD" value={riskView.recorded && finiteNumber(risk.hard_stop_pct)!=null ? risk.hard_stop_pct+"%" : "UNKNOWN"} sub={riskCount+" RECORDED CHECKS"} color={muted} />
+         <Stat label="THETA WATCH" value={riskView.coverage ? riskView.rows.filter(c => c.theta_status === "WATCH" && finiteNumber(c.theta)!=null).length : "UNKNOWN"} sub="RECORDED DECAY FLAGS" color="#fbbf24" />
+@@ -266,9 +269,9 @@
+         title="OPTIONS DESK CONTROL CHECK"
+         items={[
+           { label: "Account", value: accountLabel, detail: account?.reason || (accountLabel === "PAPER ACCOUNT" ? acct.status : "Route not verified") },
+-          { label: "PM Routes", value: Array.isArray(candidates?.candidates) ? `${deskSummary.option + deskSummary.both}/${deskSummary.total}` : "UNAVAILABLE", color: deskSummary.option + deskSummary.both ? "#fbbf24" : muted, detail: "option or both" },
+-          { label: "Manual Ready", value: Array.isArray(candidates?.candidates) ? `${deskSummary.ready}/${deskSummary.total}` : "UNAVAILABLE", color: deskSummary.ready ? "#4ade80" : muted },
+-          { label: "Alpaca Chain Pulls", value: `${num(dataPolicy.alpaca_refreshes_used, 0)}/${num(dataPolicy.alpaca_refresh_limit, 0)}`, color: accent2 },
++          { label: "PM Routes", value: !queueUnavailable && Array.isArray(candidates?.candidates) ? `${deskSummary.option + deskSummary.both}/${deskSummary.total}` : "UNAVAILABLE", color: deskSummary.option + deskSummary.both ? "#fbbf24" : muted, detail: "option or both" },
++          { label: "Manual Ready", value: !savedQueue && Array.isArray(candidates?.candidates) ? `${deskSummary.ready}/${deskSummary.total}` : "UNKNOWN", color: deskSummary.ready ? "#4ade80" : muted },
++          { label: "Alpaca Chain Pulls", value: savedQueue ? "UNKNOWN" : `${num(dataPolicy.alpaca_refreshes_used, 0)}/${num(dataPolicy.alpaca_refresh_limit, 0)}`, color: accent2 },
+           { label: "Risk Sweep", value: riskCount+" recorded checks", color: muted, detail: riskView.label },
+           { label: "Expectancy", value: fmtExpectancy(expectancy?.grind), color: expectancyColor(expectancy?.grind), detail: `n=${num(expectancy?.grind?.sample_size, 0)}` },
+         ]}
+@@ -310,7 +313,7 @@
+ 
+       <div className="options-owned-grid" style={deskGrid}>
+         <Card title="PM ROUTING BOARD" accentColor={accent}>
+-          <RouteBars summary={deskSummary} />
++          {queueUnavailable ? <div role="status">Retained candidate counts unavailable.</div> : <RouteBars summary={deskSummary} />}
+           <CandidateTable rows={deskRows} selected={selectedTicket} onSelect={setSelected} />
+         </Card>
+         <Card title="EXPECTANCY LEDGER" accentColor={expectancyColor(expectancy?.grind)}>
+@@ -667,7 +670,7 @@
+                 {String(r.data_provider || r.instrument?.data_provider || "UNKNOWN").replace("_OPTIONS", "")}
+                 <br /><span style={{ color: muted }}>{r.data_quality || r.instrument?.data_quality || "-"}</span>
+               </td>
+-              <td style={{ ...td, color: r.manual_fire_ready ? "#4ade80" : "#f87171" }}>{r.manual_fire_ready ? "YES" : "NO"}</td>
++              <td style={{ ...td, color: r.manual_fire_ready ? "#4ade80" : "#f87171" }}>{r.display_only ? "SAVED ONLY" : r.manual_fire_ready ? "YES" : "NO"}</td>
+             </tr>
+           ))}
+         </tbody>
+@@ -689,7 +692,7 @@
+           <div style={{ color: accent, fontSize: 28, fontWeight: 900 }}>${ticket.ticker}</div>
+           <div style={{ color: ROUTE_COLOR[ticket.route] || labelLight, fontSize: 11, letterSpacing: "0.14em" }}>{ticket.route} / {ticket.pm_action}</div>
+         </div>
+-        <div style={{ color: ticket.manual_fire_ready ? "#4ade80" : "#f87171", fontSize: 12, fontWeight: 900 }}>{ticket.manual_fire_ready ? "READY" : "BLOCKED"}</div>
++        <div style={{ color: ticket.manual_fire_ready ? "#4ade80" : "#f87171", fontSize: 12, fontWeight: 900 }}>{ticket.display_only ? "SAVED ONLY" : ticket.manual_fire_ready ? "READY" : "BLOCKED"}</div>
+       </div>
+       <PlanRow k="Strategy" v={ticket.strategy || "-"} />
+       <PlanRow k="Playbook Lane" v={ticket.strategy_lane?.lane || "-"} color={accent2} />
+--- a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
++++ b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+@@ -376,3 +376,23 @@
+   await mount();
+   expect(sectionText("FILL SYNC")).toContain("3 ALREADY ACCOUNTED SELL RECEIPTS SKIPPED");
+ });
++
++test("retained candidate queue cannot silently become a fresh ticket; explicit refresh still works", async () => {
++  const historical = {...ticket, display_only:true, saved_manual_fire_ready:true, manual_fire_ready:null};
++  axios.get.mockImplementation(url => Promise.resolve({data:url.includes("/candidates")?
++    {candidates:[historical],summary:{total:1,ready:null},generated_at:"2026-10-07T15:00:00Z",snapshot_receipt:{display_only:true,status:"RETAINED_STALE"}}:fixture(url)}));
++  await mount();
++  expect(container.textContent).toContain("RETAINED QUEUE");
++  expect(container.textContent).toContain("RETAINED_STALE");
++  expect(container.textContent).toContain("SAVED ONLY");
++  const fire=[...container.querySelectorAll("button")].find(x=>x.textContent==="MANUAL FIRE PAPER ORDER");
++  expect(fire.disabled).toBe(true);
++  expect(axios.post).not.toHaveBeenCalled();
++  const confirmation=jest.spyOn(window,"confirm").mockReturnValue(true);
++  axios.post.mockResolvedValue({data:{candidates:[ticket],summary:{total:1,ready:1}}});
++  await click("REFRESH CANDIDATES");
++  expect(axios.post.mock.calls[0][0]).toBe("/api/options_desk/candidates/refresh");
++  expect(container.textContent).not.toContain("RETAINED_STALE");
++  expect([...container.querySelectorAll("button")].find(x=>x.textContent==="MANUAL FIRE PAPER ORDER").disabled).toBe(false);
++  confirmation.mockRestore();
++});
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -379,7 +379,7 @@
+   const optionEquity = pmNumber(optionAccount.equity ?? optionsPlan?.options_equity_basis);
+   const totalCapital = equityBasis + optionEquity;
+   const plannedEquityRisk = pmNumber(summary.planned_risk);
+-  const optionReadyRisk = Array.isArray(optionsPlan?.candidates) ? pmRows(optionsPlan.candidates)
++  const optionReadyRisk = !optionsPlan?.snapshot_receipt?.display_only && Array.isArray(optionsPlan?.candidates) ? pmRows(optionsPlan.candidates)
+     .filter(c => c.manual_fire_ready)
+     .reduce((acc, c) => acc + pmNumber(c.risk_budget), 0) : NaN;
+   const totalSummary = {
+@@ -389,6 +389,7 @@
+     plannedEquityRisk,
+     optionReadyRisk,
+     optionSummary,
++    optionSnapshot: optionsPlan?.snapshot_receipt,
+     optionAccount,
+     optionsPositions,
+     optionsOrders,
+@@ -567,9 +568,9 @@
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label="TOTAL FUND CAPITAL" value={pmMoney(totalCapital)} sub="EQUITIES + OPTIONS" color={accent} accentBar />
+         <Stat label="EQUITIES FUND" value={pmMoney(data.equityBasis)} sub={`${data.summary?.accumulate || 0} ACC / ${data.summary?.starter || 0} START`} color={accent2} />
+-        <Stat label="OPTIONS FUND" value={pmMoney(data.optionEquity)} sub={`${optionSummary.ready || 0} READY / ${optionSummary.total || 0} CAND`} color={accent} />
++        <Stat label="OPTIONS FUND" value={pmMoney(data.optionEquity)} sub={`${optionSummary.ready ?? "UNKNOWN"} READY / ${optionSummary.total ?? "UNKNOWN"} CAND`} color={accent} />
+         <Stat label="TOTAL PLANNED RISK" value={pmMoney(totalRisk)} sub={`${fmtPct(riskPct)} OF CAPITAL`} color="#fbbf24" />
+-        <Stat label="OPTIONS ROUTED" value={(optionSummary.option || 0) + (optionSummary.both || 0)} sub={`${optionSummary.both || 0} BOTH`} color="#4ade80" />
++        <Stat label="OPTIONS ROUTED" value={optionSummary.option != null && optionSummary.both != null ? optionSummary.option + optionSummary.both : "UNKNOWN"} sub={`${optionSummary.both ?? "UNKNOWN"} BOTH`} color="#4ade80" />
+         <Stat label="CONNECTION DIAGNOSTICS" value={data.health == null ? "UNKNOWN" : fundReady ? "REPORTED OK" : "CHECK"} sub="NOT EXECUTION AUTHORIZATION" color={fundReady ? accent2 : muted} />
+       </div>
+ 
+@@ -591,11 +592,12 @@
+         </Card>
+ 
+         <Card title="TOTAL PM ROUTING" accentColor={accent2}>
++          {data.optionSnapshot?.display_only && <div role="status">RETAINED OPTIONS QUEUE · {data.optionSnapshot.status} · Not current execution approval.</div>}
+           <PlanRow k="EQUITY ACCUMULATE" v={data.summary?.accumulate || 0} color="#4ade80" />
+           <PlanRow k="EQUITY STARTERS" v={data.summary?.starter || 0} color={accent2} />
+-          <PlanRow k="OPTIONS ONLY" v={optionSummary.option || 0} color={accent} />
+-          <PlanRow k="BOTH DESKS" v={optionSummary.both || 0} color="#4ade80" />
+-          <PlanRow k="OPTIONS READY" v={optionSummary.ready || 0} color="#fbbf24" />
++          <PlanRow k="OPTIONS ONLY" v={optionSummary.option ?? "UNKNOWN"} color={accent} />
++          <PlanRow k="BOTH DESKS" v={optionSummary.both ?? "UNKNOWN"} color="#4ade80" />
++          <PlanRow k="OPTIONS READY" v={optionSummary.ready ?? "UNKNOWN"} color="#fbbf24" />
+         </Card>
+ 
+         <Card title="TOTAL SYSTEM CHECK" accentColor={fundReady ? "#4ade80" : "#f87171"}>
+@@ -625,12 +627,13 @@
+       </div>
+ 
+       <Card title="PM ROUTING SUMMARY - EQUITY VS OPTIONS" accentColor={accent2}>
++        {optionsPlan?.snapshot_receipt?.display_only && <div role="status">RETAINED OPTIONS QUEUE · {optionsPlan.snapshot_receipt.status} · Not current execution approval.</div>}
+         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 160px), 1fr))", gap: 10 }}>
+-          <RouteTile label="EQUITY" value={routeSummary.equity || 0} color={accent2} />
+-          <RouteTile label="OPTION" value={routeSummary.option || 0} color={accent} />
+-          <RouteTile label="BOTH" value={routeSummary.both || 0} color="#4ade80" />
+-          <RouteTile label="PASS" value={routeSummary.pass || 0} color="#f87171" />
+-          <RouteTile label="MANUAL READY" value={routeSummary.ready || 0} color="#fbbf24" />
++          <RouteTile label="EQUITY" value={routeSummary.equity ?? "UNKNOWN"} color={accent2} />
++          <RouteTile label="OPTION" value={routeSummary.option ?? "UNKNOWN"} color={accent} />
++          <RouteTile label="BOTH" value={routeSummary.both ?? "UNKNOWN"} color="#4ade80" />
++          <RouteTile label="PASS" value={routeSummary.pass ?? "UNKNOWN"} color="#f87171" />
++          <RouteTile label="MANUAL READY" value={routeSummary.ready ?? "UNKNOWN"} color="#fbbf24" />
+         </div>
+       </Card>
+ 
+@@ -783,19 +786,20 @@
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label="OPTIONS EQUITY" value={pmMoney(account.equity)} sub={optionsAccount?.configured ? "SEPARATE PAPER" : "KEYS MISSING"} color={accent} accentBar />
+         <Stat label="BUYING POWER" value={pmMoney(account.buying_power)} sub={String(account.status || "UNKNOWN").toUpperCase()} color={optionsHealthOk ? "#4ade80" : muted} />
+-        <Stat label="CANDIDATES" value={summary.total || 0} sub={`${summary.ready || 0} MANUAL READY`} color={accent2} />
+-        <Stat label="OPTION" value={summary.option || 0} sub="PM ROUTED" color={accent} />
+-        <Stat label="BOTH" value={summary.both || 0} sub="HIGH CONVICTION" color="#4ade80" />
++        <Stat label="CANDIDATES" value={summary.total ?? "UNKNOWN"} sub={`${summary.ready ?? "UNKNOWN"} MANUAL READY`} color={accent2} />
++        <Stat label="OPTION" value={summary.option ?? "UNKNOWN"} sub="PM ROUTED" color={accent} />
++        <Stat label="BOTH" value={summary.both ?? "UNKNOWN"} sub="HIGH CONVICTION" color="#4ade80" />
+         <Stat label="OPEN POS" value={positions?.length ?? "-"} sub={`${orders?.length ?? "-"} ORDERS`} color="#fbbf24" />
+       </div>
+ 
+       <Card title="OPTIONS FUND ROUTING" accentColor={accent2}>
++        {optionsPlan?.snapshot_receipt?.display_only && <div role="status">RETAINED QUEUE · {optionsPlan.snapshot_receipt.status} · {optionsPlan.generated_at || "SCAN TIME UNKNOWN"} · Not current execution approval.</div>}
+         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 160px), 1fr))", gap: 10 }}>
+-          <RouteTile label="EQUITY ONLY" value={summary.equity || 0} color={accent2} />
+-          <RouteTile label="OPTION" value={summary.option || 0} color={accent} />
+-          <RouteTile label="BOTH" value={summary.both || 0} color="#4ade80" />
+-          <RouteTile label="PASS" value={summary.pass || 0} color="#f87171" />
+-          <RouteTile label="MANUAL READY" value={summary.ready || 0} color="#fbbf24" />
++          <RouteTile label="EQUITY ONLY" value={summary.equity ?? "UNKNOWN"} color={accent2} />
++          <RouteTile label="OPTION" value={summary.option ?? "UNKNOWN"} color={accent} />
++          <RouteTile label="BOTH" value={summary.both ?? "UNKNOWN"} color="#4ade80" />
++          <RouteTile label="PASS" value={summary.pass ?? "UNKNOWN"} color="#f87171" />
++          <RouteTile label="MANUAL READY" value={summary.ready ?? "UNKNOWN"} color="#fbbf24" />
+         </div>
+       </Card>
+ 
+@@ -1179,7 +1183,7 @@
+                 <br /><span style={{ color: muted }}>{r.data_quality || r.instrument?.data_quality || "-"}</span>
+               </td>
+               <td style={td}>{r.contracts || 0}</td>
+-              <td style={{ ...td, color: r.manual_fire_ready ? "#4ade80" : "#f87171" }}>{r.manual_fire_ready ? "YES" : "NO"}</td>
++              <td style={{ ...td, color: r.manual_fire_ready ? "#4ade80" : "#f87171" }}>{r.display_only ? "SAVED ONLY" : r.manual_fire_ready ? "YES" : "NO"}</td>
+             </tr>
+           ))}
+         </tbody>
+--- a/frontend/src/components/TradeJournalPage.jsx
++++ b/frontend/src/components/TradeJournalPage.jsx
+@@ -23,7 +23,7 @@
+   p.order_fetch_receipt?.returned_rows===p.orders.length && p.order_fetch_receipt?.status_filter==="all" &&
+   Number.isInteger(p.order_fetch_receipt?.requested_limit) && p.orders.length<=p.order_fetch_receipt.requested_limit;
+ const validCandidates = p => record(p) && p.ok!==false && !p.error && rowsOk(p.candidates) && record(p.summary) &&
+-  typeof p.generated_at==="string" && Number.isFinite(Date.parse(p.generated_at));
++  (p.snapshot_receipt?.display_only === true ? p.summary.total != null : typeof p.generated_at==="string" && Number.isFinite(Date.parse(p.generated_at)));
+ const outcome = row => {
+   const kind=row.outcome_kind, value=kind==="PUBLIC_POSTED_SAVED"?row.realized_pct:row.outcome_return;
+   if (reportedNumber(value)==null) return "OUTCOME UNKNOWN";
+@@ -76,6 +76,7 @@
+         orders:status.orders?ordersResult.orders:previous?.orders,
+         candidates:status.candidates?candidatesResult.candidates:previous?.candidates,
+         summary:status.candidates?candidatesResult.summary:previous?.summary,
++        receipt:status.candidates?candidatesResult.snapshot_receipt:previous?.receipt,
+       }));
+       if (!status.journal || !status.orders || !status.candidates) setError("Journal refresh incomplete. Available prior data is retained; missing sources are not empty results.");
+     } catch (err) {
+@@ -400,6 +401,7 @@
+         {!orders.length && <Empty text={!fresh.orders ? "Options order source unavailable." : "No orders returned in this scope."} />}
+       </Card>
+       <Card title="OPTIONS PM DECISION CAPSULES">
++        {data?.receipt?.display_only && <div role="status">RETAINED QUEUE · {data.receipt.status} · Saved evidence only.</div>}
+         {!fresh.candidates && data?.candidates && <div role="status">LAST LOADED · Candidate receipt unavailable.</div>}
+         <DataTable minWidth={1060}
+           head={["TICKER", "ROUTE", "STRATEGY", "PM", "R/R", "RISK", "READY", "LESSON"]}
+@@ -410,7 +412,7 @@
+             fixed(c.pm_score,1),
+             fixed(c.risk_reward),
+             money(c.risk_budget),
+-            c.manual_fire_ready === true ? "YES" : c.manual_fire_ready === false ? "NO" : "UNKNOWN",
++            c.display_only ? "SAVED ONLY" : c.manual_fire_ready === true ? "YES" : c.manual_fire_ready === false ? "NO" : "UNKNOWN",
+             (c.blocked_reasons || c.route_reasons || ["Collect paper outcome data."])[0],
+           ])}
+         />
+--- a/frontend/src/components/TradeJournalDisplay.test.jsx
++++ b/frontend/src/components/TradeJournalDisplay.test.jsx
+@@ -86,3 +86,12 @@
+   expect(container.textContent).toContain("Options order source unavailable.");
+   expect(container.textContent).not.toContain("No paper options orders logged yet.");
+ });
++
++test("retained option decision is historical, not a live ready signal",async()=>{
++  const snapshot={generated_at:"2026-12-24T15:00:00Z",snapshot_receipt:{display_only:true,status:"RETAINED_STALE"},candidates:[{ticker:"AAA",display_only:true,saved_manual_fire_ready:true,manual_fire_ready:null}],summary:{total:1,ready:null}};
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("trade_journal")?savedJournal():url.endsWith("/orders")?optionOrders:snapshot}));
++  await act(async()=>{root.render(<TradeJournalView/>);await flush()});
++  await click("OPTIONS");
++  expect(container.textContent).toContain("RETAINED QUEUE");
++  expect(container.textContent).toContain("SAVED ONLY");
++});
