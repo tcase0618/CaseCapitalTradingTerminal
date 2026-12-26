@@ -1,0 +1,723 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -1073,9 +1073,9 @@
+ 
+ @api.get("/signals/options_gap")
+ async def signals_options_gap(limit: int = 300, threshold_pct: float = 100.0):
+-    """Explain theoretical options proxy winners versus actual desk capture."""
++    """Read retained open-window proxy observations; capture remains unverified."""
+     from services import pnl_tracker
+-    return await pnl_tracker.options_alpha_gap_summary(limit=limit, threshold_pct=threshold_pct)
++    return await pnl_tracker.retained_options_gap(limit=limit, threshold_pct=threshold_pct)
+ 
+ 
+ @api.get("/signals/benchmark_curve")
+@@ -1134,29 +1134,9 @@
+ 
+ @api.get("/signals/tracker")
+ async def signals_tracker(limit: int = 200):
+-    """Every signal we've ever surfaced, treated as 'bought immediately on
+-    signal'. Returns first-seen price + current price + gain since signal.
+-    Used by Performance page 'ALL BUY SIGNALS — DAILY P/L' section."""
++    """Passive saved signal-reference and price-cache comparisons, not fills."""
+     from services import pnl_tracker
+-    rows = await pnl_tracker.signals_tracker_summary(limit=limit)
+-    # Summary stats
+-    total = len(rows)
+-    with_gain = [r for r in rows if r.get("gain_pct") is not None]
+-    winners = [r for r in with_gain if r["gain_pct"] > 0]
+-    losers = [r for r in with_gain if r["gain_pct"] < 0]
+-    avg_gain = round(sum(r["gain_pct"] for r in with_gain) / len(with_gain), 2) if with_gain else None
+-    best = max(with_gain, key=lambda r: r["gain_pct"]) if with_gain else None
+-    worst = min(with_gain, key=lambda r: r["gain_pct"]) if with_gain else None
+-    return {
+-        "rows": rows,
+-        "total": total,
+-        "tracked": len(with_gain),
+-        "winners": len(winners),
+-        "losers": len(losers),
+-        "avg_gain_pct": avg_gain,
+-        "best": {"ticker": best["ticker"], "gain_pct": best["gain_pct"]} if best else None,
+-        "worst": {"ticker": worst["ticker"], "gain_pct": worst["gain_pct"]} if worst else None,
+-    }
++    return await pnl_tracker.retained_signal_tracker(limit=limit)
+ 
+ 
+ @api.get("/options/{ticker}")
+--- a/backend/services/pnl_tracker.py
++++ b/backend/services/pnl_tracker.py
+@@ -1270,3 +1270,169 @@
+         "by_crush_risk": crush_rows,
+         "feature_version": FEATURE_VERSION,
+     }
++
++
++# Operator display uses retained observations only. The active tracker above
++# remains available to internal producers; a page load does not refresh prices.
++def _display_number(value):
++    import math
++    return value if type(value) in (int,float) and -1e100 < value < 1e100 and math.isfinite(value) else None
++
++
++def _display_day(value):
++    try:
++        day = date.fromisoformat(value)
++        return day if day.isoformat()==value else None
++    except (TypeError, ValueError):
++        return None
++
++
++def _display_instant(value):
++    try:
++        stamp=datetime.fromisoformat(value.replace("Z","+00:00"))
++        return stamp if stamp.tzinfo is not None else None
++    except (AttributeError,TypeError,ValueError,OverflowError):
++        return None
++
++
++async def retained_signal_tracker(limit: int = 200) -> dict[str, Any]:
++    import re
++    now=_now()
++    today=now.astimezone(ZoneInfo("America/New_York")).date()
++    limit=max(1,min(int(limit),2000))
++    receipt={"display_only":True,"basis":"RETAINED_SIGNAL_MARK_NOT_FILL","observed_at":now.isoformat(),
++             "status":"UNAVAILABLE","market_time_verified":False,"limit":limit}
++    empty={"ok":False,"display_receipt":receipt,"rows":[],"total":None,"tracked":None,
++           "winners":None,"losers":None,"flat":None,"avg_gain_pct":None,"best":None,"worst":None}
++    try:
++        db=get_db()
++        raw=await db.signal_first_seen.find({},{"_id":0}).sort("first_seen_date",-1).to_list(limit)
++        if not isinstance(raw,list):
++            return empty
++    except Exception:
++        return empty
++    def symbol(row):
++        t=row.get("ticker") if isinstance(row,dict) else None
++        return t if isinstance(t,str) and re.fullmatch(r"[A-Z0-9][A-Z0-9.-]{0,15}",t) else None
++    symbols=Counter(symbol(r) for r in raw)
++    tickers=[t for t in symbols if t]
++    cache={}
++    receipt["status"]="SAVED_SIGNAL_ROWS"
++    try:
++        marks=await db.price_cache.find({"ticker":{"$in":tickers}},{"_id":0,"ticker":1,"price":1,"source":1,"fetched_at":1}).to_list(2*len(tickers)+1) if tickers else []
++        if not isinstance(marks,list) or len(marks)>2*len(tickers):
++            raise ValueError("ambiguous marks")
++        counts=Counter(symbol(x) for x in marks)
++        cache={symbol(x):x for x in marks if symbol(x) in tickers and counts[symbol(x)]==1}
++        receipt["cache_status"]="SAVED_CACHE_READ"
++    except Exception:
++        receipt["cache_status"]="UNAVAILABLE"
++    out=[]
++    for r in raw:
++        t=symbol(r)
++        if not t:
++            continue
++        unique=symbols[t]==1
++        day=_display_day(r.get("first_seen_date"))
++        first_ts=_display_instant(r.get("first_seen_ts"))
++        date_valid=bool(day and day<=today and (r.get("first_seen_ts") is None or first_ts and first_ts<=now and first_ts.astimezone(ZoneInfo("America/New_York")).date()==day))
++        sigs=r.get("first_signals")
++        sigs=[x for x in sigs if isinstance(x,str)] if isinstance(sigs,list) else []
++        requested=r.get("recommended_hold_days")
++        days=requested if requested is not None else (14 if "upcoming_earnings" in sigs else 45 if any(s in sigs for s in ("CONTRACT_SURGE","MOMENTUM_STACK")) else 30)
++        hold_end=None
++        valid_days=type(days) is int and 0<days<=3650
++        if unique and date_valid and valid_days:
++            try:
++                hold_end=day+timedelta(days=days)
++            except OverflowError:
++                pass
++        hold="UNKNOWN" if not hold_end else "OPEN" if hold_end>=today else "EXPIRED"
++        mark=cache.get(t) or {}
++        price=_display_number(mark.get("price"))
++        fetch=_display_instant(mark.get("fetched_at"))
++        source=mark.get("source")
++        valid_source=source in ("public","public_quote","alpaca","alpaca_trade","alpaca_quote","finnhub","finnhub_quote","massive")
++        valid_mark=bool(unique and date_valid and price is not None and price>0 and fetch and fetch<=now and valid_source
++                        and (fetch>=first_ts if first_ts else fetch.astimezone(ZoneInfo("America/New_York")).date()>day))
++        status="UNVERIFIED"
++        if valid_mark:
++            status="SAVED_RECENT" if now-fetch<=timedelta(minutes=pricer.LATEST_TTL_MIN) else "SAVED_STALE"
++        entry=_display_number(r.get("first_seen_price"))
++        entry=entry if entry is not None and entry>0 else None
++        gain=round((price-entry)/entry*100,2) if valid_mark and entry else None
++        gain=_display_number(gain)
++        delta=_display_number(r.get("first_options_delta"))
++        premium=_display_number(r.get("first_options_premium"))
++        expiration=_display_day(r.get("first_options_expiration"))
++        contract=r.get("first_options_contract")
++        kind=contract.get("type") if isinstance(contract,dict) else None
++        proxy=None
++        if (hold=="OPEN" and expiration and expiration>today and status=="SAVED_RECENT" and gain is not None
++                and premium is not None and premium>0 and delta is not None
++                and (kind in ("C","CALL") and 0<delta<=1 or kind in ("P","PUT") and -1<=delta<0)):
++            # Sensitivity illustration only, not historical peak or option quote.
++            proxy=_display_number(round((price-entry)*delta/premium*100,2))
++        def label(key):
++            v=r.get(key)
++            return v if isinstance(v,str) and len(v)<=120 else None
++        out.append({"ticker":t,"first_seen_date":day.isoformat() if date_valid else None,
++                    "first_seen_price":entry,"first_seen_price_source":label("first_seen_price_source") or "RECORDED_BASIS_UNVERIFIED",
++                    "current_price":price if valid_mark else None,"gain_pct":gain,
++                    "gain_abs":_display_number(round(price-entry,2)) if gain is not None else None,
++                    "peak_gain_pct":None,"locked_return_pct":None,"hold_state":hold,
++                    "recommended_hold_days":days if valid_days else None,"hold_end_date":hold_end.isoformat() if hold_end else None,
++                    "is_active":hold=="OPEN" if hold!="UNKNOWN" else None,
++                    "hold_basis":"RECORDED_OR_DEFAULT_CALENDAR_WINDOW_NOT_BROKER_POSITION",
++                    "mark_receipt":{"status":status,"source":source if valid_mark else None,
++                                    "fetched_at":fetch.isoformat() if valid_mark else None,"market_time_verified":False},
++                    "signals":sigs,"signal_score":_display_number(r.get("first_signal_score")),
++                    "times_found":_display_number(r.get("times_found")),
++                    "options_strategy":label("first_options_strategy"),"options_strike":_display_number(r.get("first_options_strike")),
++                    "options_type":kind if kind in ("C","P","CALL","PUT") else None,
++                    "options_expiration":expiration.isoformat() if expiration else None,
++                    "options_premium_at_entry":premium if premium is not None and premium>0 else None,
++                    "options_iv_rank_at_entry":_display_number(r.get("first_options_iv_rank")),
++                    "options_return_proxy_pct":proxy,"options_peak_return_pct":None,
++                    "options_proxy_basis":"STATIC_DELTA_SENSITIVITY_NOT_OPTION_PRICE_OR_FILL" if proxy is not None else None,
++                    "risk_level":label("first_risk_level")})
++    measured=[r for r in out if r["gain_pct"] is not None]
++    def extreme(fn):
++        x=fn(measured,key=lambda r:r["gain_pct"]) if measured else None
++        return {"ticker":x["ticker"],"gain_pct":x["gain_pct"]} if x else None
++    return {**empty,"ok":True,"rows":out,"total":len(out),"tracked":len(measured),"raw_rows":len(raw),
++            "excluded_invalid_symbol":len(raw)-len(out),
++            "winners":sum(x["gain_pct"]>0 for x in measured),"losers":sum(x["gain_pct"]<0 for x in measured),
++            "flat":sum(x["gain_pct"]==0 for x in measured),
++            "avg_gain_pct":round(sum(x["gain_pct"] for x in measured)/len(measured),2) if measured else None,
++            "best":extreme(max),"worst":extreme(min)}
++
++
++async def retained_options_gap(limit: int=300, threshold_pct: float=100.0) -> dict[str, Any]:
++    tracker=await retained_signal_tracker(limit)
++    threshold=_display_number(threshold_pct)
++    threshold=max(0.0,threshold) if threshold is not None else 100.0
++    rows=tracker["rows"]
++    measured=[r for r in rows if r["options_return_proxy_pct"] is not None]
++    qualified=sorted((r for r in measured if r["options_return_proxy_pct"]>=threshold),
++                     key=lambda r:r["options_return_proxy_pct"],reverse=True)
++    available=tracker.get("ok") is True
++    # Ticker-level orders/trades are not a matching contract + signal + fill
++    # receipt. Do not classify capture or blocker causality from those rows.
++    return {"ok":available,"basis":"SAVED_OPEN_WINDOW_DELTA_PROXY_NOT_FILL",
++            "display_receipt":tracker["display_receipt"],"threshold_pct":threshold,
++            "tracked_rows":tracker["total"],"closed_rows":None,"active_rows":sum(r["hold_state"]=="OPEN" for r in rows) if available else None,
++            "expired_rows":sum(r["hold_state"]=="EXPIRED" for r in rows) if available else None,
++            "unknown_rows":sum(r["hold_state"]=="UNKNOWN" for r in rows) if available else None,
++            "closed_equity_avg_pct":None,"closed_option_proxy_avg_pct":None,
++            "option_proxy_rows":len(measured) if available else None,
++            "option_proxy_threshold_plus":len(qualified) if available and measured else None,
++            "option_proxy_100pct_plus":sum(r["options_return_proxy_pct"]>=100 for r in measured) if available and measured else None,
++            "captured_or_attempted_threshold_plus":None,"captured_or_attempted_100pct_plus":None,
++            "status_counts":{"CAPTURE_UNVERIFIED":len(qualified)} if qualified else None,"blocker_counts":None,
++            "top_missed_or_blocked":[{"ticker":r["ticker"],"first_seen_date":r["first_seen_date"],
++              "equity_gain_pct":r["gain_pct"],"equity_peak_gain_pct":None,"options_proxy_pct":r["options_return_proxy_pct"],
++              "options_strategy":r["options_strategy"],"options_premium_at_entry":r["options_premium_at_entry"],
++              "mark_receipt":r["mark_receipt"],"status":"CAPTURE_UNVERIFIED",
++              "reason":"No matched contract, signal and broker-fill attribution in this display."} for r in qualified[:25]],
++            "generated_at":tracker["display_receipt"]["observed_at"]}
+--- /dev/null
++++ b/backend/tests/test_tracker_passive_display.py
+@@ -0,0 +1,99 @@
++from datetime import datetime, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, MagicMock
++import pytest
++import server
++from services import pnl_tracker as p
++NOW=datetime(2026,12,26,18,tzinfo=timezone.utc)
++def signal(t="AAA",d="2026-12-20",**kw):
++    return {"ticker":t,"first_seen_date":d,"first_seen_price":10,"first_signals":["MOMENTUM_STACK"],
++            "first_options_premium":1,"first_options_delta":0.5,"first_options_expiration":"2027-02-01",
++            "first_options_contract":{"type":"C"},**kw}
++def mark(t="AAA",price=12,stamp="2026-12-26T17:55:00+00:00",**kw):
++    return {"ticker":t,"price":price,"source":"public","fetched_at":stamp,**kw}
++def coll(rows):
++    c=MagicMock()
++    c.sort.return_value=c
++    c.to_list=AsyncMock(return_value=rows)
++    return SimpleNamespace(find=MagicMock(return_value=c),update_one=AsyncMock(),delete_many=AsyncMock())
++def setup(monkeypatch,signals,marks):
++    db=SimpleNamespace(signal_first_seen=coll(signals),price_cache=coll(marks))
++    monkeypatch.setattr(p,"get_db",lambda:db)
++    monkeypatch.setattr(p,"_now",lambda:NOW)
++    active=AsyncMock(return_value={"AAA":12})
++    monkeypatch.setattr(p.pricer,"batch_latest_closes",active)
++    return db,active
++
++@pytest.mark.asyncio
++async def test_passive_marks_and_windows(monkeypatch):
++    db,active=setup(monkeypatch,[signal(),signal("BBB","2026-09-01"),signal("CCC","invalid")],
++                    [mark(),mark("BBB",20),mark("CCC",50)])
++    r=await server.signals_tracker()
++    assert r["display_receipt"]["display_only"] is True
++    a,b,c=r["rows"]
++    assert a["hold_state"]=="OPEN" and a["gain_pct"]==20 and a["options_return_proxy_pct"]==100
++    assert b["hold_state"]=="EXPIRED" and b["gain_pct"]==100 and b["options_return_proxy_pct"] is None
++    assert c["hold_state"]=="UNKNOWN" and c["gain_pct"] is None
++    assert all(x["peak_gain_pct"] is None and x["options_peak_return_pct"] is None and x["locked_return_pct"] is None for x in r["rows"])
++    assert r["tracked"]==2 and r["winners"]==2 and r["losers"]==0
++    active.assert_not_awaited()
++    db.price_cache.update_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_cache_identity_timestamp_and_missingness(monkeypatch):
++    inputs=[signal("AAA"),signal("BBB"),signal("CCC"),signal("DDD"),signal("EEE"),signal("FFF"),signal("GGG")]
++    marks=[mark("AAA"),mark("AAA",13),mark("BBB",True),mark("CCC",13,"2026-12-27T00:00:00Z"),
++           mark("DDD",13,"2026-12-25T12:00:00Z"),mark("EEE",13,"2026-12-19T00:00:00Z"),mark("FFF",10)]
++    db,active=setup(monkeypatch,inputs,marks)
++    r=await server.signals_tracker()
++    by={x["ticker"]:x for x in r["rows"]}
++    for t in ("AAA","BBB","CCC","EEE","GGG"):
++        assert by[t]["gain_pct"] is None
++    assert by["DDD"]["mark_receipt"]["status"]=="SAVED_STALE" and by["DDD"]["options_return_proxy_pct"] is None
++    assert by["FFF"]["gain_pct"]==0
++    assert r["tracked"]==2 and r["flat"]==1
++    active.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_option_requires_open_window_valid_expiry_and_signed_delta(monkeypatch):
++    rows=[signal("AAA",first_options_expiration="2026-12-25"),
++          signal("BBB",first_options_delta=.5,first_options_contract={"type":"P"}),
++          signal("CCC",first_options_delta=-.5,first_options_contract={"type":"P"}),
++          signal("DDD",recommended_hold_days=0),signal("EEE","2026-12-26")]
++    setup(monkeypatch,rows,[mark(t) for t in ["AAA","BBB","CCC","DDD","EEE"]])
++    r=await server.signals_tracker()
++    by={x["ticker"]:x for x in r["rows"]}
++    assert all(by[t]["options_return_proxy_pct"] is None for t in ("AAA","BBB","DDD","EEE"))
++    assert by["CCC"]["options_return_proxy_pct"]==-100
++    assert by["DDD"]["hold_state"]=="UNKNOWN"
++    assert by["EEE"]["gain_pct"] is None
++
++@pytest.mark.asyncio
++async def test_gap_never_promotes_ticker_only_capture(monkeypatch):
++    _,active=setup(monkeypatch,[signal(),signal("BBB","2026-09-01")],[mark(),mark("BBB",20)])
++    r=await server.signals_options_gap(limit=500,threshold_pct=50)
++    assert r["basis"]=="SAVED_OPEN_WINDOW_DELTA_PROXY_NOT_FILL"
++    assert r["option_proxy_threshold_plus"]==1 and r["captured_or_attempted_threshold_plus"] is None
++    assert r["closed_equity_avg_pct"] is None
++    assert r["top_missed_or_blocked"][0]["status"]=="CAPTURE_UNVERIFIED"
++    active.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_missing_cache_or_ledger_not_zero_performance(monkeypatch):
++    db,active=setup(monkeypatch,[signal()],[])
++    db.price_cache.find.side_effect=RuntimeError("SECRET_TEST")
++    r=await server.signals_tracker()
++    assert r["total"]==1 and r["tracked"]==0 and r["avg_gain_pct"] is None
++    assert "SECRET_TEST" not in str(r)
++    db.signal_first_seen.find.side_effect=RuntimeError("SECRET_TEST")
++    r=await server.signals_tracker()
++    assert r["ok"] is False and r["total"] is None and r["tracked"] is None
++    active.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_explicit_refresh_still_runs_original_active_price_writer(monkeypatch):
++    _,active=setup(monkeypatch,[signal()],[])
++    monkeypatch.setattr(p.pricer,"clear_cache",AsyncMock())
++    r=await p.refresh_current_prices_only()
++    assert r["tickers_refreshed"]==1
++    active.assert_awaited_once_with(["AAA"],force=True)
+--- a/frontend/src/components/PerformancePage.jsx
++++ b/frontend/src/components/PerformancePage.jsx
+@@ -44,6 +44,18 @@
+   const perf = perfRead.data;
+   const backtest = backtestRead.data;
+   const tracker = trackerRead.data;
++  const trackerVerified = tracker?.ok === true && tracker?.display_receipt?.display_only === true
++    && tracker.display_receipt.basis === "RETAINED_SIGNAL_MARK_NOT_FILL";
++  const trackerRows = Array.isArray(tracker?.rows) ? tracker.rows.filter(r => r && typeof r.ticker === "string").map(r => ({
++    ...r, hold_state: trackerVerified && ["OPEN","EXPIRED","UNKNOWN"].includes(r.hold_state) ? r.hold_state : "UNKNOWN",
++    signals: Array.isArray(r.signals) ? r.signals.filter(v => typeof v === "string") : [],
++    gain_pct: trackerVerified && Number.isFinite(r.gain_pct) ? r.gain_pct : null,
++    gain_abs: trackerVerified && Number.isFinite(r.gain_abs) ? r.gain_abs : null,
++    current_price: trackerVerified && Number.isFinite(r.current_price) ? r.current_price : null,
++    first_seen_price: Number.isFinite(r.first_seen_price) ? r.first_seen_price : null,
++    options_return_proxy_pct: trackerVerified && r.hold_state === "OPEN" &&
++      r.options_proxy_basis === "STATIC_DELTA_SENSITIVITY_NOT_OPTION_PRICE_OR_FILL" && Number.isFinite(r.options_return_proxy_pct) ? r.options_return_proxy_pct : null,
++  })) : [];
+   const curve = curveRead.data?.curve;
+   const optionsCurve = optionsCurveRead.data?.curve;
+   const benchmarkCurve = benchmarkRead.data;
+@@ -139,7 +151,7 @@
+         title="PERFORMANCE DATA CONFIDENCE"
+         items={[
+           { label: "Price Source", value: priceRead.loading ? "CHECKING" : priceSourceLabel, color: priceSource?.finnhub_available || priceSource?.massive_available ? "#4ade80" : "#fbbf24" },
+-          { label: "Signals", value: tracker?.tracked ?? "--", detail: "tracked records" },
++          { label: "Signals", value: tracker?.tracked ?? "--", detail: trackerVerified ? "retained mark comparisons" : "legacy/unverified receipt" },
+           { label: "Benchmark", value: benchmarkCurve?.benchmark || "SPY", color: accent },
+           { label: "Forward Proof", value: proof?.sample_size ?? (Array.isArray(proof?.rows) ? proof.rows.length : "--"), color: accent2 },
+           { label: "Edge State", value: edge?.display_receipt?.display_only === true ? "HISTORICAL" : "UNVERIFIED" },
+@@ -150,12 +162,12 @@
+       <div style={{ display: "flex", background: tokens.cardBg, border: hairline, marginBottom: 20 }}>
+         <Stat label="SIGNALS TRACKED" value={tracker?.tracked ?? "--"}
+               sub={`${tracker?.total ?? "--"} TOTAL · ${tracker?.winners ?? "--"}W / ${tracker?.losers ?? "--"}L`} color={accent} />
+-        <Stat label="AVG GAIN SINCE SIGNAL" value={fmt(tracker?.avg_gain_pct) + "%"}
+-              color={pctColor(tracker?.avg_gain_pct)} sub="ALL TIME" />
+-        <Stat label="BEST PICK" value={tracker?.best ? `${tracker.best.ticker} ${fmt(tracker.best.gain_pct)}%` : "—"}
+-              color="#4ade80" sub="HIGHEST GAIN" />
+-        <Stat label="WORST PICK" value={tracker?.worst ? `${tracker.worst.ticker} ${fmt(tracker.worst.gain_pct)}%` : "—"}
+-              color="#f87171" sub="LOWEST GAIN" />
++        <Stat label="AVG SAVED MARK VS SIGNAL" value={trackerVerified && Number.isFinite(tracker?.avg_gain_pct) ? fmt(tracker.avg_gain_pct) + "%" : "—"}
++              color={trackerVerified ? pctColor(tracker?.avg_gain_pct) : muted} sub="INCLUDES STALE MARKS · NOT REALIZED P&L" />
++        <Stat label="BEST PICK" value={trackerVerified && tracker?.best ? `${tracker.best.ticker} ${fmt(tracker.best.gain_pct)}%` : "—"}
++              color="#4ade80" sub="SAVED MARK COMPARISON" />
++        <Stat label="WORST PICK" value={trackerVerified && tracker?.worst ? `${tracker.worst.ticker} ${fmt(tracker.worst.gain_pct)}%` : "—"}
++              color="#f87171" sub="SAVED MARK COMPARISON" />
+         <Stat label="SIGNAL COMBOS" value={Array.isArray(perf?.signals) ? perf.signals.length : "--"} sub="WITH 7/30/90D" />
+         <Stat label="REPLAY SOURCE" value="LSE" sub="ALPACA BACKUP" color={accent} />
+       </div>
+@@ -164,82 +176,49 @@
+       <EdgeProofCard edge={edge} failed={Boolean(edgeRead.error)} loading={edgeRead.loading} />
+       <ForwardProofCard proof={proof} />
+ 
++      <div data-testid="tracker-receipt" style={{color:muted,fontSize:11,marginBottom:12}}>
++        {trackerRead.error ? "Last read failed; retained data may be outdated. " : ""}
++        {trackerVerified ? "Saved signal reference and price-cache observations only. Cache fetch time is not quote time. Not broker positions, fills, or locked returns." :
++          "Signal tracker receipt unavailable or legacy/unverified. No verified hold or return claims."}
++        {trackerVerified && tracker.display_receipt.cache_status === "UNAVAILABLE" && " Price-cache read unavailable."}
++      </div>
+       {(() => {
+-        const rows = tracker?.rows || [];
+-        const today = new Date();
+-        const splitRow = (r) => {
+-          const days = r.recommended_hold_days ||
+-            (Array.isArray(r.signals) && r.signals.includes("upcoming_earnings") ? 14 : 30);
+-          const start = r.first_seen_date ? new Date(r.first_seen_date) : null;
+-          if (!start) return { ...r, hold_end_date: null, is_active: false };
+-          const end = new Date(start);
+-          end.setDate(end.getDate() + days);
+-          return { ...r, hold_end_date: end.toISOString().slice(0, 10),
+-                    is_active: end >= today, hold_window_days: days };
+-        };
+-        const allRows = rows.map(splitRow);
+-        const active = allRows.filter(r => r.is_active);
+-        const closed = allRows.filter(r => !r.is_active);
++        const active = trackerRows.filter(r => r.hold_state === "OPEN");
++        const expired = trackerRows.filter(r => r.hold_state === "EXPIRED");
++        const unknown = trackerRows.filter(r => r.hold_state === "UNKNOWN");
++        const measured = trackerVerified ? n=>n : ()=>"--";
+         return (
+           <>
+-            <CollapsibleSection title={`ACTIVE POSITIONS · ${active.length} · WITHIN HOLD WINDOW`}
++            <CollapsibleSection title={`OPEN SIGNAL WINDOWS · ${measured(active.length)}`}
+               defaultOpen={false} rows={active} tag="active" />
+-            <CollapsibleSection title={`CLOSED POSITIONS · ${closed.length} · WINDOW EXPIRED — LOCKED`}
+-              defaultOpen={false} rows={closed} tag="closed" />
++            <CollapsibleSection title={`EXPIRED SIGNAL WINDOWS · ${measured(expired.length)} · NO LOCKED RETURN`}
++              defaultOpen={false} rows={expired} tag="closed" />
++            <CollapsibleSection title={`UNKNOWN SIGNAL WINDOWS · ${trackerVerified || unknown.length ? unknown.length : "--"}`}
++              defaultOpen={false} rows={unknown} tag="unknown" />
+           </>
+         );
+       })()}
+-
+-      {/* Legacy single-table view kept for backward compat (collapsed default) */}
+-      <CollapsibleSection title={`LEGACY · ALL BUY SIGNALS — DAILY P/L · ${tracker?.tracked || 0} TRACKED`}
+-        defaultOpen={false} rows={(tracker?.rows || []).map(r => ({
+-          ...r, hold_window_days: r.recommended_hold_days, hold_end_date: r.hold_end_date,
+-        }))} tag="legacy-all" />
+-
+-      {/* v5.1 — Options Performance bar chart (peak option gain per trade) */}
+-      <Card title={`OPTIONS PERFORMANCE · PEAK GAIN PER TRADE · ${(tracker?.rows || []).filter(r => (r.options_peak_return_pct ?? r.options_return_proxy_pct) != null).length} TRADES`}>
++      <CollapsibleSection title={`ALL SIGNALS · SAVED MARK COMPARISONS · ${tracker?.tracked ?? "--"} TRACKED`}
++        defaultOpen={false} rows={trackerRows} tag="legacy-all" />
++
++      <Card title="OPTIONS RESEARCH · STATIC-DELTA SENSITIVITY">
+         {(() => {
+-          const opts = (tracker?.rows || [])
+-            .filter(r => (r.options_peak_return_pct ?? r.options_return_proxy_pct) != null)
+-            .sort((a, b) => new Date(a.first_seen_date) - new Date(b.first_seen_date));
+-          if (opts.length === 0) {
+-            return <div style={{ color: muted, padding: 20, fontSize: 11 }}>No options trades yet.</div>;
+-          }
+-          const vals = opts.map(o => o.options_peak_return_pct ?? o.options_return_proxy_pct);
+-          const maxAbs = Math.max(...vals.map(Math.abs), 10);
++          const opts = trackerRows.filter(r => r.options_return_proxy_pct != null)
++            .sort((a,b) => String(a.first_seen_date).localeCompare(String(b.first_seen_date)));
++          if (!opts.length) return <div style={{color:muted,padding:20,fontSize:11}}>No verified open-window proxy observations available; not a confirmed absence of options trades.</div>;
++          const maxAbs = Math.max(...opts.map(r => Math.abs(r.options_return_proxy_pct)),10);
+           return (
+-            <div data-testid="opts-bar-chart" style={{ padding: "14px 18px" }}>
+-              <div style={{ display: "flex", alignItems: "flex-end", gap: 4, height: 220,
+-                              borderBottom: `1px solid ${tokens.dim}`, borderLeft: `1px solid ${tokens.dim}`,
+-                              padding: "8px 0 0 4px" }}>
+-                {opts.slice(-60).map((o, i) => {
+-                  const v = o.options_peak_return_pct ?? o.options_return_proxy_pct;
+-                  const h = Math.abs(v) / maxAbs * 200;
+-                  return (
+-                    <div key={i} style={{
+-                      flex: 1, height: "100%", display: "flex",
+-                      flexDirection: v >= 0 ? "column-reverse" : "column",
+-                      alignItems: "center", justifyContent: "flex-end",
+-                    }} title={`${o.ticker} ${v >= 0 ? "+" : ""}${v.toFixed(1)}% (${o.first_seen_date})`}>
+-                      <div style={{
+-                        width: "100%", maxWidth: 12,
+-                        height: `${h}px`,
+-                        background: v >= 0 ? "#4ade80" : "#f87171",
+-                        opacity: 0.85,
+-                      }} />
+-                    </div>
+-                  );
++            <div data-testid="opts-bar-chart" style={{padding:"14px 18px"}}>
++              <div style={{display:"flex",alignItems:"flex-end",gap:4,height:220,borderBottom:`1px solid ${tokens.dim}`,borderLeft:`1px solid ${tokens.dim}`,padding:"8px 0 0 4px"}}>
++                {opts.slice(-60).map((o,i) => {
++                  const v=o.options_return_proxy_pct;
++                  return <div key={`${o.ticker}-${i}`} style={{flex:1,height:"100%",display:"flex",flexDirection:v>=0?"column-reverse":"column",alignItems:"center",justifyContent:"flex-end"}}
++                    title={`${o.ticker} ${fmt(v)}% · saved underlying mark, static delta approximation`}>
++                    <div style={{width:"100%",maxWidth:12,height:`${Math.abs(v)/maxAbs*200}px`,background:v>=0?"#4ade80":"#f87171",opacity:.85}} />
++                  </div>;
+                 })}
+               </div>
+-              <div style={{ display: "flex", justifyContent: "space-between", marginTop: 6,
+-                              fontSize: 9, color: tokens.dim, letterSpacing: "0.12em" }}>
+-                <span>{opts.slice(-60)[0]?.first_seen_date?.slice(5) || ""}</span>
+-                <span>{opts.slice(-1)[0]?.first_seen_date?.slice(5) || ""}</span>
+-              </div>
+-              <div style={{ fontSize: 9, color: muted, marginTop: 10, letterSpacing: "0.06em" }}>
+-                Each bar = peak options gain for ONE trade within its recommended hold window.
+-                Green positive · red negative. Updates every 30s.
+-              </div>
++              <div style={{color:muted,fontSize:10,marginTop:10}}>Each bar is a linear sensitivity estimate, not option price, peak return, or a filled trade. Expired and stale-window proxies are excluded.</div>
+             </div>
+           );
+         })()}
+@@ -251,26 +230,25 @@
+       <details onToggle={event => setLegacyOpen(event.currentTarget.open)} style={{ marginBottom: 20 }}>
+       <summary style={{ color: muted, fontSize: 12, padding: "10px 0", cursor: "pointer" }}>LEGACY SIGNAL DETAIL · {tracker?.tracked ?? "--"} TRACKED</summary>
+       {legacyOpen && <Card title="LEGACY SIGNAL DETAIL">
+-        {!tracker || !tracker.rows || tracker.rows.length === 0 ? (
++        {!trackerVerified || trackerRows.length === 0 ? (
+           <div style={{ color: muted, fontSize: 13, padding: "10px 0" }}>
+-            No signals tracked yet. Every scan now records the first time it surfaces a
+-            ticker — the price at that moment becomes your entry. Run /scan to start.
++            {trackerVerified ? "No saved signal rows returned." : "Saved signal detail is unavailable."}
+           </div>
+         ) : (
+           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+             <thead>
+               <tr style={{ color: dim, letterSpacing: "0.12em", textAlign: "left" }}>
+                 <th style={th}>TICKER</th><th style={th}>FIRST SIGNAL</th>
+-                <th style={th}>ENTRY</th><th style={th}>CURRENT</th>
++                <th style={th}>ENTRY</th><th style={th}>SAVED MARK / FETCH TIME</th>
+                 <th style={th}>GAIN $</th><th style={th}>GAIN %</th>
+-                <th style={th}>OPT P/L %</th>
++                <th style={th}>DELTA PROXY %</th>
+                 <th style={th}>SIGNALS</th>
+                 <th style={th}>SEEN</th><th style={th}>STRATEGY</th>
+               </tr>
+             </thead>
+             <tbody>
+-              {tracker.rows.map((r) => (
+-                <tr key={r.ticker} data-testid={`signal-row-${r.ticker}`}
++              {trackerRows.map((r,index) => (
++                <tr key={`${r.ticker}-${index}`} data-testid={`signal-row-${r.ticker}`}
+                     style={{ borderTop: hairline }}>
+                   <td style={{ ...td, color: accent, fontWeight: 700, fontSize: 14 }}>
+                     <a href={`/ticker/${r.ticker}`} style={{ color: accent, textDecoration: "none" }}>
+@@ -279,7 +257,7 @@
+                   </td>
+                   <td style={td}>{r.first_seen_date || "—"}</td>
+                   <td style={td}>${r.first_seen_price?.toFixed(2) || "—"}</td>
+-                  <td style={td}>${r.current_price?.toFixed(2) || "—"}</td>
++                  <td style={td}>{r.current_price == null ? "—" : `$${r.current_price.toFixed(2)} · ${r.mark_receipt?.fetched_at || "time unknown"} · ${r.mark_receipt?.status || "UNVERIFIED"}`}</td>
+                   <td style={{ ...td, color: pctColor(r.gain_abs), fontWeight: 700 }}>
+                     {r.gain_abs != null ? `${r.gain_abs >= 0 ? "+" : ""}$${Math.abs(r.gain_abs).toFixed(2)}` : "—"}
+                   </td>
+@@ -300,7 +278,7 @@
+                   </td>
+                   <td style={td}>{r.times_found}×</td>
+                   <td style={{ ...td, color: r.options_strategy ? accent : muted, fontSize: 11 }}>
+-                    {r.options_strategy
++                    {typeof r.options_strategy === "string"
+                       ? `${r.options_strategy.replace(/_/g, " ")}${r.options_strike ? ` $${r.options_strike}${r.options_type || ""}` : ""}`
+                       : "—"}
+                   </td>
+@@ -645,63 +623,26 @@
+ const pctColor = (v) => v == null ? muted : v > 0 ? "#4ade80" : v < 0 ? "#f87171" : labelLight;
+ 
+ function OptionsAlphaGapCard({ data }) {
+-  const rows = data?.top_missed_or_blocked || [];
+-  const threshold = data?.threshold_pct ?? 50;
+-  const statusCounts = data?.status_counts || {};
+-  const blockerCounts = data?.blocker_counts || {};
+-  return (
+-    <Card title="OPTIONS ALPHA GAP — PROXY VS CAPTURED REALITY">
+-      {!data ? (
+-        <div style={{ color: muted, padding: 18 }}>Building options alpha gap diagnostics...</div>
+-      ) : (
+-        <div style={{ display: "grid", gap: 14 }}>
+-          <div className="performance-grid-auto" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
+-            <MiniGap label="Closed Equity Avg" value={data.closed_equity_avg_pct != null ? `${fmt(data.closed_equity_avg_pct)}%` : "—"} color={pctColor(data.closed_equity_avg_pct)} />
+-            <MiniGap label="Closed Option Proxy Avg" value={data.closed_option_proxy_avg_pct != null ? `${fmt(data.closed_option_proxy_avg_pct)}%` : "—"} color={pctColor(data.closed_option_proxy_avg_pct)} />
+-            <MiniGap label={`${threshold}%+ Proxy Plays`} value={data.option_proxy_threshold_plus || 0} color="#fbbf24" />
+-            <MiniGap label="Captured / Attempted" value={data.captured_or_attempted_threshold_plus || 0} color={accent2} />
+-          </div>
+-          <div className="performance-grid-auto" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 10 }}>
+-            <MiniBreakdown title="CAPTURE STATUS" rows={statusCounts} color={accent} />
+-            <MiniBreakdown title="TOP BLOCKERS" rows={blockerCounts} color="#f87171" />
+-          </div>
+-          <div style={{ color: muted, fontSize: 11, lineHeight: 1.45 }}>
+-            Option proxy is a convexity estimate from the first signal snapshot, not a filled trade. This table shows whether the Options Desk had an executable record or why it did not capture the move.
+-          </div>
+-          {!rows.length ? (
+-            <div style={{ color: muted, padding: 12 }}>No {threshold}%+ option proxy gaps detected in the current sample.</div>
+-          ) : (
+-            <div style={{ overflowX: "auto" }}>
+-              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+-                <thead>
+-                  <tr style={{ color: dim, letterSpacing: "0.12em", textAlign: "left" }}>
+-                    <th style={th}>TICKER</th>
+-                    <th style={th}>FIRST SEEN</th>
+-                    <th style={th}>EQUITY</th>
+-                    <th style={th}>OPTION PROXY</th>
+-                    <th style={th}>STATUS</th>
+-                    <th style={th}>WHY</th>
+-                  </tr>
+-                </thead>
+-                <tbody>
+-                  {rows.slice(0, 12).map(r => (
+-                    <tr key={`${r.ticker}-${r.first_seen_date}`} style={{ borderTop: hairline }}>
+-                      <td style={{ ...td, color: accent, fontWeight: 900 }}>${r.ticker}</td>
+-                      <td style={td}>{r.first_seen_date || "—"}</td>
+-                      <td style={{ ...td, color: pctColor(r.equity_gain_pct), fontWeight: 800 }}>{r.equity_gain_pct != null ? `${fmt(r.equity_gain_pct)}%` : "—"}</td>
+-                      <td style={{ ...td, color: pctColor(r.options_proxy_pct), fontWeight: 900 }}>{r.options_proxy_pct != null ? `${fmt(r.options_proxy_pct)}%` : "—"}</td>
+-                      <td style={{ ...td, color: r.status === "CAPTURED_OR_ATTEMPTED" ? "#4ade80" : r.status === "BLOCKED_BY_OPTIONS_DESK" ? "#f87171" : "#fbbf24", fontWeight: 800 }}>
+-                        {String(r.status || "UNKNOWN").replace(/_/g, " ")}
+-                      </td>
+-                      <td style={{ ...td, color: labelLight, minWidth: 260 }}>{r.reason || "—"}</td>
+-                    </tr>
+-                  ))}
+-                </tbody>
+-              </table>
+-            </div>
+-          )}
+-        </div>
+-      )}
++  const verified = data?.ok === true && data.basis === "SAVED_OPEN_WINDOW_DELTA_PROXY_NOT_FILL" && data.display_receipt?.display_only === true;
++  const rows = verified && Array.isArray(data.top_missed_or_blocked) ? data.top_missed_or_blocked : [];
++  const threshold = Number.isFinite(data?.threshold_pct) ? data.threshold_pct : 50;
++  return (
++    <Card title="OPTIONS ALPHA GAP — UNVERIFIED CAPTURE">
++      <div data-testid="options-gap-receipt" style={{color:muted,fontSize:11,padding:12}}>
++        {verified ? "Saved open-window static-delta estimates only. Matched option contract, signal and actual broker-fill capture remain unverified." : "Proxy evidence unavailable or legacy/unverified."}
++      </div>
++      <div className="performance-grid-auto" style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))",gap:10}}>
++        <MiniGap label="Measured Proxy Observations" value={verified ? data.option_proxy_rows ?? "—" : "—"} color={muted}/>
++        <MiniGap label={`${threshold}%+ Proxy Observations`} value={verified ? data.option_proxy_threshold_plus ?? "—" : "—"} color={muted}/>
++        <MiniGap label="Actual Capture" value="UNVERIFIED" color={muted}/>
++      </div>
++      {rows.length ? <div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",fontSize:12}}>
++        <thead><tr><th style={th}>TICKER</th><th style={th}>SAVED STOCK MARK CHANGE</th><th style={th}>DELTA PROXY</th><th style={th}>CAPTURE</th></tr></thead>
++        <tbody>{rows.slice(0,12).map((r,i)=><tr key={`${r.ticker}-${i}`} style={{borderTop:hairline}}>
++          <td style={td}>{r.ticker}</td><td style={td}>{Number.isFinite(r.equity_gain_pct)?fmt(r.equity_gain_pct)+"%":"—"}</td>
++          <td style={td}>{Number.isFinite(r.options_proxy_pct)?fmt(r.options_proxy_pct)+"%":"—"}</td><td style={td}>UNVERIFIED</td>
++        </tr>)}</tbody>
++      </table></div> : <div style={{color:muted,padding:12}}>{verified && data.option_proxy_rows > 0 && data.option_proxy_threshold_plus === 0 ? "No threshold hits in the measured proxy sample." : "No verified qualifying proxy evidence available."}</div>}
+     </Card>
+   );
+ }
+@@ -715,22 +656,6 @@
+   );
+ }
+ 
+-function MiniBreakdown({ title, rows, color }) {
+-  const entries = Object.entries(rows || {}).slice(0, 6);
+-  return (
+-    <div style={{ border: hairline, background: "rgba(255,255,255,0.016)", padding: 12 }}>
+-      <div style={{ color: dim, fontSize: 9, letterSpacing: "0.14em", marginBottom: 8 }}>{title}</div>
+-      {entries.length === 0 ? (
+-        <div style={{ color: muted, fontSize: 11 }}>No records.</div>
+-      ) : entries.map(([k, v]) => (
+-        <div key={k} style={{ display: "flex", justifyContent: "space-between", gap: 14, borderTop: hairline, padding: "7px 0", fontSize: 11 }}>
+-          <span style={{ color: labelLight }}>{String(k).replace(/_/g, " ")}</span>
+-          <b style={{ color }}>{v}</b>
+-        </div>
+-      ))}
+-    </div>
+-  );
+-}
+ 
+ const th = { padding: "10px 8px", fontSize: 10, color: dim, letterSpacing: "0.14em", fontWeight: 400 };
+ const td = { padding: "10px 8px", color: labelLight, letterSpacing: "0.04em" };
+@@ -960,22 +885,24 @@
+                 <th style={{ padding: "10px 8px", fontSize: 10 }}>SIGNAL COMBO</th>
+                 <th style={{ padding: "10px 8px", fontSize: 10 }}>ENTRY DATE</th>
+                 <th style={{ padding: "10px 8px", fontSize: 10 }}>HOLD WINDOW</th>
+-                <th style={{ padding: "10px 8px", fontSize: 10 }}>PEAK GAIN %</th>
+-                <th style={{ padding: "10px 8px", fontSize: 10 }}>OPT P&L %</th>
++                <th style={{ padding: "10px 8px", fontSize: 10 }}>CACHE OBSERVED</th>
++                <th style={{ padding: "10px 8px", fontSize: 10 }}>SAVED MARK CHANGE %</th>
++                <th style={{ padding: "10px 8px", fontSize: 10 }}>DELTA PROXY %</th>
+               </tr>
+             </thead>
+-            <tbody>{rows.map((r) => (
+-              <tr key={r.ticker} style={{ borderTop: hairline }}>
++            <tbody>{rows.map((r,index) => (
++              <tr key={`${r.ticker}-${index}`} style={{ borderTop: hairline }}>
+                 <td style={{ padding: "8px", color: accent, fontWeight: 700 }}>${r.ticker}</td>
+                 <td style={{ padding: "8px", fontSize: 10 }}>
+                   {(r.signals || []).slice(0, 3).join(" · ")}
+                 </td>
+                 <td style={{ padding: "8px" }}>{r.first_seen_date || "—"}</td>
+-                <td style={{ padding: "8px", color: dim }}>{r.hold_window_days}d → {r.hold_end_date}</td>
+-                <td style={{ padding: "8px", color: (r.gain_pct || 0) >= 0 ? "#4ade80" : "#f87171", fontWeight: 700 }}>
++                <td style={{ padding: "8px", color: dim }}>{r.hold_state === "UNKNOWN" ? "Unknown" : r.hold_end_date || "—"}</td>
++                <td style={{ padding: "8px", color: dim }}>{r.mark_receipt?.fetched_at || "—"} · {r.mark_receipt?.status || "UNVERIFIED"}</td>
++                <td style={{ padding: "8px", color: r.mark_receipt?.status === "SAVED_RECENT" ? pctColor(r.gain_pct) : muted, fontWeight: 700 }}>
+                   {r.gain_pct != null ? `${r.gain_pct >= 0 ? "+" : ""}${r.gain_pct.toFixed(2)}%` : "—"}
+                 </td>
+-                <td style={{ padding: "8px", color: (r.options_return_proxy_pct || 0) >= 0 ? "#4ade80" : "#f87171", fontWeight: 700 }}>
++                <td style={{ padding: "8px", color: pctColor(r.options_return_proxy_pct), fontWeight: 700 }}>
+                   {r.options_return_proxy_pct != null ? `${r.options_return_proxy_pct >= 0 ? "+" : ""}${r.options_return_proxy_pct.toFixed(2)}%` : "—"}
+                 </td>
+               </tr>))}</tbody>
+--- a/frontend/src/components/PerformanceDisplay.test.jsx
++++ b/frontend/src/components/PerformanceDisplay.test.jsx
+@@ -36,7 +36,7 @@
+ const fixture = url => {
+   if (url.includes("/performance/summary")) return { signals: [], options: { by_crush_risk: [{ crush_risk: "LOW", n: 2, avg_return: 4, win_rate: 50 }] },
+     proof: { signals_30d: [{ signal: "long_signal_label", n: 2, win_rate_pct: 50, expectancy_pct: 4 }] } };
+-  if (url.includes("/signals/tracker")) return { tracked: 7, total: 7, winners: 4, losers: 3, avg_gain_pct: 5, rows: [] };
++  if (url.includes("/signals/tracker")) return { ok:true, display_receipt:{display_only:true,basis:"RETAINED_SIGNAL_MARK_NOT_FILL"}, tracked: 7, total: 7, winners: 4, losers: 3, avg_gain_pct: 5, rows: [] };
+   if (url.includes("/admin/price_source")) return { source: "finnhub", finnhub_available: true };
+   if (url.includes("curve?days=")) return { curve: [{ date: "2026-10-08", avg_gain_pct: Number(url.split("days=")[1]), positions: 2 }] };
+   return {};
+@@ -160,7 +160,7 @@
+   expect(page.querySelector(".performance-grid-proof").textContent).toContain("long_signal_label");
+   expect(page.querySelector("style").textContent).toContain(".performance-display .performance-grid-six");
+   expect(page.querySelector("style").textContent).toContain("@media (max-width: 600px)");
+-  expect(page.textContent).toContain("AVG GAIN SINCE SIGNAL: +5.0%");
++  expect(page.textContent).toContain("AVG SAVED MARK VS SIGNAL: +5.0%");
+ });
+ 
+ test.each([{}, { source: null }, { source: 42 }, { source: {} }, { source: "" }])(
+@@ -228,3 +228,28 @@
+  expect(container.querySelector('[data-testid="edge-receipt"]').textContent).toContain("Last read failed");
+  expect(container.querySelector('[data-testid="edge-evidence"]').textContent).toContain("CURRENT GATEUNVERIFIED");
+ });
++
++test("tracker uses retained hold and mark receipts, not recomputed dates or fake peaks",async()=>{
++ const rows=[
++  {ticker:"OPEN",first_seen_date:"2026-01-01",hold_state:"OPEN",hold_end_date:"2026-11-01",gain_pct:12,
++    options_return_proxy_pct:20,options_peak_return_pct:999,options_proxy_basis:"STATIC_DELTA_SENSITIVITY_NOT_OPTION_PRICE_OR_FILL"},
++  {ticker:"EXPIRED",hold_state:"EXPIRED",hold_end_date:"2026-01-01",gain_pct:90,options_peak_return_pct:999,options_return_proxy_pct:999},
++  {ticker:"UNKNOWN",hold_state:"UNKNOWN",gain_pct:null}
++ ];
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/signals/tracker")?{ok:true,display_receipt:{display_only:true,basis:"RETAINED_SIGNAL_MARK_NOT_FILL"},rows,total:3,tracked:2}:fixture(url)}));
++ await renderPage();
++ expect(container.querySelector('[data-testid="perf-active"]').textContent).toContain("OPEN SIGNAL WINDOWS · 1");
++ expect(container.querySelector('[data-testid="perf-closed"]').textContent).toContain("EXPIRED SIGNAL WINDOWS · 1 · NO LOCKED RETURN");
++ expect(container.querySelector('[data-testid="perf-unknown"]').textContent).toContain("UNKNOWN SIGNAL WINDOWS · 1");
++ expect(container.querySelector('[data-testid="opts-bar-chart"]').querySelectorAll("[title]")).toHaveLength(1);
++ expect(container.querySelector('[data-testid="opts-bar-chart"]').textContent).toContain("not option price, peak return, or a filled trade");
++ expect(container.textContent).not.toContain("999");
++});
++test("unverified gap and tracker do not assert closed returns or capture",async()=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/signals/options_gap")?{captured_or_attempted_threshold_plus:99,closed_equity_avg_pct:80}:url.includes("/signals/tracker")?{rows:[],tracked:0}:fixture(url)}));
++ await renderPage();
++ expect(container.querySelector('[data-testid="tracker-receipt"]').textContent).toContain("legacy/unverified");
++ expect(container.querySelector('[data-testid="options-gap-receipt"]').textContent).toContain("legacy/unverified");
++ expect(container.textContent).toContain("Actual CaptureUNVERIFIED");
++ expect(container.textContent).not.toContain("WINDOW EXPIRED — LOCKED");
++});
