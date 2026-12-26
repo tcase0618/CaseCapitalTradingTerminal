@@ -1,0 +1,716 @@
+--- /dev/null
++++ b/backend/services/retained_curves.py
+@@ -0,0 +1,170 @@
++"""HTTP display only: saved daily price observations, never portfolio returns."""
++from datetime import datetime, timedelta, date, timezone
++from collections import Counter
++from zoneinfo import ZoneInfo
++import re
++from . import pnl_tracker as p
++from .kronos_contract import exchange
++
++BASIS = "RETAINED_DAILY_OBSERVATIONS_NOT_PORTFOLIO_RETURN"
++ET = ZoneInfo("America/New_York")
++SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9.-]{0,15}")
++LONG_TYPES = {"LONG_CALL", "LONG_PUT", "LONG_CALL_SCOUT", "LONG_CALL_EVENT_SCOUT", "LEAPS_CALL_CANDIDATE"}
++
++def _symbol(r):
++    t = r.get("ticker") if isinstance(r, dict) else None
++    return t if isinstance(t, str) and SYMBOL.fullmatch(t) else None
++
++def _positive(v):
++    n = p._display_number(v)
++    return n if n is not None and n > 0 else None
++
++def _sessions(now, days):
++    today = now.astimezone(ET).date()
++    start = today - timedelta(days=days)
++    # Prior dates only: do not certify an intraday daily bar.
++    return dict(sorted({date.fromisoformat(str(key)[:10]): row["close"]
++            for year in range(start.year, today.year + 1)
++            for key, row in exchange(year).schedule.iterrows()
++            if start <= date.fromisoformat(str(key)[:10]) < today}.items()))
++
++def _entry(r, options, today):
++    t = _symbol(r)
++    day = p._display_day(r.get("date" if options else "first_seen_date"))
++    price = _positive(r.get("entry_spot" if options else "first_seen_price"))
++    if not t or not day or day >= today or price is None:
++        return None
++    stamp = r.get("observed_at" if options else "first_seen_ts")
++    ts = p._display_instant(stamp)
++    if stamp is not None and (not ts or ts.astimezone(ET).date() != day):
++        return None
++    if options:
++        expiry = p._display_day(r.get("expiration"))
++        contract = r.get("contract_symbol")
++        m = re.fullmatch(r"([A-Z0-9.]{1,6})(\d{6})([CP])\d{8}", contract) if isinstance(contract, str) else None
++        delta = p._display_number(r.get("delta_at_entry"))
++        premium = _positive(r.get("estimated_premium"))
++        kind = m.group(3) if m else None
++        if (not expiry or expiry <= day or not m or m.group(1) != t or m.group(2) != expiry.strftime("%y%m%d")
++                or r.get("strategy_type") not in LONG_TYPES or r.get("spread")
++                or premium is None or delta is None
++                or not (kind == "C" and r.get("direction") == "BULL" and 0 < delta <= 1
++                        or kind == "P" and r.get("direction") == "BEAR" and -1 <= delta < 0)):
++            return None
++        return (t,day,expiry,price,delta,premium)
++    sigs = r.get("first_signals")
++    sigs = sigs if isinstance(sigs,list) else []
++    hold = r.get("recommended_hold_days")
++    if hold is None:
++        hold = 14 if "upcoming_earnings" in sigs else 45 if any(x in sigs for x in ("CONTRACT_SURGE","MOMENTUM_STACK")) else 30
++    if type(hold) is not int or not 0 < hold <= 3650:
++        return None
++    return (t,day,day+timedelta(days=hold+1),price,None,None)
++
++def _identity(r, options):
++    if not isinstance(r,dict):
++        return None
++    if options:
++        t,d,c = _symbol(r),r.get("date"),r.get("contract_symbol")
++        return (t,d,c) if t and isinstance(d,str) and isinstance(c,str) else None
++    return _symbol(r)
++
++async def _read_entries(db, options, today):
++    collection = db.options_performance if options else db.signal_first_seen
++    limit = 5000 if options else 2000
++    raw = await collection.find({}, {"_id":0}).to_list(limit+1)
++    if not isinstance(raw,list) or len(raw)>limit:
++        raise ValueError("unverified ledger coverage")
++    counts=Counter(_identity(r,options) for r in raw)
++    items=[]
++    for r in raw:
++        key = _identity(r,options)
++        if key and counts[key]==1:
++            entry=_entry(r,options,today)
++            if entry:
++                items.append(entry)
++    return items,len(raw)-len(items)
++
++async def _history(db,tickers,sessions,now):
++    # Legacy daily cache is ticker-scoped. Chart cache is request-scoped and
++    # never stitched into this series. Neither certifies split adjustment.
++    if not tickers:
++        return {},{}
++    raw=await db.price_history_cache.find({"ticker":{"$in":sorted(tickers)}},{"_id":0}).to_list(2*len(tickers)+1)
++    if not isinstance(raw,list) or len(raw)>2*len(tickers):
++        raise ValueError("ambiguous history")
++    counts=Counter(_symbol(r) for r in raw)
++    prices,receipts={},{}
++    for r in raw:
++        t=_symbol(r)
++        if t not in tickers or counts[t]!=1:
++            continue
++        fetch=p._display_instant(r.get("fetched_at"))
++        source=r.get("source")
++        closes=r.get("closes")
++        if not fetch or fetch>now or source not in ("public","massive") or not isinstance(closes,dict):
++            continue
++        series={}
++        for d,close in closes.items():
++            day=p._display_day(d)
++            v=_positive(close)
++            if day in sessions and v is not None and fetch>=sessions[day]:
++                series[day]=v
++        if series:
++            prices[t]=series
++            receipts[t]={"source":source,"fetched_at":fetch.astimezone(timezone.utc).isoformat(),"rows":len(series)}
++    return prices,receipts
++
++def _curve(items,prices,sessions):
++    result=[]
++    for day in sessions:
++        eligible=[r for r in items if r[1]<day<r[2]]
++        gains=[]
++        for t,_,__,entry,delta,premium in eligible:
++            close=prices.get(t,{}).get(day)
++            if close is None:
++                continue
++            v=(close-entry)/entry*100 if delta is None else (close-entry)*delta/premium*100
++            v=p._display_number(v)
++            if v is not None:
++                gains.append(v)
++        result.append({"date":day.isoformat(),"avg_gain_pct":round(sum(gains)/len(gains),2) if gains else None,
++                       "positions":len(gains),"eligible":len(eligible),"winners":sum(v>0 for v in gains),
++                       "losers":sum(v<0 for v in gains),"flat":sum(v==0 for v in gains)})
++    return result
++
++async def display(days=90,kind="stock"):
++    days=max(1,min(int(days),900))
++    now=p._now()
++    receipt={"display_only":True,"basis":BASIS,"observed_at":now.isoformat(),
++             "status":"UNAVAILABLE","kind":kind,"price_basis_verified":False,
++             "cohort":"DAILY_ELIGIBLE_SAVED_OBSERVATIONS_NOT_FIXED_PORTFOLIO",
++             "history_source":"price_history_cache","history_coverage":"NOT_VERIFIED_COMPLETE"}
++    result={"ok":False,"days":days,"curve":[],"display_receipt":receipt}
++    try:
++        db=p.get_db()
++        sessions=_sessions(now,days)
++        today=now.astimezone(ET).date()
++        items,excluded=await _read_entries(db,kind=="options",today)
++        tickers={r[0] for r in items if any(r[1]<d<r[2] for d in sessions)}
++        if kind=="benchmark":
++            tickers.add("SPY")
++        history,receipts=await _history(db,tickers,sessions,now)
++        receipt.update(status="SAVED_OBSERVATIONS",excluded_rows=excluded,
++                       requested_tickers=len(tickers),history_tickers=len(receipts),
++                       sources=sorted({r["source"] for r in receipts.values()}),
++                       oldest_fetch_at=min((r["fetched_at"] for r in receipts.values()),default=None))
++        curve=_curve(items,history,sessions)
++        if kind=="benchmark":
++            # Independent SPY price move from exact first requested session.
++            # No forward fill, blending, or relative alpha calculation.
++            spy=history.get("SPY",{})
++            start=next(iter(sessions),None)
++            base=spy.get(start)
++            result.update(benchmark="SPY",source="RETAINED_DAILY_OBSERVATIONS",spy_base_date=start.isoformat() if start else None)
++            curve=[{"date":r["date"],"stock_gain_pct":r["avg_gain_pct"],"stock_positions":r["positions"],
++                    "stock_eligible":r["eligible"],"spy_return_pct":p._display_number(round((spy[date.fromisoformat(r["date"])]/base-1)*100,2)) if base and date.fromisoformat(r["date"]) in spy else None,
++                    "terminal_total_pct":None,"relative_pct":None,"options_gain_pct":None,"options_positions":None} for r in curve]
++        return {**result,"ok":True,"curve":curve}
++    except Exception:
++        return result
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -1056,19 +1056,16 @@
+ 
+ @api.get("/signals/curve")
+ async def signals_curve(days: int = 90):
+-    """Daily P/L curve — Robinhood-style line. Avg % gain across all tracked
+-    signals on each day in the window."""
+-    from services import pnl_tracker
+-    return {"days": days, "curve": await pnl_tracker.daily_pnl_curve(days=days)}
++    """Saved daily stock observations, no provider refresh."""
++    from services import retained_curves
++    return await retained_curves.display(days, "stock")
+ 
+ 
+ @api.get("/signals/options_curve")
+ async def signals_options_curve(days: int = 90):
+-    """Robinhood-style OPTIONS P/L curve. Avg proxy % return across all
+-    tracked options positions on each day in the window. Uses
+-    (current_spot - entry_spot) * delta / premium."""
+-    from services import pnl_tracker
+-    return {"days": days, "curve": await pnl_tracker.daily_options_pnl_curve(days=days)}
++    """Saved static-delta sensitivity, not broker option P/L."""
++    from services import retained_curves
++    return await retained_curves.display(days, "options")
+ 
+ 
+ @api.get("/signals/options_gap")
+@@ -1080,9 +1077,9 @@
+ 
+ @api.get("/signals/benchmark_curve")
+ async def signals_benchmark_curve(days: int = 90):
+-    """Total terminal performance versus SPY as the S&P 500 proxy."""
+-    from services import pnl_tracker
+-    return await pnl_tracker.daily_total_vs_spy_curve(days=days)
++    """Independent saved stock observations and SPY prices, not alpha."""
++    from services import retained_curves
++    return await retained_curves.display(days, "benchmark")
+ 
+ 
+ @api.post("/admin/refresh_prices")
+--- /dev/null
++++ b/backend/tests/test_retained_curves.py
+@@ -0,0 +1,72 @@
++from datetime import datetime,timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, MagicMock
++import pytest
++import server
++from services import pnl_tracker as p
++NOW=datetime(2026,12,26,18,tzinfo=timezone.utc)
++def coll(rows):
++    c=MagicMock()
++    c.to_list=AsyncMock(return_value=rows)
++    return SimpleNamespace(find=MagicMock(return_value=c),update_one=AsyncMock())
++def signal(t="AAA",d="2026-12-20",**kw):
++    return {"ticker":t,"first_seen_date":d,"first_seen_price":10,**kw}
++def history(t="AAA",**kw):
++    return {"ticker":t,"source":"public","fetched_at":"2026-12-26T17:00:00Z","closes":{"2026-12-21":10,"2026-12-22":12,"2026-12-24":8,"2026-12-25":100},"unused":None,**kw}
++def option(t="AAA",delta=-.5,**kw):
++    return {"ticker":t,"date":"2026-12-20","contract_symbol":f"{t}270201P00010000","expiration":"2027-02-01","direction":"BEAR",
++            "strategy_type":"LONG_PUT","entry_spot":10,"estimated_premium":1,"delta_at_entry":delta,**kw}
++def setup(monkeypatch,signals,options,history):
++    db=SimpleNamespace(signal_first_seen=coll(signals),options_performance=coll(options),price_history_cache=coll(history))
++    monkeypatch.setattr(p,"get_db",lambda:db)
++    monkeypatch.setattr(p,"_now",lambda:NOW)
++    bh=AsyncMock(return_value={"AAA":{"2026-12-22":12}})
++    sh=AsyncMock(return_value={"2026-12-21":10})
++    monkeypatch.setattr(p.pricer,"batch_history",bh)
++    monkeypatch.setattr(p.pricer,"get_history",sh)
++    return db,bh,sh
++@pytest.mark.asyncio
++async def test_stock_curve_passive_and_no_expired_or_flat_loser(monkeypatch):
++    db,bh,sh=setup(monkeypatch,[signal(recommended_hold_days=1),signal("BBB")],[],[history(),history("BBB")])
++    r=await server.signals_curve(5)
++    rows={x["date"]:x for x in r["curve"]}
++    assert r["display_receipt"]["display_only"]
++    assert rows["2026-12-21"]["flat"]==2 and rows["2026-12-21"]["losers"]==0
++    assert rows["2026-12-22"]["positions"]==1 and rows["2026-12-22"]["avg_gain_pct"]==20
++    assert rows["2026-12-23"]["avg_gain_pct"] is None and rows["2026-12-23"]["eligible"]==1
++    assert "2026-12-25" not in rows
++    bh.assert_not_awaited();sh.assert_not_awaited();db.price_history_cache.update_one.assert_not_awaited()
++@pytest.mark.asyncio
++async def test_options_signed_put_once_and_unverified_rows_excluded(monkeypatch):
++    _,bh,_=setup(monkeypatch,[],[option(),option("BBB",.5),option("CCC",spread={"legs":2})],[history()])
++    r=await server.signals_options_curve(5)
++    rows={x["date"]:x for x in r["curve"]}
++    assert rows["2026-12-22"]["avg_gain_pct"]==-100
++    assert rows["2026-12-24"]["avg_gain_pct"]==100
++    assert r["display_receipt"]["excluded_rows"]==2
++    bh.assert_not_awaited()
++@pytest.mark.asyncio
++async def test_benchmark_independent_exact_session_no_forward_fill(monkeypatch):
++    _,bh,sh=setup(monkeypatch,[signal()],[],[history(),history("SPY")])
++    r=await server.signals_benchmark_curve(5)
++    rows={x["date"]:x for x in r["curve"]}
++    assert r["spy_base_date"]=="2026-12-21"
++    assert rows["2026-12-22"]["stock_gain_pct"]==20 and rows["2026-12-22"]["spy_return_pct"]==20
++    assert rows["2026-12-23"]["spy_return_pct"] is None
++    assert all(x["terminal_total_pct"] is None and x["relative_pct"] is None for x in rows.values())
++    bh.assert_not_awaited();sh.assert_not_awaited()
++@pytest.mark.asyncio
++async def test_invalid_receipts_duplicate_future_and_premature_fetch(monkeypatch):
++    setup(monkeypatch,[signal("AAA"),signal("BBB"),signal("CCC"),signal("DDD")],[],
++          [history(),history(),dict(history("BBB"),fetched_at="2026-12-27T00:00:00Z"),
++           dict(history("CCC"),fetched_at="2026-12-21T14:00:00Z"),dict(history("DDD"),closes={"2026-12-22":True})])
++    r=await server.signals_curve(5)
++    assert r["display_receipt"]["history_tickers"]==0
++    assert all(x["avg_gain_pct"] is None for x in r["curve"])
++@pytest.mark.asyncio
++async def test_failed_cache_does_not_make_zero_or_call_provider(monkeypatch):
++    db,bh,sh=setup(monkeypatch,[signal()],[],[])
++    db.price_history_cache.find.side_effect=RuntimeError("PRIVATE")
++    r=await server.signals_benchmark_curve(5)
++    assert r["ok"] is False and r["curve"]==[] and "PRIVATE" not in str(r)
++    bh.assert_not_awaited();sh.assert_not_awaited()
+--- /dev/null
++++ b/frontend/src/components/retainedCurve.js
+@@ -0,0 +1,18 @@
++export const retainedCurve = (data, kind) => {
++  const r = data?.display_receipt;
++  if (data?.ok !== true || r?.display_only !== true || r?.basis !== "RETAINED_DAILY_OBSERVATIONS_NOT_PORTFOLIO_RETURN" || r.kind !== kind || !Array.isArray(data.curve)) return [];
++  const rows = data.curve.filter(x => x && typeof x.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(x.date));
++  const counts = new Map();
++  rows.forEach(x => counts.set(x.date, (counts.get(x.date) || 0) + 1));
++  const number = v => Number.isFinite(v) ? v : null;
++  return rows.filter(x => counts.get(x.date) === 1).sort((a,b) => a.date.localeCompare(b.date)).map(x => ({
++    date:x.date, avg_gain_pct:number(x.avg_gain_pct), positions:number(x.positions), eligible:number(x.eligible),
++    stock_gain_pct:number(x.stock_gain_pct), stock_positions:number(x.stock_positions), stock_eligible:number(x.stock_eligible),
++    spy_return_pct:number(x.spy_return_pct), terminal_total_pct:null, relative_pct:null, options_gain_pct:null, options_positions:null
++  }));
++};
++export const curveCoverage = data => {
++  const r = data?.display_receipt;
++  if (data?.ok !== true || r?.basis !== "RETAINED_DAILY_OBSERVATIONS_NOT_PORTFOLIO_RETURN" || r?.display_only !== true) return "Saved curve receipt unavailable or legacy/unverified.";
++  return `Retained history: ${r.history_tickers ?? "—"}/${r.requested_tickers ?? "—"} symbols; basis/coverage not independently verified. Oldest cache fetch: ${r.oldest_fetch_at || "unavailable"}. Excluded rows: ${r.excluded_rows ?? "—"}.`;
++};
+--- a/frontend/src/components/PerformancePage.jsx
++++ b/frontend/src/components/PerformancePage.jsx
+@@ -1,6 +1,7 @@
+ import { useCallback, useState } from "react";
+ import axios from "axios";
+ import { RefreshCw } from "lucide-react";
++import { retainedCurve, curveCoverage } from "./retainedCurve";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import { API } from "../config";
+ import { toast } from "sonner";
+@@ -56,8 +57,8 @@
+     options_return_proxy_pct: trackerVerified && r.hold_state === "OPEN" &&
+       r.options_proxy_basis === "STATIC_DELTA_SENSITIVITY_NOT_OPTION_PRICE_OR_FILL" && Number.isFinite(r.options_return_proxy_pct) ? r.options_return_proxy_pct : null,
+   })) : [];
+-  const curve = curveRead.data?.curve;
+-  const optionsCurve = optionsCurveRead.data?.curve;
++  const curve = retainedCurve(curveRead.data, "stock");
++  const optionsCurve = retainedCurve(optionsCurveRead.data, "options");
+   const benchmarkCurve = benchmarkRead.data;
+   const priceSource = priceRead.data;
+   const priceSourceLabel = typeof priceSource?.source === "string" && priceSource.source.trim()
+@@ -292,31 +293,29 @@
+ 
+       {/* Case Cap Performance Curve — Robinhood-style */}
+       <PerfCurve
+-        title={`CASE CAP STOCK PERFORMANCE — ${curveDays}D · AVG % GAIN ACROSS ALL TRACKED SIGNALS`}
++        title={`STOCK SIGNAL OBSERVATIONS — ${curveDays}D`}
+         curve={curve}
++        receipt={curveRead.data}
+         days={curveDays}
+         setDays={setCurveDays}
+         gradId="axiomGain"
+         strokeColor="#c8a84b"
+         testidPrefix="curve-range"
+-        emptyMsg="Building performance curve... Need at least 1 day of signal history."
++        emptyMsg="No verified saved stock observations in this window."
+       />
+ 
+       {/* Case Cap Options Curve — same shape, different data */}
+       <PerfCurve
+-        title={`CASE CAP OPTIONS PERFORMANCE — ${curveDays}D · AVG PROXY % RETURN ACROSS ALL OPEN OPTIONS PLAYS`}
++        title={`OPTIONS STATIC-DELTA OBSERVATIONS — ${curveDays}D`}
+         curve={optionsCurve}
++        receipt={optionsCurveRead.data}
+         days={curveDays}
+         setDays={setCurveDays}
+         gradId="axiomOptions"
+         strokeColor="#5eead4"
+         testidPrefix="opt-curve-range"
+-        emptyMsg="No options positions tracked in this window. Options curve builds from every scan that surfaces an options play."
+-        extraStats={(c) => [{
+-          label: "STRATEGIES",
+-          value: c[c.length - 1]?.strategies || 0,
+-          color: "#5eead4",
+-        }]}
++        emptyMsg="No verified saved single-leg sensitivity observations in this window."
++
+       />
+ 
+ 
+@@ -677,10 +676,10 @@
+ });
+ 
+ function BenchmarkCurve({ data, days, setDays }) {
+-  const curve = data?.curve || [];
++  const curve = retainedCurve(data, "benchmark");
+   const latest = curve[curve.length - 1] || {};
+   return (
+-    <Card title={`TOTAL PERFORMANCE VS S&P 500 — ${days}D · BENCHMARK ${data?.benchmark || "SPY"}`}
++    <Card title={`STOCK SIGNAL OBSERVATIONS & SPY — ${days}D`}
+       action={
+         <div style={{ display: "flex", gap: 6 }}>
+           {[30, 60, 90, 180].map(d => (
+@@ -695,25 +694,17 @@
+           ))}
+         </div>
+       }>
++      <div role="note" style={{color:muted,fontSize:11}}>{curveCoverage(data)} Separate descriptive series; not matched returns, fund P/L, or relative edge.</div>
+       {curve.length === 0 ? (
+         <div style={{ color: muted, fontSize: 13, padding: "12px 0" }}>
+-          Benchmark comparison is waiting on terminal performance history and SPY price history.
++          Saved stock observations or SPY history unavailable.
+         </div>
+       ) : (
+         <>
+           <div style={{ display: "flex", gap: 32, marginBottom: 14, paddingLeft: 8, flexWrap: "wrap" }}>
+-            <Metric label="TERMINAL TOTAL" value={`${fmt(latest.terminal_total_pct)}%`} color={pctColor(latest.terminal_total_pct)} />
+-            <Metric label="S&P 500 / SPY" value={`${fmt(latest.spy_return_pct)}%`} color={pctColor(latest.spy_return_pct)} />
+-            <Metric
+-              label="RELATIVE EDGE"
+-              value={`${fmt(latest.relative_pct)}%`}
+-              color={pctColor(latest.relative_pct)}
+-            />
+-            <Metric
+-              label="POSITIONS"
+-              value={`${(latest.stock_positions || 0) + (latest.options_positions || 0)}`}
+-              color="#fff"
+-            />
++            <Metric label="STOCK SIGNAL AVG" value={Number.isFinite(latest.stock_gain_pct) ? fmt(latest.stock_gain_pct)+"%" : "—"} color={pctColor(latest.stock_gain_pct)} />
++            <Metric label="SPY PRICE CHANGE" value={Number.isFinite(latest.spy_return_pct) ? fmt(latest.spy_return_pct)+"%" : "—"} color={pctColor(latest.spy_return_pct)} />
++            <Metric label="MEASURED / ELIGIBLE" value={`${latest.stock_positions ?? "—"} / ${latest.stock_eligible ?? "—"}`} color={muted} />
+           </div>
+           <div style={{ width: "100%", height: 310, marginLeft: -8 }}>
+             <ResponsiveContainer>
+@@ -736,19 +727,18 @@
+                   }}
+                   formatter={(v, name) => [
+                     v == null ? "—" : `${Number(v) >= 0 ? "+" : ""}${Number(v).toFixed(2)}%`,
+-                    name === "terminal_total_pct" ? "TERMINAL TOTAL" : name === "spy_return_pct" ? "S&P 500 / SPY" : "RELATIVE EDGE",
++                    name,
+                   ]}
+                   labelFormatter={(l) => `${l}`}
+                 />
+                 <Legend wrapperStyle={{ color: tokens.labelLight, fontSize: 10, letterSpacing: "0.1em" }} />
+-                <Line isAnimationActive={false} type="monotone" dataKey="terminal_total_pct" name="TERMINAL TOTAL" stroke={accent} strokeWidth={2.4} dot={false} connectNulls />
+-                <Line isAnimationActive={false} type="monotone" dataKey="spy_return_pct" name="S&P 500 / SPY" stroke="#9ca3af" strokeWidth={1.8} dot={false} connectNulls />
+-                <Line isAnimationActive={false} type="monotone" dataKey="relative_pct" name="RELATIVE EDGE" stroke="#5eead4" strokeWidth={1.4} strokeDasharray="5 5" dot={false} connectNulls />
++                <Line isAnimationActive={false} type="monotone" dataKey="stock_gain_pct" name="STOCK SIGNAL AVG" stroke={accent} strokeWidth={2.4} dot={false} connectNulls={false} />
++                <Line isAnimationActive={false} type="monotone" dataKey="spy_return_pct" name="S&P 500 / SPY" stroke="#9ca3af" strokeWidth={1.8} dot={false} connectNulls={false} />
+               </LineChart>
+             </ResponsiveContainer>
+           </div>
+           <div style={{ fontSize: 9, color: muted, marginTop: 10, letterSpacing: "0.06em" }}>
+-            Terminal total blends available equity and options performance curves by date. Benchmark uses SPY as the free S&P 500 proxy.
++            SPY starts from the exact first requested session when saved. Missing dates remain gaps; eligibility and measured samples change by date.
+           </div>
+         </>
+       )}
+@@ -766,7 +756,7 @@
+ }
+ 
+ function PerfCurve({ title, curve, days, setDays, gradId, strokeColor,
+-                     testidPrefix, emptyMsg, extraStats }) {
++                     testidPrefix, emptyMsg, receipt, extraStats }) {
+   return (
+     <Card title={title}
+       action={
+@@ -783,35 +773,36 @@
+           ))}
+         </div>
+       }>
+-      {!curve || curve.length === 0 ? (
++      <div role="note" style={{color:muted,fontSize:11}}>{curveCoverage(receipt)} Equal-weight measured observations; daily sample varies. No actual fills or portfolio returns.</div>
++      {!curve || !curve.some(c=>Number.isFinite(c.avg_gain_pct)) ? (
+         <div style={{ color: muted, fontSize: 13, padding: "12px 0" }}>{emptyMsg}</div>
+       ) : (
+         <>
+           <div style={{ display: "flex", gap: 32, marginBottom: 14, paddingLeft: 8, flexWrap: "wrap" }}>
+             <div>
+-              <div style={{ fontSize: 9, color: tokens.dim, letterSpacing: "0.14em" }}>CURRENT</div>
++              <div style={{ fontSize: 9, color: tokens.dim, letterSpacing: "0.14em" }}>LAST SESSION</div>
+               <div style={{
+                 fontSize: 30, fontWeight: 300, fontFamily: "Courier New",
+                 color: pctColor(curve[curve.length - 1]?.avg_gain_pct),
+                 letterSpacing: "0.02em",
+-              }}>{fmt(curve[curve.length - 1]?.avg_gain_pct)}%</div>
++              }}>{Number.isFinite(curve[curve.length - 1]?.avg_gain_pct) ? fmt(curve[curve.length - 1].avg_gain_pct)+"%" : "—"}</div>
+             </div>
+             <div>
+-              <div style={{ fontSize: 9, color: tokens.dim, letterSpacing: "0.14em" }}>PEAK</div>
++              <div style={{ fontSize: 9, color: tokens.dim, letterSpacing: "0.14em" }}>HIGHEST SAMPLE AVG</div>
+               <div style={{
+                 fontSize: 18, fontWeight: 700, color: "#4ade80", fontFamily: "Courier New",
+-              }}>+{Math.max(...curve.map(c => c.avg_gain_pct || 0)).toFixed(2)}%</div>
++              }}>{fmt(Math.max(...curve.map(c => c.avg_gain_pct).filter(Number.isFinite)))}%</div>
+             </div>
+             <div>
+-              <div style={{ fontSize: 9, color: tokens.dim, letterSpacing: "0.14em" }}>TROUGH</div>
++              <div style={{ fontSize: 9, color: tokens.dim, letterSpacing: "0.14em" }}>LOWEST SAMPLE AVG</div>
+               <div style={{
+                 fontSize: 18, fontWeight: 700, color: "#f87171", fontFamily: "Courier New",
+-              }}>{Math.min(...curve.map(c => c.avg_gain_pct || 0)).toFixed(2)}%</div>
++              }}>{fmt(Math.min(...curve.map(c => c.avg_gain_pct).filter(Number.isFinite)))}%</div>
+             </div>
+             <div>
+-              <div style={{ fontSize: 9, color: tokens.dim, letterSpacing: "0.14em" }}>POSITIONS</div>
++              <div style={{ fontSize: 9, color: tokens.dim, letterSpacing: "0.14em" }}>MEASURED / ELIGIBLE</div>
+               <div style={{ fontSize: 18, fontWeight: 700, color: "#fff", fontFamily: "Courier New" }}>
+-                {curve[curve.length - 1]?.positions || 0}
++                {curve[curve.length - 1]?.positions ?? "—"} / {curve[curve.length - 1]?.eligible ?? "—"}
+               </div>
+             </div>
+             {(extraStats ? extraStats(curve) : []).map((s, i) => (
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -1,3 +1,4 @@
++import { retainedCurve, curveCoverage } from "./retainedCurve";
+ import { scannerBand, bandText, reportedPrice, reportedNumber, scannerTargetLabel } from "./ScannerEntryEvidence";
+ import PublicProtection from "./PublicProtection";
+ import DailyPnL from "./DailyPnL";
+@@ -170,7 +171,7 @@
+     try {
+       const r = await readGet(`${API}/signals/benchmark_curve`, { params: { days: 900 }, timeout: 20000 });
+       setPlCalendar(r.data);
+-      const rows = pmRows(r.data?.curve);
++      const rows = retainedCurve(r.data, "benchmark");
+       setSelectedPlDay(rows.slice().reverse().find(row => dateParts(row.date).month === plMonth && dateParts(row.date).year === plYear) || null);
+     } catch (e) {
+       // Keep last-good calendar data; readGet publishes the failure.
+@@ -187,7 +188,7 @@
+ 
+   useEffect(() => {
+     if (subtab !== "P/L CALENDAR" || !plCalendar?.curve?.length) return;
+-    const rows = pmRows(plCalendar.curve);
++    const rows = retainedCurve(plCalendar, "benchmark");
+     setSelectedPlDay(rows.slice().reverse().find(row => dateParts(row.date).month === plMonth && dateParts(row.date).year === plYear) || null);
+   }, [subtab, plCalendar, plMonth, plYear]);
+ 
+@@ -460,7 +461,7 @@
+ }
+ 
+ function PMCalendarView({ data, loading, month, year, selected, setSelected, setMonth, setYear, refresh }) {
+-  const rows = pmRows(data?.curve);
++  const rows = retainedCurve(data, "benchmark");
+   const years = calendarYears(rows, year);
+   const cells = buildPmCalendarCells(year, month, rows);
+   const monthRows = rows.filter(r => dateParts(r.date).year === year && dateParts(r.date).month === month);
+@@ -469,7 +470,7 @@
+   return (
+     <div style={{ display: "grid", gap: 18 }}>
+       <Card title="PM PROXY OBSERVATION CALENDAR" accentColor={accent}>
+-        <div role="note" style={{ color: muted, fontSize: 11, marginBottom: 12 }}>Signal equity averages and theoretical options observations; not realized fund P/L or daily account returns.</div>
++        <div role="note" style={{ color: muted, fontSize: 11, marginBottom: 12 }}>Saved equity signal observations and separate SPY price change; not realized fund P/L or daily account returns. {curveCoverage(data)}</div>
+         <div style={calendarShellHeader}>
+           <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+             <select value={month} onChange={e => setMonth(Number(e.target.value))} style={selectStyle}>
+@@ -483,11 +484,11 @@
+           <button onClick={() => { setMonth(new Date().getMonth() + 1); setYear(new Date().getFullYear()); }} style={calendarMonthButton}>THIS MONTH</button>
+         </div>
+         <div style={calendarHeroStats}>
+-          <div style={calendarHeroTile(pctColor(summary.avg))}><span>Observation Avg</span><strong>{fmtPct(summary.avg)}</strong><small>{monthRows.length} observed dates</small></div>
+-          <div style={calendarHeroTile("#4ade80")}><span>Positive Observations</span><strong>{summary.green}</strong><small>not profitable fund days</small></div>
+-          <div style={calendarHeroTile("#f87171")}><span>Negative Observations</span><strong>{summary.red}</strong><small>not losing fund days</small></div>
+-          <div style={calendarHeroTile(summary.spyWins >= summary.spyLosses ? "#4ade80" : "#f87171")}><span>Vs SPY</span><strong>{summary.spyWins}/{summary.spyLosses}</strong><small>{summary.spyWinRate}% win rate</small></div>
+-          <div style={calendarHeroTile(pctColor(summary.relativeAvg))}><span>Proxy Diff</span><strong>{fmtPct(summary.relativeAvg)}</strong><small>observation minus SPY</small></div>
++          <div style={calendarHeroTile(pctColor(summary.avg))}><span>Observation Avg</span><strong>{fmtPct(summary.avg)}</strong><small>{summary.measured} / {monthRows.length} sessions measured</small></div>
++          <div style={calendarHeroTile("#4ade80")}><span>Positive Observations</span><strong>{summary.measured ? summary.green : "—"}</strong><small>not profitable fund days</small></div>
++          <div style={calendarHeroTile("#f87171")}><span>Negative Observations</span><strong>{summary.measured ? summary.red : "—"}</strong><small>not losing fund days</small></div>
++          <div style={calendarHeroTile(muted)}><span>Vs SPY</span><strong>UNVERIFIED</strong><small>no matched return basis</small></div>
++          
+           <div style={calendarHeroTile("#a78bfa")}><span>Range</span><strong>{fmtPct(summary.best)}</strong><small>worst {fmtPct(summary.worst)}</small></div>
+         </div>
+         <div className="pm-owned-calendar" style={calendarBoard}>
+@@ -507,9 +508,9 @@
+                   <span style={calendarDayNumber}>{cell.dayNumber || ""}</span>
+                   {cell.row && (
+                     <span style={calendarDayPayload}>
+-                      <strong>{fmtPct(cell.row.terminal_total_pct)}</strong>
++                      <strong>{fmtPct(cell.row.stock_gain_pct)}</strong>
+                       <small>SPY {fmtPct(cell.row.spy_return_pct)}</small>
+-                      <small style={{ color: pctColor(cell.row.relative_pct) }}>DIFF {fmtPct(cell.row.relative_pct)}</small>
++                      <small>{cell.row.stock_positions ?? "—"}/{cell.row.stock_eligible ?? "—"} measured</small>
+                     </span>
+                   )}
+                 </button>
+@@ -520,15 +521,15 @@
+         </div>
+       </Card>
+ 
+-      <Card title={selected ? `PM DAY DETAIL / ${selected.date}` : "PM DAY DETAIL"} accentColor={pctColor(selected?.terminal_total_pct)}>
++      <Card title={selected ? `PM DAY DETAIL / ${selected.date}` : "PM DAY DETAIL"} accentColor={pctColor(selected?.stock_gain_pct)}>
+         {selected ? (
+           <div style={pmDetailGrid}>
+             <div>
+               <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 12, flexWrap: "wrap" }}>
+-                <Stat label="COMBINED PROXY" value={fmtPct(selected.terminal_total_pct)} sub="not fund P/L" color={pctColor(selected.terminal_total_pct)} accentBar />
+-                <Stat label="EQUITY SIGNAL AVG" value={fmtPct(selected.stock_gain_pct)} sub={`${selected.stock_positions ?? "-"} tracked`} color={pctColor(selected.stock_gain_pct)} />
+-                <Stat label="THEORETICAL OPTIONS" value={fmtPct(selected.options_gain_pct)} sub={`${selected.options_positions ?? "-"} tracked`} color={pctColor(selected.options_gain_pct)} />
+-                <Stat label="VS SPY" value={fmtPct(selected.relative_pct)} sub={`SPY ${fmtPct(selected.spy_return_pct)}`} color={pctColor(selected.relative_pct)} />
++                
++                <Stat label="EQUITY SIGNAL AVG" value={fmtPct(selected.stock_gain_pct)} sub={`${selected.stock_positions ?? "-"} / ${selected.stock_eligible ?? "-"} measured`} color={pctColor(selected.stock_gain_pct)} />
++                
++                <Stat label="SPY PRICE CHANGE" value={fmtPct(selected.spy_return_pct)} sub="separate basis" color={pctColor(selected.spy_return_pct)} />
+               </div>
+               <PlanRow k="SOURCE" v={data?.source || "performance curve"} color={accent2} />
+               <PlanRow k="BENCHMARK" v={data?.benchmark || "SPY"} />
+@@ -541,7 +542,7 @@
+                   <YAxis stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} tickFormatter={v => `${v}%`} />
+                   <Tooltip contentStyle={{ background: "#050509", border: hairline, color: labelLight, fontSize: 11 }} formatter={(v, name) => [`${Number(v).toFixed(2)}%`, name]} />
+                   <ReferenceLine y={0} stroke={dim} strokeDasharray="3 3" />
+-                  <Line type="monotone" dataKey="terminal" name="combined proxy" stroke={accent} strokeWidth={3} dot />
++                  <Line type="monotone" dataKey="terminal" name="stock signal average" stroke={accent} strokeWidth={3} dot />
+                   <Line type="monotone" dataKey="spy" name="SPY" stroke={accent2} strokeWidth={2} strokeDasharray="5 5" dot={false} />
+                 </LineChart>
+               </ResponsiveContainer>
+@@ -1796,19 +1797,13 @@
+ }
+ 
+ function pmCalendarSummary(rows) {
+-  const vals = rows.map(r => pmNumber(r.terminal_total_pct)).filter(Number.isFinite);
+-  const relativeVals = rows.map(r => pmNumber(r.relative_pct)).filter(Number.isFinite);
+-  const spyWins = relativeVals.filter(v => v > 0).length;
+-  const spyLosses = relativeVals.filter(v => v < 0).length;
++  const vals = rows.map(r => pmNumber(r.stock_gain_pct)).filter(Number.isFinite);
+   const green = vals.filter(v => v > 0).length;
+   const red = vals.filter(v => v < 0).length;
+   return {
+     green,
+     red,
+-    spyWins,
+-    spyLosses,
+-    spyWinRate: spyWins + spyLosses ? Math.round((spyWins / (spyWins + spyLosses)) * 100) : 0,
+-    relativeAvg: relativeVals.length ? relativeVals.reduce((a, b) => a + b, 0) / relativeVals.length : null,
++    measured: vals.length,
+     avg: vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null,
+     best: vals.length ? Math.max(...vals) : null,
+     worst: vals.length ? Math.min(...vals) : null,
+@@ -1819,12 +1814,12 @@
+   const weeks = [];
+   for (let i = 0; i < cells.length; i += 7) {
+     const rows = cells.slice(i, i + 7).map(c => c.row).filter(Boolean);
+-    const values = rows.map(row => pmNumber(row.terminal_total_pct));
++    const values = rows.map(row => pmNumber(row.stock_gain_pct));
+     const total = values.length && values.every(Number.isFinite) ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
+     const spyValues = rows.map(row => pmNumber(row.spy_return_pct));
+     const spy = spyValues.length && spyValues.every(Number.isFinite) ? spyValues.reduce((sum, value) => sum + value, 0) / spyValues.length : null;
+-    const green = rows.filter(row => Number(row.terminal_total_pct) > 0).length;
+-    weeks.push({ days: rows.length, total, spy, green });
++    const green = rows.filter(row => Number(row.stock_gain_pct) > 0).length;
++    weeks.push({ days: values.filter(Number.isFinite).length, total, spy, green });
+   }
+   return weeks;
+ }
+@@ -1835,7 +1830,7 @@
+   const end = idx >= 0 ? idx + 1 : rows.length;
+   return rows.slice(start, end).map(r => ({
+     label: String(r.date || "").slice(5),
+-    terminal: r.terminal_total_pct,
++    terminal: r.stock_gain_pct,
+     spy: r.spy_return_pct,
+   }));
+ }
+@@ -1872,9 +1867,7 @@
+   if (!row) return "No proxy observation for this date.";
+   return [
+     row.date,
+-    `Combined proxy: ${fmtPct(row.terminal_total_pct)}`,
+     `Equity signal average: ${fmtPct(row.stock_gain_pct)}`,
+-    `Theoretical options: ${fmtPct(row.options_gain_pct)}`,
+     `SPY: ${fmtPct(row.spy_return_pct)}`,
+   ].join("\n");
+ }
+@@ -1906,7 +1899,7 @@
+ }
+ 
+ function pmCalendarCell(cell, active) {
+-  const value = cell.row?.terminal_total_pct;
++  const value = cell.row?.stock_gain_pct;
+   const color = pctColor(value);
+   return {
+     aspectRatio: "1 / 1.2",
+@@ -1934,7 +1927,7 @@
+       {weeks.map((week, idx) => {
+         const color = pctColor(week.total);
+         return (
+-          <div key={idx} style={calendarWeekCard(color)} title={`Week ${idx + 1}\nProxy observation average: ${fmtPct(week.total)}\nSPY observation average: ${fmtPct(week.spy)}\nPositive observations: ${week.green}`}>
++          <div key={idx} style={calendarWeekCard(color)} title={`Week ${idx + 1}\nEquity observation average: ${fmtPct(week.total)}\nSPY observation average: ${fmtPct(week.spy)}\nPositive observations: ${week.green}`}>
+             <span>Week {idx + 1} Avg</span>
+             <strong>{fmtPct(week.total)}</strong>
+             <small>{week.days} observations</small>
+--- a/frontend/src/components/PageAuditOct12.test.jsx
++++ b/frontend/src/components/PageAuditOct12.test.jsx
+@@ -128,14 +128,14 @@
+ test("PM calendar marks proxies and averages cumulative observations instead of adding them", async () => {
+   const date = new Date();
+   const prefix = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+-  axios.get.mockImplementation(url => Promise.resolve({ data: url.includes("benchmark_curve") ? { curve: [
+-    { date: `${prefix}-01`, terminal_total_pct: 10, spy_return_pct: 2 },
+-    { date: `${prefix}-02`, terminal_total_pct: 20, spy_return_pct: 4 },
++  axios.get.mockImplementation(url => Promise.resolve({ data: url.includes("benchmark_curve") ? { ok:true, display_receipt:{display_only:true,basis:"RETAINED_DAILY_OBSERVATIONS_NOT_PORTFOLIO_RETURN",kind:"benchmark"}, curve: [
++    { date: `${prefix}-01`, stock_gain_pct: 10, spy_return_pct: 2 },
++    { date: `${prefix}-02`, stock_gain_pct: 20, spy_return_pct: 4 },
+   ] } : {} }));
+   await mount(PortfolioManagerPage);
+   await click("P/L CALENDAR");
+   expect(container.textContent).toContain("not realized fund P/L");
+-  expect(container.textContent).toContain("COMBINED PROXY");
++  expect(container.textContent).toContain("EQUITY SIGNAL AVG");
+   expect(container.querySelector(".pm-owned-calendar-weekdays")).not.toBeNull();
+   const rail = container.querySelector(".pm-owned-week-rail");
+   expect(rail.textContent).toContain("+15.0%");
+--- a/frontend/src/components/PerformanceDisplay.test.jsx
++++ b/frontend/src/components/PerformanceDisplay.test.jsx
+@@ -253,3 +253,22 @@
+  expect(container.textContent).toContain("Actual CaptureUNVERIFIED");
+  expect(container.textContent).not.toContain("WINDOW EXPIRED — LOCKED");
+ });
++
++test("legacy blended curve is not displayed as portfolio return or relative edge", async () => {
++  axios.get.mockImplementation(url => Promise.resolve({ data: url.includes("benchmark_curve") ?
++    {curve:[{date:"2026-10-07",terminal_total_pct:999,relative_pct:888}]} : fixture(url) }));
++  await renderPage();
++  expect(container.textContent).toContain("Saved curve receipt unavailable or legacy/unverified.");
++  expect(container.textContent).not.toContain("999");
++  expect(container.textContent).not.toContain("RELATIVE EDGE");
++});
++test("saved benchmark presents separate price and signal observations with coverage", async () => {
++  axios.get.mockImplementation(url => Promise.resolve({ data: url.includes("benchmark_curve") ?
++    {ok:true,display_receipt:{display_only:true,basis:"RETAINED_DAILY_OBSERVATIONS_NOT_PORTFOLIO_RETURN",kind:"benchmark",history_tickers:1,requested_tickers:2},
++      curve:[{date:"2026-10-07",stock_gain_pct:10,stock_positions:1,stock_eligible:2,spy_return_pct:null,terminal_total_pct:999,relative_pct:888}]} : fixture(url) }));
++  await renderPage();
++  expect(container.textContent).toContain("STOCK SIGNAL AVG+10.0%");
++  expect(container.textContent).toContain("SPY PRICE CHANGE—");
++  expect(container.textContent).toContain("MEASURED / ELIGIBLE1 / 2");
++  expect(container.textContent).not.toContain("999");
++});
