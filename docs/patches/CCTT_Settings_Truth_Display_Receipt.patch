@@ -1,0 +1,243 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -479,7 +479,7 @@
+ @api.get("/data_truth/overview")
+ async def data_truth_overview(force_refresh: bool = False):
+     from services import data_truth
+-    return await data_truth.overview(force_refresh=force_refresh)
++    return await data_truth.display_overview(force_refresh=force_refresh)
+ 
+ 
+ @api.get("/execution_gate/overview")
+--- a/backend/services/data_truth.py
++++ b/backend/services/data_truth.py
+@@ -304,3 +304,17 @@
+             payload["truth_grade"] = "F"
+             payload["persistence"] = {"ok": False, "blocker": blocker}
+     return payload
++
++async def display_overview(force_refresh: bool = False) -> dict[str, Any]:
++    """Read the same retained truth receipt as the shared gate display.
++
++    The operator Settings GET must never run the actual producer (which
++    aggregates sources and can persist or rebuild candidates). Current kill
++    configuration remains separately identified; this endpoint cannot grant
++    a current truth or trading decision, even when forced by a GET parameter.
++    """
++    from . import execution_gate
++
++    receipt = await execution_gate.display_overview(force_refresh=force_refresh)
++    return {**receipt, "scope": "DATA_TRUTH_DISPLAY_ONLY", "decision": "UNKNOWN",
++            "truth_grade": None, "tradable": None}
+--- /dev/null
++++ b/backend/tests/test_data_truth_passive_display.py
+@@ -0,0 +1,102 @@
++from copy import deepcopy
++from datetime import datetime,timezone,timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++import server
++from services import data_truth, execution_gate, data_quality, options_desk, portfolio_manager, case_court, postgres_store
++
++def retained(age=5):
++    return {"ok":True,"generated_at":(datetime.now(timezone.utc)-timedelta(seconds=age)).isoformat(),
++            "decision":"PASS","truth_grade":"A","tradable":True,
++            "execution":{"equity_execution_enabled":True,"options_execution_enabled":False},
++            "qc":{"scoped_blockers":{"system":[],"equity":[],"options":[]},
++                  "scoped_blocker_counts":{"system":0,"equity":0,"options":0},"warnings":[]}}
++
++def setup(monkeypatch,doc):
++    db=SimpleNamespace(bot_state=SimpleNamespace(find_one=AsyncMock(return_value=doc),update_one=AsyncMock()),
++        scan_results=SimpleNamespace(find_one=AsyncMock(return_value=None)),data_truth_snapshots=SimpleNamespace(insert_one=AsyncMock()))
++    monkeypatch.setattr(execution_gate,"get_db",lambda:db)
++    monkeypatch.setattr(data_truth,"get_db",lambda:db)
++    qc=AsyncMock(return_value={"score":95,"critical_score":95,"summary":{"blockers":0},"checks":[],"trading_gate":{"decision":"ALLOW"}})
++    pm=AsyncMock(return_value={});options=AsyncMock(return_value={});court=AsyncMock(return_value={})
++    mirror=AsyncMock();upsert=AsyncMock()
++    monkeypatch.setattr(data_quality,"overview",qc)
++    monkeypatch.setattr(portfolio_manager,"latest_portfolio_plan",pm)
++    monkeypatch.setattr(options_desk,"candidates",options)
++    monkeypatch.setattr(case_court,"latest",court)
++    monkeypatch.setattr(postgres_store,"mirror_document",mirror)
++    monkeypatch.setattr(postgres_store,"upsert_snapshot",upsert)
++    monkeypatch.setenv("GLOBAL_EXECUTION_KILL","false")
++    monkeypatch.setenv("EXECUTION_GATE_OVERVIEW_CACHE_SECONDS","300")
++    return db,[qc,pm,options,court,mirror,upsert]
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("force",[False,True])
++async def test_settings_truth_get_only_reads_retained_receipt(monkeypatch,force):
++    doc=retained();before=deepcopy(doc)
++    db,producers=setup(monkeypatch,doc)
++    result=await server.data_truth_overview(force_refresh=force)
++    assert result["scope"]=="DATA_TRUTH_DISPLAY_ONLY"
++    assert result["decision"]=="UNKNOWN" and result["truth_grade"] is None and result["tradable"] is None
++    receipt=result["display_receipt"]
++    assert receipt["display_only"] and receipt["status"]=="SAVED_FRESH"
++    assert receipt["saved_truth_grade"]=="A" and receipt["saved_decision"]=="PASS"
++    assert receipt["generated_at"]==doc["generated_at"]
++    assert receipt["force_refresh_ignored"] is force
++    assert result["saved_scope_counts"]=={"system":0,"equity":0,"options":0}
++    assert result["saved_execution"]==doc["execution"]
++    assert doc==before
++    db.bot_state.find_one.assert_awaited_once_with({"_id":"data_truth_latest"},{"_id":0})
++    for call in producers+[db.scan_results.find_one,db.bot_state.update_one,db.data_truth_snapshots.insert_one]:
++        call.assert_not_awaited()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("kind,status",[
++    ("missing","NO_SAVED_TRUTH"),("stale","SAVED_STALE"),("future","UNVERIFIED_RECEIPT"),
++    ("naive","UNVERIFIED_RECEIPT"),("partial","UNVERIFIED_RECEIPT"),("conflict","UNVERIFIED_RECEIPT"),
++    ("degraded","SAVED_DEGRADED"),("db_failure","UNAVAILABLE")])
++async def test_settings_truth_never_asserts_current_authority(monkeypatch,kind,status):
++    doc=retained()
++    if kind=="missing":doc=None
++    elif kind=="stale":doc=retained(400)
++    elif kind=="future":doc=retained(-60)
++    elif kind=="naive":doc["generated_at"]="2026-12-26T15:00:00"
++    elif kind=="partial":doc["qc"]["scoped_blocker_counts"].pop("options")
++    elif kind=="conflict":doc["tradable"]=False
++    elif kind=="degraded":doc["refresh_error"]="timeout"
++    db,producers=setup(monkeypatch,doc)
++    if kind=="db_failure":db.bot_state.find_one.side_effect=RuntimeError("offline")
++    r=await server.data_truth_overview()
++    assert r["decision"]=="UNKNOWN" and r["tradable"] is None
++    assert r["display_receipt"]["status"]==status
++    if status in ("UNVERIFIED_RECEIPT","UNAVAILABLE","NO_SAVED_TRUTH"):
++        assert r["display_receipt"]["saved_decision"] is None and r["saved_scope_counts"] is None
++    else: assert r["display_receipt"]["saved_decision"]=="PASS"
++    for call in producers+[db.bot_state.update_one,db.data_truth_snapshots.insert_one]:call.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_saved_block_and_current_process_configuration_distinct(monkeypatch):
++    doc=retained(400)
++    doc.update(decision="BLOCK",truth_grade="F",tradable=False)
++    doc["qc"]["scoped_blockers"]["system"]=[{"key":"feed_down","blocks_trading":True}]
++    doc["qc"]["scoped_blocker_counts"]["system"]=1
++    db,producers=setup(monkeypatch,doc)
++    monkeypatch.setenv("GLOBAL_EXECUTION_KILL","true")
++    r=await server.data_truth_overview()
++    assert r["decision"]=="UNKNOWN" and r["kill_switches"]["global"] is True
++    assert r["kill_switch_source"]=="CURRENT_PROCESS_CONFIGURATION"
++    assert r["display_receipt"]["saved_decision"]=="BLOCK"
++    assert r["saved_scope_blockers"]["system"]==["feed_down"]
++    for call in producers:call.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_internal_truth_producer_still_refreshes_and_persists(monkeypatch):
++    db,producers=setup(monkeypatch,None)
++    result=await data_truth.overview(force_refresh=True,persist=True)
++    assert result["decision"]=="PASS" and result["persistence"]["ok"] is True
++    producers[0].assert_awaited_once_with(force_refresh=True,record_event=False)
++    for call in producers[1:]:call.assert_awaited_once()
++    db.bot_state.update_one.assert_awaited_once()
++    db.data_truth_snapshots.insert_one.assert_awaited_once()
++    assert db.bot_state.update_one.await_args.args[0]=={"_id":"data_truth_latest"}
+--- a/frontend/src/components/SettingsPage.jsx
++++ b/frontend/src/components/SettingsPage.jsx
+@@ -1,6 +1,7 @@
+ import { useEffect, useState } from "react";
+ import axios from "axios";
+ import { guardedPost } from "./guardedPost";
++import { executionGateDisplay } from "./ExecutionGateReceipt";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import { API, BACKEND_BASE_URL } from "../config";
+ import { toast } from "sonner";
+@@ -44,6 +45,13 @@
+   const researchDisplay = useSettingsDisplay("/research/dashboard?limit_scans=180", setResearch);
+   const telegramDisplay = useSettingsDisplay("/telegram/events?limit=20", setTelegramOps);
+   const truthDisplay = useSettingsDisplay("/data_truth/overview", setTruth);
++  const truthFailed = Boolean(truthDisplay.error || truthDisplay.data?.ok === false);
++  // Reuse the shared retained-receipt validator. Do not mix a process kill
++  // configuration with the saved historical truth decision.
++  const truthView = executionGateDisplay(truth, truthFailed);
++  const savedTruthView = executionGateDisplay(truth ? {...truth, kill_switches:null} : null, truthFailed);
++  const killConfig = truthView.valid && !truthFailed && truth?.kill_switch_source === "CURRENT_PROCESS_CONFIGURATION"
++    ? truth.kill_switches : null;
+   const displaySources = [
+     ["System status", statusDisplay], ["Pipeline criteria", criteriaDisplay], ["Integration status", adminDisplay],
+     ["Desktop diagnostics", diagnosticsDisplay], ["Update strategy", updateDisplay],
+@@ -244,13 +252,19 @@
+           R&D stays in the background until enough 7D/30D/90D outcomes mature. It collects evidence and snapshots, but the full tab is hidden for now.
+         </div>
+       </Card>
+-      <Card title="TELEGRAM OPS LAYER" accentColor={truth?.decision === "BLOCK" ? "#f87171" : accent2}>
++      <Card title="TELEGRAM OPS LAYER" accentColor={truthView.color}>
+         <div style={{ display: "grid", gridTemplateColumns: responsiveColumns(110), gap: 8, marginBottom: 12 }}>
+-          <MiniStatus label="TRUTH" value={truth?.truth_grade || "--"} color={truth?.truth_grade === "A" || truth?.truth_grade === "B" ? "#4ade80" : truth?.truth_grade === "C" ? "#fbbf24" : "#f87171"} />
+-          <MiniStatus label="GATE" value={truth?.decision || "--"} color={truth?.decision === "BLOCK" ? "#f87171" : accent2} />
++          <MiniStatus label="SAVED TRUTH GRADE" value={savedTruthView.saved ? savedTruthView.receipt.saved_truth_grade : "UNKNOWN"} color={savedTruthView.color} />
++          <MiniStatus label="SAVED GATE DIAGNOSTIC" value={savedTruthView.label} color={savedTruthView.color} />
+           <MiniStatus label="EVENTS" value={Array.isArray(telegramOps?.events) ? records(telegramOps.events).length : "--"} color={accent} />
+           <MiniStatus label="DELIVERIES" value={Array.isArray(telegramOps?.deliveries) ? records(telegramOps.deliveries).length : "--"} color={labelLight} />
+           <MiniStatus label="MODE" value="GROUPED" color={accent2} />
++        </div>
++        <div data-testid="settings-truth-receipt" role="status" style={{color:savedTruthView.color,marginBottom:10,overflowWrap:"anywhere"}}>
++          {savedTruthView.label} · {savedTruthView.valid ? savedTruthView.receipt.status : "UNVERIFIED RECEIPT"} · {savedTruthView.saved ? savedTruthView.receipt.generated_at : "SAVED TIME UNKNOWN"} · No current execution authorization.
++        </div>
++        <div data-testid="settings-truth-config" style={{color:truthView.currentKill ? "#f87171" : muted,marginBottom:12}}>
++          PROCESS KILL CONFIG AT READ · {truthView.valid && !truthFailed ? truthView.receipt.observed_at : "UNKNOWN"} · {["global","equity","options"].map(key => key.toUpperCase()+" "+(typeof killConfig?.[key] === "boolean" ? killConfig[key] ? "ON" : "OFF" : "UNKNOWN")).join(" / ")}
+         </div>
+         <div style={{ display: "grid", gridTemplateColumns: responsiveColumns(150), gap: 8, marginBottom: 12 }}>
+           <button onClick={() => sendTelegramOps("scan")} style={btnTeal}>[ SEND SCAN REPORT ]</button>
+--- a/frontend/src/components/SettingsDisplay.test.jsx
++++ b/frontend/src/components/SettingsDisplay.test.jsx
+@@ -196,3 +196,57 @@
+   expect(container.textContent).toContain("VALID RULE");
+   expect(warning()).toBeNull();
+ });
++
++const savedTruth = (status="SAVED_FRESH", decision="PASS") => ({
++  ok:true,scope:"DATA_TRUTH_DISPLAY_ONLY",decision:"UNKNOWN",truth_grade:null,tradable:null,
++  display_receipt:{display_only:true,source:"bot_state.data_truth_latest",status,observed_at:"2026-10-08T15:00:00Z",
++    generated_at:"2026-10-08T14:59:00Z",saved_decision:decision,saved_truth_grade:decision==="BLOCK"?"F":"A"},
++  saved_scope_counts:{system:decision==="BLOCK"?1:0,equity:0,options:0},
++  saved_scope_blockers:{system:decision==="BLOCK"?["feed_down"]:[],equity:[],options:[]},
++  kill_switch_source:"CURRENT_PROCESS_CONFIGURATION",kill_switches:{global:false,equity:true,options:false}
++});
++const truthStatus=()=>container.querySelector('[data-testid="settings-truth-receipt"]');
++const truthConfig=()=>container.querySelector('[data-testid="settings-truth-config"]');
++
++test("legacy bare truth A or ALLOW is unverified, not green",async()=>{
++  fixtures["/data_truth/overview"]={ok:true,truth_grade:"A",decision:"ALLOW"};
++  await renderPage();
++  expect(truthStatus().textContent).toContain("UNKNOWN · UNVERIFIED RECEIPT");
++  expect(truthStatus().textContent).not.toContain("ALLOW");
++  expect(truthConfig().textContent).toContain("GLOBAL UNKNOWN");
++});
++test.each(["SAVED_FRESH","SAVED_STALE","SAVED_DEGRADED"])("saved truth grade is historical, not live authorization (%s)",async status=>{
++  fixtures["/data_truth/overview"]=savedTruth(status);
++  await renderPage();
++  expect(truthStatus().textContent).toContain(status);
++  expect(truthStatus().textContent).toContain("2026-10-08T14:59:00Z");
++  expect(truthStatus().textContent).toContain("No current execution authorization");
++  expect(truthStatus().style.color).not.toBe("rgb(74, 222, 128)");
++  expect(truthConfig().textContent).toContain("GLOBAL OFF / EQUITY ON / OPTIONS OFF");
++});
++test("failed later receipt keeps last saved evidence but not current process kill status",async()=>{
++  fixtures["/data_truth/overview"]=savedTruth("SAVED_STALE","BLOCK");
++  await renderPage();
++  expect(truthStatus().textContent).toContain("STALE BLOCK");
++  axios.get.mockImplementation(url=>url.includes("/data_truth/overview")?Promise.reject(new Error("offline")):Promise.resolve({data:fixtures[url.slice(4)]}));
++  await advance(30000);
++  expect(truthStatus().textContent).toContain("LAST SAVED BLOCK");
++  expect(truthConfig().textContent).toContain("GLOBAL UNKNOWN / EQUITY UNKNOWN / OPTIONS UNKNOWN");
++  expect(warning().textContent).toContain("Data truth");
++});
++test("global configuration kill and saved PASS are shown independently",async()=>{
++  const data=savedTruth();
++  data.kill_switches.global=true;
++  fixtures["/data_truth/overview"]=data;
++  await renderPage();
++  expect(truthStatus().textContent).toContain("SAVED PASS");
++  expect(truthConfig().textContent).toContain("GLOBAL ON");
++  expect(truthConfig().style.color).toBe("rgb(248, 113, 113)");
++});
++test("contradictory saved truth counts cannot present a saved PASS",async()=>{
++  const data=savedTruth();data.saved_scope_counts.system=1;data.saved_scope_blockers.system=["bad"];
++  fixtures["/data_truth/overview"]=data;
++  await renderPage();
++  expect(truthStatus().textContent).not.toContain("SAVED PASS");
++  expect(truthStatus().textContent).toContain("UNKNOWN");
++});
