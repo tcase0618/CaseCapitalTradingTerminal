@@ -1,0 +1,688 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -3230,9 +3230,7 @@
+ @api.get("/admin/integration_status")
+ async def admin_integration_status():
+     from services import integration_status as svc
+-    return {"integrations": await svc.integration_status(),
+-             "jobs": svc.scheduled_jobs(),
+-             "commands": svc.telegram_commands()}
++    return await svc.display_status()
+ 
+ 
+ @api.get("/georisk/live")
+--- a/backend/services/data_quality.py
++++ b/backend/services/data_quality.py
+@@ -399,7 +399,7 @@
+             scopes = ["equity"]
+         elif blocks:
+             scopes = ["equity", "options"]
+-        rows.append(_qc_row(
++        item_row = _qc_row(
+             f"integration:{item.get('key')}",
+             item.get("name") or item.get("key"),
+             status,
+@@ -411,7 +411,9 @@
+             warnings=[item.get("reason")] if item.get("reason") else [],
+             blocks_trading=blocks,
+             execution_scopes=scopes,
+-        ))
++        )
++        item_row["reported_provider_quality"] = quality if quality in {"LIVE","FALLBACK","OPTIONAL","UNCHECKED","DOWN","CONFIGURED","RESEARCH"} else None
++        rows.append(item_row)
+     await db.bot_state.update_one(
+         {"_id": "data_quality_integrations_cache"},
+         {"$set": stamped({"generated_at": _now_iso(), "rows": rows})},
+@@ -1049,36 +1051,9 @@
+     if scan and count is None: sources["latest_scan"]="UNVERIFIED"
+     checks.append(row("latest_scan","Retained Scanner Evidence","scan_results",t,CRITICAL_MAX_AGE_MINUTES["latest_scan"],
+                       f"{count} retained scan rows" if count is not None else "Retained scan rows unavailable",status=None if count is not None else "UNVERIFIED"))
+-    cache=await read("integrations",lambda db:db.bot_state.find_one({"_id":"data_quality_integrations_cache"},{"_id":0}))
+-    ct=stamp((cache or {}).get("generated_at"))
+-    raw=(cache or {}).get("rows")
+-    if not ct or not isinstance(raw,list) or not raw:
+-        if sources["integrations"]=="RETAINED":
+-            sources["integrations"]="UNVERIFIED"
+-        checks.append(row("integrations","Retained Integration Receipts","bot_state.data_quality_integrations_cache",None,30,"No usable retained provider rows"))
+-    else:
+-        keys=Counter(x.get("key") for x in raw if isinstance(x,dict) and isinstance(x.get("key"),str))
+-        bad=0
+-        for x in raw:
+-            if (not isinstance(x,dict) or not isinstance(x.get("key"),str) or not x["key"].startswith("integration:")
+-                or keys[x["key"]]!=1 or not isinstance(x.get("label"),str) or
+-                type(x.get("critical")) is not bool or x.get("status") not in ("LIVE","DOWN","STALE","MISSING","FALLBACK","WARN")):
+-                bad+=1
+-                continue
+-            t=stamp(x.get("fetched_at"))
+-            if t is not None and t>ct:
+-                t=None
+-            reported=x["status"]
+-            item=row(x["key"],x["label"],"bot_state.data_quality_integrations_cache",t,30,
+-                     x.get("detail") if isinstance(x.get("detail"),str) else "Retained provider evidence",
+-                     critical=x["critical"],status=reported,reported_status=reported,
+-                     reported_score=x.get("score") if saved_score(x.get("score")) else None,
+-                     cache_generated_at=ct.isoformat())
+-            item["warnings"]=[w for w in (x.get("warnings") or []) if isinstance(w,str)] if isinstance(x.get("warnings"),list) else []
+-            checks.append(item)
+-        if bad:
+-            sources["integrations"]="PARTIAL"
+-            checks.append(row("integrations_invalid","Malformed retained integration rows","bot_state.data_quality_integrations_cache",None,30,f"{bad} malformed/duplicate rows omitted"))
++    integration_receipt = await retained_integration_display(now)
++    sources["integrations"] = integration_receipt["status"]
++    checks.extend(integration_receipt["rows"])
+     event=await read("saved_report",lambda db:db.data_quality_events.find_one({"event_type":"quality_overview"},{"_id":0},sort=[("generated_at",-1)]))
+     if event:
+         t=stamp(event.get("generated_at"))
+@@ -1113,3 +1088,79 @@
+         else:
+             sources["remediation"]="UNVERIFIED"
+     return payload
++
++async def retained_integration_display(now: datetime | None = None) -> dict[str, Any]:
++    """One passive cache read for Quality and admin integration displays.
++
++    Preserve prior provider quality where explicitly saved. Older QC rows
++    cannot recover the original configured/research/optional distinction.
++    Never call integration_status() or normalize a saved row into live truth.
++    """
++    now = now or _now()
++    source = "bot_state.data_quality_integrations_cache"
++    result = {"status":"UNAVAILABLE","source":source,"observed_at":now.isoformat(),
++              "cache_generated_at":None,"rows":[]}
++    def stamp(value):
++        if not isinstance(value,str) or "T" not in value:
++            return None
++        try:
++            dt=datetime.fromisoformat(value.replace("Z","+00:00"))
++            return dt if dt.tzinfo is not None and dt<=now else None
++        except (ValueError,OverflowError):
++            return None
++    def row(key,label,t,detail,*,critical=True,status=None,**extra):
++        elapsed=round((now-t).total_seconds()/60,2) if t is not None else None
++        if elapsed is None:shown="UNVERIFIED"
++        elif status in ("DOWN","MISSING","FALLBACK","WARN","UNVERIFIED"):shown=status
++        elif elapsed>30 or status=="STALE":shown="STALE"
++        else:shown="SAVED"
++        return {"key":key,"label":label,"source":source,"status":shown,"score":None,
++                "critical":critical,"blocks_trading":None,"execution_scopes":None,
++                "fetched_at":t.isoformat() if t else None,"age_minutes":elapsed,
++                "detail":detail,"warnings":[],"auto_fix":"review_saved_evidence","display_only":True,**extra}
++    def placeholder():
++        result["rows"].append(row("integrations","Retained Integration Receipts",None,"No usable retained provider rows"))
++        return result
++    try:
++        cache=await get_db().bot_state.find_one({"_id":"data_quality_integrations_cache"},{"_id":0})
++    except Exception:
++        return placeholder()
++    if cache is None or cache=={}:
++        result["status"]="MISSING"
++        return placeholder()
++    if not isinstance(cache,dict):
++        result["status"]="UNVERIFIED"
++        return placeholder()
++    ct=stamp(cache.get("generated_at"))
++    raw=cache.get("rows")
++    if not ct or not isinstance(raw,list) or not raw:
++        result["status"]="UNVERIFIED"
++        return placeholder()
++    result["status"]="RETAINED"
++    result["cache_generated_at"]=ct.isoformat()
++    keys=Counter(x.get("key") for x in raw if isinstance(x,dict) and isinstance(x.get("key"),str))
++    bad=0
++    for x in raw:
++        if (not isinstance(x,dict) or not isinstance(x.get("key"),str) or not x["key"].startswith("integration:")
++            or keys[x["key"]]!=1 or not isinstance(x.get("label"),str) or
++            type(x.get("critical")) is not bool or x.get("status") not in ("LIVE","DOWN","STALE","MISSING","FALLBACK","WARN")):
++            bad+=1
++            continue
++        t=stamp(x.get("fetched_at"))
++        if t is not None and t>ct:t=None
++        reported=x["status"]
++        score=x.get("score")
++        quality=x.get("reported_provider_quality")
++        expected_status={"LIVE":"LIVE","FALLBACK":"FALLBACK","OPTIONAL":"WARN","UNCHECKED":"WARN","DOWN":"DOWN","CONFIGURED":"DOWN","RESEARCH":"DOWN"}
++        if not isinstance(quality,str) or expected_status.get(quality)!=reported:quality=None
++        item=row(x["key"],x["label"],t,x.get("detail") if isinstance(x.get("detail"),str) else "Retained provider evidence",
++                 critical=x["critical"],status=reported,reported_status=reported,
++                 reported_score=score if isinstance(score,(int,float)) and not isinstance(score,bool) and 0<=score<=100 and math.isfinite(score) else None,
++                 reported_provider_quality=quality if quality in ("LIVE","FALLBACK","OPTIONAL","UNCHECKED","DOWN","CONFIGURED","RESEARCH") else None,
++                 cache_generated_at=ct.isoformat())
++        item["warnings"]=[w for w in (x.get("warnings") or []) if isinstance(w,str)] if isinstance(x.get("warnings"),list) else []
++        result["rows"].append(item)
++    if bad:
++        result["status"]="PARTIAL"
++        result["rows"].append(row("integrations_invalid","Malformed retained integration rows",None,f"{bad} malformed/duplicate rows omitted"))
++    return result
+--- a/backend/services/integration_status.py
++++ b/backend/services/integration_status.py
+@@ -416,3 +416,52 @@
+         {"cmd": "/contracts", "desc": "Most recent 5 gov contracts detected"},
+         {"cmd": "/checkup", "desc": "Buys/sells + unrealized P/L since last check-up"},
+     ]
++
++# Stable public-facing names; do not echo arbitrary stored labels, raw
++# account details or provider errors from the retained QC cache on this route.
++_DISPLAY_NAMES = {
++    "alpaca":"Alpaca Paper Trading", "public_api":"Public.com API (Research)",
++    "case_capital_accountant":"Case Capital Accountant (SEC/XBRL Research)",
++    "finnhub":"Finnhub", "finance_toolkit_fmp":"FinanceToolkit / FMP Research Data",
++    "price_path":"Configured Price Path", "london_strategic_edge":"London Strategic Edge",
++    "edgar":"SEC EDGAR RSS", "clinicaltrials":"ClinicalTrials.gov", "openfda":"openFDA",
++    "fda_pdufa":"PDUFA Calendar", "usaspending":"USAspending.gov", "barchart":"Barchart (Unusual Options)",
++    "reddit":"Reddit Signals", "stocktwits":"StockTwits API", "google_trends":"Google Trends",
++    "yahoo_news":"Yahoo Finance RSS / Trending", "nih_cdc":"NIH / CDC Prevalence", "telegram":"Telegram Bot",
++}
++
++
++_CONFIG_ONLY = {"price_path","reddit","case_capital_accountant","finance_toolkit_fmp"}
++_STATIC_FALLBACK = {"nih_cdc","fda_pdufa"}
++_ACTIVITY_TIME = {"edgar","clinicaltrials","usaspending","barchart","stocktwits","google_trends","yahoo_news"}
++
++
++async def display_status() -> dict[str, Any]:
++    """Passive admin display: no dotenv reload, provider requests or writes."""
++    from . import data_quality
++
++    saved=await data_quality.retained_integration_display()
++    status=saved["status"]
++    rows=[]
++    for item in saved["rows"]:
++        key=item["key"].removeprefix("integration:")
++        if key not in _DISPLAY_NAMES:
++            if item["key"].startswith("integration:"):
++                status="PARTIAL"
++            continue
++        rows.append({"key":key,"name":_DISPLAY_NAMES[key],"ok":None,
++                     "display_only":True,"status":item["status"],
++                     "reported_status":item["reported_status"],
++                     "reported_provider_quality":item["reported_provider_quality"],
++                     "last":item["fetched_at"],"age_minutes":item["age_minutes"],
++                     "cache_generated_at":item["cache_generated_at"],
++                     "evidence_basis":("CONFIGURATION_ONLY" if key in _CONFIG_ONLY else
++                                       "STATIC_FALLBACK" if key in _STATIC_FALLBACK else
++                                       "ACTIVITY_TIMESTAMP_NOT_PROBE" if key in _ACTIVITY_TIME else
++                                       "RETAINED_PROVIDER_STATUS")})
++    return {"ok":True,"integrations":rows if rows else None,
++            "display_receipt":{"display_only":True,"source":saved["source"],"status":status,
++                               "observed_at":saved["observed_at"],"cache_generated_at":saved["cache_generated_at"],
++                               "returned_rows":len(rows) if rows else None},
++            "jobs":scheduled_jobs(),"jobs_basis":"DOCUMENTED_SCHEDULE_NOT_RUNTIME",
++            "commands":telegram_commands(),"commands_basis":"DOCUMENTED_COMMANDS_NOT_RUNTIME"}
+--- /dev/null
++++ b/backend/tests/test_integration_passive_display.py
+@@ -0,0 +1,113 @@
++from copy import deepcopy
++from datetime import datetime,timezone,timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock,Mock
++import pytest
++import server
++from services import integration_status as svc, data_quality, system_health, pricer
++
++def timestamp(age=1):
++    return (datetime.now(timezone.utc)-timedelta(minutes=age)).isoformat()
++
++def row(key="alpaca",status="LIVE",age=2,quality=None,**extra):
++    r={"key":"integration:"+key,"label":"Untrusted label","source":key,"status":status,"fetched_at":timestamp(age),
++       "critical":key=="alpaca","blocks_trading":False,"score":100,
++       "detail":"SENSITIVE_ACCOUNT_DETAIL","warnings":["SENSITIVE_ERROR_SECRET"],**extra}
++    if quality is not None:r["reported_provider_quality"]=quality
++    return r
++
++def fixture(monkeypatch,doc):
++    db=SimpleNamespace(bot_state=SimpleNamespace(find_one=AsyncMock(return_value=doc),update_one=AsyncMock()))
++    monkeypatch.setattr(svc,"get_db",lambda:db)
++    monkeypatch.setattr(data_quality,"get_db",lambda:db)
++    env=Mock()
++    def simulated_probe():
++        env()
++        return []
++    active=AsyncMock(side_effect=simulated_probe)
++    monkeypatch.setattr(svc,"_refresh_env",env)
++    monkeypatch.setattr(svc,"load_dotenv",Mock(side_effect=AssertionError("no dotenv")))
++    monkeypatch.setattr(svc,"integration_status",active)
++    return db,env,active
++
++@pytest.mark.asyncio
++async def test_passive_get_does_not_reload_env_or_probe(monkeypatch):
++    cache={"generated_at":timestamp(),"rows":[row(quality="LIVE"),row("edgar","DOWN",quality="DOWN"),row("public_api","DOWN",quality="RESEARCH"),row("finnhub","WARN",quality="OPTIONAL"),row("finance_toolkit_fmp","DOWN",quality="CONFIGURED"),row("yahoo_news","LIVE",45)]}
++    before=deepcopy(cache)
++    db,env,active=fixture(monkeypatch,cache)
++    r=await server.admin_integration_status()
++    assert r["display_receipt"]["display_only"] is True
++    assert r["display_receipt"]["source"]=="bot_state.data_quality_integrations_cache"
++    assert r["display_receipt"]["status"]=="RETAINED"
++    assert r["display_receipt"]["cache_generated_at"]==cache["generated_at"]
++    by={x["key"]:x for x in r["integrations"]}
++    assert by["alpaca"]["status"]=="SAVED" and by["alpaca"]["ok"] is None
++    assert by["edgar"]["status"]=="DOWN"
++    assert by["public_api"]["reported_provider_quality"]=="RESEARCH"
++    assert by["finnhub"]["reported_provider_quality"]=="OPTIONAL"
++    assert by["finance_toolkit_fmp"]["reported_provider_quality"]=="CONFIGURED"
++    assert by["finance_toolkit_fmp"]["evidence_basis"]=="CONFIGURATION_ONLY"
++    assert by["yahoo_news"]["evidence_basis"]=="ACTIVITY_TIMESTAMP_NOT_PROBE"
++    assert by["yahoo_news"]["status"]=="STALE"
++    assert "SENSITIVE_" not in str(r) and "Untrusted label" not in str(r)
++    assert r["jobs_basis"]=="DOCUMENTED_SCHEDULE_NOT_RUNTIME" and r["jobs"] and r["commands"]
++    assert cache==before
++    active.assert_not_awaited();env.assert_not_called()
++    svc.load_dotenv.assert_not_called()
++    db.bot_state.find_one.assert_awaited_once_with({"_id":"data_quality_integrations_cache"},{"_id":0})
++    db.bot_state.update_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("kind,status",[("missing","MISSING"),("empty","UNVERIFIED"),("future","UNVERIFIED"),("duplicate","PARTIAL"),("db","UNAVAILABLE"),("foreign","PARTIAL")])
++async def test_unknown_integration_scope_stays_unknown(monkeypatch,kind,status):
++    cache={"generated_at":timestamp(),"rows":[row()]}
++    if kind=="missing":cache=None
++    elif kind=="empty":cache["rows"]=[]
++    elif kind=="future":cache["generated_at"]=timestamp(-5)
++    elif kind=="duplicate":cache["rows"].append(row())
++    elif kind=="foreign":cache["rows"].append(row("secret_token_value"))
++    db,env,active=fixture(monkeypatch,cache)
++    if kind=="db":db.bot_state.find_one.side_effect=RuntimeError("SECRET_ERROR")
++    r=await server.admin_integration_status()
++    assert r["display_receipt"]["status"]==status
++    if kind!="foreign":assert r["integrations"] is None
++    else:assert len(r["integrations"])==1 and "secret_token_value" not in str(r)
++    assert "SECRET_ERROR" not in str(r)
++    active.assert_not_awaited();env.assert_not_called();db.bot_state.update_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_invalid_provider_timestamp_or_config_not_live(monkeypatch):
++    cache={"generated_at":timestamp(),"rows":[row(age=-10),row("public_api","DOWN",quality="RESEARCH"),row("edgar",age=2,fetched_at="2026-12-26T15:00:00")]}
++    _,env,active=fixture(monkeypatch,cache)
++    r=await server.admin_integration_status()
++    by={x["key"]:x for x in r["integrations"]}
++    assert by["alpaca"]["status"]=="UNVERIFIED"
++    assert by["edgar"]["status"]=="UNVERIFIED"
++    assert by["public_api"]["reported_provider_quality"]=="RESEARCH" and by["public_api"]["ok"] is None
++    active.assert_not_awaited();env.assert_not_called()
++
++@pytest.mark.asyncio
++async def test_explicit_backend_refresh_retains_original_probe(monkeypatch):
++    _,env,active=fixture(monkeypatch,None)
++    monkeypatch.setattr(system_health,"overview",AsyncMock(return_value={}))
++    monkeypatch.setattr(server,"status",AsyncMock(return_value={}))
++    monkeypatch.setattr(server,"log_activity",AsyncMock())
++    monkeypatch.setattr(pricer,"source_label",lambda:"fixture")
++    monkeypatch.setattr(pricer,"has_massive",lambda:False)
++    monkeypatch.setattr(pricer,"has_finnhub",lambda:False)
++    r=await server.admin_backend_refresh()
++    assert r["ok"] is True
++    active.assert_awaited_once();env.assert_called_once()
++
++@pytest.mark.asyncio
++async def test_explicit_quality_producer_keeps_existing_score_and_retains_original_quality(monkeypatch):
++    db,_,_=fixture(monkeypatch,None)
++    probe=AsyncMock(return_value=[{"key":"public_api","name":"Public","ok":True,"quality":"research","last":timestamp()}])
++    monkeypatch.setattr(svc,"integration_status",probe)
++    rows=await data_quality._integration_rows(force_probe=True)
++    assert rows[0]["status"]=="DOWN" # existing QC interpretation not changed
++    assert rows[0]["reported_provider_quality"]=="RESEARCH"
++    assert rows[0]["blocks_trading"] is False
++    probe.assert_awaited_once()
++    db.bot_state.update_one.assert_awaited_once()
++    assert db.bot_state.update_one.await_args.args[1]["$set"]["rows"][0]["reported_provider_quality"]=="RESEARCH"
+--- /dev/null
++++ b/frontend/src/components/IntegrationReceipt.jsx
+@@ -0,0 +1,49 @@
++const knownKeys = ["alpaca","public_api","case_capital_accountant","finnhub","finance_toolkit_fmp","price_path","london_strategic_edge","edgar","clinicaltrials","openfda","fda_pdufa","usaspending","barchart","reddit","stocktwits","google_trends","yahoo_news","nih_cdc","telegram"];
++const configurationOnly = ["price_path","reddit","case_capital_accountant","finance_toolkit_fmp"];
++const qualitySet = ["LIVE","FALLBACK","OPTIONAL","UNCHECKED","DOWN","CONFIGURED","RESEARCH"];
++const stamp = value => typeof value === "string" && /(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value));
++
++// A saved QC row describes evidence from when the provider was checked,
++// not a successful current probe or configured trading authority.
++export function integrationReceiptView(data, failed=false) {
++  const r=data?.display_receipt;
++  const valid=r?.display_only===true && r.source==="bot_state.data_quality_integrations_cache" && stamp(r.observed_at) &&
++    ["RETAINED","PARTIAL","MISSING","UNVERIFIED","UNAVAILABLE"].includes(r.status) &&
++    (r.cache_generated_at==null || stamp(r.cache_generated_at) && Date.parse(r.cache_generated_at)<=Date.parse(r.observed_at));
++  return {receipt:r, valid, label:failed?"LAST LOADED":valid?r.status:"UNVERIFIED RECEIPT",
++    rows:valid && Array.isArray(data.integrations) ? data.integrations.filter(x=>x && typeof x==="object") : []};
++}
++
++export function integrationRowView(row, receipt, failed=false) {
++  const valid=receipt?.display_only===true && receipt.source==="bot_state.data_quality_integrations_cache" &&
++    row?.display_only===true && ["SAVED","STALE","DOWN","MISSING","FALLBACK","WARN","UNVERIFIED"].includes(row.status);
++  if (!valid) return {label:"UNVERIFIED",color:"#fbbf24",last:null,detail:"No passive source receipt"};
++  const timed=stamp(row.last)&&stamp(row.cache_generated_at)&&stamp(receipt.cache_generated_at)&&stamp(receipt.observed_at)&&
++    row.cache_generated_at===receipt.cache_generated_at&&Date.parse(row.last)<=Date.parse(row.cache_generated_at)&&Date.parse(row.cache_generated_at)<=Date.parse(receipt.observed_at);
++  const quality=qualitySet.includes(row.reported_provider_quality)?row.reported_provider_quality:null;
++  const reported=["LIVE","DOWN","STALE","MISSING","FALLBACK","WARN"].includes(row.reported_status)?row.reported_status:null;
++  const status=!timed||row.status==="UNVERIFIED"?"UNKNOWN":row.status==="SAVED"?"SAVED": "SAVED QC "+row.status;
++  const configured=configurationOnly.includes(row.key);
++  const label=(failed?"LAST LOADED · ":"")+status+(configured?" · CONFIGURATION ONLY":quality?" · "+quality:reported?" · QC "+reported:"");
++  const basis=configured?"Configuration observation, not a provider probe":
++    row.evidence_basis==="ACTIVITY_TIMESTAMP_NOT_PROBE"?"Saved source activity time, not probe time":"Retained QC evidence only; not a current provider probe";
++  return {label,color:row.status==="DOWN"&&timed?"#f87171":"#fbbf24",last:timed?row.last:null,
++    detail:basis};
++}
++
++// Manual refresh remains explicit. Keep its returned summary separate from
++// the polling cache; no raw provider detail, accounts, or errors displayed.
++export function explicitIntegrationReceipt(data) {
++  if (!stamp(data?.refreshed_at)||!Array.isArray(data?.integrations)) return null;
++  const rows=data.integrations.filter(x=>x && knownKeys.includes(x.key))
++    .map(x=>({key:x.key,quality:configurationOnly.includes(x.key)?"CONFIGURATION ONLY":qualitySet.includes(String(x.quality||"").toUpperCase())?String(x.quality).toUpperCase():"UNVERIFIED"}));
++  return {at:data.refreshed_at,rows};
++}
++
++export function ManualIntegrationReceipt({receipt}) {
++  if (!receipt) return null;
++  return <div role="status" data-testid="manual-integration-receipt" style={{color:"#fbbf24",fontSize:10,marginBottom:10,overflowWrap:"anywhere"}}>
++    <div>LAST EXPLICIT INTEGRATION PROBE · {receipt.at} · reported at action time only</div>
++    <div>{receipt.rows.length?receipt.rows.map(row=>row.key+": "+row.quality).join(" · "):"No usable returned probe rows"}</div>
++  </div>;
++}
+--- a/frontend/src/components/SettingsPage.jsx
++++ b/frontend/src/components/SettingsPage.jsx
+@@ -2,6 +2,7 @@
+ import axios from "axios";
+ import { guardedPost } from "./guardedPost";
+ import { executionGateDisplay } from "./ExecutionGateReceipt";
++import { integrationReceiptView, integrationRowView, explicitIntegrationReceipt, ManualIntegrationReceipt } from "./IntegrationReceipt";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import { API, BACKEND_BASE_URL } from "../config";
+ import { toast } from "sonner";
+@@ -28,6 +29,7 @@
+   const [status, setStatus] = useState(null);
+   const [criteria, setCriteria] = useState(null);
+   const [admin, setAdmin] = useState(null);
++  const [manualIntegration, setManualIntegration] = useState(null);
+   const [backendRefreshing, setBackendRefreshing] = useState(false);
+   const [backendBooting, setBackendBooting] = useState(false);
+   const [backendLink, setBackendLink] = useState(null);
+@@ -40,6 +42,7 @@
+   const statusDisplay = useSettingsDisplay("/status", setStatus);
+   const criteriaDisplay = useSettingsDisplay("/admin/pipeline_criteria", setCriteria);
+   const adminDisplay = useSettingsDisplay("/admin/integration_status", setAdmin);
++  const integrationView = integrationReceiptView(admin, Boolean(adminDisplay.error));
+   const diagnosticsDisplay = useSettingsDisplay("/desktop/diagnostics", setDiagnostics);
+   const updateDisplay = useSettingsDisplay("/desktop/update_strategy", setUpdateStrategy);
+   const researchDisplay = useSettingsDisplay("/research/dashboard?limit_scans=180", setResearch);
+@@ -64,7 +67,7 @@
+     ["update_strategy.next_steps", updateStrategy, "next_steps", isText],
+     ["research.promotion_gates", research, "promotion_gates", isRecord],
+     ["telegram.events", telegramOps, "events", isRecord], ["telegram.deliveries", telegramOps, "deliveries", isRecord],
+-    ["admin.integrations", admin, "integrations", isRecord], ["admin.jobs", admin, "jobs", isRecord],
++    ["admin.integrations", integrationView.valid && admin?.integrations == null ? null : admin, "integrations", isRecord], ["admin.jobs", admin, "jobs", isRecord],
+     ["admin.commands", admin, "commands", item => isRecord(item) && typeof item.cmd === "string"],
+     ["criteria.pre_filter", criteria, "pre_filter", isRecord],
+     ["criteria.final_screener", criteria, "final_screener", item => isRecord(item) && typeof item.weight === "number" && Number.isFinite(item.weight)],
+@@ -82,11 +85,7 @@
+     try {
+       const { data } = await guardedPost(`${API}/admin/backend_refresh`);
+       setStatus(data.status || {});
+-      setAdmin({
+-        integrations: data.integrations || [],
+-        jobs: data.jobs || [],
+-        commands: data.commands || [],
+-      });
++      setManualIntegration(explicitIntegrationReceipt(data));
+       setBackendLink({ ok: true, at: data.refreshed_at || new Date().toISOString() });
+       await loadSystem();
+       toast("BACKEND LINK REFRESHED");
+@@ -284,22 +283,26 @@
+         </div>
+       </Card>
+       <div className="settings-display-grid" style={{ display: "grid", gridTemplateColumns: responsiveColumns(280), gap: 14, marginBottom: 18 }}>
+-        <Card title={`INTEGRATION STATUS · ${Array.isArray(admin?.integrations) ? records(admin.integrations).length : "--"}`} accentColor={accent}>
+-          {!admin ? <div style={{ color: muted, padding: 8 }}>Loading...</div> :
+-            (Array.isArray(admin.integrations) ? admin.integrations : []).filter(isRecord).map((i, idx) => (
+-              <div key={idx} data-testid={`integ-${i.key}`} style={{
+-                display: "grid", gridTemplateColumns: "minmax(0, 1fr) 60px 80px", overflowWrap: "anywhere",
+-                padding: "6px 0", borderBottom: hairline, fontSize: 10, gap: 8, alignItems: "center",
+-              }}>
+-                <span style={{ color: labelLight }}>{displayText(i.name)}</span>
+-                <span style={{ color: i.ok ? "#4ade80" : "#f87171", fontWeight: 700, fontSize: 9, letterSpacing: "0.1em" }}>
+-                  {i.ok ? "● LIVE" : "○ DOWN"}
+-                </span>
+-                <span style={{ color: dim, fontSize: 9 }}>{typeof i.last === "string" ? i.last.slice(5, 16) || "—" : "—"}</span>
+-              </div>
+-            ))}
+-        </Card>
+-        <Card title={`SCHEDULED JOBS · ${Array.isArray(admin?.jobs) ? records(admin.jobs).length : "--"}`} accentColor={accent2}>
++        <Card title={`INTEGRATION STATUS · ${integrationView.valid && Array.isArray(admin?.integrations) ? integrationView.rows.length : "--"}`} accentColor={accent}>
++          <ManualIntegrationReceipt receipt={manualIntegration} />
++          <div role="status" data-testid="integration-receipt" style={{color:"#fbbf24",fontSize:10,marginBottom:8}}>
++            {integrationView.label} · {integrationView.valid ? integrationView.receipt.cache_generated_at || "CACHE TIME UNKNOWN" : "NO VERIFIED CACHE RECEIPT"} · Saved provider evidence, not a current probe.
++          </div>
++          {!admin ? <div style={{color:muted,padding:8}}>Loading...</div> :
++            !integrationView.rows.length ? <div style={{color:muted,padding:8}}>Retained integration rows unavailable.</div> :
++            integrationView.rows.map((i,idx) => {
++              const view=integrationRowView(i,integrationView.receipt,Boolean(adminDisplay.error));
++              return <div key={idx} data-testid={`integ-${i.key}`} style={{
++                display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr) 80px",overflowWrap:"anywhere",
++                padding:"6px 0",borderBottom:hairline,fontSize:10,gap:8,alignItems:"center"}}>
++                <span style={{color:labelLight}}>{displayText(i.name)}</span>
++                <span style={{color:view.color,fontWeight:700,fontSize:9}}>{view.label}</span>
++                <span style={{color:dim,fontSize:9}}>{view.last ? view.last.slice(5,16) : "UNKNOWN"}</span>
++              </div>;
++            })}
++        </Card>
++        <Card title={`DOCUMENTED JOB SCHEDULE · ${Array.isArray(admin?.jobs) ? records(admin.jobs).length : "--"}`} accentColor={accent2}>
++          <div style={{color:muted,fontSize:10}}>Documented schedule only; runtime status is in Quality / Scheduler.</div>
+           {!admin ? <div style={{ color: muted, padding: 8 }}>Loading...</div> :
+             (Array.isArray(admin.jobs) ? admin.jobs : []).filter(isRecord).map((j, idx) => (
+               <div key={idx} data-testid={`job-${j.id}`} style={{
+@@ -310,7 +313,7 @@
+               </div>
+             ))}
+         </Card>
+-        <Card title={`TELEGRAM COMMANDS · ${Array.isArray(admin?.commands) ? records(admin.commands).length : "--"}`} accentColor="#4ade80">
++        <Card title={`DOCUMENTED TELEGRAM COMMANDS · ${Array.isArray(admin?.commands) ? records(admin.commands).length : "--"}`} accentColor="#4ade80">
+           {!admin ? <div style={{ color: muted, padding: 8 }}>Loading...</div> :
+             (Array.isArray(admin.commands) ? admin.commands : []).filter(isRecord).map((c, idx) => (
+               <div key={idx} data-testid={`cmd-${typeof c.cmd === "string" ? c.cmd.replace('/', '') : idx}`} style={{
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -2,6 +2,7 @@
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import { guardedPost } from "./guardedPost";
+ import { executionGateDisplay } from "./ExecutionGateReceipt";
++import { integrationReceiptView, integrationRowView, explicitIntegrationReceipt, ManualIntegrationReceipt } from "./IntegrationReceipt";
+ import { useEffect, useMemo, useRef, useState } from "react";
+ import { Download, Search, RefreshCw } from "lucide-react";
+ import useDisplayBatch from "../hooks/useDisplayBatch";
+@@ -95,17 +96,6 @@
+   });
+ }
+ 
+-function qualityForIntegration(i) {
+-  if (!i) return { label: "UNKNOWN", color: muted };
+-  const quality = String(i.quality || "").toLowerCase();
+-  if (quality === "live") return { label: "LIVE", color: "#4ade80" };
+-  if (quality === "fallback") return { label: "FALLBACK", color: "#fbbf24" };
+-  if (quality === "unchecked") return { label: "UNCHECKED", color: "#a78bfa" };
+-  if (quality === "optional") return { label: "OPTIONAL", color: muted };
+-  if (quality === "down") return { label: "DOWN", color: "#f87171" };
+-  if (i.ok) return { label: "LIVE", color: "#4ade80" };
+-  return { label: "DOWN", color: "#f87171" };
+-}
+ 
+ function missionState(loading, ok, readyLabel, blockedLabel) {
+   if (loading) return { value: "SYNCING", color: muted };
+@@ -296,6 +286,7 @@
+   const [scan, setScan] = useState(null);
+   const [scanFunnel, setScanFunnel] = useState(null);
+   const [admin, setAdmin] = useState(null);
++  const [manualIntegration, setManualIntegration] = useState(null);
+   const [health, setHealth] = useState(null);
+   const [executionGate, setExecutionGate] = useState(null);
+   const [tradeFloor, setTradeFloor] = useState(null);
+@@ -359,7 +350,7 @@
+     marketValue: knownTotal(livePositions, "market_value"),
+     unrealizedPl: knownTotal(livePositions, "unrealized_pl"),
+   }), [livePositions]);
+-  const integrations = admin?.integrations || [];
++  const integrationFailed = Boolean(readStates["/admin/integration_status"]?.error);
+   const pmSummary = pm?.summary || {};
+   const account = health?.alpaca?.account || {};
+   const scannerState = missionState(initialLoad, health?.ready_for_scanning, "READY", "BLOCKED");
+@@ -406,11 +397,7 @@
+       const { data } = await guardedPost(`${API}/admin/backend_refresh`);
+       setStatus(data.status || null);
+       setHealth(data.health || null);
+-      setAdmin({
+-        integrations: data.integrations || [],
+-        jobs: data.jobs || [],
+-        commands: data.commands || [],
+-      });
++      setManualIntegration(explicitIntegrationReceipt(data));
+       setPriceSource(data.price_source || null);
+       setBackendRefresh({ ok: true, at: data.refreshed_at || new Date().toISOString() });
+       toast("BACKEND REFRESH COMPLETE");
+@@ -474,7 +461,7 @@
+         </OpsPanel>
+ 
+         <OpsPanel title="QUALITY MATRIX" live action={<Link to="/quality" style={tinyLink}>DETAILS</Link>}>
+-          <QualityMatrix integrations={integrations} qualityOverview={qualityOverview} priceSource={priceSource} />
++          <QualityMatrix admin={admin} integrationFailed={integrationFailed} manualIntegration={manualIntegration} qualityOverview={qualityOverview} priceSource={priceSource} />
+         </OpsPanel>
+ 
+         <OpsPanel title="EVENT TAPE" sub="LIVE" action={<button onClick={() => setLauncherOpen(true)} style={tinyButton(accent)}>ALL</button>}>
+@@ -744,30 +731,33 @@
+   return ((av || 0) - (bv || 0)) * mult;
+ }
+ 
+-function QualityMatrix({ integrations, qualityOverview, priceSource }) {
+-  const rows = integrations || [];
++export function QualityMatrix({ admin, integrationFailed=false, manualIntegration=null, qualityOverview, priceSource }) {
++  const integrationView=integrationReceiptView(admin,integrationFailed);
++  const rows=integrationView.rows;
+   const passive=qualityOverview?.display_receipt?.display_only === true;
+   const score = passive ? qualityOverview?.saved_report?.score ?? "--" : qualityOverview?.score ?? qualityOverview?.overall_quality_score ?? "--";
+   return (
+     <div className="command-quality-matrix">
++      <ManualIntegrationReceipt receipt={manualIntegration} />
++      <div role="status" style={{color:"#fbbf24",marginBottom:8}}>{integrationView.label} · Saved provider evidence; not current probe. {integrationView.valid ? integrationView.receipt.cache_generated_at || "CACHE TIME UNKNOWN" : "NO VERIFIED CACHE RECEIPT"}</div>
+       <DataTableShell minWidth={760}>
+         <div style={qualityHeader}>
+           <span>DOMAIN</span><span>SOURCE / CHECK</span><span>STATUS</span><span>FRESHNESS</span><span>NOTES</span>
+         </div>
+         {rows.map((i, idx) => {
+-          const q = qualityForIntegration(i);
++          const q = integrationRowView(i,integrationView.receipt,integrationFailed);
+           return (
+             <div key={i.key || i.name} style={qualityRow}>
+               <span style={{ ...qualityCell, color: idx % 3 === 0 ? labelLight : muted }}>{domainFor(i, idx)}</span>
+               <span style={{ ...qualityCell, color: labelLight }}>{i.name || i.key}</span>
+               <span style={{ ...qualityCell, color: q.color, fontWeight: 900 }}>{q.label}</span>
+-              <span style={{ ...qualityCell, color: muted }}>{i.freshness || i.latency || fmtTime(i.last)}</span>
+-              <span style={{ ...qualityCell, color: q.label === "FALLBACK" ? "#fbbf24" : muted }}>{i.reason || i.note || (i.ok ? "Live" : "Check")}</span>
++              <span style={{ ...qualityCell, color: muted }}>{q.last ? fmtTime(q.last) : "UNKNOWN"}</span>
++              <span style={{ ...qualityCell, color: q.label === "FALLBACK" ? "#fbbf24" : muted }}>{q.detail}</span>
+             </div>
+           );
+         })}
+       </DataTableShell>
+-      {!rows.length && <Empty text="No quality integrations loaded." />}
++      {!rows.length && <Empty text="Retained integration rows unavailable." />}
+       <div style={qualityScore}>{passive ? "LAST SAVED QUALITY SCORE · NOT CURRENT" : Array.isArray(qualityOverview?.checks) && qualityOverview.checks.some(optionsRiskUnverified) ? "REPORTED QUALITY SCORE · COVERAGE UNKNOWN" : "OVERALL QUALITY SCORE"} <span>{score} / 100</span></div>
+       <div style={{ ...rejectionTitle, marginTop: 9, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+         PRICE SOURCE:
+--- a/frontend/src/components/SettingsDisplay.test.jsx
++++ b/frontend/src/components/SettingsDisplay.test.jsx
+@@ -23,12 +23,14 @@
+ let visibility;
+ let fixtures;
+ let serial = 0;
++let explicitPosts = 0;
+ const flush = async () => { for (let step = 0; step < 100; step += 1) await Promise.resolve(); };
+ const renderPage = async element => { await act(async () => { root.render(element || <SettingsPage />); await flush(); }); };
+ const advance = async ms => { await act(async () => { jest.advanceTimersByTime(ms); await flush(); }); };
+ const warning = () => container.querySelector('[data-testid="settings-display-warning"]');
+ 
+ beforeEach(() => {
++  explicitPosts=0;
+   jest.useFakeTimers();
+   jest.setSystemTime(new Date("2026-10-08T15:00:00Z"));
+   global.IS_REACT_ACT_ENVIRONMENT = true;
+@@ -55,7 +57,7 @@
+ 
+ afterEach(async () => {
+   await act(async () => { root.unmount(); await flush(); });
+-  expect(axios.post).not.toHaveBeenCalled();
++  expect(axios.post).toHaveBeenCalledTimes(explicitPosts);
+   expect(require("@tauri-apps/api/core").invoke).not.toHaveBeenCalled();
+   container.remove();
+   visibility.mockRestore();
+@@ -250,3 +252,53 @@
+   expect(truthStatus().textContent).not.toContain("SAVED PASS");
+   expect(truthStatus().textContent).toContain("UNKNOWN");
+ });
++
++const retainedIntegration=()=>({
++  display_receipt:{display_only:true,source:"bot_state.data_quality_integrations_cache",status:"RETAINED",observed_at:"2026-10-08T15:00:00Z",cache_generated_at:"2026-10-08T14:59:00Z"},
++  integrations:[{key:"price_path",name:"Configured Price Path",display_only:true,status:"SAVED",reported_status:"LIVE",reported_provider_quality:"LIVE",last:"2026-10-08T14:58:00Z",cache_generated_at:"2026-10-08T14:59:00Z",ok:null},
++    {key:"finance_toolkit_fmp",name:"FinanceToolkit",display_only:true,status:"DOWN",reported_status:"DOWN",reported_provider_quality:"CONFIGURED",last:"2026-10-08T14:58:00Z",cache_generated_at:"2026-10-08T14:59:00Z",ok:null}],
++  jobs:[{id:"doc",name:"Documented",cron:"Recorded schedule"}],jobs_basis:"DOCUMENTED_SCHEDULE_NOT_RUNTIME",commands:[]
++});
++test("legacy ok:true integration is not live authority",async()=>{
++  await renderPage();
++  expect(container.querySelector('[data-testid="integration-receipt"]').textContent).toContain("UNVERIFIED RECEIPT");
++  expect(container.querySelector('[data-testid="integ-market"]')).toBeNull();
++});
++test("retained integration distinguishes configured and prior live with source dates",async()=>{
++  fixtures["/admin/integration_status"]=retainedIntegration();
++  await renderPage();
++  expect(container.querySelector('[data-testid="integ-price_path"]').textContent).toContain("SAVED · CONFIGURATION ONLY");
++  expect(container.querySelector('[data-testid="integ-finance_toolkit_fmp"]').textContent).toContain("CONFIGURATION ONLY");
++  expect(container.querySelector('[data-testid="integration-receipt"]').textContent).toContain("not a current probe");
++  expect(container.textContent).toContain("Documented schedule only");
++  expect(container.querySelector('[data-testid="integ-price_path"]').innerHTML).not.toContain("rgb(74, 222, 128)");
++});
++test("empty retained cache cannot look like zero configured integrations",async()=>{
++  const data=retainedIntegration();data.integrations=null;data.display_receipt.status="MISSING";data.display_receipt.cache_generated_at=null;
++  fixtures["/admin/integration_status"]=data;
++  await renderPage();
++  expect(container.textContent).toContain("INTEGRATION STATUS · --");
++  expect(container.textContent).toContain("Retained integration rows unavailable.");
++});
++test("explicit probe result stays separate across passive polling",async()=>{
++  fixtures["/admin/integration_status"]=retainedIntegration();
++  await renderPage();
++  const confirm=jest.spyOn(window,"confirm").mockReturnValue(true);
++  explicitPosts=1;
++  axios.post.mockResolvedValueOnce({data:{ok:true,refreshed_at:"2026-10-08T15:00:00Z",status:{bot:{online:true}},integrations:[{key:"alpaca",quality:"live",detail:"secret"}]}});
++  await act(async()=>{container.querySelector('[data-testid="settings-backend-link-refresh"]').click();await flush()});
++  expect(container.querySelector('[data-testid="manual-integration-receipt"]').textContent).toContain("alpaca: LIVE");
++  expect(container.querySelector('[data-testid="manual-integration-receipt"]').textContent).not.toContain("secret");
++  expect(container.querySelector('[data-testid="integ-price_path"]').textContent).toContain("SAVED");
++  await advance(30000);
++  expect(container.querySelector('[data-testid="manual-integration-receipt"]').textContent).toContain("LAST EXPLICIT INTEGRATION PROBE");
++  expect(axios.post.mock.calls[0][0]).toBe("/api/admin/backend_refresh");
++  confirm.mockRestore();
++});
++test("malformed integration receipt fields cannot crash or become verified",async()=>{
++  const data=retainedIntegration();data.display_receipt.status={bad:true};data.display_receipt.cache_generated_at={bad:true};
++  fixtures["/admin/integration_status"]=data;
++  await renderPage();
++  expect(container.querySelector('[data-testid="integration-receipt"]').textContent).toContain("UNVERIFIED RECEIPT");
++  expect(container.querySelector('[data-testid="integ-price_path"]')).toBeNull();
++});
+--- a/frontend/src/components/CommandCenterLayout.test.jsx
++++ b/frontend/src/components/CommandCenterLayout.test.jsx
+@@ -1,6 +1,6 @@
+ import React from "react";
+ import { renderToString } from "react-dom/server.node";
+-import { ScanFunnel, PositionHeat, portfolioDisplayLoaded, GateConsole } from "./CommandCenterPage";
++import { ScanFunnel, PositionHeat, portfolioDisplayLoaded, GateConsole, QualityMatrix } from "./CommandCenterPage";
+ 
+ jest.mock("./CrtShell", () => ({ tokens: { accent: "#d7bd68", accent2: "#7df7de", muted: "#7d8796", labelLight: "#ddd" }, CrtShell: ({ children }) => <div>{children}</div> }));
+ jest.mock("sonner", () => ({ toast: jest.fn() }));
+@@ -77,3 +77,12 @@
+   expect(result).not.toContain("SAVED PASS");
+   expect(result).toContain("SYSTEM: UNKNOWN");
+ });
++test("Command Center integration matrix reports retained provider status, not current live",()=>{
++  const admin={display_receipt:{display_only:true,source:"bot_state.data_quality_integrations_cache",status:"RETAINED",observed_at:"2026-12-26T16:00:00Z",cache_generated_at:"2026-12-26T15:59:00Z"},
++    integrations:[{key:"public_api",name:"Public research",display_only:true,status:"DOWN",reported_provider_quality:"RESEARCH",reported_status:"DOWN",last:"2026-12-26T15:58:00Z",cache_generated_at:"2026-12-26T15:59:00Z"}]};
++  const result=text(<QualityMatrix admin={admin} integrationFailed />);
++  expect(result).toContain("LAST LOADED");
++  expect(result).toContain("RESEARCH");
++  expect(result).toContain("not current probe");
++  expect(text(<QualityMatrix admin={{integrations:[{key:"x",name:"Old",ok:true}]}}/>)).not.toContain("LIVE");
++});
