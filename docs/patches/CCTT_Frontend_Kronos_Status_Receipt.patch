@@ -1,0 +1,585 @@
+--- a/backend/services/kronos.py
++++ b/backend/services/kronos.py
+@@ -1344,44 +1344,107 @@
+     return result
+ 
+ 
++def _status_count(value: Any) -> int | None:
++    return value if type(value) is int and value >= 0 else None
++
++
++def _forecast_status_receipt(latest: Any, now: datetime) -> dict[str, Any]:
++    """Report the retained forecast, not current broker holdings or clearance."""
++    receipt = {"status": "MISSING", "snapshot_key": None, "generated_at": None,
++               "age_minutes": None, "latest_audit_scope": None, "positions": None,
++               "mapped_pm": None, "unmapped_pm": None, "stale_position_context": None,
++               "risk_flags": None, "pm_context_health": "UNKNOWN"}
++    if not isinstance(latest, dict) or not latest.get("generated_at"):
++        return receipt
++    receipt["status"] = "UNVERIFIED"
++    try:
++        raw = latest["generated_at"]
++        if not isinstance(raw, str):
++            return receipt
++        at = datetime.fromisoformat(raw.replace("Z", "+00:00"))
++        if at.tzinfo is None or at > now:
++            return receipt
++        key = latest.get("snapshot_key")
++        if latest.get("model_version") != kronos_contract.MODEL_VERSION or key != _snapshot_key(raw):
++            return receipt
++    except (TypeError, ValueError):
++        return receipt
++    receipt.update(snapshot_key=key, generated_at=raw,
++                   age_minutes=round((now-at).total_seconds()/60, 1), latest_audit_scope="SESSION_BUCKET")
++    if latest.get("ok") is not True or latest.get("error") or latest.get("degraded"):
++        receipt["status"] = "DEGRADED"
++        return receipt
++    rows, summary = latest.get("forecasts"), latest.get("summary")
++    if not isinstance(rows, list) or not isinstance(summary, dict):
++        return receipt
++    if any(not isinstance(row, dict) or not isinstance(row.get("ticker"), str) or not row["ticker"].strip()
++           or row.get("instrument") not in {"EQUITY", "OPTION"}
++           or not isinstance(row.get("pm_action"), str) or not row["pm_action"].strip()
++           or not isinstance(row.get("tripwires"), list) or any(not isinstance(flag, str) for flag in row["tripwires"])
++           or (row["instrument"] == "EQUITY" and type(row.get("position_verified")) is not bool)
++           for row in rows):
++        return receipt
++    unmapped = sum(r["pm_action"] in {"UNMAPPED", "HELD_NOT_IN_LATEST_PM"} for r in rows)
++    counts = {"positions": len(rows), "mapped_pm": len(rows)-unmapped, "unmapped_pm": unmapped,
++              "stale_position_context": sum(r["instrument"] == "EQUITY" and not r["position_verified"] for r in rows),
++              "risk_flags": sum(len(r["tripwires"]) for r in rows)}
++    if any(_status_count(summary.get(key)) != count for key,count in counts.items()):
++        return receipt
++    receipt.update(counts, status="VERIFIED",
++                   pm_context_health="EMPTY" if not rows else "PARTIAL" if unmapped else "FULL")
++    return receipt
++
++
+ async def status() -> dict[str, Any]:
+     db = get_db()
+     latest = await latest_forecast()
+-    latest_key = (latest or {}).get("snapshot_key") or _snapshot_key((latest or {}).get("generated_at") or _now().isoformat())
+-    latest_disagreements = await db.kronos_pm_disagreements.count_documents({
++    now = _now()
++    receipt = _forecast_status_receipt(latest, now)
++    latest_key = receipt["snapshot_key"]
++
++    async def count(query):
++        try:
++            return _status_count(await db.kronos_pm_disagreements.count_documents(query))
++        except Exception as exc:
++            logger.debug("kronos status audit count unavailable: %s", exc)
++            return None
++
++    # Audit IDs use the retained session bucket, not an individual forecast
++    # timestamp. Do not invent a session key when no snapshot exists.
++    latest_disagreements = await count({
+         "model_version": kronos_contract.MODEL_VERSION,
+         "status": {"$in": ["OPEN_AUDIT", "OUT_FOR_AUDIT"]},
+-        "audit_id": {"$regex": f"^{re.escape(str(latest_key))}"},
+-    })
+-    total_open_disagreements = await db.kronos_pm_disagreements.count_documents({
++        "audit_id": {"$regex": f"^{re.escape(latest_key)}\\|"},
++    }) if latest_key else None
++    total_open_disagreements = await count({
+         "model_version": kronos_contract.MODEL_VERSION,
+         "status": {"$in": ["OPEN_AUDIT", "OUT_FOR_AUDIT", None]},
+     })
+-    resolved_disagreements = await db.kronos_pm_disagreements.count_documents({"status": "RESOLVED", "model_version": kronos_contract.MODEL_VERSION})
+-    archived_disagreements = await db.kronos_pm_disagreements.count_documents({"status": "ARCHIVED_UNMAPPED", "model_version": kronos_contract.MODEL_VERSION})
+-    age = _age_minutes((latest or {}).get("generated_at"))
+-    summary = (latest or {}).get("summary") or {}
+-    now = _now()
+-    start = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
+-    end_day = calendar.monthrange(now.year, now.month)[1]
+-    end = datetime(now.year, now.month, end_day, 23, 59, 59, tzinfo=timezone.utc)
+-    month_days = await calendar_month(now.astimezone(ZoneInfo("America/New_York")).year, now.astimezone(ZoneInfo("America/New_York")).month)
+-    scored_days = (month_days.get("summary") or {}).get("scored_days", 0)
++    resolved_disagreements = await count({"status": "RESOLVED", "model_version": kronos_contract.MODEL_VERSION})
++    archived_disagreements = await count({"status": "ARCHIVED_UNMAPPED", "model_version": kronos_contract.MODEL_VERSION})
++    age = receipt["age_minutes"]
++    try:
++        month_days = await calendar_month(now.astimezone(ZoneInfo("America/New_York")).year, now.astimezone(ZoneInfo("America/New_York")).month)
++        scored_days = _status_count((month_days.get("summary") or {}).get("scored_days")) if month_days.get("ok") is not False else None
++    except Exception:
++        scored_days = None
+     health = _freshness_status(age)
+-    if not latest.get("ok") or not (latest.get("market_forecast") or {}).get("input_asof"):
++    market = latest.get("market_forecast") if isinstance(latest, dict) else None
++    market = market if isinstance(market, dict) else {}
++    if receipt["status"] != "VERIFIED" or market.get("ok") is not True or not market.get("input_asof"):
+         health = "DEGRADED"
+-    market = latest.get("market_forecast") or {}
+-    if market.get("ok"):
+-        _, current_contract = kronos_contract.input_contract([{"timestamp": (market.get("features") or {}).get("latest_timestamp")}], market.get("timeframe", "5m"), now)
++    if receipt["status"] == "VERIFIED" and market.get("ok") is True:
++        features = market.get("features")
++        _, current_contract = kronos_contract.input_contract([{"timestamp": features.get("latest_timestamp") if isinstance(features, dict) else None}], market.get("timeframe", "5m"), now)
+         if not current_contract.get("ok"):
+             health = "STALE_INPUT"
+         elif health == "LIVE" and not any(op <= now < cl for _, op, cl in kronos_contract.sessions(now)):
+             health = "MARKET_CLOSED"
+-    pm_coverage = "FULL" if not summary.get("unmapped_pm", 0) else "PARTIAL"
+     try:
+         accuracy = await accuracy_snapshot()
+-        proof = accuracy.get("overall") if accuracy.get("ok") else {}
+-        learning_health = _learning_health_from_overall(proof)
++        proof = accuracy.get("overall") if accuracy.get("ok") is True else None
++        learning_health = _learning_health_from_overall(proof) if isinstance(proof, dict) and _status_count(proof.get("sample")) is not None else "UNKNOWN"
++        proof = proof if learning_health != "UNKNOWN" else {}
+     except Exception as exc:
+         logger.debug("kronos status accuracy degraded: %s", exc)
+         proof = {}
+@@ -1389,14 +1452,11 @@
+     return {
+         "ok": True,
+         "health": health,
+-        "pm_context_health": pm_coverage,
+-        "latest_snapshot_at": (latest or {}).get("generated_at"),
+-        "snapshot_age_minutes": round(age, 1) if age is not None else None,
+-        "positions": summary.get("positions", 0),
+-        "mapped_pm": summary.get("mapped_pm", 0),
+-        "unmapped_pm": summary.get("unmapped_pm", 0),
+-        "stale_position_context": summary.get("stale_position_context", 0),
+-        "risk_flags": summary.get("risk_flags", 0),
++        "forecast_context_receipt": receipt,
++        "pm_context_health": receipt["pm_context_health"],
++        "latest_snapshot_at": receipt["generated_at"],
++        "snapshot_age_minutes": age,
++        **{key: receipt[key] for key in ("positions","mapped_pm","unmapped_pm","stale_position_context","risk_flags")},
+         "open_disagreement_audits": total_open_disagreements,
+         "latest_snapshot_open_disagreement_audits": latest_disagreements,
+         "resolved_disagreement_audits": resolved_disagreements,
+@@ -1408,7 +1468,7 @@
+             "scored_days": scored_days,
+         },
+         "proof": proof,
+-        "input_asof": market.get("input_asof"),
++        "input_asof": market.get("input_asof") if receipt["snapshot_key"] else None,
+         "model_version": kronos_contract.MODEL_VERSION,
+         "research_only": True,
+     }
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -402,14 +402,23 @@
+ 
+ async def positions() -> dict[str, Any]:
+     route = options_account_route_guard()
++    receipt = {"status": "UNAVAILABLE", "returned_rows": None, "observed_at": _now()}
+     if not route.get("ok"):
+-        return {"positions": [], "configured": configured(), "route": route}
++        return {"positions": [], "configured": configured(), "route": route, "position_fetch_receipt": receipt}
+     try:
+         async with httpx.AsyncClient(timeout=15.0, headers=_options_headers()) as client:
+             r = await client.get(f"{_options_trade_base()}/v2/positions")
+-        return {"positions": r.json() if r.status_code == 200 else [], "configured": True, "route": route}
++        raw = r.json() if r.status_code == 200 else []
++        receipt.update(http_status=r.status_code, observed_at=_now())
++        if r.status_code == 200:
++            valid = isinstance(raw, list) and all(isinstance(row, dict) and isinstance(row.get("symbol"), str) and row["symbol"].strip() for row in raw)
++            receipt.update(status="VERIFIED" if valid else "UNVERIFIED",
++                           returned_rows=len(raw) if valid else None)
++        # Additive display receipt; keep the legacy positions and route values
++        # unchanged for existing execution consumers.
++        return {"positions": raw, "configured": True, "route": route, "position_fetch_receipt": receipt}
+     except Exception:
+-        return {"positions": [], "configured": True, "route": route}
++        return {"positions": [], "configured": True, "route": route, "position_fetch_receipt": receipt}
+ 
+ 
+ async def orders(status: str = "all", limit: int = 100) -> dict[str, Any]:
+--- /dev/null
++++ b/backend/tests/test_frontend_kronos_status_receipt.py
+@@ -0,0 +1,126 @@
++from datetime import datetime, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import kronos, kronos_contract, options_desk
++
++NOW = datetime(2026, 10, 8, 15, 0, tzinfo=timezone.utc)
++VERSION = kronos_contract.MODEL_VERSION
++
++@pytest.fixture
++def status_inputs(monkeypatch):
++    collection = SimpleNamespace(count_documents=AsyncMock(return_value=3))
++    monkeypatch.setattr(kronos, "get_db", lambda: SimpleNamespace(kronos_pm_disagreements=collection))
++    monkeypatch.setattr(kronos, "_now", lambda: NOW)
++    forecast=AsyncMock(return_value={"ok":False,"forecasts":[],"reason":"awaiting_scheduled_refresh"})
++    monkeypatch.setattr(kronos,"latest_forecast",forecast)
++    monkeypatch.setattr(kronos,"calendar_month",AsyncMock(return_value={"summary":{"scored_days":0}}))
++    monkeypatch.setattr(kronos,"accuracy_snapshot",AsyncMock(return_value={"ok":False}))
++    return forecast,collection
++
++def snapshot(rows=None, **overrides):
++    rows = [] if rows is None else rows
++    result={"ok":True,"generated_at":"2026-10-08T14:55:00+00:00","snapshot_key":"kronos-latest-2026-10-08",
++            "model_version":VERSION,"forecasts":rows,"market_forecast":{"ok":False,"input_asof":"2026-10-08T14:50:00Z"},
++            "summary":{"positions":len(rows),"mapped_pm":sum(r.get("pm_action") not in {"UNMAPPED","HELD_NOT_IN_LATEST_PM"} for r in rows),
++            "unmapped_pm":sum(r.get("pm_action") in {"UNMAPPED","HELD_NOT_IN_LATEST_PM"} for r in rows),
++            "stale_position_context":sum(r.get("instrument")=="EQUITY" and not r.get("position_verified") for r in rows),
++            "risk_flags":sum(len(r.get("tripwires",[])) for r in rows)}}
++    result.update(overrides)
++    return result
++
++ROW = {"ticker":"AAA","instrument":"EQUITY","pm_action":"STARTER","position_verified":True,"tripwires":["PRICE"]}
++
++@pytest.mark.asyncio
++async def test_no_forecast_is_not_full_coverage_or_empty_portfolio(status_inputs):
++    _,collection=status_inputs
++    status=await kronos.status()
++    assert status["pm_context_health"]=="UNKNOWN"
++    assert status["positions"] is None and status["mapped_pm"] is None and status["risk_flags"] is None
++    assert status["latest_snapshot_open_disagreement_audits"] is None
++    assert status["open_disagreement_audits"]==3
++    assert collection.count_documents.await_count==3
++
++@pytest.mark.asyncio
++async def test_valid_empty_snapshot_is_measured_zero_not_full(status_inputs):
++    forecast,collection=status_inputs
++    forecast.return_value=snapshot()
++    status=await kronos.status()
++    assert status["pm_context_health"]=="EMPTY" and status["positions"]==0
++    assert status["forecast_context_receipt"]["status"]=="VERIFIED"
++    assert collection.count_documents.await_count==4
++    assert status["forecast_context_receipt"]["latest_audit_scope"]=="SESSION_BUCKET"
++
++@pytest.mark.asyncio
++async def test_verified_nonempty_pm_counts_preserved(status_inputs):
++    forecast,_=status_inputs
++    forecast.return_value=snapshot([ROW,dict(ROW,ticker="BBB",pm_action="UNMAPPED",tripwires=[],position_verified=False)])
++    status=await kronos.status()
++    assert status["pm_context_health"]=="PARTIAL"
++    assert (status["positions"],status["mapped_pm"],status["unmapped_pm"],status["risk_flags"],status["stale_position_context"]) == (2,1,1,1,1)
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("changes",[
++    {"generated_at":"2026-10-08T14:55:00"},
++    {"generated_at":"2026-10-09T15:00:00Z"},
++    {"snapshot_key":"kronos-latest-2026-10-07"},
++    {"model_version":"foreign"},
++    {"summary":{"positions":1,"mapped_pm":True,"unmapped_pm":0,"stale_position_context":0,"risk_flags":1}},
++    {"summary":{"positions":1,"mapped_pm":0,"unmapped_pm":1,"stale_position_context":0,"risk_flags":1}},
++    {"summary":{"positions":2,"mapped_pm":2,"unmapped_pm":0,"stale_position_context":0,"risk_flags":1}},
++    {"ok":False},
++])
++async def test_incomplete_or_contradictory_context_never_claims_full(status_inputs,changes):
++    forecast,_=status_inputs
++    forecast.return_value=snapshot([ROW],**changes)
++    status=await kronos.status()
++    assert status["pm_context_health"]=="UNKNOWN" and status["mapped_pm"] is None
++    assert status["forecast_context_receipt"]["status"]!="VERIFIED"
++    assert status["open_disagreement_audits"]==3
++
++@pytest.mark.asyncio
++async def test_audit_count_failure_not_false_zero_or_lost_independent_counts(status_inputs):
++    forecast,collection=status_inputs
++    forecast.return_value=snapshot([ROW])
++    collection.count_documents.side_effect=[2,RuntimeError("db read failed"),4,5]
++    status=await kronos.status()
++    assert status["open_disagreement_audits"] is None
++    assert status["resolved_disagreement_audits"]==4 and status["archived_unmapped_disagreement_audits"]==5
++    assert status["latest_snapshot_open_disagreement_audits"]==2
++
++@pytest.mark.asyncio
++async def test_accuracy_failure_is_unknown_not_warming_up(status_inputs):
++    status=await kronos.status()
++    assert status["learning_health"]=="UNKNOWN"
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("code,raw,state",[(200,[],"VERIFIED"),(503,[],"UNAVAILABLE"),(200,{"error":"wrong shape"},"UNVERIFIED")])
++async def test_options_positions_http_receipt_distinguishes_empty_from_failed(monkeypatch,code,raw,state):
++    monkeypatch.setattr(options_desk,"options_account_route_guard",lambda:{"ok":True})
++    monkeypatch.setattr(options_desk,"_options_headers",lambda:{})
++    monkeypatch.setattr(options_desk,"_options_trade_base",lambda:"https://fixture.invalid")
++    class Client:
++        def __init__(self,**kwargs): pass
++        async def __aenter__(self): return self
++        async def __aexit__(self,*args): pass
++        async def get(self,*args): return SimpleNamespace(status_code=code,json=lambda:raw)
++    monkeypatch.setattr(options_desk.httpx,"AsyncClient",Client)
++    result=await options_desk.positions()
++    assert result["position_fetch_receipt"]["status"]==state
++    assert result["position_fetch_receipt"]["returned_rows"]==(0 if state=="VERIFIED" else None)
++    assert result["positions"]==(raw if code==200 else [])
++
++@pytest.mark.asyncio
++async def test_no_market_receipt_cannot_claim_live(status_inputs):
++    forecast,_=status_inputs
++    forecast.return_value=snapshot([ROW])
++    status=await kronos.status()
++    assert status["health"]=="DEGRADED" and status["positions"]==1
++
++@pytest.mark.asyncio
++async def test_bound_old_snapshot_retains_counts_but_not_current_health(status_inputs):
++    forecast,_=status_inputs
++    forecast.return_value=snapshot([ROW],generated_at="2026-10-07T14:55:00Z",snapshot_key="kronos-latest-2026-10-07")
++    status=await kronos.status()
++    assert status["forecast_context_receipt"]["age_minutes"]>1440
++    assert status["positions"]==1 and status["health"]!="LIVE"
+--- a/frontend/src/components/KronosPage.jsx
++++ b/frontend/src/components/KronosPage.jsx
+@@ -182,7 +182,21 @@
+   const scenario = selectedFull ? buildScenario(selectedFull) : [];
+   const radarRows = buildRadar(activeForecasts);
+   const tripwires = activeForecasts.filter(f => f.tripwires.length > 0);
+-  const macroTone = inferMacroTone(macro);
++  const macroTone = context.states["/data/lse/macro?limit=80"]?.error ? {label:"LAST LOADED / UNKNOWN",detail:"macro refresh failed",color:muted} : inferMacroTone(macro);
++  const statusView = kronosStatusView(kronosStatus, persistedStatus.error);
++  const audit = kronosAuditView({
++    scan, pm, equityPositions, optionPositions, optionRisk, tracker, lseHealth,
++    states: context.states, statusView,
++  });
++  const verifiedForecastCounts = statusView.receipt?.generated_at === kronos?.generated_at &&
++    !persistedStatus.error && !persistedForecast.error && statusView.receipt?.status === "VERIFIED" &&
++    kronos?.ok === true && Array.isArray(kronos?.forecasts) && activeForecasts.length === statusView.receipt.positions;
++  const countOrUnknown = value => verifiedForecastCounts ? value : "UNKNOWN";
++  const hasCone = verifiedForecastCounts && Number.isInteger(cone.covered_positions) && cone.covered_positions > 0 &&
++    [cone.low_usd,cone.base_usd,cone.high_usd].every(value=>typeof value === "number" && Number.isFinite(value)) &&
++    cone.low_usd <= cone.base_usd && cone.base_usd <= cone.high_usd;
++  const shownCone = hasCone ? cone : {};
++
+ 
+   useEffect(() => {
+     let cancelled = false;
+@@ -292,34 +306,34 @@
+         {malformed.length > 0 && ` Unavailable or malformed lists: ${malformed.join(", ")}.`}
+       </div>}
+       <div style={hero}>
+-        <MarketForecastBand market={market} cone={cone} />
++        <MarketForecastBand market={market} cone={shownCone} />
+         <div style={bootBox}>
+-          <KronosStatusPanel status={kronosStatus} lseHealth={lseHealth} pm={pm} lastSync={lastSync} />
++          <KronosStatusPanel status={kronosStatus} view={statusView} audit={audit} lastSync={lastSync} />
+         </div>
+       </div>
+ 
+       <DataConfidenceStrip
+         title="KRONOS SOURCE CONFIDENCE"
+         items={[
+-          { label: "Forecast Engine", value: kronosStatus?.health || "CHECKING" },
+-          { label: "LSE Feed", value: lseHealth?.ok ? "ONLINE" : "DEGRADED" },
+-          { label: "Learning", value: kronosStatus?.learning_health || kronosLearning?.health || "CHECKING", color: learningColor(kronosStatus?.learning_health || kronosLearning?.health) },
+-          { label: "PM Context", value: kronosStatus?.pm_context_health || "CHECKING", color: (kronosStatus?.unmapped_pm || 0) ? "#fbbf24" : "#4ade80", detail: `${kronosStatus?.mapped_pm ?? 0}/${kronosStatus?.positions ?? 0} mapped` },
+-          { label: "Open Audits", value: kronosStatus?.open_disagreement_audits ?? 0, color: kronosStatus?.open_disagreement_audits ? "#fbbf24" : "#4ade80", detail: `${kronosStatus?.resolved_disagreement_audits ?? 0} resolved / ${kronosStatus?.archived_unmapped_disagreement_audits ?? 0} archived` },
++          { label: "Forecast Engine", value: statusView.health.value, color: statusView.health.color },
++          { label: "LSE Feed", value: audit.lse.value, color: audit.lse.color },
++          { label: "Learning", value: statusView.learning.value, color: statusView.learning.color },
++          { label: "PM Context", value: statusView.pm.value, color: statusView.pm.color, detail: "Retained forecast context, not live positions" },
++          { label: "Open Audits", value: statusView.open.value, color: statusView.open.color, detail: `${statusView.resolved.value} resolved / ${statusView.archived.value} archived` },
+           { label: "Last Sync", value: fmtTime(lastSync), color: accent2 },
+         ]}
+       />
+ 
+       <div className="kronos-stat-grid" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", background: cardBg, border: hairline, marginBottom: 22 }}>
+-        <Stat label="MODEL HEALTH" value={kronosStatus?.health || "CHECKING"} sub={`snapshot ${ageText(kronosStatus?.snapshot_age_minutes)}`} color={healthColor(kronosStatus?.health)} accentBar />
+-        <Stat label="LEARNING" value={kronosStatus?.learning_health || kronosLearning?.health || "CHECKING"} sub={`${kronosLearning?.overall?.sample ?? kronosAccuracy?.overall?.sample ?? 0} mature samples`} color={learningColor(kronosStatus?.learning_health || kronosLearning?.health)} />
+-        <Stat label="OPEN UNDERLYINGS" value={stats.underlyings} sub={`${activeForecasts.length} instruments`} color={accent} />
++        <Stat label="MODEL HEALTH" value={statusView.health.value} sub={`snapshot ${ageText(statusView.receipt?.age_minutes)}`} color={statusView.health.color} accentBar />
++        <Stat label="LEARNING" value={statusView.learning.value} sub={`${statusView.sample.value} mature samples`} color={statusView.learning.color} />
++        <Stat label="RETAINED UNDERLYINGS" value={countOrUnknown(stats.underlyings)} sub={`${countOrUnknown(activeForecasts.length)} instruments`} color={accent} />
+         <Stat label="SPY TARGET" value={`${market.direction || "UNKNOWN"} ${signed(market.forecast_pct)}%`} sub={`cone ${signed(market.cone_low_pct)} to ${signed(market.cone_high_pct)}%`} color={marketColor(market.direction)} />
+-        <Stat label="P/L DAY CONE" value={fmtMoney(cone.base_usd)} sub={`${fmtMoney(cone.low_usd)} to ${fmtMoney(cone.high_usd)}`} color={Number(cone.base_usd || 0) >= 0 ? "#4ade80" : "#f87171"} />
+-        <Stat label="NET FORECAST" value={stats.netBias} sub={`${stats.bullish} bull / ${stats.bearish} bear`} color={biasColors[stats.netBias] || accent} />
+-        <Stat label="PM ALIGNED" value={`${stats.alignedPct}%`} sub={`${stats.aligned}/${activeForecasts.length || 0} positions`} color={stats.alignedPct >= 70 ? "#4ade80" : "#fbbf24"} />
+-        <Stat label="AT RISK" value={stats.atRisk} sub="tripwire flags" color={stats.atRisk ? "#f87171" : "#4ade80"} />
+-        <Stat label="OPTIONS DECAY" value={stats.thetaWatch} sub="theta watch" color={stats.thetaWatch ? "#fbbf24" : "#4ade80"} />
++        <Stat label="P/L DAY CONE" value={fmtMoney(shownCone.base_usd)} sub={`${fmtMoney(shownCone.low_usd)} to ${fmtMoney(shownCone.high_usd)}`} color={numberish(shownCone.base_usd) == null ? muted : pctColor(shownCone.base_usd)} />
++        <Stat label="NET FORECAST" value={verifiedForecastCounts && activeForecasts.length ? stats.netBias : "UNKNOWN"} sub={`${countOrUnknown(stats.bullish)} bull / ${countOrUnknown(stats.bearish)} bear`} color={verifiedForecastCounts && activeForecasts.length ? biasColors[stats.netBias] || accent : muted} />
++        <Stat label="PM ALIGNED" value={verifiedForecastCounts && activeForecasts.length ? `${stats.alignedPct}%` : "UNKNOWN"} sub={`${countOrUnknown(stats.aligned)}/${countOrUnknown(activeForecasts.length)} positions`} color={verifiedForecastCounts && activeForecasts.length && stats.alignedPct >= 70 ? "#4ade80" : muted} />
++        <Stat label="RECORDED RISK FLAGS" value={countOrUnknown(stats.atRisk)} sub="flagged instruments, not clearance" color={verifiedForecastCounts && stats.atRisk ? "#f87171" : muted} />
++        <Stat label="OPTIONS DECAY" value={countOrUnknown(stats.thetaWatch)} sub="recorded theta flags" color={verifiedForecastCounts && stats.thetaWatch ? "#fbbf24" : muted} />
+         <Stat label="MACRO TONE" value={macroTone.label} sub={macroTone.detail} color={macroTone.color} />
+       </div>
+ 
+@@ -427,32 +441,23 @@
+       </div>}
+ 
+       <Card title="KRONOS MODEL AUDIT" accentColor={accent2}>
+-        <AuditGrid
+-          scan={scan}
+-          pm={pm}
+-          equityPositions={equityPositions}
+-          optionPositions={optionPositions}
+-          optionRisk={optionRisk}
+-          tracker={tracker}
+-          lseHealth={lseHealth}
+-          kronosStatus={kronosStatus}
+-        />
++        <AuditGrid items={Object.values(audit)} />
+       </Card>
+     </CrtShell>
+   );
+ }
+ 
+-function KronosStatusPanel({ status, lseHealth, pm, lastSync }) {
++function KronosStatusPanel({ status, view, audit, lastSync }) {
+   return (
+     <>
+-      <div style={bootRow}><span>MODEL HEALTH</span><strong style={{ color: healthColor(status?.health) }}>{status?.health || "CHECKING"}</strong></div>
+-      <div style={bootRow}><span>SNAPSHOT AGE</span><strong>{ageText(status?.snapshot_age_minutes)}</strong></div>
++      <div style={bootRow}><span>MODEL HEALTH</span><strong style={{ color: view.health.color }}>{view.health.value}</strong></div>
++      <div style={bootRow}><span>SNAPSHOT AGE</span><strong>{ageText(view.receipt?.age_minutes)}</strong></div>
+       <div style={bootRow}><span>INPUT AS-OF</span><strong>{fmtTime(status?.input_asof)}</strong></div>
+       <div style={bootRow}><span>MODEL</span><strong>OHLCV BASELINE / RESEARCH</strong></div>
+-      <div style={bootRow}><span>PM CONTEXT</span><strong style={{ color: (status?.unmapped_pm || 0) ? "#fbbf24" : "#4ade80" }}>{status?.pm_context_health || "CHECKING"} / {status?.mapped_pm ?? 0}/{status?.positions ?? 0}</strong></div>
+-      <div style={bootRow}><span>OPEN AUDITS</span><strong style={{ color: status?.open_disagreement_audits ? "#fbbf24" : "#4ade80" }}>{status?.open_disagreement_audits ?? 0}</strong></div>
+-      <div style={bootRow}><span>LSE DATA</span><strong style={{ color: lseHealth?.ok ? "#4ade80" : "#fbbf24" }}>{lseHealth?.ok ? "ONLINE" : "DEGRADED"}</strong></div>
+-      <div style={bootRow}><span>PM LINK</span><strong>{pm?.error ? "DEGRADED" : "READING"}</strong></div>
++      <div style={bootRow}><span>PM CONTEXT</span><strong style={{ color: view.pm.color }}>{view.pm.value}</strong></div>
++      <div style={bootRow}><span>OPEN AUDITS</span><strong style={{ color: view.open.color }}>{view.open.value}</strong></div>
++      <div style={bootRow}><span>LSE DATA</span><strong style={{ color: audit.lse.color }}>{audit.lse.value}</strong></div>
++      <div style={bootRow}><span>PM LINK</span><strong>{audit.pm.value}</strong></div>
+       <div style={bootRow}><span>LAST SYNC</span><strong>{fmtTime(lastSync)}</strong></div>
+     </>
+   );
+@@ -934,7 +939,7 @@
+       </div>
+       <div style={marketCell}>
+         <span>OPEN P/L CONE</span>
+-        <strong style={{ color: Number(cone.base_usd || 0) >= 0 ? "#4ade80" : "#f87171" }}>
++        <strong style={{ color: numberish(cone.base_usd) == null ? muted : pctColor(cone.base_usd) }}>
+           {fmtMoney(cone.low_usd)} / {fmtMoney(cone.base_usd)} / {fmtMoney(cone.high_usd)}
+         </strong>
+       </div>
+@@ -1140,24 +1145,65 @@
+   );
+ }
+ 
+-function AuditGrid({ scan, pm, equityPositions, optionPositions, optionRisk, tracker, lseHealth, kronosStatus }) {
+-  const items = [
+-    auditItem("Kronos Snapshot", kronosStatus?.health || "CHECKING", healthColor(kronosStatus?.health)),
+-    auditItem("Kronos PM Map", `${kronosStatus?.mapped_pm ?? 0}/${kronosStatus?.positions ?? 0}`, (kronosStatus?.unmapped_pm || 0) ? "#fbbf24" : "#4ade80"),
+-    auditItem("Latest Scan", scan?.error ? "DEGRADED" : `${scan?.results?.length || 0} rows`, scan?.error ? "#fbbf24" : "#4ade80"),
+-    auditItem("Portfolio Manager", pm?.error ? "DEGRADED" : "CONNECTED", pm?.error ? "#fbbf24" : "#4ade80"),
+-    auditItem("Equity Positions", equityPositions?.error ? "DEGRADED" : `${normalizeEquityPositions(equityPositions).length} rows`, equityPositions?.error ? "#fbbf24" : accent2),
+-    auditItem("Options Positions", optionPositions?.error ? "DEGRADED" : `${optionPositions?.positions?.length || 0} rows`, optionPositions?.error ? "#fbbf24" : "#a78bfa"),
+-    auditItem("Options Risk", optionRisk?.error ? "DEGRADED" : `${optionRisk?.checks?.length || 0} checks`, optionRisk?.error ? "#fbbf24" : "#4ade80"),
+-    auditItem("P/L Memory", tracker?.error ? "DEGRADED" : `${tracker?.rows?.length || 0} rows`, tracker?.error ? "#fbbf24" : accent),
+-    auditItem("LSE Feed", lseHealth?.ok ? "ONLINE" : "DEGRADED", lseHealth?.ok ? "#4ade80" : "#fbbf24"),
+-  ];
++// Display evidence is a count of returned or retained rows, not clearance.
++const measuredCount = value => Number.isInteger(value) && value >= 0;
++const observedTime = value => typeof value === "string" &&
++  /T.*(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(Date.parse(value));
++const recordList = value => Array.isArray(value) && value.every(isRecord);
++const readable = value => isRecord(value) && value.ok !== false && !value.error && !value.degraded;
++const sourceValue = (label, value, failed, color=muted) => auditItem(label,
++  value == null ? "UNKNOWN" : failed ? `LAST LOADED · ${value}` : value, failed || value == null ? muted : color);
++
++function kronosStatusView(status, failed) {
++  const usable = readable(status) && status.ok === true;
++  const receipt = usable && isRecord(status.forecast_context_receipt) ? status.forecast_context_receipt : null;
++  const countFields = ["positions","mapped_pm","unmapped_pm"];
++  const bound = receipt?.status === "VERIFIED" && observedTime(receipt.generated_at) &&
++    countFields.every(key=>measuredCount(receipt[key]) && receipt[key] === status[key]) &&
++    receipt.positions === receipt.mapped_pm + receipt.unmapped_pm &&
++    receipt.pm_context_health === status.pm_context_health &&
++    receipt.pm_context_health === (receipt.positions === 0 ? "EMPTY" : receipt.unmapped_pm ? "PARTIAL" : "FULL");
++  const counts = key => usable && measuredCount(status[key]) ? status[key] : null;
++  const health = usable && typeof status.health === "string" ? (status.health === "LIVE" && !bound ? "UNVERIFIED" : status.health) : null;
++  const learning = usable && typeof status.learning_health === "string" ? status.learning_health : null;
++  return {
++    receipt: bound ? receipt : null,
++    health: sourceValue("Kronos Snapshot",health,failed,bound ? healthColor(health) : muted),
++    pm: sourceValue("Kronos PM Map",bound ? `${receipt.pm_context_health} · ${receipt.mapped_pm}/${receipt.positions}` : null,failed),
++    open: sourceValue("Open Audits",counts("open_disagreement_audits"),failed),
++    resolved: sourceValue("Resolved Audits",counts("resolved_disagreement_audits"),failed),
++    archived: sourceValue("Archived Audits",counts("archived_unmapped_disagreement_audits"),failed),
++    learning: sourceValue("Learning",learning,failed,learningColor(learning)),
++    sample: sourceValue("Sample",usable && measuredCount(status.proof?.sample) ? status.proof.sample : null,failed),
++  };
++}
++
++function kronosAuditView({scan,pm,equityPositions,optionPositions,optionRisk,tracker,lseHealth,statusView,states={}}) {
++  const count = (label, path, valid, rows, suffix) => sourceValue(label,valid && recordList(rows) ? `${rows.length} ${suffix}` : null, states[path]?.error);
++  const posReceipt=optionPositions?.position_fetch_receipt;
++  return {
++    snapshot:statusView.health, map:statusView.pm,
++    scan:count("Latest Scan","/scan/latest",readable(scan) && observedTime(scan.finished_at),scan?.results,"returned rows"),
++    pm:count("Portfolio Manager","/portfolio_manager/latest",readable(pm) && observedTime(pm.generated_at) && observedTime(pm.scan_finished_at),pm?.recommendations,"returned rows"),
++    equity:count("Equity Positions","/kronos/positions",readable(equityPositions) && equityPositions.ok === true && equityPositions.broker === "public" && observedTime(equityPositions.asof),equityPositions?.positions,"retained rows"),
++    options:count("Options Positions","/options_desk/positions",readable(optionPositions) && optionPositions.configured === true && optionPositions.route?.ok === true &&
++      posReceipt?.status === "VERIFIED" && posReceipt.http_status === 200 && observedTime(posReceipt.observed_at) && measuredCount(posReceipt.returned_rows) &&
++      posReceipt.returned_rows === optionPositions.positions?.length,optionPositions?.positions,"returned rows"),
++    risk:count("Options Risk","/options_desk/risk",readable(optionRisk) && optionRisk.ok === true && observedTime(optionRisk.checked_at) &&
++      measuredCount(optionRisk.positions_checked) && optionRisk.positions_checked === optionRisk.checks?.length && Array.isArray(optionRisk.errors) && optionRisk.errors.length === 0,optionRisk?.checks,"recorded checks"),
++    tracker:count("P/L Memory","/signals/tracker?limit=250",readable(tracker) && measuredCount(tracker.total) && tracker.total === tracker.rows?.length,tracker?.rows,"returned rows"),
++    lse:sourceValue("LSE Feed",readable(lseHealth) && lseHealth.ok === true && lseHealth.configured === true &&
++      measuredCount(lseHealth.sample_rows) && lseHealth.sample_rows > 0 ? "PROBE OK" : lseHealth?.ok === false ? "DEGRADED" : null,states["/data/lse/health"]?.error),
++  };
++}
++
++function AuditGrid({ items }) {
+   return (
+     <div style={auditGrid}>
+       {items.map(i => (
+         <div key={i.label} style={{ border: hairline, padding: 14, background: "rgba(255,255,255,0.018)" }}>
+           <div style={{ color: dim, fontSize: 9, letterSpacing: "0.14em", marginBottom: 8 }}>{i.label}</div>
+-          <div style={{ color: i.color, fontSize: 15, letterSpacing: "0.08em", fontWeight: 900 }}>{i.value}</div>
++          <div data-testid="kronos-audit-value" data-label={i.label} style={{ color: i.color, fontSize: 15, letterSpacing: "0.08em", fontWeight: 900 }}>{i.value}</div>
+         </div>
+       ))}
+     </div>
+--- a/frontend/src/components/ResearchTabsDisplayAudit.test.jsx
++++ b/frontend/src/components/ResearchTabsDisplayAudit.test.jsx
+@@ -263,3 +263,59 @@
+   expect(container.textContent).toContain("SANDBOX CHART / AAA");
+   expect(container.textContent).not.toContain("LSE profile linked");
+ });
++
++const validKronosStatus = {ok:true,health:"AGING",pm_context_health:"EMPTY",positions:0,mapped_pm:0,unmapped_pm:0,risk_flags:0,
++  open_disagreement_audits:0,resolved_disagreement_audits:0,archived_unmapped_disagreement_audits:0,
++  forecast_context_receipt:{status:"VERIFIED",generated_at:"2026-10-08T14:00:00Z",positions:0,mapped_pm:0,unmapped_pm:0,pm_context_health:"EMPTY",risk_flags:0}};
++const valueInAudit=(label)=>[...container.querySelectorAll('[data-testid="kronos-audit-value"]')].find(node=>node.getAttribute("data-label")===label)?.textContent;
++
++test("Kronos empty HTTP envelopes and missing timestamps are not healthy zero counts",async()=>{
++  fixtures["/kronos/status"]={ok:true,health:"DEGRADED",pm_context_health:"FULL",positions:0,mapped_pm:0,unmapped_pm:0};
++  fixtures["/scan/latest"]={results:[]};
++  fixtures["/portfolio_manager/latest"]={recommendations:[]};
++  fixtures["/options_desk/positions"]={configured:true,route:{ok:true},positions:[]};
++  fixtures["/options_desk/risk"]={ok:true,checked_at:null,checks:[]};
++  await render(KronosPage);
++  expect(container.textContent).not.toContain("FULL / 0/0");
++  expect(container.textContent).not.toContain("CONNECTED");
++  for (const name of ["Latest Scan","Portfolio Manager","Equity Positions","Options Positions","Options Risk","P/L Memory"]) expect(valueInAudit(name)).toBe("UNKNOWN");
++});
++
++test("Kronos exact receipts preserve independently measured empty lists and audit totals",async()=>{
++  fixtures["/kronos/status"]=validKronosStatus;
++  fixtures["/scan/latest"]={finished_at:"2026-10-08T14:00:00Z",results:[]};
++  fixtures["/portfolio_manager/latest"]={generated_at:"2026-10-08T14:00:00Z",scan_finished_at:"2026-10-08T13:59:00Z",recommendations:[]};
++  fixtures["/kronos/positions"]={ok:true,broker:"public",asof:"2026-10-08T14:00:00Z",positions:[]};
++  fixtures["/options_desk/positions"]={configured:true,route:{ok:true},positions:[],position_fetch_receipt:{status:"VERIFIED",http_status:200,returned_rows:0,observed_at:"2026-10-08T14:00:00Z"}};
++  fixtures["/options_desk/risk"]={ok:true,checked_at:"2026-10-08T14:00:00Z",positions_checked:0,checks:[],errors:[]};
++  fixtures["/signals/tracker?limit=250"]={rows:[],total:0};
++  await render(KronosPage);
++  expect(valueInAudit("Kronos PM Map")).toBe("EMPTY · 0/0");
++  expect(valueInAudit("Latest Scan")).toBe("0 returned rows");
++  expect(valueInAudit("Portfolio Manager")).toBe("0 returned rows");
++  expect(valueInAudit("Equity Positions")).toBe("0 retained rows");
++  expect(valueInAudit("Options Positions")).toBe("0 returned rows");
++  expect(valueInAudit("Options Risk")).toBe("0 recorded checks");
++  expect(valueInAudit("P/L Memory")).toBe("0 returned rows");
++});
++
++test("Kronos failed refresh labels prior successful audit values as last loaded",async()=>{
++  fixtures["/kronos/status"]=validKronosStatus;
++  fixtures["/scan/latest"]={finished_at:"2026-10-08T14:00:00Z",results:[{ticker:"AAA"}]};
++  await render(KronosPage);
++  expect(valueInAudit("Latest Scan")).toBe("1 returned rows");
++  axios.get.mockImplementation(url=>url.endsWith("/scan/latest")||url.endsWith("/kronos/status")?Promise.reject(new Error("offline")):respond(url));
++  await advance(60000);
++  expect(valueInAudit("Latest Scan")).toBe("LAST LOADED · 1 returned rows");
++  expect(valueInAudit("Kronos PM Map")).toBe("LAST LOADED · EMPTY · 0/0");
++});
++
++test("Kronos malformed or conflicting sample receipts never become count evidence",async()=>{
++  fixtures["/kronos/status"]={...validKronosStatus,mapped_pm:1};
++  fixtures["/scan/latest"]={finished_at:"2026-10-08T14:00:00Z",results:[null]};
++  fixtures["/options_desk/positions"]={configured:true,route:{ok:true},positions:[{symbol:"AAA"}],position_fetch_receipt:{status:"VERIFIED",http_status:200,returned_rows:0,observed_at:"2026-10-08T14:00:00Z"}};
++  fixtures["/options_desk/risk"]={ok:true,checked_at:"2026-10-08T14:00:00Z",positions_checked:1,checks:[],errors:[]};
++  fixtures["/signals/tracker?limit=250"]={rows:[],total:2};
++  await render(KronosPage);
++  for (const name of ["Kronos PM Map","Latest Scan","Options Positions","Options Risk","P/L Memory"]) expect(valueInAudit(name)).toBe("UNKNOWN");
++});
