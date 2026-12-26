@@ -1,0 +1,243 @@
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -2223,6 +2223,81 @@
+             "order_fetch_receipt": ords.get("order_fetch_receipt")}
+ 
+ 
++def _ratchet_continuity_review(*, existing: dict | None, order: dict, position: dict | None,
++                              live_orders: dict, live_positions: dict, limit: int,
++                              entry: float, current: float, snap: dict,
++                              incumbent: dict, frozen_entry_basis: bool) -> dict:
++    """Shadow only: never use a returned-scope lot hypothesis for order authority.
++
++    Position receipts are aggregate contracts, not broker lot IDs. Even matching
++    order history cannot prove continuous ownership or account identity.
++    """
++    def unknown(reason):
++        return {"status": "UNVERIFIED", "reason": reason, "execution_authority": False,
++                "candidate": None, "carried_prior_peak": False, "floor_regression": None}
++
++    def positive(value):
++        if isinstance(value, bool):
++            return None
++        try:
++            n = float(value)
++            return n if math.isfinite(n) and n > 0 else None
++        except (TypeError, ValueError, OverflowError):
++            return None
++
++    symbol = order.get("symbol")
++    quantity = positive(order.get("filled_qty"))
++    fill_price = positive(order.get("filled_avg_price"))
++    fill_time = _parse_dt(order.get("filled_at"))
++    route = _sync_route_key(live_positions)
++    if not position or not quantity or not quantity.is_integer() or not fill_price or not fill_time or not fill_time.tzinfo:
++        return unknown("missing_exact_fill_or_position")
++    if (order.get("status") != "filled" or order.get("side") != "buy"
++            or position.get("symbol") != symbol or positive(position.get("qty")) != quantity
++            or positive(position.get("avg_entry_price")) != fill_price
++            or not route or route != _sync_route_key(live_orders)
++            or fill_time > datetime.now(timezone.utc)):
++        return unknown("position_fill_or_route_mismatch")
++    if len(live_orders["orders"]) >= limit or sum(row.get("symbol", "").upper() == symbol.upper() for row in live_orders["orders"]) != 1:
++        return unknown("order_scope_saturated_or_multiple_contract_orders")
++    quote_time = _parse_dt(snap.get("quote_time"))
++    bid, ask = positive(snap.get("bid")), positive(snap.get("ask"))
++    if (not frozen_entry_basis or not positive(entry) or not positive(current)
++            or snap.get("ok") is not True or not quote_time or not quote_time.tzinfo
++            or not 0 <= (datetime.now(timezone.utc) - quote_time).total_seconds() <= 120
++            or quote_time < fill_time or bid is None or ask is None or bid > ask
++            or not math.isclose(current, (bid + ask) / 2, rel_tol=0, abs_tol=1e-9)):
++        return unknown("unverified_frozen_basis_or_current_quote")
++    identity = {"route": list(route), "symbol": symbol, "entry_order_id": order["id"],
++                "quantity": int(quantity), "fill_price": fill_price, "entry_basis": entry,
++                "filled_at": fill_time.isoformat()}
++    prior = (existing or {}).get("ratchet_continuity")
++    prior_peak = None
++    if (isinstance(prior, dict) and prior.get("status") == "SHADOW_RETURNED_SCOPE"
++            and prior.get("identity") == identity and existing.get("status") == "active"
++            and existing.get("entry_order_id") == order["id"] and existing.get("symbol") == symbol
++            and positive(existing.get("qty")) == quantity
++            and positive(existing.get("fill_price")) == fill_price
++            and positive(existing.get("entry_premium")) == round(entry, 2)):
++        seen_at = _parse_dt(prior.get("quote_time"))
++        candidate = prior.get("candidate")
++        if isinstance(candidate, dict) and seen_at and seen_at.tzinfo and fill_time <= seen_at <= quote_time:
++            peak = positive(candidate.get("peak_premium"))
++            if peak is not None and peak >= round(entry, 2):
++                expected = options_ratchet_state(entry_premium=entry, peak_premium=peak)
++                if (candidate.get("entry_premium") == expected["entry_premium"]
++                        and candidate.get("locked_floor_pct") == expected["locked_floor_pct"]
++                        and candidate.get("floor_premium") == expected["floor_premium"]):
++                    prior_peak = peak
++    proposed = options_ratchet_state(entry_premium=entry, current_bid=current,
++                                     peak_premium=max(entry, current, prior_peak or entry))
++    return {"status": "SHADOW_RETURNED_SCOPE", "identity": identity,
++            "quote_time": quote_time.isoformat(), "candidate": proposed,
++            "carried_prior_peak": prior_peak is not None,
++            "floor_regression": proposed["locked_floor_pct"] > incumbent["locked_floor_pct"],
++            "execution_authority": False, "reason": "aggregate_position_not_broker_lot_proof"}
++
++
+ async def sync_fills(limit: int = 500) -> dict[str, Any]:
+     """Convert Alpaca option fills into durable Options Desk trade records."""
+     db = get_db()
+@@ -2273,6 +2348,7 @@
+             local_order = await db.options_desk_orders.find_one({"order.id": order.get("id")}, {"_id": 0})
+             existing = await db.options_desk_trades.find_one({"entry_order_id": order.get("id")}, {"_id": 0})
+             fill_snap = (((local_order or {}).get("fresh_preflight") or {}).get("snapshot") or {})
++            frozen_entry_basis = bool(fill_snap.get("ok"))
+             if not fill_snap.get("ok"):
+                 fill_snap = await _option_snapshot(symbol) if symbol in position_symbols else {"ok": False}
+             pricing_truth = _spread_cost_context(fill_price, fill_snap)
+@@ -2312,7 +2388,14 @@
+                 current_bid=current,
+                 peak_premium=peak_basis,
+             )
++            continuity = _ratchet_continuity_review(
++                existing=existing, order=order, position=position_by_symbol.get(symbol),
++                live_orders=live_orders, live_positions=live_positions, limit=limit,
++                entry=mid_at_fill, current=current, snap=snap, incumbent=exit_policy,
++                frozen_entry_basis=frozen_entry_basis,
++            )
+             trade = {
++                "ratchet_continuity": continuity,
+                 "trade_id": f"opt-trade-{order.get('id')}",
+                 "entry_order_id": order.get("id"),
+                 "symbol": symbol,
+@@ -2949,6 +3032,11 @@
+             "theta_stop_triggered": theta_stop,
+             "event_stop_triggered": event_stop,
+             "ratchet": ratchet,
++            "ratchet_continuity": {
++                "status": "UNVERIFIED_NO_CURRENT_ORDER_RECEIPT",
++                "execution_authority": False,
++                "reason": "aggregate_position_does_not_prove_entry_lot",
++            },
+             "snapshot": snap,
+             "price_source": price_context.get("price_source"),
+             "position_unrealized_plpc": price_context.get("position_unrealized_plpc"),
+--- /dev/null
++++ b/backend/tests/test_options_ratchet_continuity.py
+@@ -0,0 +1,70 @@
++"""Returned-scope option lot diagnostics; all orders and storage mocked."""
++from copy import deepcopy
++from unittest.mock import AsyncMock
++import pytest
++from services import options_desk as desk
++from test_options_sync_coverage import BUY, POS, ROUTE, SYMBOL, packet, stub
++
++
++@pytest.mark.asyncio
++async def test_sync_shadow_preserves_peak_after_reversal_without_authorizing_exit(monkeypatch):
++    db = stub(monkeypatch, packet("positions", [POS]))
++    snap = {"ok": True, "bid": 2.49, "ask": 2.51, "quote_time": desk._now()}
++    desk._option_snapshot.return_value = snap
++    # Frozen fill midpoint (not a newly observed quote masquerading as fill).
++    db.options_desk_orders.find_one.return_value = {"fresh_preflight": {"snapshot": {"ok": True, "bid": 1.24, "ask": 1.26}}}
++    await desk.sync_fills()
++    first = deepcopy(db.options_desk_trades.update_one.await_args.args[1]["$set"])
++    assert first["ratchet_continuity"]["status"] == "SHADOW_RETURNED_SCOPE"
++    assert first["ratchet_continuity"]["candidate"]["peak_premium"] == 2.5
++    db.options_desk_trades.find_one.return_value = {**first, "telegram": {"fill_sent": True}}
++    desk._option_snapshot.return_value = {**snap, "bid": 1.19, "ask": 1.21, "quote_time": desk._now()}
++    await desk.sync_fills()
++    second = db.options_desk_trades.update_one.await_args.args[1]["$set"]
++    assert second["exit_policy"]["peak_premium"] == 1.25  # incumbent behavior, no live rule change
++    shadow = second["ratchet_continuity"]
++    assert shadow["candidate"]["peak_premium"] == 2.5
++    assert shadow["candidate"]["floor_premium"] == first["ratchet_continuity"]["candidate"]["floor_premium"]
++    assert shadow["floor_regression"] and shadow["candidate"]["exit_triggered"]
++    assert shadow["execution_authority"] is False
++    desk.close.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("mutation", ["foreign_id", "foreign_route", "qty", "missing_fill", "foreign_symbol", "competing_order", "full_page", "stale_quote", "closed_trade", "changed_basis"])
++async def test_unproven_lot_does_not_inherit_peak(monkeypatch, mutation):
++    db = stub(monkeypatch, packet("positions", [POS]))
++    db.options_desk_orders.find_one.return_value = {"fresh_preflight": {"snapshot": {"ok": True, "bid": 1.24, "ask": 1.26}}}
++    desk._option_snapshot.return_value = {"ok": True, "bid": 2.49, "ask": 2.51, "quote_time": desk._now()}
++    await desk.sync_fills()
++    first = deepcopy(db.options_desk_trades.update_one.await_args.args[1]["$set"])
++    db.options_desk_trades.find_one.return_value = {**first, "telegram": {"fill_sent": True}}
++    desk._option_snapshot.return_value = {"ok": True, "bid": 1.19, "ask": 1.21, "quote_time": desk._now()}
++    prior = db.options_desk_trades.find_one.return_value
++    if mutation == "foreign_id": prior["entry_order_id"] = "different"
++    if mutation == "foreign_route": prior["ratchet_continuity"]["identity"]["route"][0] = "foreign"
++    if mutation == "qty": desk.positions.return_value = packet("positions", [{**POS, "qty": "1"}])
++    if mutation == "missing_fill": desk.orders.return_value = packet("orders", [{**BUY, "filled_avg_price": None, "limit_price": "1.25"}])
++    if mutation == "foreign_symbol": prior["symbol"] = "BBB261218C00100000"
++    if mutation == "competing_order": desk.orders.return_value = packet("orders", [BUY, {**BUY, "id": "buy-2", "status": "new", "filled_qty": "0"}])
++    if mutation == "full_page": desk.orders.return_value = packet("orders", [BUY], requested_limit=1)
++    if mutation == "stale_quote": desk._option_snapshot.return_value["quote_time"] = "2000-01-01T00:00:00Z"
++    if mutation == "closed_trade": prior["status"] = "closed"
++    if mutation == "changed_basis": db.options_desk_orders.find_one.return_value["fresh_preflight"]["snapshot"]["bid"] = 1.14
++    await desk.sync_fills(limit=1 if mutation == "full_page" else 500)
++    shadow = db.options_desk_trades.update_one.await_args.args[1]["$set"]["ratchet_continuity"]
++    assert shadow.get("carried_prior_peak") is not True
++    assert not shadow.get("candidate") or shadow["candidate"]["peak_premium"] < 2.5
++    assert shadow["execution_authority"] is False
++    desk.close.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_monitor_explicitly_marks_current_lot_continuity_unknown(monkeypatch):
++    db = stub(monkeypatch, packet("positions", [POS]))
++    db.options_desk_trades.find_one.return_value = None
++    result = await desk.monitor_open_positions(enforce_hard_stop=False)
++    assert result["checks"][0]["ratchet_continuity"]["status"] == "UNVERIFIED_NO_CURRENT_ORDER_RECEIPT"
++    assert result["checks"][0]["ratchet_continuity"]["execution_authority"] is False
++    desk.orders.assert_not_awaited()
++    desk.close.assert_not_awaited()
+--- a/frontend/src/components/OptionsDeskPage.jsx
++++ b/frontend/src/components/OptionsDeskPage.jsx
+@@ -359,13 +359,16 @@
+         <Card title="FILL SYNC" accentColor={accent2}>
+           <SimpleTable
+             empty={Array.isArray(trades?.trades) ? "No synced option fills yet." : "Option fills unavailable."}
+-            head={["SYMBOL", "STATUS", "ENTRY", "CURRENT", "P/L"]}
++            head={["SYMBOL", "STATUS", "ENTRY", "CURRENT", "P/L", "RATCHET REVIEW"]}
+             rows={deskRowsOnly(trades?.trades).slice(0, 10).map(t => [
+               t.symbol,
+               t.status,
+               money(t.entry_premium),
+               money(t.current_premium),
+               t.unrealized_pct != null ? `${num(t.unrealized_pct, 2)}%` : t.realized_pct != null ? `${num(t.realized_pct, 2)}%` : "-",
++              t.ratchet_continuity?.status === "SHADOW_RETURNED_SCOPE" && t.ratchet_continuity?.execution_authority === false
++                ? t.ratchet_continuity?.floor_regression === true ? "SHADOW FLOOR REGRESSION · NOT ENFORCED" : "SHADOW ONLY · LOT NOT VERIFIED"
++                : "CONTINUITY UNKNOWN",
+             ])}
+           />
+         </Card>
+@@ -373,9 +376,10 @@
+ 
+       <Card title="OPTIONS RISK MONITOR" accentColor="#f87171">
+         <div style={{color:muted,fontSize:11,marginBottom:8}}>{riskView.label}</div>
++        <div style={{color:"#fbbf24",fontSize:11,marginBottom:8}}>Lot-level ratchet continuity unverified by position-only monitoring. Recorded floor is not proof of an active exit.</div>
+         <SimpleTable
+           empty={riskView.coverage ? "0 recorded checks." : "Risk history unavailable or incomplete."}
+-          head={["SYMBOL", "ENTRY", "CURRENT", "P/L %", "THETA", "FLOOR", "STATUS"]}
++          head={["SYMBOL", "ENTRY", "CURRENT", "P/L %", "THETA", "RECORDED FLOOR", "STATUS"]}
+           rows={riskView.rows.map(c => [
+             c.symbol,
+             money(c.entry_premium),
+--- a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
++++ b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+@@ -341,3 +341,16 @@
+   expect(container.textContent).not.toContain("SYNC: 0 RECORDED FILLS");
+   confirm.mockRestore();
+ });
++
++test("shadow floor regression is visible without certifying a working exit",async()=>{
++  deskData({"trades?sync_live=false":{trades:[{symbol:posSymbol,status:"active",ratchet_continuity:{status:"SHADOW_RETURNED_SCOPE",execution_authority:false,floor_regression:true}}]},positions:posReceipt([posRow]),orders:orderReceipt([]),risk:riskReceipt([checkRow])});
++  await mount();
++  expect(sectionText("FILL SYNC")).toContain("SHADOW FLOOR REGRESSION · NOT ENFORCED");
++  expect(sectionText("OPTIONS RISK MONITOR")).toContain("Lot-level ratchet continuity unverified");
++});
++test("legacy or malformed shadow is not a verified floor",async()=>{
++  deskData({"trades?sync_live=false":{trades:[{symbol:posSymbol,status:"active"},{symbol:posSymbol,status:"active",ratchet_continuity:{status:"SHADOW_RETURNED_SCOPE",floor_regression:true}}]},positions:posReceipt([]),orders:orderReceipt([]),risk:riskReceipt([])});
++  await mount();
++  expect(sectionText("FILL SYNC")).toContain("CONTINUITY UNKNOWN");
++  expect(sectionText("FILL SYNC")).not.toContain("SHADOW FLOOR REGRESSION");
++});
