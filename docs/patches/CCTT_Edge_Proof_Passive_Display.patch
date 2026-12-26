@@ -1,0 +1,483 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -561,7 +561,7 @@
+ @api.get("/edge/overview")
+ async def edge_overview():
+     from services import edge_dashboard
+-    return await edge_dashboard.overview()
++    return await edge_dashboard.display_overview()
+ 
+ 
+ @api.get("/truth_review/overview")
+--- a/backend/services/edge_dashboard.py
++++ b/backend/services/edge_dashboard.py
+@@ -6,8 +6,15 @@
+ """
+ from __future__ import annotations
+ 
+-from collections import defaultdict
++from collections import Counter, defaultdict
++from datetime import date, datetime, timezone
++import math
++import re
++from zoneinfo import ZoneInfo
+ from typing import Any
++
++from .db import get_db
++from .market_dates import add_trading_days
+ 
+ 
+ def _num(value: Any, default: float = 0.0) -> float:
+@@ -173,3 +180,168 @@
+         },
+         "holes": gaps,
+     }
++
++
++# The HTTP dashboard is a display consumer, distinct from the active internal
++# Telegram/operational producer above. Signal marks are not matured outcomes.
++def _label(value):
++    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9 ._&/():-]{1,80}", value) else "UNKNOWN"
++
++
++def _instant(value):
++    try:
++        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return dt if dt.tzinfo is not None and dt <= datetime.now(timezone.utc) else None
++    except (AttributeError, TypeError, ValueError, OverflowError):
++        return None
++
++
++def _finite(value):
++    return type(value) in (int, float) and -1e100 < value < 1e100 and math.isfinite(value)
++
++
++async def _saved_signal_edge():
++    empty = {"basis":"SAVED_30_SESSION_SIGNAL_RETURN","status":"UNAVAILABLE",
++             "sample":None,"wins":None,"losses":None,"flat":None,"win_rate":None,
++             "avg_return_pct":None,"avg_win_pct":None,"avg_loss_pct":None,"expectancy_pct":None,
++             "sample_grade":"UNVERIFIED","alpha_grade":"UNPROVEN","examined":None,"excluded":None,
++             "sample_unit":"TICKER_DATE_SCREENER","limit":500,"unique_tickers":None,"first_date":None,"last_date":None}
++    try:
++        cutoff = add_trading_days(datetime.now(ZoneInfo("America/New_York")).date(),-30)
++        rows = await get_db().signal_performance.find({"date":{"$lt":cutoff.isoformat()}}, {
++            "_id":0,"ticker":1,"date":1,"screener_id":1,"sector":1,"entry_price":1,
++            "return_30d":1,"return_30d_source":1
++        }).sort([("date",-1),("ticker",1),("screener_id",1)]).to_list(500)
++        if not isinstance(rows,list):
++            return empty, {}
++        def identity(row):
++            if not isinstance(row,dict):
++                return None
++            keys = tuple(row.get(k) for k in ("ticker","date","screener_id"))
++            return keys if all(isinstance(k,str) and k.strip() for k in keys) else None
++        identities = Counter(identity(row) for row in rows)
++        valid=[]
++        for row in rows:
++            key=identity(row)
++            if key is None or identities[key]!=1 or any(_label(k)=="UNKNOWN" for k in (key[0],key[2])):
++                continue
++            try:
++                day=date.fromisoformat(key[1])
++            except ValueError:
++                continue
++            ret=row.get("return_30d"); entry=row.get("entry_price")
++            if (day.isoformat()!=key[1] or day >= cutoff or row.get("return_30d_source")!="Public_exact_session_close"
++                    or not _finite(ret) or not -75.01 <= ret <= 300.01 or not _finite(entry) or entry<=0):
++                continue
++            valid.append({"gain_pct":ret,"sector":_label(row.get("sector")),"screener_id":key[2],"ticker":key[0],"date":key[1]})
++        values=[r["gain_pct"] for r in valid]
++        positive=[v for v in values if v>0]; negative=[v for v in values if v<0]
++        n=len(values)
++        return {**empty,"status":"SAVED_SAMPLE","examined":len(rows),"excluded":len(rows)-n,
++                "sample":n,"unique_tickers":len({r["ticker"] for r in valid}),
++                "first_date":min((r["date"] for r in valid),default=None),"last_date":max((r["date"] for r in valid),default=None),"wins":len(positive),"losses":len(negative),"flat":n-len(positive)-len(negative),
++                "win_rate":round(len(positive)/n*100,2) if n else None,
++                "avg_return_pct":_avg(values) if n else None,"expectancy_pct":_avg(values) if n else None,
++                "avg_win_pct":_avg(positive) if positive else None,"avg_loss_pct":_avg(negative) if negative else None,
++                "sample_grade":"RECORDED_SAMPLE" if n else "NO_VERIFIED_OUTCOMES"}, {
++                    "sector":[{**b,"grade":"DESCRIPTIVE_ONLY"} for b in _bucket_stats(valid,"sector")[:12]],
++                    "strategy":[{**b,"grade":"DESCRIPTIVE_ONLY"} for b in _bucket_stats(valid,"screener_id")[:12]]}
++    except Exception:
++        return empty, {}
++
++
++async def display_overview():
++    """Passive, independently timestamped, descriptive evidence only."""
++    from . import case_court, data_truth, options_desk
++
++    edge,buckets=await _saved_signal_edge()
++    truth={"truth_grade":None,"decision":"UNKNOWN","saved_truth_grade":None,"saved_decision":None,
++           "status":"UNAVAILABLE","generated_at":None}
++    try:
++        r=await data_truth.display_overview()
++        rec=r.get("display_receipt") or {}
++        if rec.get("status") in ("SAVED_FRESH","SAVED_STALE","SAVED_DEGRADED") and _instant(rec.get("generated_at")):
++            truth.update(status=rec["status"],generated_at=rec["generated_at"],
++                         saved_truth_grade=rec.get("saved_truth_grade"),saved_decision=rec.get("saved_decision"))
++        else:
++            truth["status"]=_label(rec.get("status"))
++    except Exception:
++        pass
++    options={"total":None,"ready":None,"saved_ready":None,"research_only":None,"by_lane":None,
++             "status":"UNAVAILABLE","generated_at":None}
++    routes=None
++    try:
++        r=await options_desk.display_candidate_snapshot()
++        rec=r.get("snapshot_receipt") or {}
++        status=rec.get("status")
++        options["status"]=_label(status)
++        rows=r.get("candidates")
++        if (rec.get("display_only") is True and status in ("RETAINED_MATCH","RETAINED_STALE")
++                and _instant(r.get("generated_at")) and isinstance(rows,list) and rows
++                and all(isinstance(x,dict) for x in rows)):
++            options.update(total=len(rows),generated_at=r["generated_at"])
++            saved=[x.get("saved_manual_fire_ready") for x in rows]
++            if all(type(v) is bool for v in saved):
++                options["saved_ready"]=sum(saved)
++                if all(x.get("route") in ("OPTION","BOTH","EQUITY","PASS") for x in rows):
++                    options["research_only"]=sum(x["route"] in ("OPTION","BOTH") and not x["saved_manual_fire_ready"] for x in rows)
++            def counts(key):
++                return [{"bucket":label,"count":n,"ready":None}
++                        for label,n in Counter(_label(_field(x,key)) for x in rows).most_common(12)]
++            options["by_lane"]=counts("strategy_lane.lane")[:8]
++            routes=counts("route")[:8]
++    except Exception:
++        pass
++    court={"trials":None,"advisory_alignment":None,"decision_grade":None,"neutralized_exhibits":None,
++           "needs_data":None,"authority":"READ_ONLY_UNTIL_FORWARD_VALIDATED","status":"UNAVAILABLE","generated_at":None}
++    postures=None
++    try:
++        r=await case_court.latest()
++        rows=r.get("trials")
++        sid=r.get("session_id")
++        if not rows:
++            court["status"]="NO_RETAINED_TRIALS"
++        elif (r.get("ok") is True and r.get("source")=="persisted" and not r.get("stale")
++                and isinstance(sid,str) and sid and isinstance(rows,list)
++                and all(isinstance(x,dict) and x.get("session_id")==sid and _instant(x.get("session_generated_at")) for x in rows)
++                and len({x["session_generated_at"] for x in rows})==1
++                and all(isinstance(x.get("ticker"),str) and x["ticker"] for x in rows)
++                and len({x["ticker"] for x in rows})==len(rows)):
++            court.update(status="SAVED_TRIALS",trials=len(rows),generated_at=rows[0]["session_generated_at"])
++            posture=[_label(_field(x,"judge.advisory_posture")) for x in rows]
++            postures=[{"bucket":k,"count":n} for k,n in Counter(posture).most_common()]
++            if "UNKNOWN" not in posture:
++                court["needs_data"]=posture.count("REQUIRES_CLEANER_DATA")
++            for name,key in (("advisory_alignment","judge.advisory_alignment_ok"),("decision_grade","evidence_coverage.decision_grade")):
++                flags=[_field(x,key) for x in rows]
++                court[name]=sum(flags) if all(type(v) is bool for v in flags) else None
++            if all(isinstance(x.get("exhibits"),list) and all(isinstance(e,dict) and isinstance(e.get("status"),str) for e in x["exhibits"]) for x in rows):
++                court["neutralized_exhibits"]=sum(e["status"] in ("NOT_APPLICABLE","MISSING_OPTIONAL","STALE_OPTIONAL") for x in rows for e in x["exhibits"])
++        else:
++            court["status"]="UNVERIFIED_TRIALS"
++    except Exception:
++        pass
++    hygiene={"grade":None,"decision":"UNKNOWN","ticker_rejects":None,"single_letter_tickers":None,
++             "status":"UNAVAILABLE","generated_at":None}
++    try:
++        s=await get_db().scan_results.find_one({},{"_id":0,"finished_at":1,"results.ticker":1,"ticker_hygiene.rejected_count":1},sort=[("finished_at",-1)])
++        if isinstance(s,dict) and _instant(s.get("finished_at")):
++            hygiene.update(status="SAVED_SCAN",generated_at=s["finished_at"])
++            n=_field(s,"ticker_hygiene.rejected_count")
++            if type(n) is int and n>=0:
++                hygiene["ticker_rejects"]=n
++            rows=s.get("results")
++            if isinstance(rows,list) and all(isinstance(x,dict) and isinstance(x.get("ticker"),str) and x["ticker"].strip() for x in rows):
++                hygiene["single_letter_tickers"]=sorted({x["ticker"].strip().upper() for x in rows if re.fullmatch(r"[A-Za-z]",x["ticker"].strip())})
++    except Exception:
++        pass
++    holes=[]
++    if edge["sample"] is None or edge["sample"]<30: holes.append("Insufficient verified saved 30-session signal outcomes for a credible edge read.")
++    if truth["saved_truth_grade"] in ("D","F"): holes.append("Last saved truth grade was weak; current gate unverified.")
++    if options["total"] is None: holes.append("Options candidate coverage is unavailable; not a confirmed empty queue.")
++    if court["trials"] is None: holes.append("Saved Case Court coverage is unavailable.")
++    return {"ok":True,"display_receipt":{"display_only":True,"status":"HISTORICAL_EVIDENCE",
++                "observed_at":datetime.now(timezone.utc).isoformat()},
++            "truth":truth,"edge":edge,"buckets":buckets,"options":options,"case_court":court,
++            "attribution":{"options_strategy_lanes":options["by_lane"],"options_routes":routes,
++                           "case_postures":postures,"data_truth":hygiene},"holes":holes}
+--- /dev/null
++++ b/backend/tests/test_edge_passive_display.py
+@@ -0,0 +1,95 @@
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, MagicMock
++import pytest
++import server
++from services import edge_dashboard as ed, data_truth, options_desk, case_court, pnl_tracker
++
++STAMP = (datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()
++def row(ticker="AAA", ret=5, source="Public_exact_session_close", date="2025-01-02"):
++    return dict(ticker=ticker, date=date, screener_id="CORE", sector="HEALTHCARE",
++                entry_price=10, return_30d=ret, return_30d_source=source)
++
++def setup(monkeypatch, rows=None, options=None, court=None, scan=None):
++    cursor=MagicMock()
++    cursor.sort.return_value=cursor
++    cursor.to_list=AsyncMock(return_value=rows if rows is not None else [row()])
++    db=SimpleNamespace(signal_performance=SimpleNamespace(find=MagicMock(return_value=cursor)),
++        scan_results=SimpleNamespace(find_one=AsyncMock(return_value=scan)),
++        bot_state=SimpleNamespace(update_one=AsyncMock()))
++    monkeypatch.setattr(ed,"get_db",lambda:db,raising=False)
++    calls={}
++    for mod,name in [(data_truth,"overview"),(options_desk,"candidates"),(pnl_tracker,"signals_tracker_summary")]:
++        calls[name]=AsyncMock(return_value=[] if name=="signals_tracker_summary" else {})
++        monkeypatch.setattr(mod,name,calls[name])
++    monkeypatch.setattr(data_truth,"display_overview",AsyncMock(return_value={
++        "decision":"UNKNOWN","display_receipt":{"status":"SAVED_STALE","generated_at":STAMP,"saved_decision":"PASS","saved_truth_grade":"A"}}))
++    monkeypatch.setattr(options_desk,"display_candidate_snapshot",AsyncMock(return_value=options if options is not None else {
++        "snapshot_receipt":{"status":"NO_RETAINED_ROWS","display_only":True},"candidates":[]}))
++    monkeypatch.setattr(case_court,"latest",AsyncMock(return_value=court if court is not None else {"ok":True,"source":"persisted","stale":True,"trials":[]}))
++    return db,calls
++
++@pytest.mark.asyncio
++async def test_http_passive_sources_only(monkeypatch):
++    db,calls=setup(monkeypatch)
++    r=await server.edge_overview()
++    assert r["display_receipt"]["display_only"] is True
++    assert r["truth"]["decision"]=="UNKNOWN"
++    assert r["truth"]["saved_decision"]=="PASS"
++    assert r["edge"]["sample"]==1 and r["edge"]["expectancy_pct"]==5
++    assert r["edge"]["basis"]=="SAVED_30_SESSION_SIGNAL_RETURN"
++    assert r["options"]["ready"] is None
++    assert r["options"]["total"] is None and r["case_court"]["trials"] is None
++    for c in calls.values(): c.assert_not_awaited()
++    db.bot_state.update_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_sample_excludes_legacy_future_nonfinite_and_duplicate_identities(monkeypatch):
++    rows=[row("AAA",5),row("BBB",-5),row("CCC",0),row("DDD",10,source="legacy"),
++          row("EEE",100,date="2099-01-01"),row("FFF",float("nan")),row("GGG",True),
++          row("HHH",10),row("HHH",10),row("III",None)]
++    setup(monkeypatch,rows=rows)
++    r=await server.edge_overview()
++    e=r["edge"]
++    assert (e["sample"],e["wins"],e["losses"],e["flat"])==(3,1,1,1)
++    assert e["expectancy_pct"]==0 and e["win_rate"]==33.33 and e["excluded"]==7
++    assert r["buckets"]["strategy"][0]["bucket"]=="CORE"
++
++@pytest.mark.asyncio
++async def test_empty_is_not_zero_return(monkeypatch):
++    setup(monkeypatch,rows=[])
++    r=await server.edge_overview()
++    assert r["edge"]["sample"]==0
++    assert r["edge"]["expectancy_pct"] is None and r["edge"]["win_rate"] is None
++
++@pytest.mark.asyncio
++async def test_source_failures_do_not_hide_other_valid_sections(monkeypatch):
++    db,calls=setup(monkeypatch)
++    db.signal_performance.find.side_effect=RuntimeError("SECRET_TEST")
++    r=await server.edge_overview()
++    assert r["edge"]["sample"] is None and r["edge"]["expectancy_pct"] is None
++    assert r["truth"]["saved_truth_grade"]=="A"
++    assert "SECRET_TEST" not in str(r)
++
++@pytest.mark.asyncio
++async def test_retained_queue_and_court_are_historical_not_authority(monkeypatch):
++    options={"snapshot_receipt":{"status":"RETAINED_STALE","display_only":True},
++             "generated_at":STAMP,"candidates":[{"strategy_lane":{"lane":"SAMPLE"},"route":"OPTION","saved_manual_fire_ready":True},
++                                              {"strategy_lane":{"lane":"SAMPLE"},"route":"BOTH","saved_manual_fire_ready":False}]}
++    court={"ok":True,"source":"persisted","session_id":"unique","trials":[{"ticker":"AAA","session_id":"unique","session_generated_at":STAMP,
++           "judge":{"advisory_posture":"COURT_OBJECTS","advisory_alignment_ok":False},
++           "evidence_coverage":{"decision_grade":True},"exhibits":[]}]}
++    setup(monkeypatch,options=options,court=court,scan={"finished_at":STAMP,"ticker_hygiene":{"rejected_count":0},"results":[{"ticker":"A"}]})
++    r=await server.edge_overview()
++    assert r["options"]["total"]==2 and r["options"]["ready"] is None and r["options"]["saved_ready"]==1
++    assert r["options"]["by_lane"][0]["ready"] is None
++    assert r["case_court"]["trials"]==1 and r["case_court"]["advisory_alignment"]==0
++    assert r["attribution"]["data_truth"]["ticker_rejects"]==0
++    assert r["attribution"]["data_truth"]["single_letter_tickers"]==["A"]
++
++@pytest.mark.asyncio
++async def test_internal_legacy_producer_not_changed(monkeypatch):
++    _,calls=setup(monkeypatch)
++    r=await ed.overview()
++    assert r["ok"]
++    for c in calls.values(): c.assert_awaited_once()
+--- a/frontend/src/components/PerformancePage.jsx
++++ b/frontend/src/components/PerformancePage.jsx
+@@ -142,7 +142,7 @@
+           { label: "Signals", value: tracker?.tracked ?? "--", detail: "tracked records" },
+           { label: "Benchmark", value: benchmarkCurve?.benchmark || "SPY", color: accent },
+           { label: "Forward Proof", value: proof?.sample_size ?? (Array.isArray(proof?.rows) ? proof.rows.length : "--"), color: accent2 },
+-          { label: "Edge State", value: edge?.headline?.decision || edge?.decision || "REVIEW" },
++          { label: "Edge State", value: edge?.display_receipt?.display_only === true ? "HISTORICAL" : "UNVERIFIED" },
+         ]}
+       />
+ 
+@@ -161,7 +161,7 @@
+       </div>
+ 
+       {/* ACTIVE vs CLOSED — v5.0 split */}
+-      <EdgeProofCard edge={edge} />
++      <EdgeProofCard edge={edge} failed={Boolean(edgeRead.error)} loading={edgeRead.loading} />
+       <ForwardProofCard proof={proof} />
+ 
+       {(() => {
+@@ -489,49 +489,66 @@
+   );
+ }
+ 
+-function EdgeProofCard({ edge }) {
+-  const e = edge?.edge || {};
+-  const truth = edge?.truth || {};
+-  const holes = edge?.holes || [];
+-  const attribution = edge?.attribution || {};
+-  const optionLanes = edge?.options?.by_lane || attribution.options_strategy_lanes || [];
+-  const casePostures = attribution.case_postures || [];
+-  const gradeColor = truth.truth_grade === "A" || truth.truth_grade === "B" ? "#4ade80"
+-    : truth.truth_grade === "C" ? "#fbbf24" : "#f87171";
+-  return (
+-    <Card title="EDGE PROOF COMMAND CENTER" accentColor={gradeColor}>
+-      {!edge ? (
+-        <div style={{ color: muted, fontSize: 12, padding: 10 }}>Loading edge proof...</div>
+-      ) : (
+-        <div style={{ display: "grid", gap: 14 }}>
++function EdgeProofCard({ edge, failed, loading }) {
++  const verified = edge?.display_receipt?.display_only === true
++    && edge.display_receipt.status === "HISTORICAL_EVIDENCE";
++  const e = verified ? edge.edge || {} : {};
++  const truth = verified ? edge.truth || {} : {};
++  const holes = verified && Array.isArray(edge.holes) ? edge.holes.filter(h => typeof h === "string") : [];
++  const attribution = verified ? edge.attribution || {} : {};
++  const options = verified ? edge.options || {} : {};
++  const court = verified ? edge.case_court || {} : {};
++  const optionLanes = options.by_lane;
++  const casePostures = attribution.case_postures;
++  const count = value => Number.isInteger(value) && value >= 0 ? value : "--";
++  const pct = value => Number.isFinite(value) ? `${fmt(value)}%` : "--";
++  const stamp = value => typeof value === "string" && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : "time unavailable";
++  const gate = ["PASS","WATCH","BLOCK"].includes(truth.saved_decision) ? truth.saved_decision : "unknown";
++  const grade = ["A","B","C","D","F"].includes(truth.saved_truth_grade) ? truth.saved_truth_grade : "--";
++  const singleLetters = attribution.data_truth?.single_letter_tickers;
++  const saved = grade !== "--" ? `${grade} / ${gate} · ${stamp(truth.generated_at)}` : "unavailable";
++  const edgeValid = e.basis === "SAVED_30_SESSION_SIGNAL_RETURN" && e.status === "SAVED_SAMPLE";
++  return (
++    <Card title="EDGE PROOF COMMAND CENTER" accentColor={muted}>
++      <div data-testid="edge-receipt" style={{color: muted, fontSize: 11, marginBottom: 10}}>
++        {failed ? "Last read failed; saved values may be outdated. " : ""}
++        {verified ? "Historical evidence only; current execution clearance unverified." : loading ? "Loading edge evidence." : "Edge evidence unverified; no current proof."}
++      </div>
++      {edge && (
++        <div style={{ display: "grid", gap: 14 }} data-testid="edge-evidence">
+           <div className="performance-grid-six" style={{ display: "grid", gridTemplateColumns: "repeat(6, minmax(0, 1fr))", gap: 8 }}>
+-            <MiniEdge label="TRUTH" value={truth.truth_grade || "--"} color={gradeColor} />
+-            <MiniEdge label="GATE" value={truth.decision || "--"} color={truth.decision === "BLOCK" ? "#f87171" : accent} />
+-            <MiniEdge label="SAMPLE" value={e.sample ?? "--"} color={e.sample >= 100 ? "#4ade80" : "#fbbf24"} />
+-            <MiniEdge label="WIN RATE" value={`${Number(e.win_rate || 0).toFixed(1)}%`} color={pctColor((e.win_rate || 0) - 50)} />
+-            <MiniEdge label="EXPECTANCY" value={`${fmt(e.expectancy_pct)}%`} color={pctColor(e.expectancy_pct)} />
+-            <MiniEdge label="ALPHA" value={e.alpha_grade || "UNPROVEN"} color={e.alpha_grade === "POSITIVE" ? "#4ade80" : "#fbbf24"} />
++            <MiniEdge label="SAVED TRUTH" value={grade} color={muted} />
++            <MiniEdge label="CURRENT GATE" value="UNVERIFIED" color={muted} />
++            <MiniEdge label="30-SESSION SAMPLE" value={edgeValid ? count(e.sample) : "--"} color={muted} />
++            <MiniEdge label="WIN RATE" value={edgeValid ? pct(e.win_rate) : "--"} color={muted} />
++            <MiniEdge label="MEAN SIGNAL RETURN" value={edgeValid ? pct(e.expectancy_pct) : "--"} color={muted} />
++            <MiniEdge label="EDGE" value="UNPROVEN" color={muted} />
++          </div>
++          <div style={{ color: muted, fontSize: 11 }}>Saved truth: {saved}. {truth.status || ""}</div>
++          <div style={{ color: muted, fontSize: 11 }}>
++            {edgeValid ? `Saved 30-session stock signal outcomes (latest 500 eligible ticker-date-screener rows): ${count(e.examined)} inspected, ${count(e.excluded)} excluded. ${count(e.unique_tickers)} distinct tickers. ${count(e.wins)}W / ${count(e.losses)}L / ${count(e.flat)} flat.` : "Saved outcome sample unavailable."}
++            {" "}Not broker fills, net returns, or independent strategy validation.
+           </div>
+           <div className="performance-grid-three" style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+             <div style={edgePanel}>
+-              <div style={edgeLabel}>OPTIONS</div>
+-              <div style={edgeText}>{edge.options?.ready || 0} ready / {edge.options?.total || 0} total</div>
+-              <div style={edgeSub}>{edge.options?.research_only || 0} research-only tickets</div>
++              <div style={edgeLabel}>OPTIONS · SAVED QUEUE</div>
++              <div style={edgeText}>{count(options.total)} total · current ready unverified</div>
++              <div style={edgeSub}>{count(options.saved_ready)} previously ready / {count(options.research_only)} saved research-only · {options.status || "UNAVAILABLE"} · {stamp(options.generated_at)}</div>
+             </div>
+             <div style={edgePanel}>
+-              <div style={edgeLabel}>CASE COURT</div>
+-              <div style={edgeText}>{edge.case_court?.decision_grade || 0} certified / {edge.case_court?.trials || 0} trials</div>
+-              <div style={edgeSub}>{edge.case_court?.advisory_alignment || 0} advisory aligned · {edge.case_court?.neutralized_exhibits || 0} neutralized exhibits</div>
++              <div style={edgeLabel}>CASE COURT · SAVED TRIALS</div>
++              <div style={edgeText}>{count(court.decision_grade)} certified / {count(court.trials)} trials</div>
++              <div style={edgeSub}>{count(court.advisory_alignment)} advisory aligned · {count(court.neutralized_exhibits)} neutralized exhibits · {stamp(court.generated_at)}</div>
+             </div>
+             <div style={edgePanel}>
+-              <div style={edgeLabel}>DATA HYGIENE</div>
+-              <div style={edgeText}>{attribution.data_truth?.ticker_rejects || 0} rejects</div>
+-              <div style={edgeSub}>{(attribution.data_truth?.single_letter_tickers || []).join(", ") || "no single-letter warnings"}</div>
++              <div style={edgeLabel}>DATA HYGIENE · SAVED SCAN</div>
++              <div style={edgeText}>{count(attribution.data_truth?.ticker_rejects)} rejects</div>
++              <div style={edgeSub}>{Array.isArray(singleLetters) && singleLetters.every(x => typeof x === "string") ? singleLetters.join(", ") || "no reported single-letter warnings" : "single-letter warnings unavailable"} · {stamp(attribution.data_truth?.generated_at)}</div>
+             </div>
+           </div>
+           <div className="performance-grid-two" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+-            <AttributionList title="OPTIONS PLAYBOOK LANES" rows={optionLanes} />
+-            <AttributionList title="CASE COURT POSTURES" rows={casePostures} />
++            <AttributionList title="SAVED OPTIONS PLAYBOOK LANES" rows={optionLanes} />
++            <AttributionList title="SAVED CASE COURT POSTURES" rows={casePostures} />
+           </div>
+           {holes.length > 0 && (
+             <div style={{ borderTop: hairline, paddingTop: 10 }}>
+@@ -598,15 +615,16 @@
+ }
+ 
+ function AttributionList({ title, rows }) {
++  const available = Array.isArray(rows) && rows.every(r => r && typeof r.bucket === "string");
+   return (
+     <div style={edgePanel}>
+       <div style={edgeLabel}>{title}</div>
+-      {!rows.length ? (
+-        <div style={edgeSub}>No rows yet.</div>
++      {!available || !rows.length ? (
++        <div style={edgeSub}>{available ? "No saved rows." : "Attribution unavailable."}</div>
+       ) : rows.slice(0, 6).map((r, i) => (
+         <div key={`${r.bucket}-${i}`} style={{ display: "grid", gridTemplateColumns: "1fr 52px 52px", gap: 8, borderTop: i ? hairline : "none", padding: "7px 0", fontSize: 11 }}>
+           <span style={{ color: labelLight, overflowWrap: "anywhere" }}>{r.bucket}</span>
+-          <span style={{ color: accent, textAlign: "right", fontWeight: 800 }}>{r.count ?? r.sample ?? 0}</span>
++          <span style={{ color: accent, textAlign: "right", fontWeight: 800 }}>{r.count ?? r.sample ?? "--"}</span>
+           <span style={{ color: muted, textAlign: "right" }}>{r.ready != null ? `${r.ready} ready` : r.avg_return_pct != null ? `${fmt(r.avg_return_pct)}%` : ""}</span>
+         </div>
+       ))}
+--- a/frontend/src/components/PerformanceDisplay.test.jsx
++++ b/frontend/src/components/PerformanceDisplay.test.jsx
+@@ -187,3 +187,44 @@
+  await click('[data-testid="refresh-prices-btn"]');
+  expect(toast.mock.calls.some(([s])=>s==="NO TRACKED PRICES TO REFRESH")).toBe(true);
+ });
++
++const savedEdge = {
++  display_receipt:{display_only:true,status:"HISTORICAL_EVIDENCE"},
++  truth:{saved_truth_grade:"A",saved_decision:"PASS",status:"SAVED_STALE",generated_at:"2026-10-08T14:00:00Z"},
++  edge:{basis:"SAVED_30_SESSION_SIGNAL_RETURN",status:"SAVED_SAMPLE",sample:3,examined:4,excluded:1,wins:1,losses:1,flat:1,win_rate:33.33,expectancy_pct:0},
++  options:{total:2,saved_ready:1,ready:null,research_only:1,status:"RETAINED_STALE",by_lane:null},
++  case_court:{trials:null},
++  attribution:{data_truth:{ticker_rejects:0,single_letter_tickers:[]}},
++};
++test("edge display distinguishes saved PASS and measured zero from current authority",async()=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/edge/overview")?savedEdge:fixture(url)}));
++ await renderPage();
++ const card=container.querySelector('[data-testid="edge-evidence"]');
++ expect(card.textContent).toContain("CURRENT GATEUNVERIFIED");
++ expect(card.textContent).toContain("MEAN SIGNAL RETURN+0.0%");
++ expect(card.textContent).toContain("1W / 1L / 1 flat");
++ expect(card.textContent).toContain("2 total · current ready unverified");
++ expect(card.textContent).toContain("1 previously ready");
++ expect(card.textContent).toContain("0 rejects");
++ expect(card.textContent).toContain("-- certified / -- trials");
++ expect(card.textContent).toContain("Attribution unavailable.");
++});
++test("legacy or missing edge response does not claim zero observations or PASS",async()=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/edge/overview")?{truth:{truth_grade:"A",decision:"PASS"},edge:{win_rate:100}}:fixture(url)}));
++ await renderPage();
++ const card=container.querySelector('[data-testid="edge-evidence"]');
++ expect(card.textContent).toContain("CURRENT GATEUNVERIFIED");
++ expect(card.textContent).toContain("WIN RATE--");
++ expect(card.textContent).toContain("MEAN SIGNAL RETURN--");
++ expect(card.textContent).toContain("-- rejects");
++ expect(card.textContent).not.toContain("100.0%");
++ expect(container.querySelector('[data-testid="edge-receipt"]').textContent).toContain("unverified");
++});
++test("failed edge refresh labels retained evidence without turning saved gate green",async()=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/edge/overview")?savedEdge:fixture(url)}));
++ await renderPage();
++ axios.get.mockImplementation(url=>url.includes("/edge/overview")?Promise.reject(new Error("offline")):Promise.resolve({data:fixture(url)}));
++ await click('[data-testid="performance-display-refresh"]');
++ expect(container.querySelector('[data-testid="edge-receipt"]').textContent).toContain("Last read failed");
++ expect(container.querySelector('[data-testid="edge-evidence"]').textContent).toContain("CURRENT GATEUNVERIFIED");
++});
