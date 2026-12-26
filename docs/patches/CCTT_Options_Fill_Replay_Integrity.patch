@@ -1,0 +1,548 @@
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -2351,6 +2351,104 @@
+             "execution_authority": False, "reason": "aggregate_position_not_broker_lot_proof"}
+ 
+ 
++def _retained_lot_cas(row: dict, entry_order_id: str) -> dict:
++    # Recheck after PostgreSQL row lock; avoid overwriting a concurrent exit.
++    query = {"entry_order_id": entry_order_id}
++    for key in ("_id", "symbol", "status", "qty", "entry_order", "partial_exits",
++                "last_partial_exit", "exit_order_id", "exit_allocated_qty", "last_synced_at", "tier1_taken"):
++        query[key] = row[key] if key in row else {"$exists": False}
++    return query
++
++
++def _historical_buy_replay(row: dict | None, order: dict) -> str | None:
++    if not row:
++        return None
++    if row.get("symbol") not in (None, order["symbol"].upper()) or row.get("entry_order_id") not in (None, order["id"]):
++        return "entry_lot_identity_conflict"
++    if (row.get("status") not in {"active", "flat_no_position"} or row.get("partial_exits")
++            or row.get("last_partial_exit") or row.get("exit_order_id") or row.get("tier1_taken")):
++        saved = row.get("entry_order")
++        if (isinstance(saved, dict) and saved.get("id") == order["id"]
++                and saved.get("symbol") == order["symbol"] and saved.get("side") == "buy"
++                and _order_fill_qty(saved) == _order_fill_qty(order)
++                and _order_fill_price(saved) == _order_fill_price(order)):
++            return "REPLAY"
++        return "historical_entry_receipt_unverified"
++    saved = row.get("entry_order")
++    if isinstance(saved, dict):
++        prior_qty, prior_price = _order_fill_qty(saved), _order_fill_price(saved)
++        now_qty, now_price = _order_fill_qty(order), _order_fill_price(order)
++        if (saved.get("id") != order["id"] or saved.get("symbol") != order["symbol"]
++                or saved.get("side") != "buy" or prior_qty is None or prior_price is None
++                or now_qty < prior_qty or (now_qty == prior_qty and now_price != prior_price)
++                or (saved.get("status") == "filled" and now_qty != prior_qty)):
++            return "entry_cumulative_receipt_changed_or_unverified"
++    return None
++
++
++async def _prior_sell_receipt(db, order: dict, quantity: int, price: float) -> str | None:
++    # $elemMatch is supported by PostgreSQL's document matcher; dotted
++    # array paths are not. Include closed and partial lots, not active only.
++    order_id = order["id"]
++    rows = await db.options_desk_trades.find({"$or": [
++        {"exit_order_id": order_id}, {"partial_exits": {"$elemMatch": {"exit_order_id": order_id}}},
++        {"last_partial_exit.exit_order_id": order_id},
++    ]}).to_list(101)
++    if not rows:
++        return None
++    if len(rows) != 1:
++        return "sell_allocation_multiple_or_saturated"
++    row = rows[0]
++    if row.get("symbol") != order["symbol"].upper() or not row.get("entry_order_id"):
++        return "sell_allocation_identity_conflict"
++    partials = row.get("partial_exits") or []
++    if not isinstance(partials, list) or any(not isinstance(x, dict) for x in partials):
++        return "sell_allocation_history_malformed"
++    matched = [x for x in partials if x.get("exit_order_id") == order_id]
++    if row.get("exit_order_id") == order_id:
++        receipt = row.get("exit_order")
++        if (matched or not isinstance(receipt, dict) or receipt.get("id") != order_id
++                or receipt.get("symbol") != order["symbol"] or receipt.get("side") != "sell"
++                or _order_fill_qty(receipt) != quantity or _order_fill_price(receipt) != price):
++            return "sell_cumulative_receipt_changed_or_unverified"
++        allocated = _contract_quantity(row.get("exit_allocated_qty"))
++        if allocated is None:
++            # Legacy final rows retained the pre-close quantity. Only recognize
++            # an exact single-allocation receipt, never reconstruct a split.
++            allocated = _contract_quantity(row.get("qty"))
++        if row.get("status") == "closed" and allocated == quantity and _order_fill_price({"filled_avg_price": row.get("exit_premium")}) == price:
++            return "REPLAY"
++        return "sell_allocation_quantity_or_price_conflict"
++    if len(matched) == 1:
++        allocation = matched[0]
++        if (_contract_quantity(allocation.get("qty")) == quantity
++                and _order_fill_price({"filled_avg_price": allocation.get("exit_premium")}) == price):
++            return "REPLAY"
++    # A cumulative quantity/average changing is not an independent fill.
++    # Delta allocation requires durable lineage across execution receipts.
++    return "sell_cumulative_receipt_changed_or_unverified"
++
++
++def _new_sell_lot_issue(row: dict, order: dict, quantity: int) -> str | None:
++    qty = _contract_quantity(row.get("qty"))
++    entry = row.get("entry_order")
++    if (not isinstance(entry, dict) or not row.get("entry_order_id")
++            or entry.get("id") != row.get("entry_order_id") or entry.get("side") != "buy"
++            or entry.get("symbol") != order["symbol"] or row.get("symbol") != order["symbol"].upper()
++            or qty is None or qty < quantity or not qty
++            or _order_fill_qty(entry) != qty or _order_fill_price(entry) is None
++            or _order_fill_price(entry) != _order_fill_price({"filled_avg_price": row.get("fill_price")})):
++        return "sell_lot_entry_quantity_or_price_unverified"
++    if row.get("partial_exits") or row.get("last_partial_exit") or row.get("exit_order_id"):
++        return "sell_lot_prior_allocation_unverified"
++    entry_at = _parse_dt(entry.get("filled_at"))
++    sell_at = _parse_dt(order.get("filled_at") or order.get("submitted_at"))
++    if (not entry_at or not entry_at.tzinfo or not sell_at or not sell_at.tzinfo
++            or not entry_at <= sell_at <= datetime.now(timezone.utc)):
++        return "sell_lot_time_order_unverified"
++    return None
++
++
+ async def sync_fills(limit: int = 500) -> dict[str, Any]:
+     """Convert Alpaca option fills into durable Options Desk trade records."""
+     db = get_db()
+@@ -2363,7 +2461,8 @@
+         result = {"ok": False, "reason": "options_fill_reconciliation_deferred", **basis,
+                   "upserted": 0, "closed": 0, "ignored": 0, "active_symbols": None,
+                   "fill_notifications": 0, "fill_message_sent": False,
+-                  "fill_receipt_status": "UNVERIFIED", "unverified_fill_count": None, "deferred_fill_count": None}
++                  "fill_receipt_status": "UNVERIFIED", "unverified_fill_count": None, "deferred_fill_count": None,
++                  "replayed_sell_count": None, "replayed_buy_count": None}
+         await db.options_desk_fill_sync.insert_one(stamped({**result, "synced_at": _now(), "position_symbols": None}))
+         return result
+     position_by_symbol = {
+@@ -2398,7 +2497,11 @@
+             fill_issues.append({"order_id": order["id"], "symbol": symbol, "reason": result})
+         inspected.append((order, symbol, parsed, result, filled_qty, fill_price))
+     deferred_fill_count = 0
+-    for order, symbol, parsed, receipt_status, filled_qty, fill_price in inspected:
++    replayed_sell_count = 0
++    replayed_buy_count = 0
++    # Materialize entries before evaluating exits, regardless of provider list order.
++    for order, symbol, parsed, receipt_status, filled_qty, fill_price in sorted(
++            inspected, key=lambda x: str(x[0].get("side") or "").lower() != "buy"):
+         if receipt_status != "ACTUAL_FILL":
+             ignored += 1
+             continue
+@@ -2409,7 +2512,28 @@
+         side = str(order.get("side") or "").lower()
+         if side == "buy":
+             local_order = await db.options_desk_orders.find_one({"order.id": order.get("id")}, {"_id": 0})
+-            existing = await db.options_desk_trades.find_one({"entry_order_id": order.get("id")}, {"_id": 0})
++            existing = await db.options_desk_trades.find_one({"entry_order_id": order.get("id")})
++            replay = _historical_buy_replay(existing, order)
++            if not replay and existing and existing.get("status") == "flat_no_position" and symbol in position_symbols:
++                replay = "historical_flat_lot_ownership_unverified"
++            if replay:
++                if replay == "REPLAY":
++                    replayed_buy_count += 1
++                else:
++                    fill_issues.append({"order_id": order["id"], "symbol": symbol, "reason": replay})
++                    blocked_symbols.add(symbol)
++                continue
++            if not existing and symbol in position_symbols:
++                symbol_buys = [q for o, sym, _, st, q, _ in inspected if sym == symbol and st == "ACTUAL_FILL" and str(o.get("side")).lower() == "buy"]
++                symbol_sells = [q for o, sym, _, st, q, _ in inspected if sym == symbol and st == "ACTUAL_FILL" and str(o.get("side")).lower() == "sell"]
++                observed_qty = _contract_quantity(position_by_symbol[symbol]["qty"])
++                if (len(live_orders["orders"]) >= limit
++                        or not ((not symbol_sells and sum(symbol_buys) == observed_qty)
++                                or (len(symbol_buys) == len(symbol_sells) == 1
++                                    and symbol_buys[0] - symbol_sells[0] == observed_qty))):
++                    fill_issues.append({"order_id": order["id"], "symbol": symbol, "reason": "new_entry_lot_ownership_unverified"})
++                    blocked_symbols.add(symbol)
++                    continue
+             fill_snap = (((local_order or {}).get("fresh_preflight") or {}).get("snapshot") or {})
+             frozen_entry_basis = bool(fill_snap.get("ok"))
+             if not fill_snap.get("ok"):
+@@ -2494,11 +2618,22 @@
+                 "price_context": price_context,
+                 "last_synced_at": _now(),
+             }
+-            await db.options_desk_trades.update_one(
+-                {"entry_order_id": order.get("id")},
+-                {"$set": trade, "$setOnInsert": stamped({})},
+-                upsert=True,
+-            )
++            if existing:
++                write = await db.options_desk_trades.update_one(
++                    _retained_lot_cas(existing, order["id"]), {"$set": trade}, upsert=False)
++                if getattr(write, "matched_count", None) == 0:
++                    fill_issues.append({"order_id": order["id"], "symbol": symbol, "reason": "entry_lot_changed_during_sync"})
++                    blocked_symbols.add(symbol)
++                    continue
++            else:
++                # New rows get an immutable per-order key. Legacy rows keep
++                # their historical PostgreSQL key: no implicit migration.
++                trade["_id"] = trade["trade_id"]
++                write = await db.options_desk_trades.insert_one(stamped(trade))
++                if getattr(write, "duplicate", False) is True:
++                    fill_issues.append({"order_id": order["id"], "symbol": symbol, "reason": "entry_lot_concurrent_insert"})
++                    blocked_symbols.add(symbol)
++                    continue
+             try:
+                 from . import lottery
+                 candidate = (local_order or {}).get("candidate") or {}
+@@ -2524,17 +2659,43 @@
+                 fill_order_ids.append(str(order.get("id")))
+             upserted += 1
+         elif side == "sell":
++            replay = await _prior_sell_receipt(db, order, filled_qty, fill_price)
++            if replay:
++                if replay == "REPLAY":
++                    replayed_sell_count += 1
++                else:
++                    fill_issues.append({"order_id": order["id"], "symbol": symbol, "reason": replay})
++                    blocked_symbols.add(symbol)
++                continue
+             open_trades = await db.options_desk_trades.find(
+                 {"symbol": symbol, "status": {"$in": sorted(OPTION_ACTIVE_STATUSES | {"flat_no_position"})}},
+-                {"_id": 1, "trade_id": 1, "entry_premium": 1, "fill_price": 1, "mid_at_fill": 1, "qty": 1, "entry_filled_at": 1, "candidate": 1, "close_reason": 1, "strategy_lane": 1, "spread_cost_paid": 1, "dte_at_entry": 1, "ticker": 1, "symbol": 1},
+-            ).to_list(20)
++            ).to_list(21)
++            issue = "sell_lot_missing_or_ambiguous" if len(open_trades) != 1 else _new_sell_lot_issue(open_trades[0], order, filled_qty)
++            if not issue:
++                lot = open_trades[0]
++                entry_receipts = [o for o, _, _, st, _, _ in inspected
++                                  if st == "ACTUAL_FILL" and o["id"] == lot["entry_order_id"]]
++                pos_rows = [p for p in live_positions["positions"] if p["symbol"].upper() == symbol]
++                remaining_expected = _contract_quantity(lot["qty"]) - filled_qty
++                remaining_observed = _contract_quantity(pos_rows[0]["qty"]) if len(pos_rows) == 1 else 0 if not pos_rows else None
++                if (len(live_orders["orders"]) >= limit or len(entry_receipts) != 1
++                        or entry_receipts[0].get("side") != "buy"
++                        or entry_receipts[0].get("symbol") != order["symbol"]
++                        or _order_fill_qty(entry_receipts[0]) != _order_fill_qty(lot["entry_order"])
++                        or _order_fill_price(entry_receipts[0]) != _order_fill_price(lot["entry_order"])
++                        or remaining_observed != remaining_expected):
++                    issue = "sell_lot_returned_scope_or_remaining_quantity_unverified"
++            if issue:
++                fill_issues.append({"order_id": order["id"], "symbol": symbol, "reason": issue})
++                blocked_symbols.add(symbol)
++                continue
+             remaining_fill_qty = filled_qty
+             for trade in open_trades:
+                 if remaining_fill_qty <= 0:
+                     break
+                 entry_mid = _safe_float(trade.get("mid_at_fill") or trade.get("entry_premium"))
+-                entry_fill = _safe_float(trade.get("fill_price") or trade.get("entry_premium"))
+-                trade_qty = _safe_int(trade.get("qty")) or filled_qty
++                entry_fill = _order_fill_price({"filled_avg_price": trade.get("fill_price")})
++                trade_qty = _contract_quantity(trade.get("qty"))
+                 qty_for_pnl = min(remaining_fill_qty, trade_qty)
+                 remaining_fill_qty -= qty_for_pnl
+                 snap = await _option_snapshot(symbol)
+@@ -2556,8 +2717,8 @@
+                     "synced_at": _now(),
+                 }
+                 if remaining_qty > 0:
+-                    await db.options_desk_trades.update_one(
+-                        {"_id": trade["_id"]},
++                    write = await db.options_desk_trades.update_one(
++                        _retained_lot_cas(trade, trade["entry_order_id"]),
+                         {"$set": {
+                             "qty": remaining_qty,
+                             "tier1_taken": True,
+@@ -2565,11 +2726,16 @@
+                             "last_synced_at": _now(),
+                         }, "$push": {"partial_exits": partial}},
+                     )
++                    if getattr(write, "matched_count", None) == 0:
++                        fill_issues.append({"order_id": order["id"], "symbol": symbol, "reason": "sell_lot_changed_during_sync"})
++                        blocked_symbols.add(symbol)
++                        continue
+                 else:
+                     closed_doc = {
+                         **trade,
+                         "status": "closed",
+                         "exit_order_id": order.get("id"),
++                        "exit_allocated_qty": qty_for_pnl,
+                         "exit_premium": fill_price,
+                         "exit_mid": round(exit_mid, 2),
+                         "exit_filled_at": order.get("filled_at") or order.get("updated_at"),
+@@ -2580,10 +2746,14 @@
+                         "realized_pct_mid_basis": realized_pct_mid,
+                         "close_reason": trade.get("close_reason") or "sell_fill",
+                     }
+-                    await db.options_desk_trades.update_one(
+-                        {"_id": trade["_id"]},
++                    write = await db.options_desk_trades.update_one(
++                        _retained_lot_cas(trade, trade["entry_order_id"]),
+                         {"$set": {k: v for k, v in closed_doc.items() if k != "_id"}},
+                     )
++                    if getattr(write, "matched_count", None) == 0:
++                        fill_issues.append({"order_id": order["id"], "symbol": symbol, "reason": "sell_lot_changed_during_sync"})
++                        blocked_symbols.add(symbol)
++                        continue
+                     try:
+                         from . import lottery
+                         candidate = trade.get("candidate") or {}
+@@ -2620,6 +2790,7 @@
+                "fill_receipt_status": "UNVERIFIED" if fill_issues else "VERIFIED_RETURNED_SCOPE",
+                "unverified_fill_count": len(fill_issues), "deferred_fill_count": deferred_fill_count,
+                "fill_receipt_issues": fill_issues,
++               "replayed_sell_count": replayed_sell_count, "replayed_buy_count": replayed_buy_count,
+                "upserted": upserted, "closed": closed, "ignored": ignored,
+                "fill_notifications": len(fill_notifications), "fill_message_sent": fill_message_sent,
+                "active_symbols": sorted(position_symbols)}
+@@ -2638,7 +2809,7 @@
+     rows = await db.options_desk_trades.find({}, {"_id": 0}).sort("last_synced_at", -1).to_list(limit)
+     latest = await db.options_desk_fill_sync.find_one({}, {"_id": 0, "ok": 1,
+         "fill_receipt_status": 1, "unverified_fill_count": 1, "deferred_fill_count": 1,
+-        "synced_at": 1}, sort=[("synced_at", -1)]) or {}
++        "replayed_sell_count": 1, "replayed_buy_count": 1, "synced_at": 1}, sort=[("synced_at", -1)]) or {}
+     observed = _parse_dt(latest.get("synced_at"))
+     counts = [latest.get("unverified_fill_count"), latest.get("deferred_fill_count")]
+     # Historical receipt only. Never infer verified current execution or a
+@@ -2650,7 +2821,9 @@
+     evidence = {"status": "VERIFIED_RETURNED_SCOPE" if verified else "UNVERIFIED",
+                 "observed_at": latest.get("synced_at") if observed_valid else None,
+                 "unverified_fill_count": counts[0] if observed_valid and known_counts else None,
+-                "deferred_fill_count": counts[1] if observed_valid and known_counts else None}
++                "deferred_fill_count": counts[1] if observed_valid and known_counts else None,
++                "replayed_sell_count": latest.get("replayed_sell_count") if observed_valid and type(latest.get("replayed_sell_count")) is int and latest["replayed_sell_count"] >= 0 else None,
++                "replayed_buy_count": latest.get("replayed_buy_count") if observed_valid and type(latest.get("replayed_buy_count")) is int and latest["replayed_buy_count"] >= 0 else None}
+     return {
+         "ok": True,
+         "generated_at": _now(),
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -676,3 +676,7 @@
+         original = copy.deepcopy(existing)
++        if self.name == "options_desk_trades" and not inserted:
++            # Both reviewed base variants have a transaction-scoped trade lock.
++            persist_locked = getattr(self, "_persist_existing_locked", None) or self._persist_trade_locked
++            return await persist_locked(existing, update, query=query)
+         self._apply_update(existing, update, inserted=inserted)
+         if existing == original:
+--- /dev/null
++++ b/backend/tests/test_options_fill_replay_integrity.py
+@@ -0,0 +1,176 @@
++"""Stateful mock of the PostgreSQL document interface; never contact broker."""
++from copy import deepcopy
++from datetime import datetime, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import options_desk as desk, postgres_store as ps
++from test_options_sync_coverage import BUY, POS, SYMBOL, packet, stub
++
++class Collection:
++    def __init__(self, rows=()):
++        self.rows={ps.doc_key("options_desk_trades",r):deepcopy(r) for r in rows}
++    def find(self,q,projection=None):
++        return SimpleNamespace(to_list=AsyncMock(side_effect=lambda n:[ps._project(deepcopy(r),projection) for r in self.rows.values() if ps._matches(r,q)][:n]))
++    async def find_one(self,q,projection=None,**kw):
++        rr=await self.find(q,projection).to_list(1)
++        return rr[0] if rr else None
++    async def insert_one(self,row):
++        key=ps.doc_key("options_desk_trades",row)
++        if key in self.rows:return SimpleNamespace(inserted_id=None,duplicate=True)
++        self.rows[key]=deepcopy(row)
++        return SimpleNamespace(inserted_id=key,duplicate=False)
++    async def update_one(self,q,u,upsert=False):
++        rr=await self.find_one(q)
++        if rr is None and not upsert:return SimpleNamespace(matched_count=0)
++        inserted=rr is None
++        rr=rr or {k:v for k,v in q.items() if not k.startswith("$") and not isinstance(v,dict)}
++        ps.PostgresCollection._apply_update(rr,u,inserted=inserted)
++        self.rows[ps.doc_key("options_desk_trades",rr)]=rr
++        return SimpleNamespace(matched_count=0 if inserted else 1)
++    async def update_many(self,*a,**kw):return SimpleNamespace(matched_count=0)
++    def lot(self,id):return next(r for r in self.rows.values() if r["entry_order_id"]==id)
++
++BUY1={**BUY,"qty":"2","filled_at":"2026-10-08T14:00:00Z"}
++SELL={**BUY,"side":"sell","id":"sell-1","qty":"2","filled_qty":"2","filled_avg_price":"2.00","filled_at":"2026-10-08T15:00:00Z"}
++PART={**SELL,"status":"partially_filled","filled_qty":"1","filled_avg_price":"1.75"}
++def lot(order=BUY1, **kw):
++    return {"_id":"lot-"+order["id"],"entry_order_id":order["id"],"entry_order":order,"trade_id":"opt-trade-"+order["id"],"symbol":order["symbol"],"qty":2,"fill_price":1.25,"entry_premium":1.25,"mid_at_fill":1.25,"entry_filled_at":order["filled_at"],"status":"active","telegram":{"fill_sent":True},**kw}
++def setup(monkeypatch,rows,orders,positions):
++    db=stub(monkeypatch,packet("positions",positions),packet("orders",orders))
++    db.options_desk_trades=Collection(rows)
++    from services import expectancy_ledger
++    monkeypatch.setattr(expectancy_ledger,"record_closed_trade",AsyncMock())
++    return db,expectancy_ledger
++
++@pytest.mark.asyncio
++async def test_same_complete_sell_and_buy_replayed_without_resurrection_or_double_learning(monkeypatch):
++    db,ledger=setup(monkeypatch,[lot()], [BUY1,SELL],[])
++    first=await desk.sync_fills()
++    assert first["closed"]==1
++    saved=deepcopy(db.options_desk_trades.lot("buy-1"))
++    second=await desk.sync_fills()
++    assert second["closed"]==0 and second["replayed_sell_count"]==1
++    assert db.options_desk_trades.lot("buy-1")==saved
++    assert ledger.record_closed_trade.await_count==1
++
++@pytest.mark.asyncio
++async def test_partial_unchanged_replay_does_not_reset_remaining_or_repeat_allocation(monkeypatch):
++    db,_=setup(monkeypatch,[lot()], [BUY1,PART],[{**POS,"qty":"1"}])
++    await desk.sync_fills()
++    assert db.options_desk_trades.lot("buy-1")["qty"]==1
++    saved=deepcopy(db.options_desk_trades.lot("buy-1"))
++    result=await desk.sync_fills()
++    assert result["replayed_sell_count"]==1
++    assert db.options_desk_trades.lot("buy-1")==saved
++    # Growing cumulative receipt cannot be assigned as another full sell.
++    desk.orders.return_value=packet("orders",[SELL,BUY1])
++    result=await desk.sync_fills()
++    assert not result["ok"] and result["closed"]==0
++    assert db.options_desk_trades.lot("buy-1")==saved
++
++@pytest.mark.asyncio
++async def test_closed_historical_order_cannot_reopen_or_consume_new_lot(monkeypatch):
++    newer={**BUY1,"id":"buy-2","filled_at":"2026-10-09T14:00:00Z"}
++    old=lot(status="closed",exit_order_id="sell-1",exit_order=SELL,exit_premium=2.0,exit_allocated_qty=2,realized_pnl=150)
++    db,ledger=setup(monkeypatch,[old,lot(newer)],[newer,SELL,BUY1],[POS])
++    saved=deepcopy(db.options_desk_trades.lot("buy-1"))
++    result=await desk.sync_fills()
++    assert result["closed"]==0 and result["replayed_sell_count"]==1
++    assert db.options_desk_trades.lot("buy-1")==saved
++    assert db.options_desk_trades.lot("buy-2")["status"]=="active"
++    ledger.record_closed_trade.assert_not_awaited()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("variant",["missing_qty","bad_entry_price","older_sell","mixed_lots","oversized","missing_identity"])
++async def test_new_sell_ambiguous_lot_does_not_create_fabricated_close(monkeypatch,variant):
++    row=lot()
++    sell=SELL.copy()
++    rows=[row]
++    if variant=="missing_qty":row.pop("qty")
++    if variant=="bad_entry_price":row["fill_price"]=None
++    if variant=="older_sell":sell["filled_at"]="2026-10-08T13:00:00Z"
++    if variant=="mixed_lots":rows.append(lot({**BUY1,"id":"buy-2"}))
++    if variant=="oversized":sell.update(qty="3",filled_qty="3")
++    if variant=="missing_identity":row.pop("entry_order")
++    db,ledger=setup(monkeypatch,rows,[sell],[])
++    before=deepcopy(db.options_desk_trades.rows)
++    result=await desk.sync_fills()
++    assert not result["ok"] and result["closed"]==0
++    assert db.options_desk_trades.rows==before
++    ledger.record_closed_trade.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_reverse_history_new_buys_same_contract_do_not_overwrite_each_other(monkeypatch):
++    newer={**BUY1,"id":"buy-2","filled_at":"2026-10-09T14:00:00Z"}
++    db,_=setup(monkeypatch,[],[newer,BUY1],[{**POS,"qty":"4"}])
++    result=await desk.sync_fills()
++    # No symbol-only PostgreSQL key collision; unresolved ownership must be explicit.
++    assert len(db.options_desk_trades.rows)==2
++    assert all(r["_id"]=="opt-trade-"+r["entry_order_id"] for r in db.options_desk_trades.rows.values())
++    assert not result["ok"] or all(r["qty"]==2 for r in db.options_desk_trades.rows.values())
++
++@pytest.mark.asyncio
++async def test_real_postgres_interface_rechecks_option_lot_cas_under_mock_lock(monkeypatch):
++    import asyncio,json
++    original=lot()
++    class Pool:
++        def __init__(self,row):
++            self.row=deepcopy(row)
++            self.lock=asyncio.Lock()
++        def acquire(self): return self
++        async def __aenter__(self): return self
++        async def __aexit__(self,*args): pass
++        def transaction(self): return self.lock
++        async def fetchrow(self,sql,*args):
++            assert "for update" in sql.lower() and self.lock.locked()
++            assert args==("options_desk_trades", original["_id"])
++            return {"payload":deepcopy(self.row)}
++        async def execute(self,sql,*args):
++            assert self.lock.locked()
++            if "update cc_collection_snapshots" in sql:
++                self.row=json.loads(args[2])
++                return "UPDATE 1"
++            assert "insert into cc_events" in sql
++            return "INSERT 0 1"
++    pool=Pool(original)
++    monkeypatch.setattr(ps,"_pool",pool)
++    monkeypatch.setattr(ps,"init_schema",AsyncMock(return_value=True))
++    c=ps.PostgresCollection("options_desk_trades")
++    monkeypatch.setattr(c,"find_one",AsyncMock(return_value=original))
++    query=desk._retained_lot_cas(original,"buy-1")
++    update={"$set":{"qty":1,"last_partial_exit":{"exit_order_id":"sell-1","qty":1}}}
++    results=await asyncio.gather(c.update_one(query,update),c.update_one(query,update))
++    assert sorted(r.matched_count for r in results)==[0,1]
++    assert pool.row["qty"]==1
++
++@pytest.mark.asyncio
++async def test_legacy_flat_lot_does_not_reopen_based_on_same_contract_symbol(monkeypatch):
++    db,_=setup(monkeypatch,[lot(status="flat_no_position")],[BUY1],[POS])
++    before=deepcopy(db.options_desk_trades.rows)
++    result=await desk.sync_fills()
++    assert not result["ok"] and db.options_desk_trades.rows==before
++
++@pytest.mark.asyncio
++async def test_sell_requires_residual_quantity_matching_current_returned_scope(monkeypatch):
++    db,ledger=setup(monkeypatch,[lot()],[BUY1,SELL],[POS])
++    result=await desk.sync_fills()
++    assert not result["ok"] and result["closed"]==0
++    assert db.options_desk_trades.lot("buy-1")["status"]=="active"
++    ledger.record_closed_trade.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_active_lot_does_not_accept_stale_smaller_cumulative_buy(monkeypatch):
++    db,_=setup(monkeypatch,[lot()],[{**BUY1,"status":"partially_filled","filled_qty":"1"}],[POS])
++    before=deepcopy(db.options_desk_trades.rows)
++    result=await desk.sync_fills()
++    assert not result["ok"] and db.options_desk_trades.rows==before
++
++
++@pytest.mark.asyncio
++async def test_unretained_historical_buys_cannot_create_phantom_active_lots(monkeypatch):
++    newer={**BUY1,"id":"buy-2","filled_at":"2026-10-09T14:00:00Z"}
++    db,_=setup(monkeypatch,[],[newer,BUY1],[POS])
++    result=await desk.sync_fills()
++    assert not result["ok"] and result["upserted"]==0
++    assert not db.options_desk_trades.rows
+--- a/backend/tests/test_options_actual_fill_receipts.py
++++ b/backend/tests/test_options_actual_fill_receipts.py
+@@ -46,7 +46,7 @@
+     result=await desk.sync_fills()
+     assert not result["ok"] and result["upserted"]==1
+     assert result["deferred_fill_count"]==1 and result["unverified_fill_count"]==1
+-    assert db.options_desk_trades.update_one.await_args.args[0]=={"entry_order_id":"buy-b"}
++    assert db.options_desk_trades.update_one.await_args.args[0]["entry_order_id"]=="buy-b"
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("order,expected", [
+--- a/backend/tests/test_options_ratchet_continuity.py
++++ b/backend/tests/test_options_ratchet_continuity.py
+@@ -52,8 +52,11 @@
+     if mutation == "closed_trade": prior["status"] = "closed"
+     if mutation == "changed_basis": db.options_desk_orders.find_one.return_value["fresh_preflight"]["snapshot"]["bid"] = 1.14
+     result = await desk.sync_fills(limit=1 if mutation == "full_page" else 500)
+-    if mutation == "missing_fill":
+-        assert not result["ok"] and result["unverified_fill_count"] == 1
++    if mutation in {"missing_fill", "foreign_id", "foreign_symbol", "closed_trade"}:
++        if mutation == "closed_trade":
++            assert result["ok"] and result["replayed_buy_count"] == 1
++        else:
++            assert not result["ok"] and result["unverified_fill_count"] == 1
+         assert db.options_desk_trades.update_one.await_count == 1
+         desk.close.assert_not_awaited()
+         return
+--- a/frontend/src/components/OptionsDeskPage.jsx
++++ b/frontend/src/components/OptionsDeskPage.jsx
+@@ -365,6 +365,8 @@
+               ? " · "+trades.fill_sync_evidence.unverified_fill_count+" UNVERIFIED RECEIPTS" : ""}
+             {Number.isInteger(trades?.fill_sync_evidence?.deferred_fill_count) && trades.fill_sync_evidence.deferred_fill_count > 0
+               ? " · "+trades.fill_sync_evidence.deferred_fill_count+" DEFERRED ASSOCIATED FILLS" : ""}
++            {Number.isInteger(trades?.fill_sync_evidence?.replayed_sell_count) && trades.fill_sync_evidence.replayed_sell_count > 0
++              ? " · "+trades.fill_sync_evidence.replayed_sell_count+" ALREADY ACCOUNTED SELL RECEIPTS SKIPPED" : ""}
+           </div>
+           <SimpleTable
+             empty={Array.isArray(trades?.trades) ? "No synced option fills yet." : "Option fills unavailable."}
+--- a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
++++ b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+@@ -370,3 +370,9 @@
+   await advance(60000);
+   expect(sectionText("FILL SYNC")).toContain("LAST FILL RECEIPT COVERAGE UNKNOWN");
+ });
++
++test("historical sell receipt replays are shown as skipped, not new closes",async()=>{
++  deskData({"trades?sync_live=false":{trades:[],fill_sync_evidence:{status:"VERIFIED_RETURNED_SCOPE",unverified_fill_count:0,deferred_fill_count:0,replayed_sell_count:3}}});
++  await mount();
++  expect(sectionText("FILL SYNC")).toContain("3 ALREADY ACCOUNTED SELL RECEIPTS SKIPPED");
++});
