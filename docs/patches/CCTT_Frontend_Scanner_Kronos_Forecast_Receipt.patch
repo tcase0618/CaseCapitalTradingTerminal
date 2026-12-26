@@ -1,0 +1,614 @@
+--- /dev/null
++++ b/frontend/src/components/KronosBattleReceipt.js
+@@ -0,0 +1,59 @@
++// The battle-card API returns an equity, daily, completed-bar research forecast.
++// Never derive a new horizon or anchor the forecast to a separate scanner quote.
++import { reportedNumber, reportedPrice } from "./ScannerEntryEvidence";
++
++const record = v => v != null && typeof v === "object" && !Array.isArray(v);
++const sym = v => typeof v === "string" ? v.trim().toUpperCase() : "";
++const text = v => typeof v === "string" && v.trim() ? v.trim() : null;
++const stamp = v => typeof v === "string" && /T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(v) && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null;
++const sameStamp = (a,b) => stamp(a)!=null && stamp(a)===stamp(b);
++const bounded = (v, min, max) => { const n=reportedNumber(v); return n!=null && n>=min && n<=max?n:null; };
++const sameNumber = (a,b) => reportedNumber(a)!=null && reportedNumber(a)===reportedNumber(b);
++const unavailable = reason => ({ok:false,reason});
++const bound = (row,ticker,key) => record(row) && sym(row[key])===ticker &&
++  ["symbol","ticker"].every(k=>row[k]==null || sym(row[k])===ticker);
++
++export function kronosBattleReceipt(payload, selected, now=Date.now()) {
++  const ticker=sym(selected), c=payload?.battle_card, p=payload?.prediction;
++  if (!ticker || !record(payload) || payload.ok!==true || payload.error || !bound(payload,ticker,"ticker") ||
++      !bound(c,ticker,"ticker") || !bound(p,ticker,"symbol") || p.ok!==true || p.error ||
++      c.instrument!=="EQUITY" || p.timeframe!=="1d" || payload.research_only!==true || p.research_only!==true)
++    return unavailable("Forecast identity or source receipt unavailable");
++  const contract=p.input_contract;
++  const input=stamp(c.input_asof), target=stamp(c.target_at), issued=stamp(p.generated_at), returned=stamp(payload.generated_at);
++  if (input==null || target==null || issued==null || returned==null || !(input<=issued && issued<=returned && returned<target && returned<=now) ||
++      !sameStamp(c.input_asof,p.input_asof) || !sameStamp(c.target_at,p.target_at) ||
++      !record(contract) || contract.ok!==true || contract.session!=="XNYS_RTH" ||
++      !sameStamp(contract.input_asof,c.input_asof) || !sameStamp(contract.expected_input_asof,c.input_asof) ||
++      !sameStamp(contract.target_at,c.target_at))
++    return unavailable("Forecast input or target chronology unverified");
++  // The current API explicitly issues exactly one next-full-RTH-bar horizon.
++  // The outer and nested copies must agree, as must the actual prediction fields.
++  if (!Array.isArray(c.horizons) || !Array.isArray(p.horizons) || c.horizons.length!==1 || p.horizons.length!==1)
++    return unavailable("No supplied forecast ranges available");
++  const h=c.horizons[0], q=p.horizons[0];
++  if (!record(h) || !record(q) || h.horizon!=="NEXT FULL RTH BAR" || q.horizon!==h.horizon ||
++      !sameStamp(h.target_at,c.target_at) || !sameStamp(q.target_at,h.target_at) ||
++      !["cone_low_pct","forecast_pct","cone_high_pct"].every(k=>sameNumber(h[k],q[k]) && sameNumber(h[k],p[k])) ||
++      !sameNumber(c.bear_pct,h.cone_low_pct) || !sameNumber(c.forecast_pct,h.forecast_pct) || !sameNumber(c.bull_pct,h.cone_high_pct))
++    return unavailable("Forecast horizon receipt conflicts or is incomplete");
++  const low=reportedNumber(h.cone_low_pct), base=reportedNumber(h.forecast_pct), high=reportedNumber(h.cone_high_pct);
++  if (low==null || base==null || high==null || low>base || base>high || low < -100 ||
++      !Number.isFinite(high-low))
++    return unavailable("Forecast range invalid");
++  // Dollar conversions are calculations from the explicit input-bar close only.
++  let price=reportedPrice(p.features?.last_close);
++  if (p.predicted_next_candle?.open!=null && !sameNumber(price,p.predicted_next_candle.open)) price=null;
++  if (price!=null && [low,base,high].some(v=>!Number.isFinite(price*(1+v/100)))) price=null;
++  const bias={UP:"BULLISH",DOWN:"BEARISH",FLAT:"CHOP"}[p.direction];
++  const score=sameNumber(c.kronos_score,p.score)?reportedNumber(p.score):null;
++  const confidence=p.confidence_kind==="heuristic_score_not_probability" && sameNumber(c.confidence,p.confidence)?bounded(p.confidence,0,100):null;
++  const probs={};
++  for (const key of ["up","down","flat"]) probs[key]=sameNumber(c.probabilities?.[key],p.probabilities?.[key])?bounded(p.probabilities[key],0,100):null;
++  if (Object.values(probs).every(v=>v!=null) && Math.abs(probs.up+probs.down+probs.flat-100)>0.2) for (const k of Object.keys(probs)) probs[k]=null;
++  const pm=payload.pm, pmAction=bound(pm,ticker,"ticker") && text(pm.action ?? pm.route)===text(c.pm_action) ? text(c.pm_action):null;
++  return {ok:true,ticker,inputAsOf:c.input_asof,targetAt:c.target_at,issuedAt:p.generated_at,
++    historical:target<=now, degraded:p.degraded===true, provider:text(p.provider), price,
++    bias:bias && c.forecast_bias===bias?bias:"UNKNOWN",score,confidence,probs,pmAction,
++    horizon:{title:h.horizon,targetAt:h.target_at,low_pct:low,base_pct:base,high_pct:high}};
++}
+--- /dev/null
++++ b/frontend/src/components/KronosBattleReceiptFixture.js
+@@ -0,0 +1,9 @@
++// Synthetic contract shaped like services/kronos.py::battle_card, no provider calls.
++export function battleReceipt(ticker="AAA", fields={}) {
++  const input_asof="2026-10-07T20:00:00Z", target_at="2026-10-08T20:00:00Z", generated_at="2026-10-08T13:00:00Z";
++  const horizons=[{horizon:"NEXT FULL RTH BAR",target_at,forecast_pct:2,cone_low_pct:-3,cone_high_pct:4}];
++  const values={input_asof,target_at,horizons,forecast_pct:2,probabilities:{up:55,down:30,flat:15},confidence:61};
++  const battle_card={...values,ticker,instrument:"EQUITY",forecast_bias:"BULLISH",bear_pct:-3,bull_pct:4,kronos_score:20,pm_action:"UNMAPPED"};
++  const prediction={...values,ok:true,symbol:ticker,timeframe:"1d",direction:"UP",generated_at,cone_low_pct:-3,cone_high_pct:4,score:20,features:{last_close:100},input_contract:{ok:true,input_asof,expected_input_asof:input_asof,target_at,session:"XNYS_RTH"},source:"raw_ohlcv_candle_engine",research_only:true,calibrated:false,confidence_kind:"heuristic_score_not_probability"};
++  return {ok:true,ticker,generated_at,research_only:true,battle_card,prediction,pm:{},...fields};
++}
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -1,3 +1,4 @@
++import { kronosBattleReceipt } from "./KronosBattleReceipt";
+ import { scannerBand, bandText, reportedPrice, reportedNumber, scannerScore, scannerTargetLabel } from "./ScannerEntryEvidence";
+ import { useEffect, useMemo, useState } from "react";
+ import { Link } from "react-router-dom";
+@@ -1219,104 +1220,58 @@
+ }
+ 
+ function ScannerKronosBattleCard({ loading, payload, fallbackRow }) {
+-  const card = payload?.battle_card || {};
+-  const probs = card.probabilities || {};
+-  const horizons = card.horizons || {};
+-  const exit = card.exit_forecast || {};
+-  const tt = fallbackRow?.time_target || {};
+-  const holdLow = Number(tt.hold_period_low || 0);
+-  const holdHigh = Number(tt.hold_period_high || 0);
+-  const holdMid = holdLow && holdHigh ? Math.round((holdLow + holdHigh) / 2) : Number(fallbackRow?.hold_window_days || 0);
+-  const holdLabel = holdLow && holdHigh
+-    ? `${holdLow}-${holdHigh} DAY SCANNER HOLD CONE`
+-    : holdMid
+-      ? `${holdMid} DAY SCANNER HOLD CONE`
+-      : "SCANNER HOLD CONE";
+-  const oneDay = horizons["1D"] || scannerConeFromBase(card.forecast_pct, 1, card.instrument);
+-  const holdCone = holdMid
+-    ? scannerConeFromBase(card.forecast_pct, Math.max(1, holdMid), card.instrument)
+-    : horizons["10D"] || scannerConeFromBase(card.forecast_pct, 10, card.instrument);
+-  if (loading) return <div style={scannerBattleEmpty}>LOADING KRONOS FORECAST...</div>;
+-  if (payload?.error) return <div style={scannerBattleEmpty}>KRONOS DEGRADED: {payload.error}</div>;
++  if (loading || !payload) return <div style={scannerBattleEmpty}>LOADING KRONOS FORECAST...</div>;
++  const receipt=kronosBattleReceipt(payload,fallbackRow?.ticker);
++  if (!receipt.ok) return <div role="status" style={scannerBattleEmpty}>KRONOS DEGRADED: {typeof payload.error==="string" ? payload.error : receipt.reason}</div>;
++  const {ticker,bias,score,confidence,pmAction,price,probs,horizon}=receipt;
+   return (
+     <div style={scannerKronosBox}>
+       <div style={scannerKronosHeader}>
+         <div style={{ minWidth: 0, maxWidth: "100%", overflowWrap: "anywhere" }}>
+-          <div style={scannerBattleLabel}>KRONOS FORECAST BOX</div>
+-          <div style={{ color: accent, fontSize: 18, fontWeight: 900, letterSpacing: "0.08em" }}>
+-            ${card.ticker || fallbackRow?.ticker} / {card.forecast_bias || "UNKNOWN"}
+-          </div>
++          <div style={scannerBattleLabel}>KRONOS FORECAST BOX · RESEARCH ONLY</div>
++          <div style={{ color: accent, fontSize: 18, fontWeight: 900, letterSpacing: "0.08em" }}>${ticker} / {bias}</div>
+         </div>
+         <div data-testid="scanner-kronos-summary" style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8, minWidth: 0, flex: "1 1 280px" }}>
+-          <ScannerMini label="SCORE" value={card.kronos_score ?? "-"} color={accent} />
+-          <ScannerMini label="CONF" value={card.confidence == null ? "-" : `${card.confidence}%`} color="#5eead4" />
+-          <ScannerMini label="PM" value={card.pm_action || "UNMAPPED"} color={card.aligned_with_pm ? "#4ade80" : "#fbbf24"} />
++          <ScannerMini label="SCORE" value={score ?? "UNKNOWN"} color={accent} />
++          <ScannerMini label="HEURISTIC CONFIDENCE" value={confidence ?? "UNKNOWN"} color="#5eead4" />
++          <ScannerMini label="PM ALIGNMENT" value="UNKNOWN" color={muted} />
+         </div>
+       </div>
+-
++      <div style={{color:muted,fontSize:11,overflowWrap:"anywhere"}}>
++        {receipt.historical ? "HISTORICAL FORECAST" : "ISSUED FORECAST"} · INPUT AS-OF: {receipt.inputAsOf} · TARGET: {receipt.targetAt} · ISSUED: {receipt.issuedAt}
++        <br/>{price==null?"INPUT PRICE UNKNOWN":"INPUT CLOSE $"+price} · {receipt.provider || "PROVIDER UNKNOWN"}{receipt.degraded?" · DEGRADED SOURCE":""}
++        <br/>PM REPORTED ACTION: {pmAction || "UNKNOWN"} · No current execution authority
++      </div>
+       <div style={scannerConeGrid}>
+-        <ScannerForecastCone title="1 DAY FORECAST CONE" cone={oneDay} price={fallbackRow?.price} />
+-        <ScannerForecastCone
+-          title={holdLabel}
+-          cone={holdCone}
+-          price={fallbackRow?.price}
+-          sub={holdLow && holdHigh ? `Midpoint estimate uses day ${holdMid}` : "Nearest Kronos horizon"}
+-        />
+-      </div>
+-
++        <ScannerForecastCone title={horizon.title} cone={horizon} price={price} sub="Supplied forecast; not a scanner hold estimate" />
++      </div>
+       <div data-testid="scanner-battle-grid" style={scannerBattleGrid}>
+-      <div style={scannerBattlePanel}>
+-        <div style={scannerBattleLabel}>ATTRIBUTION</div>
+-        {(card.attribution || []).map(a => (
+-          <div key={a.factor} style={scannerAttributionRow}>
+-            <span>{a.factor}</span>
+-            <div style={scannerTrack}><div style={{ ...scannerFill, width: `${Math.max(4, Number(a.weight || 0))}%` }} /></div>
+-            <strong>{a.state}</strong>
+-          </div>
+-        ))}
+-      </div>
+-      <div style={scannerBattlePanel}>
+-        <div style={scannerBattleLabel}>PROBABILITY GRID</div>
+-        {[
+-          ["+5%", probs.plus_5],
+-          ["+10%", probs.plus_10],
+-          ["-5%", probs.minus_5],
+-          ["-10%", probs.minus_10],
+-          ["STOP", probs.stop_hit],
+-          ["RATCHET", probs.ratchet_hit],
+-        ].map(([k, v]) => (
+-          <div key={k} style={scannerProbRow}>
+-            <span>{k}</span>
+-            <strong style={{ color: Number(v || 0) >= 50 ? "#4ade80" : Number(v || 0) >= 30 ? "#fbbf24" : muted }}>{v == null ? "-" : `${v}%`}</strong>
+-          </div>
+-        ))}
+-      </div>
+-      <div style={scannerBattlePanel}>
+-        <div style={scannerBattleLabel}>HORIZONS / EXIT</div>
+-        {Object.entries(horizons).slice(0, 5).map(([k, h]) => (
+-          <div key={k} style={scannerProbRow}>
+-            <span>{k}</span>
+-            <strong>{signedDash(h.low_pct)} / {signedDash(h.base_pct)} / {signedDash(h.high_pct)}</strong>
+-          </div>
+-        ))}
+-        <div style={{ ...scannerProbRow, marginTop: 8 }}>
+-          <span>EXIT</span>
+-          <strong style={{ color: "#5eead4" }}>{exit.style || "ADVISORY"}</strong>
++        <div style={scannerBattlePanel}>
++          <div style={scannerBattleLabel}>RESEARCH BASELINE</div>
++          <div style={{color:muted}}>Uncalibrated forecast, not an execution signal. Attribution not supplied by this endpoint.</div>
+         </div>
+-      </div>
++        <div style={scannerBattlePanel}>
++          <div style={scannerBattleLabel}>DIRECTION ESTIMATES</div>
++          {["up","down","flat"].map(k=><div key={k} style={scannerProbRow}>
++            <span>{k.toUpperCase()}</span><strong>{probs[k]==null?"UNKNOWN":`${probs[k]}%`}</strong>
++          </div>)}
++        </div>
++        <div style={scannerBattlePanel}>
++          <div style={scannerBattleLabel}>HORIZON / EXIT</div>
++          <div style={scannerProbRow}><span>{horizon.title}</span><strong>{signedDash(horizon.low_pct)} / {signedDash(horizon.base_pct)} / {signedDash(horizon.high_pct)}</strong></div>
++          <div style={scannerProbRow}><span>EXIT</span><strong>ADVISORY ONLY</strong></div>
++        </div>
+       </div>
+     </div>
+   );
+ }
+ 
+ function ScannerForecastCone({ title, cone, price, sub }) {
+-  const low = Number(cone?.low_pct ?? 0);
+-  const base = Number(cone?.base_pct ?? 0);
+-  const high = Number(cone?.high_pct ?? 0);
++  const {low_pct:low,base_pct:base,high_pct:high}=cone;
+   const maxAbs = Math.max(1, Math.abs(low), Math.abs(base), Math.abs(high));
+-  const lowPx = price ? price * (1 + low / 100) : null;
+-  const basePx = price ? price * (1 + base / 100) : null;
+-  const highPx = price ? price * (1 + high / 100) : null;
++  const lowPx = price != null ? price * (1 + low / 100) : null;
++  const basePx = price != null ? price * (1 + base / 100) : null;
++  const highPx = price != null ? price * (1 + high / 100) : null;
+   return (
+     <div style={scannerConeBox}>
+       <div style={{ display: "flex", justifyContent: "space-between", gap: 12, marginBottom: 8 }}>
+@@ -1340,9 +1295,9 @@
+         }} />
+       </div>
+       <div style={scannerConeLabels}>
+-        <span>{signedDash(low)} {lowPx ? `$${lowPx.toFixed(2)}` : ""}</span>
+-        <span>{signedDash(base)} {basePx ? `$${basePx.toFixed(2)}` : ""}</span>
+-        <span>{signedDash(high)} {highPx ? `$${highPx.toFixed(2)}` : ""}</span>
++        <span>{signedDash(low)} {lowPx != null ? `$${lowPx.toFixed(2)}` : ""}</span>
++        <span>{signedDash(base)} {basePx != null ? `$${basePx.toFixed(2)}` : ""}</span>
++        <span>{signedDash(high)} {highPx != null ? `$${highPx.toFixed(2)}` : ""}</span>
+       </div>
+     </div>
+   );
+@@ -1362,25 +1317,6 @@
+   const n = Number(v);
+   if (!Number.isFinite(n)) return "-";
+   return `${n >= 0 ? "+" : ""}${n.toFixed(1)}%`;
+-}
+-
+-function forecastColor(v) {
+-  if (v === "BULLISH") return "#4ade80";
+-  if (v === "BEARISH") return "#f87171";
+-  if (v === "HEDGE") return "#a78bfa";
+-  return "#fbbf24";
+-}
+-
+-function scannerConeFromBase(basePct, days, instrument) {
+-  const base = Number(basePct || 0);
+-  const root = Math.sqrt(Math.max(1, days));
+-  const vol = instrument === "OPTION" ? 4.8 : 1.15;
+-  const scaled = base * Math.min(6, root / Math.sqrt(5));
+-  return {
+-    low_pct: Number((scaled - vol * root).toFixed(2)),
+-    base_pct: Number(scaled.toFixed(2)),
+-    high_pct: Number((scaled + vol * root).toFixed(2)),
+-  };
+ }
+ 
+ function CollapsiblePanel({ title, children, isOpen, onToggle, testid, action = null }) {
+@@ -1727,28 +1663,11 @@
+   background: "rgba(255,255,255,0.018)",
+ };
+ 
+-const scannerAttributionRow = {
+-  display: "grid",
+-  gridTemplateColumns: "92px minmax(0, 1fr) 60px",
+-  gap: 8,
+-  alignItems: "center",
+-  color: muted,
+-  fontSize: 10,
+-  padding: "6px 0",
+-  borderTop: hairlineLight,
+-};
+-
+-const scannerTrack = {
+-  height: 5,
+-  background: "rgba(255,255,255,0.06)",
+-  overflow: "hidden",
+-};
+-
+-const scannerFill = {
+-  height: "100%",
+-  background: "#5eead4",
+-  boxShadow: "0 0 8px rgba(94,234,212,0.35)",
+-};
++
++
++
++
++
+ 
+ const scannerProbRow = {
+   display: "flex",
+--- a/frontend/src/components/ScannerDisplay.test.jsx
++++ b/frontend/src/components/ScannerDisplay.test.jsx
+@@ -1,3 +1,4 @@
++import { battleReceipt } from "./KronosBattleReceiptFixture";
+ import React, { act } from "react";
+ import { createRoot } from "react-dom/client";
+ import Dashboard, { nextScanCountdown, ScannerSubtabPanel } from "./Dashboard";
+@@ -163,23 +164,23 @@
+   expect(requests[0].options.timeout).toBe(12000);
+   await click('[data-testid="result-row-BBB"]');
+   expect(requests[0].options.signal.aborted).toBe(true);
+-  await act(async () => { requests[1].resolve({ data: { battle_card: { ticker: "BBB", forecast_bias: "BBB_CURRENT", attribution: [], horizons: {} } } }); await flush(); });
+-  expect(container.textContent).toContain("BBB_CURRENT");
+-  await act(async () => { requests[0].resolve({ data: { battle_card: { ticker: "AAA", forecast_bias: "AAA_OBSOLETE" } } }); await flush(); });
+-  expect(container.textContent).not.toContain("AAA_OBSOLETE");
+-  expect(container.textContent).toContain("BBB_CURRENT");
++  await act(async () => { requests[1].resolve({ data: battleReceipt("BBB") }); await flush(); });
++  expect(container.textContent).toContain("$BBB / BULLISH");
++  await act(async () => { requests[0].resolve({ data: battleReceipt("AAA") }); await flush(); });
++  expect(container.textContent).not.toContain("$AAA / BULLISH");
++  expect(container.textContent).toContain("$BBB / BULLISH");
+   await click('[data-testid="result-row-AAA"]');
+-  expect(container.textContent).not.toContain("BBB_CURRENT");
++  expect(container.textContent).not.toContain("$BBB / BULLISH");
+   expect(container.textContent).toContain("LOADING KRONOS FORECAST");
+   await click('[data-testid="result-row-AAA"]');
+   expect(requests[2].options.signal.aborted).toBe(true);
+-  await act(async () => { requests[2].resolve({ data: { battle_card: { ticker: "AAA", forecast_bias: "DESELECTED" } } }); await flush(); });
+-  expect(container.textContent).not.toContain("DESELECTED");
++  await act(async () => { requests[2].resolve({ data: battleReceipt("AAA") }); await flush(); });
++  expect(container.textContent).not.toContain("$AAA / BULLISH");
+ });
+ 
+ test("strategy forecast panels have container-bounded tracks and wrapping summaries", async () => {
+   const candidate = row("OPT");
+-  await act(async () => { root.render(<ScannerSubtabPanel view="options" rows={[candidate]} selected="OPT" kronosCard={{ battle_card: { ticker: "OPT", attribution: [], horizons: {} } }} />); await flush(); });
++  await act(async () => { root.render(<ScannerSubtabPanel view="options" rows={[candidate]} selected="OPT" kronosCard={battleReceipt("OPT")} />); await flush(); });
+   const grid = container.querySelector('[data-testid="scanner-battle-grid"]');
+   expect(grid.style.gridTemplateColumns).toBe("repeat(auto-fit, minmax(min(230px, 100%), 1fr))");
+   const summary = container.querySelector('[data-testid="scanner-kronos-summary"]');
+@@ -263,3 +264,51 @@
+   expect(container.textContent).toContain("SOURCE ACTION: ACCUMULATE");
+   expect(container.textContent).toContain("PROXY TARGET");
+ });
++
++test("actual battle-card arrays use recorded horizon and input basis, never scanner hold cones", async()=>{
++  const payload=battleReceipt();
++  await act(async()=>{root.render(<ScannerSubtabPanel view="lottery" rows={[{...row("AAA"),price:900,time_target:{hold_period_low:3,hold_period_high:8}}]} selected="AAA" kronosCard={payload}/>);await flush()});
++  expect(container.textContent).toContain("NEXT FULL RTH BAR");
++  expect(container.textContent).toContain("INPUT AS-OF: 2026-10-07T20:00:00Z");
++  expect(container.textContent).toContain("$102.00");
++  expect(container.textContent).not.toContain("$918.00");
++  expect(container.textContent).not.toContain("DAY SCANNER HOLD CONE");
++  expect(container.textContent).not.toContain("1 DAY FORECAST CONE");
++  expect(container.textContent).toContain("HEURISTIC CONFIDENCE");
++  expect(container.textContent).toContain("UP55%");
++});
++
++test.each([
++  ["soft failure",p=>({...p,ok:false})],
++  ["foreign wrapper",p=>({...p,ticker:"OTHER"})],
++  ["foreign inner",p=>({...p,battle_card:{...p.battle_card,ticker:"OTHER"}})],
++  ["foreign prediction",p=>({...p,prediction:{...p.prediction,symbol:"OTHER"}})],
++  ["inverted range",p=>({...p,battle_card:{...p.battle_card,horizons:[{...p.battle_card.horizons[0],cone_low_pct:8}]}})],
++  ["wrong target",p=>({...p,battle_card:{...p.battle_card,target_at:"2026-10-07T18:00:00Z"}})],
++  ["missing input date",p=>({...p,battle_card:{...p.battle_card,input_asof:null}})],
++  ["legacy object",p=>({...p,battle_card:{...p.battle_card,horizons:{"1D":{low_pct:-6,base_pct:10,high_pct:20}}}})],
++  ["duplicate horizon",p=>({...p,battle_card:{...p.battle_card,horizons:[...p.battle_card.horizons,...p.battle_card.horizons]}})],
++])("scanner rejects %s without a manufactured forecast",async(_,mutate)=>{
++  await act(async()=>{root.render(<ScannerSubtabPanel view="lottery" rows={[row("AAA")]} selected="AAA" kronosCard={mutate(battleReceipt())}/>);await flush()});
++  expect(container.textContent).toContain("KRONOS DEGRADED");
++  expect(container.textContent).not.toContain("FORECAST CONE");
++  expect(container.textContent).not.toContain("$102.00");
++});
++
++test("forecast without exact input close retains percentages only",async()=>{
++  const p=battleReceipt();delete p.prediction.features.last_close;
++  await act(async()=>{root.render(<ScannerSubtabPanel view="lottery" rows={[row("AAA")]} selected="AAA" kronosCard={p}/>);await flush()});
++  expect(container.textContent).toContain("INPUT PRICE UNKNOWN");
++  expect(container.textContent).toContain("+2.0%");
++  expect(container.textContent).not.toContain("$10.20");
++});
++
++test("expired forecast is explicitly historical; malformed PM and probabilities are unknown",async()=>{
++  const p=battleReceipt(); p.pm={ticker:"OTHER",action:"STARTER"};p.battle_card.pm_action="STARTER"; p.battle_card.probabilities.up=true;p.prediction.probabilities.up=true;
++  jest.setSystemTime(new Date("2026-10-09T13:00:00Z"));
++  await act(async()=>{root.render(<ScannerSubtabPanel view="lottery" rows={[row("AAA")]} selected="AAA" kronosCard={p}/>);await flush()});
++  expect(container.textContent).toContain("HISTORICAL FORECAST");
++  expect(container.textContent).toContain("PM ALIGNMENTUNKNOWN");
++  expect(container.textContent).not.toContain("STARTER");
++  expect(container.textContent).not.toContain("true%");
++});
+--- a/frontend/src/components/TickerPage.jsx
++++ b/frontend/src/components/TickerPage.jsx
+@@ -1,3 +1,4 @@
++import { kronosBattleReceipt } from "./KronosBattleReceipt";
+ import { scannerBand, bandText, scannerTargetLabel } from "./ScannerEntryEvidence";
+ import { useEffect, useState } from "react";
+ import { useParams, Link } from "react-router-dom";
+@@ -628,77 +629,35 @@
+ }
+ 
+ export function KronosTickerForecastBox({ data, kronos }) {
+-  const card = kronos?.battle_card || {};
+-  const tt = data?.time_target || {};
+-  const holdLow = Number(tt.hold_period_low || tt.low || 0);
+-  const holdHigh = Number(tt.hold_period_high || tt.high || 0);
+-  const holdMid = holdLow && holdHigh ? Math.round((holdLow + holdHigh) / 2) : Number(data?.hold_window_days || 0);
+-  const holdLabel = holdLow && holdHigh
+-    ? `${holdLow}-${holdHigh} DAY SCANNER HOLD CONE`
+-    : holdMid
+-      ? `${holdMid} DAY SCANNER HOLD CONE`
+-      : "SCANNER HOLD CONE";
+-  const supplied = Array.isArray(card.horizons) ? card.horizons : [];
+-  const horizons = supplied.map(row => ({
+-    ...row, low_pct: forecastNumber(row?.cone_low_pct), base_pct: forecastNumber(row?.forecast_pct), high_pct: forecastNumber(row?.cone_high_pct),
+-  })).filter(row => row.low_pct != null && row.base_pct != null && row.high_pct != null && row.low_pct <= row.base_pct && row.base_pct <= row.high_pct);
+-  const probs = card.probabilities || {};
+-  const attribution = list(card.attribution);
+-
++  const receipt=kronosBattleReceipt(kronos,data?.ticker);
+   return (
+     <Card title="KRONOS FORECAST">
+-      {!kronos ? (
+-        <div style={{ color: muted, fontSize: 13 }}>Kronos forecast loading...</div>
+-      ) : kronos.error || kronos.ok !== true ? (
+-        <div role="status" style={{ color: "#f87171", fontSize: 13 }}>Kronos unavailable: {String(kronos.error || kronos.reason || "No verified forecast response")}</div>
++      {!kronos ? <div style={{ color: muted, fontSize: 13 }}>Kronos forecast loading...</div> : !receipt.ok ? (
++        <div role="status" style={{ color: "#f87171", fontSize: 13 }}>Kronos unavailable: {typeof kronos.error==="string"?kronos.error:receipt.reason}</div>
+       ) : (
+         <div style={{ display: "grid", gap: 14 }}>
+           <div style={kronosMiniGrid}>
+-            <KronosMini label="BIAS" value={card.forecast_bias || "UNKNOWN"} color={forecastColor(card.forecast_bias)} />
+-            <KronosMini label="KRONOS SCORE" value={card.kronos_score ?? "-"} color={accent} />
+-            <KronosMini label="CONFIDENCE" value={card.confidence == null ? "-" : `${card.confidence}%`} color="#5eead4" />
+-            <KronosMini label="PM ALIGNMENT" value={card.aligned_with_pm == null ? "UNKNOWN" : card.aligned_with_pm ? "ALIGNED" : "WATCH"} color={card.aligned_with_pm ? "#4ade80" : muted} />
+-          </div>
+-
+-          <div style={{ color: muted, fontSize: 11, overflowWrap: "anywhere" }}>INPUT AS-OF: {card.input_asof || "--"} | TARGET: {card.target_at || "--"}</div>
+-          {horizons.length ? horizons.map((row, index) => <ForecastCone key={`${row.horizon}-${index}`} title={row.horizon || "SUPPLIED HORIZON"} cone={row} price={data?.price} sub={row.target_at || card.target_at || undefined} />)
+-            : <div role="status" style={{ color: muted, fontSize: 12 }}>No supplied forecast ranges available.</div>}
+-          {(holdLow > 0 || holdMid > 0) && <div style={{ color: muted, fontSize: 11 }}>{holdLabel.replace("HOLD CONE", "HOLD WINDOW")} / SCANNER ESTIMATE</div>}
+-
++            <KronosMini label="BIAS" value={receipt.bias} color={forecastColor(receipt.bias)} />
++            <KronosMini label="KRONOS SCORE" value={receipt.score ?? "UNKNOWN"} color={accent} />
++            <KronosMini label="HEURISTIC CONFIDENCE" value={receipt.confidence ?? "UNKNOWN"} color="#5eead4" />
++            <KronosMini label="PM ALIGNMENT" value="UNKNOWN" color={muted} />
++          </div>
++          <div style={{ color: muted, fontSize: 11, overflowWrap: "anywhere" }}>
++            {receipt.historical?"HISTORICAL FORECAST":"ISSUED FORECAST"} · INPUT AS-OF: {receipt.inputAsOf} · TARGET: {receipt.targetAt} · ISSUED: {receipt.issuedAt}
++            <br/>{receipt.price==null?"INPUT PRICE UNKNOWN":"INPUT CLOSE $"+receipt.price} · {receipt.provider || "PROVIDER UNKNOWN"}{receipt.degraded?" · DEGRADED SOURCE":""}
++            <br/>PM REPORTED ACTION: {receipt.pmAction || "UNKNOWN"}
++          </div>
++          <ForecastCone title={receipt.horizon.title} cone={receipt.horizon} price={receipt.price} sub={receipt.horizon.targetAt} />
+           <div style={kronosTwoCol}>
+             <div style={kronosPanel}>
+-              <div style={kronosSectionLabel}>PATH PROBABILITIES</div>
+-              {[
+-                ["+5%", probs.plus_5],
+-                ["+10%", probs.plus_10],
+-                ["-5%", probs.minus_5],
+-                ["-10%", probs.minus_10],
+-                ["STOP", probs.stop_hit],
+-                ["RATCHET", probs.ratchet_hit],
+-              ].map(([k, v]) => (
+-                <div key={k} style={kronosLine}>
+-                  <span>{k}</span>
+-                  <strong style={{ color: Number(v || 0) >= 50 ? "#4ade80" : Number(v || 0) >= 30 ? "#fbbf24" : muted }}>
+-                    {v == null ? "-" : `${v}%`}
+-                  </strong>
+-                </div>
+-              ))}
+-            </div>
+-            <div style={kronosPanel}>
+-              <div style={kronosSectionLabel}>ATTRIBUTION</div>
+-              {attribution.length ? attribution.map(a => (
+-                <div key={a.factor} style={kronosAttribution}>
+-                  <span>{a.factor}</span>
+-                  <div style={kronosTrack}><div style={{ ...kronosFill, width: `${Math.max(4, Number(a.weight || 0))}%` }} /></div>
+-                  <strong>{a.state}</strong>
+-                </div>
+-              )) : <div style={{ color: muted, fontSize: 12 }}>No attribution available.</div>}
+-            </div>
+-          </div>
+-
+-          <div style={{ color: muted, fontSize: 11, lineHeight: 1.55 }}>
+-            Advisory only. Kronos does not execute, size, or override PM.
+-          </div>
++              <div style={kronosSectionLabel}>DIRECTION ESTIMATES</div>
++              {["up","down","flat"].map(k=><div key={k} style={kronosLine}>
++                <span>{k.toUpperCase()}</span><strong>{receipt.probs[k]==null?"UNKNOWN":`${receipt.probs[k]}%`}</strong>
++              </div>)}
++            </div>
++            <div style={kronosPanel}><div style={kronosSectionLabel}>RESEARCH BASELINE</div><div style={{color:muted}}>Uncalibrated forecast. Attribution not supplied by this endpoint.</div></div>
++          </div>
++          <div style={{ color: muted, fontSize: 11, lineHeight: 1.55 }}>Advisory only. Kronos does not execute, size, or override PM.</div>
+         </div>
+       )}
+     </Card>
+@@ -706,13 +665,11 @@
+ }
+ 
+ function ForecastCone({ title, cone, price, sub }) {
+-  const low = Number(cone?.low_pct ?? 0);
+-  const base = Number(cone?.base_pct ?? 0);
+-  const high = Number(cone?.high_pct ?? 0);
++  const {low_pct:low,base_pct:base,high_pct:high}=cone;
+   const maxAbs = Math.max(1, Math.abs(low), Math.abs(high), Math.abs(base));
+-  const lowPx = price ? price * (1 + low / 100) : null;
+-  const basePx = price ? price * (1 + base / 100) : null;
+-  const highPx = price ? price * (1 + high / 100) : null;
++  const lowPx = price != null ? price * (1 + low / 100) : null;
++  const basePx = price != null ? price * (1 + base / 100) : null;
++  const highPx = price != null ? price * (1 + high / 100) : null;
+   return (
+     <div style={coneBox}>
+       <div style={{ display: "flex", justifyContent: "space-between", gap: 12, marginBottom: 9 }}>
+@@ -736,9 +693,9 @@
+         }} />
+       </div>
+       <div style={coneLabels}>
+-        <span>{signedPct(low)} {lowPx ? `($${lowPx.toFixed(2)})` : ""}</span>
+-        <span>{signedPct(base)} {basePx ? `($${basePx.toFixed(2)})` : ""}</span>
+-        <span>{signedPct(high)} {highPx ? `($${highPx.toFixed(2)})` : ""}</span>
++        <span>{signedPct(low)} {lowPx != null ? `($${lowPx.toFixed(2)})` : ""}</span>
++        <span>{signedPct(base)} {basePx != null ? `($${basePx.toFixed(2)})` : ""}</span>
++        <span>{signedPct(high)} {highPx != null ? `($${highPx.toFixed(2)})` : ""}</span>
+       </div>
+     </div>
+   );
+@@ -924,12 +881,6 @@
+   return muted;
+ }
+ 
+-function forecastNumber(value) {
+-  if (value == null || value === "" || typeof value === "boolean") return null;
+-  const number = Number(value);
+-  return Number.isFinite(number) ? number : null;
+-}
+-
+ function signedPct(v) {
+   const n = Number(v || 0);
+   return `${n >= 0 ? "+" : ""}${n.toFixed(1)}%`;
+@@ -1041,28 +992,11 @@
+   fontSize: 11,
+ };
+ 
+-const kronosAttribution = {
+-  display: "grid",
+-  gridTemplateColumns: "88px minmax(0, 1fr) 58px",
+-  gap: 8,
+-  alignItems: "center",
+-  borderTop: hairline,
+-  padding: "7px 0",
+-  color: muted,
+-  fontSize: 10,
+-};
+-
+-const kronosTrack = {
+-  height: 5,
+-  background: "rgba(255,255,255,0.06)",
+-  overflow: "hidden",
+-};
+-
+-const kronosFill = {
+-  height: "100%",
+-  background: "#5eead4",
+-  boxShadow: "0 0 8px rgba(94,234,212,0.35)",
+-};
++
++
++
++
++
+ 
+ const coneBox = {
+   border: hairline,
+--- a/frontend/src/components/TickerDisplay.test.jsx
++++ b/frontend/src/components/TickerDisplay.test.jsx
+@@ -1,3 +1,4 @@
++import { battleReceipt } from "./KronosBattleReceiptFixture";
+ import React, { act } from "react";
+ import { createRoot } from "react-dom/client";
+ import axios from "axios";
+@@ -64,14 +65,11 @@
+ });
+ 
+ test("company forecasts display real array horizons without inventing a hold cone", async () => {
+-  await act(async () => root.render(<KronosTickerForecastBox data={{ price: 100, time_target: { low: 10, high: 20 } }} kronos={{ ok: true, battle_card: {
+-    input_asof: "2026-10-09T20:00:00Z", target_at: "2026-10-12T20:00:00Z",
+-    horizons: [{ horizon: "NEXT FULL RTH BAR", forecast_pct: 2, cone_low_pct: -3, cone_high_pct: 4 }],
+-  } }} />));
++  await act(async () => root.render(<KronosTickerForecastBox data={{ ticker:"AAA", price: 100, time_target: { low: 10, high: 20 } }} kronos={battleReceipt()} />));
+   expect(container.textContent).toContain("NEXT FULL RTH BAR");
+   expect(container.textContent).toContain("-3.0%");
+   expect(container.textContent).toContain("+4.0%");
+-  expect(container.textContent).toContain("2026-10-12T20:00:00Z");
++  expect(container.textContent).toContain("2026-10-08T20:00:00Z");
+   expect(container.textContent).not.toContain("1 DAY FORECAST CONE");
+   expect(container.textContent).toContain("PM ALIGNMENTUNKNOWN");
+ });
+@@ -80,7 +78,7 @@
+   await act(async () => root.render(<KronosTickerForecastBox data={{ price: 100 }} kronos={{ ok: false, battle_card: { forecast_pct: 7 } }} />));
+   expect(container.textContent).toContain("Kronos unavailable");
+   expect(container.textContent).not.toContain("+7.0%");
+-  await act(async () => root.render(<KronosTickerForecastBox data={{ price: 100 }} kronos={{ ok: true, battle_card: { forecast_pct: 7 } }} />));
++  await act(async () => root.render(<KronosTickerForecastBox data={{ ticker:"AAA", price: 100 }} kronos={{...battleReceipt(),battle_card:{...battleReceipt().battle_card,horizons:[]}}} />));
+   expect(container.textContent).toContain("No supplied forecast ranges available");
+ });
+ 
+@@ -200,3 +198,10 @@
+   expect(container.textContent).toContain("SCANNER ENTRY BANDUNKNOWN");
+   expect(container.textContent).toContain("RESEARCH ONLY");
+ });
++
++test("company ranges use the forecast input close, not the company's latest quote",async()=>{
++  await act(async()=>root.render(<KronosTickerForecastBox data={{ticker:"AAA",price:900}} kronos={battleReceipt()}/>));
++  expect(container.textContent).toContain("$102.00");
++  expect(container.textContent).not.toContain("$918.00");
++  expect(container.textContent).toContain("HEURISTIC CONFIDENCE");
++});
