@@ -1,0 +1,421 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -567,7 +567,7 @@
+ @api.get("/truth_review/overview")
+ async def truth_review_overview(force_refresh: bool = False, persist: bool = False):
+     from services import truth_review
+-    return await truth_review.overview(force_refresh=force_refresh, persist=persist)
++    return await truth_review.retained_display(force_refresh=force_refresh, persist=persist)
+ 
+ 
+ @api.post("/truth_review/refresh")
+--- a/backend/services/truth_review.py
++++ b/backend/services/truth_review.py
+@@ -9,6 +9,7 @@
+ 
+ import asyncio
+ import hashlib
++import math
+ from collections import Counter, defaultdict
+ from datetime import datetime, timedelta, timezone
+ from statistics import median
+@@ -497,6 +498,121 @@
+     return payload
+ 
+ 
++# HTTP display reads the last persisted producer receipt, never executes a
++# research, QC, execution-gate, ledger or provider operation.
++def _display_fields(source: Any, schema: dict) -> dict:
++    if not isinstance(source, dict):
++        return {}
++    out = {}
++    for key, kind in schema.items():
++        value = source.get(key)
++        if isinstance(kind, dict):
++            out[key] = _display_fields(value, kind)
++        elif kind == "number":
++            out[key] = value if (type(value) is int and abs(value) <= 10**300 or type(value) is float and math.isfinite(value)) else None
++        elif kind == "count":
++            out[key] = value if type(value) is int and value >= 0 else None
++        elif kind == "bool":
++            out[key] = value if type(value) is bool else None
++        elif kind == "text":
++            out[key] = value if isinstance(value, str) and len(value) <= 2000 else None
++        elif kind == "texts":
++            out[key] = value if isinstance(value, list) and len(value) <= 200 and all(
++                isinstance(item, str) and len(item) <= 2000 for item in value
++            ) else None
++    return out
++
++
++async def retained_display(force_refresh: bool = False, persist: bool = False) -> dict[str, Any]:
++    receipt = {"display_only": True, "source": "truth_review_latest",
++               "status": "NO_SAVED_REVIEW", "current_gate": "UNKNOWN",
++               "force_refresh_ignored": force_refresh, "persist_ignored": persist,
++               "generated_at": None}
++    result = {"ok": False, "display_receipt": receipt}
++    try:
++        raw = await get_db().bot_state.find_one({"_id": "truth_review_latest"}, {"_id": 0})
++    except Exception:
++        receipt["status"] = "UNAVAILABLE"
++        return result
++    if raw is None:
++        return result
++    receipt["status"] = "UNVERIFIED_RECEIPT"
++    if not isinstance(raw, dict) or raw.get("ok") is not True or raw.get("review_version") != REVIEW_VERSION:
++        return result
++    try:
++        stamp = datetime.fromisoformat(raw["generated_at"].replace("Z", "+00:00"))
++        if stamp.tzinfo is None:
++            return result
++        age = (_now() - stamp).total_seconds() / 3600
++        if age < 0:
++            return result
++    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
++        return result
++    overall = _display_fields(raw.get("overall"), {"score":"number","rating":"text","holes":"texts"})
++    score = overall.get("score")
++    if score is None or not 0 <= score <= 100 or overall.get("holes") is None:
++        return result
++    rating = "INVESTOR_READY_PAPER" if score >= 90 else "OPERATIONAL" if score >= 75 else "BUILDING" if score >= 60 else "NEEDS_REPAIR"
++    if overall.get("rating") != rating:
++        return result
++    systems = raw.get("systems")
++    keys = ("scanner", "options", "case_court", "kronos", "lottery", "qc", "scheduler")
++    if not isinstance(systems, dict) or any(not isinstance(systems.get(k), dict) for k in keys):
++        return result
++    qc = _display_fields(systems["qc"], {
++        "qc_score":"number","critical_score":"number","truth_grade":"text","truth_decision":"text",
++        "gate_decision":"text","blockers":"texts","warnings":"texts",
++        "execution":{"equity_execution_enabled":"bool","options_execution_enabled":"bool"},
++        "scoped_blockers":{"system":"count","equity":"count","options":"count"},
++    })
++    gate = qc["gate_decision"]
++    if (gate not in ("PASS","WATCH","BLOCK") or qc["truth_decision"] not in ("PASS","WATCH","BLOCK")
++            or qc["truth_grade"] not in ("A","B","C","D","F")
++            or qc["blockers"] is None or qc["warnings"] is None
++            or (gate == "BLOCK") != bool(qc["blockers"])
++            or (gate == "PASS" and qc["warnings"])):
++        return result
++    packet = _display_fields(raw.get("investor_packet"), {
++        "title":"text","readiness_score":"number","rating":"text","headline":"text",
++        "proof_points":"texts","diligence_gaps":"texts","recommended_next_actions":"texts",
++    })
++    if packet.get("readiness_score") != score or packet.get("rating") != rating or any(
++        packet.get(k) is None for k in ("proof_points","recommended_next_actions")
++    ):
++        return result
++    # Return only display fields, not free-form source errors, scheduler
++    # activity messages, broker details, or arbitrary nested records.
++    schemas = {
++        "scanner":{"latest_scan_at":"text","latest_scan_freshness":{"label":"text","age_hours":"number"},
++                   "latest_count":"count","samples":{k:"count" for k in ("7d","30d","90d")},
++                   "returns":{f"{m}_{h}":"number" for m in ("avg","win") for h in ("7d","30d","90d")},"grade":"text"},
++        "options":{"trades":"count","closed":"count","active":"count",
++                   "realized":{"sample":"count","avg_pct":"number","win_rate":"number","median_pct":"number","grade":"text"},
++                   "unrealized":{"sample":"count","avg_pct":"number","win_rate":"number"},
++                   "candidates":{"total":"count","ready":"count","research_only":"count"},
++                   "mark_audit":{"ok":"bool","checked_at":"text","critical":"count","warnings":"count"}},
++        "case_court":{"latest_trials":"count","decision_grade":"count","advisory_alignment":"count",
++                      "record":{"graded":"count","open_trials":"count"},"grade":"text"},
++        "kronos":{"snapshots":"count","latest_snapshot_at":"text","disagreements":"count",
++                  "calendar_days_scored":"count","direction_win_rate":"number","grade":"text",
++                  "latest_freshness":{"label":"text","age_hours":"number"}},
++        "lottery":{"grade_count":"count","combined":{"ev_per_ticket_pct_haircut":"number","median_ticket_pct":"number",
++                    "decision_status":"text"},"learning_status":"text","grade":"text"},
++    }
++    parts = {key:_display_fields(systems[key], schema) for key,schema in schemas.items()}
++    jobs = systems["scheduler"].get("jobs")
++    parts["scheduler"] = {"jobs": [
++        _display_fields(job, {"id":"text","name":"text","cron":"text","last_seen_at":"text",
++                             "last_seen_freshness":{"label":"text","age_hours":"number"}})
++        for job in jobs if isinstance(job, dict)
++    ] if isinstance(jobs,list) else None}
++    parts["qc"] = qc
++    receipt.update(status="SAVED_STALE" if age > 26 else "SAVED_FRESH",
++                   generated_at=raw["generated_at"], age_hours=round(age,2))
++    return {**result, "ok": True, "review_version": REVIEW_VERSION, "generated_at":raw["generated_at"],
++            "overall":overall, "systems":parts, "investor_packet":packet}
++
++
+ def _build_packet(parts: dict[str, Any], overall: dict[str, Any]) -> dict[str, Any]:
+     scanner = parts.get("scanner") or {}
+     options = parts.get("options") or {}
+--- /dev/null
++++ b/backend/tests/test_truth_review_passive_display.py
+@@ -0,0 +1,107 @@
++from copy import deepcopy
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++import server
++from services import truth_review as tr
++
++
++def saved(age=1):
++    return {
++        "ok": True, "review_version": tr.REVIEW_VERSION,
++        "generated_at": (datetime.now(timezone.utc)-timedelta(hours=age)).isoformat(),
++        "overall": {"score": 95, "rating": "INVESTOR_READY_PAPER", "holes": []},
++        "systems": {
++            "scanner": {"latest_count": 0, "samples": {"30d": 0}, "returns": {"avg_30d": None}},
++            "options": {"realized": {"sample": 0, "avg_pct": None}},
++            "case_court": {}, "kronos": {}, "lottery": {},
++            "qc": {"truth_grade":"A", "truth_decision":"PASS", "gate_decision":"PASS",
++                   "blockers": [], "warnings": [], "execution": {"equity_execution_enabled": True}},
++            "scheduler": {"jobs": [{"id":"scan", "name":"Scan", "cron":"8:00", "last_message":"SECRET_TEST"}],
++                          "recent_errors": [{"message": "SECRET_TEST"}]},
++        },
++        "investor_packet": {"readiness_score":95, "rating":"INVESTOR_READY_PAPER", "proof_points": [],
++                            "recommended_next_actions": [], "title":"Case Capital Terminal Truth Review"},
++    }
++
++
++def setup(monkeypatch, doc):
++    db = SimpleNamespace(bot_state=SimpleNamespace(find_one=AsyncMock(return_value=doc),update_one=AsyncMock()),
++                         truth_review_snapshots=SimpleNamespace(insert_one=AsyncMock()),
++                         truth_review_packets=SimpleNamespace(insert_one=AsyncMock()))
++    monkeypatch.setattr(tr,"get_db",lambda:db)
++    calls = {}
++    for name in ("refresh_ledger","_scanner_truth","_options_truth","_court_truth","_kronos_truth","_lottery_truth","_qc_truth","_scheduler_truth","log_activity"):
++        calls[name] = AsyncMock(return_value={})
++        monkeypatch.setattr(tr,name,calls[name])
++    return db,calls
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("force,persist",[(False,False),(True,False),(False,True),(True,True)])
++async def test_get_only_reads_saved_review(monkeypatch,force,persist):
++    doc=saved(); before=deepcopy(doc)
++    db,calls=setup(monkeypatch,doc)
++    r=await server.truth_review_overview(force_refresh=force,persist=persist)
++    assert r["display_receipt"]["status"]=="SAVED_FRESH"
++    assert r["display_receipt"]["current_gate"]=="UNKNOWN"
++    assert r["overall"]["score"]==95 and r["systems"]["qc"]["gate_decision"]=="PASS"
++    assert r["systems"]["scanner"]["samples"]["30d"]==0
++    assert r["systems"]["scanner"]["returns"]["avg_30d"] is None
++    assert "SECRET_TEST" not in str(r)
++    assert doc==before
++    db.bot_state.find_one.assert_awaited_once_with({"_id":"truth_review_latest"},{"_id":0})
++    for call in [*calls.values(),db.bot_state.update_one,db.truth_review_snapshots.insert_one,db.truth_review_packets.insert_one]:
++        call.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("kind,status", [
++    ("missing","NO_SAVED_REVIEW"),("db","UNAVAILABLE"),("stale","SAVED_STALE"),
++    ("future","UNVERIFIED_RECEIPT"),("naive","UNVERIFIED_RECEIPT"),
++    ("version","UNVERIFIED_RECEIPT"),("score","UNVERIFIED_RECEIPT"),
++    ("gate","UNVERIFIED_RECEIPT"),("failed","UNVERIFIED_RECEIPT"),
++    ("partial","UNVERIFIED_RECEIPT"),("contradiction","UNVERIFIED_RECEIPT")])
++async def test_retained_review_quality(monkeypatch,kind,status):
++    doc=saved()
++    if kind=="missing": doc=None
++    elif kind=="stale": doc=saved(30)
++    elif kind=="future": doc=saved(-1)
++    elif kind=="naive": doc["generated_at"]="2026-12-26T15:00:00"
++    elif kind=="version": doc["review_version"]="legacy"
++    elif kind=="score": doc["overall"]["score"]=float("nan")
++    elif kind=="gate": doc["systems"]["qc"]["gate_decision"]="CLEAR"
++    elif kind=="failed": doc["ok"]=False
++    elif kind=="partial": doc["systems"].pop("options")
++    elif kind=="contradiction": doc["systems"]["qc"]["blockers"]=["blocked"]
++    db,calls=setup(monkeypatch,doc)
++    if kind=="db": db.bot_state.find_one.side_effect=RuntimeError("SECRET_TEST")
++    r=await server.truth_review_overview()
++    assert r["display_receipt"]["status"]==status
++    assert r["display_receipt"]["current_gate"]=="UNKNOWN"
++    assert r["ok"] is (kind=="stale")
++    assert "SECRET_TEST" not in str(r)
++    for call in [*calls.values(),db.bot_state.update_one,db.truth_review_snapshots.insert_one]:
++        call.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_manual_and_weekly_producers_still_write(monkeypatch):
++    db,calls=setup(monkeypatch,None)
++    result=await server.truth_review_refresh()
++    assert result["ok"] is True
++    assert result["overview"]["review_version"]==tr.REVIEW_VERSION
++    calls["refresh_ledger"].assert_awaited_once()
++    calls["_qc_truth"].assert_awaited_once_with(force_refresh=False)
++    db.truth_review_snapshots.insert_one.assert_awaited_once()
++    db.bot_state.update_one.assert_awaited_once()
++    db.truth_review_packets.insert_one.assert_not_awaited()
++    result=await server.truth_review_weekly_packet()
++    assert result["packet_type"]=="weekly_truth_review"
++    assert calls["refresh_ledger"].await_count==2
++    assert calls["_qc_truth"].await_count==2
++    assert db.truth_review_snapshots.insert_one.await_count==2
++    db.truth_review_packets.insert_one.assert_awaited_once()
++    calls["log_activity"].assert_awaited_once()
+--- a/frontend/src/components/TruthReviewPage.jsx
++++ b/frontend/src/components/TruthReviewPage.jsx
+@@ -33,6 +33,7 @@
+   const [packetBusy, setPacketBusy] = useState(false);
+   const [displayError, setDisplayError] = useState("");
+   const [readFailed, setReadFailed] = useState(false);
++  const [receiptStatus, setReceiptStatus] = useState("");
+   const manualPending = useRef(false);
+   const mounted = useRef(false);
+   const pending = useRef(null);
+@@ -49,10 +50,11 @@
+     pending.current = controller;
+     setLoading(true);
+     try {
+-      // The review calls QC/execution producers internally. Preserve its
+-      // cadence and persist:false rather than treating it as a pure cache read.
++      // Ordinary polling reads only the retained producer receipt. Legacy
++      // servers may lack a receipt; never treat their values as live clearance.
+       const response = await axios.get(`${API}/truth_review/overview`, { params: { persist: false }, timeout: 20000, signal: controller.signal });
+       if (mounted.current && !controller.signal.aborted) {
++        setReceiptStatus(response.data?.display_receipt?.status || "UNVERIFIED_RECEIPT");
+         if (!reportShape(response.data)) throw new Error("Invalid Truth Review report");
+         setData(response.data); setReadFailed(false); setDisplayError("");
+       }
+@@ -88,7 +90,7 @@
+       const { data: result } = await axios.post(`${API}/truth_review/refresh`, null, { timeout: 30000 });
+       if (result?.ok !== true || !reportShape(result.overview)) throw new Error("Missing Truth Review receipt");
+       if (!mounted.current) return;
+-      setData(result.overview); setReadFailed(false); setDisplayError("");
++      setData(result.overview); setReceiptStatus("EXPLICIT_REFRESH"); setReadFailed(false); setDisplayError("");
+       // The write already returned the new overview; refresh actual persisted
+       // ledger/packet reads instead of re-reading the overview alone.
+       await Promise.allSettled([ledgerDisplay.refreshAfterMutation(), packetDisplay.refreshAfterMutation()]);
+@@ -114,7 +116,7 @@
+         throw new Error("Missing weekly packet receipt");
+       if (!mounted.current) return;
+       setPackets(previous => [result, ...previous.filter(row => row.generated_at !== result.generated_at || row.week_of !== result.week_of)].slice(0, 8));
+-      if (reportShape(result)) { setData(result); setReadFailed(false); }
++      if (reportShape(result)) { setData(result); setReceiptStatus("EXPLICIT_PACKET"); setReadFailed(false); }
+       setDisplayError("");
+       await Promise.allSettled([packetDisplay.refreshAfterMutation(), ledgerDisplay.refreshAfterMutation()]);
+     } catch (error) {
+@@ -131,12 +133,15 @@
+   const overall = data?.overall || {};
+   const investor = data?.investor_packet || {};
+   const holes = texts(overall.holes);
+-  const score = numeric(overall.score);
++  const rawScore = numeric(overall.score);
++  const score = rawScore != null && rawScore >= 0 && rawScore <= 100 ? rawScore : null;
+   const gate = typeof systems.qc?.gate_decision === "string" ? systems.qc.gate_decision.toUpperCase() : null;
+-  const gateTone = readFailed || !gate || gate === "UNKNOWN" ? muted : gate === "PASS" ? green :
+-    gate === "BLOCK" || gate === "SCOPED_BLOCK" ? red : amber;
+-  const currentScoreTone = readFailed || !gate || gate === "UNKNOWN" ? muted :
+-    gate !== "PASS" ? amber : scoreTone(score);
++  const gateTone = muted;
++  const currentScoreTone = muted;
++  const receiptLabel = ({SAVED_FRESH: "Saved review", SAVED_STALE: "Stale saved review",
++    NO_SAVED_REVIEW: "No saved review", UNAVAILABLE: "Saved review unavailable",
++    UNVERIFIED_RECEIPT: "Unverified review receipt", EXPLICIT_REFRESH: "Explicit refresh receipt",
++    EXPLICIT_PACKET: "Explicit packet receipt"})[receiptStatus] || "Review receipt unverified";
+   const malformed = [
+     ["holes", data, overall.holes, item => typeof item === "string"], ["proof points", data, investor.proof_points, item => typeof item === "string"],
+     ["next actions", data, investor.recommended_next_actions, item => typeof item === "string"], ["scheduler jobs", systems.scheduler, systems.scheduler?.jobs],
+@@ -165,6 +170,9 @@
+         {displayError} {(ledgerDisplay.error || packetDisplay.error) && "Some ledger/packet data could not refresh. Last loaded values may be outdated."}
+         {malformed.length > 0 && ` Unavailable or malformed lists: ${malformed.join(", ")}.`}
+       </div>}
++      <div role="status" data-testid="truth-receipt-state" style={{color:muted, marginBottom:12}}>
++        {readFailed ? "Last read failed. " : ""}{receiptLabel}. All review metrics are historical as of their reported time; current execution clearance is unverified.
++      </div>
+       <div style={{ display: "grid", gap: 18 }}>
+         <section style={hero}>
+           <div>
+@@ -178,7 +186,7 @@
+             <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+               <ShieldCheck size={30} color={currentScoreTone} />
+               <div>
+-                <div data-testid="truth-score-state" style={label}>{readFailed ? "LAST REPORTED READINESS SCORE" : "READINESS SCORE"}</div>
++                <div data-testid="truth-score-state" style={label}>LAST REPORTED READINESS SCORE</div>
+                 <div style={{ ...scoreValue, color: currentScoreTone }}>{score == null ? "UNAVAILABLE" : `${score.toFixed(1)} / 100`}</div>
+               </div>
+             </div>
+@@ -195,8 +203,8 @@
+           <Metric label="OPTIONS CLOSED" value={systems.options?.realized?.sample ?? "--"} sub={`AVG ${pct(systems.options?.realized?.avg_pct)}`} color={metricTone(systems.options?.realized?.avg_pct)} />
+           <Metric label="CASE COURT" value={systems.case_court?.record?.graded ?? "--"} sub="FORWARD GRADED" color={accent2} />
+           <Metric label="KRONOS W/R" value={pct(systems.kronos?.direction_win_rate)} sub={`${systems.kronos?.calendar_days_scored ?? "--"} DAYS`} color={metricTone(numeric(systems.kronos?.direction_win_rate) == null ? null : numeric(systems.kronos.direction_win_rate) - 50)} />
+-          <Metric label="QC GATE" value={readFailed ? "UNVERIFIED" : gate || "--"}
+-            sub={readFailed ? `Last reported: ${gate || "unknown"}` : systems.qc?.truth_grade || "TRUTH"} color={gateTone} />
++          <Metric label="QC GATE" value="UNVERIFIED"
++            sub={`Last reported: ${gate || "unknown"}`} color={gateTone} />
+           <Metric label="LEDGER" value={Array.isArray(ledgerDisplay.data?.events) ? records(ledger).length : "--"} sub="RECENT EVENTS" color={accent} />
+         </section>
+ 
+@@ -209,7 +217,7 @@
+                   <span>{h}</span>
+                 </div>
+               ))}
+-              {!holes.length && <Empty text={Array.isArray(overall.holes) ? "No holes returned by current review." : "Review holes unavailable."} />}
++              {!holes.length && <Empty text={Array.isArray(overall.holes) ? "No holes returned by the saved review." : "Review holes unavailable."} />}
+             </div>
+           </Card>
+           <Card title="INVESTOR PACKET">
+@@ -255,8 +263,8 @@
+           ]} />
+           <SystemCard title="QC / EXECUTION" data={[
+             ["Truth", `${systems.qc?.truth_grade || "-"} / ${systems.qc?.truth_decision || "-"}`],
+-            ["Equity", readFailed ? "UNVERIFIED" : typeof systems.qc?.execution?.equity_execution_enabled !== "boolean" ? "UNAVAILABLE" : systems.qc.execution.equity_execution_enabled ? "ON" : "OFF"],
+-            ["Options", readFailed ? "UNVERIFIED" : typeof systems.qc?.execution?.options_execution_enabled !== "boolean" ? "UNAVAILABLE" : systems.qc.execution.options_execution_enabled ? "ON" : "OFF"],
++            ["Equity (reported)", typeof systems.qc?.execution?.equity_execution_enabled !== "boolean" ? "UNAVAILABLE" : systems.qc.execution.equity_execution_enabled ? "ON" : "OFF"],
++            ["Options (reported)", typeof systems.qc?.execution?.options_execution_enabled !== "boolean" ? "UNAVAILABLE" : systems.qc.execution.options_execution_enabled ? "ON" : "OFF"],
+             ["Blockers", Array.isArray(systems.qc?.blockers) ? systems.qc.blockers.length : "--"],
+           ]} />
+         </section>
+@@ -292,7 +300,7 @@
+                     <div style={jobName}>{text(job.name)}</div>
+                     <div style={jobCron}>{text(job.cron)}</div>
+                   </div>
+-                  <div style={{ color: freshnessTone(job.last_seen_freshness?.label), fontWeight: 900 }}>{text(job.last_seen_freshness?.label || "unseen")}</div>
++                  <div style={{ color: muted, fontWeight: 900 }}>{text(job.last_seen_freshness?.label || "unseen")}</div>
+                   <div style={jobCron}>{shortStamp(job.last_seen_at)}</div>
+                 </div>
+               ))}
+@@ -345,13 +353,6 @@
+   if (n >= 85) return green;
+   if (n >= 70) return amber;
+   return red;
+-}
+-
+-function freshnessTone(v) {
+-  if (v === "fresh") return green;
+-  if (v === "watch") return amber;
+-  if (v === "stale") return red;
+-  return muted;
+ }
+ 
+ function shortStamp(v) {
+--- a/frontend/src/components/FrontendEvidenceReceipts.test.jsx
++++ b/frontend/src/components/FrontendEvidenceReceipts.test.jsx
+@@ -181,3 +181,29 @@
+   expect(container.querySelector('[data-testid="qc-gate-decision"]').textContent).toBe("SCOPED_BLOCK");
+   expect(axios.post.mock.calls[0][0]).toBe("/api/data_quality/refresh");
+ });
++
++test.each(["SAVED_FRESH","SAVED_STALE"])("Truth %s never presents stored PASS as current",async status=>{
++ fixtures["/truth_review/overview"]={...report(),display_receipt:{display_only:true,status,current_gate:"UNKNOWN"}};
++ await render(TruthReviewPage);
++ expect(container.querySelector('[data-testid="truth-receipt-state"]').textContent).toContain(status==="SAVED_STALE"?"Stale saved review":"Saved review");
++ expect(container.querySelector('[data-testid="truth-metric-QC GATE"]').textContent).toContain("UNVERIFIED");
++ expect(container.querySelector('[data-testid="truth-metric-QC GATE"]').textContent).toContain("Last reported: PASS");
++ expect(container.querySelector('[data-testid="truth-metric-QC GATE"]').querySelector('[data-testid="truth-metric-value"]').style.color).not.toBe("rgb(74, 222, 128)");
++ expect(container.textContent).toContain("95.0 / 100");
++});
++test("Truth no retained review does not invent a readiness or gate score",async()=>{
++ fixtures["/truth_review/overview"]={ok:false,display_receipt:{display_only:true,status:"NO_SAVED_REVIEW",current_gate:"UNKNOWN"}};
++ await render(TruthReviewPage);
++ expect(container.querySelector('[data-testid="truth-receipt-state"]').textContent).toContain("No saved review");
++ expect(container.querySelector('[data-testid="truth-metric-QC GATE"]').textContent).toContain("UNVERIFIED");
++ expect(container.textContent).toContain("UNAVAILABLE");
++ expect(container.textContent).not.toContain("0.0 / 100");
++});
++test("Truth explicit producer response retains report but is not current gate clearance",async()=>{
++ await render(TruthReviewPage);
++ axios.post.mockResolvedValueOnce({data:{ok:true,overview:report(90),ledger:{ok:true}}});
++ await click("REFRESH TRUTH");
++ expect(container.querySelector('[data-testid="truth-receipt-state"]').textContent).toContain("Explicit refresh receipt");
++ expect(container.textContent).toContain("90.0 / 100");
++ expect(container.querySelector('[data-testid="truth-metric-QC GATE"]').textContent).toContain("UNVERIFIED");
++});
