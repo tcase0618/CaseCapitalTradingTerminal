@@ -1,0 +1,557 @@
+--- /dev/null
++++ b/backend/services/options_risk_evidence.py
+@@ -0,0 +1,59 @@
++"""Pure description of retained options-risk receipts; no I/O or gate authority."""
++from datetime import datetime, timezone
++import math
++from typing import Any
++
++def _stamp(value: Any, now: datetime) -> datetime | None:
++    if not isinstance(value, str) or "T" not in value:
++        return None
++    try:
++        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return dt if dt.tzinfo is not None and dt <= now else None
++    except (TypeError, ValueError, OverflowError):
++        return None
++
++def _positive_qty(value: Any) -> bool:
++    if isinstance(value, bool):
++        return False
++    try:
++        n = float(value)
++        return math.isfinite(n) and n > 0 and n.is_integer()
++    except (TypeError, ValueError, OverflowError):
++        return False
++
++def describe_options_risk(record: Any, now: datetime | None = None) -> dict[str, Any]:
++    now = now or datetime.now(timezone.utc)
++    r = record if isinstance(record, dict) else {}
++    receipt = r.get("position_fetch_receipt")
++    receipt = receipt if isinstance(receipt, dict) else {}
++    checks = r.get("checks")
++    count = r.get("positions_checked")
++    recorded = (isinstance(checks, list) and type(count) is int and count >= 0
++                and len(checks) == count and all(isinstance(row, dict) for row in checks))
++    attempted = _stamp(r.get("checked_at"), now)
++    observed = _stamp(receipt.get("observed_at"), now)
++    route = r.get("position_route")
++    route_ok = isinstance(route, dict) and route.get("ok") is True and all(
++        isinstance(route.get(key), str) and route[key].strip() for key in ("options_key_id", "base_url")
++    ) and type(route.get("paper_only")) is bool
++    identities = [row.get("symbol") for row in checks] if recorded else []
++    unique = all(isinstance(symbol, str) and symbol.strip() for symbol in identities) and len({symbol.upper() for symbol in identities}) == len(identities)
++    verified = bool(r.get("ok") is True and r.get("position_coverage") == "VERIFIED_RETURNED_SCOPE"
++                    and attempted and observed and 0 <= (attempted - observed).total_seconds() <= 120
++                    and route_ok and receipt.get("status") == "VERIFIED" and receipt.get("http_status") == 200
++                    and type(receipt.get("returned_rows")) is int and recorded and receipt["returned_rows"] == count
++                    and isinstance(r.get("errors"), list) and not r["errors"] and unique
++                    and all(_positive_qty(row.get("qty")) and (stamp := _stamp(row.get("checked_at"), now))
++                            and observed <= stamp <= attempted for row in checks))
++    state = "VERIFIED_RETURNED_SCOPE" if verified else "UNVERIFIED" if r else "MISSING"
++    detail = (f"{count} recorded checks; returned scope only, not current protection." if verified else
++              f"Position coverage unverified; {count if recorded else 'unknown'} recorded checks, not current protection."
++              if r else "Position coverage unverified; no retained risk receipt.")
++    return {"state": state, "recorded_checks": count if recorded else None,
++            "verified_checks": count if verified else None, "detail": detail,
++            "attempted_at": r.get("checked_at") if attempted else None,
++            "source_observed_at": receipt.get("observed_at") if observed and attempted and observed <= attempted else None}
++
++def risk_display_status(attempt_status: str, evidence: dict[str, Any]) -> str:
++    # Historical attempt status, gate, and scheduler cadence stay unchanged.
++    return "UNVERIFIED" if attempt_status == "LIVE" and evidence["state"] != "VERIFIED_RETURNED_SCOPE" else attempt_status
+--- a/backend/services/data_quality.py
++++ b/backend/services/data_quality.py
+@@ -13,6 +13,7 @@
+ from typing import Any
+ 
+ from .db import get_db, log_activity, stamped
++from .options_risk_evidence import describe_options_risk, risk_display_status
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -249,7 +250,7 @@
+     fetched = risk.get("checked_at") or risk.get("created_at")
+     age = _age_minutes(fetched)
+     status, _ = _status_from_age(age, CRITICAL_MAX_AGE_MINUTES["options_risk"])
+-    checks = risk.get("checks") or []
++    checks = [row for row in risk.get("checks", []) if isinstance(row, dict)] if isinstance(risk.get("checks"), list) else []
+     conflicts = [c for c in checks if c.get("data_conflict")]
+     hard_stops = [c for c in checks if c.get("hard_stop_triggered")]
+     warnings = []
+@@ -259,7 +260,7 @@
+         warnings.append(f"{len(hard_stops)} option hard-stop condition")
+     if status == "LIVE" and conflicts:
+         status = "WARN"
+-    return _qc_row(
++    row = _qc_row(
+         "options_risk",
+         "Options Risk Marks",
+         status,
+@@ -273,6 +274,9 @@
+         blocks_trading=status in {"STALE", "MISSING", "DOWN"},
+         execution_scopes=["options"] if status in {"STALE", "MISSING", "DOWN"} else [],
+     )
++
++    evidence = describe_options_risk(risk)
++    return {**row, "evidence": evidence, "display_status": risk_display_status(status, evidence)}
+ 
+ 
+ async def _integration_rows(force_probe: bool = False) -> list[dict[str, Any]]:
+@@ -492,6 +496,10 @@
+             from . import options_desk
+ 
+             payload = await _bounded_attempt(options_desk.monitor_open_positions(enforce_hard_stop=False))
++            evidence = describe_options_risk(payload)
++            if evidence["state"] != "VERIFIED_RETURNED_SCOPE":
++                return _finish_attempt(attempt, "still_down", evidence["detail"],
++                                       trading_impact="risk_coverage_unverified", payload={"evidence": evidence})
+             checks = (payload or {}).get("checks") or []
+             conflicts = [c for c in checks if c.get("data_conflict")]
+             hard_stops = [c for c in checks if c.get("hard_stop_triggered")]
+@@ -780,6 +788,8 @@
+             "warnings": len(warnings),
+             "fallbacks": len(fallback),
+             "live": sum(1 for r in rows if r.get("status") == "LIVE"),
++            "display_live": sum(1 for r in rows if r.get("display_status", r.get("status")) == "LIVE"),
++            "unverified_evidence": sum(1 for r in rows if r.get("evidence", {}).get("state") in {"UNVERIFIED", "MISSING"}),
+             "down": sum(1 for r in rows if r.get("status") == "DOWN"),
+         },
+         "latest_positions": _display_snapshot_totals(latest_positions),
+@@ -847,10 +857,15 @@
+     for attempt in attempts:
+         after_row = after_by_key.get(attempt.get("key")) or {}
+         attempt["after_status"] = after_row.get("status")
++        if attempt.get("key") == "options_risk":
++            attempt["after_display_status"] = after_row.get("display_status") or "UNVERIFIED"
++            attempt["after_evidence"] = after_row.get("evidence")
+         attempt["after_score"] = after_row.get("score")
+         attempt["blocks_trading_after"] = bool(after_row.get("blocks_trading"))
+         if attempt.get("blocks_trading_before") and not attempt.get("blocks_trading_after"):
+-            attempt["trading_impact"] = "blocker_cleared"
++            attempt["trading_impact"] = ("gate_freshness_cleared_coverage_unverified"
++                                         if attempt.get("key") == "options_risk" and (after_row.get("evidence") or {}).get("state") != "VERIFIED_RETURNED_SCOPE"
++                                         else "blocker_cleared")
+ 
+     summary = {
+         "attempted": len(attempts),
+--- a/backend/services/schedule_control.py
++++ b/backend/services/schedule_control.py
+@@ -12,6 +12,7 @@
+ from typing import Any, Awaitable, Callable
+ 
+ from .db import get_db, log_activity, stamped
++from .options_risk_evidence import describe_options_risk, risk_display_status
+ 
+ 
+ RepairFn = Callable[[], Awaitable[dict[str, Any]]]
+@@ -149,7 +150,11 @@
+     from . import options_desk
+ 
+     payload = await options_desk.monitor_open_positions(enforce_hard_stop=False)
+-    return {"ok": True, "outcome": "rechecked", "detail": {"positions_checked": payload.get("positions_checked"), "errors": payload.get("errors")}, "checked_at": payload.get("checked_at")}
++    evidence = describe_options_risk(payload)
++    verified = evidence["state"] == "VERIFIED_RETURNED_SCOPE"
++    return {"ok": verified, "outcome": "rechecked" if verified else "risk_coverage_unverified",
++            "detail": {"positions_checked": evidence["verified_checks"], "recorded_checks": evidence["recorded_checks"],
++                       "errors": payload.get("errors"), "evidence": evidence}, "checked_at": evidence["attempted_at"]}
+ 
+ 
+ async def _repair_earnings() -> dict[str, Any]:
+@@ -296,7 +301,10 @@
+                 status = "STALE"
+                 notes.append(f"scan_mismatch: strategy_screeners={screener_scan_at or 'unknown'} latest={latest_scan_at}")
+         stale = status in {"STALE", "MISSING", "DOWN"}
++        evidence = describe_options_risk(doc) if src.key == "options_risk" else None
++        diagnostic = {"evidence": evidence, "display_status": risk_display_status(status, evidence)} if evidence else {}
+         out.append({
++            **diagnostic,
+             "key": src.key,
+             "label": src.label,
+             "domain": src.domain,
+@@ -338,6 +346,8 @@
+         "summary": {
+             "sources": len(source_rows),
+             "live": sum(1 for r in source_rows if r["status"] == "LIVE"),
++            "display_live": sum(1 for r in source_rows if r.get("display_status", r["status"]) == "LIVE"),
++            "unverified_evidence": sum(1 for r in source_rows if r.get("evidence", {}).get("state") in {"UNVERIFIED", "MISSING"}),
+             "standby": sum(1 for r in source_rows if r["status"] == "STANDBY"),
+             "stale": len(stale),
+             "critical_stale": len(critical_stale),
+--- /dev/null
++++ b/backend/tests/test_options_qc_evidence.py
+@@ -0,0 +1,84 @@
++"""Pure, offline QC and scheduler receipt tests."""
++from datetime import datetime, timezone, timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import data_quality as qc, schedule_control as schedule, options_desk
++
++def risk_packet(**overrides):
++    now=datetime.now(timezone.utc).isoformat()
++    return {"ok":True,"position_coverage":"VERIFIED_RETURNED_SCOPE","checked_at":now,
++            "positions_checked":0,"checks":[],"errors":[],
++            "position_route":{"ok":True,"options_key_id":"fixture","base_url":"https://fixture.invalid","paper_only":True},
++            "position_fetch_receipt":{"status":"VERIFIED","http_status":200,"observed_at":now,"returned_rows":0},
++            **overrides}
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("record,state",[
++    (risk_packet(ok=False,position_coverage="UNVERIFIED",position_fetch_receipt={"status":"UNAVAILABLE","http_status":503}),"UNVERIFIED"),
++    (risk_packet(positions_checked=1),"UNVERIFIED"),
++    (risk_packet(position_fetch_receipt=None),"UNVERIFIED"),
++    (risk_packet(checked_at=(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()),"UNVERIFIED"),
++    (risk_packet(),"VERIFIED_RETURNED_SCOPE"),
++])
++async def test_qc_attempt_freshness_not_proof_of_coverage(monkeypatch,record,state):
++    monkeypatch.setattr(qc,"get_db",lambda:SimpleNamespace(options_desk_risk_checks=SimpleNamespace(find_one=AsyncMock(return_value=record))))
++    result=await qc._options_risk_row()
++    assert result["status"]=="LIVE" and result["blocks_trading"] is False and result["auto_fix"]=="none_needed"
++    assert result["evidence"]["state"]==state
++    assert result["evidence"]["verified_checks"]==(0 if state=="VERIFIED_RETURNED_SCOPE" else None)
++    assert result["display_status"]==("LIVE" if state=="VERIFIED_RETURNED_SCOPE" else "UNVERIFIED")
++    assert qc._needs_remediation(result) is False
++
++@pytest.mark.asyncio
++async def test_scheduler_attempt_not_mistaken_for_verified_source_or_new_repair(monkeypatch):
++    failed=risk_packet(ok=False,position_coverage="UNVERIFIED")
++    monkeypatch.setattr(schedule,"_market_day_now",AsyncMock(return_value=(True,"test")))
++    monkeypatch.setattr(schedule,"_latest_scan_finished_at",AsyncMock(return_value=None))
++    monkeypatch.setattr(schedule,"_latest_doc",AsyncMock(return_value=failed))
++    row=next(x for x in await schedule.rows() if x["key"]=="options_risk")
++    assert row["status"]=="LIVE" and row["stale"] is False
++    assert row["display_status"]=="UNVERIFIED" and row["evidence"]["verified_checks"] is None
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("record,success",[(risk_packet(ok=False,position_coverage="UNVERIFIED"),False),(risk_packet(),True),
++                                           (risk_packet(position_fetch_receipt=None),False)])
++async def test_manual_repairs_report_receipt_outcome_not_just_completion(monkeypatch,record,success):
++    monitor=AsyncMock(return_value=record)
++    monkeypatch.setattr(options_desk,"monitor_open_positions",monitor)
++    result=await schedule._repair_options_risk()
++    assert result["ok"] is success and result["outcome"]==("rechecked" if success else "risk_coverage_unverified")
++    result=await qc._attempt_remediation({"key":"options_risk","status":"LIVE"})
++    assert result["outcome"]==("rechecked_clean" if success else "still_down")
++    assert monitor.await_count==2
++    assert all(c.kwargs=={"enforce_hard_stop":False} for c in monitor.await_args_list)
++
++@pytest.mark.parametrize("scenario",["valid","partial","duplicate","foreign_time","bad_quantity","short","missing_route","bad_count"])
++def test_scoped_risk_rows_and_timestamp_consistency(scenario):
++    from services.options_risk_evidence import describe_options_risk
++    record=risk_packet()
++    check={"symbol":"AAA261218C00100000","checked_at":record["checked_at"],"qty":2}
++    record["checks"]=[check];record["positions_checked"]=1;record["position_fetch_receipt"]["returned_rows"]=1
++    if scenario=="partial":record["errors"]=[{"reason":"position_read_partial"}]
++    if scenario=="duplicate":
++        record["checks"].append({**check,"symbol":check["symbol"].lower()});record["positions_checked"]=2;record["position_fetch_receipt"]["returned_rows"]=2
++    if scenario=="foreign_time":check["checked_at"]=(datetime.now(timezone.utc)+timedelta(seconds=30)).isoformat()
++    if scenario=="bad_quantity":check["qty"]=True
++    if scenario=="short":check["qty"]=-1
++    if scenario=="missing_route":record["position_route"]=None
++    if scenario=="bad_count":record["position_fetch_receipt"]["returned_rows"]=2
++    result=describe_options_risk(record)
++    assert result["verified_checks"]==(1 if scenario=="valid" else None)
++    assert result["recorded_checks"]==len(record["checks"])
++    assert result["state"]==("VERIFIED_RETURNED_SCOPE" if scenario=="valid" else "UNVERIFIED")
++
++@pytest.mark.asyncio
++async def test_stale_attempt_retains_original_gate_and_repair_cadence(monkeypatch):
++    timestamp=(datetime.now(timezone.utc)-timedelta(minutes=10)).isoformat()
++    record=risk_packet(ok=False,checked_at=timestamp,position_coverage="UNVERIFIED")
++    monkeypatch.setattr(qc,"get_db",lambda:SimpleNamespace(options_desk_risk_checks=SimpleNamespace(find_one=AsyncMock(return_value=record))))
++    result=await qc._options_risk_row()
++    assert result["status"]==result["display_status"]=="STALE"
++    assert result["blocks_trading"] is True and result["execution_scopes"]==["options"]
++    assert result["auto_fix"]=="instant_repull" and qc._needs_remediation(result)
++    assert result["evidence"]["verified_checks"] is None
+--- /dev/null
++++ b/frontend/src/components/OptionsRiskEvidence.js
+@@ -0,0 +1,13 @@
++// Display-only. The returned gate decision and scheduler repair flags are
++// unchanged. A recent attempt is not a verified broker risk receipt.
++export const optionsRiskUnverified = row => row?.key === "options_risk" &&
++  (row.evidence?.state !== "VERIFIED_RETURNED_SCOPE" ||
++   !Number.isInteger(row.evidence?.verified_checks) || row.evidence.verified_checks < 0);
++
++export const riskEvidenceStatus = row => optionsRiskUnverified(row) &&
++  ["LIVE","PASS"].includes(row?.status) ? "UNVERIFIED" : row?.status;
++
++export const riskEvidenceDetail = row => row?.key === "options_risk"
++  ? (typeof row.evidence?.detail === "string" && row.evidence.detail.trim()
++    ? row.evidence.detail : "Position coverage unverified; no scoped receipt.")
++  : null;
+--- a/frontend/src/components/QualityPage.jsx
++++ b/frontend/src/components/QualityPage.jsx
+@@ -3,6 +3,7 @@
+ import { guardedPost } from "./guardedPost";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
++import { optionsRiskUnverified, riskEvidenceStatus, riskEvidenceDetail } from "./OptionsRiskEvidence";
+ import { CalendarClock, RefreshCw, ShieldCheck, ShieldAlert, Zap, Wrench } from "lucide-react";
+ import { API } from "../config";
+ import { CrtShell } from "./CrtShell";
+@@ -24,7 +25,7 @@
+ 
+ function tone(status) {
+   if (status === "LIVE") return "#4ade80";
+-  if (status === "WARN") return "#fbbf24";
++  if (status === "WARN" || status === "UNVERIFIED") return "#fbbf24";
+   if (status === "FALLBACK") return "#f59e0b";
+   if (status === "STALE" || status === "MISSING") return "#fb7185";
+   if (status === "DOWN") return "#ef4444";
+@@ -188,9 +189,11 @@
+   const blockers = Array.isArray(rawBlockers) ? rawBlockers.filter(validBlocker) : [];
+   const blockersKnown = Array.isArray(rawBlockers) && rawBlockers.length === blockers.length;
+   const fallback = checks.filter(c => c.status === "FALLBACK");
+-  const warnings = checks.filter(c => c.status === "WARN" || texts(c.warnings).length);
++  const evidenceUnknown = checks.some(optionsRiskUnverified);
++  const warnings = checks.filter(c => c.status === "WARN" || texts(c.warnings).length || optionsRiskUnverified(c));
++  const currentCritical = critical.filter(c=>["LIVE","PASS"].includes(riskEvidenceStatus(c))).length;
+   const gateKnown = typeof data?.trading_gate?.decision === "string";
+-  const gateOk = !readFailed && gateKnown && data.trading_gate.decision === "ALLOW" && blockersKnown && blockers.length === 0;
++  const gateOk = !evidenceUnknown && !readFailed && gateKnown && data.trading_gate.decision === "ALLOW" && blockersKnown && blockers.length === 0;
+   const remediation = data?.remediation || {};
+   const attempts = records(remediation.attempts);
+   const malformed = [
+@@ -239,6 +242,7 @@
+         <SchedulerPanel
+           scheduler={scheduler}
+           loading={loading}
++          readFailed={Boolean(schedulerDisplay.error)}
+           watchdogRunning={watchdogRunning}
+           runWatchdog={runWatchdog}
+           repairing={repairing}
+@@ -246,11 +250,12 @@
+         />
+       ) : (
+       <div style={{ display: "grid", gap: 18 }}>
++        {evidenceUnknown && <div role="status" style={{color:"#fbbf24"}}>Options risk coverage unverified. Gate and scores are reported policy results, not verified protection.</div>}
+         <DataConfidenceStrip
+           items={[
+             { label: "Trading Gate", value: readFailed ? "UNVERIFIED" : data?.trading_gate?.decision || "CHECKING" },
+-            { label: "Execution Score", value: data?.execution_score == null ? "--" : readFailed ? `LAST ${data.execution_score}` : `${data.execution_score}`, color: readFailed ? muted : data?.execution_score >= 100 ? "#4ade80" : data?.execution_score >= 65 ? "#fbbf24" : "#f87171" },
+-            { label: "Critical Checks", value: Array.isArray(data?.checks) ? `${critical.filter(c => c.status === "LIVE" || c.status === "PASS").length}/${critical.length}` : "--", color: readFailed || !Array.isArray(data?.checks) ? muted : critical.every(c => !c.blocks_trading) ? "#4ade80" : "#f87171" },
++            { label: "Execution Score", value: data?.execution_score == null ? "--" : readFailed ? `LAST ${data.execution_score}` : `${data.execution_score}`, color: readFailed ? muted : evidenceUnknown ? "#fbbf24" : data?.execution_score >= 100 ? "#4ade80" : data?.execution_score >= 65 ? "#fbbf24" : "#f87171" },
++            { label: "Critical Checks", value: Array.isArray(data?.checks) ? `${currentCritical}/${critical.length}` : "--", color: readFailed || !Array.isArray(data?.checks) ? muted : critical.some(c=>c.blocks_trading)?"#f87171":evidenceUnknown?"#fbbf24":"#4ade80" },
+             { label: "Fallbacks", value: Array.isArray(data?.checks) ? fallback.length : "--", color: fallback.length ? "#fbbf24" : muted, detail: "display-only tolerated" },
+             { label: "Warnings", value: Array.isArray(data?.checks) ? warnings.length : "--", color: warnings.length ? "#fbbf24" : muted },
+             { label: "Auto Remediation", value: remediation.pending_count == null ? "UNAVAILABLE" : remediation.pending_count ? "PENDING" : "CLEAR", detail: shortStamp(remediation.last_run_at) },
+@@ -270,7 +275,7 @@
+               {gateOk ? <ShieldCheck size={28} color={accent2} /> : <ShieldAlert size={28} color="#ef4444" />}
+               <div>
+                 <div style={gateLabel}>TRADING GATE</div>
+-                <div data-testid="qc-gate-decision" style={{ ...gateValue, color: readFailed || !gateKnown ? muted : gateOk ? accent2 : "#ef4444" }}>{readFailed ? "UNVERIFIED" : text(data?.trading_gate?.decision)}</div>
++                <div data-testid="qc-gate-decision" style={{ ...gateValue, color: readFailed || !gateKnown ? muted : gateOk ? accent2 : evidenceUnknown && data?.trading_gate?.decision==="ALLOW" ? "#fbbf24" : "#ef4444" }}>{readFailed ? "UNVERIFIED" : text(data?.trading_gate?.decision)}</div>
+                 {readFailed && <div style={{ color: muted }}>Last reported: {text(data?.trading_gate?.decision)}</div>}
+               </div>
+             </div>
+@@ -280,9 +285,9 @@
+         </section>
+ 
+         <section style={metricsGrid}>
+-          <Metric label="EXECUTION SCORE" value={loading ? "--" : `${data?.execution_score ?? "--"}`} sub={readFailed ? "LAST REPORTED" : data?.trading_gate?.decision || "GATE"} color={readFailed ? muted : (data?.execution_score || 0) >= 100 ? "#4ade80" : "#fbbf24"} />
+-          <Metric label="DATA QUALITY" value={loading ? "--" : `${data?.data_score ?? data?.score ?? "--"}`} sub="ALL SOURCES" color={accent} />
+-          <Metric label="CRITICAL SCORE" value={loading ? "--" : `${data?.critical_score ?? "--"}`} sub={`${critical.length} CRITICAL`} color={accent2} />
++          <Metric label="EXECUTION SCORE" value={loading ? "--" : `${data?.execution_score ?? "--"}`} sub={readFailed ? "LAST REPORTED" : evidenceUnknown ? "REPORTED · COVERAGE UNKNOWN" : data?.trading_gate?.decision || "GATE"} color={readFailed ? muted : evidenceUnknown ? "#fbbf24" : (data?.execution_score || 0) >= 100 ? "#4ade80" : "#fbbf24"} />
++          <Metric label="DATA QUALITY" value={loading ? "--" : `${data?.data_score ?? data?.score ?? "--"}`} sub={evidenceUnknown?"REPORTED · COVERAGE UNKNOWN":"ALL SOURCES"} color={accent} />
++          <Metric label="CRITICAL SCORE" value={loading ? "--" : `${data?.critical_score ?? "--"}`} sub={evidenceUnknown?"REPORTED · COVERAGE UNKNOWN":`${critical.length} CRITICAL`} color={evidenceUnknown?"#fbbf24":accent2} />
+           <Metric label="BLOCKERS" value={blockersKnown ? blockers.length : "--"} sub="TRADING IMPACT" color={blockers.length ? "#ef4444" : muted} />
+           <Metric label="WARNINGS" value={Array.isArray(data?.checks) ? warnings.length : "--"} sub="REVIEW" color={warnings.length ? "#fbbf24" : muted} />
+           <Metric label="FALLBACKS" value={Array.isArray(data?.checks) ? fallback.length : "--"} sub="DISPLAY-ONLY RISK" color={fallback.length ? "#f59e0b" : muted} />
+@@ -308,11 +313,11 @@
+               <div key={`${a.key || idx}-${idx}`} style={fixRow}>
+                 <div>
+                   <div style={qTitle}>{a.label || a.key}</div>
+-                  <div style={qDetail}>{a.action || "probe"} / {a.before_status || "-"} -> {a.after_status || "-"}</div>
++                  <div style={qDetail}>{a.action || "probe"} / {a.before_status || "-"} -> {a.key==="options_risk" ? a.after_display_status || "UNVERIFIED" : a.after_status || "-"}</div>
+                 </div>
+                 <span style={{ ...badge, color: outcomeTone(a.outcome), borderColor: `${outcomeTone(a.outcome)}66`, background: `${outcomeTone(a.outcome)}12` }}>{String(text(a.outcome)).toUpperCase()}</span>
+                 <div style={{ ...qDetail, fontSize: 11 }}>{a.detail || "-"}</div>
+-                <div style={{ color: a.blocks_trading_after ? "#ef4444" : "#4ade80", fontSize: 11, fontWeight: 900 }}>
++                <div style={{ color: a.blocks_trading_after ? "#ef4444" : a.key==="options_risk" && a.after_evidence?.state!=="VERIFIED_RETURNED_SCOPE"?"#fbbf24":"#4ade80", fontSize: 11, fontWeight: 900 }}>
+                   {a.blocks_trading_after ? "BLOCKS" : a.trading_impact || "NO BLOCK"}
+                 </div>
+               </div>
+@@ -352,12 +357,12 @@
+                 {sourceRows.map(row => (
+                   <tr key={row.key} style={{ borderTop: hairline }}>
+                     <Td strong>{row.label}</Td>
+-                    <Td><Badge status={row.status} /></Td>
+-                    <Td color={tone(row.status)}>{row.score}</Td>
++                    <Td><Badge status={riskEvidenceStatus(row)} /></Td>
++                    <Td color={optionsRiskUnverified(row)?muted:tone(row.status)}>{optionsRiskUnverified(row)?`${row.score} (reported)`:row.score}</Td>
+                     <Td>{fmtAge(row.age_minutes)}</Td>
+-                    <Td color={row.blocks_trading ? "#ef4444" : "#4ade80"}>{row.blocks_trading ? "BLOCK" : row.critical ? "CLEAR" : "DISPLAY"}</Td>
+-                    <Td color={row.auto_fix === "none_needed" ? "#4ade80" : accent}>{String(text(row.auto_fix)).replaceAll("_", " ").toUpperCase()}</Td>
+-                    <Td muted>{[text(row.detail), ...texts(row.warnings)].filter(Boolean).join(" / ") || "-"}</Td>
++                    <Td color={row.blocks_trading ? "#ef4444" : optionsRiskUnverified(row)?"#fbbf24":"#4ade80"}>{row.blocks_trading ? "BLOCK" : optionsRiskUnverified(row)?"UNVERIFIED":row.critical ? "CLEAR" : "DISPLAY"}</Td>
++                    <Td color={optionsRiskUnverified(row)?"#fbbf24":row.auto_fix === "none_needed" ? "#4ade80" : accent}>{optionsRiskUnverified(row)?"CHECK COVERAGE":String(text(row.auto_fix)).replaceAll("_", " ").toUpperCase()}</Td>
++                    <Td muted>{[riskEvidenceDetail(row)||text(row.detail), ...texts(row.warnings)].filter(Boolean).join(" / ") || "-"}</Td>
+                   </tr>
+                 ))}
+               </tbody>
+@@ -441,12 +446,12 @@
+     <div style={qrow}>
+       <div>
+         <div style={qTitle}>{text(row.label)}</div>
+-        <div style={qDetail}>{text(row.source)} / age {fmtAge(row.age_minutes)}</div>
++        <div style={qDetail}>{text(row.source)} / attempt age {fmtAge(row.age_minutes)}{riskEvidenceDetail(row)&&` / ${riskEvidenceDetail(row)}`}</div>
+       </div>
+-      <Badge status={row.status} />
+-      <div style={{ ...qScore, color: tone(row.status) }}>{text(row.score)}</div>
+-      <div style={{ color: row.blocks_trading ? "#ef4444" : "#4ade80", fontSize: 11, fontWeight: 800 }}>
+-        {row.blocks_trading ? "BLOCK" : "CLEAR"}
++      <Badge status={riskEvidenceStatus(row)} />
++      <div style={{ ...qScore, color: optionsRiskUnverified(row)?muted:tone(row.status) }}>{optionsRiskUnverified(row)?`${row.score} (reported)`:text(row.score)}</div>
++      <div style={{ color: row.blocks_trading ? "#ef4444" : optionsRiskUnverified(row)?"#fbbf24":"#4ade80", fontSize: 11, fontWeight: 800 }}>
++        {row.blocks_trading ? "BLOCK" : optionsRiskUnverified(row)?"UNVERIFIED":"CLEAR"}
+       </div>
+     </div>
+   );
+@@ -469,18 +474,20 @@
+   return <div style={{ color: muted, padding: 16, border: hairline }}>{text}</div>;
+ }
+ 
+-function SchedulerPanel({ scheduler, loading, watchdogRunning, runWatchdog, repairing, repairSource }) {
++function SchedulerPanel({ scheduler, loading, readFailed, watchdogRunning, runWatchdog, repairing, repairSource }) {
+   const rows = records(scheduler?.rows);
+   const jobs = records(scheduler?.jobs);
+   const summary = scheduler?.summary || {};
+   const last = scheduler?.last_watchdog || {};
+   const staleRows = rows.filter(r => r.stale);
++  const evidenceUnknown=rows.some(optionsRiskUnverified);
++  const evidenceLive=Array.isArray(scheduler?.rows)?rows.filter(r=>riskEvidenceStatus(r)==="LIVE").length:null;
+   return (
+     <div style={{ display: "grid", gap: 18 }}>
+       <DataConfidenceStrip
+         items={[
+           { label: "Sources", value: loading ? "--" : summary.sources ?? rows.length },
+-          { label: "Live", value: summary.live ?? "--", color: "#4ade80" },
++          { label: "Live", value: readFailed?"LAST "+(evidenceLive??"--"):evidenceLive??"--", color: readFailed?muted:evidenceUnknown?"#fbbf24":"#4ade80" },
+           { label: "Standby", value: summary.standby ?? "--", color: accent },
+           { label: "Stale", value: summary.stale ?? "--", color: (summary.stale || 0) ? "#fbbf24" : muted },
+           { label: "Critical Stale", value: summary.critical_stale ?? "--", color: (summary.critical_stale || 0) ? "#ef4444" : muted },
+@@ -498,8 +505,8 @@
+           <div style={{ display: "flex", justifyContent: "space-between", gap: 14, alignItems: "center" }}>
+             <div>
+               <div style={gateLabel}>WATCHDOG</div>
+-              <div style={{ ...gateValue, color: (summary.critical_stale || 0) ? "#ef4444" : accent2 }}>
+-                {summary.critical_stale == null ? "UNAVAILABLE" : summary.critical_stale ? "REPAIR" : "ARMED"}
++              <div style={{ ...gateValue, color: readFailed?muted:(summary.critical_stale || 0) ? "#ef4444" : evidenceUnknown?"#fbbf24":accent2 }}>
++                {readFailed?"LAST LOADED":summary.critical_stale == null ? "UNAVAILABLE" : summary.critical_stale ? "REPAIR" : evidenceUnknown?"EVIDENCE UNVERIFIED":"ARMED"}
+               </div>
+             </div>
+             <button onClick={runWatchdog} disabled={watchdogRunning} style={secondaryButton}>
+@@ -536,12 +543,12 @@
+                 <tr key={row.key} style={{ borderTop: hairline }}>
+                   <Td strong>{row.label}</Td>
+                   <Td muted>{row.domain}</Td>
+-                  <Td><Badge status={row.status} /></Td>
++                  <Td><Badge status={riskEvidenceStatus(row)} /></Td>
+                   <Td>{fmtAge(row.age_minutes)}</Td>
+                   <Td>{fmtAge(row.max_age_minutes)}</Td>
+-                  <Td color={row.critical ? (row.stale ? "#ef4444" : "#4ade80") : muted}>{row.critical ? (row.stale ? "IMPACT" : "CLEAR") : "DISPLAY"}</Td>
++                  <Td color={row.critical ? (row.stale ? "#ef4444" : optionsRiskUnverified(row)?"#fbbf24":"#4ade80") : muted}>{row.critical ? (row.stale ? "IMPACT" : optionsRiskUnverified(row)?"UNVERIFIED":"CLEAR") : "DISPLAY"}</Td>
+                   <Td color={accent}>{String(row.repair || "-").replaceAll("_", " ").toUpperCase()}</Td>
+-                  <Td muted>{row.cadence}</Td>
++                  <Td muted>{[row.cadence,riskEvidenceDetail(row)].filter(Boolean).join(" / ")}</Td>
+                 </tr>
+               ))}
+             </tbody>
+@@ -578,7 +585,7 @@
+         <div style={qTitle}>{row.label}</div>
+         <div style={qDetail}>{row.domain} / age {fmtAge(row.age_minutes)} / max {fmtAge(row.max_age_minutes)}</div>
+       </div>
+-      <Badge status={row.status} />
++      <Badge status={riskEvidenceStatus(row)} />
+       <div style={{ color: row.critical ? "#ef4444" : "#fbbf24", fontSize: 11, fontWeight: 900 }}>
+         {row.critical ? "EXECUTION SOURCE" : "DISPLAY SOURCE"}
+       </div>
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -10,6 +10,7 @@
+ import { CrtShell, tokens } from "./CrtShell";
+ import { DataConfidenceStrip, DataTableShell, SourceBadge } from "./Institutional";
+ import DisplayReadStatus from "./DisplayReadStatus";
++import { optionsRiskUnverified } from "./OptionsRiskEvidence";
+ 
+ const { accent, accent2, dim, muted, labelLight, hairline, pageBg } = tokens;
+ 
+@@ -430,6 +431,7 @@
+       }>
+       {loadWarning && <div style={{ marginBottom: 12, padding: "10px 14px", border: "1px solid #f87171", color: "#f87171", background: "rgba(248,113,113,0.08)", fontSize: 11, letterSpacing: "0.08em" }}>{loadWarning}</div>}
+       <DisplayReadStatus sources={displayReads} states={readStates} />
++      {Array.isArray(qualityOverview?.checks) && qualityOverview.checks.some(optionsRiskUnverified) && <div role="status" style={{color:"#fbbf24",marginBottom:12}}>Options risk coverage unverified. Reported execution score is not verified protection.</div>}
+       {qualityOverview?.ok === false && <div style={{ marginBottom: 12, padding: "10px 14px", border: "1px solid #fbbf24", color: "#fbbf24", background: "rgba(251,191,36,0.08)", fontSize: 11, letterSpacing: "0.08em" }}>
+         DATA READINESS: {qualityOverview?.trading_gate?.decision || "CHECK"} {qualityOverview?.trading_gate?.reason ? `| ${qualityOverview.trading_gate.reason}` : "| inspect QUALITY for source-level detail"}
+       </div>}
+@@ -440,7 +442,7 @@
+           { label: "Portfolio Manager", value: pmState.value, color: pmState.color },
+           { label: "Trade Floor", value: tradeFloorState.value, color: tradeFloorState.color },
+           { label: "Execution Gate", value: gateDecision, color: gateColor },
+-          { label: "Execution Score", value: qualityOverview?.execution_score == null ? "--" : qualityOverview.execution_score, color: Number(qualityOverview?.execution_score || 0) >= 100 ? "#4ade80" : "#fbbf24" },
++          { label: "Execution Score", value: qualityOverview?.execution_score == null ? "--" : qualityOverview.execution_score, color: Array.isArray(qualityOverview?.checks) && qualityOverview.checks.some(optionsRiskUnverified) ? "#fbbf24" : Number(qualityOverview?.execution_score || 0) >= 100 ? "#4ade80" : "#fbbf24" },
+           { label: "Data Quality", value: qualityOverview?.data_score ?? qualityOverview?.score ?? "CHECKING" },
+           { label: "Last Complete Sync (ET)", value: lastUpdated ? fmtTime(lastUpdated) : "--", color: loadWarning ? "#fbbf24" : accent2 },
+         ]}
+@@ -761,7 +763,7 @@
+         })}
+       </DataTableShell>
+       {!rows.length && <Empty text="No quality integrations loaded." />}
+-      <div style={qualityScore}>OVERALL QUALITY SCORE <span>{score} / 100</span></div>
++      <div style={qualityScore}>{Array.isArray(qualityOverview?.checks) && qualityOverview.checks.some(optionsRiskUnverified) ? "REPORTED QUALITY SCORE · COVERAGE UNKNOWN" : "OVERALL QUALITY SCORE"} <span>{score} / 100</span></div>
+       <div style={{ ...rejectionTitle, marginTop: 9, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+         PRICE SOURCE:
+         <SourceBadge source={priceSource?.provider || priceSource?.source || "--"} status={priceSource?.provider || priceSource?.source ? "CONFIGURED" : "UNKNOWN"} />
+--- a/frontend/src/components/FrontendEvidenceReceipts.test.jsx
++++ b/frontend/src/components/FrontendEvidenceReceipts.test.jsx
+@@ -112,3 +112,48 @@
+  expect(container.textContent).toContain("Weekly packet history unavailable");
+  expect(container.textContent).not.toContain("No weekly truth packets generated yet");
+ });
++
++const failedRiskRow={key:"options_risk",label:"Options Risk Marks",status:"LIVE",critical:true,blocks_trading:false,stale:false,score:100,age_minutes:0,source:"alpaca_positions_first",auto_fix:"none_needed",detail:"0 option positions checked",display_status:"UNVERIFIED",evidence:{state:"UNVERIFIED",recorded_checks:0,verified_checks:null,detail:"Position coverage unverified; retained attempt only."}};
++test("QC does not present a fresh failed options sweep as a clear source",async()=>{
++  fixtures["/data_quality/overview"]={...qc(),checks:[failedRiskRow]};
++  await render(QualityPage);
++  expect(container.textContent).toContain("Options risk coverage unverified");
++  expect(container.textContent).toContain("0/1");
++  expect(container.textContent).toContain("Position coverage unverified");
++  expect(container.querySelector('[data-testid="qc-gate-decision"]').textContent).toBe("ALLOW"); // the actual reported gate is unchanged
++  expect(container.querySelector('[data-testid="qc-gate-decision"]').style.color).not.toBe("rgb(94, 234, 212)");
++  const row=[...container.querySelectorAll("tr")].find(r=>r.textContent.includes("Options Risk Marks"));
++  expect(row.textContent).toContain("UNVERIFIED");
++  expect(row.textContent).not.toContain("CLEAR");
++});
++test("scheduler fresh attempt with failed evidence is not live and is not added to repair queue",async()=>{
++  fixtures["/scheduler/overview"]={ok:true,rows:[failedRiskRow],jobs:[],summary:{sources:1,live:1,standby:0,stale:0,critical_stale:0}};
++  await render(QualityPage);await click("SCHEDULER");
++  expect(container.textContent).toContain("EVIDENCE UNVERIFIED");
++  expect(container.textContent).toContain("No stale scheduler sources returned.");
++  const row=[...container.querySelectorAll("tr")].find(r=>r.textContent.includes("Options Risk Marks"));
++  expect(row.textContent).toContain("UNVERIFIED");
++  expect(row.textContent).not.toContain("CLEAR");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++test("verified returned empty options receipt keeps a valid zero and live status",async()=>{
++  const good={...failedRiskRow,display_status:"LIVE",evidence:{state:"VERIFIED_RETURNED_SCOPE",recorded_checks:0,verified_checks:0,detail:"0 recorded checks; not current protection."}};
++  fixtures["/data_quality/overview"]={...qc(),checks:[good]};
++  await render(QualityPage);
++  expect(container.textContent).toContain("1/1");
++  expect(container.textContent).toContain("0 recorded checks");
++  expect(container.textContent).not.toContain("Options risk coverage unverified");
++});
++test("unknown coverage cannot make a reported blocked gate look merely clear",async()=>{
++  fixtures["/data_quality/overview"]={...qc("SCOPED_BLOCK"),checks:[{...failedRiskRow,blocks_trading:true,status:"STALE"}]};
++  await render(QualityPage);
++  expect(container.querySelector('[data-testid="qc-gate-decision"]').textContent).toBe("SCOPED_BLOCK");
++  expect(container.querySelector('[data-testid="qc-gate-decision"]').style.color).toBe("rgb(239, 68, 68)");
++});
++test("older server receipt without coverage field is not treated as verified",async()=>{
++  const {evidence,display_status,...legacy}=failedRiskRow;
++  fixtures["/data_quality/overview"]={...qc(),checks:[legacy]};
++  await render(QualityPage);
++  expect(container.textContent).toContain("Options risk coverage unverified");
++  expect(container.textContent).toContain("no scoped receipt");
++});
