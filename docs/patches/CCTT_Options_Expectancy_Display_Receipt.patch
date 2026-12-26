@@ -1,0 +1,355 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -2993,7 +2993,7 @@
+ @api.get("/options_desk/expectancy")
+ async def options_desk_expectancy():
+     from services import expectancy_ledger
+-    return await expectancy_ledger.weekly_expectancy_report()
++    return await expectancy_ledger.display_expectancy_report()
+ 
+ 
+ @api.get("/options_desk/tail")
+--- a/backend/services/expectancy_ledger.py
++++ b/backend/services/expectancy_ledger.py
+@@ -6,7 +6,9 @@
+ """
+ from __future__ import annotations
+ 
++from collections import Counter
+ from datetime import datetime, timezone
++import math
+ from typing import Any
+ 
+ from .db import get_db, stamped
+@@ -161,3 +163,117 @@
+         "tail": await lane_expectancy("TAIL", window=100),
+         "throttle": await check_lane_throttle(),
+     }
++
++def _display_number(value: Any) -> float | None:
++    # The retained ledger writes numeric values. A boolean/string is not a
++    # verified financial observation, even if float() would accept it.
++    if isinstance(value, bool) or not isinstance(value, (int, float)):
++        return None
++    try:
++        return float(value) if math.isfinite(value) else None
++    except (OverflowError, ValueError):
++        return None
++
++
++def _display_timestamp(value: Any) -> datetime | None:
++    if not isinstance(value, str):
++        return None
++    try:
++        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return dt if dt.tzinfo is not None and dt <= datetime.now(timezone.utc) else None
++    except (ValueError, OverflowError):
++        return None
++
++
++async def _reported_lane_display(lane: str, window: int = 100) -> dict[str, Any]:
++    """Summarize retained reported fill-return fields, not execution truth.
++
++    This neither calls the production throttle calculation nor subtracts
++    an estimated spread a second time from the recorded fill return.
++    """
++    result = {"lane": lane, "basis": "SAVED_REPORTED_FILL_RETURN", "window": window,
++              "receipt_status": "UNAVAILABLE", "returned_rows": None,
++              "sample_size": None, "excluded_rows": None, "reported_mean_pct": None,
++              "win_rate": None, "avg_spread_cost": None, "spread_sample_size": None,
++              "latest_closed_at": None, "bounded_scope": True}
++    try:
++        rows = await get_db().options_expectancy.find({"lane": lane}, {"_id": 0}).sort("closed_at", -1).to_list(window)
++        if not isinstance(rows, list):
++            return result
++        ids = Counter(r.get("trade_id") for r in rows if isinstance(r, dict) and isinstance(r.get("trade_id"), str))
++        valid = []
++        for r in rows:
++            if not isinstance(r, dict) or r.get("lane") != lane:
++                continue
++            ident = r.get("trade_id")
++            if not isinstance(ident, str) or not ident.strip() or ids[ident] != 1:
++                continue
++            closed = _display_timestamp(r.get("closed_at"))
++            pnl = _display_number(r.get("pnl_pct_actual_fill"))
++            # No mid-price fallback or fabricated zero; retained values
++            # are only reported, not independently matched broker fills.
++            if closed is None or pnl is None:
++                continue
++            spread = _display_number(r.get("spread_cost_paid"))
++            valid.append((pnl, spread if spread is not None and spread >= 0 else None, closed))
++        pnls = [v[0] for v in valid]
++        spreads = [v[1] for v in valid if v[1] is not None]
++        n = len(valid)
++        result.update(receipt_status="RETAINED_ROWS" if rows else "RETAINED_EMPTY",
++                      returned_rows=len(rows), sample_size=n, excluded_rows=len(rows)-n,
++                      reported_mean_pct=round(math.fsum(x/n for x in pnls), 4) if n else None,
++                      win_rate=round(sum(x>0 for x in pnls)/n*100, 2) if n else None,
++                      avg_spread_cost=round(math.fsum(x/len(spreads) for x in spreads),4) if spreads else None,
++                      spread_sample_size=len(spreads),
++                      latest_closed_at=max(v[2] for v in valid).isoformat() if valid else None)
++    except Exception:
++        # One source may fail independently of the other lane or throttle.
++        pass
++    return result
++
++
++async def _saved_throttle_display() -> dict[str, Any]:
++    result = {"receipt_status": "UNAVAILABLE", "generated_at": None,
++              "throttles": {}, "invalid_lanes": None, "saved_only": True}
++    try:
++        doc = await get_db().options_lane_throttle.find_one({"_id": "latest"}, {"_id": 0})
++        if doc is None:
++            result["receipt_status"] = "NO_SAVED_RECEIPT"
++            return result
++        if not isinstance(doc, dict) or _display_timestamp(doc.get("generated_at")) is None or not isinstance(doc.get("throttles"), dict):
++            result["receipt_status"] = "UNVERIFIED_RECEIPT"
++            return result
++        result["generated_at"] = doc["generated_at"]
++        invalid = 0
++        for lane, item in doc["throttles"].items():
++            mult = _display_number(item.get("multiplier")) if isinstance(item, dict) else None
++            stats = item.get("stats") if isinstance(item, dict) else None
++            # Only a coherent saved record is shown. No inspection of
++            # current eligibility, and no calculation of a replacement.
++            if (not isinstance(lane, str) or not lane.strip() or mult not in (0., .5, 1.)
++                or not isinstance(stats, dict) or stats.get("strategy_lane") != lane
++                or stats.get("lane") not in ("GRIND", "TAIL")
++                or isinstance(stats.get("sample_size"), bool)
++                or not isinstance(stats.get("sample_size"), int) or stats["sample_size"] < 0
++                or _display_number(stats.get("expectancy_pct")) is None):
++                invalid += 1
++                continue
++            result["throttles"][lane] = {"multiplier": mult, "stats": {
++                "lane": stats["lane"], "strategy_lane": lane, "sample_size": stats["sample_size"],
++                "expectancy_pct": stats["expectancy_pct"]}}
++        result["invalid_lanes"] = invalid
++        result["receipt_status"] = ("PARTIAL_RECEIPT" if invalid else
++                                    "SAVED_RECORDED" if doc["throttles"] else "SAVED_EMPTY")
++    except Exception:
++        pass
++    return result
++
++
++async def display_expectancy_report() -> dict[str, Any]:
++    """Operator display only; never recalculate or persist sizing authority."""
++    return {"ok": True, "generated_at": _now(),
++            "display_receipt": {"display_only": True, "basis": "BOUNDED_RETAINED_LEDGER",
++                                "broker_fill_continuity": "NOT_VERIFIED"},
++            "grind": await _reported_lane_display("GRIND"),
++            "tail": await _reported_lane_display("TAIL"),
++            "throttle": await _saved_throttle_display()}
+--- /dev/null
++++ b/backend/tests/test_options_expectancy_display.py
+@@ -0,0 +1,83 @@
++from copy import deepcopy
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++import pytest
++import server
++from services import expectancy_ledger as ledger
++
++WHEN="2026-12-24T18:00:00Z"
++
++def row(id, value, lane="GRIND", **kw):
++    return {"trade_id":id,"lane":lane,"strategy_lane":"SWING","closed_at":WHEN,
++            "pnl_pct_actual_fill":value,"pnl_pct":10,**kw}
++
++def fixture(monkeypatch, rows, throttle):
++    class Cursor:
++        def __init__(self, rows): self.rows=rows
++        def sort(self,*a): return self
++        async def to_list(self,n): return deepcopy(self.rows[:n])
++    saved=SimpleNamespace(find_one=AsyncMock(return_value=deepcopy(throttle)),update_one=AsyncMock())
++    book=SimpleNamespace(find=Mock(side_effect=lambda q,p:Cursor([r for r in rows if all(r.get(k)==v for k,v in q.items())])),distinct=AsyncMock(return_value=["SWING"]))
++    monkeypatch.setattr(ledger,"get_db",lambda:SimpleNamespace(options_expectancy=book,options_lane_throttle=saved))
++    return book,saved
++
++@pytest.mark.asyncio
++async def test_http_display_keeps_saved_throttle_and_reports_fill_only(monkeypatch):
++    rows=[row("a",12),row("b",-6),row("c",None),row("d",False),row("e","bogus"),row("f",0),
++          row("dup",80),row("dup",-90),row("tail",5,lane="TAIL")]
++    record={"generated_at":WHEN,"throttles":{"SWING":{"multiplier":0.5,"stats":{"expectancy_pct":-2,"sample_size":20,"strategy_lane":"SWING","lane":"GRIND"}}}}
++    book,saved=fixture(monkeypatch,rows,record)
++    result=await server.options_desk_expectancy()
++    saved.update_one.assert_not_awaited()
++    book.distinct.assert_not_awaited()
++    assert result["display_receipt"]["display_only"] is True
++    assert result["grind"]["sample_size"]==3
++    assert result["grind"]["reported_mean_pct"]==2
++    assert result["grind"]["win_rate"]==pytest.approx(100/3,rel=.001)
++    assert result["grind"]["excluded_rows"]==5
++    assert result["tail"]["reported_mean_pct"]==5
++    assert result["throttle"]["receipt_status"]=="SAVED_RECORDED"
++    assert result["throttle"]["generated_at"]==WHEN
++    assert result["throttle"]["throttles"]["SWING"]["multiplier"]==.5
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("saved_doc,state",[
++    (None,"NO_SAVED_RECEIPT"),({}, "UNVERIFIED_RECEIPT"),
++    ({"generated_at":WHEN,"throttles":{}}, "SAVED_EMPTY"),
++    ({"generated_at":"bad","throttles":{"SWING":{"multiplier":0}}},"UNVERIFIED_RECEIPT"),
++    ({"generated_at":WHEN,"throttles":{"SWING":{"multiplier":False}}},"PARTIAL_RECEIPT"),
++    ({"generated_at":WHEN,"throttles":{"SWING":{"multiplier":0,"stats":{"lane":"GRIND","strategy_lane":"SWING","sample_size":40,"expectancy_pct":-1}}}},"SAVED_RECORDED")
++])
++async def test_missing_empty_partial_and_zero_receipt(monkeypatch,saved_doc,state):
++    _,saved=fixture(monkeypatch,[],saved_doc)
++    r=await server.options_desk_expectancy()
++    saved.update_one.assert_not_awaited()
++    assert r["throttle"]["receipt_status"]==state
++    assert r["grind"]["sample_size"]==0
++    assert r["grind"]["reported_mean_pct"] is None
++    assert r["grind"]["win_rate"] is None
++    if state=="SAVED_RECORDED": assert r["throttle"]["throttles"]["SWING"]["multiplier"]==0
++
++@pytest.mark.asyncio
++async def test_independent_failures_preserve_other_receipt(monkeypatch):
++    book,saved=fixture(monkeypatch,[row("a",5)],None)
++    saved.find_one.side_effect=RuntimeError("offline")
++    r=await server.options_desk_expectancy()
++    assert r["grind"]["reported_mean_pct"]==5
++    assert r["throttle"]["receipt_status"]=="UNAVAILABLE"
++    book.find.side_effect=RuntimeError("offline")
++    saved.find_one.side_effect=None
++    saved.find_one.return_value={"generated_at":WHEN,"throttles":{}}
++    r=await server.options_desk_expectancy()
++    assert r["grind"]["sample_size"] is None
++    assert r["throttle"]["receipt_status"]=="SAVED_EMPTY"
++    saved.update_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_existing_internal_weekly_writer_still_updates_once(monkeypatch):
++    book,saved=fixture(monkeypatch,[row(str(i),-2) for i in range(60)],None)
++    r=await ledger.weekly_expectancy_report()
++    saved.update_one.assert_awaited_once()
++    assert r["throttle"]["throttles"]["SWING"]["multiplier"]==.5
++    assert r["throttle"]["throttles"]["SWING"]["stats"]["sample_size"]==20
++    assert saved.update_one.await_args.kwargs["upsert"] is True
+--- a/frontend/src/components/OptionsDeskPage.jsx
++++ b/frontend/src/components/OptionsDeskPage.jsx
+@@ -76,6 +76,8 @@
+     ready: readyRows.length,
+   };
+   const dataPolicy = candidates?.options_data_policy || {};
++  const expectancyStale = Boolean(display.states["/options_desk/expectancy"]?.error);
++  const grindDisplay = expectancy?.display_receipt?.display_only === true ? {expectancy_pct:expectancy.grind?.reported_mean_pct} : {};
+   const positionsView = useBrokerListReceipt(positions,display.states["/options_desk/positions"]?.error,"positions");
+   const ordersView = useBrokerListReceipt(orders,display.states["/options_desk/orders"]?.error,"orders");
+   const openPositions = positionsView.rows;
+@@ -273,7 +275,7 @@
+           { label: "Manual Ready", value: !savedQueue && Array.isArray(candidates?.candidates) ? `${deskSummary.ready}/${deskSummary.total}` : "UNKNOWN", color: deskSummary.ready ? "#4ade80" : muted },
+           { label: "Alpaca Chain Pulls", value: savedQueue ? "UNKNOWN" : `${num(dataPolicy.alpaca_refreshes_used, 0)}/${num(dataPolicy.alpaca_refresh_limit, 0)}`, color: accent2 },
+           { label: "Risk Sweep", value: riskCount+" recorded checks", color: muted, detail: riskView.label },
+-          { label: "Expectancy", value: fmtExpectancy(expectancy?.grind), color: expectancyColor(expectancy?.grind), detail: `n=${num(expectancy?.grind?.sample_size, 0)}` },
++          { label: "Expectancy", value: fmtExpectancy(grindDisplay), color: expectancyStale ? muted : expectancyColor(grindDisplay), detail: `${expectancyStale ? "LAST LOADED · " : ""}saved reported returns · n=${expectancy?.display_receipt?.display_only === true ? expectancy.grind?.sample_size ?? "UNKNOWN" : "UNKNOWN"}` },
+         ]}
+       />
+ 
+@@ -316,8 +318,8 @@
+           {queueUnavailable ? <div role="status">Retained candidate counts unavailable.</div> : <RouteBars summary={deskSummary} />}
+           <CandidateTable rows={deskRows} selected={selectedTicket} onSelect={setSelected} />
+         </Card>
+-        <Card title="EXPECTANCY LEDGER" accentColor={expectancyColor(expectancy?.grind)}>
+-          <ExpectancyPanel data={expectancy} />
++        <Card title="EXPECTANCY LEDGER" accentColor={expectancyStale ? muted : expectancyColor(grindDisplay)}>
++          <ExpectancyPanel data={expectancy} stale={expectancyStale} />
+         </Card>
+         <Card title="MANUAL EXECUTION TICKET" accentColor="#fbbf24">
+           <ExecutionTicket ticket={selectedTicket} account={deskExecutionReady ? account : null} busy={busy} onExecute={execute} lseContext={lseContext} />
+@@ -602,33 +604,37 @@
+   );
+ }
+ 
+-function ExpectancyPanel({ data }) {
+-  const grind = data?.grind || {};
+-  const tail = data?.tail || {};
+-  const throttle = data?.throttle?.throttles || {};
+-  const throttleRows = Object.entries(throttle).slice(0, 4);
++function ExpectancyPanel({ data, stale }) {
++  const currentContract = data?.display_receipt?.display_only === true;
++  const grind = currentContract ? data.grind || {} : {};
++  const tail = currentContract ? data.tail || {} : {};
++  const throttle = currentContract && data?.throttle?.saved_only === true ? data.throttle : {};
++  const recognized = ["SAVED_RECORDED","SAVED_EMPTY","PARTIAL_RECEIPT"].includes(throttle.receipt_status);
++  const throttleRows = recognized && throttle.throttles && typeof throttle.throttles === "object" && !Array.isArray(throttle.throttles)
++    ? Object.entries(throttle.throttles).filter(([lane,item]) => lane && item && [0,.5,1].includes(item.multiplier)) : [];
++  const mean = r => ({expectancy_pct: r.reported_mean_pct});
+   return (
+     <div>
++      {!currentContract && <div role="status">EXPECTANCY RECEIPT UNVERIFIED</div>}
++      {stale && <div role="status">LAST LOADED · Expectancy source unavailable.</div>}
+       <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8, marginBottom: 12 }}>
+-        <MiniStat label="GRIND EV" value={fmtExpectancy(grind)} color={expectancyColor(grind)} />
+-        <MiniStat label="GRIND WIN" value={`${num(grind.win_rate, 1)}%`} color={Number(grind.win_rate) >= 45 ? "#4ade80" : "#fbbf24"} />
+-        <MiniStat label="SAMPLE" value={grind.sample_size ?? 0} color={accent2} />
++        <MiniStat label={currentContract ? "GRIND REPORTED MEAN" : "GRIND EV"} value={fmtExpectancy(mean(grind))} color={stale ? muted : expectancyColor(mean(grind))} />
++        <MiniStat label="GRIND WIN" value={`${num(grind.win_rate, 1)}%`} color={finiteNumber(grind.win_rate)==null || stale ? muted : Number(grind.win_rate) >= 45 ? "#4ade80" : "#fbbf24"} />
++        <MiniStat label="SAMPLE" value={grind.sample_size ?? "UNKNOWN"} color={accent2} />
+         <MiniStat label="SPREAD COST" value={money(grind.avg_spread_cost)} color="#fbbf24" />
+       </div>
+-      <PlanRow k="Tail EV" v={fmtExpectancy(tail)} color={expectancyColor(tail)} />
+-      <PlanRow k="Sizing Mode" v="Flat grind until expectancy proves lane" color={accent} />
+-      <PlanRow k="Headline Basis" v="Actual fill P/L with mid-fill truth recorded" color={accent2} />
+-      <PlanRow k="Auto Throttle" v={throttleRows.length ? `${throttleRows.length} lane(s)` : "WAITING FOR CLOSED TRADES"} color={throttleRows.length ? "#4ade80" : muted} />
+-      {throttleRows.map(([lane, item]) => (
+-        <PlanRow
+-          key={lane}
+-          k={lane}
+-          v={`${num(item?.multiplier, 2)}x / EV ${fmtExpectancy(item?.stats)}`}
+-          color={Number(item?.multiplier) <= 0.5 ? "#f87171" : accent2}
+-        />
++      <PlanRow k="Tail reported mean" v={fmtExpectancy(mean(tail))} color={stale ? muted : expectancyColor(mean(tail))} />
++      <PlanRow k="Retained sample" v={grind.returned_rows == null ? "UNKNOWN" : `${grind.sample_size} measured / ${grind.returned_rows} returned · ${grind.excluded_rows} excluded`} />
++      <PlanRow k="Last retained close" v={grind.latest_closed_at || "UNKNOWN"} />
++      <PlanRow k="Headline Basis" v="Recorded fill-return field · broker continuity not verified" color={muted} />
++      <PlanRow k="Saved throttle receipt" v={throttle.receipt_status || "UNVERIFIED_RECEIPT"} color={muted} />
++      <PlanRow k="Saved throttle time" v={recognized ? throttle.generated_at || "UNKNOWN" : "UNKNOWN"} color={muted} />
++      <PlanRow k="Saved lanes" v={recognized ? `${throttleRows.length} reported · ${throttle.invalid_lanes ?? "UNKNOWN"} invalid` : "UNKNOWN"} color={muted} />
++      {throttleRows.slice(0,4).map(([lane, item]) => (
++        <PlanRow key={lane} k={lane} v={`${num(item.multiplier, 2)}x SAVED / recorded EV ${fmtExpectancy(item.stats)}`} color={muted} />
+       ))}
+       <div style={{ color: muted, fontSize: 11, lineHeight: 1.55, marginTop: 12, borderTop: hairline, paddingTop: 10 }}>
+-        Closed trades feed this ledger only after real fills sync back from Alpaca. Open marks stay visible, but they do not count as proof.
++        Historical display only, not a fresh sizing decision. Recorded returns are not independently verified and do not establish a trading edge.
+       </div>
+     </div>
+   );
+--- a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
++++ b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+@@ -396,3 +396,36 @@
+   expect([...container.querySelectorAll("button")].find(x=>x.textContent==="MANUAL FIRE PAPER ORDER").disabled).toBe(false);
+   confirmation.mockRestore();
+ });
++
++test("expectancy panel separates saved reported returns from saved sizing, including zero multiplier",async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/expectancy")?
++    {display_receipt:{display_only:true},grind:{sample_size:2,returned_rows:3,excluded_rows:1,reported_mean_pct:0,win_rate:50,avg_spread_cost:null,latest_closed_at:"2026-10-07T15:00:00Z"},
++     tail:{sample_size:0,reported_mean_pct:null},throttle:{saved_only:true,receipt_status:"SAVED_RECORDED",generated_at:"2026-10-07T16:00:00Z",invalid_lanes:0,throttles:{SWING:{multiplier:0,stats:{expectancy_pct:-2}}}}}:fixture(url)}));
++  await mount();
++  expect(container.textContent).toContain("GRIND REPORTED MEAN+0.0%");
++  expect(container.textContent).toContain("2 measured / 3 returned · 1 excluded");
++  expect(container.textContent).toContain("2026-10-07T16:00:00Z");
++  expect(container.textContent).toContain("0.00x SAVED / recorded EV -2.0%");
++  expect(container.textContent).toContain("broker continuity not verified");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("missing saved throttle receipt is unknown and legacy green data is not current authorization",async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/expectancy")?
++    {grind:{expectancy_pct:99,sample_size:100},throttle:{throttles:{SWING:{multiplier:1}}}}:fixture(url)}));
++  await mount();
++  expect(container.textContent).toContain("EXPECTANCY RECEIPT UNVERIFIED");
++  expect(container.textContent).not.toContain("+99.0%");
++  expect(container.textContent).not.toContain("1.00x");
++  expect(container.textContent).not.toContain("WAITING FOR CLOSED TRADES");
++});
++
++test("verified empty retained sample is zero observations, not zero return",async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/expectancy")?
++    {display_receipt:{display_only:true},grind:{sample_size:0,returned_rows:0,excluded_rows:0,reported_mean_pct:null,win_rate:null},
++     throttle:{saved_only:true,receipt_status:"NO_SAVED_RECEIPT",throttles:{}}}:fixture(url)}));
++  await mount();
++  expect(container.textContent).toContain("GRIND REPORTED MEAN-");
++  expect(container.textContent).toContain("0 measured / 0 returned");
++  expect(container.textContent).toContain("NO_SAVED_RECEIPT");
++});
