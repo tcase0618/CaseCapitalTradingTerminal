@@ -1,0 +1,237 @@
+--- a/frontend/src/components/OptionsDeskPage.jsx
++++ b/frontend/src/components/OptionsDeskPage.jsx
+@@ -720,53 +720,106 @@
+   );
+ }
+ 
++// These are research receipts, not executable quotes. Exact contract identity
++// is required before displaying a leg's data; no nearest-strike substitution.
+ function LseOptionsIntel({ context, ticket }) {
+-  const chainRows = deskRowsOnly(context?.chain?.rows);
+-  const flowRows = deskRowsOnly(context?.flow?.rows);
+-  const sample = bestLseOptionRow(chainRows, ticket);
+-  if (context?.loading) {
+-    return <PlanRow k="LSE Options" v="SYNCING..." color={accent2} />;
+-  }
+-  if (!context || (context.chain?.error && context.flow?.error)) {
+-    return <PlanRow k="LSE Options" v="UNAVAILABLE" color="#fbbf24" />;
+-  }
++  const ticker=normalTicker(ticket?.ticker);
++  const bound=context && normalTicker(context.ticker)===ticker && ticker;
++  if (!bound || context.loading) return <PlanRow k="LSE Options" v="SYNCING..." color={accent2} />;
++  const chain=boundLseRows(context.chain,ticker), flow=boundLseRows(context.flow,ticker);
++  const instrument=ticket.instrument||{};
++  const spread=instrument.kind==="spread";
++  const legs=spread ? ["BUY","SELL"].map(side=>{
++    const key=side.toLowerCase();
++    return {label:side+" LEG",identity:contractIdentity({
++      symbol:instrument[key+"_symbol"],underlying:ticket.ticker,expiration:instrument.expiration,
++      type:typeof instrument.type==="string"?instrument.type.replace(/_SPREAD$/i,""):instrument.type,
++      strike:instrument[key+"_strike"]
++    },ticker)};
++  }) : [{label:null,identity:contractIdentity({...instrument,underlying:ticket.ticker},ticker)}];
+   return (
+     <div style={{ marginTop: 10, marginBottom: 8, paddingTop: 10, borderTop: hairline }}>
+       <div style={{ color: accent2, fontSize: 10, letterSpacing: "0.14em", marginBottom: 7 }}>
+-        LSE OPTION BATTLE DATA
+-      </div>
+-      <PlanRow k="Chain Rows" v={chainRows.length} color={accent2} />
+-      <PlanRow k="Flow Prints" v={flowRows.length} color={flowRows.length ? accent : muted} />
+-      <PlanRow k="Nearest Contract" v={sample ? compactContract(sample) : "-"} color={sample ? labelLight : muted} />
+-      <PlanRow k="LSE IV / Delta" v={sample ? `${fieldValue(sample, ["iv", "implied_volatility"]) || "-"} / ${fieldValue(sample, ["delta"]) || "-"}` : "-"} />
+-      <PlanRow k="LSE Bid / Ask" v={sample ? `${fieldValue(sample, ["bid"]) || "-"} / ${fieldValue(sample, ["ask"]) || "-"}` : "-"} />
+-    </div>
+-  );
+-}
+-
+-function bestLseOptionRow(rows, ticket) {
+-  const instrument = ticket?.instrument || {};
+-  const targetStrike = Number(instrument.strike || instrument.buy_strike || ticket?.strike);
+-  if (!rows.length) return null;
+-  if (!Number.isFinite(targetStrike)) return rows[0];
+-  return [...rows].sort((a, b) => {
+-    const av = Math.abs(Number(fieldValue(a, ["strike", "strike_price"])) - targetStrike);
+-    const bv = Math.abs(Number(fieldValue(b, ["strike", "strike_price"])) - targetStrike);
+-    return (Number.isFinite(av) ? av : 999999) - (Number.isFinite(bv) ? bv : 999999);
+-  })[0];
+-}
+-
+-function fieldValue(row, keys) {
+-  const found = Object.keys(row || {}).find(k => keys.some(key => k.toLowerCase() === key || k.toLowerCase().includes(key)));
+-  const value = found ? row[found] : null;
+-  return value == null || value === "" ? null : value;
+-}
+-
+-function compactContract(row) {
+-  const exp = fieldValue(row, ["expiration", "expiration_date", "expiry"]);
+-  const strike = fieldValue(row, ["strike", "strike_price"]);
+-  const type = fieldValue(row, ["type", "option_type", "right"]);
+-  return [exp, strike ? `$${strike}` : null, type].filter(Boolean).join(" / ") || "-";
++        LSE OPTION BATTLE DATA · RESEARCH ONLY
++      </div>
++      <PlanRow k="Chain Rows" v={chain===null?"UNKNOWN":chain.length} color={chain===null?"#fbbf24":accent2} />
++      <PlanRow k="Flow Prints" v={flow===null?"UNKNOWN":flow.length} color={flow===null?"#fbbf24":flow.length?accent:muted} />
++      {legs.map(({label,identity},index)=>{
++        const matches=identity && chain ? chain.filter(row=>contractIdentity(row,ticker)===identity) : [];
++        const sample=matches.length===1?matches[0]:null;
++        const bid=numberField(sample,["bid","bid_price","bidPrice"],0);
++        const ask=numberField(sample,["ask","ask_price","askPrice"],0);
++        const iv=numberField(sample,["iv","implied_volatility","impliedVolatility"],0);
++        const delta=numberField(sample,["delta"],-1,1);
++        const time=aliasField(sample,["quote_time","quoteTime","quote_timestamp"]);
++        return <div key={index}>
++          {label && <PlanRow k={label} v={identity||"UNKNOWN"} />}
++          <PlanRow k="Exact contract" v={sample?identity:"Exact contract unavailable"} color={sample?labelLight:muted} />
++          {sample && <>
++            <PlanRow k="LSE IV / Delta" v={`${iv??"UNKNOWN"} / ${delta??"UNKNOWN"}`} />
++            <PlanRow k="LSE Bid / Ask" v={bid===null||ask===null||bid>ask?"UNKNOWN":`${bid} / ${ask}`} />
++            <PlanRow k="LSE source" v={context.chain.provider==="london_strategic_edge"?"London Strategic Edge":"Source unverified"} />
++            <PlanRow k="Quote time" v={time.ok&&validObservedAt(time.value)?time.value:"Quote time unknown"} />
++          </>}
++        </div>;
++      })}
++    </div>
++  );
++}
++const normalTicker=value=>typeof value==="string"&&/^[A-Z0-9.]{1,6}$/i.test(value.trim())?value.trim().toUpperCase():null;
++function aliasField(row,names,normalize=x=>x) {
++  const vals=Object.entries(row||{}).filter(([key,value])=>names.some(name=>key.toLowerCase()===name.toLowerCase())&&value!=null&&value!=="").map(([,v])=>normalize(v));
++  return {ok:vals.every(v=>v!=null&&v===vals[0]),value:vals[0]??null};
++}
++function dateIdentity(value) {
++  if(typeof value!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(value))return null;
++  const ms=Date.parse(value+"T00:00:00Z");
++  return Number.isFinite(ms)&&new Date(ms).toISOString().slice(0,10)===value?value:null;
++}
++function occIdentity(value) {
++  if(typeof value!=="string")return null;
++  const m=value.trim().toUpperCase().replace(/^O:/,"").replace(/\s+/g,"").match(/^([A-Z0-9.]{1,6})(\d{2})(\d{2})(\d{2})([CP])(\d{8})$/);
++  if(!m)return null;
++  const expiration=dateIdentity(`20${m[2]}-${m[3]}-${m[4]}`),strike=Number(m[6])/1000;
++  return expiration&&strike>0?{root:m[1],expiration,right:m[5],strike,code:m[0]}:null;
++}
++const rightIdentity=value=>typeof value==="string"?({CALL:"C",C:"C",PUT:"P",P:"P"}[value.trim().toUpperCase()]||null):null;
++function contractFields(row,ticker) {
++  if(!isDeskRecord(row)||!ticker)return null;
++  const underlying=aliasField(row,["underlying","underlying_symbol","underlying_ticker","base_symbol"],normalTicker);
++  const expiration=aliasField(row,["expiration","expiration_date","expirationDate","expiry"],dateIdentity);
++  const right=aliasField(row,["type","option_type","right"],rightIdentity);
++  const strike=aliasField(row,["strike","strike_price","strikePrice"],value=>{const n=finiteNumber(value);return n>0?n:null;});
++  if(![underlying,expiration,right,strike].every(field=>field.ok)||underlying.value&&underlying.value!==ticker)return null;
++  let occ=null,explicitRoot=underlying.value;
++  const ids=["symbol","ticker","contract","contract_symbol","contractsymbol","option_symbol","optionsymbol"];
++  for(const [rawKey,value] of Object.entries(row)) {
++    const key=rawKey.toLowerCase(); if(!ids.includes(key)||value==null||value==="")continue;
++    const parsed=occIdentity(value);
++    if(!parsed) {
++      if((key==="symbol"||key==="ticker")&&normalTicker(value)===ticker){explicitRoot=ticker;continue;}
++      return null;
++    }
++    if(parsed.root!==ticker||occ&&parsed.code!==occ.code)return null;
++    occ=parsed;
++  }
++  if(occ && ((expiration.value&&expiration.value!==occ.expiration)||(right.value&&right.value!==occ.right)||(strike.value&&strike.value!==occ.strike)))return null;
++  return {occ,underlying:explicitRoot,expiration:expiration.value,right:right.value,strike:strike.value};
++}
++function contractIdentity(row,ticker) {
++  const f=contractFields(row,ticker); if(!f)return null;
++  if(f.occ)return f.occ.code;
++  const scaled=Math.round(f.strike*1000);
++  if(f.underlying!==ticker||!f.expiration||!f.expiration.startsWith("20")||!f.right||!f.strike||Math.abs(f.strike*1000-scaled)>1e-7||scaled>99999999)return null;
++  return ticker+f.expiration.slice(2).replace(/-/g,"")+f.right+String(scaled).padStart(8,"0");
++}
++function boundLseRows(payload,ticker) {
++  if(!isDeskRecord(payload)||payload.ok!==true||payload.error||payload.degraded||normalTicker(payload.underlying)!==ticker||!Array.isArray(payload.rows))return null;
++  return payload.rows.every(row=>{const f=contractFields(row,ticker);return f&&(f.occ||f.underlying===ticker);})?payload.rows:null;
++}
++function numberField(row,names,min,max=Infinity) {
++  const f=aliasField(row,names,finiteNumber);
++  return f.ok&&f.value!==null&&f.value>=min&&f.value<=max?f.value:null;
+ }
+ 
+ const validObservedAt = value => typeof value === "string" && /T.*(?:Z|[+-]\d{2}:\d{2})$/.test(value) &&
+@@ -794,8 +847,9 @@
+   const current=validated&&!failed?validated:null;
+   const previous=lastGood&&sameRoute(payload?.route,lastGood.route)?lastGood:null;
+   const visible=current||previous;
+-  const state=current?"CURRENT":previous?"LAST LOADED":"UNKNOWN";
+-  const label=visible ? (state==="CURRENT"?"RETURNED RECEIPT":"LAST LOADED · source unavailable")+" · "+visible.receipt.returned_rows+" rows · "+visible.receipt.observed_at :
++  const fresh=current && Date.now()-Date.parse(current.receipt.observed_at)<=90000;
++  const state=fresh?"CURRENT":visible?"LAST LOADED":"UNKNOWN";
++  const label=visible ? (state==="CURRENT"?"RETURNED RECEIPT":"LAST LOADED · "+(current?"receipt older than 90s":"source unavailable"))+" · "+visible.receipt.returned_rows+" rows · "+visible.receipt.observed_at :
+     (kind==="positions"?"Position receipt unavailable.":"Order receipt unavailable.");
+   return {rows:visible?.rows||[],receipt:visible?.receipt,route:visible?.route,state,label};
+ }
+--- a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
++++ b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+@@ -257,3 +257,70 @@
+   expect(sectionText("POSITION PROFILE")).toContain("CURRENT-");
+   expect(sectionText("POSITION PROFILE")).not.toContain("MAX LOCK");
+ });
++
++const intended={...ticket,instrument:{kind:"single_leg",symbol:"AAPL261218C00100000",expiration:"2026-12-18",type:"CALL",strike:100}};
++const exactRow={symbol:"AAPL261218C00100000",underlying:"AAPL",expiration:"2026-12-18",type:"call",strike:100,bid:0,ask:0.25,iv:0,delta:0};
++const lse=(rows,extra={})=>({ok:true,provider:"london_strategic_edge",underlying:"AAPL",rows,...extra});
++const chainData=(chain,flow=lse([]),tickets=[intended])=>axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/data/lse/options_flow")?flow:url.includes("/data/lse/options/")?chain:url.includes("/candidates")?{candidates:tickets}:fixture(url)}));
++const intel=()=>sectionText("MANUAL EXECUTION TICKET");
++test("exact contract matches expiry and right; observed zeros survive",async()=>{
++  chainData(lse([{...exactRow,symbol:"AAPL261218P00100000",type:"put",bid:9,ask:10},{...exactRow,symbol:"AAPL261120C00100000",expiration:"2026-11-20",bid:7,ask:8},exactRow]));
++  await mount();
++  expect(intel()).toContain("Exact contract");
++  expect(intel()).toContain("LSE IV / Delta0 / 0");
++  expect(intel()).toContain("LSE Bid / Ask0 / 0.25");
++  expect(intel()).not.toContain("9 / 10");
++  expect(intel()).toContain("Quote time unknown");
++});
++test("no exact contract never substitutes nearest strike or date",async()=>{
++  chainData(lse([{...exactRow,symbol:"AAPL261218P00100000",type:"put",bid:9,ask:10}]));
++  await mount();expect(intel()).toContain("Exact contract unavailable");expect(intel()).not.toContain("9 / 10");
++});
++test("soft-failed chain and wrong ticker flow do not masquerade as observed counts",async()=>{
++  chainData(lse([exactRow],{ok:false}),lse([{symbol:"MSFT261218C00100000"}],{underlying:"MSFT"}));
++  await mount();expect(intel()).toContain("Chain RowsUNKNOWN");expect(intel()).toContain("Flow PrintsUNKNOWN");expect(intel()).not.toContain("0 / 0.25");
++});
++test("OCC and metadata disagreement invalidates context, verified empty flow stays zero",async()=>{
++  chainData(lse([{...exactRow,type:"put"}]));
++  await mount();expect(intel()).toContain("Chain RowsUNKNOWN");expect(intel()).toContain("Flow Prints0");
++});
++test("duplicate exact contract cannot be called unique and crossed quote stays unknown",async()=>{
++  chainData(lse([exactRow,{...exactRow,bid:2,ask:3}]));
++  await mount();expect(intel()).toContain("Exact contract unavailable");
++});
++test("crossed exact quote is unavailable, not a usable quote",async()=>{
++  chainData(lse([{...exactRow,bid:2,ask:1}]));
++  await mount();expect(intel()).toContain("LSE Bid / AskUNKNOWN");expect(intel()).not.toContain("2 / 1");
++});
++test("spread legs are independently matched rather than substituting one quote",async()=>{
++  const spread={...intended,instrument:{kind:"spread",type:"CALL_SPREAD",expiration:"2026-12-18",buy_symbol:exactRow.symbol,buy_strike:100,sell_symbol:"AAPL261218C00105000",sell_strike:105}};
++  chainData(lse([exactRow]),lse([]),[spread]);
++  await mount();expect(intel()).toContain("BUY LEG");expect(intel()).toContain("SELL LEG");expect(intel()).toContain("Exact contract unavailable");
++});
++test("old successful position receipt stays visible as last loaded",async()=>{
++  const old=posReceipt([posRow]);old.position_fetch_receipt.observed_at="2026-10-08T14:50:00Z";
++  deskData({positions:old});await mount();expect(sectionText("OPEN OPTION POSITIONS")).toContain("LAST LOADED");expect(sectionText("OPEN OPTION POSITIONS")).toContain(posSymbol);
++});
++test("explicit underlying expiration right and strike can identify the exact contract without OCC",async()=>{
++  const {symbol,...row}=exactRow;
++  chainData(lse([row]));
++  await mount();expect(intel()).toContain("LSE Bid / Ask0 / 0.25");
++});
++test("missing row identity and conflicting OCC aliases invalidate receipt",async()=>{
++  chainData(lse([{...exactRow,contractSymbol:"MSFT261218C00100000"}]),lse([{}]));
++  await mount();expect(intel()).toContain("Chain RowsUNKNOWN");expect(intel()).toContain("Flow PrintsUNKNOWN");
++});
++test("ticker switch clears prior LSE data and rejects late prior response",async()=>{
++  const target={...intended,ticker:"MSFT",candidate_id:"candidate-2",instrument:{...intended.instrument,symbol:"MSFT261218C00100000"}};
++  let oldResolve;
++  axios.get.mockImplementation(url=>url.includes("/data/lse/options/AAPL")?new Promise(resolve=>{oldResolve=resolve}):
++    url.includes("/data/lse/options/MSFT")||url.includes("/data/lse/options_flow?underlying=MSFT")?new Promise(()=>{}):
++    Promise.resolve({data:url.includes("/data/lse/")?lse([]):url.includes("/candidates")?{candidates:[intended,target]}:fixture(url)}));
++  await mount();
++  const row=[...container.querySelectorAll("tr")].find(node=>node.textContent.includes("$MSFT"));
++  expect(row).toBeDefined();
++  await act(async()=>{row.click();await flush();});
++  await act(async()=>{oldResolve({data:lse([exactRow])});await flush();});
++  expect(intel()).toContain("$MSFT");expect(intel()).toContain("SYNCING");expect(intel()).not.toContain("0 / 0.25");
++  expect(axios.post).not.toHaveBeenCalled();
++});
