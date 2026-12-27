@@ -1,0 +1,245 @@
+--- a/backend/services/time_target.py
++++ b/backend/services/time_target.py
+@@ -34,14 +34,19 @@
+     return cur
+ 
+ 
+-def _parse_catalyst(s: str) -> date | None:
+-    if not s:
++def _parse_catalyst(s: Any) -> date | None:
++    if not isinstance(s, str) or not s.strip():
+         return None
+     s = s.strip()
+     # Try ISO
+     try:
+-        return date.fromisoformat(s[:10])
+-    except Exception:
++        return date.fromisoformat(s)
++    except ValueError:
++        pass
++    # Accept a complete ISO datetime, never an arbitrary date-like prefix.
++    try:
++        return datetime.fromisoformat(s).date()
++    except ValueError:
+         pass
+     # Tokens like "nextweek", "thismonth"
+     today = date.today()
+@@ -54,25 +59,30 @@
+     return None
+ 
+ 
+-def compute_time_target(signals: list[str], catalyst_text: str) -> dict[str, Any]:
++def compute_time_target(signals: list[str], catalyst_text: Any) -> dict[str, Any]:
+     today = date.today()
+     catalyst = _parse_catalyst(catalyst_text)
+-    # Clamp catalyst to future only — Claude sometimes returns past dates
+-    # from its training data
++    absent = catalyst_text is None or (isinstance(catalyst_text, str) and not catalyst_text.strip())
++    catalyst_status = "ABSENT" if absent else "INVALID"
++    # A model-suggested date is not a verified event. Preserve its usual
++    # timing estimate only when the arithmetic is representable.
++    cat_target: date | None = None
+     if catalyst and catalyst <= today:
+-        catalyst = None
++        catalyst_status = "PAST_OR_TODAY"
++    elif catalyst:
++        try:
++            days_to = (catalyst - today).days
++            if days_to <= 7:
++                cat_target = catalyst
++            elif days_to <= 30:
++                cat_target = _add_business_days(catalyst, 3)
++            else:
++                cat_target = _add_business_days(catalyst, 5)
++            catalyst_status = "ESTIMATED"
++        except OverflowError:
++            # One invalid model date must not abort the entire Core scan.
++            catalyst_status = "UNREPRESENTABLE"
+ 
+-    # Catalyst-based target
+-    cat_target: date | None = None
+-    if catalyst:
+-        days_to = (catalyst - today).days
+-        if days_to <= 7:
+-            cat_target = catalyst
+-        elif days_to <= 30:
+-            cat_target = _add_business_days(catalyst, 3)
+-        else:
+-            full = _add_business_days(catalyst, 5)
+-            cat_target = full
+ 
+     # Signal-based target (use shortest+longest windows averaged)
+     timings = [SIGNAL_TIMING[s] for s in signals if s in SIGNAL_TIMING]
+@@ -99,6 +109,11 @@
+     days_high = (sig_high - today).days if sig_high else (target - today).days + 14
+     return {
+         "target_date": target.isoformat(),
++        "catalyst_status": catalyst_status,
++        "catalyst_date_verified": False,
++        "target_basis": ("CATALYST_AND_SIGNAL_ESTIMATE" if cat_target and sig_mid
++                         else "CATALYST_ESTIMATE" if cat_target
++                         else "SIGNAL_ESTIMATE" if sig_mid else "DEFAULT_ESTIMATE"),
+         "days_remaining": (target - today).days,
+         "hold_period_low": max(1, days_low),
+         "hold_period_high": max(days_low + 1, days_high),
+--- a/backend/services/options_engine.py
++++ b/backend/services/options_engine.py
+@@ -113,16 +113,16 @@
+     if str(horizon).lower() in {"leaps", "long", "long_duration"}:
+         base = date.today()
+         return base + timedelta(days=365), base + timedelta(days=730)
+-    target_min, target_max = 14, 70
+     if catalyst_date:
+         try:
+             base = datetime.fromisoformat(catalyst_date).date()
+-            target_min, target_max = 5, 45
+-        except Exception:
+-            base = date.today()
+-    else:
+-        base = date.today()
+-    return base + timedelta(days=target_min), base + timedelta(days=target_max)
++            return base + timedelta(days=5), base + timedelta(days=45)
++        except (TypeError, ValueError, OverflowError):
++            # The same fallback as for an absent or malformed catalyst;
++            # never abort unrelated chain discovery over impossible dates.
++            pass
++    base = date.today()
++    return base + timedelta(days=14), base + timedelta(days=70)
+ 
+ 
+ def _parse_occ_symbol(symbol: str) -> dict[str, Any] | None:
+--- /dev/null
++++ b/backend/tests/test_catalyst_timing_receipt.py
+@@ -0,0 +1,132 @@
++"""Offline date evidence and scan continuity regressions."""
++from datetime import date, datetime, timedelta
++from types import SimpleNamespace as Obj
++from unittest.mock import AsyncMock, Mock
++
++import pytest
++
++from services import time_target, options_engine
++
++
++@pytest.mark.parametrize("raw,status", [
++    ("9999-12-31", "UNREPRESENTABLE"),
++    ("9999-12-30", "UNREPRESENTABLE"),
++    ("2026-02-30", "INVALID"),
++    ("2099-01-01 not a date", "INVALID"),
++    ({"date": "2099-01-01"}, "INVALID"),
++    (True, "INVALID"),
++    (123, "INVALID"),
++    ("1900-01-01", "PAST_OR_TODAY"),
++    ("", "ABSENT"),
++    (None, "ABSENT"),
++])
++def test_bad_timing_falls_back_without_losing_signal(raw, status):
++    signals = ["upcoming_earnings", "high_short_interest"]
++    expected = time_target.compute_time_target(signals, "")
++    actual = time_target.compute_time_target(signals, raw)
++    for key in ("target_date", "days_remaining", "hold_period_low", "hold_period_high"):
++        assert actual[key] == expected[key]
++    assert actual["catalyst_status"] == status
++    assert actual["target_basis"] == "SIGNAL_ESTIMATE"
++    assert actual["catalyst_date_verified"] is False
++
++
++@pytest.mark.parametrize("suffix", ["", "T12:30:00+00:00"])
++def test_valid_future_date_retains_math_and_is_not_verified(suffix):
++    today = date.today()
++    catalyst = today + timedelta(days=10)
++    received = catalyst.isoformat() + suffix
++    expected = time_target._next_business_day(today + timedelta(days=round(
++        (time_target._add_business_days(catalyst, 3) - today).days)))
++    actual = time_target.compute_time_target([], received)
++    assert actual["target_date"] == expected.isoformat()
++    assert actual["catalyst_status"] == "ESTIMATED"
++    assert actual["catalyst_date_verified"] is False
++    assert actual["target_basis"] == "CATALYST_ESTIMATE"
++
++
++def test_no_signal_fallback_is_explicit():
++    actual = time_target.compute_time_target([], "")
++    assert actual["days_remaining"] == 30
++    assert actual["target_basis"] == "DEFAULT_ESTIMATE"
++
++
++@pytest.mark.parametrize("raw", ["9999-12-31", "9999-12-01"])
++def test_options_expiration_unrepresentable_date_falls_back(raw):
++    assert options_engine._option_expiration_target(raw) == options_engine._option_expiration_target()
++
++
++def test_options_valid_date_unchanged():
++    catalyst = date.today() + timedelta(days=10)
++    assert options_engine._option_expiration_target(catalyst.isoformat()) == (
++        catalyst + timedelta(days=5), catalyst + timedelta(days=45))
++
++
++@pytest.mark.asyncio
++async def test_bad_analyst_date_cannot_abort_whole_core_scan(monkeypatch):
++    from services import scanner, trade_floor, trade_floor_learning, postgres_store, candidate_ledger
++    symbols = ["BADDATE", "VALID"]
++    raw = {"insider_clusters": [], "high_short_interest": [
++        {"ticker": s} for s in symbols], "upcoming_earnings": [
++        {"ticker": s} for s in symbols]}
++    def mock(obj, name, value):
++        monkeypatch.setattr(obj, name, AsyncMock(return_value=value))
++    mock(scanner, "log_activity", None)
++    mock(scanner, "collect_all_signals", raw)
++    mock(scanner.usaspending, "detect_gov_signals", {})
++    mock(scanner.congress, "detect_congress_signals", {})
++    mock(scanner.risk_target, "fetch_fundamentals", {"price": 10, "name": "Synthetic"})
++    mock(scanner.pricer, "batch_live_price_meta", {})
++    mock(scanner.squeeze_mod, "record_short_observation", None)
++    mock(scanner.squeeze_mod, "compute_squeeze", {"score": 0})
++    monkeypatch.setattr(scanner.risk_target, "compute_risk", Mock(return_value={"score": 4}))
++    monkeypatch.setattr(scanner.risk_target, "compute_targets", Mock(return_value={"upside_blended": 10}))
++    mock(scanner.options_engine, "analyze_ticker", None)
++    valid_date = (date.today() + timedelta(days=10)).isoformat()
++    mock(scanner.claude_service, "analyze_batch", [
++        {"ticker": "BADDATE", "signal_score": 7, "catalyst_date": "9999-12-31", "stop_loss": 9},
++        {"ticker": "VALID", "signal_score": 7, "catalyst_date": valid_date, "stop_loss": 9}])
++    mock(scanner.learning_engine, "get_weights", {})
++    monkeypatch.setattr(scanner.ticker_hygiene, "filter_rows", lambda rows: {
++        "rows": rows, "rejected": [], "rejected_count": 0})
++    mock(scanner.ticker_hygiene, "record_rejections", None)
++    mock(scanner, "_run_v32_pipeline", {})
++    mock(trade_floor, "regime_status", {})
++    mock(trade_floor_learning, "get_trade_score", 1)
++    mock(candidate_ledger, "build_from_scan", {})
++    mock(postgres_store, "mirror_document", None)
++    mock(postgres_store, "upsert_snapshot", None)
++    mock(scanner.pnl_tracker, "record_scan_picks", 2)
++    db = Obj(scan_results=Obj(find_one=AsyncMock(return_value=None), insert_one=AsyncMock()),
++             bot_state=Obj(update_one=AsyncMock()))
++    monkeypatch.setattr(scanner, "get_db", lambda: db)
++    monkeypatch.setattr(scanner, "stamped", lambda r: r)
++    scan = await scanner.run_scan(auto_execute=False, run_sidecars=False)
++    rows = {r["ticker"]: r for r in scan["results"]}
++    assert set(rows) == set(symbols)
++    assert rows["BADDATE"]["time_target"]["catalyst_status"] == "UNREPRESENTABLE"
++    assert rows["VALID"]["time_target"]["catalyst_status"] == "ESTIMATED"
++    assert rows["VALID"]["signal_score"] == rows["BADDATE"]["signal_score"] == 7
++    db.scan_results.insert_one.assert_awaited_once()
++    assert len(db.scan_results.insert_one.await_args.args[0]["results"]) == 2
++    scanner.pnl_tracker.record_scan_picks.assert_awaited_once()
++
++
++def test_relative_and_combined_timing_remain_estimates():
++    today = date.today()
++    signals = ["upcoming_earnings", "high_short_interest"]
++    sig_mid = today + timedelta(days=int((2 + 8.5) / 2))
++    # Current windows average low (1+3)/2 = 2, high (3+14)/2 = 8.5.
++    expected = time_target._next_business_day(today + timedelta(
++        days=round(((sig_mid - today).days + 7) / 2)))
++    actual = time_target.compute_time_target(signals, "next week")
++    assert actual["target_date"] == expected.isoformat()
++    assert actual["target_basis"] == "CATALYST_AND_SIGNAL_ESTIMATE"
++    assert actual["catalyst_date_verified"] is False
++
++
++def test_no_arbitrary_clamp_of_representable_future_date():
++    future = date.today() + timedelta(days=400)
++    actual = time_target.compute_time_target([], future.isoformat())
++    assert actual["days_remaining"] >= 405
++    assert actual["catalyst_status"] == "ESTIMATED"
