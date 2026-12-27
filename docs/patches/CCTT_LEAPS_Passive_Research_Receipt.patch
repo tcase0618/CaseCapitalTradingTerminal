@@ -1,0 +1,669 @@
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -2952,103 +2952,198 @@
+     }
+ 
+ 
++def _leaps_number(value, *, positive=False):
++    if isinstance(value, bool):
++        return None
++    try:
++        number = float(value)
++        return number if math.isfinite(number) and (not positive or number > 0) else None
++    except (ValueError, TypeError, OverflowError):
++        return None
++
++
++def _leaps_instant(value):
++    dt = _parse_dt(value)
++    return dt if dt and dt.tzinfo and dt <= datetime.now(timezone.utc) else None
++
++
++def _leaps_empty(limit, state="UNAVAILABLE"):
++    return {"ok": True, "mode": "retained_leaps_research",
++            "display_receipt": {"version": 1, "state": state, "requested_limit": limit,
++                                "execution_authority": False},
++            "summary": {"open_leaps": None, "diagonal_overlays": None, "candidate_count": None},
++            "holdings": [], "candidates": []}
++
++
++async def _leaps_history(ticker):
++    """Descriptive underlying observations only, not a modeled option return."""
++    from . import pricer
++    out = {"status": "UNAVAILABLE", "source": None, "observed_rows": None,
++           "return_63_observations_pct": None, "return_126_observations_pct": None,
++           "return_252_observations_pct": None}
++    try:
++        r = await pricer.get_chart_history_receipt(ticker, 420)
++        raw = r.get("closes")
++        if (r.get("source") not in {"public", "massive"} or r.get("requested_days") != 420
++                or not _leaps_instant(r.get("fetched_at")) or not isinstance(raw, dict)
++                or type(r.get("observed_rows")) is not int or r["observed_rows"] != len(raw)
++                or not raw or len(raw) > 420 or min(raw) != r.get("first_date")
++                or max(raw) != r.get("last_date")):
++            return out
++        dates = []
++        today = datetime.now(timezone.utc).astimezone(ET).date()
++        for key, value in sorted(raw.items()):
++            day = datetime.strptime(key, "%Y-%m-%d").date()
++            n = _leaps_number(value, positive=True)
++            if day.isoformat() != key or day > today or n is None:
++                return out
++            if day < today:
++                dates.append((key, n))
++        if not dates:
++            return out
++        out.update(status="OBSERVED_PRIOR_DATE_BARS", source=r["source"],
++                   fetched_at=r["fetched_at"], observed_rows=len(dates),
++                   first_date=dates[0][0], last_date=dates[-1][0],
++                   coverage="NOT_VERIFIED_COMPLETE_OR_SPLIT_ADJUSTED")
++        for n in (63, 126, 252):
++            if len(dates) >= n+1:
++                change = (dates[-1][1] / dates[-n-1][1] - 1)*100
++                if math.isfinite(change):
++                    out[f"return_{n}_observations_pct"] = round(change, 2)
++    except Exception:
++        pass
++    return out
++
++
++async def display_leaps_sleeve(limit_candidates: int = 12) -> dict[str, Any]:
++    limit = max(1, min(limit_candidates, 30))
++    empty = _leaps_empty(limit)
++    try:
++        saved = await get_db().bot_state.find_one({"_id": "leaps_research_latest"}, {"_id": 0})
++    except Exception:
++        return empty
++    if not isinstance(saved, dict):
++        return empty
++    r = saved.get("display_receipt")
++    summary = saved.get("summary")
++    at = _leaps_instant(saved.get("generated_at"))
++    if (saved.get("ok") is not True or saved.get("mode") != "retained_leaps_research"
++        or not isinstance(r, dict) or r.get("version") != 1 or r.get("requested_limit") != limit
++        or r.get("state") not in {"SAVED", "PARTIAL"} or r.get("execution_authority") is not False
++        or not isinstance(summary, dict) or not at):
++        return _leaps_empty(limit, "UNVERIFIED")
++    holdings, candidates = saved.get("holdings"), saved.get("candidates")
++    if not isinstance(holdings, list) or not isinstance(candidates, list) or len(holdings)>100 or len(candidates)>limit:
++        return _leaps_empty(limit, "UNVERIFIED")
++    def count_matches(value, rows):
++        return (value is None and not rows) or (type(value) is int and value == len(rows))
++    if (not count_matches(summary.get("open_leaps"), holdings) or not count_matches(summary.get("candidate_count"), candidates)
++        or (summary.get("open_leaps") is not None and (r.get("holdings_status") != "VERIFIED_RETURNED_SCOPE" or not _leaps_instant(r.get("book_received_at")) or _leaps_instant(r.get("book_received_at")) > at))
++        or (summary.get("candidate_count") is not None and (r.get("candidates_status") != "CURRENT_RULE_RECONSTRUCTION" or not _leaps_instant(r.get("scan_finished_at")) or _leaps_instant(r.get("scan_finished_at")) > at))
++        or any(not isinstance(h, dict) or not isinstance(h.get("symbol"), str) or not _parse_occ_symbol(h["symbol"])
++               or _parse_occ_symbol(h["symbol"])["root"] != h.get("ticker")
++               or _parse_occ_symbol(h["symbol"])["type"] != "C" for h in holdings)
++        or any(not isinstance(c, dict) or not isinstance(c.get("ticker"), str) or not c["ticker"] for c in candidates)
++        or len({h["symbol"] for h in holdings}) != len(holdings)
++        or len({c["ticker"] for c in candidates}) != len(candidates)):
++        return _leaps_empty(limit, "UNVERIFIED")
++    result = {key: saved[key] for key in ("ok", "mode", "generated_at", "summary", "holdings", "candidates", "display_receipt")}
++    # Masked route consistency is not account identity. A changed local route
++    # invalidates the saved holdings only; independent watchlist remains.
++    current_route = _sync_route_key({"route": options_account_route_guard()})
++    result["summary"] = {**summary, "diagonal_overlays": None}
++    result["display_receipt"] = dict(r)
++    if not current_route or list(current_route) != saved.get("masked_route"):
++        result["holdings"] = []
++        result["summary"]["open_leaps"] = None
++        result["display_receipt"]["state"] = "PARTIAL"
++        result["display_receipt"]["holdings_status"] = "ROUTE_UNVERIFIED"
++    book_at = _leaps_instant(r.get("book_received_at"))
++    if (datetime.now(timezone.utc)-at).total_seconds() > 900 or (book_at and (datetime.now(timezone.utc)-book_at).total_seconds() > 900):
++        result["display_receipt"]["state"] = "STALE"
++    return result
++
++
+ async def leaps_sleeve(limit_candidates: int = 12) -> dict[str, Any]:
+-    db = get_db()
+-    pos = await positions()
+-    trade_rows = await db.options_desk_trades.find({}, {"_id": 0}).sort("last_synced_at", -1).to_list(500)
+-    trade_by_symbol = {str(t.get("symbol") or "").upper(): t for t in trade_rows}
+-    open_options = []
+-    short_calls_by_root: dict[str, list[dict[str, Any]]] = {}
+-    for p in pos.get("positions") or []:
+-        symbol = str(p.get("symbol") or "").upper()
+-        parsed = _parse_occ_symbol(symbol)
+-        if not parsed:
+-            continue
+-        qty = _safe_int(p.get("qty"))
+-        item = {"position": p, "parsed": parsed, "dte": _dte(parsed.get("expiration"))}
+-        if parsed["type"] == "C" and qty < 0:
+-            short_calls_by_root.setdefault(parsed["root"], []).append(item)
+-        if parsed["type"] == "C" and qty > 0 and item["dte"] >= 180:
+-            open_options.append(item)
+-
+-    holdings: list[dict[str, Any]] = []
+-    for item in open_options:
+-        p = item["position"]
+-        parsed = item["parsed"]
+-        trade = trade_by_symbol.get(str(p.get("symbol") or "").upper()) or {}
+-        snap = await _option_snapshot(str(p.get("symbol") or "").upper())
+-        ctx = _option_position_context(p, snap)
+-        projection = await _kronos_style_1y_projection(
+-            parsed["root"],
+-            delta=abs(_safe_float(snap.get("delta")) or 0.75),
+-            premium=_safe_float(ctx.get("current")) or _safe_float(ctx.get("entry")),
+-        )
+-        overlays = short_calls_by_root.get(parsed["root"], [])
+-        strategy = "LEAPS_DIAGONAL_ACTIVE" if overlays else "LEAPS_HOLD_SELL_CALL_WHEN_PREMIUM_CLEARS"
+-        holdings.append({
+-            "symbol": p.get("symbol"),
+-            "ticker": parsed["root"],
+-            "expiration": parsed["expiration"],
+-            "days_to_expiration": item["dte"],
+-            "strike": parsed["strike"],
+-            "qty": _safe_int(p.get("qty")),
+-            "entry_premium": round(_safe_float(ctx.get("entry")), 2),
+-            "current_premium": round(_safe_float(ctx.get("current")), 2),
+-            "unrealized_pct": round(_safe_float(ctx.get("pnl_pct")), 2) if ctx.get("pnl_pct") is not None else None,
+-            "strategy_current": strategy,
+-            "covered_call_overlay_count": len(overlays),
+-            "overlay_symbols": [x["position"].get("symbol") for x in overlays],
+-            "kronos_1y": projection,
+-            "trade": trade,
+-            "data_quality": snap.get("data_quality") if snap.get("ok") else "POSITION_ONLY",
+-        })
+-
+-    scan = await db.scan_results.find_one({}, {"_id": 0}, sort=[("finished_at", -1)])
+-    candidates: list[dict[str, Any]] = []
++    """Explicit research refresh; no order, fill, learning or PM writes."""
++    limit = max(1, min(limit_candidates, 30))
++    result = _leaps_empty(limit, "PARTIAL")
++    receipt = result["display_receipt"]
++    receipt.update(holdings_status="UNAVAILABLE", candidates_status="UNAVAILABLE",
++                   book_received_at=None, scan_finished_at=None,
++                   history_basis="UNDERLYING_OBSERVATIONS_NOT_FORECAST")
++    cache = {}
++    async def history(ticker):
++        if ticker not in cache:
++            cache[ticker] = await _leaps_history(ticker)
++        return cache[ticker]
++    masked_route = None
++    try:
++        pos = await positions()
++        if not _list_reconciliation_issue(pos, "positions") and len(pos["positions"]) <= 100:
++            masked_route = list(_sync_route_key(pos))
++            receipt["holdings_status"] = "VERIFIED_RETURNED_SCOPE"
++            receipt["book_received_at"] = pos["position_fetch_receipt"]["observed_at"]
++            parsed_rows = [(p, _parse_occ_symbol(p["symbol"])) for p in pos["positions"]]
++            for p, parsed in parsed_rows:
++                if not parsed or parsed["type"] != "C" or _safe_int(p["qty"]) <= 0 or _dte(parsed["expiration"]) < 180:
++                    continue
++                entry = _leaps_number(p.get("avg_entry_price"), positive=True)
++                mark = _leaps_number(p.get("current_price"))
++                if mark is not None and mark < 0:
++                    mark = None
++                pnl = (mark-entry)/entry*100 if entry and mark is not None else None
++                related = [q["symbol"] for q, qp in parsed_rows if qp and qp["root"] == parsed["root"]
++                           and qp["type"] == "C" and _safe_int(q["qty"]) < 0]
++                result["holdings"].append({"symbol": p["symbol"].upper(), "ticker": parsed["root"],
++                    "expiration": parsed["expiration"], "days_to_expiration": _dte(parsed["expiration"]),
++                    "strike": parsed["strike"], "qty": _safe_int(p["qty"]), "entry_premium": entry,
++                    "current_premium": mark, "unrealized_pct": round(pnl,2) if pnl is not None and math.isfinite(pnl) else None,
++                    "related_short_calls": related, "strategy_current": "PAIRING_UNVERIFIED" if related else "LONG_CALL_OBSERVED",
++                    "data_quality": "RETURNED_POSITION_MARK_TIME_UNVERIFIED",
++                    "historical_underlying": await history(parsed["root"])})
++            result["summary"]["open_leaps"] = len(result["holdings"])
++    except Exception:
++        result["holdings"] = []
++        result["summary"]["open_leaps"] = None
++        receipt["holdings_status"] = "UNAVAILABLE"
+     try:
+         from . import portfolio_manager
+-        rows = (scan or {}).get("results") or []
+-        pm_rows = portfolio_manager.evaluate_rows(rows, equity=portfolio_manager.DEFAULT_EQUITY, mode="BALANCED")
+-        by_ticker = {r["ticker"]: r for r in pm_rows}
+-        for row in rows:
+-            ticker = str(row.get("ticker") or "").upper()
+-            pm = by_ticker.get(ticker) or {}
+-            if pm.get("action") not in {"ACCUMULATE", "STARTER"}:
+-                continue
+-            if _safe_float(pm.get("pm_score")) < 70:
+-                continue
+-            projection = await _kronos_style_1y_projection(ticker)
+-            candidates.append({
+-                "ticker": ticker,
+-                "pm_action": pm.get("action"),
+-                "pm_score": pm.get("pm_score"),
+-                "risk_reward": pm.get("risk_reward"),
+-                "strategy_candidate": "LEAPS_CALL_OR_DIAGONAL",
+-                "kronos_1y": projection,
+-                "reason": "High PM score with long-term upside candidate. Requires LEAPS chain liquidity before buying.",
+-            })
++        scan = await get_db().scan_results.find_one({}, {"_id": 0}, sort=[("finished_at", -1)])
++        if isinstance(scan, dict) and _leaps_instant(scan.get("finished_at")) and isinstance(scan.get("results"), list):
++            rows = scan["results"]
++            source_tickers = {str(row.get("ticker") or "").upper() for row in rows if isinstance(row, dict)}
++            pm_rows = portfolio_manager.evaluate_rows(rows, equity=portfolio_manager.DEFAULT_EQUITY, mode="BALANCED")
++            seen = set()
++            eligible = []
++            for row in pm_rows:
++                ticker = row.get("ticker")
++                score = _leaps_number(row.get("pm_score"))
++                if (not isinstance(ticker, str) or not re.fullmatch(r"[A-Z0-9][A-Z0-9.-]{0,15}",ticker)
++                    or ticker not in source_tickers or ticker in seen or row.get("action") not in {"ACCUMULATE", "STARTER"}
++                    or score is None or score < 70 or score > 100):
++                    continue
++                seen.add(ticker)
++                eligible.append((score,ticker,row["action"]))
++            eligible.sort(key=lambda x:(-x[0],x[1]))
++            for score,ticker,action in eligible[:limit]:
++                result["candidates"].append({"ticker":ticker,"pm_action":action,"pm_score":score,
++                    "strategy_candidate":"RECONSTRUCTED_LONG_CALL_WATCH", "historical_underlying":await history(ticker)})
++            receipt["scan_finished_at"] = scan["finished_at"]
++            receipt["candidates_status"] = "CURRENT_RULE_RECONSTRUCTION"
++            result["summary"]["candidate_count"] = len(result["candidates"])
+     except Exception:
+-        candidates = []
+-
+-    candidates.sort(key=lambda x: _safe_float((x.get("kronos_1y") or {}).get("expected_contract_1y_pct")), reverse=True)
+-    return {
+-        "ok": True,
+-        "generated_at": _now(),
+-        "mode": "read_only_leaps_sleeve",
+-        "summary": {
+-            "open_leaps": len(holdings),
+-            "diagonal_overlays": sum(1 for h in holdings if h.get("covered_call_overlay_count")),
+-            "candidate_count": min(len(candidates), limit_candidates),
+-        },
+-        "holdings": holdings,
+-        "candidates": candidates[:limit_candidates],
+-        "policy": {
+-            "min_dte": 180,
+-            "preferred_dte": "365-730",
+-            "strategy": "Buy long-dated calls on PM-approved long-term setups; sell short calls only when premium and strike cushion clear.",
+-            "execution": "read_only_until_leaps_execution_rules_are_enabled",
+-        },
+-    }
++        result["candidates"] = []
++        result["summary"]["candidate_count"] = None
++    if result["summary"]["open_leaps"] is not None and result["summary"]["candidate_count"] is not None:
++        receipt["state"] = "SAVED"
++    result["generated_at"] = _now()
++    try:
++        await get_db().bot_state.update_one({"_id":"leaps_research_latest"},
++            {"$set":{**result,"masked_route":masked_route}},upsert=True)
++    except Exception:
++        return {**_leaps_empty(limit,"SAVE_FAILED"),"ok":False}
++    return result
+ 
+ 
+ def _today_et_key() -> str:
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -2926,7 +2926,7 @@
+ @api.get("/options_desk/leaps")
+ async def options_desk_leaps(limit_candidates: int = 12):
+     from services import options_desk
+-    return await options_desk.leaps_sleeve(limit_candidates=limit_candidates)
++    return await options_desk.display_leaps_sleeve(limit_candidates=limit_candidates)
+ 
+ 
+ @api.post("/options_desk/leaps/refresh")
+--- /dev/null
++++ b/backend/tests/test_leaps_display_receipts.py
+@@ -0,0 +1,104 @@
++from datetime import datetime, timezone, timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++import pytest
++import server
++from services import options_desk as desk, portfolio_manager as pm, pricer
++
++NOW=datetime.now(timezone.utc)
++ROOT="AAA"
++EXP=(NOW.date()+timedelta(days=400))
++LONG=ROOT+EXP.strftime("%y%m%d")+"C00010000"
++SHORT=ROOT+(NOW.date()+timedelta(days=30)).strftime("%y%m%d")+"C00012000"
++ROUTE={"ok":True,"options_key_id":"masked-options","equity_key_id":"masked-equity","base_url":"https://paper-api.alpaca.markets","paper_only":True}
++
++def position_rows(rows):
++    return {"configured":True,"route":ROUTE,"positions":rows,"position_fetch_receipt":{
++        "status":"VERIFIED","returned_rows":len(rows),"http_status":200,"observed_at":NOW.isoformat()}}
++
++def history(n):
++    # Explicitly observed daily rows (not guaranteed exchange-session coverage).
++    closes={(NOW.astimezone(desk.ET).date()-timedelta(days=n-i)).isoformat():10+i*.1 for i in range(n)}
++    return {"closes":closes,"observed_rows":len(closes),"source":"public","fetched_at":NOW.isoformat(),
++            "requested_days":420,"first_date":min(closes),"last_date":max(closes),"coverage":"NOT_VERIFIED_COMPLETE"}
++
++def fixtures(monkeypatch,positions=None,scan=None,n=253):
++    store=SimpleNamespace(find_one=AsyncMock(return_value=None),update_one=AsyncMock())
++    db=SimpleNamespace(bot_state=store,scan_results=SimpleNamespace(find_one=AsyncMock(return_value=scan)),
++        options_desk_trades=SimpleNamespace(find=Mock(return_value=SimpleNamespace(sort=Mock(return_value=SimpleNamespace(to_list=AsyncMock(return_value=[])))))))
++    monkeypatch.setattr(desk,"get_db",lambda:db)
++    monkeypatch.setattr(desk,"positions",AsyncMock(return_value=positions or position_rows([])))
++    monkeypatch.setattr(desk,"options_account_route_guard",lambda:ROUTE)
++    monkeypatch.setattr(desk,"_option_snapshot",AsyncMock(return_value={"ok":True,"symbol":"WRONG","delta":.9}))
++    monkeypatch.setattr(desk,"_kronos_style_1y_projection",AsyncMock(return_value={"expected_contract_1y_pct":300}))
++    monkeypatch.setattr(pricer,"get_chart_history_receipt",AsyncMock(return_value=history(n)))
++    monkeypatch.setattr(pm,"evaluate_rows",Mock(return_value=[{"ticker":ROOT,"action":"STARTER","pm_score":80,"risk_reward":3}]))
++    return store
++
++@pytest.mark.asyncio
++async def test_get_is_saved_only(monkeypatch):
++    store=fixtures(monkeypatch)
++    r=await server.options_desk_leaps()
++    assert r["display_receipt"]["state"]=="UNAVAILABLE"
++    assert r["summary"]["open_leaps"] is None
++    desk.positions.assert_not_awaited();pricer.get_chart_history_receipt.assert_not_awaited()
++    pm.evaluate_rows.assert_not_called();store.update_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_refresh_receipt_does_not_invent_forecast_or_diagonal(monkeypatch):
++    rows=[{"symbol":LONG,"qty":"1","avg_entry_price":"2","current_price":"3"},
++          {"symbol":SHORT,"qty":"-2"}]
++    scan={"finished_at":NOW.isoformat(),"results":[{"ticker":ROOT},{"ticker":ROOT}]}
++    store=fixtures(monkeypatch,position_rows(rows),scan,n=253)
++    r=await server.options_desk_leaps_refresh()
++    assert r["display_receipt"]["state"]=="SAVED"
++    assert r["summary"]["open_leaps"]==1 and r["summary"]["candidate_count"]==1
++    assert r["summary"]["diagonal_overlays"] is None
++    h=r["holdings"][0]
++    assert h["related_short_calls"]==[SHORT] and h["unrealized_pct"]==50
++    assert h["historical_underlying"]["return_252_observations_pct"] is not None
++    assert "kronos_1y" not in h and "kronos_1y" not in r["candidates"][0]
++    desk._option_snapshot.assert_not_awaited();desk._kronos_style_1y_projection.assert_not_awaited()
++    assert pricer.get_chart_history_receipt.await_count==1
++    saved=store.update_one.call_args.args[1]["$set"]
++    store.find_one.return_value=saved
++    r=await server.options_desk_leaps()
++    assert r["summary"]["open_leaps"]==1
++    assert r["display_receipt"]["state"]=="SAVED"
++    assert desk.positions.await_count==1
++
++@pytest.mark.asyncio
++async def test_failed_book_short_history_and_no_scan_are_unknown(monkeypatch):
++    pos=position_rows([]);pos["position_fetch_receipt"]["status"]="UNAVAILABLE"
++    store=fixtures(monkeypatch,pos,{"finished_at":NOW.isoformat(),"results":[{"ticker":ROOT}]},n=50)
++    r=await server.options_desk_leaps_refresh()
++    assert r["summary"]["open_leaps"] is None
++    assert r["summary"]["candidate_count"]==1
++    assert r["candidates"][0]["historical_underlying"]["return_252_observations_pct"] is None
++    assert r["display_receipt"]["state"]=="PARTIAL"
++    store2=fixtures(monkeypatch,position_rows([]),None)
++    r=await server.options_desk_leaps_refresh()
++    assert r["summary"]["open_leaps"]==0 and r["summary"]["candidate_count"] is None
++
++@pytest.mark.asyncio
++async def test_persistence_failure_not_success(monkeypatch):
++    store=fixtures(monkeypatch,scan={"finished_at":NOW.isoformat(),"results":[]})
++    store.update_one.side_effect=RuntimeError("secret fixture")
++    r=await server.options_desk_leaps_refresh()
++    assert r["ok"] is False and r["display_receipt"]["state"]=="SAVE_FAILED"
++    assert "secret fixture" not in str(r)
++
++@pytest.mark.asyncio
++async def test_saved_route_mismatch_and_corrupt_snapshot_do_not_claim_zero(monkeypatch):
++    store=fixtures(monkeypatch,scan={"finished_at":NOW.isoformat(),"results":[{"ticker":ROOT}]})
++    await server.options_desk_leaps_refresh()
++    saved=store.update_one.call_args.args[1]["$set"]
++    store.find_one.return_value=saved
++    monkeypatch.setattr(desk,"options_account_route_guard",lambda:{**ROUTE,"options_key_id":"other"})
++    r=await server.options_desk_leaps()
++    assert r["summary"]["open_leaps"] is None and r["summary"]["candidate_count"]==1
++    assert r["display_receipt"]["holdings_status"]=="ROUTE_UNVERIFIED"
++    store.find_one.return_value={**saved,"summary":{"open_leaps":7,"candidate_count":1}}
++    r=await server.options_desk_leaps()
++    assert r["display_receipt"]["state"]=="UNVERIFIED"
++    assert r["summary"]["candidate_count"] is None
+--- a/frontend/src/components/OptionsDeskPage.jsx
++++ b/frontend/src/components/OptionsDeskPage.jsx
+@@ -1,7 +1,7 @@
+ import { useCallback, useEffect, useMemo, useState } from "react";
+ import axios from "axios";
+ import { guardedPost } from "./guardedPost";
+-import useDisplayResource from "../hooks/useDisplayResource";
++import useDisplayResource, { displayResource } from "../hooks/useDisplayResource";
+ import useDisplayBatch from "../hooks/useDisplayBatch";
+ import DisplayFreshness from "./DisplayFreshness";
+ import { API } from "../config";
+@@ -287,13 +287,14 @@
+       </div>}
+ 
+       {activeView === "LEAPS" ? (
+-        <LeapsSleeve data={leaps} onRefresh={async () => {
++        <LeapsSleeve data={leaps} failed={Boolean(display.states["/options_desk/leaps"]?.error)} onRefresh={async () => {
+           setBusy(true);
+           setMessage("");
+           try {
+             const r = await guardedPost(`${API}/options_desk/leaps/refresh`);
+             setLeaps(r.data);
+-            setMessage("LEAPS SLEEVE REFRESHED");
++            setMessage(r.data.display_receipt.state === "SAVED" ? "LEAPS RESEARCH SAVED" : "LEAPS RESEARCH SAVED · PARTIAL EVIDENCE");
++            await displayResource(`${API}/options_desk/leaps`).refreshAfterMutation();
+           } catch (e) {
+             setMessage(e.response?.data?.detail || e.message);
+           } finally {
+@@ -413,57 +414,73 @@
+   );
+ }
+ 
+-function LeapsSleeve({ data, onRefresh, busy }) {
+-  const holdings = deskRowsOnly(data?.holdings);
+-  const candidates = deskRowsOnly(data?.candidates);
++function LeapsSleeve({ data, failed, onRefresh, busy }) {
++  const [selected, setSelected] = useState(null);
++  const r = data?.display_receipt;
++  const time = Date.parse(data?.generated_at);
+   const summary = data?.summary || {};
+-  return (
+-    <div>
++  const isCount = (value, rows) => (value === null && rows.length === 0) ||
++    (Number.isSafeInteger(value) && value >= 0 && value === rows.length);
++  const verified = r?.version === 1 && r.execution_authority === false &&
++    ["SAVED", "PARTIAL", "STALE"].includes(r.state) &&
++    Number.isFinite(time) && time <= Date.now() &&
++    Array.isArray(data?.holdings) && Array.isArray(data?.candidates) &&
++    isCount(summary.open_leaps, data.holdings) && isCount(summary.candidate_count, data.candidates);
++  const holdings = verified ? deskRowsOnly(data.holdings).filter(h =>
++    typeof h.symbol === "string" && parseOptionRoot(h.symbol) === h.ticker && /C\d{8}$/.test(h.symbol)) : [];
++  const candidates = verified ? deskRowsOnly(data.candidates).filter(c => typeof c.ticker === "string" && c.ticker) : [];
++  const holdingsOk = verified && summary.open_leaps === holdings.length && r.holdings_status === "VERIFIED_RETURNED_SCOPE";
++  const candidatesOk = verified && summary.candidate_count === candidates.length && r.candidates_status === "CURRENT_RULE_RECONSTRUCTION";
++  const state = failed ? "LAST LOADED · READ FAILED" : !verified ? "UNVERIFIED" :
++    r.state === "STALE" || Date.now()-time > 900000 ? "SAVED STALE" : r.state;
++  const rows = [...(holdingsOk ? holdings : []), ...(candidatesOk ? candidates : [])];
++  const item = rows.find(x => (x.symbol || x.ticker) === selected) || rows[0];
++  const percent = value => finiteNumber(value) == null ? "UNKNOWN" : `${num(value, 1)}%`;
++  return (
++    <div data-testid="leaps-receipt">
++      <div role="status" style={dataPolicyBox}>LEAPS RECEIPT · {state} · {verified ? new Date(time).toLocaleString() : "No verified saved research"}. No execution authority.</div>
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 18, flexWrap: "wrap" }}>
+-        <Stat label="OPEN LEAPS" value={summary.open_leaps || 0} sub="BOUGHT CONTRACTS" color={accent} accentBar />
+-        <Stat label="DIAGONALS" value={summary.diagonal_overlays || 0} sub="SHORT CALL OVERLAYS" color="#4ade80" />
+-        <Stat label="CANDIDATES" value={summary.candidate_count || 0} sub="PM LONG-TERM WATCH" color="#fbbf24" />
+-        <Stat label="MODE" value="READ ONLY" sub="NO LEAPS EXECUTION YET" color={accent2} />
++        <Stat label="SAVED LONG CALL ROWS" value={holdingsOk ? holdings.length : "UNKNOWN"} sub="DTE AT OBSERVATION ≥ 180" color={accent} accentBar />
++        <Stat label="DIAGONALS" value="UNVERIFIED" sub="NO LEG PAIRING EVIDENCE" color="#fbbf24" />
++        <Stat label="SAVED WATCHLIST" value={candidatesOk ? candidates.length : "UNKNOWN"} sub="CURRENT-RULE RECONSTRUCTION" color="#fbbf24" />
++        <Stat label="MODE" value="READ ONLY" sub="NO LEAPS EXECUTION" color={accent2} />
+       </div>
+       <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 14 }}>
+         <button onClick={onRefresh} disabled={busy} style={buttonStyle(accent2)}>{busy ? "REFRESHING" : "REFRESH LEAPS"}</button>
+       </div>
+       <div className="options-owned-grid" style={deskGrid}>
+-        <Card title="BOUGHT LEAPS - STRATEGY STATE" accentColor={accent}>
++        <Card title="SAVED LONG CALL POSITIONS" accentColor={accent}>
++          <div style={dataPolicyBox}>Returned book at {holdingsOk ? r.book_received_at : "UNKNOWN"} · masked route consistency only. Mark time and executable price unverified.</div>
+           <SimpleTable
+-            empty="No bought LEAPS detected in the options account."
+-            head={["TICKER", "CONTRACT", "DTE", "STRATEGY", "NOW", "1Y EXPECTED"]}
+-            rows={holdings.map(h => [
+-              `$${h.ticker}`,
+-              h.symbol,
+-              h.days_to_expiration,
+-              h.strategy_current,
+-              h.unrealized_pct != null ? `${num(h.unrealized_pct, 2)}%` : "-",
+-              `${num(h.kronos_1y?.expected_contract_1y_pct, 1)}%`,
++            empty={holdingsOk ? "No qualifying long calls in the returned saved list." : "Saved holdings unavailable or unverified."}
++            head={["TICKER", "CONTRACT", "SAVED DTE", "STATE", "SAVED MARK", "MARK RETURN"]}
++            rows={(holdingsOk ? holdings : []).map(h => [
++              `$${h.ticker}`, h.symbol, h.days_to_expiration, h.strategy_current,
++              money(h.current_premium), percent(h.unrealized_pct)
+             ])}
++            onRowClick={idx => setSelected(holdings[idx].symbol)}
+           />
+         </Card>
+-        <Card title="KRONOS 1Y CONE" accentColor="#4ade80">
+-          {holdings.length ? <LeapsCone item={holdings[0]} /> : <div style={{ color: muted, padding: 20 }}>Click into bought LEAPS once positions exist. The sleeve will show expected one-year contract gain and cone.</div>}
++        <Card title="UNDERLYING HISTORY · NOT FORECAST" accentColor={accent2}>
++          <LeapsHistory item={item} />
+         </Card>
+       </div>
+       <Card title="LEAPS CANDIDATE WATCHLIST" accentColor="#fbbf24">
++        <div style={dataPolicyBox}>Reconstructed from saved scan {candidatesOk ? r.scan_finished_at : "UNKNOWN"}. Not original PM approval or option chain clearance.</div>
+         <SimpleTable
+-          empty="No long-term PM candidates in the latest scan."
+-          head={["TICKER", "PM", "ACTION", "STRATEGY", "UNDERLYING 1Y", "CONTRACT 1Y", "CONE"]}
+-          rows={candidates.map(c => [
+-            `$${c.ticker}`,
+-            num(c.pm_score, 1),
+-            c.pm_action,
+-            c.strategy_candidate,
+-            `${num(c.kronos_1y?.expected_underlying_1y_pct, 1)}%`,
+-            `${num(c.kronos_1y?.expected_contract_1y_pct, 1)}%`,
+-            `${num(c.kronos_1y?.cone_low_pct, 1)}% / ${num(c.kronos_1y?.cone_high_pct, 1)}%`,
++          empty={candidatesOk ? "No qualifying reconstructed candidates in returned scope." : "Saved candidate research unavailable or unverified."}
++          head={["TICKER", "REPLAY SCORE", "REPLAY ACTION", "63 OBS", "126 OBS", "252 OBS"]}
++          rows={(candidatesOk ? candidates : []).map(c => [
++            `$${c.ticker}`, num(c.pm_score, 1), c.pm_action,
++            percent(leapsHistoryValue(c.historical_underlying,63)),
++            percent(leapsHistoryValue(c.historical_underlying,126)),
++            percent(leapsHistoryValue(c.historical_underlying,252))
+           ])}
++          onRowClick={idx => setSelected(candidates[idx].ticker)}
+         />
+       </Card>
+       <div style={dataPolicyBox}>
+-        LEAPS POLICY: BUY LONG-DATED CALLS ONLY AFTER PM APPROVAL AND LIQUIDITY CLEARANCE. COVERED CALL/DIAGONAL OVERLAYS ARE STRATEGY STATE, NOT AUTO-EXECUTION.
++        No verified one-year option return, paired diagonal, or forecast cone. Historical underlying observations cannot establish future contract value.
+       </div>
+     </div>
+   );
+@@ -555,35 +572,31 @@
+   );
+ }
+ 
+-function LeapsCone({ item }) {
+-  const k = item?.kronos_1y || {};
+-  const values = [k.cone_low_pct, k.expected_contract_1y_pct, k.cone_high_pct];
+-  if (values.some(value => value == null || value === "" || !Number.isFinite(Number(value)))) {
+-    return <div style={{ color: muted, padding: 20 }}>1Y cone unavailable.</div>;
++function leapsHistoryValue(h,n) {
++  if (h?.status !== "OBSERVED_PRIOR_DATE_BARS" || !["public","massive"].includes(h.source) ||
++      !Number.isSafeInteger(h.observed_rows) || h.observed_rows < n+1) return null;
++  return finiteNumber(h[`return_${n}_observations_pct`]);
++}
++
++function LeapsHistory({ item }) {
++  const h = item?.historical_underlying;
++  if (!item || h?.status !== "OBSERVED_PRIOR_DATE_BARS" ||
++      !["public", "massive"].includes(h?.source) || !Number.isSafeInteger(h?.observed_rows)) {
++    return <div style={{color:muted,padding:20}}>1Y cone unavailable. Underlying history unverified.</div>;
+   }
+-  const low = Number(k.cone_low_pct);
+-  const expected = Number(k.expected_contract_1y_pct || 0);
+-  const high = Number(k.cone_high_pct || 0);
+-  const min = Math.min(low, expected, high, -100);
+-  const max = Math.max(low, expected, high, 100);
+-  const pos = value => `${((Number(value) - min) / Math.max(1, max - min)) * 100}%`;
+-  return (
+-    <div>
+-      <div style={{ color: accent, fontSize: 30, fontWeight: 900, marginBottom: 4 }}>${item.ticker}</div>
+-      <div style={{ color: muted, fontSize: 12, marginBottom: 16 }}>{item.symbol}</div>
+-      <PlanRow k="Current Strategy" v={item.strategy_current || "-"} color={accent2} />
+-      <PlanRow k="1Y Contract Expected" v={`${num(k.expected_contract_1y_pct, 1)}%`} color={expected >= 0 ? "#4ade80" : "#f87171"} />
+-      <PlanRow k="1Y Underlying Expected" v={`${num(k.expected_underlying_1y_pct, 1)}%`} color={k.expected_underlying_1y_pct >= 0 ? "#4ade80" : "#f87171"} />
+-      <PlanRow k="Cone" v={`${num(k.cone_low_pct, 1)}% to ${num(k.cone_high_pct, 1)}%`} />
+-      <div style={coneTrack}>
+-        <div style={{ ...coneBand, left: pos(low), width: `calc(${pos(high)} - ${pos(low)})` }} />
+-        <div style={{ ...coneMarker, left: pos(expected), background: expected >= 0 ? "#4ade80" : "#f87171" }} />
+-      </div>
+-      <div style={{ display: "flex", justifyContent: "space-between", color: dim, fontSize: 10, letterSpacing: "0.12em" }}>
+-        <span>{num(min, 0)}%</span><span>{num(max, 0)}%</span>
+-      </div>
+-    </div>
+-  );
++  const rows=[63,126,252].map(n=>({n, pct:leapsHistoryValue(h,n)}));
++  const max=Math.max(1,...rows.map(x=>Math.abs(x.pct??0)));
++  return <div>
++    <div style={{color:accent,fontSize:28}}>${item.ticker}</div>
++    <div style={dataPolicyBox}>{h.source.toUpperCase()} · {h.observed_rows} observed rows · {h.first_date} to {h.last_date}. Session completeness and split basis unverified.</div>
++    {rows.map(({n,pct})=><div key={n} style={{margin:"10px 0"}}>
++      <PlanRow k={`${n} OBSERVATION INTERVALS`} v={pct==null?"UNKNOWN":`${num(pct,1)}%`} />
++      {pct!=null && <div style={{position:"relative",height:8,background:cardBg,border:hairline}}>
++        <div style={{position:"absolute",left:pct<0?`${50-Math.abs(pct)/max*50}%`:"50%",width:`${Math.abs(pct)/max*50}%`,height:"100%",background:pct<0?"#f87171":accent2}} />
++      </div>}
++    </div>)}
++    <div role="note" style={{color:muted,fontSize:11}}>Observed underlying returns only; 252 intervals require at least 253 rows. No validated one-year contract forecast.</div>
++  </div>;
+ }
+ 
+ function RouteBars({ summary }) {
+@@ -1075,9 +1088,6 @@
+ const barFill = { height: "100%" };
+ const ratchetGrid = { display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6, marginTop: 10 };
+ const ratchetTier = { border: hairline, background: "rgba(74,222,128,0.06)", padding: "7px 6px", color: muted, fontSize: 10, letterSpacing: "0.08em", display: "flex", justifyContent: "space-between", gap: 6 };
+-const coneTrack = { position: "relative", height: 34, border: hairline, background: "rgba(255,255,255,0.04)", margin: "18px 0 8px", overflow: "hidden" };
+-const coneBand = { position: "absolute", top: 10, bottom: 10, background: "rgba(94,234,212,0.20)", borderLeft: `1px solid ${accent2}`, borderRight: `1px solid ${accent2}` };
+-const coneMarker = { position: "absolute", top: 4, bottom: 4, width: 3, boxShadow: "0 0 12px currentColor" };
+ const deskRowsOnly = value => Array.isArray(value) ? value.filter(row => row && typeof row === "object" && !Array.isArray(row)) : [];
+ const deskText = value => Array.isArray(value) ? value.filter(row => typeof row === "string" || typeof row === "number") : [];
+ const optionsResponsiveCss = `
+--- a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
++++ b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+@@ -429,3 +429,31 @@
+   expect(container.textContent).toContain("0 measured / 0 returned");
+   expect(container.textContent).toContain("NO_SAVED_RECEIPT");
+ });
++
++
++test("LEAPS saved research rejects legacy simulated contract forecast and distinguishes zero from unknown", async () => {
++  await mount();
++  await click("LEAPS SLEEVE");
++  const panel=()=>container.querySelector('[data-testid="leaps-receipt"]').textContent;
++  expect(panel()).toContain("SAVED LONG CALL ROWS: UNKNOWN");
++  expect(panel()).toContain("No verified one-year option return");
++  expect(panel()).not.toContain("0.0%");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("LEAPS shows only saved historical observations and does not label related short legs paired", async () => {
++  const stamp=new Date().toISOString();
++  const saved={ok:true,generated_at:stamp,display_receipt:{version:1,state:"PARTIAL",execution_authority:false,
++    holdings_status:"VERIFIED_RETURNED_SCOPE",candidates_status:"UNAVAILABLE",book_received_at:stamp},
++    summary:{open_leaps:1,candidate_count:null},candidates:[],holdings:[{symbol:"AAPL271217C00100000",ticker:"AAPL",
++      days_to_expiration:435,strategy_current:"PAIRING_UNVERIFIED",current_premium:3,
++      historical_underlying:{status:"OBSERVED_PRIOR_DATE_BARS",source:"public",observed_rows:64,first_date:"2026-06-01",last_date:"2026-10-07",return_63_observations_pct:12,return_252_observations_pct:999}}]};
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/leaps")?saved:fixture(url)}));
++  await mount();await click("LEAPS SLEEVE");
++  const panel=container.querySelector('[data-testid="leaps-receipt"]').textContent;
++  expect(panel).toContain("SAVED LONG CALL ROWS: 1");
++  expect(panel).toContain("SAVED WATCHLIST: UNKNOWN");
++  expect(panel).toContain("12.0%");
++  expect(panel).not.toContain("999");
++  expect(panel).toContain("PAIRING_UNVERIFIED");
++});
+--- a/frontend/src/components/guardedPost.js
++++ b/frontend/src/components/guardedPost.js
+@@ -19,6 +19,7 @@
+   if (path.includes("/data_quality/remediate")) return "Remediate degraded data sources; this can run repair jobs";
+   if (path.includes("/scheduler/")) return "Run repairs which can restart trading jobs · " + path;
+   if (path.includes("/telegram/")) return "Send external Telegram messages · " + path;
++  if (path === "/options_desk/leaps/refresh") return "Refresh and save read-only LEAPS research; no orders";
+   if (path.includes("/options_desk/")) return "Update options desk · risk or sync can close positions · " + path;
+   return "Change server state · " + path;
+ }
+@@ -59,6 +60,8 @@
+       throw new Error("Not confirmed · refresh counts missing");
+     if (["options_desk/candidates/refresh", "options_desk/tail/refresh", "options_desk/leaps/refresh"].includes(path) &&
+         !Array.isArray(d?.candidates)) throw new Error("Not confirmed · options candidates missing");
++    if (path === "options_desk/leaps/refresh" && !(d?.ok === true && d?.display_receipt?.version === 1 && ["SAVED","PARTIAL"].includes(d.display_receipt.state) && d.display_receipt.execution_authority === false && Number.isFinite(Date.parse(d.generated_at)) && Array.isArray(d.holdings)))
++      throw new Error("Not confirmed · LEAPS saved research receipt missing");
+     if (path === "options_desk/risk/check" && !Number.isFinite(d?.positions_checked))
+       throw new Error("Not confirmed · risk check count missing");
+     if (path === "options_desk/sync" && !(d?.fill?.ok !== false && d?.risk?.ok !== false &&
