@@ -1,0 +1,523 @@
+--- /dev/null
++++ b/backend/services/public_quote_identity.py
+@@ -0,0 +1,90 @@
++"""Bind broker quote observations to their requested equity identity.
++
++Pure validation only; no quote or order requests. An ambiguous observation
++cannot supply price to another symbol, or overwrite a valid observation by
++response ordering.
++"""
++from __future__ import annotations
++
++
++def identity(row, response_key=None):
++    """Return all stated symbol identities plus a malformed/conflicting flag."""
++    instrument = row.get("instrument")
++    malformed = instrument is not None and not isinstance(instrument, dict)
++    instrument = instrument if isinstance(instrument, dict) else {}
++    aliases = [row.get("symbol"), row.get("ticker"), instrument.get("symbol"),
++               row.get("_response_key"), response_key]
++    previous = row.get("quoteIdentitySymbols")
++    if isinstance(previous, list):
++        aliases.extend(previous)
++    elif previous is not None:
++        malformed = True
++    names = set()
++    for value in aliases:
++        if value is None or value == "":
++            continue
++        if not isinstance(value, str) or not value.strip():
++            malformed = True
++        else:
++            names.add(value.strip().upper())
++    return names, malformed or len(names) > 1 or row.get("quoteIdentityConflict") is True
++
++
++def _non_equity(row):
++    instrument = row.get("instrument")
++    if not isinstance(instrument, dict):
++        instrument = {}
++    return any(not isinstance(value, str) or value.upper() != "EQUITY"
++               for value in (instrument.get("type"), row.get("securityType"), row.get("instrumentType"), row.get("type"))
++               if value is not None and value != "")
++
++
++def quote_index(payload, requested):
++    """Return identity-valid quotes and per-request invalidity reasons.
++
++    Explicit failure takes precedence over an embedded quote. Exact duplicate
++    rows are harmless, contradictory rows quarantine only affected identities.
++    Missing type is accepted for existing legacy symbol-only quote receipts.
++    """
++    targets = {str(s).strip().upper() for s in requested if isinstance(s, str) and s.strip()}
++    if (not isinstance(payload, dict) or payload.get("error")
++            or payload.get("ok") is False or payload.get("success") is False
++            or (payload.get("outcome") is not None and str(payload["outcome"]).upper() != "SUCCESS")):
++        return {}, {t: "public_execution_quote_response_failed" for t in targets}
++    # Do not fall through an explicitly empty/malformed primary response.
++    rows = next((payload[k] for k in ("quotes", "results", "data") if k in payload), [])
++    if isinstance(rows, dict):
++        items = list(rows.items())
++    elif isinstance(rows, list):
++        items = [(None, row) for row in rows]
++    else:
++        return {}, {t: "public_execution_quote_response_invalid" for t in targets}
++    indexed, blocked = {}, {}
++
++    def reject(names, reason):
++        for symbol in names & targets:
++            indexed.pop(symbol, None)
++            blocked.setdefault(symbol, reason)
++
++    for response_key, row in items:
++        if not isinstance(row, dict):
++            if isinstance(response_key, str):
++                reject({response_key.strip().upper()}, "public_execution_quote_identity_conflict")
++            continue
++        names, conflict = identity(row, response_key)
++        if conflict or len(names) != 1:
++            reject(names, "public_execution_quote_identity_conflict")
++            continue
++        symbol = next(iter(names))
++        if symbol not in targets or symbol in blocked:
++            continue
++        if _non_equity(row):
++            reject(names, "public_execution_quote_not_equity")
++            continue
++        # Bind map-key-only and nested-only rows to one canonical symbol.
++        candidate = {**row, "symbol": symbol}
++        if symbol in indexed and indexed[symbol] != candidate:
++            reject(names, "public_execution_quote_duplicate_conflict")
++        else:
++            indexed[symbol] = candidate
++    return indexed, blocked
+--- a/backend/services/public_api.py
++++ b/backend/services/public_api.py
+@@ -235,7 +235,10 @@
+ def _sdk_quote_payload(quote: Any, option_type: str | None = None) -> dict[str, Any]:
+     """Flatten the SDK's typed quote model for the terminal's adapters."""
+     row = quote.model_dump(by_alias=True, mode="json") if hasattr(quote, "model_dump") else dict(quote)
+-    instrument = row.get("instrument") or {}
++    from .public_quote_identity import identity
++    original_names, original_conflict = identity(row)
++    instrument = row.get("instrument")
++    instrument = instrument if isinstance(instrument, dict) else {}
+     details = row.get("optionDetails") or row.get("option_details") or {}
+     greeks = details.get("greeks") or {}
+     symbol = instrument.get("symbol") or row.get("symbol")
+@@ -284,6 +287,10 @@
+         "quoteTime": newest_timestamp or row.get("quoteTime") or row.get("quote_time") or row.get("timestamp") or row.get("updatedAt"),
+         "executableQuoteTime": executable_quote_time,
+     }
++    # Flattening must not erase contradictory provider identity evidence.
++    if original_conflict:
++        flat["quoteIdentityConflict"] = True
++        flat["quoteIdentitySymbols"] = sorted(original_names)
+     if option_type:
+         flat["type"] = option_type
+     return flat
+--- a/backend/services/public_quote_refresh.py
++++ b/backend/services/public_quote_refresh.py
+@@ -17,9 +17,9 @@
+     fresh, age = safety.quote_is_fresh({"ts": provider_time})
+     bid, ask = execution._quote_sides(row)
+     mid = (bid+ask)/2 if math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask >= bid else None
+-    outcome = str(row.get("outcome") or "").upper()
++    outcome = str(row["outcome"]).upper() if row.get("outcome") is not None else ""
+     state = "EXECUTABLE" if fresh and quote else "PROVIDER_STALE_BID_ASK" if age is not None and not fresh else "PROVIDER_TIMESTAMP_UNVERIFIABLE" if age is None else "INVALID_OR_WIDE_MARKET"
+-    if outcome and outcome != "SUCCESS": state = "PROVIDER_REPORTED_FAILURE"
++    if row.get("outcome") is not None and outcome != "SUCCESS": state = "PROVIDER_REPORTED_FAILURE"
+     return {"fresh": bool(fresh and quote), "source": "public", "price": (quote or {}).get("limit_price"),
+             "bid": bid if math.isfinite(bid) and bid > 0 else None,
+             "ask": ask if math.isfinite(ask) and ask > 0 else None,
+@@ -32,6 +32,7 @@
+ 
+ async def fetch(client, symbols, *, attempts=None, recover_spread=False):
+     from . import public_execution as execution
++    from .public_quote_identity import quote_index
+ 
+     tickers = sorted({str(s).upper().strip() for s in symbols if s and str(s).strip()})
+     limit = attempts if attempts is not None else execution._num(os.getenv("EXECUTION_FRESHNESS_ATTEMPTS"), 2)
+@@ -43,9 +44,10 @@
+ 
+     async def sample(targets, attempt, request_timeout):
+         request_error = None
++        invalid = {}
+         try:
+             payload = await asyncio.wait_for(client.quotes(targets), timeout=request_timeout)
+-            by_symbol = {execution._symbol(row): row for row in execution._quotes(payload) if isinstance(row, dict)}
++            by_symbol, invalid = quote_index(payload, targets)
+         except Exception as exc:
+             request_error = "public_quote_refresh:"+type(exc).__name__
+             errors.append(request_error)
+@@ -57,8 +59,9 @@
+             diagnostics[ticker] = {"ticker": ticker, "attempt": attempt, **diagnose(row, received_at=received)}
+             if not row:
+                 diagnostics[ticker].update(
+-                    provider_data_state="PROVIDER_REQUEST_FAILED" if request_error else "PROVIDER_QUOTE_MISSING",
+-                    quote_reason=request_error or "public_quote_missing_for_symbol",
++                    provider_data_state=("PROVIDER_REQUEST_FAILED" if request_error else
++                                         "PROVIDER_QUOTE_UNVERIFIED" if ticker in invalid else "PROVIDER_QUOTE_MISSING"),
++                    quote_reason=request_error or invalid.get(ticker) or "public_quote_missing_for_symbol",
+                 )
+             if diagnostics[ticker]["fresh"]: pending.discard(ticker)
+ 
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -721,7 +721,7 @@
+     exit uses the current bid so the terminal does not promise a protective
+     sale at a price the market is not bidding.
+     """
+-    if row.get("outcome") and str(row["outcome"]).upper() != "SUCCESS":
++    if row.get("outcome") is not None and str(row["outcome"]).upper() != "SUCCESS":
+         return None, "public_quote_provider_reported_failure"
+     bid, ask = _quote_sides(row)
+     if not math.isfinite(bid) or not math.isfinite(ask) or bid <= 0 or ask <= 0 or ask < bid:
+@@ -753,7 +753,7 @@
+     resting sell limit when the provider's bid/ask are delayed. Never stamp a
+     stale bid as current or use this sell-only fallback to authorize a buy.
+     """
+-    if str(row.get("outcome") or "SUCCESS").upper() != "SUCCESS":
++    if row.get("outcome") is not None and str(row["outcome"]).upper() != "SUCCESS":
+         return None, "public_quote_outcome_unsuccessful"
+     quote, reason = _execution_quote(row, side="SELL", emergency=True)
+     fresh, _age = safety.quote_is_fresh({"ts": _execution_quote_timestamp(row)})
+@@ -890,12 +890,11 @@
+         if not pending:
+             break
+         used_attempts = attempt
++        from .public_quote_identity import quote_index
+         try:
+-            rows = _quotes(await client.quotes(sorted(pending)))
+-            by_symbol = {_symbol(row): row for row in rows}
++            by_symbol, invalid = quote_index(await client.quotes(sorted(pending)), pending)
+         except Exception as exc:
+-            for symbol in pending:
+-                unresolved[symbol] = {"reason": f"public_exit_quote_refresh_failed:{exc.__class__.__name__}", "attempt": attempt}
++            invalid = {symbol: f"public_exit_quote_refresh_failed:{exc.__class__.__name__}" for symbol in pending}
+             by_symbol = {}
+         for symbol in list(pending):
+             row = by_symbol.get(symbol) or {}
+@@ -913,7 +912,7 @@
+                 bid_ask_age = safety.quote_age_seconds(_execution_quote_timestamp(row))
+                 last_age = safety.quote_age_seconds(row.get("lastTimestamp") or row.get("last_timestamp"))
+                 unresolved[symbol] = {
+-                    "reason": reason or "public_exit_quote_stale_or_unverifiable",
++                    "reason": invalid.get(symbol) or reason or "public_exit_quote_stale_or_unverifiable",
+                     "age_seconds": age,
+                     "bid_ask_age_seconds": bid_ask_age,
+                     "last_trade_age_seconds": last_age,
+@@ -1796,7 +1795,9 @@
+ 
+     async def verify_original_limit(session):
+         refresh = await public_quote_refresh.fetch(client, [ticker], attempts=1)
+-        quote_row = next((row for row in refresh["quotes"] if _symbol(row) == ticker), {})
++        from .public_quote_identity import quote_index
++        verified, _ = quote_index({"quotes": refresh["quotes"]}, [ticker])
++        quote_row = verified.get(ticker) or {}
+         quote, _ = _execution_quote(quote_row, side="BUY")
+         fresh, _ = safety.quote_is_fresh({"ts": _execution_quote_timestamp(quote_row)})
+         if not fresh or not quote or quote["limit_price"] != price or _public_session_now() != session:
+@@ -1886,7 +1887,8 @@
+         quote_refresh = await public_quote_refresh.fetch(client, [_symbol(row) for row in approved], recover_spread=True)
+         quote_rows = quote_refresh["quotes"]
+         quote_diagnostics = {item["ticker"]: item for item in quote_refresh["rows"]}
+-        quote_by_symbol = {_symbol(row): row for row in quote_rows}
++        from .public_quote_identity import quote_index
++        quote_by_symbol, initial_invalid = quote_index({"quotes": quote_rows}, [_symbol(row) for row in approved])
+         for row in approved:
+             ticker = _symbol(row)
+             amount = _allocation(row)
+@@ -1916,7 +1918,10 @@
+             if not fresh or not entry_quote:
+                 rejected.append({
+                     "ticker": ticker,
+-                    "reason": entry_quote_reason or "public_execution_quote_stale_or_unverifiable",
++                    "reason": initial_invalid.get(ticker) or (
++                        (quote_diagnostics.get(ticker) or {}).get("quote_reason")
++                        if not quote_row and (quote_diagnostics.get(ticker) or {}).get("provider_data_state") == "PROVIDER_QUOTE_UNVERIFIED" else None
++                    ) or entry_quote_reason or "public_execution_quote_stale_or_unverifiable",
+                     "age_seconds": age,
+                     "public_price": _quote_price(quote_row),
+                     "quote_diagnostic": quote_diagnostics.get(ticker),
+@@ -1956,8 +1961,13 @@
+                 final_refresh = await public_quote_refresh.fetch(client, [ticker])
+                 final_diagnostic = next(iter(final_refresh["rows"]), None)
+                 final_rows = final_refresh["quotes"]
+-                final_row = next((item for item in final_rows if _symbol(item) == ticker), {})
++                final_by_symbol, final_invalid = quote_index({"quotes": final_rows}, [ticker])
++                final_row = final_by_symbol.get(ticker) or {}
+                 final_quote, final_quote_reason = _execution_quote(final_row, side="BUY")
++                final_quote_reason = final_invalid.get(ticker) or (
++                    (final_diagnostic or {}).get("quote_reason")
++                    if not final_row and (final_diagnostic or {}).get("provider_data_state") == "PROVIDER_QUOTE_UNVERIFIED" else None
++                ) or final_quote_reason
+                 final_price = _num((final_quote or {}).get("limit_price"))
+                 final_fresh, final_age = safety.quote_is_fresh({"ts": _execution_quote_timestamp(final_row)})
+             except Exception:
+--- a/backend/services/pm_ratchet.py
++++ b/backend/services/pm_ratchet.py
+@@ -150,11 +150,11 @@
+ 
+     if not tickers:
+         return {}
++    from .public_quote_identity import quote_index
+     async with public_api.PublicAPIClient(use_sdk=False) as client:
+-        rows = public_execution._quotes(await client.quotes(tickers))
++        rows, _ = quote_index(await client.quotes(tickers), tickers)
+     prices: dict[str, dict[str, Any]] = {}
+-    for row in rows:
+-        ticker = str(row.get("ticker") or row.get("symbol") or "").upper()
++    for ticker, row in rows.items():
+         mark = _public_ratchet_mark(row)
+         if ticker and mark:
+             prices[ticker] = mark
+--- a/backend/services/pm_rebalance.py
++++ b/backend/services/pm_rebalance.py
+@@ -323,9 +323,11 @@
+             if intent.get("status") != "PLANNED":
+                 skipped.append({"ticker": ticker, "reason": f"intent_{str(intent.get('status')).lower()}"})
+                 continue
+-            quote_rows = public_execution._quotes(await client.quotes([ticker]))
+-            quote = next((row for row in quote_rows if _ticker(row) == ticker), quote_rows[0] if quote_rows else {})
++            from .public_quote_identity import quote_index
++            quote_rows, invalid = quote_index(await client.quotes([ticker]), [ticker])
++            quote = quote_rows.get(ticker) or {}
+             sell_quote, quote_reason = public_execution._execution_quote(quote, side="SELL")
++            quote_reason = invalid.get(ticker) or quote_reason
+             price = _num((sell_quote or {}).get("limit_price"))
+             fresh, age = safety.quote_is_fresh({"ts": public_execution._execution_quote_timestamp(quote)})
+             if not fresh or price <= 0 or not sell_quote:
+--- a/backend/services/public_price_stream.py
++++ b/backend/services/public_price_stream.py
+@@ -93,8 +93,12 @@
+ def _stream_quote_payload(change: Any) -> tuple[str, dict[str, Any]]:
+     """Normalize the SDK callback without assuming a REST response shape."""
+     from . import public_api
++    from .public_quote_identity import quote_index
+ 
+     instrument = getattr(change, "instrument", None)
++    identity_type = getattr(instrument, "type", None)
++    if identity_type is not None and str(getattr(identity_type, "value", identity_type)).upper() != "EQUITY":
++        return "", {}
+     symbol = str(getattr(instrument, "symbol", "") or "").upper().strip()
+     quote = getattr(change, "new_quote", None)
+     if quote is None:
+@@ -104,6 +108,12 @@
+     if symbol and quoted_symbol and symbol != quoted_symbol:
+         return "", {}
+     symbol = symbol or quoted_symbol
++    # A callback instrument is additional identity evidence, not a way to
++    # overwrite contradictory nested or flattened provider quote aliases.
++    matched, _ = quote_index({"quotes": {symbol: row}}, [symbol])
++    if symbol not in matched:
++        return "", {}
++    row = matched[symbol]
+     # Preserve each source side's timestamp. A fresh last or ask must never
+     # be used as the timestamp for a missing bid.
+     for alias, attr in (("askTimestamp", "ask_timestamp"), ("bidTimestamp", "bid_timestamp"), ("lastTimestamp", "last_timestamp")):
+--- a/backend/services/pricer.py
++++ b/backend/services/pricer.py
+@@ -190,6 +190,13 @@
+     seen = set()
+     for row in rows:
+         if not isinstance(row, dict):
++            continue
++        if row.get("quoteIdentityConflict") is True:
++            aliases = row.get("quoteIdentitySymbols")
++            for symbol in aliases if isinstance(aliases, list) else []:
++                if isinstance(symbol, str):
++                    seen.add(symbol)
++                    result.pop(symbol, None)
+             continue
+         instrument = row.get("instrument") or {}
+         if not isinstance(instrument, dict) or instrument.get("type", "EQUITY") != "EQUITY":
+--- /dev/null
++++ b/backend/tests/test_public_execution_quote_identity.py
+@@ -0,0 +1,186 @@
++"""Offline quote identity at actual Public buy and protective exit boundaries."""
++from copy import deepcopy
++from datetime import datetime, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import httpx
++import pytest
++
++from services import public_api, public_execution as e, public_quote_refresh as refresh, pm_ratchet, pm_rebalance
++from test_rebound_lifecycle_dry import Broker, setup
++
++
++def quote(symbol="ABC", **extra):
++    now=datetime.now(timezone.utc).isoformat()
++    return {"symbol":symbol,"bid":2,"ask":2.01,"bidTimestamp":now,"askTimestamp":now,
++            "outcome":"SUCCESS", **extra}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("reverse",[False,True])
++async def test_conflicting_duplicate_is_not_last_row_wins_and_other_survives(reverse):
++    a=quote(); b={**a,"bid":1.98}
++    rows=[b,a] if reverse else [a,b]
++    client=SimpleNamespace(quotes=AsyncMock(return_value={"quotes":[*rows,quote("GOOD")]}))
++    result=await refresh.fetch(client,["ABC","GOOD"],attempts=1)
++    assert result["fresh"]==1
++    assert [r["symbol"] for r in result["quotes"]]==["GOOD"]
++    diag={r["ticker"]:r for r in result["rows"]}
++    assert diag["ABC"]["quote_reason"]=="public_execution_quote_duplicate_conflict"
++    assert diag["GOOD"]["fresh"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad,reason",[
++    (lambda q:{"quotes":[{**q,"instrument":{"symbol":"OTHER","type":"EQUITY"}}]},"public_execution_quote_identity_conflict"),
++    (lambda q:{"quotes":[{**q,"ticker":"OTHER"}]},"public_execution_quote_identity_conflict"),
++    (lambda q:{"quotes":[{**q,"instrument":{"symbol":"ABC","type":"OPTION"}}]},"public_execution_quote_not_equity"),
++    (lambda q:{"quotes":{"OTHER":q}},"public_execution_quote_identity_conflict"),
++    (lambda q:{"error":"provider failed","quotes":[q]},"public_execution_quote_response_failed"),
++    (lambda q:{"ok":False,"quotes":[q]},"public_execution_quote_response_failed"),
++    (lambda q:{"quotes":[{**q,"instrument":"malformed"}]},"public_execution_quote_identity_conflict"),
++    (lambda q:{"quotes":[{**q,"securityType":"OPTION"}]},"public_execution_quote_not_equity"),
++    (lambda q:{"quotes":[{**q,"ticker":123}]},"public_execution_quote_identity_conflict"),
++])
++async def test_wrong_identity_or_failed_envelope_cannot_provide_execution_quote(bad,reason):
++    client=SimpleNamespace(quotes=AsyncMock(return_value=bad(quote())))
++    result=await refresh.fetch(client,["ABC"],attempts=1)
++    assert result["fresh"]==0 and result["quotes"]==[]
++    assert result["rows"][0]["quote_reason"]==reason
++
++
++@pytest.mark.asyncio
++async def test_identical_duplicates_and_keyed_valid_response_retained():
++    q=quote(); client=SimpleNamespace(quotes=AsyncMock(return_value={"quotes":[q,deepcopy(q)]}))
++    result=await refresh.fetch(client,["ABC"],attempts=1)
++    assert result["fresh"]==1 and len(result["quotes"])==1
++    keyed=quote();keyed.pop("symbol")
++    client.quotes.return_value={"quotes":{"ABC":keyed}}
++    result=await refresh.fetch(client,["ABC"],attempts=1)
++    assert result["fresh"]==1 and result["quotes"][0]["symbol"]=="ABC"
++
++
++@pytest.mark.asyncio
++async def test_normalization_cannot_erase_original_conflicting_symbol():
++    raw=quote("OTHER",instrument={"symbol":"ABC","type":"EQUITY"})
++    normalized=public_api._sdk_quote_payload(raw)
++    client=SimpleNamespace(quotes=AsyncMock(return_value={"quotes":[normalized]}))
++    result=await refresh.fetch(client,["ABC"],attempts=1)
++    assert not result["fresh"] and result["rows"][0]["quote_reason"]=="public_execution_quote_identity_conflict"
++
++
++@pytest.mark.asyncio
++async def test_conflict_recovers_only_with_new_unique_receipt(monkeypatch):
++    monkeypatch.setenv("EXECUTION_FRESHNESS_RETRY_SECONDS","0")
++    q=quote()
++    client=SimpleNamespace(quotes=AsyncMock(side_effect=[
++        {"quotes":[q,{**q,"bid":1.98},quote("GOOD")]},{"quotes":[quote()]}]))
++    result=await refresh.fetch(client,["ABC","GOOD"],attempts=2)
++    assert result["fresh"]==2 and result["attempts"]==2
++    assert [call.args[0] for call in client.quotes.call_args_list]==[["ABC","GOOD"],["ABC"]]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("emergency",[False,True])
++async def test_exit_conflict_cannot_price_protective_limit_but_good_holding_survives(emergency):
++    q=quote(last=2,lastTimestamp=datetime.now(timezone.utc).isoformat())
++    client=SimpleNamespace(quotes=AsyncMock(return_value={"quotes":[q,{**q,"bid":1.8},quote("GOOD")]}))
++    result=await e._refresh_exit_quotes(client,["ABC","GOOD"],emergency=emergency,max_attempts=1)
++    assert set(result["resolved"])=={"GOOD"}
++    assert result["unresolved"]["ABC"]["reason"]=="public_execution_quote_duplicate_conflict"
++
++
++@pytest.mark.asyncio
++async def test_ratchet_cannot_advance_on_foreign_or_duplicate_mark(monkeypatch):
++    q=quote()
++    client=SimpleNamespace(quotes=AsyncMock(return_value={"quotes":[q,{**q,"bid":1.99},quote("GOOD"),quote("OTHER")]}))
++    class Context:
++        async def __aenter__(self):return client
++        async def __aexit__(self,*args):pass
++    monkeypatch.setattr(public_api,"PublicAPIClient",lambda **kw:Context())
++    marks=await pm_ratchet._public_prices(["ABC","GOOD"])
++    assert set(marks)=={"GOOD"} and marks["GOOD"]["price"]==2
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad",[True,False])
++async def test_rebalance_never_prices_sell_from_first_unrelated_quote(monkeypatch,bad):
++    db=SimpleNamespace(portfolio_manager_history=SimpleNamespace(find_one=AsyncMock(return_value={"scan_finished_at":"test"})),
++                       bot_state=SimpleNamespace(find_one=AsyncMock(return_value={})),
++                       pm_rebalance_intents=SimpleNamespace(update_one=AsyncMock()))
++    client=SimpleNamespace(quotes=AsyncMock(return_value={"quotes":[quote("OTHER" if bad else "ABC")]}),
++                            submit_equity_order=AsyncMock(return_value={"order":{"orderId":"mock"}}))
++    class Context:
++        async def __aenter__(self):return client
++        async def __aexit__(self,*args):pass
++    monkeypatch.setattr(public_api,"PublicAPIClient",lambda **kw:Context())
++    monkeypatch.setattr(pm_rebalance,"_enabled",lambda:True)
++    monkeypatch.setattr(pm_rebalance,"get_db",lambda:db)
++    monkeypatch.setattr(pm_rebalance,"_plan_is_fresh",lambda _:True)
++    monkeypatch.setattr(pm_rebalance,"_reconcile_intents",AsyncMock(return_value={}))
++    monkeypatch.setattr(e,"portfolio_state",AsyncMock(return_value={"ok":True,"positions":[]}))
++    monkeypatch.setattr(pm_rebalance,"build_rebalance_plan",lambda *args:{"actions":[{"ticker":"ABC","action":"EXIT_TO_CASH",
++                        "quantity":1,"reason":"test","replacement":None}]})
++    monkeypatch.setattr(pm_rebalance,"_open_protective_tickers",AsyncMock(return_value=set()))
++    monkeypatch.setattr(pm_rebalance,"_persist_action",AsyncMock(return_value={"status":"PLANNED","intent_id":"intent"}))
++    monkeypatch.setattr(e,"_public_session_now",lambda:"CORE")
++    monkeypatch.setattr(e,"_exit_order_shape",lambda q:({"quantity":q,"session":"CORE"},None))
++    monkeypatch.setattr(pm_rebalance.execution_safety,"claim_execution_intent",AsyncMock(return_value={"ok":True}))
++    monkeypatch.setattr(pm_rebalance.execution_safety,"mark_execution_intent",AsyncMock())
++    result=await pm_rebalance.run_rebalance_cycle()
++    assert client.submit_equity_order.await_count==(0 if bad else 1)
++    assert len(result["submitted"])==(0 if bad else 1)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("stage",["initial","final"])
++async def test_actual_mock_buy_rejects_conflicting_quote_at_either_stage(monkeypatch,stage):
++    original=Broker.handle
++    def handle(self,request):
++        response=original(self,request)
++        if request.url.path.endswith("/quotes") and (stage=="initial" or self.quote_calls>=2):
++            q=response.json()["quotes"][0]
++            return httpx.Response(200,json={"quotes":[{**q,"bid":q["bid"]-.02},q]})
++        return response
++    monkeypatch.setattr(Broker,"handle",handle)
++    monkeypatch.setenv("EXECUTION_FRESHNESS_RETRY_SECONDS","0")
++    broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
++    try:
++        result=await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle")
++        assert not result["executed"] and not broker.orders
++        assert result["rejected"][0]["quote_diagnostic"]["quote_reason"]=="public_execution_quote_duplicate_conflict"
++    finally:
++        await http.aclose()
++
++@pytest.mark.parametrize("callback_type,raw,bad",[
++    ("EQUITY",{"symbol":"OTHER","instrument":{"symbol":"ABC","type":"EQUITY"}},True),
++    ("OPTION",{"symbol":"ABC"},True),
++    ("EQUITY",{"instrument":{"symbol":"ABC","type":"OPTION"}},True),
++    ("EQUITY",{"instrument":{"symbol":"ABC","type":"EQUITY"}},False),
++    ("EQUITY",{},False),
++])
++def test_stream_uses_same_identity_boundary(callback_type,raw,bad):
++    from services import public_price_stream
++    class Quote:
++        def model_dump(self,**kwargs):
++            data=quote(**raw)
++            if not raw.get("symbol") and not raw.get("instrument"):data.pop("symbol")
++            return data
++    symbol,row=public_price_stream._stream_quote_payload(
++        SimpleNamespace(instrument=SimpleNamespace(symbol="ABC",type=callback_type),new_quote=Quote()))
++    assert (symbol=="") is bad
++    if not bad:assert symbol=="ABC" and row["symbol"]=="ABC"
++
++
++def test_normalized_conflicting_quote_cannot_reenter_discovery():
++    from services import pricer
++    bad=public_api._sdk_quote_payload(quote("OTHER",instrument={"symbol":"ABC","type":"EQUITY"}))
++    indexed=pricer._equity_quote_index([quote("ABC"),bad,quote("OTHER"),quote("GOOD")],{"ABC","OTHER","GOOD"})
++    assert set(indexed)=={"GOOD"}
++
++@pytest.mark.parametrize("outcome",[False,0,""])
++def test_explicit_malformed_quote_outcome_not_success_even_with_fresh_last(outcome):
++    q=quote(outcome=outcome,last=2,lastTimestamp=datetime.now(timezone.utc).isoformat())
++    assert e._execution_quote(q,side="BUY")[0] is None
++    assert e._protective_exit_quote(q)[0] is None
++    assert not refresh.diagnose(q)["fresh"]
