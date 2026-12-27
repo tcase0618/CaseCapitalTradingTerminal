@@ -1,0 +1,292 @@
+--- a/backend/services/public_api.py
++++ b/backend/services/public_api.py
+@@ -268,11 +268,11 @@
+         **row,
+         "symbol": symbol,
+         "ticker": symbol,
+-        "lastPrice": row.get("last"),
+-        "bidPrice": row.get("bid"),
+-        "askPrice": row.get("ask"),
+-        "bid": row.get("bid"),
+-        "ask": row.get("ask"),
++        "lastPrice": row.get("lastPrice") if row.get("lastPrice") is not None else row.get("last"),
++        "bidPrice": row.get("bidPrice") if row.get("bidPrice") is not None else row.get("bid"),
++        "askPrice": row.get("askPrice") if row.get("askPrice") is not None else row.get("ask"),
++        "bid": row.get("bid") if row.get("bid") is not None else row.get("bidPrice"),
++        "ask": row.get("ask") if row.get("ask") is not None else row.get("askPrice"),
+         "bidSize": row.get("bidSize"),
+         "askSize": row.get("askSize"),
+         "openInterest": row.get("openInterest"),
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -653,18 +653,36 @@
+     return _num(row.get("quantity") or row.get("qty") or row.get("shares"))
+ 
+ 
++def _public_quote_number(row: dict[str, Any], *keys: str) -> float:
++    """Do not turn booleans or contradictory price aliases into broker prices."""
++    values = []
++    for key in keys:
++        value = row.get(key)
++        if value is None:
++            continue
++        if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
++            return 0.0
++        try:
++            number = float(value)
++        except (TypeError, ValueError, OverflowError):
++            return 0.0
++        if not math.isfinite(number) or number <= 0:
++            return 0.0
++        values.append(number)
++    return values[0] if values and all(v == values[0] for v in values) else 0.0
++
++
+ def _quote_price(row: dict[str, Any]) -> float:
+-    bid = _num(row.get("bid") or row.get("bidPrice"))
+-    ask = _num(row.get("ask") or row.get("askPrice"))
+-    if bid > 0 and ask >= bid:
++    bid, ask = _quote_sides(row)
++    if bid > 0 and ask >= bid and math.isfinite(bid + ask):
+         return round((bid + ask) / 2.0, 4)
+-    return _num(row.get("last") or row.get("lastPrice") or ask or bid)
++    return _public_quote_number(row, "last", "lastPrice") or ask or bid
+ 
+ 
+ def _quote_sides(row: dict[str, Any]) -> tuple[float, float]:
+     return (
+-        _num(row.get("bid") or row.get("bidPrice")),
+-        _num(row.get("ask") or row.get("askPrice")),
++        _public_quote_number(row, "bid", "bidPrice"),
++        _public_quote_number(row, "ask", "askPrice"),
+     )
+ 
+ 
+@@ -728,7 +746,7 @@
+         return None, "public_execution_quote_requires_valid_bid_ask"
+     mid = (bid + ask) / 2.0
+     spread_bps = ((ask - bid) / mid) * 10_000 if mid > 0 else None
+-    if spread_bps is None or spread_bps > _max_equity_spread_bps():
++    if not math.isfinite(mid) or spread_bps is None or not math.isfinite(spread_bps) or spread_bps > _max_equity_spread_bps():
+         return None, "public_execution_quote_spread_too_wide"
+     normal_side = str(side or "").upper()
+     raw_limit = bid if emergency and normal_side == "SELL" else mid
+@@ -759,13 +777,15 @@
+     fresh, _age = safety.quote_is_fresh({"ts": _execution_quote_timestamp(row)})
+     if fresh and quote:
+         return {**quote, "price_basis": "PUBLIC_FRESH_BID", "reference_price": quote["bid"]}, None
+-    last = _num(row.get("last") or row.get("lastPrice"))
+-    timestamp = row.get("lastTimestamp") or row.get("last_timestamp")
++    last = _public_quote_number(row, "last", "lastPrice")
++    timestamp = _public_quote_clock(row, "lastTimestamp", "last_timestamp")
+     last_fresh, _age = safety.quote_is_fresh({"ts": timestamp})
+     if last_fresh and math.isfinite(last) and last > 0:
+         # Round upward for a sell so rounding cannot discount the observed
+         # trade. A limit at that price can remain unfilled; expose the basis.
+         scale = 10000 if last < 1 else 100
++        if not math.isfinite(last * scale):
++            return None, "public_exit_quote_limit_invalid"
+         limit = math.ceil(last * scale - 1e-9) / scale
+         return {
+             "bid": None, "ask": None, "mid": None, "spread_bps": None,
+@@ -854,11 +874,14 @@
+     reference = trade.get("pm_last_ratchet_reference") or {}
+     if not isinstance(reference, dict) or reference.get("price_basis") not in {"PUBLIC_FRESH_BID", "PUBLIC_FRESH_LAST_TRADE_LIMIT"}:
+         return None
+-    price = _num(reference.get("price"))
+-    fresh, _age = safety.quote_is_fresh({"ts": reference.get("timestamp")})
++    price = _public_quote_number(reference, "price")
++    timestamp = _public_quote_clock(reference, "timestamp")
++    fresh, _age = safety.quote_is_fresh({"ts": timestamp})
+     if not fresh or not math.isfinite(price) or price <= 0:
+         return None
+     scale = 10000 if price < 1 else 100
++    if not math.isfinite(price * scale):
++        return None
+     return {"reference_price": price, "limit_price": math.ceil(price * scale - 1e-9) / scale,
+             "quote_time": reference["timestamp"], "price_basis": "PUBLIC_RECENT_OBSERVATION_LIMIT",
+             "observation_basis": reference["price_basis"], "bid": None, "ask": None,
+@@ -910,7 +933,7 @@
+                 pending.discard(symbol)
+             else:
+                 bid_ask_age = safety.quote_age_seconds(_execution_quote_timestamp(row))
+-                last_age = safety.quote_age_seconds(row.get("lastTimestamp") or row.get("last_timestamp"))
++                last_age = safety.quote_age_seconds(_public_quote_clock(row, "lastTimestamp", "last_timestamp"))
+                 unresolved[symbol] = {
+                     "reason": invalid.get(symbol) or reason or "public_exit_quote_stale_or_unverifiable",
+                     "age_seconds": age,
+@@ -967,35 +990,43 @@
+         logger.exception("Failed to emit Public exit quote alert for %s", ticker)
+ 
+ 
++def _public_quote_clock(row: dict[str, Any], *keys: str) -> Any:
++    """Require independently timezone-qualified, mutually consistent aliases."""
++    values = []
++    for key in keys:
++        value = row.get(key)
++        if value is None:
++            continue
++        try:
++            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
++            if dt.tzinfo is None or dt.utcoffset() is None:
++                return None
++            if safety.quote_age_seconds(dt) is None:
++                return None
++            values.append((dt, value))
++        except (TypeError, ValueError, OverflowError):
++            return None
++    return values[0][1] if values and all(dt == values[0][0] for dt, _ in values) else None
++
++
+ def _quote_timestamp(row: dict[str, Any]) -> Any:
+-    return row.get("quoteTime") or row.get("quote_time") or row.get("timestamp") or row.get("updatedAt")
++    return _public_quote_clock(row, "quoteTime", "quote_time", "timestamp", "updatedAt")
+ 
+ 
+ def _execution_quote_timestamp(row: dict[str, Any]) -> Any:
+-    """Return the timestamp that actually supports a two-sided limit quote.
+-
+-    ``quoteTime`` can be a fresh last trade while bid/ask are stale. Where
+-    Public supplies bid/ask timestamps, execution must use the older side.
+-    Legacy providers without side timestamps retain the generic fallback.
+-    """
+-    bid_time = row.get("bidTimestamp") or row.get("bid_timestamp")
+-    ask_time = row.get("askTimestamp") or row.get("ask_timestamp")
+-    if bid_time or ask_time or row.get("quoteTransport") in {"REST", "SDK"}:
++    """Use the older verified side, never substitute a fresh last/receipt time."""
++    side_keys = ("bidTimestamp", "bid_timestamp", "askTimestamp", "ask_timestamp")
++    if any(row.get(k) is not None for k in side_keys) or row.get("quoteTransport") in {"REST", "SDK"}:
++        bid_time = _public_quote_clock(row, "bidTimestamp", "bid_timestamp")
++        ask_time = _public_quote_clock(row, "askTimestamp", "ask_timestamp")
+         if not (bid_time and ask_time):
+             return None
+-        try:
+-            bid_dt = datetime.fromisoformat(str(bid_time).replace("Z", "+00:00"))
+-            ask_dt = datetime.fromisoformat(str(ask_time).replace("Z", "+00:00"))
+-            if bid_dt.tzinfo is None or ask_dt.tzinfo is None:
+-                return None
+-            if safety.quote_age_seconds(max(bid_dt, ask_dt)) is None:
+-                return None
+-            return bid_time if bid_dt <= ask_dt else ask_time
+-        except (TypeError, ValueError):
+-            return None
+-    direct = row.get("executableQuoteTime") or row.get("executable_quote_time")
+-    if direct:
+-        return direct
++        bid_dt = datetime.fromisoformat(str(bid_time).replace("Z", "+00:00"))
++        ask_dt = datetime.fromisoformat(str(ask_time).replace("Z", "+00:00"))
++        return bid_time if bid_dt <= ask_dt else ask_time
++    direct_keys = ("executableQuoteTime", "executable_quote_time")
++    if any(row.get(k) is not None for k in direct_keys):
++        return _public_quote_clock(row, *direct_keys)
+     return _quote_timestamp(row)
+ 
+ 
+--- /dev/null
++++ b/backend/tests/test_public_quote_numeric_clock.py
+@@ -0,0 +1,105 @@
++"""Offline malformed numeric/clock receipts at the Public boundary."""
++from datetime import datetime, timezone, timedelta
++from unittest.mock import AsyncMock
++from types import SimpleNamespace
++import httpx
++import pytest
++from services import public_api, public_execution as e, public_quote_refresh as refresh, pm_ratchet
++from test_public_execution_quote_identity import quote
++from test_rebound_lifecycle_dry import Broker, setup
++
++def bad(q, case):
++    q=dict(q)
++    if case=="price_conflict": q["bidPrice"]=q["bid"]+.02
++    if case=="zero_conflict": q.update(bid=0,bidPrice=q["bid"])
++    if case=="bool": q.update(bid=True,ask=True)
++    if case=="clock_conflict": q["bid_timestamp"]=(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
++    if case=="naive": q["bidTimestamp"]=q["bidTimestamp"].split("+")[0]
++    return q
++
++@pytest.mark.parametrize("case",["price_conflict","zero_conflict","bool","clock_conflict","naive"])
++@pytest.mark.asyncio
++async def test_actual_mock_buy_rejects_bad_normalized_receipt(monkeypatch,case):
++    original=Broker.handle
++    def handle(self,request):
++        response=original(self,request)
++        if request.url.path.endswith("/quotes"):
++            q=response.json()["quotes"][0]
++            return httpx.Response(200,json={"quotes":[bad(q,case)]})
++        return response
++    monkeypatch.setattr(Broker,"handle",handle)
++    monkeypatch.setenv("EXECUTION_FRESHNESS_RETRY_SECONDS","0")
++    broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
++    try:
++        result=await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle")
++        assert not result["executed"] and not broker.orders
++    finally: await http.aclose()
++
++@pytest.mark.parametrize("case",["bool","conflict","naive","clock_conflict","overflow"])
++@pytest.mark.asyncio
++async def test_protective_last_requires_valid_values_and_clock(case):
++    now=datetime.now(timezone.utc)
++    q=quote(bid=None,ask=None,last=2,lastTimestamp=now.isoformat())
++    if case=="bool": q["last"]=True
++    if case=="conflict": q["lastPrice"]=3
++    if case=="naive": q["lastTimestamp"]=datetime.now().isoformat()
++    if case=="clock_conflict": q["last_timestamp"]=(now-timedelta(days=1)).isoformat()
++    if case=="overflow": q["last"]=1e308
++    q=public_api._sdk_quote_payload(q)
++    client=SimpleNamespace(quotes=AsyncMock(return_value={"quotes":[q,quote("GOOD")]}))
++    result=await e._refresh_exit_quotes(client,["ABC","GOOD"],emergency=True,max_attempts=1)
++    assert set(result["resolved"])=={"GOOD"}
++    assert pm_ratchet._public_ratchet_mark(q) is None
++
++@pytest.mark.parametrize("case",["bool","naive","overflow"])
++def test_cached_protective_observation_is_not_exception_to_verification(case):
++    now=datetime.now(timezone.utc)
++    ref={"price":2,"timestamp":now.isoformat(),"price_basis":"PUBLIC_FRESH_BID"}
++    if case=="bool": ref["price"]=True
++    if case=="naive": ref["timestamp"]=datetime.now().isoformat()
++    if case=="overflow": ref["price"]=1e308
++    assert e._cached_protective_exit_quote({"pm_last_ratchet_reference":ref}) is None
++
++def test_valid_equivalent_aliases_and_independent_last_preserved():
++    now=datetime.now(timezone.utc)
++    q=quote(bid="2.00",bidPrice=2,ask="2.01",askPrice=2.01,bidTimestamp=now.isoformat(),bid_timestamp=now.isoformat().replace("+00:00","Z"))
++    assert refresh.diagnose(public_api._sdk_quote_payload(q))["fresh"]
++    q.update(bidPrice=3,last="2.10",lastPrice=2.1,lastTimestamp=now.isoformat())
++    assert e._protective_exit_quote(public_api._sdk_quote_payload(q))[0]["price_basis"]=="PUBLIC_FRESH_LAST_TRADE_LIMIT"
++
++def test_legacy_generic_and_direct_clock_not_naive_or_conflicting():
++    now=datetime.now(timezone.utc)
++    q={"bid":2,"ask":2.01,"quoteTime":datetime.now().isoformat()}
++    assert not refresh.diagnose(q)["fresh"]
++    q={"bid":2,"ask":2.01,"executableQuoteTime":now.isoformat(),"executable_quote_time":(now-timedelta(days=1)).isoformat()}
++    assert not refresh.diagnose(q)["fresh"]
++
++def test_overflow_in_mid_does_not_validate():
++    q=quote(bid=1e308,ask=1e308)
++    assert e._execution_quote(q,side="BUY")[0] is None
++
++@pytest.mark.parametrize("q",[
++    {"bid":True,"ask":True},
++    {"bid":2,"ask":2.01,"askPrice":2.02},
++    {"bid":0,"bidPrice":2,"ask":2.01},
++    {"bid":2,"ask":2.01,"askPrice":False},
++])
++def test_bad_quote_aliases_not_numeric_prices(q):
++    assert e._execution_quote(q,side="BUY")[0] is None
++
++@pytest.mark.asyncio
++async def test_final_mock_quote_must_also_have_consistent_price(monkeypatch):
++    original=Broker.handle
++    def handle(self,request):
++        response=original(self,request)
++        if request.url.path.endswith("/quotes") and self.quote_calls>=2:
++            q=response.json()["quotes"][0]
++            return httpx.Response(200,json={"quotes":[{**q,"askPrice":q["ask"]+.02}]})
++        return response
++    monkeypatch.setattr(Broker,"handle",handle)
++    monkeypatch.setenv("EXECUTION_FRESHNESS_RETRY_SECONDS","0")
++    broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
++    try:
++        result=await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle")
++        assert not result["executed"] and not broker.orders
++    finally: await http.aclose()
