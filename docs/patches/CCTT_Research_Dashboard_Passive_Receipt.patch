@@ -1,0 +1,316 @@
+--- a/backend/services/research_lab.py
++++ b/backend/services/research_lab.py
+@@ -339,6 +339,96 @@
+     }
+ 
+ 
++def _receipt_time(value: Any) -> datetime | None:
++    if not isinstance(value, str):
++        return None
++    try:
++        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
++    except (ValueError, OverflowError):
++        return None
++
++
++async def saved_dashboard(limit_scans: int = 160) -> dict[str, Any]:
++    """Display the retained reconstruction only; never call models or providers.
++
++    The producer joins mixed-horizon returns by ticker/date, not unique verified
++    decisions. Its counts are research diagnostics, never promotion clearance.
++    """
++    limit = max(20, min(limit_scans, 400))
++    result = {
++        "ok": True, "mode": "retained_research_display",
++        "display_receipt": {"state": "UNAVAILABLE", "requested_scan_limit": limit,
++                            "scope": "CURRENT_RULE_RECONSTRUCTION_MIXED_HORIZON"},
++        "stats": {}, "source_map": {}, "qlib": {},
++        "promotion_gates": [{"name": "Promotion review", "ok": False,
++                             "detail": "Not validated; independent replay and human review required"}],
++    }
++    try:
++        doc = await get_db().research_lab_snapshots.find_one(
++            {}, {"_id": 0}, sort=[("snapshot_at", -1)])
++    except Exception:
++        result["display_receipt"]["state"] = "READ_FAILED"
++        return result
++    if not isinstance(doc, dict) or not doc:
++        return result
++    receipt = result["display_receipt"]
++    if doc.get("research_receipt_version") != 1:
++        receipt["state"] = "LEGACY_UNVERIFIED"
++        return result
++    if doc.get("requested_scan_limit") != limit:
++        receipt["state"] = "SCOPE_MISMATCH"
++        return result
++    stamp = _receipt_time(doc.get("snapshot_at"))
++    generated = _receipt_time(doc.get("generated_at"))
++    now = _receipt_time(_now())
++    stats = doc.get("stats")
++    sources = doc.get("source_map")
++    qlib = doc.get("qlib")
++    fields = ("reconstructed_decisions", "matured_outcomes", "pending_outcomes", "active_experiments")
++    def count(value):
++        return type(value) is int and value >= 0
++    if (doc.get("ok") is not True or not stamp or not generated or not now or
++        not generated <= stamp <= now or not isinstance(stats, dict) or
++        not all(count(stats.get(k)) for k in fields) or
++        stats["matured_outcomes"] + stats["pending_outcomes"] != stats["reconstructed_decisions"] or
++        not isinstance(sources, dict) or not count(sources.get("scan_results")) or
++        sources["scan_results"] > limit or not isinstance(qlib, dict) or
++        type(qlib.get("installed")) is not bool):
++        receipt["state"] = "INVALID_RECEIPT"
++        return result
++    receipt["snapshot_at"] = doc["snapshot_at"]
++    receipt["generated_at"] = doc["generated_at"]
++    if (now-generated).total_seconds() > 90*60:
++        receipt["state"] = "STALE"
++        return result
++    scan_time = _receipt_time(sources.get("latest_scan_at"))
++    if scan_time and scan_time > generated:
++        receipt["state"] = "INVALID_RECEIPT"
++        return result
++    receipt["state"] = "SAVED_RECONSTRUCTION"
++    result["stats"] = {
++        "reconstructed_decisions": stats["reconstructed_decisions"],
++        "joined_return_rows": stats["matured_outcomes"],
++        "unjoined_return_rows": stats["pending_outcomes"],
++        "experiment_blueprints": stats["active_experiments"],
++    }
++    result["source_map"] = {"scan_results": sources["scan_results"],
++                            "latest_scan_at": sources["latest_scan_at"] if scan_time else None}
++    for name in ("lse", "edgartools"):
++        probe = sources.get(name)
++        state = "UNVERIFIED"
++        if isinstance(probe, dict):
++            if probe.get("ok") is False:
++                state = "SAVED_SAMPLE_FAILED"
++            elif probe.get("ok") is True and (name != "lse" or
++                 (count(probe.get("sample_rows")) and probe["sample_rows"] > 0)):
++                state = "SAVED_SAMPLE_OK"
++        result["source_map"][name] = {"status": state}
++    result["qlib"] = {"installed": qlib["installed"]}
++    return result
++
++
+ async def refresh_snapshot(limit_scans: int = 180, triggered_by: str = "scheduler") -> dict[str, Any]:
+     db = get_db()
+     payload = await dashboard(limit_scans=limit_scans)
+@@ -346,6 +436,8 @@
+         **payload,
+         "triggered_by": triggered_by,
+         "snapshot_at": _now(),
++        "research_receipt_version": 1,
++        "requested_scan_limit": max(20, min(limit_scans, 400)),
+     }
+     try:
+         await db.research_lab_snapshots.insert_one(doc)
+@@ -362,5 +454,5 @@
+             upsert=True,
+         )
+     except Exception:
+-        pass
+-    return payload
++        return {**payload, "snapshot_persisted": False}
++    return {**payload, "snapshot_persisted": True}
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -1934,7 +1934,7 @@
+ @api.get("/research/dashboard")
+ async def research_dashboard(limit_scans: int = 160):
+     from services import research_lab
+-    return await research_lab.dashboard(limit_scans=limit_scans)
++    return await research_lab.saved_dashboard(limit_scans=limit_scans)
+ 
+ 
+ @api.post("/research/refresh")
+--- a/backend/services/schedule_control.py
++++ b/backend/services/schedule_control.py
+@@ -236,7 +236,9 @@
+     from . import research_lab
+ 
+     payload = await research_lab.refresh_snapshot(triggered_by="schedule_watchdog")
+-    return {"ok": True, "outcome": "refreshed", "detail": payload.get("stats")}
++    return {"ok": payload.get("snapshot_persisted") is True,
++            "outcome": "refreshed" if payload.get("snapshot_persisted") is True else "snapshot_not_confirmed",
++            "detail": payload.get("stats")}
+ 
+ 
+ async def _repair_truth_review() -> dict[str, Any]:
+--- /dev/null
++++ b/backend/tests/test_research_display_receipts.py
+@@ -0,0 +1,67 @@
++from datetime import datetime, timezone, timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++import server
++from services import research_lab as lab
++
++NOW = datetime(2026,12,26,18,tzinfo=timezone.utc)
++
++def snapshot(**changes):
++    return {"ok":True,"snapshot_at":(NOW-timedelta(minutes=5)).isoformat(),
++            "generated_at":(NOW-timedelta(minutes=6)).isoformat(),
++            "research_receipt_version":1,"requested_scan_limit":180,
++            "stats":{"reconstructed_decisions":100,"matured_outcomes":60,"pending_outcomes":40,"active_experiments":7},
++            "source_map":{"scan_results":20,"latest_scan_at":(NOW-timedelta(minutes=10)).isoformat(),
++                          "lse":{"ok":True,"sample_rows":1},"edgartools":{"ok":False}},
++            "qlib":{"installed":True}, **changes}
++
++def setup(monkeypatch, doc):
++    db=SimpleNamespace(research_lab_snapshots=SimpleNamespace(find_one=AsyncMock(return_value=doc),insert_one=AsyncMock()),
++                       bot_state=SimpleNamespace(update_one=AsyncMock()))
++    monkeypatch.setattr(lab,"get_db",lambda:db)
++    monkeypatch.setattr(lab,"_now",lambda:NOW.isoformat())
++    producer=AsyncMock(return_value={"ok":True,"stats":{}})
++    monkeypatch.setattr(lab,"dashboard",producer)
++    return db,producer
++
++@pytest.mark.asyncio
++async def test_display_uses_only_retained_snapshot(monkeypatch):
++    db,producer=setup(monkeypatch,snapshot())
++    result=await server.research_dashboard(limit_scans=180)
++    assert result["display_receipt"]["state"]=="SAVED_RECONSTRUCTION"
++    assert result["stats"]["joined_return_rows"]==60
++    assert result["promotion_gates"][0]["ok"] is False
++    assert result["source_map"]["lse"]["status"]=="SAVED_SAMPLE_OK"
++    producer.assert_not_awaited()
++    db.research_lab_snapshots.insert_one.assert_not_awaited()
++    db.bot_state.update_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("doc,state",[
++    (None,"UNAVAILABLE"),
++    (snapshot(research_receipt_version=None),"LEGACY_UNVERIFIED"),
++    (snapshot(requested_scan_limit=400),"SCOPE_MISMATCH"),
++    (snapshot(snapshot_at=(NOW-timedelta(hours=2)).isoformat()),"INVALID_RECEIPT"),
++    (snapshot(snapshot_at=(NOW+timedelta(minutes=1)).isoformat()),"INVALID_RECEIPT"),
++    (snapshot(stats={"reconstructed_decisions":100,"matured_outcomes":101,"pending_outcomes":0,"active_experiments":7}),"INVALID_RECEIPT"),
++    (snapshot(snapshot_at=(NOW-timedelta(hours=2)).isoformat(),generated_at=(NOW-timedelta(hours=2,minutes=1)).isoformat()),"STALE"),
++])
++async def test_bad_or_old_receipt_never_clearance(monkeypatch,doc,state):
++    db,producer=setup(monkeypatch,doc)
++    result=await server.research_dashboard(limit_scans=180)
++    assert result["display_receipt"]["state"]==state
++    assert result["promotion_gates"][0]["ok"] is False
++    assert result["stats"].get("joined_return_rows") is None
++    producer.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_explicit_producer_persists_version_and_reports_failure(monkeypatch):
++    db,producer=setup(monkeypatch,None)
++    producer.return_value={"ok":True,"stats":{},"generated_at":NOW.isoformat()}
++    result=await lab.refresh_snapshot(limit_scans=180,triggered_by="manual")
++    assert result["snapshot_persisted"] is True
++    assert db.research_lab_snapshots.insert_one.call_args.args[0]["research_receipt_version"]==1
++    db.research_lab_snapshots.insert_one.side_effect=RuntimeError("fixture unavailable")
++    result=await lab.refresh_snapshot(limit_scans=180,triggered_by="manual")
++    assert result["snapshot_persisted"] is False
+--- a/frontend/src/components/SettingsPage.jsx
++++ b/frontend/src/components/SettingsPage.jsx
+@@ -21,6 +21,40 @@
+   const resource = useDisplayResource(`${API}${path}`, 30000);
+   useEffect(() => { setter(resource.data); }, [resource.data, resource.updatedAt, setter]);
+   return resource;
++}
++
++function ResearchReceipt({ research, failed }) {
++  const receipt = research?.display_receipt;
++  const stats = research?.stats;
++  const count = n => Number.isSafeInteger(n) && n >= 0;
++  const verified = !failed && receipt?.state === "SAVED_RECONSTRUCTION" &&
++    receipt?.scope === "CURRENT_RULE_RECONSTRUCTION_MIXED_HORIZON" &&
++    Number.isFinite(Date.parse(receipt.generated_at)) &&
++    Date.parse(receipt.generated_at) <= Date.now() &&
++    Date.now() - Date.parse(receipt.generated_at) <= 90 * 60000 &&
++    ["reconstructed_decisions", "joined_return_rows", "unjoined_return_rows", "experiment_blueprints"].every(k => count(stats?.[k])) &&
++    stats.joined_return_rows + stats.unjoined_return_rows === stats.reconstructed_decisions;
++  const value = k => verified ? stats[k] : "--";
++  const status = failed ? "READ FAILED" : verified ? "SAVED RECONSTRUCTION" :
++    receipt?.state === "STALE" ? "STALE" : "UNVERIFIED";
++  const probe = verified ? research?.source_map?.lse?.status : null;
++  return <div data-testid="research-receipt">
++    <div style={{ display: "grid", gridTemplateColumns: responsiveColumns(110), gap: 8, marginBottom: 12 }}>
++      <MiniStatus label="MODE" value={status} color="#fbbf24" />
++      <MiniStatus label="RECONSTRUCTED ROWS" value={value("reconstructed_decisions")} color={accent} />
++      <MiniStatus label="JOINED RETURNS" value={value("joined_return_rows")} color={labelLight} />
++      <MiniStatus label="UNJOINED" value={value("unjoined_return_rows")} color={labelLight} />
++      <MiniStatus label="BLUEPRINTS" value={value("experiment_blueprints")} color="#a78bfa" />
++      <MiniStatus label="QLIB" value={verified ? research?.qlib?.installed === true ? "DETECTED" : "OPTIONAL" : "--"} color={labelLight} />
++    </div>
++    <Row k="SAVED AT" v={verified ? displayText(receipt.snapshot_at) : "--"} c={labelLight} />
++    <Row k="LATEST SCAN" v={verified ? displayText(research?.source_map?.latest_scan_at) : "--"} c={labelLight} />
++    <Row k="LSE SAMPLE PROBE" v={probe === "SAVED_SAMPLE_OK" ? "SAVED SAMPLE OK" : probe === "SAVED_SAMPLE_FAILED" ? "SAVED SAMPLE FAILED" : "UNVERIFIED"} c={labelLight} />
++    <Row k="PROMOTION GATE" v="NOT VALIDATED" c="#fbbf24" />
++    <div style={{ color: muted, fontSize: 11, lineHeight: 1.55, marginTop: 10 }}>
++      Current-rule reconstruction, not original decisions. Joined returns can repeat tickers and mix horizons; they are not validated matured trades. Blueprints are not active strategies. Saved probes are not live feeds. Research has no execution authority.
++    </div>
++  </div>;
+ }
+ 
+ export default function SettingsPage() {
+@@ -235,21 +269,8 @@
+         </Card>
+       </div>
+       {/* v5.1 — Integration Status / Scheduled Jobs / Telegram Commands */}
+-      <Card title="R&D ENGINE STATUS" accentColor={(research?.stats?.matured_outcomes || 0) > 0 ? accent2 : "#fbbf24"}>
+-        <div style={{ display: "grid", gridTemplateColumns: responsiveColumns(110), gap: 8, marginBottom: 12 }}>
+-          <MiniStatus label="MODE" value="HOURLY" color={accent2} />
+-          <MiniStatus label="DECISIONS" value={research?.stats?.reconstructed_decisions ?? "--"} color={accent} />
+-          <MiniStatus label="MATURED" value={research?.stats?.matured_outcomes ?? "--"} color={(research?.stats?.matured_outcomes || 0) > 0 ? "#4ade80" : "#fbbf24"} />
+-          <MiniStatus label="PENDING" value={research?.stats?.pending_outcomes ?? "--"} color={labelLight} />
+-          <MiniStatus label="EXPERIMENTS" value={research?.stats?.active_experiments ?? "--"} color="#a78bfa" />
+-          <MiniStatus label="QLIB" value={research?.qlib?.installed ? "LIVE" : "OPTIONAL"} color={research?.qlib?.installed ? "#4ade80" : "#fbbf24"} />
+-        </div>
+-        <Row k="LATEST SCAN" v={research?.source_map?.latest_scan_at || "--"} c={accent2} />
+-        <Row k="LSE MARKET DATA" v={research?.source_map?.lse?.ok ? "LIVE" : "DEGRADED"} c={research?.source_map?.lse?.ok ? "#4ade80" : "#fbbf24"} />
+-        <Row k="PROMOTION GATE" v={records(research?.promotion_gates).find(g => g.name === "Matured outcomes")?.detail || "--"} c="#fbbf24" />
+-        <div style={{ color: muted, fontSize: 11, lineHeight: 1.55, marginTop: 10 }}>
+-          R&D stays in the background until enough 7D/30D/90D outcomes mature. It collects evidence and snapshots, but the full tab is hidden for now.
+-        </div>
++      <Card title="R&D ENGINE STATUS" accentColor="#fbbf24">
++        <ResearchReceipt research={research} failed={Boolean(researchDisplay.error)} />
+       </Card>
+       <Card title="TELEGRAM OPS LAYER" accentColor={truthView.color}>
+         <div style={{ display: "grid", gridTemplateColumns: responsiveColumns(110), gap: 8, marginBottom: 12 }}>
+--- a/frontend/src/components/SettingsDisplay.test.jsx
++++ b/frontend/src/components/SettingsDisplay.test.jsx
+@@ -45,7 +45,7 @@
+     "/admin/integration_status": { integrations: [{ key: "market", name: "Market data", ok: true, last: "2026-10-08T14:59:00Z" }], jobs: [{ id: "scan", name: "Core Scan", cron: "Server cadence" }], commands: [{ cmd: "/scan", desc: "Scan report" }] },
+     "/desktop/diagnostics": { ok: true, app: { version: "9.9.9" }, backend: { pid: 12345 }, checklist: [{ key: "backend", label: "Backend", ok: true }] },
+     "/desktop/update_strategy": { channel: "local", current_version: "9.9.9", next_steps: ["Verified next step"] },
+-    "/research/dashboard?limit_scans=180": { stats: { reconstructed_decisions: 42 }, promotion_gates: [{ name: "Matured outcomes", detail: "Verified gate" }] },
++    "/research/dashboard?limit_scans=180": { display_receipt: { state: "SAVED_RECONSTRUCTION", scope: "CURRENT_RULE_RECONSTRUCTION_MIXED_HORIZON", generated_at: "2026-10-08T14:59:00Z", snapshot_at: "2026-10-08T14:59:00Z" }, stats: { reconstructed_decisions: 42, joined_return_rows: 30, unjoined_return_rows: 12, experiment_blueprints: 7 }, source_map: { lse: { status: "SAVED_SAMPLE_OK" } }, qlib: { installed: true }, promotion_gates: [{ name: "Promotion review", ok: false }] },
+     "/telegram/events?limit=20": { events: [], deliveries: [{ created_at: "2026-10-08T14:59:00Z", batch_type: "scan", title: "Stored delivery", sent: true }] },
+     "/data_truth/overview": { truth_grade: "B", decision: "ALLOW" },
+   };
+@@ -68,7 +68,7 @@
+   await renderPage();
+   expect(axios.get.mock.calls.map(([url]) => url).sort()).toEqual(paths.map(path => `/api${path}`).sort());
+   expect(axios.get.mock.calls.every(([, config]) => config.signal && config.timeout === 12000)).toBe(true);
+-  expect(container.textContent).toContain("Verified gate");
++  expect(container.textContent).toContain("NOT VALIDATED");
+   expect(container.textContent).toContain("1.25");
+   expect(warning()).toBeNull();
+   for (const id of ["settings-force-backend-boot", "settings-backend-link-refresh", "trigger-learning-btn", "reset-weights-btn", "trigger-pnl-btn", "seed-backtest-btn-settings"]) {
+@@ -317,3 +317,18 @@
+   expect(container.querySelector('[data-testid="manual-probe-configuration"]').textContent).not.toContain("Running configuration retained");
+   confirm.mockRestore();
+ });
++
++ test("research shows saved counts, not a live provider or strategy clearance; stale and malformed receipts hide counts", async () => {
++  await renderPage();
++  const panel = () => container.querySelector('[data-testid="research-receipt"]').textContent;
++  expect(panel()).toContain("SAVED RECONSTRUCTION");
++  expect(panel()).toContain("42");
++  expect(panel()).toContain("SAVED SAMPLE OK");
++  expect(panel()).not.toContain("LIVE");
++  expect(panel()).toContain("NOT VALIDATED");
++  fixtures["/research/dashboard?limit_scans=180"].display_receipt = { state: "STALE" };
++  await advance(30000);
++  expect(panel()).toContain("STALE");
++  expect(panel()).not.toContain("42");
++  expect(panel()).not.toContain("SAVED SAMPLE OK");
++});
