@@ -1,0 +1,937 @@
+--- a/backend/services/georisk.py
++++ b/backend/services/georisk.py
+@@ -551,7 +551,8 @@
+     return sorted(out, key=lambda row: row["score"], reverse=True)
+ 
+ 
+-async def _gdelt_theme_events(theme: dict[str, Any], limit: int = 25) -> list[dict[str, Any]]:
++async def _gdelt_theme_events(theme: dict[str, Any], limit: int = 25) -> tuple[list[dict[str, Any]],dict[str, Any]]:
++    key = f"gdelt_{theme['key']}"
+     is_stateside = str(theme.get("key", "")).startswith("us_")
+     params = {
+         "query": theme["query"],
+@@ -565,26 +566,33 @@
+         async with httpx.AsyncClient(timeout=16.0, follow_redirects=True) as client:
+             r = await client.get(GDELT_DOC_URL, params=params)
+         if r.status_code != 200:
+-            return []
+-        data = r.json() or {}
++            return _batch(key, [], "HTTP_FAILURE")
++        data = r.json()
++        if not isinstance(data,dict) or not isinstance(data.get("articles"),list) or data.get("error"):
++            return _batch(key, [], "INVALID_RESPONSE")
+     except Exception:
+-        return []
++        return _batch(key, [], "FETCH_FAILURE")
+ 
+     rows = []
+-    for article in data.get("articles") or []:
+-        title = str(article.get("title") or "").strip()
++    rejected = 0
++    for article in data["articles"][:limit]:
++        if not isinstance(article,dict):
++            rejected += 1; continue
++        title = _text(article.get("title"),260)
+         url = article.get("url")
+-        if not title or not url:
+-            continue
++        stamp = _event_stamp(article.get("seendate"))
++        domain = _text(article.get("domain"),160)
++        if not title or not _safe_url(url) or not stamp:
++            rejected += 1; continue
+         loc = _event_location(title)
+-        score = _score_event(theme, title, article.get("domain"), article.get("seendate"))
++        score = _score_event(theme, title, domain, stamp)
+         rows.append({
+             "id": _event_id(f"gdelt_{theme['key']}", str(url), title),
+             "title": title,
+             "url": url,
+-            "domain": article.get("domain"),
+-            "seen_at": article.get("seendate"),
+-            "source_country": article.get("sourceCountry"),
++            "domain": domain,
++            "seen_at": stamp.isoformat(),
++            "source_country": _text(article.get("sourceCountry"),80),
+             "theme": theme["key"],
+             "theme_label": theme["label"],
+             "location": loc["name"],
+@@ -597,13 +605,14 @@
+             "tickers": theme["tickers"],
+             "market_bias": _market_bias(theme["key"], score),
+             "source": "GDELT 2.1 DOC",
+-            "source_name": _source_from_url(str(url), article.get("domain")),
++            "source_name": _source_from_url(str(url), domain),
+             "data_lane": "stateside_gdelt" if is_stateside else "gdelt",
+         })
+-    return rows
+-
+-
+-async def _rss_source_events(source: dict[str, str], limit: int = 35) -> list[dict[str, Any]]:
++    return _batch(key,rows,"OK" if not rejected else "PARTIAL",rejected)
++
++
++async def _rss_source_events(source: dict[str, str], limit: int = 35) -> tuple[list[dict[str, Any]],dict[str, Any]]:
++    key = source["key"]
+     try:
+         async with httpx.AsyncClient(timeout=14.0, follow_redirects=True) as client:
+             r = await client.get(
+@@ -611,18 +620,22 @@
+                 headers={"User-Agent": "CaseCapitalTerminal/1.0 (+local research terminal)"},
+             )
+         if r.status_code != 200:
+-            return []
++            return _batch(key, [], "HTTP_FAILURE")
+         root = ET.fromstring(r.text)
++        if root.tag != "rss" or root.find("channel") is None:
++            return _batch(key, [], "INVALID_RESPONSE")
+     except Exception:
+-        return []
++        return _batch(key, [], "FETCH_FAILURE")
+ 
+     rows = []
+-    for item in root.findall(".//item")[:limit]:
++    rejected = 0
++    for item in root.findall("./channel/item")[:limit]:
+         title = _clean_title(item.findtext("title") or "")
+         url = (item.findtext("link") or "").strip()
+-        pub_date = _parse_feed_date(item.findtext("pubDate"))
+-        if not title or not url:
+-            continue
++        pub_date = _event_stamp(item.findtext("pubDate"))
++        if not title or not _safe_url(url) or not pub_date:
++            rejected += 1; continue
++        pub_date = pub_date.isoformat()
+         theme = _best_theme_for_title(title)
+         loc = _event_location(title)
+         score = _score_event(theme, title, _source_from_url(url), pub_date)
+@@ -650,7 +663,7 @@
+         }
+         event["battle_card"] = _battle_card(event)
+         rows.append(event)
+-    return rows
++    return _batch(key,rows,"OK" if not rejected else "PARTIAL",rejected)
+ 
+ 
+ def _dedupe_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+@@ -668,6 +681,8 @@
+ 
+ async def live_georisk(max_age_minutes: int = 20) -> dict[str, Any]:
+     db = get_db()
++    if max_age_minutes <= 0:
++        return await _refresh_snapshot(db)
+     latest = None
+     try:
+         latest = await db.georisk_snapshots.find_one(
+@@ -678,7 +693,7 @@
+         if latest and latest.get("created_at"):
+             created = datetime.fromisoformat(str(latest["created_at"]).replace("Z", "+00:00"))
+             age = (_now() - created).total_seconds() / 60.0
+-            if age <= max_age_minutes:
++            if 0 <= age <= max_age_minutes:
+                 latest["cache_status"] = "HIT"
+                 latest["cache_age_minutes"] = round(age, 1)
+                 return latest
+@@ -696,8 +711,13 @@
+ async def _refresh_snapshot(db) -> dict[str, Any]:
+     tasks = [_gdelt_theme_events(theme) for theme in ALL_THEMES]
+     tasks.extend(_rss_source_events(source) for source in RSS_SOURCES)
+-    results = await asyncio.gather(*tasks)
+-    events = _dedupe_events([event for group in results for event in group])[:110]
++    raw = await asyncio.gather(*tasks,return_exceptions=True)
++    keys = [f"gdelt_{t['key']}" for t in ALL_THEMES] + [r["key"] for r in RSS_SOURCES]
++    batches = [r if isinstance(r,tuple) and len(r)==2 and isinstance(r[0],list) and isinstance(r[1],dict)
++               and r[1].get("key")==key else _batch(key,[],"FETCH_FAILURE") for key,r in zip(keys,raw)]
++    receipts = [r[1] for r in batches]
++    coverage = _coverage(receipts)
++    events = _dedupe_events([event for group,_ in batches for event in group])[:110]
+     counts: dict[str, int] = {}
+     severity_counts: dict[str, int] = {}
+     for event in events:
+@@ -710,6 +730,9 @@
+         "generated_at": _now().isoformat(),
+         "cache_status": "MISS",
+         "cache_age_minutes": 0,
++        "feed_receipt_version": FEED_RECEIPT_VERSION,
++        "feed_receipts": receipts,
++        "coverage_status": coverage["status"],
+         "total": len(events),
+         "events": events,
+         "theme_counts": counts,
+@@ -726,5 +749,167 @@
+             "created_at": _now().isoformat(),
+         })
+     except Exception:
+-        pass
+-    return snapshot
++        return {**snapshot,"persisted":False}
++    return {**snapshot,"persisted":True}
++
++
++# Display-only evidence contract. A successful HTTP call is not complete
++# world coverage, and a headline score is not a measured risk decision.
++FEED_RECEIPT_VERSION = 1
++FEED_STATES = {"OK","PARTIAL","HTTP_FAILURE","INVALID_RESPONSE","FETCH_FAILURE"}
++
++def _text(v,limit=160):
++    return v.strip()[:limit] if isinstance(v,str) and v.strip() else None
++
++def _safe_url(v):
++    if not isinstance(v,str) or len(v)>2048 or any(c.isspace() for c in v):
++        return False
++    try:
++        parsed=urlparse(v)
++        return parsed.scheme in ("http","https") and bool(parsed.hostname) and not parsed.username and not parsed.password
++    except Exception:
++        return False
++
++def _event_stamp(v,now=None):
++    if not isinstance(v,str): return None
++    try:
++        try: stamp=datetime.fromisoformat(v.replace("Z","+00:00"))
++        except ValueError:
++            try: stamp=datetime.strptime(v,"%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
++            except ValueError: stamp=parsedate_to_datetime(v)
++        return stamp.astimezone(timezone.utc) if stamp.tzinfo is not None and stamp <= (now or _now()) else None
++    except Exception: return None
++
++def _batch(key,rows,state,rejected=0):
++    return rows,{"key":key,"status":state,"returned":len(rows) if state in ("OK","PARTIAL") else None,
++                 "rejected":rejected,"checked_at":_now().isoformat()}
++
++def _coverage(receipts,now=None):
++    expected={f"gdelt_{x['key']}" for x in ALL_THEMES}|{x["key"] for x in RSS_SOURCES}
++    empty={"status":"UNVERIFIED","expected":len(expected),"successful":None,"partial":None,"failed":None,"feeds":[]}
++    if not isinstance(receipts,list) or len(receipts)!=len(expected): return empty
++    by_key={}
++    for r in receipts:
++        if not isinstance(r,dict) or not isinstance(r.get("key"),str) or r["key"] not in expected or r["key"] in by_key: return empty
++        state=r.get("status");n=r.get("returned");rejected=r.get("rejected");checked=_event_stamp(r.get("checked_at"),now)
++        if not isinstance(state,str) or state not in FEED_STATES or not checked or type(rejected) is not int or rejected<0: return empty
++        if state in ("OK","PARTIAL"):
++            if type(n) is not int or n<0 or (state=="OK" and rejected!=0) or (state=="PARTIAL" and rejected==0): return empty
++        elif n is not None: return empty
++        by_key[r["key"]]={"key":r["key"],"status":state,"returned":n,"rejected":rejected,"checked_at":checked.isoformat()}
++    ok=sum(r["status"]=="OK" for r in by_key.values())
++    partial=sum(r["status"]=="PARTIAL" for r in by_key.values())
++    failed=len(expected)-ok-partial
++    return {"status":"COMPLETE_FEED_RESPONSES" if ok==len(expected) else "PARTIAL_FEED_RESPONSES" if ok+partial else "UNAVAILABLE",
++            "expected":len(expected),"successful":ok,"partial":partial,"failed":failed,"feeds":list(by_key.values())}
++
++def describe_snapshot(row,now=None):
++    now=now or _now()
++    if not isinstance(row,dict): row={}
++    generated=_event_stamp(row.get("generated_at"),now);created=_event_stamp(row.get("created_at"),now)
++    coverage=_coverage(row.get("feed_receipts"),now) if row.get("feed_receipt_version")==FEED_RECEIPT_VERSION else _coverage(None)
++    if (row.get("georisk_feature_version")!=FEATURE_VERSION or not generated or not created or created<generated
++            or (created-generated).total_seconds()>120 or row.get("coverage_status")!=coverage["status"]
++            or any(not 0 <= (generated-_event_stamp(x["checked_at"],now)).total_seconds() <= 120 for x in coverage["feeds"])):
++        coverage=_coverage(None)
++    age=round((now-generated).total_seconds()/60,1) if generated else None
++    known=coverage["status"]=="COMPLETE_FEED_RESPONSES" and age is not None and age<=20
++    if known and (type(row.get("total")) is not int or row["total"]<0 or row["total"]>sum(f["returned"] for f in coverage["feeds"]) or not isinstance(row.get("events"),list) or len(row["events"])!=row["total"]):
++        known=False
++    if known:
++        rows=[_display_event(r,generated) for r in row["events"]]
++        ids=[r["id"] for r in rows if r]
++        if len(ids)!=len(rows) or len(set(ids))!=len(ids): known=False
++    state="VERIFIED_RETURNED_SCOPE" if known else "MISSING" if not row else "UNVERIFIED"
++    return {**coverage,"state":state,"generated_at":generated.isoformat() if generated else None,"age_minutes":age,
++            "basis":"HEADLINE_FEED_RESPONSES_NOT_MARKET_CLEARANCE"}
++
++def _display_event(r,now):
++    if not isinstance(r,dict): return None
++    t=_text(r.get("title"),260);key=_text(r.get("id"),100);stamp=_event_stamp(r.get("seen_at"),now);score=r.get("score")
++    if not t or not key or not stamp or not _safe_url(r.get("url")) or type(score) is not int or not 0<=score<=100 or r.get("severity")!=_severity(score): return None
++    if r.get("data_lane") not in ("gdelt","stateside_gdelt","rss","stateside_rss"): return None
++    loc=_event_location(t)
++    # Map coordinates are inferred from headline text, not verified event GPS.
++    located=loc["match_type"]!="fallback"
++    def strings(v):
++        return [x.strip()[:100] for x in v[:30] if isinstance(x,str) and x.strip()] if isinstance(v,list) else []
++    out={"id":key,"title":t,"url":r["url"],"seen_at":stamp.isoformat(),"score":score,"severity":r["severity"],
++         "theme":_text(r.get("theme"),60),"theme_label":_text(r.get("theme_label"),100),
++         "source":_text(r.get("source"),120),"source_name":_text(r.get("source_name"),120),
++         "data_lane":r["data_lane"],"market_bias":_text(r.get("market_bias"),300),
++         "sectors":strings(r.get("sectors")),"tickers":[x for x in strings(r.get("tickers")) if re.fullmatch(r"[A-Z0-9][A-Z0-9.-]{0,15}",x)],
++         "location":loc["name"] if located else "Unlocated headline","location_match_type":loc["match_type"],
++         "lat":loc["lat"] if located else None,"lon":loc["lon"] if located else None,"located":located}
++    out["battle_card"]=_battle_card(out)
++    return out
++
++async def _public_overlay(db,now):
++    from .public_membership import snapshot_status, CONSISTENT
++    empty={"status":"UNAVAILABLE","basis":"SAVED_PUBLIC_RECEIVED_EQUITY_LIST_ONLY","snapshot_at":None,"positions":None}
++    try:
++        row=await db.bot_state.find_one({"_id":"live_position_snapshot_latest"},{"_id":0,"snapshot_at":1,"equities":1})
++        at=_event_stamp((row or {}).get("snapshot_at"),now)
++        section=(row or {}).get("equities") or {}
++        account=section.get("account") or {}
++        received=_event_stamp(account.get("account_received_at"),now)
++        if (not at or not received or received>at or (at-received).total_seconds()>180
++                or section.get("broker")!="public" or section.get("status")!="OBSERVED"
++                or account.get("status")!="ACTIVE" or account.get("account_identity_status")!="MATCHED_RESPONSE" or not account.get("account_key")
++                or snapshot_status(section)[0]!=CONSISTENT): return empty
++        positions=[{"ticker":r["symbol"].upper(),"status":"SAVED PUBLIC"} for r in section["positions"]
++                   if isinstance(r,dict) and re.fullmatch(r"[A-Z0-9][A-Z0-9.-]{0,15}",str(r.get("symbol","")).upper())]
++        if len(positions)!=len(section["positions"]): return empty
++        return {**empty,"status":"SAVED_RECENT" if (now-at).total_seconds()<=180 else "SAVED_STALE",
++                "snapshot_at":at.isoformat(),"positions":positions}
++    except Exception: return empty
++
++def _macro_overlay():
++    # An ordinary page read must not initiate the expensive LSE SDK calls.
++    import time
++    from . import london_strategic_edge as lse
++    empty={"status":"UNAVAILABLE","count":None,"cache_age_seconds":None,"basis":"IN_PROCESS_CALENDAR_CACHE_NOT_EVENT_TIME"}
++    try:
++        candidates=[]
++        for key,r in list(lse._CACHE.items()):
++            if not isinstance(key,str) or not re.fullmatch(r"macro:calendar:[0-9]+",key): continue
++            if not isinstance(r,tuple) or len(r)!=2 or not isinstance(r[1],list) or type(r[0]) not in (int,float): continue
++            age=time.monotonic()-r[0]
++            if math.isfinite(age) and age>=0 and all(isinstance(x,dict) for x in r[1]):
++                candidates.append((age,int(key.rsplit(":",1)[1]),len(r[1])))
++        if not candidates: return empty
++        age,limit,count=min(candidates)
++        return {**empty,"status":"SAVED_RECENT" if age<=lse._CACHE_TTL_SEC else "SAVED_STALE","count":count,
++                "requested_limit":limit,"cache_age_seconds":round(age,1)}
++    except Exception: return empty
++
++async def display_snapshot():
++    now=_now();db=get_db()
++    latest={}
++    try:
++        latest=await db.georisk_snapshots.find_one({"georisk_feature_version":FEATURE_VERSION},{"_id":0},sort=[("created_at",-1)]) or {}
++    except Exception: pass
++    if not isinstance(latest,dict): latest={}
++    evidence=describe_snapshot(latest,now)
++    raw=latest.get("events") if isinstance(latest,dict) and evidence["generated_at"] else None
++    events=[];ids=set();rejected=0
++    if isinstance(raw,list) and len(raw)<=110:
++        for r in raw:
++            ev=_display_event(r,_event_stamp(evidence["generated_at"],now))
++            if not ev or ev["id"] in ids:
++                rejected+=1;continue
++            ids.add(ev["id"]);events.append(ev)
++    else: rejected=1
++    if rejected or type(latest.get("total")) is not int or latest["total"]!=len(events):
++        evidence["state"]="UNVERIFIED" if latest else "MISSING"
++    known=evidence["state"]=="VERIFIED_RETURNED_SCOPE"
++    # Last stored observations remain visible, but partial, stale and legacy
++    # snapshots must not turn absence into a verified zero.
++    usable=bool(events) or known
++    status="SAVED_COMPLETE" if known else "SAVED_PARTIAL_OR_STALE" if events else "UNAVAILABLE"
++    return {"ok":usable,"display_receipt":{**evidence,"display_only":True,"status":status,"rejected_events":rejected},
++            "generated_at":evidence["generated_at"],"cache_status":status,"cache_age_minutes":evidence["age_minutes"],
++            "total":len(events) if usable else None,"events":events,
++            "chokepoints":_chokepoint_status(events) if events or known else [],
++            "public_overlay":await _public_overlay(db,now),"macro_overlay":_macro_overlay(),
++            "source_note":"Retained headline observations only; source participation is not complete world coverage. Scores and inferred map locations are heuristic, not market clearance. Unlocated stories are not pinned."}
+--- a/backend/services/schedule_control.py
++++ b/backend/services/schedule_control.py
+@@ -185,7 +185,10 @@
+     from . import georisk
+ 
+     payload = await georisk.live_georisk(max_age_minutes=0)
+-    return {"ok": True, "outcome": "refreshed", "detail": {"events": payload.get("total"), "cache": payload.get("cache_status")}, "generated_at": payload.get("generated_at")}
++    complete = payload.get("persisted") is True and payload.get("coverage_status") == "COMPLETE_FEED_RESPONSES"
++    return {"ok": complete, "outcome": "refreshed" if complete else "feed_evidence_incomplete",
++            "detail": {"events": payload.get("total"), "coverage": payload.get("coverage_status"),"persisted":payload.get("persisted")},
++            "generated_at": payload.get("generated_at")}
+ 
+ 
+ async def _repair_pharma() -> dict[str, Any]:
+@@ -303,6 +306,10 @@
+         stale = status in {"STALE", "MISSING", "DOWN"}
+         evidence = describe_options_risk(doc) if src.key == "options_risk" else None
+         diagnostic = {"evidence": evidence, "display_status": risk_display_status(status, evidence)} if evidence else {}
++        if src.key == "georisk":
++            from . import georisk
++            evidence = georisk.describe_snapshot(doc)
++            diagnostic = {"evidence": evidence,"display_status":status if evidence["state"]=="VERIFIED_RETURNED_SCOPE" else "UNVERIFIED"}
+         out.append({
+             **diagnostic,
+             "key": src.key,
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -3210,7 +3210,7 @@
+ @api.get("/georisk/live")
+ async def georisk_live():
+     from services import georisk
+-    return await georisk.live_georisk()
++    return await georisk.display_snapshot()
+ 
+ 
+ app.include_router(api)
+--- /dev/null
++++ b/backend/tests/test_georisk_receipts.py
+@@ -0,0 +1,137 @@
++from datetime import datetime,timezone,timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++import server
++from services import georisk as g,schedule_control as sc,london_strategic_edge as lse
++
++NOW=datetime(2026,12,26,18,tzinfo=timezone.utc)
++def receipts(state="OK",n=0):
++    keys=[f"gdelt_{t['key']}" for t in g.ALL_THEMES]+[x["key"] for x in g.RSS_SOURCES]
++    return [{"key":k,"status":state,"returned":n if state=="OK" else None,"rejected":0,"checked_at":(NOW-timedelta(minutes=1)).isoformat()} for k in keys]
++def event(**kw):
++    return {"id":"fixture-a","title":"China policy headline","url":"https://example.com/story","seen_at":(NOW-timedelta(hours=1)).isoformat(),
++            "score":70,"severity":"HIGH","theme":"sanctions","theme_label":"Policy","data_lane":"gdelt","source":"GDELT","source_name":"Fixture",
++            "location":"Wrong","lat":0,"lon":0,"tickers":["AAA"],"sectors":["Industrials"],**kw}
++def snap(events=(),state="COMPLETE_FEED_RESPONSES",feed=None,age=1):
++    stamp=(NOW-timedelta(minutes=age)).isoformat()
++    return {"georisk_feature_version":g.FEATURE_VERSION,"generated_at":stamp,"created_at":stamp,"cache_status":"HIT",
++            "feed_receipt_version":1,"feed_receipts":feed if feed is not None else receipts(n=len(events)),"coverage_status":state,
++            "events":list(events),"total":len(events),"chokepoints":[]}
++def overlay(**kw):
++    return {"snapshot_at":(NOW-timedelta(minutes=1)).isoformat(),"equities":{"broker":"public","status":"OBSERVED",
++        "account":{"status":"ACTIVE","account_identity_status":"MATCHED_RESPONSE","account_key":"PRIVATE","account_received_at":(NOW-timedelta(minutes=1)).isoformat()},
++        "positions":[{"symbol":"AAA","qty":"1"}],"position_count":1,"open_orders":[],"open_order_count":0,
++        "membership_evidence":{"scope":"RECEIVED_LISTS_ONLY","positions_status":"CONSISTENT_RECEIVED_LIST",
++        "orders_status":"CONSISTENT_RECEIVED_LIST","raw_position_count":1,"normalized_position_count":1,"raw_order_count":0,
++        "normalized_open_order_count":0,"terminal_order_count":0},**kw}}
++def setup(monkeypatch,latest=None,hold=None):
++    db=SimpleNamespace(georisk_snapshots=SimpleNamespace(find_one=AsyncMock(return_value=latest),insert_one=AsyncMock()),
++                       bot_state=SimpleNamespace(find_one=AsyncMock(return_value=hold)))
++    monkeypatch.setattr(g,"get_db",lambda:db);monkeypatch.setattr(g,"_now",lambda:NOW)
++    monkeypatch.setattr(lse,"_CACHE",{})
++    return db
++
++@pytest.mark.asyncio
++async def test_empty_complete_vs_failed_never_calls_providers(monkeypatch):
++    db=setup(monkeypatch,snap())
++    refresh=AsyncMock(return_value={"events":[],"total":0})
++    monkeypatch.setattr(g,"_refresh_snapshot",refresh)
++    r=await server.georisk_live()
++    assert r["display_receipt"]["state"]=="VERIFIED_RETURNED_SCOPE" and r["total"]==0
++    db.georisk_snapshots.find_one.return_value=snap(state="UNAVAILABLE",feed=receipts("FETCH_FAILURE"))
++    r=await server.georisk_live()
++    assert r["ok"] is False and r["total"] is None and r["display_receipt"]["failed"]==len(receipts())
++    db.georisk_snapshots.find_one.return_value=None
++    r=await server.georisk_live()
++    assert r["total"] is None
++    refresh.assert_not_awaited();db.georisk_snapshots.insert_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_stale_legacy_and_bad_geography_preserves_only_saved_evidence(monkeypatch):
++    db=setup(monkeypatch,snap([event(title="A generic policy headline"),event(id="fixture-b",url="javascript:alert(1)")],age=30))
++    refresh=AsyncMock(return_value={});monkeypatch.setattr(g,"_refresh_snapshot",refresh)
++    r=await server.georisk_live()
++    assert r["display_receipt"]["state"]=="UNVERIFIED"
++    assert len(r["events"])==1 and r["events"][0]["located"] is False and r["events"][0]["lat"] is None
++    assert r["display_receipt"]["rejected_events"]==1
++    refresh.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_public_overlay_requires_exact_broker_receipt_not_alpaca(monkeypatch):
++    db=setup(monkeypatch,snap(),overlay())
++    r=await server.georisk_live()
++    assert r["public_overlay"]["positions"]==[{"ticker":"AAA","status":"SAVED PUBLIC"}]
++    assert "PRIVATE" not in str(r)
++    db.bot_state.find_one.return_value=overlay(broker="alpaca")
++    r=await server.georisk_live()
++    assert r["public_overlay"]["positions"] is None
++    db.bot_state.find_one.return_value=overlay(membership_evidence=None)
++    r=await server.georisk_live()
++    assert r["public_overlay"]["status"]=="UNAVAILABLE"
++
++@pytest.mark.asyncio
++async def test_forced_watchdog_waits_and_reports_incomplete(monkeypatch):
++    db=setup(monkeypatch,snap([event()]))
++    async def good(t): return g._batch("gdelt_"+t["key"],[],"OK")
++    async def bad(r): return g._batch(r["key"],[],"HTTP_FAILURE")
++    monkeypatch.setattr(g,"_gdelt_theme_events",good);monkeypatch.setattr(g,"_rss_source_events",bad)
++    # Prevent original stale background path running a non-awaited task in baseline.
++    result=await sc._repair_georisk()
++    assert result["ok"] is False and result["outcome"]=="feed_evidence_incomplete"
++    db.georisk_snapshots.insert_one.assert_awaited_once()
++    data=db.georisk_snapshots.insert_one.await_args.args[0]
++    assert data["coverage_status"]=="PARTIAL_FEED_RESPONSES"
++
++@pytest.mark.asyncio
++async def test_feed_http_200_malformed_is_not_empty_success(monkeypatch):
++    class Client:
++        async def __aenter__(self): return self
++        async def __aexit__(self,*args): pass
++        async def get(self,*args,**kwargs):
++            return SimpleNamespace(status_code=200,json=lambda:{"error":"rate limited"},text="<html/>")
++    monkeypatch.setattr(g.httpx,"AsyncClient",lambda **kw:Client())
++    a,r=await g._gdelt_theme_events(g.ALL_THEMES[0]);assert a==[] and r["status"]=="INVALID_RESPONSE"
++    a,r=await g._rss_source_events(g.RSS_SOURCES[0]);assert a==[] and r["status"]=="INVALID_RESPONSE"
++
++@pytest.mark.asyncio
++async def test_scheduler_display_does_not_greenlight_recent_failed_feed(monkeypatch):
++    db=setup(monkeypatch,snap())
++    doc=snap(state="UNAVAILABLE",feed=receipts("HTTP_FAILURE"))
++    monkeypatch.setattr(sc,"_latest_doc",AsyncMock(return_value=doc))
++    monkeypatch.setattr(sc,"_market_day_now",AsyncMock(return_value=(False,"closed")))
++    monkeypatch.setattr(sc,"_latest_scan_finished_at",AsyncMock(return_value=None))
++    monkeypatch.setattr(sc,"_now",lambda:NOW)
++    monkeypatch.setattr(sc,"SOURCES",tuple(s for s in sc.SOURCES if s.key=="georisk"))
++    r=(await sc.rows())[0]
++    assert r["status"]=="LIVE" and r["display_status"]=="UNVERIFIED" and r["critical"] is False
++
++@pytest.mark.asyncio
++async def test_malformed_feed_counts_do_not_certify_complete(monkeypatch):
++    feed=receipts();feed[0]["status"]={"bad":"object"}
++    setup(monkeypatch,snap(feed=feed))
++    r=await server.georisk_live()
++    assert r["total"] is None and r["display_receipt"]["state"]=="UNVERIFIED"
++
++@pytest.mark.asyncio
++async def test_macro_overlay_uses_existing_request_cache_without_provider_call(monkeypatch):
++    import time
++    setup(monkeypatch,snap())
++    lse._CACHE["macro:calendar:100"]=(time.monotonic()-5,[{"title":"Fixture"}])
++    call=AsyncMock()
++    monkeypatch.setattr(lse,"macro_context",call)
++    r=await server.georisk_live()
++    assert r["macro_overlay"]["count"]==1 and r["macro_overlay"]["requested_limit"]==100
++    call.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_watchdog_only_confirms_successful_persisted_complete_attempt(monkeypatch):
++    db=setup(monkeypatch,snap([event()]))
++    async def gdelt(t): return g._batch("gdelt_"+t["key"],[],"OK")
++    async def rss(r): return g._batch(r["key"],[],"OK")
++    monkeypatch.setattr(g,"_gdelt_theme_events",gdelt);monkeypatch.setattr(g,"_rss_source_events",rss)
++    r=await sc._repair_georisk()
++    assert r["ok"] is True and r["detail"]["persisted"] is True
++    db.georisk_snapshots.insert_one.side_effect=RuntimeError("SECRET")
++    r=await sc._repair_georisk()
++    assert r["ok"] is False and r["detail"]["persisted"] is False and "SECRET" not in str(r)
+--- /dev/null
++++ b/frontend/src/components/geoDisplay.js
+@@ -0,0 +1,21 @@
++const validString = x => typeof x === "string" && x.trim().length>0;
++const strings = x => Array.isArray(x) ? x.filter(validString) : [];
++const safeUrl = x => {try {const u=new URL(x);return ["http:","https:"].includes(u.protocol) && !u.username && !u.password;} catch {return false;}};
++export function geoDisplay(payload) {
++  const receipt=payload?.display_receipt;
++  if (receipt?.display_only!==true || receipt.basis!=="HEADLINE_FEED_RESPONSES_NOT_MARKET_CLEARANCE")
++    return {known:false,usable:false,events:[],chokepoints:[],count:null,status:"UNVERIFIED",receipt:null};
++  const valid=Array.isArray(payload?.events) ? payload.events.filter(e=>e && validString(e.id) && validString(e.title) &&
++    safeUrl(e.url) && validString(e.seen_at) && Number.isFinite(e.score) && ["CRITICAL","HIGH","WATCH","LOW"].includes(e.severity)) : [];
++  const counts=new Map();valid.forEach(e=>counts.set(e.id,(counts.get(e.id)||0)+1));
++  const events=valid.filter(e=>counts.get(e.id)===1).map(e=>({...e,
++    located:e.located===true && Number.isFinite(e.lat) && Math.abs(e.lat)<=90 && Number.isFinite(e.lon) && Math.abs(e.lon)<=180,
++    tickers:strings(e.tickers),sectors:strings(e.sectors),source_name:validString(e.source_name)?e.source_name:"Saved source",
++    battle_card:{...(e.battle_card && typeof e.battle_card==="object"?e.battle_card:{}),impact_notes:strings(e.battle_card?.impact_notes)}}));
++  const known=payload.ok===true && receipt.state==="VERIFIED_RETURNED_SCOPE" && receipt.status==="SAVED_COMPLETE" &&
++    Number.isInteger(payload.total) && payload.total===events.length && events.length===payload.events?.length;
++  const usable=known || events.length>0;
++  const chokepoints=Array.isArray(payload.chokepoints)?payload.chokepoints.filter(x=>x && validString(x.name) && Number.isInteger(x.active_events) && x.active_events>=0):[];
++  return {known,usable,events,chokepoints,count:usable?events.length:null,status:known?"SAVED_COMPLETE":events.length?"SAVED_PARTIAL_OR_STALE":"UNAVAILABLE",receipt,
++    public_overlay:payload.public_overlay,macro_overlay:payload.macro_overlay,source_note:validString(payload.source_note)?payload.source_note:null};
++}
+--- a/frontend/src/components/GeoRiskPage.jsx
++++ b/frontend/src/components/GeoRiskPage.jsx
+@@ -1,16 +1,16 @@
+ import { useEffect, useMemo, useRef, useState } from "react";
+ import axios from "axios";
+ import { API } from "../config";
++import { geoDisplay } from "./geoDisplay";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
+ import { CrtShell, Stat, tokens } from "./CrtShell";
+ 
+ const { accent, accent2, dim, muted, labelLight, hairline, cardBg, pageBg } = tokens;
+-const list = value => Array.isArray(value) ? value.filter(Boolean) : [];
+ 
+ const MAP_MODES = [
+-  { key: "live", label: "Live Intel" },
++  { key: "live", label: "Saved Intel" },
+   { key: "impact", label: "Market Impact" },
+-  { key: "portfolio", label: "Portfolio Risk" },
++  { key: "portfolio", label: "Public Symbol Matches" },
+   { key: "chokepoints", label: "Trade Routes" },
+   { key: "battle", label: "Battle Cards" },
+ ];
+@@ -49,12 +49,9 @@
+   const [watchlist, setWatchlist] = useState("all");
+   const [showChokepoints, setShowChokepoints] = useState(true);
+   const [showHoldings, setShowHoldings] = useState(true);
+-  const [tradeFloor, setTradeFloor] = useState(null);
+-  const [lseMacro, setLseMacro] = useState(null);
+   const [loadError, setLoadError] = useState(false);
+   const [refreshVersion, setRefreshVersion] = useState(0);
+   useDisplayRefresh(() => setRefreshVersion(value => value + 1));
+-  const [overlayStatus, setOverlayStatus] = useState({ holdings: "loading", macro: "loading" });
+ 
+   useEffect(() => {
+     let cancelled = false;
+@@ -63,25 +60,25 @@
+     setLoading(true);
+     request("/georisk/live").then(r => {
+       if (cancelled) return;
+-      const payload = r.data || {};
+-      if (!Array.isArray(payload.events)) { setLoading(false); setLoadError(true); return; }
+-      setData({ ...payload, events: list(payload.events).map(event => ({ ...event, tickers: list(event.tickers), sectors: list(event.sectors) })), chokepoints: list(payload.chokepoints) });
++      setData(geoDisplay(r.data));
+       setSelected(null);
+       setLoading(false);
++      setLoadError(false);
+     }).catch(() => {
+       if (!cancelled) { setLoading(false); setLoadError(true); }
+     });
+-    request("/trade_floor/positions").then(r => {
+-      if (!cancelled) { setTradeFloor(r.data || null); setOverlayStatus(previous => ({ ...previous, holdings: r.data ? "loaded" : "unavailable" })); }
+-    }).catch(() => { if (!cancelled) setOverlayStatus(previous => ({ ...previous, holdings: "unavailable" })); });
+-    request("/data/lse/macro?limit=150").then(r => {
+-      if (!cancelled) { setLseMacro(r.data || null); setOverlayStatus(previous => ({ ...previous, macro: r.data ? "loaded" : "unavailable" })); }
+-    }).catch(() => { if (!cancelled) setOverlayStatus(previous => ({ ...previous, macro: "unavailable" })); });
+     return () => { cancelled = true; controller.abort(); };
+   }, [refreshVersion]);
+ 
++  useEffect(()=>setSelected(null),[mode,source,watchlist]);
+   const events = useMemo(() => Array.isArray(data?.events) ? data.events.filter(row => row && typeof row === "object") : [], [data]);
+-  const holdings = useMemo(() => normalizeHoldings(tradeFloor), [tradeFloor]);
++  const overlay = data?.public_overlay;
++  const macro = data?.macro_overlay;
++  const overlayKnown = overlay?.basis==="SAVED_PUBLIC_RECEIVED_EQUITY_LIST_ONLY" && ["SAVED_RECENT","SAVED_STALE"].includes(overlay.status) && Array.isArray(overlay.positions);
++  const holdings = useMemo(() => overlayKnown ? overlay.positions.filter(r=>r && typeof r.ticker==="string") : [], [overlay,overlayKnown]);
++  const countKnown = !!data?.known && !loadError && !loading;
++  const macroKnown = macro?.basis==="IN_PROCESS_CALENDAR_CACHE_NOT_EVENT_TIME" && ["SAVED_RECENT","SAVED_STALE"].includes(macro.status) && Number.isInteger(macro.count);
++
+   const heldTickers = useMemo(() => new Set(holdings.map(h => h.ticker)), [holdings]);
+ 
+   const filteredEvents = useMemo(() => {
+@@ -101,8 +98,13 @@
+       return true;
+     });
+   }, [events, source, watchlist]);
+-  const filterEmpty = !loading && events.length > 0 && filteredEvents.length === 0;
+-  const visibleEvents = filteredEvents;
++  const routeTerms=(data?.chokepoints || []).flatMap(r=>Array.isArray(r.watch_terms)?r.watch_terms.filter(x=>typeof x==="string"):[]);
++  const visibleEvents = mode==="portfolio" ? filteredEvents.filter(e=>e.tickers.some(t=>heldTickers.has(t))) :
++    mode==="chokepoints" ? filteredEvents.filter(e=>routeTerms.some(term=>e.title.toLowerCase().includes(term.toLowerCase()))) :
++    mode==="impact" ? filteredEvents.filter(e=>e.sectors.length || e.tickers.length) :
++    mode==="battle" ? filteredEvents.filter(e=>e.battle_card?.impact_notes?.length) : filteredEvents;
++  const filterEmpty = !loading && events.length > 0 && visibleEvents.length === 0;
++  const pinnedEvents = visibleEvents.filter(e=>e.located);
+ 
+   const severityCounts = useMemo(() => {
+     const counts = { CRITICAL: 0, HIGH: 0, WATCH: 0, LOW: 0 };
+@@ -137,11 +139,15 @@
+ 
+   return (
+     <CrtShell title="GEORISK COMMAND">
+-      {loadError && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>GeoRisk source unavailable. No verified event count is available.</div>}
++      {loadError && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>GeoRisk refresh failed; retained observations may be stale. No current verified count.</div>}
++      <div role="note" data-testid="geo-receipt" style={{color:muted,fontSize:11,marginBottom:12}}>
++        {loading ? "Loading saved snapshot." : data?.receipt ? `Saved feed receipt: ${data.status} · ${data.receipt.successful ?? "—"}/${data.receipt.expected ?? "—"} complete responses, ${data.receipt.partial ?? "—"} partial, ${data.receipt.failed ?? "—"} failed. Snapshot ${data.receipt.generated_at || "unknown"}.` : "GeoRisk feed receipt unavailable or legacy/unverified."}
++        {" "}Headlines, scores and approximate locations are not market clearance. Display refresh reloads saved evidence; the watchdog refreshes providers separately.
++      </div>
+       <div style={heroHeader}>
+         <div>
+           <div style={eyebrow}>GLOBAL CATALYST MAP</div>
+-          <div style={heroTitle}>Pinpointed News Action</div>
++          <div style={heroTitle}>Saved Headline Map</div>
+         </div>
+         <div style={heroControls}>
+           <SelectBox label="MODE" value={mode} onChange={setMode} options={MAP_MODES} />
+@@ -162,7 +168,7 @@
+       </div>
+ 
+       <InteractiveMap
+-        events={visibleEvents}
++        events={pinnedEvents}
+         selected={selected}
+         onSelect={setSelected}
+         chokepoints={showChokepoints ? data?.chokepoints || [] : []}
+@@ -170,24 +176,26 @@
+         heldTickers={showHoldings ? heldTickers : new Set()}
+         mode={mode}
+         loading={loading}
++        evidenceKnown={countKnown}
+       />
+ 
+       <div style={statsBar}>
+-        <Stat label="PINNED EVENTS" value={loading ? "..." : loadError ? "--" : visibleEvents.length} color={accent} accentBar />
+-        <Stat label="CRITICAL" value={loadError || loading ? "--" : severityCounts.CRITICAL} color="#ef4444" />
+-        <Stat label="HIGH" value={loadError || loading ? "--" : severityCounts.HIGH} color="#fb923c" />
+-        <Stat label="WATCH" value={loadError || loading ? "--" : severityCounts.WATCH} color="#facc15" />
+-        <Stat label="LSE MACRO" value={overlayStatus.macro === "loaded" && Array.isArray(lseMacro?.economic_calendar) ? lseMacro.economic_calendar.length : "--"} sub={overlayStatus.macro === "loaded" ? "CROSS-ASSET" : overlayStatus.macro.toUpperCase()} color={lseMacro?.provider ? "#38bdf8" : muted} />
+-        <Stat label="HOT ROUTE" value={loadError || loading ? "UNAVAILABLE" : hotChokepoint?.active_events ? hotChokepoint.name : "NO REPORTED MATCH"} sub={loadError || loading ? "SOURCE UNVERIFIED" : hotChokepoint?.active_events ? `${hotChokepoint.active_events} EVENTS` : "REPORTED EVENTS ONLY"} color={accent2} />
+-        <Stat label="CACHE" value={data?.cache_status || "-"} sub={data?.cache_age_minutes != null ? `${data.cache_age_minutes}M OLD` : ""} color={accent2} />
++        <Stat label="PINNED EVENTS" value={loading ? "..." : data?.usable && !loadError ? pinnedEvents.length : "--"} sub={countKnown ? "SAVED LOCATION MATCHES" : "HISTORICAL / INCOMPLETE"} color={accent} accentBar />
++        <Stat label="CRITICAL" value={data?.usable && !loadError && !loading ? severityCounts.CRITICAL : "--"} sub="SAVED HEADLINES" color="#ef4444" />
++        <Stat label="HIGH" value={data?.usable && !loadError && !loading ? severityCounts.HIGH : "--"} sub="SAVED HEADLINES" color="#fb923c" />
++        <Stat label="WATCH" value={data?.usable && !loadError && !loading ? severityCounts.WATCH : "--"} sub="SAVED HEADLINES" color="#facc15" />
++        <Stat label="LSE MACRO CACHE" value={macroKnown && !loadError ? macro.count : "--"} sub={macroKnown ? `${macro.status} · LIMIT ${macro.requested_limit ?? "—"}` : "UNVERIFIED"} color={muted} />
++        <Stat label="HOT ROUTE" value={loadError || loading ? "UNAVAILABLE" : hotChokepoint?.active_events ? hotChokepoint.name : countKnown ? "NO SAVED MATCH" : "UNVERIFIED"} sub={hotChokepoint?.active_events ? `${hotChokepoint.active_events} HEADLINE MATCHES` : "NOT MARKET CLEARANCE"} color={muted} />
++        <Stat label="CACHE" value={loadError ? "STALE" : data?.status || "-"} sub={data?.receipt?.age_minutes != null ? `${data.receipt.age_minutes}M OLD` : ""} color={muted} />
+       </div>
+-      {overlayStatus.holdings !== "loaded" && <div role="status" className="workspace-data-warning">Holdings overlay {overlayStatus.holdings}. Portfolio exposure is unverified.</div>}
++      <div role="note" className="workspace-data-warning">Public equity overlay: {overlayKnown ? `${overlay.status} at ${overlay.snapshot_at || "unknown"}; received-list matches only, not current account completeness.` : "unavailable; exposure unverified."} {loadError && "Refresh failed."}</div>
++      <div style={{color:muted,fontSize:11}}>{data?.usable ? visibleEvents.length-pinnedEvents.length : "—"} saved headlines without reliable location match (not pinned).</div>
+       {filterEmpty && (
+         <div style={filterNotice}>
+-          CURRENT FILTERS RETURNED 0 EVENTS. RESET FILTERS TO SEE OTHER NEWS.
++          CURRENT FILTERS RETURNED NO SAVED HEADLINES. RESET FILTERS TO SEE OTHER OBSERVATIONS.
+           <button
+             type="button"
+-            onClick={() => { setSource("all"); setWatchlist("all"); }}
++            onClick={() => { setSource("all"); setWatchlist("all"); setMode("live"); }}
+             style={filterResetButton}
+           >
+             RESET FILTERS
+@@ -210,7 +218,7 @@
+           ) : <div style={emptyText}>Select a map pin to load the battle card.</div>}
+         </Panel>
+ 
+-        <Panel title="LIVE TIMELINE">
++        <Panel title="SAVED HEADLINE TIMELINE">
+           {timeline.map(event => (
+             <button key={event.id} onClick={() => setSelected(event)} style={timelineRow}>
+               <span style={{ ...dotMini, background: severityColor(event.severity), boxShadow: `0 0 10px ${severityColor(event.severity)}99` }} />
+@@ -244,7 +252,7 @@
+           </div>
+         </Panel>
+ 
+-        <Panel title="TRADE FLOOR HOLDINGS">
++        <Panel title="SAVED PUBLIC EQUITY MATCHES">
+           {holdings.length ? (
+             <div style={holdingGrid}>
+               {holdings.map(h => {
+@@ -258,7 +266,7 @@
+                 );
+               })}
+             </div>
+-          ) : <div style={emptyText}>No active Trade Floor holdings returned.</div>}
++          ) : <div style={emptyText}>{overlayKnown ? "No symbols in the saved received list." : "Public holding evidence unavailable."}</div>}
+         </Panel>
+       </div>
+ 
+@@ -277,12 +285,12 @@
+         </div>
+       </Panel>
+ 
+-      <div style={sourceNote}>{data?.source_note || "Live source pending."}</div>
++      <div style={sourceNote}>{data?.source_note || "Saved source receipt pending."}</div>
+     </CrtShell>
+   );
+ }
+ 
+-function InteractiveMap({ events, selected, onSelect, chokepoints, holdings, heldTickers, mode, loading }) {
++function InteractiveMap({ events, selected, onSelect, chokepoints, holdings, heldTickers, mode, loading, evidenceKnown }) {
+   const mapRef = useRef(null);
+   const dragRef = useRef(null);
+   const [view, setView] = useState({ scale: 0.72, x: 0, y: 0 });
+@@ -305,7 +313,6 @@
+     return rows;
+   }, []);
+ 
+-  const selectedPoint = selected ? project(selected.lat, selected.lon) : null;
+   const mapEvents = useMemo(() => groupMapEvents(events || []), [events]);
+   const sortedEvents = useMemo(() => {
+     return layoutMapEvents([...mapEvents].sort((a, b) => severityRank(a.severity) - severityRank(b.severity)));
+@@ -388,7 +395,7 @@
+         {loading && (
+           <div style={loadingOverlay}>
+             <div style={loadingBox}>
+-              <div style={loadingTitle}>SYNCING LIVE NEWS FEEDS</div>
++              <div style={loadingTitle}>LOADING SAVED NEWS SNAPSHOT</div>
+               <div style={loadingLine} />
+               <div style={loadingMeta}>FOX | WSJ | BLOOMBERG | GDELT | STATESIDE</div>
+             </div>
+@@ -397,6 +404,14 @@
+         <div style={mapTint(mode)} />
+         <div style={gridOverlay} />
+ 
++        {chokepoints.filter(point=>Number.isFinite(point.lat) && Number.isFinite(point.lon)).map(point=>{
++          const xy=project(point.lat,point.lon);
++          return <span key={point.key || point.name} data-testid="geo-route-marker"
++            title={`${point.name}: ${point.active_events} saved headline matches; not route status`}
++            style={{...routePin,left:`${xy.x}%`,top:`${xy.y}%`,borderColor:accent, cursor:"default"}}>
++            <span style={{...routeCore,background:accent}}/>
++          </span>;
++        })}
+         {sortedEvents.map(event => {
+           const color = severityColor(event.severity);
+           const active = selected?.id === event.id;
+@@ -441,8 +456,8 @@
+         })}
+         {!loading && sortedEvents.length === 0 && (
+           <div style={mapEmptyState}>
+-            <div style={loadingTitle}>NO PINPOINTED NEWS RETURNED</div>
+-            <div style={loadingMeta}>CHECK SOURCE / BASKET FILTERS OR REFRESH DATA</div>
++            <div style={loadingTitle}>{evidenceKnown ? "NO SAVED LOCATION MATCHES" : "SAVED LOCATION EVIDENCE UNAVAILABLE"}</div>
++            <div style={loadingMeta}>CHECK FILTERS AND SAVED FEED RECEIPT</div>
+           </div>
+         )}
+       </div>
+@@ -453,7 +468,7 @@
+           <div style={mapTitle}>{modeLabel(mode)}</div>
+         </div>
+         <div style={sourceChips}>
+-          {["Fox News World", "WSJ World", "Bloomberg Free World", "Stateside"].map(name => (
++          {["Configured: Fox", "Configured: WSJ", "Configured: Bloomberg", "Configured: Stateside"].map(name => (
+             <span key={name} style={sourceChip}>{name}</span>
+           ))}
+         </div>
+@@ -478,9 +493,9 @@
+ 
+       {!!holdings.length && (
+         <div style={holdingsOverlay}>
+-          <div style={panelTitle}>TRADE FLOOR OVERLAY</div>
++          <div style={panelTitle}>SAVED PUBLIC EQUITY OVERLAY</div>
+           {holdings.map(h => <span key={h.ticker} style={holdingPill}>${h.ticker}</span>)}
+-          <div style={overlayHint}>Cyan-ring pins intersect current holdings.</div>
++          <div style={overlayHint}>Cyan-ring pins match saved Public equity symbols.</div>
+         </div>
+       )}
+ 
+@@ -489,26 +504,6 @@
+       </div>
+     </div>
+   );
+-}
+-
+-function normalizeHoldings(tradeFloor) {
+-  const live = list(tradeFloor?.live_alpaca).map(p => ({
+-    ticker: String(p.symbol || p.ticker || "").toUpperCase(),
+-    status: "LIVE",
+-    qty: p.qty,
+-    market_value: p.market_value,
+-  }));
+-  const db = list(tradeFloor?.db_positions).map(p => ({
+-    ticker: String(p.ticker || p.symbol || "").toUpperCase(),
+-    status: p.status || p.fill_status || "DB",
+-    qty: p.qty_total || p.qty,
+-    market_value: p.notional,
+-  }));
+-  const byTicker = new Map();
+-  [...db, ...live].forEach(row => {
+-    if (row.ticker) byTicker.set(row.ticker, { ...(byTicker.get(row.ticker) || {}), ...row });
+-  });
+-  return Array.from(byTicker.values());
+ }
+ 
+ function groupMapEvents(events) {
+@@ -673,7 +668,7 @@
+ }
+ 
+ function modeLabel(mode) {
+-  return MAP_MODES.find(m => m.key === mode)?.label || "Live Intel";
++  return MAP_MODES.find(m => m.key === mode)?.label || "Saved Intel";
+ }
+ 
+ function mapTint(mode) {
+--- a/frontend/src/components/IntelPage.jsx
++++ b/frontend/src/components/IntelPage.jsx
+@@ -1,3 +1,4 @@
++import { geoDisplay } from "./geoDisplay";
+ import { useCalendarClock, macroView, MacroCoverage, timed } from "./CalendarEvidence";
+ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+ import { Link } from "react-router-dom";
+@@ -411,7 +412,8 @@
+   }, [payloads?.darkHorse]);
+   const newsIntel = payloads?.newsIntel || {};
+   const newsTape = useMemo(() => asArray(payloads?.newsIntel, "articles").sort((a, b) => (finite(b.score) ?? -Infinity) - (finite(a.score) ?? -Infinity)), [payloads?.newsIntel]);
+-  const georiskEvents = asArray(payloads?.georisk, "events");
++  const geo = geoDisplay(payloads?.georisk);
++  const georiskEvents = geo.events;
+   const freeSources = asArray(payloads?.freeCatalog, "sources");
+   const macroSeries = [
+     { key: "VIX", label: "VOL", source: payloads?.fredVix, risk: finite(payloads?.fredVix?.value) == null ? null : Number(payloads.fredVix.value) >= 20 },
+@@ -425,11 +427,11 @@
+     { key: "sec", label: "SEC", count: feedCount(payloads?.sec, "filings") },
+     { key: "contracts", label: "Contracts", count: feedCount(payloads?.contracts, "contracts") },
+     { key: "xFactor", label: "X Factor", count: feedCount(payloads?.xFactor, "alerts") },
+-    { key: "georisk", label: "GeoRisk", count: feedCount(payloads?.georisk, "events") },
++    { key: "georisk", label: "GeoRisk", count: geo.count },
+     { key: "newsIntel", label: "Newswire", count: feedCount(payloads?.newsIntel, "articles") },
+     { key: "lseMacro", label: "LSE", count: Array.isArray(payloads?.lseMacro?.economic_calendar) && Array.isArray(payloads?.lseMacro?.bond_yields) ? asArray(payloads.lseMacro.economic_calendar).length + asArray(payloads.lseMacro.bond_yields).length : null },
+     { key: "fred", label: "FRED", count: macroSeries.some(item => item.source) ? macroSeries.filter(item => item.source?.ok && finite(item.source.value) != null).length : null },
+-  ].map(source => ({ ...source, ok: source.count != null && !failedFeeds.includes(source.key), stale: failedFeeds.includes(source.key) }));
++  ].map(source => ({ ...source, ok: source.count != null && !failedFeeds.includes(source.key) && (source.key!=="georisk" || geo.known), stale: failedFeeds.includes(source.key) || (source.key==="georisk" && geo.usable && !geo.known) }));
+   const criticalGeo = georiskEvents.filter(event => ["CRITICAL", "HIGH"].includes(event.severity)).slice(0, 6);
+   const freeConfigured = freeSources.filter(source => source.configured).length;
+   const freeApiNeeded = freeSources.filter(source => !source.configured && String(source.cost || "").toLowerCase().includes("key"));
+@@ -742,23 +744,23 @@
+       <Card
+         title="GEORISK SPILLOVER WATCH"
+         accentColor="#fb923c"
+-        action={<span style={{ color: muted, fontSize: 10, letterSpacing: "0.12em" }}>{payloads?.georisk?.cache_status || "UNKNOWN"} / {feedCount(payloads?.georisk, "events") ?? "-"} EVENTS</span>}
++        action={<span style={{ color: muted, fontSize: 10, letterSpacing: "0.12em" }}>{failedFeeds.includes("georisk") ? "STALE" : geo.status} / {geo.count ?? "-"} SAVED EVENTS</span>}
+       >
+         <div style={geoGrid}>
+           <div style={geoHero}>
+             <div style={eyebrow}>HOT ZONES TOUCHING THE MARKET</div>
+             <div style={{ color: "#fb923c", fontSize: 30, fontWeight: 900, letterSpacing: "0.08em" }}>
+-              {criticalGeo.length || 0} HIGH-RISK PINS
++              {geo.usable && !failedFeeds.includes("georisk") ? criticalGeo.length : "—"} HIGH-SCORE SAVED HEADLINES
+             </div>
+             <p style={{ color: labelLight, lineHeight: 1.55, margin: "10px 0 0" }}>
+-              Pulls the live GeoRisk map feed into Intel so defense, energy, shipping, semiconductor, and risk-off stories can collide with ticker-level setups.
++              Saved headline observations only; incomplete or stale feeds are not market clearance. Scores are heuristic and locations inferred.
+             </p>
+             <Link to="/georisk" style={{ ...buttonStyle("#fb923c"), textDecoration: "none", display: "inline-block", marginTop: 14 }}>
+               OPEN MAP
+             </Link>
+           </div>
+           <div style={{ display: "grid", gap: 8 }}>
+-            {criticalGeo.length === 0 ? <EmptyState text="No high-severity georisk pins are loaded." /> : criticalGeo.map(event => (
++            {criticalGeo.length === 0 ? <EmptyState text="Saved high-score headline evidence unavailable or no matching observations." /> : criticalGeo.map(event => (
+               <div key={event.id || `${event.title}-${event.location}`} style={geoRow(event.severity)}>
+                 <div style={{ display: "flex", justifyContent: "space-between", gap: 10, marginBottom: 6 }}>
+                   <span style={{ color: event.severity === "CRITICAL" ? "#f87171" : "#fb923c", fontSize: 10, letterSpacing: "0.12em", fontWeight: 900 }}>
+--- a/frontend/src/components/ResearchDisplay.test.jsx
++++ b/frontend/src/components/ResearchDisplay.test.jsx
+@@ -74,3 +74,40 @@
+   expect(container.textContent).toContain("Last good");
+   expect(container.textContent).not.toContain("EVENTS0");
+ });
++
++function geoFixture(events=[],overrides={}) {
++  return {ok:true,total:events.length,events,display_receipt:{display_only:true,basis:"HEADLINE_FEED_RESPONSES_NOT_MARKET_CLEARANCE",
++    state:"VERIFIED_RETURNED_SCOPE",status:"SAVED_COMPLETE",successful:16,expected:16,partial:0,failed:0,generated_at:"2026-10-09T14:00:00Z"},
++    public_overlay:{basis:"SAVED_PUBLIC_RECEIVED_EQUITY_LIST_ONLY",status:"SAVED_STALE",snapshot_at:"2026-10-09T13:00:00Z",positions:[{ticker:"AAA"}]},
++    chokepoints:[{key:"test",name:"Fixture route",active_events:1,lat:20,lon:30,watch_terms:["policy"]}],...overrides};
++}
++const headline={id:"geo1",title:"Fixture policy story",url:"https://example.com/story",seen_at:"2026-10-09T13:00:00Z",
++ score:70,severity:"HIGH",tickers:["AAA"],sectors:["Industrials"],located:false,lat:null,lon:null};
++test("GeoRisk reads saved receipt alone, rejects unknown pin and makes routes toggle functional",async()=>{
++ axios.get.mockResolvedValue({data:geoFixture([headline])});
++ await act(async()=>{root.render(<GeoRiskPage/>);await flush();});
++ expect(axios.get.mock.calls.map(([url])=>url)).toEqual(["/api/georisk/live"]);
++ expect(container.textContent).toContain("PINNED EVENTS0");
++ expect(container.textContent).toContain("1 saved headlines without reliable location");
++ expect(container.textContent).toContain("SAVED_STALE");
++ expect(container.querySelectorAll('[data-testid="geo-route-marker"]')).toHaveLength(1);
++ await act(async()=>{Array.from(container.querySelectorAll("button")).find(b=>b.textContent==="ROUTES ON").click();});
++ expect(container.querySelectorAll('[data-testid="geo-route-marker"]')).toHaveLength(0);
++});
++test("GeoRisk failed refresh and recovery distinguish unknown and measured scoped zero",async()=>{
++ axios.get.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({data:geoFixture([],{chokepoints:[]})});
++ await act(async()=>{root.render(<GeoRiskPage/>);await flush();});
++ expect(container.textContent).toContain("PINNED EVENTS--");
++ await act(async()=>{window.dispatchEvent(new Event("case-capital:display-refresh"));await flush();});
++ expect(container.textContent).toContain("PINNED EVENTS0");
++ expect(container.textContent).not.toContain("GeoRisk refresh failed");
++ expect(container.textContent).toContain("NO SAVED LOCATION MATCHES");
++});
++test("GeoRisk malformed legacy response cannot produce a pin, empty portfolio or false macro success",async()=>{
++ axios.get.mockResolvedValue({data:{ok:true,events:[{...headline,located:true,lat:1,lon:2}],live_alpaca:[],chokepoints:[],economic_calendar:[]}});
++ await act(async()=>{root.render(<GeoRiskPage/>);await flush();});
++ expect(container.textContent).toContain("PINNED EVENTS--");
++ expect(container.textContent).toContain("Public holding evidence unavailable");
++ expect(container.textContent).toContain("LSE MACRO CACHE--");
++ expect(container.querySelector('button[title="Fixture policy story"]')).toBeNull();
++});
+--- a/frontend/src/components/IntelTabDisplayAudit.test.jsx
++++ b/frontend/src/components/IntelTabDisplayAudit.test.jsx
+@@ -150,3 +150,10 @@
+   await clickText("EXPAND");await clickText("WATCH");
+   expect(require("sonner").toast.success).toHaveBeenCalledWith("Added WATCHME to watchlist");
+ });
++
++test("GeoRisk legacy/failed receipt is not a green zero-news signal in Intel",async()=>{
++ fixtures["/georisk/live"]={ok:true,total:0,events:[]};
++ await act(async()=>root.render(<IntelPage/>));
++ expect(container.querySelector('[aria-label="SOURCE FUSION MATRIX"]').textContent).toContain("GeoRiskUNKNOWN-");
++ expect(container.querySelector('[aria-label="GEORISK SPILLOVER WATCH"]').textContent).toContain("— HIGH-SCORE SAVED HEADLINES");
++});
