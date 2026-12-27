@@ -1,0 +1,311 @@
+--- a/backend/services/public_api.py
++++ b/backend/services/public_api.py
+@@ -230,6 +230,70 @@
+ 
+ def _symbols(symbols: Iterable[str]) -> list[str]:
+     return sorted({str(s).strip().upper() for s in symbols if str(s).strip()})
++
++
++def _preflight_number(row: dict[str, Any], *keys: str) -> Decimal | None:
++    """Parse an explicit finite number; conflicting aliases are not evidence."""
++    values = []
++    for key in keys:
++        value = row.get(key)
++        if value is None:
++            continue
++        if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
++            return None
++        try:
++            number = Decimal(str(value))
++        except (InvalidOperation, ValueError, TypeError):
++            return None
++        if not number.is_finite() or not math.isfinite(float(number)):
++            return None
++        values.append(number)
++    return values[0] if values and all(v == values[0] for v in values) else None
++
++
++def _preflight_reported_failure(row: dict[str, Any]) -> bool:
++    # A successful HTTP response can still contain a rejection. No one
++    # positive field can erase a different explicit failure or bad verdict.
++    return (any(row.get(key) is not None and
++                (not isinstance(row[key], str) or row[key].strip().upper() not in {"SUCCESS", "VALID", "OK"})
++                for key in ("outcome", "status", "result"))
++            or any(row.get(key) is not None and row[key] is not True for key in ("ok", "success", "valid"))
++            or any(bool(row.get(key)) for key in ("error", "errors")))
++
++
++def _validate_equity_preflight(row: dict[str, Any], payload: dict[str, Any], cap: Any) -> None:
++    if not isinstance(row, dict) or _preflight_reported_failure(row):
++        raise PublicAPIError("Public preflight rejected order or returned an invalid verdict")
++    expected = payload["instrument"]
++    if row.get("instrument") is not None:
++        instrument = row["instrument"]
++        if (not isinstance(instrument, dict)
++                or str(instrument.get("symbol") or "").strip().upper() != expected["symbol"]
++                or str(instrument.get("type") or "").strip().upper() != "EQUITY"):
++            raise PublicAPIError("Public preflight instrument did not match requested equity")
++    groups = (("orderValue", "order_value"), ("estimatedCost", "estimated_cost"),
++              ("buyingPowerRequirement", "buying_power_requirement"), ("estimatedQuantity", "estimated_quantity"))
++    numbers = {}
++    for keys in groups:
++        present = any(row.get(key) is not None for key in keys)
++        number = _preflight_number(row, *keys)
++        if present and (number is None or
++                        (keys[0] in {"orderValue", "estimatedQuantity"} and number <= 0) or
++                        (payload["orderSide"] == "BUY" and number < 0)):
++            raise PublicAPIError("Public preflight returned invalid or conflicting order economics")
++        numbers[keys[0]] = number
++    affirmative = any(row.get(key) is not None for key in ("outcome", "status", "result"))
++    if not affirmative and not any(value is not None and value > 0 for value in numbers.values()):
++        raise PublicAPIError("Public preflight returned no recognized validation or cost fields")
++    if cap is not None:
++        budget = _preflight_number({"cap": cap}, "cap")
++        if budget is None or budget <= 0:
++            raise PublicAPIError("Public whole-share preflight cash limit is invalid")
++        required = [numbers[key] for key in ("estimatedCost", "buyingPowerRequirement")]
++        if any(value is None or value <= 0 for value in required):
++            raise PublicAPIError("Public whole-share preflight returned no verifiable cash requirement")
++        if max(required) > budget:
++            raise PublicPreflightBudgetExceeded("Public whole-share preflight exceeds the approved cash limit")
+ 
+ 
+ def _sdk_quote_payload(quote: Any, option_type: str | None = None) -> dict[str, Any]:
+@@ -862,33 +926,11 @@
+         except Exception as exc:
+             exc.order_phase = "preflight"
+             raise
+-        # Public communicates validation failures through HTTP errors. A
+-        # successful preflight returns economics rather than a required verdict.
+-        outcome = str(
+-            preflight.get("outcome")
+-            or preflight.get("status")
+-            or preflight.get("result")
+-            or ""
+-        ).upper()
+-        if outcome and outcome not in {"SUCCESS", "VALID", "OK"}:
+-            exc = PublicAPIError(f"Public preflight rejected order: {outcome}")
++        try:
++            _validate_equity_preflight(preflight, payload, preflight_spend_cap)
++        except Exception as exc:
+             exc.order_phase = "preflight"
+-            raise exc
+-        economic_fields = {"orderValue", "estimatedCost", "buyingPowerRequirement", "estimatedQuantity"}
+-        if not outcome and not any(preflight.get(key) is not None for key in economic_fields):
+-            exc = PublicAPIError("Public preflight returned no recognized validation or cost fields")
+-            exc.order_phase = "preflight"
+-            raise exc
+-        if preflight_spend_cap is not None:
+-            try:
+-                required = [Decimal(str(preflight[key])) for key in ("estimatedCost", "buyingPowerRequirement")]
+-                cap = Decimal(str(preflight_spend_cap))
+-            except (KeyError, InvalidOperation, ValueError) as exc:
+-                raise PublicAPIError("Public whole-share preflight returned no verifiable cash requirement") from exc
+-            if not all(value.is_finite() and value > 0 for value in required):
+-                raise PublicAPIError("Public whole-share preflight returned invalid cash requirements")
+-            if max(required) > cap:
+-                raise PublicPreflightBudgetExceeded("Public whole-share preflight exceeds the approved cash limit")
++            raise
+         if placement_deadline is not None and datetime.now(timezone.utc) >= placement_deadline:
+             raise PublicAPIError("Public queued equity entry expired before placement")
+         _check_dispatch(payload)
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -687,30 +687,33 @@
+ 
+ 
+ def _preflight_economics(payload: dict[str, Any] | None) -> dict[str, float | None]:
+-    """Normalize Public's non-mutating order economics for audit and research.
+-
+-    Values are evidence from the broker preflight, not a forecast of a fill.
+-    Unknown fields stay ``None`` so downstream research cannot mistake missing
+-    cost data for a zero-cost trade.
+-    """
+-    data = payload if isinstance(payload, dict) else {}
+-    regulatory = data.get("regulatoryFees") or data.get("regulatory_fees") or {}
++    """Normalize estimates, never manufacture a fee total from partial fields."""
++    from .execution_costs import finite_number
++
++    data = payload if isinstance(payload, dict) and not public_api._preflight_reported_failure(payload) else {}
++    def known(*keys: str) -> float | None:
++        return finite_number(public_api._preflight_number(data, *keys))
++    regulatory_maps = [data[key] for key in ("regulatoryFees", "regulatory_fees") if data.get(key) is not None]
+     regulatory_total = None
+-    if isinstance(regulatory, dict):
+-        values = [_num(value, -1.0) for value in regulatory.values()]
+-        known = [value for value in values if value >= 0]
+-        regulatory_total = round(sum(known), 6) if known else None
+-    def known(*keys: str) -> float | None:
+-        for key in keys:
+-            value = _num(data.get(key), -1.0)
+-            if value >= 0:
+-                return value
+-        return None
++    if regulatory_maps and all(isinstance(row, dict) and row for row in regulatory_maps):
++        parsed = [{k: finite_number(public_api._preflight_number({"value": v}, "value"))
++                   for k, v in row.items()} for row in regulatory_maps]
++        if all(row == parsed[0] for row in parsed) and all(v is not None for v in parsed[0].values()):
++            regulatory_total = finite_number(sum(parsed[0].values()))
++            if regulatory_total is not None:
++                regulatory_total = round(regulatory_total, 6)
+     commission = known("estimatedCommission", "estimated_commission")
+     execution_fee = known("estimatedExecutionFee", "estimated_execution_fee")
+     explicit_total = known("estimatedFees", "estimated_fees")
+-    components = [value for value in (commission, execution_fee, regulatory_total) if value is not None]
+-    estimated_total = explicit_total if explicit_total is not None else (round(sum(components), 6) if components else None)
++    components = (commission, execution_fee, regulatory_total)
++    if any(data.get(key) is not None for key in ("estimatedFees", "estimated_fees")):
++        estimated_total = explicit_total
++    elif all(value is not None for value in components):
++        estimated_total = finite_number(sum(components))
++        if estimated_total is not None:
++            estimated_total = round(estimated_total, 6)
++    else:
++        estimated_total = None
+     return {
+         "order_value": known("orderValue", "order_value"),
+         "estimated_cost": known("estimatedCost", "estimated_cost"),
+@@ -3477,6 +3480,7 @@
+     actual_fee_usd: list[float] = []
+     unknown_sides = 0
+     estimated_fee_usd: list[float] = []
++    preflight_fee_evidence_counts: Counter[str] = Counter({"RAW_RECOMPUTED": 0, "LEGACY_UNVERIFIED": 0, "UNKNOWN": 0})
+     by_strategy: Counter[str] = Counter()
+     filled = 0
+     stored_submitted = 0
+@@ -3502,8 +3506,14 @@
+         ):
+             if costs[key] is not None:
+                 values.append(costs[key])
+-        preflight = row.get("public_preflight_economics")
+-        preflight_fees = finite_number(preflight.get("estimated_total_fees")) if isinstance(preflight, dict) else None
++        if row.get("public_preflight") is not None:
++            preflight_fees = _preflight_economics(row["public_preflight"])["estimated_total_fees"]
++            basis = "RAW_RECOMPUTED"
++        else:
++            preflight = row.get("public_preflight_economics")
++            preflight_fees = finite_number(preflight.get("estimated_total_fees")) if isinstance(preflight, dict) else None
++            basis = "LEGACY_UNVERIFIED"
++        preflight_fee_evidence_counts[basis if preflight_fees is not None else "UNKNOWN"] += 1
+         if preflight_fees is not None:
+             estimated_fee_usd.append(preflight_fees)
+         if str(row.get("fill_status") or "").upper() in {"FILLED", "PARTIALLY_FILLED"} or _qty(row) > 0:
+@@ -3546,10 +3556,12 @@
+             "cost_sign": "positive_is_adverse",
+             "limit_improvement_sign": "positive_is_favorable",
+             "fees": "actual_fees_usd_requires_explicit_paid_total; preflight_estimates_are_separate",
++            "preflight_fee_basis": "raw_receipts_recomputed_when_available; legacy_normalized_values_unverified",
+             "quantity": "qty_total_executed_equity_shares_not_qty_remaining",
+             "net_cost": "gross_arrival_mid_cost_plus_actual_fees_no_additional_spread",
+             "aggregation": "equal_record_weight_bps; USD_totals_cover_only_available_records",
+         },
++        "preflight_fee_evidence_counts": dict(preflight_fee_evidence_counts),
+         "preflight_estimated_fees_usd": {"n": len(estimated_fee_usd), "total": round(sum(estimated_fee_usd), 4) if estimated_fee_usd else None, "avg": round(sum(estimated_fee_usd) / len(estimated_fee_usd), 4) if estimated_fee_usd else None},
+         "by_strategy": dict(by_strategy),
+     }
+--- /dev/null
++++ b/backend/tests/test_public_preflight_receipts.py
+@@ -0,0 +1,103 @@
++"""Offline Public preflight receipt boundary and fee attribution."""
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import httpx
++import pytest
++from services import public_api as api, public_execution as e
++from test_public_api import _cfg
++from test_rebound_lifecycle_dry import Broker, setup
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad",[
++    {"outcome":"SUCCESS","status":"FAILED"},
++    {"outcome":False,"orderValue":"6"},
++    {"ok":False,"orderValue":"6"},
++    {"error":"order rejected","orderValue":"6"},
++    {"instrument":{"symbol":"OTHER","type":"EQUITY"},"orderValue":"6"},
++    {"instrument":{"symbol":"SIMSR","type":"OPTION"},"orderValue":"6"},
++    {"estimatedCost":True,"buyingPowerRequirement":"6"},
++    {"orderValue":"NaN"},
++    {"estimatedCost":"6","estimated_cost":"60","buyingPowerRequirement":"6"},
++])
++async def test_pm_actual_mock_placement_rejects_invalid_preflight(monkeypatch,bad):
++    original=Broker.handle
++    def handle(self,request):
++        if request.url.path.endswith("/preflight/single-leg"):
++            # Whole-share entry: retain ordinary cap fields unless overridden.
++            return httpx.Response(200,json={"estimatedCost":"5.50","buyingPowerRequirement":"5.50","orderValue":"5.50",**bad})
++        return original(self,request)
++    monkeypatch.setattr(Broker,"handle",handle)
++    broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
++    try:
++        result=await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle")
++        assert not result["executed"] and not broker.orders
++    finally: await http.aclose()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("side,qty,amount,receipt,valid",[
++    ("BUY",None,5,{"orderValue":"5","estimatedCost":"5.02"},True),
++    ("SELL",.25,None,{"orderValue":"5","estimatedCost":"-4.99","buyingPowerRequirement":"0"},True),
++    ("SELL",.25,None,{"outcome":"SUCCESS","status":"REJECTED"},False),
++    ("BUY",None,5,{"orderValue":True},False),
++    ("BUY",None,5,{"estimatedQuantity":"inf"},False),
++    ("BUY",None,5,{"orderValue":"1e999"},False),
++    ("BUY",None,5,{"ok":True},False),
++    ("BUY",None,5,{"outcome":"","estimatedCost":"5"},False),
++    ("BUY",None,5,{"instrument":{"symbol":"ABC","type":"EQUITY"},"orderValue":"5"},True),
++])
++async def test_fractional_and_sell_receipt_preserves_valid_orders(monkeypatch,side,qty,amount,receipt,valid):
++    client=api.PublicAPIClient(_cfg(research_only=False,live_equity_enabled=True),use_sdk=False)
++    monkeypatch.setattr(client,"preflight_single_leg",AsyncMock(return_value=receipt))
++    place=AsyncMock(return_value={"orderId":"mock"})
++    monkeypatch.setattr(client,"place_order",place)
++    call=client.submit_equity_order(symbol="ABC",side=side,amount=amount,quantity=qty,limit_price=20)
++    if valid:
++        await call
++        place.assert_awaited_once()
++    else:
++        with pytest.raises(api.PublicAPIError) as info:await call
++        assert info.value.order_phase=="preflight"
++        place.assert_not_awaited()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cap",["NaN","Infinity",True,0,"1e999"])
++async def test_invalid_budget_is_definite_preflight_failure(monkeypatch,cap):
++    client=api.PublicAPIClient(_cfg(research_only=False,live_equity_enabled=True),use_sdk=False)
++    monkeypatch.setattr(client,"preflight_single_leg",AsyncMock(return_value={"estimatedCost":"5","buyingPowerRequirement":"5"}))
++    place=AsyncMock(return_value={"orderId":"mock"});monkeypatch.setattr(client,"place_order",place)
++    with pytest.raises(api.PublicAPIError) as info:
++        await client.submit_equity_order(symbol="ABC",side="BUY",quantity=1,limit_price=5,preflight_spend_cap=cap)
++    assert info.value.order_phase=="preflight"
++    place.assert_not_awaited()
++
++@pytest.mark.parametrize("receipt",[
++    {"estimatedFees":True},
++    {"estimatedFees":"inf"},
++    {"estimatedFees":"0.02","estimated_fees":"5"},
++    {"estimatedCommission":0},
++    {"estimatedCommission":".02","estimatedExecutionFee":".03","regulatoryFees":{"sec":"bad","taf":".01"}},
++    {"estimatedCommission":".02","estimatedExecutionFee":".03","regulatoryFees":{"sec":".01"},"regulatory_fees":{"sec":".02"}},
++    {"estimatedFees":".02","status":"FAILED"},
++])
++def test_missing_invalid_or_conflicting_fee_total_stays_unknown(receipt):
++    assert e._preflight_economics(receipt)["estimated_total_fees"] is None
++
++def test_complete_or_explicit_zero_fee_total_valid():
++    assert e._preflight_economics({"estimatedFees":0})["estimated_total_fees"]==0
++    assert e._preflight_economics({"estimatedCommission":".02","estimatedExecutionFee":".03","regulatoryFees":{"sec":".01"}})["estimated_total_fees"]==.06
++
++@pytest.mark.asyncio
++async def test_analytics_revalidates_retained_raw_cost_evidence(monkeypatch):
++    rows=[
++        {"public_preflight":{"orderValue":"5","estimatedCommission":0},"public_preflight_economics":{"estimated_total_fees":0}},
++        {"public_preflight":{"orderValue":"5","estimatedFees":".02"},"public_preflight_economics":{"estimated_total_fees":999}},
++        {"public_preflight_economics":{"estimated_total_fees":.03}},
++        {"public_preflight":{"orderValue":"5","estimatedFees":".10","outcome":"FAILED"},"public_preflight_economics":{"estimated_total_fees":.10}},
++    ]
++    class Cursor:
++        def sort(self,*a):return self
++        async def to_list(self,*a):return rows
++    monkeypatch.setattr(e,"get_db",lambda:SimpleNamespace(tf_trades=SimpleNamespace(find=lambda *a:Cursor())))
++    result=await e.analytics()
++    assert result["preflight_estimated_fees_usd"]=={"n":2,"total":.05,"avg":.025}
++    assert result["preflight_fee_evidence_counts"]=={"RAW_RECOMPUTED":1,"LEGACY_UNVERIFIED":1,"UNKNOWN":2}
