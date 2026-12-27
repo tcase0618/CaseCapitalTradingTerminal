@@ -1,0 +1,733 @@
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -24,9 +24,12 @@
+ 
+ LL_RUBRIC_VERSION = "lottery-league-v2.0-moonshot-desk"
+ 
++from . import signal_labels
++
+ # These are evidence families, not source names.  Multiple Finviz screens can
+ # report the same observation, so source/provenance labels must never count as
+ # independent confirmation.
++
+ LOTTERY_SIGNAL_GROUPS = {
+     "MOMENTUM": {"gap_surge", "GAP/SURGE"},
+     "VOLUME": {"rvol", "RVOL"},
+@@ -41,8 +44,8 @@
+ def lottery_signal_groups(row: dict[str, Any]) -> list[str]:
+     """Return independent Lottery evidence groups present on a candidate."""
+     components = row.get("components") or {}
+-    triggers = {str(value).upper() for value in (row.get("triggers") or [])}
+-    signals = {str(value).upper() for value in (row.get("signals") or [])}
++    triggers = {value.upper() for value in signal_labels.labels(row.get("triggers"))}
++    signals = {value.upper() for value in signal_labels.labels(row.get("signals"))}
+     groups: list[str] = []
+     for group, evidence in LOTTERY_SIGNAL_GROUPS.items():
+         if group == 'CATALYST' and row.get('catalyst_is_attention_proxy'):
+@@ -54,11 +57,26 @@
+     return groups
+ 
+ 
++def reported_signal_groups(row: dict[str, Any]) -> tuple[list[str], dict]:
++    """Use only distinct known group labels or reconstruct from supported raw evidence."""
++    labels, audit = signal_labels.read(row.get("signal_groups"))
++    groups = list(dict.fromkeys(label for label in labels if label in LOTTERY_SIGNAL_GROUPS))
++    unknown = len(set(labels) - LOTTERY_SIGNAL_GROUPS.keys())
++    if audit["status"] != "VALID_SHAPE" or unknown or not groups:
++        groups = lottery_signal_groups(row)
++        basis = "RECOMPUTED_FROM_RAW_EVIDENCE"
++    else:
++        basis = "REPORTED_GROUPS"
++    return groups, {**audit, "status": "MALFORMED" if unknown else audit["status"],
++                    "field": "signal_groups", "unknown_group_count": unknown, "basis": basis,
++                    "selected_group_count": len(groups)}
++
++
+ def lottery_strategy_fits(row: dict[str, Any], groups: list[str] | None = None) -> list[str]:
+     """Map confluence into explicit, non-exclusive Lottery strategy lanes."""
+-    groups = groups or lottery_signal_groups(row)
++    groups = list(dict.fromkeys(g for g in signal_labels.labels(groups) if g in LOTTERY_SIGNAL_GROUPS)) if groups is not None else lottery_signal_groups(row)
+     components = row.get("components") or {}
+-    triggers = {str(value).upper() for value in (row.get("triggers") or [])}
++    triggers = {value.upper() for value in signal_labels.labels(row.get("triggers"))}
+     fits: list[str] = []
+     has_momentum = "MOMENTUM" in groups
+     has_volume = "VOLUME" in groups
+@@ -285,7 +303,7 @@
+ 
+ 
+ def _catalyst_score(row: dict[str, Any]) -> tuple[float, list[str]]:
+-    signals = {str(s).upper() for s in (row.get("signals") or [])}
++    signals = {v.upper() for v in signal_labels.labels(row.get("signals"))}
+     chips: list[str] = []
+     score = 0.0
+     if row.get("pharma") or "PHARMA_PDUFA" in signals or "PDUFA" in signals:
+@@ -347,7 +365,7 @@
+     rotation = rotation if math.isfinite(rotation) else 0.0
+     rotation_score = _component_score(rotation, [(1.5, 15), (0.8, 11), (0.4, 6), (0.2, 3)])
+     catalyst_score, catalyst_chips = _catalyst_score(row)
+-    source_signals = {str(s).upper() for s in (row.get("signals") or [])}
++    source_signals = {v.upper() for v in signal_labels.labels(row.get("signals"))}
+     source_set = {str(s).upper() for s in (row.get("sources") or [])}
+     source_set.add(str(row.get("source") or "").upper())
+     short_pct = positive(row.get("short_float_pct"))
+@@ -641,7 +659,7 @@
+             "price": row.get("price"),
+             "relative_volume": row.get("relative_volume"),
+             "source": "finviz_high_short_lottery_screen",
+-            "signals": list(dict.fromkeys([*(row.get("signals") or []), "HIGH_SHORT_INTEREST"])),
++            "signals": list(dict.fromkeys([*signal_labels.labels(row.get("signals")), "HIGH_SHORT_INTEREST"])),
+         })
+     return out
+ 
+@@ -693,7 +711,7 @@
+             **row,
+             "ticker": ticker,
+             "source": "pharma_catalyst_lottery_screen",
+-            "signals": list(dict.fromkeys([*(row.get("signals") or []), "PHARMA_PDUFA"])),
++            "signals": list(dict.fromkeys([*signal_labels.labels(row.get("signals")), "PHARMA_PDUFA"])),
+             "relative_volume": row.get("relative_volume"),
+             "change_pct": row.get("change_pct"),
+         })
+@@ -765,7 +783,7 @@
+         if not ticker:
+             continue
+         existing = by_ticker.get(ticker) or {}
+-        merged_signals = list(dict.fromkeys([*(existing.get("signals") or []), *(row.get("signals") or [])]))
++        merged_signals = list(dict.fromkeys([*signal_labels.labels(existing.get("signals")), *signal_labels.labels(row.get("signals"))]))
+         merged_sources = list(dict.fromkeys([*(existing.get("sources") or []), row.get("source"), *(row.get("sources") or [])]))
+         by_ticker[ticker] = {**merge_observations(existing, row), "ticker": ticker, "signals": merged_signals, "sources": [s for s in merged_sources if s]}
+ 
+--- a/backend/services/lottery_risk_evidence.py
++++ b/backend/services/lottery_risk_evidence.py
+@@ -1,6 +1,7 @@
+ """Lot-level risk data provenance and an offline-only Supernova review.
+ 
+-No new network calls, no runtime score changes, no order authority.
++No new network calls or runtime score changes. Source halt admission preserves
++the existing explicit risk veto; the Supernova review remains offline-only.
+ """
+ from datetime import datetime, timedelta
+ from math import isfinite
+@@ -22,6 +23,46 @@
+         return dt if dt.tzinfo else None
+     except (ValueError,TypeError):
+         return None
++
++
++def source_halt_assessment(row):
++    """Interpret the saved Lottery observation, not the current market status.
++
++    A known halt or exact legacy halt penalty cannot be waived by the low-score
++    confluence exception. Missing feed evidence is not a clearance; a separate
++    execution-time halt check remains necessary for every live order.
++    """
++    reported = row.get("halt_status")
++    penalties = row.get("penalties")
++    penalty = isinstance(penalties, (list, tuple)) and any(
++        isinstance(p, dict) and isinstance(p.get("key"), str)
++        and p["key"].strip().lower() == "halt" for p in penalties
++    )
++    blocked = reported == "HALTED" or penalty
++    checked_at = row.get("halt_checked_at") if stamp(row.get("halt_checked_at")) else None
++    verified = row.get("halt_evidence_status") == "VERIFIED_FEED_RESPONSE" and checked_at is not None
++    return {
++        "status": "HALTED_REPORTED" if blocked else "CLEAR_REPORTED" if reported == "CLEAR" and verified else "UNKNOWN",
++        "reported_status": reported if isinstance(reported, str) else None,
++        "checked_at": checked_at,
++        "evidence_status": row.get("halt_evidence_status") if isinstance(row.get("halt_evidence_status"), str) else None,
++        "halt_penalty_present": bool(penalty),
++        "contradictory_receipt": bool(reported == "CLEAR" and penalty),
++        "blocked": bool(blocked),
++        "reason": "lottery_source_reported_halt" if blocked else None,
++    }
++
++
++def routed_halt_blocked(row):
++    """Recheck old cached Lottery rows before they can lend PM evidence."""
++    scanner = row.get("strategy_scanner") or {}
++    if str(scanner.get("family") or row.get("scanner_family") or "").upper() != "LOTTERY":
++        return False
++    saved = row.get("source_halt_assessment")
++    raw = row.get("raw_source")
++    return (source_halt_assessment(row)["blocked"]
++            or (isinstance(saved, dict) and saved.get("blocked") is True)
++            or (isinstance(raw, dict) and source_halt_assessment(raw)["blocked"]))
+ 
+ 
+ def share_metric(row):
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -12,7 +12,7 @@
+ from typing import Any
+ 
+ from .db import get_db
+-from . import strategy_lifecycle, equity_sizing
++from . import strategy_lifecycle, equity_sizing, signal_labels, lottery_risk_evidence
+ 
+ logger = logging.getLogger(__name__)
+ DEFAULT_EQUITY = 1000.0
+@@ -125,10 +125,7 @@
+ 
+ 
+ def _signals(row: dict[str, Any]) -> list[str]:
+-    sigs = row.get("evidence_signals") if row.get("evidence_signals") is not None else row.get("signals") or []
+-    if isinstance(sigs, dict):
+-        return sorted(str(k) for k, v in sigs.items() if v)
+-    return sorted(str(s) for s in sigs)
++    return sorted(signal_labels.selected(row)[0])
+ 
+ 
+ def _is_lottery_row(row: dict[str, Any]) -> bool:
+@@ -586,17 +583,25 @@
+             # Preserve the discovery contract through PM routing. Execution
+             # and learning must distinguish independent evidence from a source
+             # label or a generic score.
+-            "signal_groups": list(row.get("signal_groups") or []),
++            "signal_groups": signal_labels.labels(row.get("signal_groups")),
+             "independent_signal_count": row.get("independent_signal_count"),
+             "strategy_fits": list(row.get("strategy_fits") or []),
+             "provenance": row.get("provenance") or {},
+-            "triggers": list(row.get("triggers") or []),
++            "triggers": signal_labels.labels(row.get("triggers")),
+             "target_source": row.get("target_source"),
+             "target_is_proxy": bool(row.get("target_is_proxy")),
+             "day2_setup": row.get("day2_setup") or {},
+             "discovery_evidence": row.get("discovery_evidence") or {},
+             "red_green_setup": row.get("red_green_setup") or {},
+             "signals": signals,
++            "signal_label_evidence": {
++                "version": "validated_label_shape_v1",
++                "inputs": [signal_labels.selected(source)[1] for source in row.get("_entry_strategy_rows") or [row]],
++                "upstream": [source.get("signal_label_source") for source in row.get("_entry_strategy_rows") or [row]
++                             if isinstance(source.get("signal_label_source"), dict)],
++                "confirmed_label_count": len(set(signals)),
++                "independence_verified": False,
++            },
+             "ratchet_plan": ratchet,
+             "lifecycle_plan": lifecycle_plan,
+             "strategy_case": strategy_case,
+@@ -976,6 +981,10 @@
+             "_entry_strategy_rows": [_entry_source_row(row)],
+         }
+     for row in strategy_rows or []:
++        # Older attached scanner payloads can predate the halt admission fix.
++        # Exclude the contradicted Lottery thesis, not the whole symbol/book.
++        if lottery_risk_evidence.routed_halt_blocked(row):
++            continue
+         ticker = str(row.get("ticker") or "").strip().upper()
+         if not ticker:
+             continue
+@@ -1002,7 +1011,7 @@
+         base["signals"] = combined_evidence
+         base["evidence_signals"] = combined_evidence
+         for key in ('signal_groups', 'strategy_fits'):
+-            base[key] = list(dict.fromkeys([*(base.get(key) or []), *(row.get(key) or [])]))
++            base[key] = list(dict.fromkeys([*signal_labels.labels(base.get(key)), *signal_labels.labels(row.get(key))]))
+         if base.get('signal_groups'):
+             base['independent_signal_count'] = len(base['signal_groups'])
+         if not base.get('provenance') and row.get('provenance'):
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -337,7 +337,8 @@
+         return True, None
+     if os.getenv("LOTTERY_DAY2_LIVE_AUTOMATION_ENABLED", "false").strip().lower() not in {"1", "true", "yes", "on"}:
+         return False, "lottery_day2_shadow_until_edge_proven"
+-    groups = {str(value).upper() for value in row.get("signal_groups") or []}
++    from . import signal_labels
++    groups = {value.upper() for value in signal_labels.labels(row.get("signal_groups"))}
+     required = {"MOMENTUM", "VOLUME"}
+     confirmations = {"ROTATION", "CATALYST", "SHORT", "ATTENTION", "STRUCTURE"}
+     if not required.issubset(groups) or not groups.intersection(confirmations):
+--- /dev/null
++++ b/backend/services/signal_labels.py
+@@ -0,0 +1,46 @@
++"""Validate label containers before they become score/gate inputs.
++
++Current source contracts are lists of nonempty strings (tuples accepted for
++internal callers) or maps of string labels to boolean flags. Numeric or
++truthy strings are not confirmation. A scalar string is not a list of labels.
++Keep valid entries and original case; semantic overlap remains separate.
++"""
++from typing import Any
++
++
++def read(value: Any) -> tuple[list[str], dict]:
++    labels = []
++    invalid = 0
++    if value is None:
++        status, count = "UNKNOWN", None
++    elif isinstance(value, dict):
++        count = len(value)
++        for label, flag in value.items():
++            if not isinstance(label, str) or not label.strip() or type(flag) is not bool:
++                invalid += 1
++            elif flag:
++                labels.append(label.strip())
++        labels.sort()
++        status = "MALFORMED" if invalid else "VALID_SHAPE"
++    elif isinstance(value, (list, tuple)):
++        count = len(value)
++        for label in value:
++            if not isinstance(label, str) or not label.strip():
++                invalid += 1
++            else:
++                labels.append(label.strip())
++        status = "MALFORMED" if invalid else "VALID_SHAPE"
++    else:
++        count, invalid, status = None, 1, "MALFORMED"
++    return labels, {"status": status, "raw_count": count, "invalid_count": invalid,
++                    "valid_label_count": len(set(labels)), "independence_verified": False}
++
++
++def labels(value: Any) -> list[str]:
++    return read(value)[0]
++
++
++def selected(row: dict) -> tuple[list[str], dict]:
++    field = "evidence_signals" if row.get("evidence_signals") is not None else "signals"
++    values, audit = read(row.get(field))
++    return values, {**audit, "field": field}
+--- a/backend/services/strategy_ideology.py
++++ b/backend/services/strategy_ideology.py
+@@ -173,10 +173,9 @@
+ ) -> dict[str, Any]:
+     ideology = get(strategy_id)
+     native = max(0.0, min(100.0, float(native_score or 0)))
+-    signals = row.get("signals") or []
+-    if isinstance(signals, dict):
+-        signals = [k for k, v in signals.items() if v]
+-    triggers = row.get("triggers") or []
++    from . import signal_labels
++    signals, signal_audit = signal_labels.read(row.get("signals"))
++    triggers, trigger_audit = signal_labels.read(row.get("triggers"))
+     components = row.get("components") or {}
+     evidence_count = len(set(str(x) for x in [*signals, *triggers] if x))
+     volume_component = max(float(components.get("rvol") or 0), float(components.get("rotation") or 0))
+@@ -209,6 +208,7 @@
+         "data_quality": round(max(0.0, min(100.0, 100.0 - data_penalty)), 1),
+         "volume_intensity_score": round(min(100.0, volume_component * 5.0), 1),
+         "evidence_count": evidence_count,
++        "label_shape_evidence": {"signals":signal_audit,"triggers":trigger_audit,"independence_verified":False},
+         "mission": ideology["mission"],
+         "ideal_setup": ideology["ideal_setup"],
+         "risk_shape": ideology["risk_shape"],
+@@ -275,7 +275,8 @@
+         "60-69" if native_score >= 60 else
+         "<60"
+     )
+-    triggers = {str(x).upper() for x in (row.get("triggers") or row.get("signals") or [])}
++    from . import signal_labels
++    triggers = {x.upper() for x in (signal_labels.labels(row.get("triggers")) if row.get("triggers") else signal_labels.labels(row.get("signals")))}
+     catalyst_class = "PHARMA_FDA" if {"PHARMA/FDA", "PDUFA", "FDA_CALENDAR"} & triggers else "ATTENTION" if {"ATTENTION", "X_FACTOR"} & triggers else "UNCLASSIFIED"
+ 
+     for item in learned_config.get("preferred_segments") or []:
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -13,7 +13,7 @@
+ 
+ from .db import get_db, stamped
+ from .finviz_discovery import merge_observations
+-from . import strategy_ideology
++from . import strategy_ideology, signal_labels, lottery_risk_evidence
+ 
+ SCREENER_VERSION = "strategy-screeners-v1.1-options-badges"
+ OPTIONS_FINVIZ_STRATEGY_SCREENS = {
+@@ -75,12 +75,7 @@
+ 
+ 
+ def _signals(row: dict[str, Any]) -> list[str]:
+-    sigs = row.get("signals") or []
+-    if isinstance(sigs, dict):
+-        return sorted(str(k) for k, v in sigs.items() if v)
+-    if isinstance(sigs, list):
+-        return [str(s) for s in sigs if s]
+-    return []
++    return signal_labels.labels(row.get("signals"))
+ 
+ 
+ def _text_blob(row: dict[str, Any]) -> str:
+@@ -93,7 +88,7 @@
+         row.get("title"),
+         row.get("summary"),
+         " ".join(_signals(row)),
+-        " ".join(str(x) for x in (row.get("triggers") or [])),
++        " ".join(signal_labels.labels(row.get("triggers"))),
+     ]
+     return " ".join(str(p or "") for p in parts).upper()
+ 
+@@ -140,6 +135,10 @@
+     notes: list[str] | None = None,
+     learned_config: dict[str, Any] | None = None,
+ ) -> dict[str, Any]:
++    halt_assessment = lottery_risk_evidence.source_halt_assessment(row) if family == "LOTTERY" else None
++    if halt_assessment and halt_assessment["blocked"]:
++        pm_routable, read_only = False, True
++        notes = [*(notes or []), "Source reported an active halt; research-only until a new scan supplies updated evidence."]
+     ticker = _ticker(row.get("ticker") or row.get("underlying") or row.get("symbol"))
+     px = _num(price if price is not None else row.get("price") or row.get("last") or row.get("current_price"), 0)
+     score = max(0.0, min(100.0, float(score or 0)))
+@@ -147,9 +146,12 @@
+     stop = _num(row.get("stop_loss") or (row.get("risk") or {}).get("stop_loss"), 0)
+     if px > 0 and stop <= 0:
+         stop = 0.0
+-    raw_signals = _signals({"signals": row.get("evidence_signals")}) if row.get("evidence_signals") else _signals(row)
++    raw_signals, label_source = signal_labels.selected(row)
+     if family == "LOTTERY" and row.get("signal_groups"):
+-        raw_signals = [str(value) for value in row.get("signal_groups") if value]
++        from .lottery import reported_signal_groups
++        raw_signals, label_source = reported_signal_groups(row)
++    if isinstance(row.get("signal_group_source"),dict):
++        label_source = {**label_source, "upstream_groups":row["signal_group_source"]}
+     signals = list(dict.fromkeys(raw_signals[:12]))
+     strategy_case = strategy_ideology.case_score(
+         strategy_id=screener_id,
+@@ -165,7 +167,7 @@
+             row=row,
+             learned_config=learned_config,
+         )
+-    return {
++    result = {
+         "ticker": ticker,
+         "company": row.get("company") or row.get("name") or ticker,
+         "sector": row.get("sector") or row.get("industry") or "Unknown",
+@@ -180,6 +182,7 @@
+         "learning_score": row.get("learning_score") or 0,
+         "signals": signals,
+         "evidence_signals": signals,
++        "signal_label_source": label_source,
+         "provenance": {
+             "family": family,
+             "screener_id": screener_id,
+@@ -221,6 +224,10 @@
+         "read_only": bool(read_only),
+         "raw_source": row,
+     }
++    if halt_assessment is not None:
++        result["source_halt_assessment"] = halt_assessment
++        result["strategy_scanner"]["source_halt_assessment"] = halt_assessment
++    return result
+ 
+ 
+ def _strategy_badges(strategy_case: dict[str, Any], row: dict[str, Any]) -> list[dict[str, Any]]:
+@@ -247,14 +254,14 @@
+ 
+ def _lottery_family_rows(rows: list[dict[str, Any]], learned_config: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+     out: list[dict[str, Any]] = []
+-    from .lottery import lottery_signal_groups, lottery_strategy_fits
++    from .lottery import reported_signal_groups, lottery_strategy_fits
+     for row in rows:
+         ticker = _ticker(row.get("ticker"))
+         if not ticker:
+             continue
+         score = _num(row.get("score"), 0)
+         comps = row.get("components") or {}
+-        triggers = {str(x).upper() for x in (row.get("triggers") or [])}
++        triggers = {x.upper() for x in signal_labels.labels(row.get("triggers"))}
+         dilution = row.get("dilution") or {}
+         evidence_score = max(
+             _num(comps.get("gap_surge"), 0),
+@@ -263,13 +270,19 @@
+             _num(comps.get("catalyst"), 0),
+             _num(comps.get("short_interest"), 0),
+         )
+-        signal_groups = row.get("signal_groups") or lottery_signal_groups(row)
++        signal_groups, group_source = reported_signal_groups(row)
+         signal_count = len(signal_groups)
+         # Recompute rather than trusting persisted pre-fix Day-2 labels.
+         strategy_fits = lottery_strategy_fits(row, signal_groups)
+         has_confluence = signal_count >= 2
+         eligible = has_confluence and (bool(row.get("eligible")) or (score >= 35 and evidence_score > 0))
+         if not eligible:
++            if lottery_risk_evidence.source_halt_assessment(row)["blocked"]:
++                out.append(_base_row(
++                    row=row, screener_id="lottery_halt_read", family="LOTTERY",
++                    lane="HALT_READ", score=score, pm_routable=False, read_only=True,
++                    learned_config=learned_config,
++                ))
+             if dilution.get("active") or any(str((p or {}).get("key") or "").lower() == "dilution" for p in (row.get("penalties") or [])):
+                 out.append(_base_row(
+                     row=row,
+@@ -288,7 +301,8 @@
+             lanes = ["SIGNAL_CONFLUENCE"]
+         for lane in lanes:
+             screener_id = f"lottery_{lane.lower()}"
+-            built = _base_row(row=row, screener_id=screener_id, family="LOTTERY", lane=lane, score=score, learned_config=learned_config)
++            built = _base_row(row={**row,"signal_groups":signal_groups,"signal_group_source":group_source}, screener_id=screener_id, family="LOTTERY", lane=lane, score=score, learned_config=learned_config)
++            built["raw_source"] = row
+             built["signal_groups"] = signal_groups
+             built["independent_signal_count"] = signal_count
+             built["signal_band"] = f"{signal_count} SIGNALS" if signal_count < 5 else "5+ SIGNALS"
+@@ -332,7 +346,7 @@
+         if not t:
+             return
+         existing = by_ticker.get(t) or {"ticker": t, "signals": [], "evidence_signals": [], "sources": [], "option_lanes": [], "option_screeners": []}
+-        merged_signals = list(dict.fromkeys([*(existing.get("evidence_signals") or []), *(signals or [])]))
++        merged_signals = list(dict.fromkeys([*signal_labels.labels(existing.get("evidence_signals")), *signal_labels.labels(signals)]))
+         by_ticker[t] = {
+             **merge_observations(existing, row or {}),
+             "ticker": t,
+@@ -776,7 +790,7 @@
+                 calc = await stop_engine.compute_stop(
+                     ticker=str(row.get("ticker") or ""),
+                     entry_price=float(row["price"]),
+-                    signal_combo=list(row.get("evidence_signals") or row.get("signals") or []),
++                    signal_combo=signal_labels.selected(row)[0],
+                     score=_num(scanner.get("native_score"), 0),
+                     hold_window_days=30,
+                     sector=row.get("sector"),
+--- /dev/null
++++ b/backend/tests/test_lottery_halt_qualification.py
+@@ -0,0 +1,151 @@
++"""Offline source-to-PM regression fixtures; no actual broker calls."""
++import asyncio
++from copy import deepcopy
++
++import pytest
++from services import lottery, strategy_screeners as ss, portfolio_manager as pm
++
++STAMP = "2026-12-21T15:00:00+00:00"
++
++
++def source(ticker="SYNTH", **overrides):
++    return {"ticker": ticker, "price": 5, "change_pct": 40, "relative_volume": 15,
++            "volume": 10_000_000, "float_shares": 5_000_000,
++            "day_high": 5.1, "day_low": 3, "short_float_pct": 35,
++            "signals": ["CONTRACT_SURGE", "ATTENTION"], "source": "FINVIZ_LOTTERY_RELVOL",
++            "stop_loss": 4.5, "target_blended": 8, "risk": {"score": 15},
++            "quote_age_seconds": 2, "price_timestamp": STAMP, "price_source": "synthetic",
++            "learning_score": 10, **overrides}
++
++
++def scored(ticker="SYNTH", halted=True, **kw):
++    h = lottery.HaltSnapshot({ticker} if halted else set(), STAMP) if halted is not None else None
++    return lottery.annotate_lottery_candidate(lottery._score_candidate(source(ticker, **kw), h))
++
++
++def test_halted_source_with_high_native_score_retained_but_not_routable():
++    raw = scored()
++    assert raw["halt_status"] == "HALTED" and raw["eligible"] is False
++    assert raw["score"] >= 60 and raw["independent_signal_count"] >= 2
++    before = deepcopy(raw)
++    rows = ss._lottery_family_rows([raw])
++    assert rows and raw == before
++    for r in rows:
++        assert not r["pm_routable"] and r["read_only"]
++        assert not r["strategy_scanner"]["pm_routable"] and r["strategy_scanner"]["read_only"]
++        assert r["raw_source"] == raw
++        assert r["source_halt_assessment"]["status"] == "HALTED_REPORTED"
++        assert r["source_halt_assessment"]["checked_at"] == STAMP
++    assert ss._summary(rows)["by_pm_family"].get("LOTTERY", 0) == 0
++
++
++@pytest.mark.parametrize("status,penalties", [
++    ("HALTED", []),
++    (None, [{"key":"halt","points":15}]),
++    ("CLEAR", [{"key":"halt","points":15}]),
++    ("UNKNOWN", [{"key":"halt","points":15}]),
++])
++def test_legacy_or_conflicting_halt_receipt_cannot_be_promoted(status, penalties):
++    raw = {**scored(halted=False), "halt_status":status, "penalties":penalties, "eligible": True}
++    rows = ss._lottery_family_rows([raw])
++    assert rows and all(not r["pm_routable"] and r["read_only"] for r in rows)
++
++
++def test_valid_lower_tier_and_fresh_resume_remain_routable():
++    blocked = scored()
++    fresh = scored(halted=False)
++    assert fresh["eligible"] and fresh["halt_status"] == "CLEAR"
++    assert ss._lottery_family_rows([blocked])
++    assert all(r["pm_routable"] for r in ss._lottery_family_rows([fresh]))
++    low = {**fresh,"score":42,"eligible":False}
++    assert any(r["pm_routable"] for r in ss._lottery_family_rows([low]))
++
++
++def test_unknown_status_is_not_a_clearance_or_new_blanket_veto():
++    raw = scored(halted=None)
++    rows = ss._lottery_family_rows([raw])
++    assert rows and any(r["pm_routable"] for r in rows)
++    for r in rows:
++        assert r["source_halt_assessment"]["status"] == "UNKNOWN"
++        assert r["source_halt_assessment"]["checked_at"] is None
++
++
++def test_halted_low_score_remains_visible():
++    raw = {**scored(), "score": 10, "eligible": False, "components": {},
++           "signals": [], "triggers": [], "signal_groups": []}
++    rows = ss._lottery_family_rows([raw])
++    assert rows and all(r["read_only"] and not r["pm_routable"] for r in rows)
++
++
++def test_cached_old_lottery_row_cannot_lend_score_to_core_or_resurface():
++    raw = scored()
++    old = ss._base_row(row=raw,screener_id="lottery_supernova",family="LOTTERY",lane="SUPERNOVA",score=90)
++    old.update(pm_routable=True,read_only=False)
++    old["strategy_scanner"].update(pm_routable=True,read_only=False)
++    assert pm._merge_strategy_rows([], [old]) == []
++    core={"ticker":"SYNTH","price":5,"signals":["CORE_ONLY"],"trade_score":10}
++    good=ss._lottery_family_rows([scored("OTHER",halted=False)])[0]
++    merged=pm._merge_strategy_rows([core],[old,good])
++    assert {r["ticker"] for r in merged}=={"SYNTH","OTHER"}
++    same=next(r for r in merged if r["ticker"]=="SYNTH")
++    assert same["signals"]==["CORE_ONLY"] and same["trade_score"]==10
++    assert same["scanner_sources"]==["core_scan"]
++
++
++def test_same_cycle_pm_rows_skip_halt_without_reducing_clear_discovery(monkeypatch):
++    from services import stop_engine
++    async def empty(*args, **kw): return []
++    async def none(*args, **kw): return None
++    stop_calls=[]
++    async def stop(**kw):
++        stop_calls.append(kw["ticker"])
++        return {"stop_price":4.5,"stop_pct":10,"breakdown":{}}
++    monkeypatch.setattr(ss,"get_db",lambda: object())
++    for name in ("_independent_options_rows","_pharma_rows","_earnings_rows","_sec_rows"):
++        monkeypatch.setattr(ss,name,empty)
++    monkeypatch.setattr(ss,"_lottery_learned_config",none)
++    monkeypatch.setattr(stop_engine,"compute_stop",stop)
++    p=asyncio.run(ss.pm_rows(scan={"results":[]},persist=False,
++                            lottery_result={"candidates":[scored(),scored("OTHER",halted=False)]}))
++    assert {r["ticker"] for r in p["candidates"]}=={"SYNTH","OTHER"}
++    assert {r["ticker"] for r in p["rows"]}=={"OTHER"}
++    assert set(stop_calls)=={"OTHER"}
++
++
++def test_actual_high_score_pm_path_and_mock_dispatch_never_open_client(monkeypatch):
++    from services import public_execution
++    raw = scored()
++    assert raw["score"] == 100 and raw["eligible"] is False
++    candidates = ss._lottery_family_rows([raw])
++    pm_rows = pm.evaluate_rows(pm._merge_strategy_rows([], candidates), equity=1000, mode="BALANCED")
++    assert pm_rows == []
++    # Exercise the enabled dispatcher entry point with no purchase candidates.
++    # Any actual client construction would fail the local test.
++    def no_client(*args, **kwargs):
++        pytest.fail("No Public client should be constructed")
++    monkeypatch.setattr(public_execution,"enabled",lambda:True)
++    monkeypatch.setattr(public_execution.public_api,"PublicAPIClient",no_client)
++    result = asyncio.run(public_execution.execute_pm_equity(pm_rows))
++    assert result["reason"] == "no_pm_equity_approvals" and not result["executed"]
++    clear = ss._lottery_family_rows([scored(halted=False)])
++    control = pm.evaluate_rows(pm._merge_strategy_rows([], clear), equity=1000, mode="BALANCED")
++    assert control[0]["action"] == "ACCUMULATE" and control[0]["allocation_usd"] > 0
++
++
++def test_dilution_is_still_separate_penalty_and_read_only_lane(monkeypatch):
++    async def dilution(ticker):
++        return {"active":True,"penalty":25}
++    monkeypatch.setattr(lottery,"_dilution_flag",dilution)
++    clear = asyncio.run(lottery._enrich_candidate(source(),lottery.HaltSnapshot(set(),STAMP)))
++    halted = asyncio.run(lottery._enrich_candidate(source(),lottery.HaltSnapshot({"SYNTH"},STAMP)))
++    a,b = ss._lottery_family_rows([clear]),ss._lottery_family_rows([halted])
++    assert any(r["pm_routable"] for r in a)
++    assert any(r["source_scan"]=="lottery_dilution_read" and r["read_only"] for r in a)
++    assert b and all(not r["pm_routable"] and r["read_only"] for r in b)
++
++
++def test_unverified_clear_label_is_not_verified_feed_receipt():
++    raw={**scored(halted=False),"halt_evidence_status":"UNVERIFIED","halt_checked_at":None}
++    rows=ss._lottery_family_rows([raw])
++    assert all(r["source_halt_assessment"]["status"]=="UNKNOWN" for r in rows)
++    assert any(r["pm_routable"] for r in rows)
+--- /dev/null
++++ b/backend/tests/test_pm_label_integrity.py
+@@ -0,0 +1,98 @@
++"""Regression through the existing PM qualification path, no broker clients."""
++from copy import deepcopy
++import pytest
++from services import portfolio_manager as pm, strategy_screeners as ss, strategy_ideology as ideology, lottery
++
++
++def row(**kwargs):
++    return dict(ticker="SYNTH",price=10,stop_loss=9,target_blended=12,
++        scanner_family="CORE",risk={"score":20},trade_score=40,signal_score=10,
++        learning_score=10,squeeze={"score":50},price_timestamp="2026-12-21T15:00:00Z", **kwargs)
++
++def grade(r):
++    return pm.evaluate_rows([r],equity=1000,mode="BALANCED")[0]
++
++@pytest.mark.parametrize("source,expected",[
++    ("MOMENTUM",[]),
++    ({"VOLUME":"false","CATALYST":"0","STRUCTURE":-1},[]),
++    ([None,True,42,{},["MOMENTUM"]],[]),
++    ({"MOMENTUM":True,"VOLUME":"true","CATALYST":False,"STRUCTURE":1},["MOMENTUM"]),
++    (["MOMENTUM"," MOMENTUM ","",None],["MOMENTUM","MOMENTUM"]),
++    (42,[]),
++])
++def test_malformed_signals_do_not_authorize_pm_sizing(source,expected):
++    source_row=row(signals=source)
++    before=deepcopy(source_row)
++    result=grade(source_row)
++    assert result["signals"]==expected
++    assert result["action"] in {"WATCH","REJECT"} and result["allocation_usd"]==0
++    assert result["score_breakdown"]["signal_component"]==min(30,7.5*len(set(expected)))
++    assert result["signal_label_evidence"]["inputs"][0]["status"]=="MALFORMED"
++    assert source_row==before
++
++def test_explicit_evidence_empty_or_malformed_never_falls_back():
++    for evidence in ([], "MOMENTUM"):
++        r=grade(row(signals=["MOMENTUM","VOLUME","CATALYST"],evidence_signals=evidence))
++        assert r["signals"]==[] and r["allocation_usd"]==0
++
++def test_valid_labels_and_boolean_mapping_preserve_approval():
++    a=grade(row(signals=["MOMENTUM","VOLUME","CATALYST"]))
++    b=grade(row(signals={"MOMENTUM":True,"VOLUME":True,"CATALYST":True,"BAD":False}))
++    for x in (a,b):
++        assert x["action"]=="ACCUMULATE" and x["allocation_usd"]>0
++        assert x["signals"]==["CATALYST","MOMENTUM","VOLUME"]
++        assert x["score_breakdown"]["signal_component"]==22.5
++    assert a["pm_score"]==b["pm_score"] and a["allocation_usd"]==b["allocation_usd"]
++
++def test_malformed_source_cannot_be_cleaned_into_fake_merged_confirmations():
++    a=row(signals=["VOLUME"]);b=row(signals="MOMENTUM");b.update(source_scan="specialist")
++    merged=pm._merge_strategy_rows([a],[b])
++    result=grade(merged[0])
++    assert result["signals"]==["VOLUME"] and result["allocation_usd"]==0
++    assert any(x["status"]=="MALFORMED" for x in result["signal_label_evidence"]["inputs"])
++    assert len(result["scanner_sources"])==2
++
++def test_case_score_does_not_count_characters_or_false_flags_as_facts():
++    malformed=ideology.case_score(strategy_id="lottery_supernova",native_score=70,
++        row={"price":10,"signals":"MOMENTUM","triggers":{"VOLUME":"false","CATALYST":True}},
++        family="LOTTERY",lane="SUPERNOVA")
++    valid=ideology.case_score(strategy_id="lottery_supernova",native_score=70,
++        row={"price":10,"signals":[],"triggers":["CATALYST"]},family="LOTTERY",lane="SUPERNOVA")
++    assert malformed["evidence_count"]==valid["evidence_count"]==1
++    assert malformed["case_score"]==valid["case_score"] and malformed["confidence"]==valid["confidence"]
++
++def test_specialist_adapter_does_not_resurrect_failed_or_empty_evidence():
++    for evidence in ([], {"MOMENTUM":"false","VOLUME":1}, ["MOMENTUM",False,{}]):
++        r=ss._base_row(row=row(signals=["MOMENTUM","VOLUME","CATALYST"],evidence_signals=evidence),
++            screener_id="pharma_test",family="PHARMA",lane="TEST",score=90)
++        expected=["MOMENTUM"] if isinstance(evidence,list) and evidence else []
++        assert r["signals"]==expected
++        assert grade(r)["allocation_usd"]==0
++
++@pytest.mark.parametrize("group_payload",["MOMENTUM",["MOMENTUM","MOMENTUM"],{"MOMENTUM":"false","VOLUME":True},[False,42,"UNKNOWN"]])
++def test_lottery_confluence_cannot_be_fabricated_by_shape_or_repeat(group_payload):
++    r=row(signals=[],signal_groups=group_payload,score=90,eligible=True,components={})
++    assert not any(x["pm_routable"] for x in ss._lottery_family_rows([r]))
++
++def test_lottery_valid_group_list_and_recovered_source_retains_route():
++    base=row(signals=["GAP/SURGE","RVOL"],signal_groups=["MOMENTUM","VOLUME"],
++             score=90,eligible=True,components={"gap_surge":13,"rvol":12})
++    good=ss._lottery_family_rows([base])
++    assert any(x["pm_routable"] for x in good)
++    assert all(x["signal_groups"]==["MOMENTUM","VOLUME"] for x in good if x["pm_routable"])
++    # Recompute known independent evidence from source when its saved groups are malformed.
++    recovered=ss._lottery_family_rows([{**base,"signal_groups":"bad"}])
++    assert any(x["pm_routable"] and x["signal_groups"]==["MOMENTUM","VOLUME"] for x in recovered)
++
++def test_false_mapping_does_not_create_lottery_catalyst_or_attention():
++    assert lottery._catalyst_score({"signals":{"PDUFA":False,"CONTRACT_SURGE":"false"}})==(0.0,[])
++    assert lottery.lottery_signal_groups({"signals":{"ATTENTION":False,"RVOL":True}})==["VOLUME"]
++
++def test_day2_gate_cannot_use_false_map_flags_as_confirmations(monkeypatch):
++    from services import public_execution
++    monkeypatch.setenv("LOTTERY_DAY2_LIVE_AUTOMATION_ENABLED","true")
++    r={"source_scan":"lottery_day2_continuation","pm_score":90,
++       "signal_groups":{"MOMENTUM":True,"VOLUME":True,"ATTENTION":False}}
++    assert public_execution._day2_entry_gate(r)==(False,"lottery_day2_requires_distinct_confirmation")
++    r["signal_groups"]["ATTENTION"]=True
++    assert public_execution._day2_entry_gate(r)==(True,None)
