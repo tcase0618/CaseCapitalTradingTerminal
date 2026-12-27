@@ -1,0 +1,443 @@
+--- a/backend/services/public_accounting.py
++++ b/backend/services/public_accounting.py
+@@ -208,22 +208,117 @@
+     return {"lots": lots, "episodes": episodes, "summary": plain(summary)}
+ 
+ 
+-def match_terminal(lots, terminal, orders=None):
++def _order_index(rows):
++    """Retain exact duplicates; quarantine conflicting order receipts."""
++    by_id, conflicts = {}, set()
++    for row in rows:
++        if not isinstance(row, dict):
++            continue
++        key = row.get("orderId")
++        if not isinstance(key, str) or not key:
++            continue
++        if key in by_id and row != by_id[key]:
++            conflicts.add(key)
++        else:
++            by_id[key] = row
++    return by_id, conflicts
++
++
++def _entry_execution_receipt(order, symbol, recorded_qty, observed_at):
++    """Only complete, internally consistent native BUY trades can certify time."""
++    instrument = order.get("instrument")
++    if (not isinstance(instrument, dict) or instrument.get("symbol") != symbol
++            or instrument.get("type") != "EQUITY" or order.get("side") != "BUY"):
++        return None
++    fills = order.get("trades")
++    if not isinstance(fills, list) or not fills or recorded_qty is None or recorded_qty <= ZERO:
++        return None
++    created = stamp(order.get("createdAt"))
++    if order.get("createdAt") is not None and created is None:
++        return None
++    ids, times, total = set(), [], ZERO
++    for fill in fills:
++        if not isinstance(fill, dict):
++            return None
++        instrument = fill.get("instrument")
++        if (not isinstance(instrument, dict) or instrument.get("symbol") != symbol
++                or instrument.get("type") != "EQUITY" or fill.get("side") != "BUY"):
++            return None
++        identity = fill.get("tradeId")
++        q, price, at = dec(fill.get("quantity")), dec(fill.get("price")), stamp(fill.get("timestamp"))
++        if (not isinstance(identity, str) or not identity or identity in ids
++                or q is None or q <= ZERO or price is None or price <= ZERO or at is None
++                or at > observed_at or (created is not None and at < created)):
++            return None
++        ids.add(identity)
++        total += q
++        times.append((at, fill["timestamp"]))
++    if abs(total - recorded_qty) > EPS:
++        return None
++    if "filledQuantity" in order:
++        declared = dec(order["filledQuantity"])
++        if declared is None or abs(declared - total) > EPS:
++            return None
++    if order.get("filledAt") is not None and stamp(order["filledAt"]) != max(times)[0]:
++        return None
++    return {
++        "entry_execution_time_verified": True,
++        "first_entry_execution_at": min(times)[1],
++        "final_entry_execution_at": max(times)[1],
++    }
++
++
++def _unknown_entry_execution():
++    return {"entry_execution_time_verified": False,
++            "first_entry_execution_at": None, "final_entry_execution_at": None}
++
++
++def _stored_match_basis(trade, fallback):
++    basis = trade.get("buy_match_basis")
++    return basis if basis in ("CASH_HEURISTIC", "ORDER_TRADE_CASH_HEURISTIC",
++                             "SAVED_EXIT_TRANSACTION_HEURISTIC", "SAVED_TRANSACTION_ID",
++                             "SAVED_TRANSACTION_IDS") else fallback
++
++
++def match_terminal(lots, terminal, orders=None, *, observed_at=None):
+     """Mutually unique joins only; quantity/price without a time window is unsafe."""
++    observed_at = stamp(observed_at) if observed_at is not None else datetime.now(timezone.utc)
+     by_id = {l["buy_id"]: l for l in lots}
+-    candidates, grouped = {}, set()
+-    orders = {o.get("orderId"): o for o in orders or []}
++    candidates, grouped, receipt_info, match_basis = {}, set(), {}, {}
++    orders, order_conflicts = _order_index(orders or [])
++    # A shared native order ID cannot establish two independent terminal
++    # execution clocks. Imported snapshots are not native entry records.
++    order_owners = Counter(t.get("public_order_id") for t in terminal
++                           if isinstance(t.get("public_order_id"), str)
++                           and t.get("public_order_id") and not t.get("broker_imported"))
+     for trade in terminal:
+         key, symbol = trade.get("client_order_id"), trade.get("ticker")
+         recorded_qty = dec(trade.get("qty_total"))
++        order_id = trade.get("public_order_id")
++        order = orders.get(order_id) if isinstance(order_id, str) else None
++        execution = None
++        if isinstance(order_id, str) and order_id in order_conflicts:
++            receipt_status = "CONFLICTING_ORDER_ID"
++        elif not order:
++            receipt_status = "ORDER_RECEIPT_UNAVAILABLE"
++        elif order_owners[order_id] != 1 or trade.get("broker_imported"):
++            receipt_status = "ORDER_OWNER_AMBIGUOUS"
++        else:
++            execution = _entry_execution_receipt(order, symbol, recorded_qty, observed_at) if observed_at else None
++            receipt_status = "EXECUTIONS_VERIFIED" if execution else "INVALID_OR_INCOMPLETE_EXECUTIONS"
++        receipt_info[key] = {"order_receipt_status": receipt_status,
++                             **(execution or _unknown_entry_execution())}
++        match_basis[key] = "CASH_HEURISTIC"
+         explicit = trade.get("broker_entry_transaction_id")
+         if explicit and explicit in by_id and by_id[explicit]["ticker"] == symbol and (not recorded_qty or abs(by_id[explicit]["quantity"] - recorded_qty) <= EPS):
+-            candidates[key] = [explicit]; continue
++            candidates[key] = [explicit]; match_basis[key] = _stored_match_basis(trade, "SAVED_TRANSACTION_ID"); continue
+         explicit_many = trade.get("broker_entry_transaction_ids") or []
+         if explicit_many and len(set(explicit_many)) == len(explicit_many) and all(i in by_id and by_id[i]["ticker"] == symbol for i in explicit_many) and (not recorded_qty or abs(sum((by_id[i]["quantity"] for i in explicit_many), ZERO) - recorded_qty) <= EPS):
+-            candidates[key] = list(explicit_many); grouped.add(key); continue
+-        order = orders.get(trade.get("public_order_id")) or {}
+-        fills = (order.get("trades") or []) if order.get("side") == "BUY" and (order.get("instrument") or {}).get("symbol") == symbol else []
++            candidates[key] = list(explicit_many); grouped.add(key); match_basis[key] = _stored_match_basis(trade, "SAVED_TRANSACTION_IDS"); continue
++        # Conflicting, missing or foreign nested trades cannot supply a
++        # grouped cash join. The independent single-lot cash heuristic remains
++        # available and is never promoted to a verified order receipt.
++        fills = order["trades"] if execution else []
+         group = []
+         for fill in fills:
+             q, price, at = dec(fill.get("quantity")), dec(fill.get("price")), stamp(fill.get("timestamp"))
+@@ -239,7 +334,7 @@
+                 group = []; break
+             group.extend(options)
+         if group and len(group) == len(fills):
+-            candidates[key] = group; grouped.add(key); continue
++            candidates[key] = group; grouped.add(key); match_basis[key] = "ORDER_TRADE_CASH_HEURISTIC"; continue
+         quantity = dec(trade.get("qty_total"))
+         price = dec(trade.get("filled_avg_price")) or dec(trade.get("limit_price"))
+         start = stamp(trade.get("submitted_at") or trade.get("filled_at"))
+@@ -263,6 +358,7 @@
+             # whose entry mark/timestamp is corrupt. Global uniqueness below
+             # prevents the same exit from being reused for duplicate rows.
+             exit_id = trade["broker_exit_transaction_id"]
++            match_basis[key] = "SAVED_EXIT_TRANSACTION_HEURISTIC"
+             possible = [l["buy_id"] for l in lots if l["ticker"] == symbol
+                         and abs(l["quantity"] - quantity) <= EPS
+                         and any(a["sell_id"] == exit_id for a in l["exit_allocations"])]
+@@ -278,7 +374,8 @@
+     return {key: {"status": "DUPLICATE_IMPORT" if key in duplicates else
+                   "MATCHED" if (len(ids) == 1 or key in grouped) and all(users[i] == 1 for i in ids) else
+                   "AMBIGUOUS" if ids else "BROKER_POSITION_SNAPSHOT_NOT_BUY" if by_key[key].get("broker_imported") else "NO_POSTED_BUY_MATCH",
+-                  "buy_ids": ids, **({"duplicate_of": duplicates[key]} if key in duplicates else {})}
++                  "buy_ids": ids, "buy_match_basis": match_basis[key],
++                  **receipt_info[key], **({"duplicate_of": duplicates[key]} if key in duplicates else {})}
+             for key, ids in candidates.items()}
+ 
+ 
+@@ -316,10 +413,25 @@
+     terminal = [r for r in terminal if r.get("accounting_account_key") in (None, account_key)]
+     try:
+         order_payload = await asyncio.wait_for(client.search_orders(), timeout=35)
+-        orders = order_payload.get("orders") or []
++        orders = order_payload.get("orders") if isinstance(order_payload, dict) else None
++        if not isinstance(orders, list) or order_payload.get("error"):
++            order_coverage = "INVALID_RESPONSE"
++            orders = []
++        else:
++            order_coverage = "CAPPED" if len(orders) >= 500 else "LIMITED_30_DAY_WINDOW"
+     except Exception:
+         orders = []
+-    joins = match_terminal(book["lots"], terminal, orders)
++        order_coverage = "UNAVAILABLE"
++    order_search_coverage = {"status": order_coverage, "returned_count": len(orders),
++                             "complete_lifetime_history": False, "max_orders": 500,
++                             "creation_window_days": 30}
++    order_index, conflicts = _order_index(orders)
++    requested = {r["public_order_id"] for r in terminal if isinstance(r.get("public_order_id"), str)
++                 and r["public_order_id"] and not r.get("broker_imported")}
++    order_search_coverage.update({"terminal_native_order_ids": len(requested),
++                                  "returned_terminal_order_ids": len(requested & order_index.keys()),
++                                  "conflicting_terminal_order_ids": len(requested & conflicts)})
++    joins = match_terminal(book["lots"], terminal, orders, observed_at=now)
+     lots = {l["buy_id"]: l for l in book["lots"]}
+     corrected, strategies = 0, defaultdict(list)
+     for row in terminal:
+@@ -328,6 +440,9 @@
+                  "client_order_id": key, "ticker": row.get("ticker"), **join}
+         await db.public_accounting_matches.update_one({"_id": match["_id"]}, {"$set": match}, upsert=True)
+         if join["status"] != "MATCHED":
++            if row.get("entry_execution_time_verified") is True and not join.get("entry_execution_time_verified"):
++                await db.tf_trades.update_one({"client_order_id": key, "broker_base": "public", "status": row["status"]},
++                    {"$set": {**_unknown_entry_execution(), "order_receipt_status": join.get("order_receipt_status")}})
+             if row.get("status") == "CLOSED" and row.get("accounting_match_status") != join["status"]:
+                 await db.public_accounting_repairs.update_one({"_id": f"{account_key}:{key}:{VERSION}:exclusion"},
+                     {"$setOnInsert": {"account_key": account_key, "client_order_id": key, "version": VERSION,
+@@ -343,11 +458,35 @@
+         cost = sum((l["cash_cost"] for l in matched_lots), ZERO)
+         proceeds = sum((l["net_proceeds"] for l in matched_lots), ZERO)
+         if closed: strategies[strategy].append({"realized_pnl": proceeds - cost})
+-        if not book["summary"]["verified"]: continue
++        if not book["summary"]["verified"]:
++            # Cash failure must not rewrite accounting, but do not leave a
++            # previously certified execution receipt looking current after a
++            # definite contradictory or unavailable order response.
++            if row.get("entry_execution_time_verified") is True and not join.get("entry_execution_time_verified"):
++                await db.tf_trades.update_one({"client_order_id": key, "broker_base": "public", "status": row["status"]},
++                    {"$set": {**_unknown_entry_execution(), "order_receipt_status": join.get("order_receipt_status")}})
++            continue
++        posted_at = min(l["entry_at"] for l in matched_lots)
+         entry_fields = {"filled_entry_cash_cost": cost, "broker_entry_transaction_ids": join["buy_ids"],
+-                        "broker_entry_filled_at": min(l["entry_at"] for l in matched_lots), "accounting_entry_verified": True,
+-                        "accounting_account_key": account_key}
++                        # Legacy field remains the posted-history clock for
++                        # compatibility with existing learning classification.
++                        # Never certify it as the actual execution clock.
++                        "broker_entry_filled_at": posted_at, "broker_entry_posted_at": posted_at,
++                        "broker_entry_time_basis": "POSTED_BROKER_HISTORY",
++                        "entry_receipt_version": "public-buy-receipt-v1",
++                        "entry_execution_time_verified": join.get("entry_execution_time_verified") is True,
++                        "first_entry_execution_at": join.get("first_entry_execution_at"),
++                        "final_entry_execution_at": join.get("final_entry_execution_at"),
++                        "order_receipt_status": join.get("order_receipt_status"),
++                        "buy_match_basis": join.get("buy_match_basis"),
++                        "accounting_entry_verified": True, "accounting_account_key": account_key}
+         principals = [dec(l["_event"].get("principalAmount")) for l in matched_lots]
++        if join.get("entry_execution_time_verified") is True:
++            entry_fields["last_verified_entry_execution"] = {
++                "order_id": row.get("public_order_id"),
++                "first_execution_at": join["first_entry_execution_at"],
++                "final_execution_at": join["final_entry_execution_at"],
++            }
+         if all(p is not None for p in principals):
+             entry_fields["filled_avg_price"] = sum((abs(p) for p in principals), ZERO) / sum((l["quantity"] for l in matched_lots), ZERO)
+         if row.get("status") == "OPEN":
+@@ -380,6 +519,8 @@
+         await db.public_accounting_transactions.update_one({"_id": f"{account_key}:{event['id']}"}, {"$set": {**source, "account_key": account_key}}, upsert=True)
+     report = {"_id": state_id, "version": VERSION, "account_key": account_key, "generated_at": now.isoformat(),
+               "ok": book["summary"]["verified"], "summary": book["summary"], "history_pages": pages,
++              "order_search_coverage": order_search_coverage,
++              "entry_execution_receipt_counts": dict(Counter(j.get("order_receipt_status") for j in joins.values())),
+               "terminal_records_reviewed": len(terminal), "terminal_match_counts": dict(Counter(j["status"] for j in joins.values())),
+               "corrected": corrected, "per_strategy_closed_entries": {s: stats(rows) for s, rows in strategies.items()},
+               "limitations": ["FIFO economic accounting, not broker tax-lot certification.",
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -457,6 +457,13 @@
+     close_basis = trade.get("broker_exit_time_basis")
+     if verified and _utc_datetime(trade.get("broker_exit_filled_at")) is not None:
+         close_basis = "POSTED_BROKER_HISTORY"
++    actual_first = _utc_datetime(trade.get("first_entry_execution_at"))
++    actual_final = _utc_datetime(trade.get("final_entry_execution_at"))
++    entry_execution_verified = bool(
++        trade.get("entry_receipt_version") == "public-buy-receipt-v1"
++        and trade.get("order_receipt_status") == "EXECUTIONS_VERIFIED"
++        and trade.get("entry_execution_time_verified") is True
++        and actual_first and actual_final and actual_first <= actual_final)
+     close_at = (trade.get("broker_exit_filled_at") if close_basis in
+                 {"POSTED_BROKER_HISTORY", "BROKER_EXECUTIONS", "BROKER_FILLED_AT"}
+                 and _utc_datetime(trade.get("broker_exit_filled_at")) is not None else None)
+@@ -478,7 +485,14 @@
+         "close_time_basis": close_basis if close_at is not None else "UNVERIFIED",
+         "close_observed_at": trade.get("closed_at"),
+         "hold_seconds": _observed_hold_seconds(trade),
+-        "hold_time_basis": "BROKER_FILL_TIMESTAMPS" if _observed_hold_seconds(trade) is not None else "UNVERIFIED",
++        # This compatibility interval is based on posted-history timestamps,
++        # not verified individual executions. Keep learning behavior unchanged
++        # while making true entry clocks available as separate evidence.
++        "hold_time_basis": "POSTED_HISTORY_ESTIMATE" if _observed_hold_seconds(trade) is not None else "UNVERIFIED",
++        "entry_time_basis": trade.get("broker_entry_time_basis") or "LEGACY_UNVERIFIED",
++        "entry_execution_time_verified": entry_execution_verified,
++        "first_entry_execution_at": trade.get("first_entry_execution_at") if entry_execution_verified else None,
++        "final_entry_execution_at": trade.get("final_entry_execution_at") if entry_execution_verified else None,
+         "status": str(trade.get("status") or "UNKNOWN").upper(),
+         "realized_pnl": realized_pnl,
+         "outcome_evidence_version": "public-posted-outcome-v2",
+--- a/backend/tests/test_public_accounting.py
++++ b/backend/tests/test_public_accounting.py
+@@ -112,9 +112,11 @@
+ def test_multi_fill_order_maps_group_without_guessing_cash():
+     events = [deposit(20), event("b1", "BUY", 1, -4, 10, principalAmount="-4"), event("b2", "BUY", 1, -5, 11, principalAmount="-5")]
+     lots = a.build_book(events, portfolio(20, [{"instrument": {"symbol": "ABC"}, "quantity": "2", "currentValue": "9"}]))["lots"]
+-    order = {"orderId": "native-order", "side": "BUY", "instrument": {"symbol": "ABC"}, "trades": [
+-        {"quantity": "1", "price": "4", "timestamp": "2026-12-01T10:00:00Z"},
+-        {"quantity": "1", "price": "5", "timestamp": "2026-12-01T11:00:00Z"}]}
++    order = {"orderId": "native-order", "side": "BUY", "instrument": {"symbol": "ABC", "type": "EQUITY"}, "filledQuantity": "2", "trades": [
++        {"instrument": {"symbol": "ABC", "type": "EQUITY"}, "side": "BUY", "tradeId": "f1",
++         "quantity": "1", "price": "4", "timestamp": "2026-12-01T10:00:00Z"},
++        {"instrument": {"symbol": "ABC", "type": "EQUITY"}, "side": "BUY", "tradeId": "f2",
++         "quantity": "1", "price": "5", "timestamp": "2026-12-01T11:00:00Z"}]}
+     result = a.match_terminal(lots, [trade(qty_total=2, filled_avg_price=4.5)], [order])
+     assert result["terminal"]["status"] == "MATCHED" and result["terminal"]["buy_ids"] == ["b1", "b2"]
+ 
+--- /dev/null
++++ b/backend/tests/test_public_buy_receipt_integrity.py
+@@ -0,0 +1,151 @@
++"""Synthetic Public buy cash vs actual order execution timing."""
++from copy import deepcopy
++from datetime import datetime, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++
++from services import public_accounting as a, public_execution as e
++from test_public_accounting import Collection, deposit, event, portfolio, trade, round_trip
++
++
++def receipt(symbol="ABC"):
++    return {"orderId":"native-order", "instrument":{"symbol":symbol,"type":"EQUITY"},
++            "side":"BUY","filledQuantity":"2",
++            "trades":[{"instrument":{"symbol":symbol,"type":"EQUITY"},"side":"BUY",
++                       "tradeId":"f1","quantity":"1","price":"4","timestamp":"2026-12-01T09:59:58Z"},
++                      {"instrument":{"symbol":symbol,"type":"EQUITY"},"side":"BUY",
++                       "tradeId":"f2","quantity":"1","price":"5","timestamp":"2026-12-01T10:59:58Z"}]}
++
++
++def partial_book():
++    rows=[deposit(20),event("b1","BUY",1,-4,10,principalAmount="-4"),
++          event("b2","BUY",1,-5,11,principalAmount="-5")]
++    return a.build_book(rows,portfolio(20,[{"instrument":{"symbol":"ABC"},"quantity":"2","currentValue":"9"}]))
++
++
++def terminal(**kwargs):
++    return {**trade(qty_total=2), **kwargs}
++
++
++def test_valid_group_keeps_cash_and_independent_actual_times():
++    lots=partial_book()["lots"]
++    r=a.match_terminal(lots,[terminal()],[receipt()])["terminal"]
++    assert r["status"]=="MATCHED" and r["buy_ids"]==["b1","b2"]
++    assert r["buy_match_basis"]=="ORDER_TRADE_CASH_HEURISTIC"
++    assert r["entry_execution_time_verified"] is True
++    assert r["first_entry_execution_at"]=="2026-12-01T09:59:58Z"
++    assert r["final_entry_execution_at"]=="2026-12-01T10:59:58Z"
++
++
++@pytest.mark.parametrize("mutation",["symbol","side","type","duplicate_trade_id","negative_qty",
++                                     "missing_identity","filled_quantity","terminal_quantity"])
++def test_invalid_order_receipt_does_not_group_unrelated_cash(mutation):
++    order=receipt(); row=terminal()
++    if mutation=="symbol":order["trades"][1]["instrument"]["symbol"]="XYZ"
++    elif mutation=="side":order["trades"][1]["side"]="SELL"
++    elif mutation=="type":order["trades"][1]["instrument"]["type"]="OPTION"
++    elif mutation=="duplicate_trade_id":order["trades"][1]["tradeId"]="f1"
++    elif mutation=="negative_qty":order["trades"][1]["quantity"]="-1"
++    elif mutation=="missing_identity":order["trades"][1].pop("instrument")
++    elif mutation=="filled_quantity":order["filledQuantity"]="1"
++    elif mutation=="terminal_quantity":row["qty_total"]=3
++    r=a.match_terminal(partial_book()["lots"],[row],[order])["terminal"]
++    assert r["status"]!="MATCHED"
++    assert r["entry_execution_time_verified"] is False
++
++
++@pytest.mark.parametrize("reverse",[False,True])
++def test_conflicting_duplicate_order_ids_are_not_last_row_wins(reverse):
++    o=receipt();bad=deepcopy(o);bad["trades"][1]["price"]="99"
++    orders=[bad,o] if reverse else [o,bad]
++    r=a.match_terminal(partial_book()["lots"],[terminal()],orders)["terminal"]
++    assert r["status"]!="MATCHED"
++    assert r["order_receipt_status"]=="CONFLICTING_ORDER_ID"
++    assert not r["entry_execution_time_verified"]
++
++
++def test_identical_duplicate_receipt_is_harmless():
++    o=receipt();r=a.match_terminal(partial_book()["lots"],[terminal()],[o,deepcopy(o)])["terminal"]
++    assert r["status"]=="MATCHED" and r["entry_execution_time_verified"]
++
++
++def test_late_posted_partial_cash_link_and_order_time_are_distinct():
++    book=partial_book(); row=terminal(broker_entry_transaction_ids=["b1","b2"])
++    for l in book["lots"]:
++        l["entry_at"]=l["entry_at"].replace(":00:00Z",":02:00Z")
++    r=a.match_terminal(book["lots"],[row],[receipt()])["terminal"]
++    assert r["status"]=="MATCHED" and r["buy_match_basis"]=="SAVED_TRANSACTION_IDS"
++    assert r["entry_execution_time_verified"] and r["first_entry_execution_at"]=="2026-12-01T09:59:58Z"
++
++
++def test_shared_order_receipt_cannot_verify_two_terminal_entries():
++    rows=[terminal(broker_entry_transaction_ids=["b1","b2"]),
++          terminal(client_order_id="different",broker_entry_transaction_ids=["b1","b2"])]
++    result=a.match_terminal(partial_book()["lots"],rows,[receipt()])
++    assert all(not v["entry_execution_time_verified"] for v in result.values())
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("state",["empty","cap","timeout","malformed"])
++async def test_no_search_coverage_does_not_remove_cash_or_verify_execution(state):
++    rows=round_trip()
++    db=SimpleNamespace(tf_trades=Collection([trade(strategy_id="CORE",close_reason="pm_thesis_review_exit")]),
++        **{k:Collection() for k in ["public_accounting_matches","public_accounting_repairs","public_accounting_lots",
++                                    "public_accounting_episodes","public_accounting_transactions","bot_state"]})
++    payload={"orders":[]} if state=="empty" else {"orders":[{"orderId":f"other-{i}"} for i in range(500)]} if state=="cap" else {"orders":{}} if state=="malformed" else None
++    client=SimpleNamespace(history=AsyncMock(return_value={"transactions":rows}),
++        portfolio=AsyncMock(return_value=portfolio(10.47)),
++        search_orders=AsyncMock(return_value=payload,side_effect=TimeoutError("mock") if state=="timeout" else None))
++    report=await a._refresh(client,db,"test","state",datetime.now(timezone.utc))
++    fixed=db.tf_trades.rows[0]
++    assert report["ok"] and fixed["realized_pnl"]==.47 and fixed["accounting_match_status"]=="MATCHED"
++    assert report["order_search_coverage"]["status"]=={"empty":"LIMITED_30_DAY_WINDOW","cap":"CAPPED","timeout":"UNAVAILABLE","malformed":"INVALID_RESPONSE"}[state]
++    assert fixed["broker_entry_posted_at"]=="2026-12-01T10:00:00Z"
++    assert fixed["broker_entry_time_basis"]=="POSTED_BROKER_HISTORY"
++    assert fixed["entry_execution_time_verified"] is False
++    assert fixed["first_entry_execution_at"] is None
++    record=e._public_learning_record(fixed)
++    assert record["hold_time_basis"]=="POSTED_HISTORY_ESTIMATE"
++    assert not record["entry_execution_time_verified"]
++    assert record["outcome_verified"]
++    assert client.search_orders.await_count==1
++
++
++@pytest.mark.parametrize("mutation",["future","before_creation","invalid_creation","conflicting_filled_at"])
++def test_inconsistent_actual_order_clock_cannot_certify(mutation):
++    order=receipt()
++    if mutation=="future": order["trades"][1]["timestamp"]="2027-01-01T10:00:00Z"
++    elif mutation=="before_creation":order["createdAt"]="2026-12-01T10:00:00Z"
++    elif mutation=="invalid_creation":order["createdAt"]="unknown"
++    else:order["filledAt"]="2026-12-01T11:01:00Z"
++    r=a.match_terminal(partial_book()["lots"],[terminal()],[order],
++                       observed_at="2026-12-02T00:00:00Z")["terminal"]
++    assert r["entry_execution_time_verified"] is False
++
++
++@pytest.mark.asyncio
++async def test_coverage_loss_does_not_erase_retained_prior_verified_clock():
++    rows=round_trip()
++    o=receipt()
++    o["trades"]=o["trades"][:1]
++    o["trades"][0]["price"]="4.5"
++    o["filledQuantity"]="1"
++    db=SimpleNamespace(tf_trades=Collection([trade(strategy_id="CORE",close_reason="pm_thesis_review_exit")]),
++        **{k:Collection() for k in ["public_accounting_matches","public_accounting_repairs","public_accounting_lots",
++                                    "public_accounting_episodes","public_accounting_transactions","bot_state"]})
++    client=SimpleNamespace(history=AsyncMock(return_value={"transactions":rows}),
++        portfolio=AsyncMock(return_value=portfolio(10.47)),
++        search_orders=AsyncMock(side_effect=[{"orders":[o]},TimeoutError("mock")]))
++    report=await a._refresh(client,db,"test","state",datetime.now(timezone.utc))
++    row=db.tf_trades.rows[0]
++    assert report["ok"] and row["entry_execution_time_verified"]
++    assert row["first_entry_execution_at"]=="2026-12-01T09:59:58Z"
++    assert row["broker_entry_posted_at"]=="2026-12-01T10:00:00Z"
++    result=e._public_learning_record(row)
++    assert result["entry_execution_time_verified"] and result["hold_time_basis"]=="POSTED_HISTORY_ESTIMATE"
++    retained=deepcopy(row["last_verified_entry_execution"])
++    await a._refresh(client,db,"test","state",datetime.now(timezone.utc))
++    assert not row["entry_execution_time_verified"] and row["first_entry_execution_at"] is None
++    assert row["last_verified_entry_execution"]==retained and row["realized_pnl"]==.47
