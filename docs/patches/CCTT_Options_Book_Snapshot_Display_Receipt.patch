@@ -1,0 +1,525 @@
+--- /dev/null
++++ b/backend/services/saved_book_display.py
+@@ -0,0 +1,166 @@
++"""Reporting evidence for retained two-broker snapshots, never execution authority."""
++from datetime import datetime, timezone
++import math
++import re
++
++VERSION = 1
++OCC = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")
++OPEN = {"new", "accepted", "pending_new", "accepted_for_bidding", "partially_filled",
++        "pending_cancel", "pending_replace", "held", "open", "working"}
++
++
++def instant(value):
++    try:
++        v = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return v if v.tzinfo else None
++    except (TypeError, ValueError, AttributeError, OverflowError):
++        return None
++
++
++def timely(value, end, seconds=120):
++    v = instant(value)
++    return bool(v and end and 0 <= (end-v).total_seconds() <= seconds)
++
++
++def number(value):
++    if isinstance(value, bool):
++        return None
++    try:
++        n = float(value)
++        return n if math.isfinite(n) else None
++    except (TypeError, ValueError, OverflowError):
++        return None
++
++
++def _position_rows(rows):
++    from .options_desk import _parse_occ_symbol
++    if not isinstance(rows, list) or len(rows)>1000:
++        return False
++    ids = []
++    for row in rows:
++        if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
++            return False
++        symbol=row["symbol"]
++        q=number(row.get("qty"))
++        if not OCC.fullmatch(symbol) or not _parse_occ_symbol(symbol) or q is None or q == 0 or not q.is_integer():
++            return False
++        ids.append(symbol)
++    return len(ids)==len(set(ids))
++
++
++def _order_rows(rows):
++    from .options_desk import _parse_occ_symbol
++    if not isinstance(rows, list) or len(rows)>=100: # capped response cannot establish the whole returned scope
++        return False
++    ids=[]
++    for row in rows:
++        if (not isinstance(row,dict) or not isinstance(row.get("id"),str) or not row["id"].strip()
++            or not isinstance(row.get("symbol"),str) or not OCC.fullmatch(row["symbol"]) or not _parse_occ_symbol(row["symbol"])
++            or not isinstance(row.get("status"),str) or row["status"].lower() not in OPEN):
++            return False
++        ids.append(row["id"])
++    return len(ids)==len(set(ids))
++
++
++def capture_options(positions, orders, account, end):
++    """Validate separate HTTP/list receipts using already returned data only."""
++    from .options_desk import _sync_route_key
++    try:
++        a=account.get("account_fetch_receipt") or {}
++        account_route=_sync_route_key(account)
++        account_row=account.get("account")
++        account_ok=(account.get("ok") is True and account.get("configured") is True and
++            account_route and account_route[-1] is True and account.get("paper_only") is True and
++            isinstance(account_row,dict) and isinstance(account_row.get("status"),str) and account_row["status"].strip() and
++            a.get("status")=="VERIFIED" and a.get("http_status")==200 and timely(a.get("observed_at"),end))
++        def scope(payload,kind,checker):
++            r=payload.get("position_fetch_receipt" if kind=="positions" else "order_fetch_receipt") or {}
++            rows=payload.get(kind)
++            valid=(account_ok and payload.get("configured") is True and _sync_route_key(payload)==account_route and
++                r.get("status")=="VERIFIED" and r.get("http_status")==200 and timely(r.get("observed_at"),end)
++                and type(r.get("returned_rows")) is int and isinstance(rows,list) and r["returned_rows"]==len(rows)
++                and checker(rows))
++            if kind=="orders":
++                valid=valid and r.get("status_filter")=="open" and type(r.get("requested_limit")) is int and r["requested_limit"]==100
++            return {"status":"VERIFIED_RETURNED_SCOPE" if valid else "UNVERIFIED",
++                    "observed_at":r.get("observed_at") if valid else None,
++                    "returned_rows":len(rows) if valid else None}
++        return {"version":VERSION,"basis":"MASKED_ROUTE_CONSISTENCY_ONLY",
++                "account_status":"RECEIVED" if account_ok else "UNVERIFIED",
++                "account_received_at":a.get("observed_at") if account_ok else None,
++                "positions":scope(positions,"positions",_position_rows),
++                "orders":scope(orders,"orders",_order_rows)}
++    except (TypeError,ValueError,AttributeError,KeyError,IndexError):
++        return {"version":VERSION,"basis":"MASKED_ROUTE_CONSISTENCY_ONLY","account_status":"UNVERIFIED"}
++
++
++def _sum(rows,key):
++    vals=[number(r.get(key)) for r in rows]
++    if any(x is None for x in vals):
++        return None
++    try:
++        n=math.fsum(vals)
++        return round(n,2) if math.isfinite(n) else None
++    except (OverflowError,ValueError):
++        return None
++
++
++def describe(snapshot):
++    """Reconcile saved compact lists and expose independent scope, not live readiness."""
++    from .public_membership import CONSISTENT,snapshot_status
++    end=instant(snapshot.get("snapshot_at"))
++    now=datetime.now(timezone.utc)
++    usable=bool(end and end<=now)
++    eq=snapshot.get("equities") if isinstance(snapshot.get("equities"),dict) else {}
++    opt=snapshot.get("options") if isinstance(snapshot.get("options"),dict) else {}
++    evidence=snapshot.get("options_display_evidence") or {}
++    a=eq.get("account") if isinstance(eq.get("account"),dict) else {}
++    eq_ok=bool(usable and eq.get("broker")=="public" and eq.get("status")=="OBSERVED"
++        and a.get("account_identity_status")=="MATCHED_RESPONSE" and a.get("account_key")
++        and timely(a.get("account_received_at"),end,180) and snapshot_status(eq)==(CONSISTENT,CONSISTENT))
++    opt_account=bool(usable and isinstance(evidence,dict) and evidence.get("version")==VERSION and
++        evidence.get("basis")=="MASKED_ROUTE_CONSISTENCY_ONLY" and evidence.get("account_status")=="RECEIVED"
++        and timely(evidence.get("account_received_at"),end))
++    def known(kind,count_key,list_key,check):
++        ev=(evidence.get(kind) or {}) if isinstance(evidence,dict) else {}
++        rows=opt.get(list_key)
++        return bool(opt_account and isinstance(ev,dict) and ev.get("status")=="VERIFIED_RETURNED_SCOPE"
++            and timely(ev.get("observed_at"),end) and check(rows)
++            and type(ev.get("returned_rows")) is int and type(opt.get(count_key)) is int
++            and ev["returned_rows"]==opt[count_key]==len(rows))
++    pos_ok=known("positions","position_count","positions",_position_rows)
++    ord_ok=known("orders","open_order_count","open_orders",_order_rows)
++    # Keep independent Public evidence even if Options is unavailable.
++    eq_view={**eq,"positions":eq.get("positions",[]) if eq_ok else [],"open_orders":eq.get("open_orders",[]) if eq_ok else [],
++             "position_count":eq.get("position_count") if eq_ok else None,"open_order_count":eq.get("open_order_count") if eq_ok else None,
++             "market_value":None,"unrealized_pl":None}
++    if eq_ok:
++        positions=[]
++        for row in eq_view["positions"]:
++            mark=number(row.get("broker_market_value"))
++            cost=number(row.get("cost_basis"))
++            pnl=mark-cost if mark is not None and cost is not None and cost>0 else None
++            pct=number(pnl/cost*100) if pnl is not None else None
++            positions.append({**row,"market_value":mark,"unrealized_pl":number(pnl),
++                              "unrealized_plpc":pct})
++        eq_view["positions"]=positions
++        eq_view.update(market_value=_sum(positions,"market_value"),unrealized_pl=_sum(positions,"unrealized_pl"))
++    option_rows=[{**row,"market_value":number(row.get("market_value")),"unrealized_pl":number(row.get("unrealized_pl"))} for row in opt["positions"]] if pos_ok else []
++    opt_view={**opt,"account":opt.get("account") if opt_account else None,
++              "positions":option_rows,"open_orders":opt.get("open_orders",[]) if ord_ok else [],
++              "position_count":opt.get("position_count") if pos_ok else None,"open_order_count":opt.get("open_order_count") if ord_ok else None,
++              "market_value":_sum(opt["positions"],"market_value") if pos_ok else None,
++              "unrealized_pl":_sum(opt["positions"],"unrealized_pl") if pos_ok else None}
++    combined=eq_ok and pos_ok and ord_ok
++    def add(key):
++        x,y=eq_view[key],opt_view[key]
++        return round(x+y,2) if x is not None and y is not None and math.isfinite(x+y) else None
++    totals={"positions":eq_view["position_count"]+opt_view["position_count"],
++            "open_orders":eq_view["open_order_count"]+opt_view["open_order_count"],
++            "market_value":add("market_value"),"unrealized_pl":add("unrealized_pl")} if combined else None
++    return {"equities":eq_view,"options":opt_view,"totals":totals,
++            "display_book_receipt":{"version":VERSION,"state":"RETURNED_SCOPES" if combined else "PARTIAL" if eq_ok or pos_ok or ord_ok else "UNVERIFIED",
++                "equities_observed":eq_ok,"options_positions_observed":pos_ok,"options_orders_observed":ord_ok,
++                "snapshot_at":snapshot.get("snapshot_at") if usable else None,
++                "stale":not usable or (now-end).total_seconds()>180,
++                "basis":"SAVED_RETURNED_SCOPE_NOT_ACCOUNT_CONTINUITY","execution_authority":False}}
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -385,6 +385,8 @@
+             "configured": True,
+             "paper_only": paper_only(),
+             "route": route,
++            "account_fetch_receipt": {"status": "VERIFIED" if isinstance(data.get("status"), str) and data["status"].strip() else "UNVERIFIED",
++                                      "http_status": r.status_code, "observed_at": _now()},
+             "daily_premium_used": premium_used,
+             "daily_premium_cap": OPTIONS_DAILY_PREMIUM_CAP_USD,
+             "account": {
+--- a/backend/services/scheduler.py
++++ b/backend/services/scheduler.py
+@@ -388,7 +388,7 @@
+     This is intentionally separate from scan results. It records what Alpaca
+     says is currently held, what is working, and what the monitor did.
+     """
+-    from . import options_desk, public_execution, trade_floor
++    from . import options_desk, public_execution, trade_floor, saved_book_display
+ 
+     db = get_db()
+     equity_positions = await trade_floor.list_positions()
+@@ -398,8 +398,14 @@
+     options_orders_payload = await options_desk.orders(status="open", limit=100)
+     options_account_payload = await options_desk.account()
+ 
+-    option_positions = options_positions_payload.get("positions") or []
+-    option_orders = options_orders_payload.get("orders") or []
++    # A malformed options response must not abort the independent Public snapshot.
++    options_positions_payload = options_positions_payload if isinstance(options_positions_payload, dict) else {}
++    options_orders_payload = options_orders_payload if isinstance(options_orders_payload, dict) else {}
++    options_account_payload = options_account_payload if isinstance(options_account_payload, dict) else {}
++    def compactable_rows(value):
++        return value if isinstance(value, list) and all(isinstance(r, dict) for r in value) else []
++    option_positions = compactable_rows(options_positions_payload.get("positions"))
++    option_orders = compactable_rows(options_orders_payload.get("orders"))
+     options_account = options_account_payload.get("account") if options_account_payload.get("ok") else {}
+ 
+     public_requested = public_execution.enabled()
+@@ -427,8 +433,10 @@
+     options_unrealized = sum(_num(p.get("unrealized_pl")) for p in option_positions)
+     options_market_value = sum(_num(p.get("market_value")) for p in option_positions)
+ 
++    snapshot_at = _now_iso()
+     snapshot = stamped({
+-        "snapshot_at": _now_iso(),
++        "snapshot_at": snapshot_at,
++        "options_display_evidence": saved_book_display.capture_options(options_positions_payload, options_orders_payload, options_account_payload, saved_book_display.instant(snapshot_at)),
+         "ok": snapshot_verified,
+         "status": "OBSERVED" if snapshot_verified else "UNVERIFIED",
+         "protection_unverified": bool(public_unverified),
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -411,7 +411,10 @@
+                 "snapshot_at": None, "totals": None, "equities": {}, "options": {}}
+     if row:
+         from services.saved_protection import snapshot_binding
+-        return {"ok": True, **row, "public_protection_binding": snapshot_binding(row)}
++        from services.saved_book_display import describe
++        display = describe(row)
++        return {**row, **display, "snapshot_ok": row.get("ok"), "ok": True,
++                "public_protection_binding": snapshot_binding(row)}
+     return {"ok": False, "status": "MISSING", "snapshot_at": None, "totals": None, "equities": {}, "options": {}}
+ 
+ 
+--- a/backend/services/data_quality.py
++++ b/backend/services/data_quality.py
+@@ -978,62 +978,19 @@
+     detail="Retained position scope unavailable"
+     valid_membership=False
+     try:
+-        from .public_membership import CONSISTENT, snapshot_status
+-        eq=(pos or {}).get("equities")
+-        valid_membership=bool(t and isinstance(eq,dict) and eq.get("broker")=="public" and snapshot_status(eq)==(CONSISTENT,CONSISTENT))
+         if t:
+-            # Only previous, saved totals; do not infer zero from a failed
+-            # scope or certify current account/positions.
+-            display = _display_snapshot_totals(pos) if valid_membership else {"snapshot_at":t.isoformat(),"totals":{},"equities":{},"options":{}}
+-            display["totals"]=dict(display.get("totals") or {})
+-            opt=pos.get("options")
+-            totals=pos.get("totals")
+-            def count_matches(book, count_key, list_key):
+-                return isinstance(book,dict) and type(book.get(count_key)) is int and isinstance(book.get(list_key),list) and book[count_key]==len(book[list_key]) and all(isinstance(v,dict) for v in book[list_key])
+-            combined = (valid_membership and pos.get("ok") is True and pos.get("status")=="OBSERVED"
+-                        and count_matches(opt,"position_count","positions") and count_matches(opt,"open_order_count","open_orders")
+-                        and isinstance(totals,dict) and type(totals.get("positions")) is int and type(totals.get("open_orders")) is int
+-                        and totals["positions"]==eq["position_count"]+opt["position_count"]
+-                        and totals["open_orders"]==eq["open_order_count"]+opt["open_order_count"])
+-            if not combined:
+-                display["totals"]={}
+-                display["options"]={}
+-            # Older snapshot producer sums missing marks as zero. Require
+-            # the retained row values and reported totals to reconcile.
+-            def amount(v):
+-                if isinstance(v,bool) or not isinstance(v,(int,float,str)) or isinstance(v,str) and not v.strip():
+-                    return None
+-                try:
+-                    n=float(v)
+-                    return n if math.isfinite(n) else None
+-                except (ValueError,TypeError,OverflowError):
+-                    return None
+-            def reconciled(book,key):
+-                if not isinstance(book,dict) or not isinstance(book.get("positions"),list):
+-                    return None
+-                vals=[amount(p.get(key)) if isinstance(p,dict) else None for p in book["positions"]]
+-                reported=amount(book.get(key))
+-                if reported is None or any(v is None for v in vals):
+-                    return None
+-                try:
+-                    return reported if abs(math.fsum(vals)-reported)<=.011 else None
+-                except (ValueError,OverflowError):
+-                    return None
+-            for key in ("unrealized_pl","market_value"):
+-                eq_amount=reconciled(eq,key) if valid_membership else None
+-                opt_amount=reconciled(opt,key) if combined else None
+-                if key=="unrealized_pl":
+-                    if isinstance(display.get("equities"),dict):display["equities"][key]=eq_amount
+-                    if isinstance(display.get("options"),dict) and combined:display["options"][key]=opt_amount
+-                if combined:
+-                    total_amount=amount(totals.get(key))
+-                    if eq_amount is None or opt_amount is None or total_amount is None or abs(eq_amount+opt_amount-total_amount)>.022:
+-                        display["totals"].pop(key,None)
+-            payload["latest_positions"]=display
+-            detail="Retained reported book; scope and prices not independently verified" if combined else "Retained membership/combined scope unverified; totals withheld"
+-            valid_membership=combined
++            from .saved_book_display import describe
++            view=describe(pos)
++            evidence=view["display_book_receipt"]
++            eq,opt=view["equities"],view["options"]
++            payload["latest_positions"]={"snapshot_at":pos["snapshot_at"],
++                "totals":{k:v for k,v in (view["totals"] or {}).items() if v is not None},
++                "equities":{"position_count":eq.get("position_count"),"unrealized_pl":eq.get("unrealized_pl")},
++                "options":{"position_count":opt.get("position_count"),"unrealized_pl":opt.get("unrealized_pl")},
++                "display_book_receipt":evidence}
++            valid_membership=evidence["state"]=="RETURNED_SCOPES"
++            detail="Saved returned scopes; not account continuity or execution authority" if valid_membership else "Independent retained scopes incomplete; combined totals withheld"
+     except Exception:
+-        valid_membership=False
+         payload["latest_positions"]=None
+     if pos and not valid_membership: sources["live_positions"]="UNVERIFIED"
+     checks.append(row("live_positions","Retained Position Snapshot","bot_state.live_position_snapshot_latest",t,CRITICAL_MAX_AGE_MINUTES["live_positions"],detail,status=None if valid_membership else "UNVERIFIED"))
+--- /dev/null
++++ b/backend/tests/test_options_book_display_receipt.py
+@@ -0,0 +1,89 @@
++from datetime import datetime, timezone, timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++import server
++from services import scheduler, options_desk as od, public_execution as pe, trade_floor as tf
++
++NOW=datetime.now(timezone.utc)
++ROUTE={"ok":True,"options_key_id":"masked-options","equity_key_id":"masked-equity","base_url":"https://paper-api.alpaca.markets","paper_only":True}
++OCC="AAA271217C00010000"
++def setup(monkeypatch, *, pos=None, orders=None, account=None, public=None):
++    now=NOW.isoformat()
++    pos=pos if pos is not None else {"configured":True,"route":ROUTE,"positions":[{"symbol":OCC,"qty":"1","market_value":"15","unrealized_pl":"2"}],"position_fetch_receipt":{"status":"VERIFIED","http_status":200,"observed_at":now,"returned_rows":1}}
++    orders=orders if orders is not None else {"configured":True,"route":ROUTE,"orders":[],"order_fetch_receipt":{"status":"VERIFIED","http_status":200,"observed_at":now,"returned_rows":0,"status_filter":"open","requested_limit":100}}
++    account=account if account is not None else {"ok":True,"configured":True,"paper_only":True,"route":ROUTE,"account":{"status":"ACTIVE","equity":"100"},"account_fetch_receipt":{"status":"VERIFIED","http_status":200,"observed_at":now}}
++    public=public if public is not None else {"ok":True,"broker":"public","positions":[],"open_orders":[],"account_key":"fixture","account_identity_status":"MATCHED_RESPONSE","account_received_at":now,
++        "equity":100,"membership_evidence":{"scope":"RECEIVED_LISTS_ONLY","positions_status":"CONSISTENT_RECEIVED_LIST","orders_status":"CONSISTENT_RECEIVED_LIST","raw_position_count":0,"normalized_position_count":0,"raw_order_count":0,"normalized_open_order_count":0,"terminal_order_count":0}}
++    monkeypatch.setattr(od,"positions",AsyncMock(return_value=pos));monkeypatch.setattr(od,"orders",AsyncMock(return_value=orders));monkeypatch.setattr(od,"account",AsyncMock(return_value=account))
++    monkeypatch.setattr(pe,"enabled",lambda:True);monkeypatch.setattr(pe,"portfolio_state",AsyncMock(return_value=public))
++    monkeypatch.setattr(tf,"list_positions",AsyncMock(return_value=[]));monkeypatch.setattr(tf,"list_orders",AsyncMock(return_value=[]));monkeypatch.setattr(tf,"get_account",AsyncMock(return_value={"equity":1000}))
++    db=SimpleNamespace(bot_state=SimpleNamespace(update_one=AsyncMock(),find_one=AsyncMock()),live_position_snapshots=SimpleNamespace(insert_one=AsyncMock()))
++    monkeypatch.setattr(scheduler,"get_db",lambda:db);monkeypatch.setattr(server,"get_db",lambda:db)
++    return db
++
++async def saved(monkeypatch,**kwargs):
++    db=setup(monkeypatch,**kwargs)
++    result=await scheduler.persist_live_position_snapshot()
++    row=db.bot_state.update_one.call_args.args[1]["$set"]
++    db.bot_state.find_one.return_value=row
++    return result,row,await server.position_monitor_latest()
++
++@pytest.mark.asyncio
++async def test_real_receipt_producer_and_passive_get_independent_of_legacy_ok(monkeypatch):
++    result,row,r=await saved(monkeypatch)
++    assert result["ok"] is False and row["ok"] is False # legacy runtime flag stays unchanged
++    assert r["ok"] is True and r["snapshot_ok"] is False
++    assert r["display_book_receipt"]["state"]=="RETURNED_SCOPES"
++    assert r["options"]["position_count"]==1
++    assert r["totals"]=={"positions":1,"open_orders":0,"market_value":15,"unrealized_pl":2}
++    assert od.positions.await_count==1 and od.orders.await_count==1 and od.account.await_count==1
++
++@pytest.mark.asyncio
++async def test_failed_options_book_cannot_hide_public_or_claim_empty(monkeypatch):
++    result,row,r=await saved(monkeypatch,pos={"configured":True,"route":ROUTE,"positions":[],"position_fetch_receipt":{"status":"UNAVAILABLE"}})
++    assert r["ok"] is True
++    assert r["options"]["position_count"] is None
++    assert r["equities"]["position_count"]==0
++    assert r["totals"] is None and r["display_book_receipt"]["state"]=="PARTIAL"
++
++@pytest.mark.asyncio
++async def test_options_route_mismatch_and_order_cap_do_not_certify_combined(monkeypatch):
++    account={"ok":True,"configured":True,"paper_only":True,"route":{**ROUTE,"options_key_id":"other"},"account":{"status":"ACTIVE"},"account_fetch_receipt":{"status":"VERIFIED","http_status":200,"observed_at":NOW.isoformat()}}
++    _,_,r=await saved(monkeypatch,account=account)
++    assert r["options"]["position_count"] is None and r["totals"] is None
++    orders={"configured":True,"route":ROUTE,"orders":[{"id":str(i),"symbol":OCC,"status":"new"} for i in range(100)],"order_fetch_receipt":{"status":"VERIFIED","http_status":200,"observed_at":NOW.isoformat(),"returned_rows":100,"status_filter":"open","requested_limit":100}}
++    _,_,r=await saved(monkeypatch,orders=orders)
++    assert r["options"]["position_count"]==1 and r["options"]["open_order_count"] is None and r["totals"] is None
++
++@pytest.mark.asyncio
++async def test_missing_mark_and_legacy_scope_never_become_zero(monkeypatch):
++    pos={"configured":True,"route":ROUTE,"positions":[{"symbol":OCC,"qty":"1","market_value":None,"unrealized_pl":None}],"position_fetch_receipt":{"status":"VERIFIED","http_status":200,"observed_at":NOW.isoformat(),"returned_rows":1}}
++    _,row,r=await saved(monkeypatch,pos=pos)
++    assert r["totals"]["positions"]==1 and r["totals"]["market_value"] is None and r["totals"]["unrealized_pl"] is None
++    row.pop("options_display_evidence")
++    r=await server.position_monitor_latest()
++    assert r["options"]["position_count"] is None and r["totals"] is None
++
++@pytest.mark.asyncio
++async def test_malformed_options_payload_does_not_abort_independent_public(monkeypatch):
++    _,_,r=await saved(monkeypatch,pos={"configured":True,"route":ROUTE,"positions":{"bad":1},"position_fetch_receipt":{"status":"VERIFIED","http_status":200,"observed_at":NOW.isoformat(),"returned_rows":1}})
++    assert r["equities"]["position_count"]==0 and r["options"]["position_count"] is None
++    assert r["display_book_receipt"]["state"]=="PARTIAL"
++
++@pytest.mark.asyncio
++async def test_account_receipt_is_added_to_actual_http_response_without_identity_claim(monkeypatch):
++    monkeypatch.setattr(od,"options_account_route_guard",lambda:ROUTE)
++    monkeypatch.setattr(od,"paper_only",lambda:True)
++    monkeypatch.setattr(od,"daily_premium_used",AsyncMock(return_value=0))
++    monkeypatch.setattr(od,"_options_headers",lambda:{})
++    class Client:
++        async def __aenter__(self): return self
++        async def __aexit__(self,*args): pass
++        async def get(self,url): return SimpleNamespace(status_code=200,json=lambda:{"status":"ACTIVE","id":"not-to-expose","equity":"100"})
++    monkeypatch.setattr(od.httpx,"AsyncClient",lambda **kwargs:Client())
++    r=await od.account()
++    assert r["ok"] is True and r["account_fetch_receipt"]["status"]=="VERIFIED"
++    assert r["account_fetch_receipt"]["http_status"]==200
++    assert datetime.fromisoformat(r["account_fetch_receipt"]["observed_at"]).tzinfo
++    assert "not-to-expose" not in str(r)
+--- a/backend/tests/test_quality_passive_display.py
++++ b/backend/tests/test_quality_passive_display.py
+@@ -115,15 +115,21 @@
+     assert option["evidence"]["verified_checks"]==0
+     assert r["trading_gate"]["decision"]=="UNKNOWN"
+ 
++def _book_receipts(stamp,n):
++    return {"version":1,"basis":"MASKED_ROUTE_CONSISTENCY_ONLY","account_status":"RECEIVED","account_received_at":stamp,
++            "positions":{"status":"VERIFIED_RETURNED_SCOPE","observed_at":stamp,"returned_rows":n},
++            "orders":{"status":"VERIFIED_RETURNED_SCOPE","observed_at":stamp,"returned_rows":0}}
++
++
+ @pytest.mark.asyncio
+ async def test_combined_totals_require_reported_snapshot_membership_and_counts(monkeypatch):
+     stamp=time()
+-    eq={"broker":"public","status":"OBSERVED","position_count":0,"open_order_count":0,"positions":[],"open_orders":[],
++    eq={"broker":"public","status":"OBSERVED","account":{"account_identity_status":"MATCHED_RESPONSE","account_key":"fixture","account_received_at":stamp},"position_count":0,"open_order_count":0,"positions":[],"open_orders":[],
+         "membership_evidence":{"positions_status":"CONSISTENT_RECEIVED_LIST","orders_status":"CONSISTENT_RECEIVED_LIST",
+             "raw_position_count":0,"normalized_position_count":0,"raw_order_count":0,"normalized_open_order_count":0,
+             "terminal_order_count":0,"scope":"RECEIVED_LISTS_ONLY"}}
+     pos={"snapshot_at":stamp,"status":"OBSERVED","ok":True,"equities":eq,
+-         "options":{"position_count":0,"open_order_count":0,"positions":[],"open_orders":[]},"totals":{"positions":0,"open_orders":0,"unrealized_pl":0}}
++         "options":{"position_count":0,"open_order_count":0,"positions":[],"open_orders":[]},"options_display_evidence":_book_receipts(stamp,0),"totals":{"positions":0,"open_orders":0,"unrealized_pl":0}}
+     setup(monkeypatch,positions=pos)
+     r=await server.data_quality_overview()
+     assert r["latest_positions"]["totals"]["positions"]==0
+@@ -135,12 +141,12 @@
+ @pytest.mark.asyncio
+ async def test_saved_missing_position_mark_does_not_become_zero_pnl(monkeypatch):
+     stamp=time()
+-    eq={"broker":"public","status":"OBSERVED","position_count":0,"open_order_count":0,"positions":[],"open_orders":[],"unrealized_pl":0,
++    eq={"broker":"public","status":"OBSERVED","account":{"account_identity_status":"MATCHED_RESPONSE","account_key":"fixture","account_received_at":stamp},"position_count":0,"open_order_count":0,"positions":[],"open_orders":[],"unrealized_pl":0,
+         "membership_evidence":{"positions_status":"CONSISTENT_RECEIVED_LIST","orders_status":"CONSISTENT_RECEIVED_LIST",
+             "raw_position_count":0,"normalized_position_count":0,"raw_order_count":0,"normalized_open_order_count":0,
+             "terminal_order_count":0,"scope":"RECEIVED_LISTS_ONLY"}}
+     pos={"snapshot_at":stamp,"status":"OBSERVED","ok":True,"equities":eq,
+-         "options":{"position_count":1,"open_order_count":0,"positions":[{"symbol":"TEST","unrealized_pl":None}],"open_orders":[],"unrealized_pl":0},"totals":{"positions":1,"open_orders":0,"unrealized_pl":0}}
++         "options":{"position_count":1,"open_order_count":0,"positions":[{"symbol":"TEST271217C00010000","qty":"1","unrealized_pl":None}],"open_orders":[],"unrealized_pl":0},"options_display_evidence":_book_receipts(stamp,1),"totals":{"positions":1,"open_orders":0,"unrealized_pl":0}}
+     setup(monkeypatch,positions=pos)
+     r=await server.data_quality_overview()
+     assert r["latest_positions"]["totals"]["positions"]==1
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -274,6 +274,22 @@
+     && !Object.keys(ev.position_issues || {}).length && !Object.keys(ev.order_issues || {}).length;
+ }
+ 
++export function combinedBookLoaded(monitor, failed=false, now=Date.now()) {
++  const r=monitor?.display_book_receipt;
++  const opt=monitor?.options;
++  const ids=Array.isArray(opt?.positions) ? opt.positions.map(p=>p?.symbol) : [];
++  return !failed && r?.version===1 && r.execution_authority===false &&
++    r.state==="RETURNED_SCOPES" && r.equities_observed===true &&
++    r.options_positions_observed===true && r.options_orders_observed===true &&
++    r.stale===false && r.snapshot_at===monitor.snapshot_at && freshSavedStamp(r.snapshot_at,now) &&
++    portfolioDisplayLoaded(monitor) && Array.isArray(opt?.positions) && Array.isArray(opt?.open_orders) &&
++    Number.isInteger(opt.position_count) && opt.position_count===opt.positions.length &&
++    Number.isInteger(opt.open_order_count) && opt.open_order_count===opt.open_orders.length &&
++    ids.every(v=>typeof v==="string" && /^[A-Z]{1,6}\d{6}[CP]\d{8}$/.test(v)) &&
++    new Set(ids).size===ids.length && Number.isInteger(monitor.totals?.positions) &&
++    monitor.totals.positions===monitor.equities.position_count+opt.position_count;
++}
++
+ function normalizeEvent(row) {
+   const message = row?.message || row?.event || row?.title || "System event";
+   const type = String(row?.level || row?.type || row?.event_type || "INFO").toUpperCase();
+@@ -346,7 +362,7 @@
+   const protectionRead=useDisplayResource(`${API}/position_monitor/public_protection`,60000);
+   const livePositions=buildCommandPositions(tradeFloor,positionMonitor,protectionRead.data,
+     Boolean(protectionRead.error || readStates["/position_monitor/latest"]?.error));
+-  const portfolioLoaded = portfolioDisplayLoaded(positionMonitor, tradeFloor);
++  const portfolioLoaded = combinedBookLoaded(positionMonitor, Boolean(readStates["/position_monitor/latest"]?.error));
+   const portfolioTotals = useMemo(() => ({
+     marketValue: knownTotal(livePositions, "market_value"),
+     unrealizedPl: knownTotal(livePositions, "unrealized_pl"),
+@@ -440,7 +456,7 @@
+       />
+ 
+       <ProtectionEvidence data={protectionRead.data} error={protectionRead.error} />
+-      {positionMonitor?.equities?.broker === "public" && !portfolioLoaded && <div role="status" style={{color:"#fbbf24"}}>Public portfolio membership unverified. Returned rows may be incomplete; totals unavailable.</div>}
++      {positionMonitor?.equities?.broker === "public" && !portfolioLoaded && <div role="status" style={{color:"#fbbf24"}}>Combined book receipt unverified or stale. Independent returned rows may still be visible; combined totals unavailable.</div>}
+       <section className="workspace-overview" aria-label="Portfolio overview">
+         <div><span>HELD POSITIONS</span><strong>{portfolioLoaded ? livePositions.length : "--"}</strong><small>Equities + paper options</small></div>
+         <div><span>MARKET VALUE</span><strong>{!portfolioLoaded ? "--" : fmtMoney2(portfolioTotals.marketValue).replace("+", "")}</strong><small>Combined display, not deployable cash</small></div>
+@@ -456,7 +472,7 @@
+           <ScanFunnel scan={scan} scanFunnel={scanFunnel} pmSummary={pmSummary} gateDecision={gateDecision} livePositions={livePositions} />
+         </OpsPanel>
+ 
+-        <OpsPanel title="LIVE POSITIONS RISK HEAT" action={<Link to="/trade-floor" style={tinyLink}>RISK VIEW</Link>}>
++        <OpsPanel title="SAVED POSITIONS RISK HEAT" action={<Link to="/trade-floor" style={tinyLink}>RISK VIEW</Link>}>
+           <PositionHeat positions={livePositions} loaded={portfolioLoaded} />
+         </OpsPanel>
+ 
+--- a/frontend/src/components/CommandCenterLayout.test.jsx
++++ b/frontend/src/components/CommandCenterLayout.test.jsx
+@@ -1,6 +1,6 @@
+ import React from "react";
+ import { renderToString } from "react-dom/server.node";
+-import { ScanFunnel, PositionHeat, portfolioDisplayLoaded, GateConsole, QualityMatrix } from "./CommandCenterPage";
++import { ScanFunnel, PositionHeat, portfolioDisplayLoaded, combinedBookLoaded, GateConsole, QualityMatrix } from "./CommandCenterPage";
+ 
+ jest.mock("./CrtShell", () => ({ tokens: { accent: "#d7bd68", accent2: "#7df7de", muted: "#7d8796", labelLight: "#ddd" }, CrtShell: ({ children }) => <div>{children}</div> }));
+ jest.mock("sonner", () => ({ toast: jest.fn() }));
+@@ -86,3 +86,19 @@
+   expect(result).toContain("not current probe");
+   expect(text(<QualityMatrix admin={{integrations:[{key:"x",name:"Old",ok:true}]}}/>)).not.toContain("LIVE");
+ });
++
++
++test("Public received empty list does not imply the combined options book is empty",()=>{
++  const stamp=new Date().toISOString();
++  const monitor={snapshot_at:stamp,equities:{broker:"public",status:"OBSERVED",account:{account_identity_status:"MATCHED_RESPONSE"},positions:[],open_orders:[],position_count:0,open_order_count:0,
++    membership_evidence:{scope:"RECEIVED_LISTS_ONLY",positions_status:"CONSISTENT_RECEIVED_LIST",orders_status:"CONSISTENT_RECEIVED_LIST",raw_position_count:0,normalized_position_count:0,raw_order_count:0,normalized_open_order_count:0,terminal_order_count:0}},
++    options:{positions:[],open_orders:[],position_count:0,open_order_count:0},totals:{positions:0}};
++  expect(portfolioDisplayLoaded(monitor)).toBe(true);
++  expect(combinedBookLoaded(monitor)).toBe(false);
++  monitor.display_book_receipt={version:1,state:"RETURNED_SCOPES",execution_authority:false,equities_observed:true,options_positions_observed:true,options_orders_observed:true,stale:false,snapshot_at:stamp};
++  expect(combinedBookLoaded(monitor)).toBe(true);
++  expect(combinedBookLoaded(monitor,true)).toBe(false);
++  expect(combinedBookLoaded(monitor,false,Date.parse(stamp)+181000)).toBe(false);
++  monitor.display_book_receipt.options_positions_observed=false;
++  expect(combinedBookLoaded(monitor)).toBe(false);
++});
