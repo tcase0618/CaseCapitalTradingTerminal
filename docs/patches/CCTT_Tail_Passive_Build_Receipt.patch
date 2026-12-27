@@ -1,0 +1,521 @@
+--- a/backend/services/tail_hunter.py
++++ b/backend/services/tail_hunter.py
+@@ -7,6 +7,8 @@
+ from __future__ import annotations
+ 
+ import math
++import hashlib
++import json
+ import re
+ from datetime import datetime, timedelta, timezone
+ from typing import Any
+@@ -261,6 +263,55 @@
+     db = get_db()
+     scan = await db.scan_results.find_one({}, {"_id": 0}, sort=[("finished_at", -1)])
+     return scan, (scan or {}).get("results") or []
++
++
++def _tail_stamp(value):
++    if not isinstance(value, str):
++        return None
++    try:
++        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return dt if dt.tzinfo and dt <= datetime.now(timezone.utc) else None
++    except (ValueError, OverflowError):
++        return None
++
++
++def _tail_rows_digest(rows, scan_stamp, built_at):
++    scan, built = _tail_stamp(scan_stamp), _tail_stamp(built_at)
++    if not scan or not built or scan > built or not isinstance(rows, list) or len(rows)>50:
++        return None
++    seen = set()
++    try:
++        for row in rows:
++            if not isinstance(row,dict):
++                return None
++            cid=row.get("candidate_id")
++            stamp=_tail_stamp(row.get("created_at"))
++            inst=row.get("instrument")
++            if (not isinstance(cid,str) or not cid or cid in seen or row.get("lane")!="TAIL"
++                or not stamp or not scan<=stamp<=built or row.get("scan_finished_at")!=scan_stamp
++                or type(row.get("manual_fire_ready")) is not bool or not isinstance(inst,dict)):
++                return None
++            symbol=inst.get("symbol")
++            match=OCC_SYMBOL_RE.fullmatch(symbol) if isinstance(symbol,str) else None
++            if (not match or match.group(1)!=row.get("ticker") or match.group(3)!="C"
++                or inst.get("contractSymbol")!=symbol or inst.get("type")!="C"
++                or datetime.strptime(match.group(2),"%y%m%d").date().isoformat()!=str(inst.get("expiration"))[:10]):
++                return None
++            seen.add(cid)
++        clean=sorted(({k:v for k,v in row.items() if k!="_id"} for row in rows),key=lambda row:row["candidate_id"])
++        return hashlib.sha256(json.dumps(clean,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
++    except (ValueError,TypeError,OverflowError):
++        return None
++
++
++def _tail_build_receipt(rows, scan_stamp, limit, built_at, scan_valid, rejected):
++    digest=_tail_rows_digest(rows,scan_stamp,built_at) if scan_valid and type(limit) is int and 0<limit<=50 and len(rows)<=limit else None
++    return {"version":1,"saved":bool(digest),"digest":digest,"generated_at":built_at,
++            "scan_finished_at":scan_stamp,"requested_limit":limit,"returned_rows":len(rows) if digest else None,
++            "saved_ready":sum(row.get("manual_fire_ready") is True for row in rows) if digest else None,
++            "rejected_rows":len(rejected),
++            "provider_unverified_rows":sum(row.get("reason") in {"chain_unavailable","alpaca_execution_grade_chain_required"} for row in rejected),
++            "basis":"SAVED_CURRENT_RULE_BUILD_NOT_EXECUTION_CLEARANCE"}
+ 
+ 
+ async def build_tail_candidates(limit: int = 25, persist: bool = True) -> dict[str, Any]:
+@@ -366,9 +417,20 @@
+         await db.tail_hunter_candidates.delete_many({})
+         if out:
+             await db.tail_hunter_candidates.insert_many(out)
++    built_at=_now()
++    build_receipt=_tail_build_receipt(out,(scan or {}).get("finished_at"),limit,built_at,
++                                    isinstance(scan,dict) and isinstance(scan.get("results"),list),rejected)
++    if persist:
++        try:
++            await db.bot_state.update_one({"_id":"tail_hunter_display_latest"},{"$set":build_receipt},upsert=True)
++        except Exception:
++            build_receipt={**build_receipt,"saved":False}
++    else:
++        build_receipt={**build_receipt,"saved":False}
+     return {
+         "ok": True,
+-        "generated_at": _now(),
++        "generated_at": built_at,
++        "display_build_receipt": build_receipt,
+         "scan_finished_at": (scan or {}).get("finished_at") if scan else None,
+         "candidates": out,
+         "summary": {
+@@ -385,6 +447,56 @@
+     db = get_db()
+     rows = await db.tail_hunter_candidates.find({}, {"_id": 0}).sort("pm_score", -1).to_list(50)
+     return {"ok": True, "generated_at": _now(), "candidates": rows, "status": await status(), "policy": policy()}
++
++
++async def display_tail_candidates():
++    """Bounded saved reads only. Historical qualification is not a fire permit."""
++    out={"ok":True,"generated_at":None,"candidates":[],
++         "summary":{"candidates":None,"ready":None,"saved_ready":None},
++         "display_receipt":{"version":1,"display_only":True,"state":"UNAVAILABLE","execution_authority":False},
++         "status":{"basis":"RECORDED_TERMINAL_LEDGER_COUNTS","recorded_active_tail":None,
++                   "recorded_shots_this_week":None,"concurrent_remaining":None,"weekly_remaining":None},
++         "policy":policy()}
++    for name,reader in (("recorded_active_tail",_active_tail_count),("recorded_shots_this_week",_shots_this_week)):
++        try:
++            n=await reader()
++            if type(n) is int and n>=0:
++                out["status"][name]=n
++        except Exception:
++            pass
++    try:
++        db=get_db()
++        rows=await db.tail_hunter_candidates.find({},{"_id":0}).sort("pm_score",-1).to_list(51)
++        receipt=await db.bot_state.find_one({"_id":"tail_hunter_display_latest"},{"_id":0})
++        scan=await db.scan_results.find_one({},{"_id":0,"finished_at":1},sort=[("finished_at",-1)])
++        if not receipt:
++            out["display_receipt"]["state"]="LEGACY_UNVERIFIED" if rows else "UNAVAILABLE"
++            return out
++        stamp=receipt.get("scan_finished_at")
++        built=receipt.get("generated_at")
++        digest=_tail_rows_digest(rows,stamp,built)
++        if (receipt.get("version")!=1 or receipt.get("saved") is not True or not digest
++            or receipt.get("digest")!=digest or type(receipt.get("returned_rows")) is not int
++            or receipt["returned_rows"]!=len(rows) or type(receipt.get("requested_limit")) is not int
++            or not len(rows)<=receipt["requested_limit"]<=50
++            or type(receipt.get("saved_ready")) is not int
++            or receipt["saved_ready"]!=sum(row.get("manual_fire_ready") is True for row in rows)):
++            out["display_receipt"]["state"]="UNVERIFIED"
++            return out
++        latest=(scan or {}).get("finished_at")
++        current=(latest==stamp and _tail_stamp(latest) and (datetime.now(timezone.utc)-_tail_stamp(built)).total_seconds()<=120
++                 and (datetime.now(timezone.utc)-_tail_stamp(stamp)).total_seconds()<=900)
++        out.update(generated_at=built,
++                   scan_finished_at=stamp,
++                   candidates=[{**row,"saved_manual_fire_ready":row["manual_fire_ready"],"manual_fire_ready":None,"display_only":True} for row in rows],
++                   summary={"candidates":len(rows),"ready":None,"saved_ready":receipt["saved_ready"]})
++        out["display_receipt"].update(state="SAVED_MATCH" if current else "SAVED_STALE",
++            digest=digest,generated_at=built,scan_finished_at=stamp,latest_scan_finished_at=latest,
++            returned_rows=len(rows),provider_unverified_rows=receipt.get("provider_unverified_rows"),
++            basis="SAVED_CURRENT_RULE_BUILD_NOT_EXECUTION_CLEARANCE")
++    except Exception:
++        pass
++    return out
+ 
+ 
+ def policy() -> dict[str, Any]:
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -2971,7 +2971,7 @@
+ @api.get("/options_desk/tail")
+ async def options_desk_tail():
+     from services import tail_hunter
+-    return await tail_hunter.latest_tail_candidates()
++    return await tail_hunter.display_tail_candidates()
+ 
+ 
+ @api.post("/options_desk/tail/refresh")
+--- /dev/null
++++ b/backend/tests/test_tail_display_receipts.py
+@@ -0,0 +1,100 @@
++from datetime import datetime, timezone, timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock,Mock
++import pytest
++import server
++from services import tail_hunter as t, portfolio_manager as pm, options_engine, options_desk
++
++NOW=datetime.now(timezone.utc)
++STAMP=(NOW-timedelta(minutes=1)).isoformat()
++SYMBOL="AAA"+(NOW.date()+timedelta(days=14)).strftime("%y%m%d")+"C00010000"
++EXP=(NOW.date()+timedelta(days=14)).isoformat()
++
++def fixture(monkeypatch,rows=(),saved=None,scan=STAMP):
++    queue=SimpleNamespace(find=Mock(return_value=SimpleNamespace(sort=Mock(return_value=SimpleNamespace(to_list=AsyncMock(return_value=list(rows)))))),
++        delete_many=AsyncMock(),insert_many=AsyncMock())
++    state=SimpleNamespace(find_one=AsyncMock(return_value=saved),update_one=AsyncMock())
++    db=SimpleNamespace(tail_hunter_candidates=queue,bot_state=state,
++        scan_results=SimpleNamespace(find_one=AsyncMock(return_value={"finished_at":scan,"results":[]} if scan else None)),
++        tail_hunter_risk_checks=SimpleNamespace(find_one=AsyncMock(return_value=None)))
++    monkeypatch.setattr(t,"get_db",lambda:db)
++    monkeypatch.setattr(t,"_active_tail_count",AsyncMock(return_value=0))
++    monkeypatch.setattr(t,"_shots_this_week",AsyncMock(return_value=1))
++    monkeypatch.setattr(pm,"evaluate_rows",Mock(return_value=[]))
++    monkeypatch.setattr(options_engine,"get_options_data",AsyncMock(return_value={}))
++    return db
++
++def candidate(**kw):
++    return {"candidate_id":"tail-a","ticker":"AAA","lane":"TAIL","created_at":STAMP,"scan_finished_at":STAMP,
++            "manual_fire_ready":True,"instrument":{"symbol":SYMBOL,"contractSymbol":SYMBOL,"expiration":EXP,"type":"C","ask":.5,"bid":.45},
++            **kw}
++
++@pytest.mark.asyncio
++async def test_legacy_saved_queue_does_not_certify_ready_or_empty(monkeypatch):
++    db=fixture(monkeypatch,[candidate()])
++    r=await server.options_desk_tail()
++    assert r["display_receipt"]["state"]=="LEGACY_UNVERIFIED"
++    assert r["summary"]["candidates"] is None and r["summary"]["ready"] is None
++    assert r["candidates"]==[]
++    assert r["status"]["recorded_shots_this_week"]==1
++    assert r["status"]["weekly_remaining"] is None
++    db.tail_hunter_candidates.delete_many.assert_not_awaited()
++    options_engine.get_options_data.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_explicit_empty_build_records_scan_scope_and_saved_zero(monkeypatch):
++    db=fixture(monkeypatch)
++    r=await t.build_tail_candidates()
++    assert r["display_build_receipt"]["saved"] is True
++    db.bot_state.find_one.return_value=db.bot_state.update_one.call_args.args[1]["$set"]
++    view=await server.options_desk_tail()
++    assert view["display_receipt"]["state"]=="SAVED_MATCH"
++    assert view["summary"]["candidates"]==0 and view["summary"]["ready"] is None
++    db.scan_results.find_one.return_value={"finished_at":NOW.isoformat(),"results":[]}
++    assert (await server.options_desk_tail())["display_receipt"]["state"]=="SAVED_STALE"
++
++@pytest.mark.asyncio
++async def test_mixed_or_tampered_rows_never_look_like_fresh_approval(monkeypatch):
++    row=candidate()
++    db=fixture(monkeypatch,[row])
++    receipt=t._tail_build_receipt([row],STAMP,25,NOW.isoformat(),True,[])
++    db.bot_state.find_one.return_value=receipt
++    view=await server.options_desk_tail()
++    assert view["display_receipt"]["state"]=="SAVED_MATCH"
++    assert view["candidates"][0]["manual_fire_ready"] is None
++    assert view["candidates"][0]["saved_manual_fire_ready"] is True
++    assert view["summary"]["saved_ready"]==1
++    row["instrument"]["symbol"]="WRONG"
++    assert (await server.options_desk_tail())["display_receipt"]["state"]=="UNVERIFIED"
++
++@pytest.mark.asyncio
++async def test_persistence_error_and_ledger_outage_are_not_success_claim(monkeypatch):
++    db=fixture(monkeypatch)
++    db.bot_state.update_one.side_effect=RuntimeError("fixture secret")
++    r=await t.build_tail_candidates()
++    assert r["ok"] is True and r["display_build_receipt"]["saved"] is False
++    t._active_tail_count.side_effect=RuntimeError("fixture secret")
++    view=await server.options_desk_tail()
++    assert view["status"]["recorded_active_tail"] is None and view["status"]["recorded_shots_this_week"]==1
++    assert "fixture secret" not in str(view)
++
++@pytest.mark.asyncio
++async def test_nonempty_builder_keeps_original_strategy_fields_and_binds_saved_rows(monkeypatch):
++    db=fixture(monkeypatch)
++    db.scan_results.find_one.return_value={"finished_at":STAMP,"results":[{"ticker":"AAA"}]}
++    pm.evaluate_rows.return_value=[{"ticker":"AAA","action":"WATCH","pm_score":80}]
++    options_engine.get_options_data.return_value={"data_provider":"ALPACA_OPTIONS","data_quality":"EXECUTION_GRADE"}
++    monkeypatch.setattr(options_desk,"_execution_grade_allowed",lambda _:True)
++    monkeypatch.setattr(options_desk,"OPTIONS_EXECUTION_ENABLED",True)
++    monkeypatch.setattr(options_desk,"paper_only",lambda:True)
++    monkeypatch.setattr(t,"tail_contract_from_chain",lambda _:{"symbol":SYMBOL,"contractSymbol":SYMBOL,"expiration":EXP,"type":"C","ask":.5})
++    monkeypatch.setattr(t,"gate_check",lambda *a:(True,["one","two"]))
++    r=await t.build_tail_candidates()
++    assert r["display_build_receipt"]["saved"] is True and r["candidates"][0]["manual_fire_ready"] is True
++    rows=db.tail_hunter_candidates.insert_many.call_args.args[0]
++    assert rows[0]["contracts"]==2
++    db.tail_hunter_candidates.find.return_value.sort.return_value.to_list.return_value=rows
++    db.bot_state.find_one.return_value=db.bot_state.update_one.call_args.args[1]["$set"]
++    read=await server.options_desk_tail()
++    assert read["display_receipt"]["digest"]==r["display_build_receipt"]["digest"]
++    assert read["candidates"][0]["manual_fire_ready"] is None
+--- a/frontend/src/components/OptionsDeskPage.jsx
++++ b/frontend/src/components/OptionsDeskPage.jsx
+@@ -24,6 +24,7 @@
+   const [trades, setTrades] = useState(null);
+   const [leaps, setLeaps] = useState(null);
+   const [tail, setTail] = useState(null);
++  const [manualTail, setManualTail] = useState(null);
+   const [expectancy, setExpectancy] = useState(null);
+   const [activeView, setActiveView] = useState("DESK");
+   const [selected, setSelected] = useState(null);
+@@ -66,7 +67,9 @@
+   const savedQueue = candidates?.snapshot_receipt?.display_only === true;
+   const queueUnavailable = savedQueue && candidates?.summary?.total == null;
+   const deskExecutionReady = accountEvidenceReady && !savedQueue && !display.states["/options_desk/candidates"]?.error;
+-  const tailExecutionReady = accountEvidenceReady && !display.states["/options_desk/tail"]?.error;
++  const tailReadFailed = Boolean(display.states["/options_desk/tail"]?.error);
++  const tailManualConfirmed = tailBuildConfirmed(tail,manualTail,tailReadFailed);
++  const tailExecutionReady = accountEvidenceReady && account?.paper_only===true && account?.route?.ok===true && account?.route?.paper_only===true && tailManualConfirmed;
+   const acct = account?.account || {};
+   const deskSummary = {
+     total: deskRows.length,
+@@ -86,7 +89,7 @@
+   const accountLabel = account == null ? "UNAVAILABLE" :
+     display.states["/options_desk/account"]?.error ? "LAST LOADED" :
+     account.ok !== true ? "UNAVAILABLE" : account.paper_only === true && account.route?.ok === true && account.route?.paper_only === true ? "PAPER ACCOUNT" : "ACCOUNT ROUTE UNVERIFIED";
+-  const tailRows = deskRowsOnly(tail?.candidates);
++  const tailRows = savedTailRows(tail).map(row=>({...row, manual_fire_ready: tailManualConfirmed && row.saved_manual_fire_ready===true && manualTail.candidates.some(c=>c.candidate_id===row.candidate_id && c.instrument?.symbol===row.instrument?.symbol && c.manual_fire_ready===true)}));
+   const tailReady = tailRows.filter(r => r.manual_fire_ready);
+   const selectedOpenPosition = openPositions.find(row => selectedPosition && row.symbol === selectedPosition.symbol) || openPositions[0] || null;
+   const tradeBySymbol = useMemo(() => {
+@@ -196,13 +199,20 @@
+   };
+ 
+   const refreshTail = async () => {
++    setManualTail(null);
+     setBusy(true);
+     setMessage("");
+     try {
+       const r = await guardedPost(`${API}/options_desk/tail/refresh`);
+-      setTail(r.data);
++      setManualTail(r.data);
+       setSelectedTail(deskRowsOnly(r.data?.candidates)[0] || null);
+-      setMessage(`TAIL HUNTER REFRESHED: ${r.data.summary?.ready ?? "—"} READY`);
++      const resource=displayResource(`${API}/options_desk/tail`);
++      await resource.refreshAfterMutation();
++      const read=resource.getSnapshot();
++      if (!tailBuildConfirmed(read.data,r.data,Boolean(read.error))) {
++        setManualTail(null);
++        setMessage("TAIL BUILD SAVED · CURRENT TICKET NOT CONFIRMED");
++      } else setMessage("TAIL HUNTER BUILD SAVED · SERVER RECHECK REQUIRED");
+     } catch (error) {
+       setMessage(`NOT CONFIRMED: ${error.message}`);
+     } finally {
+@@ -211,7 +221,8 @@
+   };
+ 
+   const executeTail = async candidate => {
+-    if (!candidate?.manual_fire_ready || !tailExecutionReady) return;
++    if (!candidate?.manual_fire_ready || !tailExecutionReady || !tailBuildConfirmed(tail,manualTail,tailReadFailed)) return;
++    setManualTail(null);
+     setBusy(true);
+     setMessage("");
+     try {
+@@ -258,7 +269,7 @@
+         <Stat label="OPTION/BOTH" value={!queueUnavailable && Array.isArray(candidates?.candidates) ? deskSummary.option + deskSummary.both : "-"} sub="PM ROUTED" color="#fbbf24" />
+         <Stat label="DAILY PREMIUM" value={accountLabel==="PAPER ACCOUNT"?money(account?.daily_premium_used):"-"} sub={`/ ${money(account?.daily_premium_cap)} CAP`} color="#fbbf24" />
+         <Stat label="LIVE DATA" value={savedQueue ? "UNKNOWN" : `${num(dataPolicy.alpaca_refreshes_used, 0)}/${num(dataPolicy.alpaca_refresh_limit, 0)}`} sub="SCORE-FIRST ALPACA" color={accent2} />
+-        <Stat label="TAIL READY" value={Array.isArray(tail?.candidates) ? `${tailReady.length}/${tailRows.length}` : "-/-"} sub={`${num(tail?.status?.active_tail, 0)} ACTIVE`} color={tailReady.length ? "#4ade80" : "#fbbf24"} />
++        <Stat label="TAIL SAVED PASSES" value={tail?.summary?.saved_ready ?? "UNKNOWN"} sub="SAVED QUALIFICATION ONLY" color="#fbbf24" />
+         <Stat label="RECORDED STOP THRESHOLD" value={riskView.recorded && finiteNumber(risk.hard_stop_pct)!=null ? risk.hard_stop_pct+"%" : "UNKNOWN"} sub={riskCount+" RECORDED CHECKS"} color={muted} />
+         <Stat label="THETA WATCH" value={riskView.coverage ? riskView.rows.filter(c => c.theta_status === "WATCH" && finiteNumber(c.theta)!=null).length : "UNKNOWN"} sub="RECORDED DECAY FLAGS" color="#fbbf24" />
+       </div>
+@@ -304,6 +315,9 @@
+       ) : activeView === "TAIL" ? (
+         <TailHunterPanel
+           data={tail}
++          rows={tailRows}
++          failed={tailReadFailed}
++          manualConfirmed={tailManualConfirmed}
+           busy={busy}
+           selected={selectedTail ? tailRows.find(row => row.candidate_id === selectedTail.candidate_id) : tailReady[0] || tailRows[0]}
+           executionReady={tailExecutionReady}
+@@ -486,18 +500,46 @@
+   );
+ }
+ 
+-function TailHunterPanel({ data, busy, selected, executionReady, onSelect, onRefresh, onExecute }) {
+-  const candidates = deskRowsOnly(data?.candidates);
+-  const ready = candidates.filter(c => c.manual_fire_ready);
++function savedTailRows(data) {
++  const r=data?.display_receipt;
++  if (r?.version!==1 || r.display_only!==true || r.execution_authority!==false ||
++      !["SAVED_MATCH","SAVED_STALE"].includes(r.state) || !/^[0-9a-f]{64}$/.test(r.digest||"") ||
++      !Array.isArray(data?.candidates) || r.returned_rows!==data.candidates.length ||
++      data.summary?.candidates!==data.candidates.length) return [];
++  const rows=data.candidates;
++  if (rows.some(row=>!row || typeof row.candidate_id!=="string" || !row.candidate_id ||
++       row.manual_fire_ready!==null || typeof row.saved_manual_fire_ready!=="boolean" ||
++       typeof row.instrument?.symbol!=="string" || parseOptionRoot(row.instrument.symbol)!==row.ticker ||
++       !/C\d{8}$/.test(row.instrument.symbol)) ||
++       new Set(rows.map(row=>row.candidate_id)).size!==rows.length) return [];
++  return rows;
++}
++function tailBuildConfirmed(saved,manual,failed,now=Date.now()) {
++  const r=saved?.display_receipt,b=manual?.display_build_receipt;
++  const generated=Date.parse(r?.generated_at),scan=Date.parse(r?.scan_finished_at);
++  return !failed && r?.state==="SAVED_MATCH" && b?.version===1 && b.saved===true &&
++    r.digest===b.digest && r.generated_at===b.generated_at && r.scan_finished_at===b.scan_finished_at &&
++    r.scan_finished_at===r.latest_scan_finished_at && Number.isFinite(generated) &&
++    generated<=now && now-generated<=120000 && Number.isFinite(scan) && scan<=now && now-scan<=900000 &&
++    Array.isArray(manual?.candidates) && savedTailRows(saved).length===r.returned_rows &&
++    manual.candidates.length===r.returned_rows;
++}
++
++function TailHunterPanel({ data, rows, failed, manualConfirmed, busy, selected, executionReady, onSelect, onRefresh, onExecute }) {
++  const candidates = rows || [];
+   const status = data?.status || {};
+   const policy = data?.policy || {};
+   const active = selected;
++  const stamp=Date.parse(data?.display_receipt?.generated_at);
++  const scanStamp=Date.parse(data?.display_receipt?.scan_finished_at);
++  const state=failed ? "LAST LOADED · READ FAILED" : data?.display_receipt?.state === "SAVED_MATCH" && (Date.now()-stamp>120000 || Date.now()-scanStamp>900000) ? "SAVED_STALE" : data?.display_receipt?.state || "UNVERIFIED";
+   return (
+     <div>
++      <div role="status" style={dataPolicyBox}>TAIL RECEIPT · {state} · {data?.display_receipt?.scan_finished_at || "SCAN UNKNOWN"}. {manualConfirmed ? "Explicit saved build confirmed; server recheck required." : "Saved research is not execution clearance. Refresh to obtain a new ticket."}</div>
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 18, flexWrap: "wrap" }}>
+-        <Stat label="TAIL READY" value={`${ready.length}/${candidates.length}`} sub="CAPPED CALL SHOTS" color={ready.length ? "#4ade80" : "#fbbf24"} accentBar />
+-        <Stat label="ACTIVE TAIL" value={status.active_tail ?? 0} sub={`${status.concurrent_remaining ?? 0} SLOTS LEFT`} color={Number(status.concurrent_remaining) > 0 ? accent2 : "#f87171"} />
+-        <Stat label="WEEKLY SHOTS" value={status.shots_this_week ?? 0} sub={`${status.weekly_remaining ?? 0} LEFT`} color="#fbbf24" />
++        <Stat label="SAVED TAIL PASSES" value={data?.summary?.saved_ready ?? "UNKNOWN"} sub="HISTORICAL QUALIFICATION" color="#fbbf24" accentBar />
++        <Stat label="RECORDED ACTIVE TAIL" value={status.recorded_active_tail ?? "UNKNOWN"} sub="TERMINAL LEDGER ONLY" color={accent2} />
++        <Stat label="RECORDED WEEKLY SHOTS" value={status.recorded_shots_this_week ?? "UNKNOWN"} sub="NOT BROKER FILLS OR AVAILABLE SLOTS" color="#fbbf24" />
+         <Stat label="SHOT SIZE" value={money(policy.shot_size_usd)} sub="MAX PREMIUM" color={accent} />
+         <Stat label="EXIT MODEL" value="+100%" sub="SELL HALF / 40% TRAIL" color="#4ade80" />
+       </div>
+@@ -507,31 +549,31 @@
+       <div className="options-owned-grid" style={deskGrid}>
+         <Card title="TAIL HUNTER QUEUE" accentColor="#fbbf24">
+           <SimpleTable
+-            empty="No Tail Hunter candidates. Run a fresh options sweep after a scan."
+-            head={["TICKER", "READY", "PM", "CONTRACT", "DTE", "DELTA", "ASK", "GATE"]}
++            empty={data?.summary?.candidates===0 ? "No rows in saved build. Provider coverage may be incomplete." : "No verified saved Tail Hunter queue."}
++            head={["TICKER", "SAVED RESULT", "PM", "CONTRACT", "DTE", "DELTA", "ASK", "GATE"]}
+             rows={candidates.map(c => [
+               `$${c.ticker}`,
+-              c.manual_fire_ready ? "YES" : "NO",
++              c.saved_manual_fire_ready===true ? "SAVED PASS" : c.saved_manual_fire_ready===false ? "SAVED BLOCK" : "UNKNOWN",
+               num(c.pm_score, 1),
+               c.instrument?.symbol || "-",
+               c.instrument?.days_to_expiration || "-",
+               num(c.instrument?.delta, 2),
+               money(c.instrument?.ask),
+-              `${c.tail_gate?.count || 0}/5`,
++              `${c.tail_gate?.count ?? "UNKNOWN"}/5`,
+             ])}
+             onRowClick={(idx) => onSelect(candidates[idx])}
+           />
+         </Card>
+         <Card title="TAIL EXECUTION CARD" accentColor={active?.manual_fire_ready ? "#4ade80" : "#f87171"}>
+           {!active ? (
+-            <div style={{ color: muted, padding: 20 }}>Select a Tail Hunter ticket.</div>
++            <div style={{ color: muted, padding: 20 }}>Select a verified saved Tail Hunter ticket.<button disabled style={buttonStyle(dim)}>FIRE TAIL PAPER ORDER</button></div>
+           ) : (
+             <div>
+               <div style={{ color: accent, fontSize: 30, fontWeight: 900 }}>${active.ticker}</div>
+               <div style={{ color: muted, fontSize: 11, letterSpacing: "0.14em", marginBottom: 12 }}>{active.instrument?.symbol || "-"}</div>
+-              <PlanRow k="Status" v={active.manual_fire_ready ? "READY" : "BLOCKED"} color={active.manual_fire_ready ? "#4ade80" : "#f87171"} />
++              <PlanRow k="Status" v={active.manual_fire_ready ? "EXPLICIT BUILD · RECHECK" : "SAVED ONLY · NOT CLEARED"} color="#fbbf24" />
+               <PlanRow k="Shot Budget" v={money(active.risk_budget)} color={accent} />
+-              <PlanRow k="Contracts" v={active.contracts || 0} />
++              <PlanRow k="Contracts" v={active.contracts ?? "UNKNOWN"} />
+               <PlanRow k="Ask / Spread" v={`${money(active.instrument?.ask)} / ${num(active.instrument?.spread_pct, 1)}%`} color="#fbbf24" />
+               <PlanRow k="Delta / DTE" v={`${num(active.instrument?.delta, 2)} / ${active.instrument?.days_to_expiration || "-"}d`} color={accent2} />
+               <PlanRow k="Exit" v="+100% sells half, then 40% wide trail" color="#4ade80" />
+@@ -547,7 +589,7 @@
+               <button
+                 onClick={() => onExecute(active)}
+                 disabled={busy || !active.manual_fire_ready || !executionReady}
+-                style={{ ...buttonStyle("#4ade80"), width: "100%", marginTop: 14, opacity: active.manual_fire_ready ? 1 : 0.45 }}
++                style={{ ...buttonStyle("#4ade80"), width: "100%", marginTop: 14, opacity: active.manual_fire_ready && executionReady ? 1 : 0.45 }}
+               >
+                 FIRE TAIL PAPER ORDER
+               </button>
+@@ -560,10 +602,10 @@
+           empty="Policy unavailable."
+           head={["RULE", "VALUE", "WHY"]}
+           rows={[
+-            ["Max concurrent", policy.max_concurrent ?? 3, "Keeps tail exposure from eating the book"],
+-            ["Max shots/week", policy.max_shots_per_week ?? 4, "Controls churn and bad-catalyst overtrading"],
+-            ["Delta window", `${policy.delta_window?.[0] ?? 0.1}-${policy.delta_window?.[1] ?? 0.25}`, "Targets convex OTM calls"],
+-            ["DTE window", `${policy.dte_window?.[0] ?? 7}-${policy.dte_window?.[1] ?? 21} days`, "Enough time for catalyst without paying LEAPS premium"],
++            ["Max concurrent", policy.max_concurrent ?? "UNKNOWN", "Keeps tail exposure from eating the book"],
++            ["Max shots/week", policy.max_shots_per_week ?? "UNKNOWN", "Controls churn and bad-catalyst overtrading"],
++            ["Delta window", `${policy.delta_window?.[0] ?? "?"}-${policy.delta_window?.[1] ?? "?"}`, "Targets convex OTM calls"],
++            ["DTE window", `${policy.dte_window?.[0] ?? "?"}-${policy.dte_window?.[1] ?? "?"} days`, "Enough time for catalyst without paying LEAPS premium"],
+             ["Bank to grind", `${num(policy.bank_to_grind_pct * 100, 0)}%`, "Tail wins should fund repeatable grind risk"],
+           ]}
+         />
+--- a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
++++ b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+@@ -113,17 +113,38 @@
+   expect(container.querySelector('[role="alert"]').textContent).toContain("orders");
+ });
+ 
+-test("manual paper execution retains endpoint and candidate payload", async () => {
++test("manual paper execution retains its endpoint; Tail requires matching explicit build receipt", async () => {
+   const confirmation = jest.spyOn(window,"confirm").mockReturnValue(true);
+-  axios.post.mockResolvedValue({ data: { ok: true, order: { id: "paper-1" } } });
++  const stamp=new Date().toISOString(),digest="a".repeat(64);
++  const candidate={...ticket,candidate_id:"tail-1",instrument:{symbol:"AAPL261023C00100000"},manual_fire_ready:true};
++  const read={ok:true,generated_at:stamp,summary:{candidates:1,saved_ready:1},candidates:[{...candidate,manual_fire_ready:null,saved_manual_fire_ready:true}],display_receipt:{
++    version:1,state:"SAVED_MATCH",display_only:true,execution_authority:false,digest,generated_at:stamp,scan_finished_at:stamp,latest_scan_finished_at:stamp,returned_rows:1}};
++  const built={ok:true,candidates:[candidate],display_build_receipt:{version:1,saved:true,digest,generated_at:stamp,scan_finished_at:stamp}};
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/tail")?read:url.includes("/account")?{ok:true,paper_only:true,route:{ok:true,paper_only:true},account:{equity:20000}}:fixture(url)}));
++  axios.post.mockImplementation(url=>Promise.resolve({data:url.endsWith("/tail/refresh")?built:{ok:true,order:{id:"paper-1"}}}));
+   await mount();
+   expect(axios.post).not.toHaveBeenCalled();
+   await click("MANUAL FIRE PAPER ORDER");
+   expect(axios.post.mock.calls[0]).toEqual(["/api/options_desk/execute", { candidate_id: "candidate-1" }]);
+   await click("TAIL HUNTER");
++  expect([...container.querySelectorAll("button")].find(b=>b.textContent.trim()==="FIRE TAIL PAPER ORDER").disabled).toBe(true);
++  expect(container.textContent).toContain("SAVED PASS");
++  await click("REFRESH TAIL");
++  expect(axios.post.mock.calls[1][0]).toBe("/api/options_desk/tail/refresh");
++  expect([...container.querySelectorAll("button")].find(b=>b.textContent.trim()==="FIRE TAIL PAPER ORDER").disabled).toBe(false);
+   await click("FIRE TAIL PAPER ORDER");
+-  expect(axios.post.mock.calls[1]).toEqual(["/api/options_desk/tail/execute", { candidate_id: "tail-1" }]);
++  expect(axios.post.mock.calls[2]).toEqual(["/api/options_desk/tail/execute", { candidate_id: "tail-1" }]);
++  expect([...container.querySelectorAll("button")].find(b=>b.textContent.trim()==="FIRE TAIL PAPER ORDER").disabled).toBe(true);
+   confirmation.mockRestore();
++});
++
++test("Tail legacy and ledger outage show unknown, never fabricated available slots",async()=>{
++  await mount();await click("TAIL HUNTER");
++  expect(container.textContent).toContain("SAVED TAIL PASSES: UNKNOWN");
++  expect(container.textContent).toContain("RECORDED ACTIVE TAIL: UNKNOWN");
++  expect(container.textContent).not.toContain("SLOTS LEFT");
++  expect([...container.querySelectorAll("button")].find(b=>b.textContent.trim()==="FIRE TAIL PAPER ORDER").disabled).toBe(true);
++  expect(axios.post).not.toHaveBeenCalled();
+ });
+ 
+ test("all active mount reads abort on unmount without mutation", async () => {
+--- a/frontend/src/components/guardedPost.js
++++ b/frontend/src/components/guardedPost.js
+@@ -19,6 +19,7 @@
+   if (path.includes("/data_quality/remediate")) return "Remediate degraded data sources; this can run repair jobs";
+   if (path.includes("/scheduler/")) return "Run repairs which can restart trading jobs · " + path;
+   if (path.includes("/telegram/")) return "Send external Telegram messages · " + path;
++  if (path === "/options_desk/tail/refresh") return "Refresh and save Tail Hunter research candidates; no orders";
+   if (path === "/options_desk/leaps/refresh") return "Refresh and save read-only LEAPS research; no orders";
+   if (path.includes("/options_desk/")) return "Update options desk · risk or sync can close positions · " + path;
+   return "Change server state · " + path;
+@@ -60,6 +61,8 @@
+       throw new Error("Not confirmed · refresh counts missing");
+     if (["options_desk/candidates/refresh", "options_desk/tail/refresh", "options_desk/leaps/refresh"].includes(path) &&
+         !Array.isArray(d?.candidates)) throw new Error("Not confirmed · options candidates missing");
++    if (path === "options_desk/tail/refresh" && !(d?.ok === true && d?.display_build_receipt?.version === 1 && d.display_build_receipt.saved === true && /^[0-9a-f]{64}$/.test(d.display_build_receipt.digest || "") && Number.isFinite(Date.parse(d.display_build_receipt.generated_at))))
++      throw new Error("Not confirmed · Tail saved build receipt missing");
+     if (path === "options_desk/leaps/refresh" && !(d?.ok === true && d?.display_receipt?.version === 1 && ["SAVED","PARTIAL"].includes(d.display_receipt.state) && d.display_receipt.execution_authority === false && Number.isFinite(Date.parse(d.generated_at)) && Array.isArray(d.holdings)))
+       throw new Error("Not confirmed · LEAPS saved research receipt missing");
+     if (path === "options_desk/risk/check" && !Number.isFinite(d?.positions_checked))
