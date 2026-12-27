@@ -1,0 +1,610 @@
+--- a/backend/services/system_health.py
++++ b/backend/services/system_health.py
+@@ -148,3 +148,76 @@
+         "alpaca": alpaca,
+         "env": env,
+     }
++
++
++def display_database_initialized() -> bool:
++    """Only use the existing pool/schema; a display cannot initialize either."""
++    from . import postgres_store
++    return postgres_store._schema_ready is True and postgres_store._pool is not None
++
++
++def _display_stamp(value, now):
++    if not isinstance(value, str):
++        return None
++    try:
++        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return stamp.isoformat() if stamp.tzinfo and stamp <= now else None
++    except (ValueError, OverflowError):
++        return None
++
++
++async def display_overview() -> dict[str, Any]:
++    """Passive system diagnostics; never a broker or execution readiness probe."""
++    from . import backup_health, georisk
++    now = datetime.fromisoformat(_now())
++    database = {"ok": None, "counts": {}, "latest_scan_at": None, "reason": "database_not_initialized"}
++    book = {"status": "UNAVAILABLE", "snapshot_at": None,
++            "basis": "SAVED_PUBLIC_RECEIVED_EQUITY_LIST_ONLY"}
++    if display_database_initialized():
++        try:
++            received = await _db_counts()
++            counts = received.get("counts")
++            if (received.get("ok") is True and isinstance(counts, dict)
++                and all(type(v) is int and v >= 0 for v in counts.values())
++                and type(counts.get("scan_results")) is int):
++                database = {"ok": True, "counts": counts,
++                            "latest_scan_at": _display_stamp(received.get("latest_scan_at"), now),
++                            "reason": None}
++            else:
++                database["reason"] = "database_receipt_unverified"
++        except Exception as exc:
++            database["ok"] = False
++            database["reason"] = database_failure_reason(exc)
++        if database["ok"] is True:
++            try:
++                saved = await georisk._public_overlay(get_db(), now)
++                if saved.get("status") in {"SAVED_RECENT", "SAVED_STALE"}:
++                    at = _display_stamp(saved.get("snapshot_at"), now)
++                    if at:
++                        book.update(status=saved["status"], snapshot_at=at)
++            except Exception:
++                pass
++    backup = backup_health.status()
++    blockers = ["Execution, scanner, PM and learning readiness not assessed by this display."]
++    if database["ok"] is not True:
++        blockers.append("Database read unavailable or unverified")
++    if database["ok"] is True and not database["latest_scan_at"]:
++        blockers.append("No verified saved scan timestamp")
++    if book["status"] != "SAVED_RECENT":
++        blockers.append("Recent saved Public book not verified")
++    if not backup.get("ok"):
++        blockers.append("Backup completion record not recent or verified")
++    return {"generated_at": now.isoformat(),
++            "display_receipt": {"basis": "PASSIVE_DIAGNOSTICS", "execution_authority": False},
++            "protection_status": "NOT_ASSESSED" if database["ok"] is True else "UNVERIFIED",
++            "ready_for_scanning": None, "ready_for_pm": None,
++            "ready_for_trade_floor": None, "ready_for_journal_learning": None,
++            "database": database, "backup": backup,
++            "postgres": {"schema_initialized": display_database_initialized()},
++            "alpaca": {"ok": None, "reason": "not_probed_by_display"},
++            "public_book": book, "blockers": blockers,
++            "env": {"postgres": _mask(os.environ.get("POSTGRES_DSN")),
++                    "fred": _mask(os.environ.get("FRED_API_KEY")),
++                    "alpha_vantage": _mask(os.environ.get("ALPHA_VANTAGE_API_KEY")),
++                    "fmp": _mask(os.environ.get("FMP_API_KEY") or os.environ.get("FINANCIAL_MODELING_PREP_API_KEY") or os.environ.get("FINANCETOOLKIT_API_KEY")),
++                    "claude_disabled": os.environ.get("DISABLE_CLAUDE_ANALYSIS", "").lower() == "true"}}
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -670,7 +670,7 @@
+ @api.get("/system/health")
+ async def system_health():
+     from services import system_health as svc
+-    return await svc.overview()
++    return await svc.display_overview()
+ 
+ 
+ @api.post("/admin/backend_refresh")
+@@ -713,57 +713,48 @@
+ 
+     generated_at = datetime.now(timezone.utc).isoformat()
+     async def _status_probe():
++        if not health_svc.display_database_initialized():
++            raise RuntimeError("database_not_initialized")
+         return await asyncio.wait_for(status(), timeout=3.0)
+ 
+     async def _health_probe():
+-        return await asyncio.wait_for(health_svc.overview(), timeout=3.5)
++        return await asyncio.wait_for(health_svc.display_overview(), timeout=3.5)
+ 
+     status_result, health_result = await asyncio.gather(
+-        _status_probe(),
+-        _health_probe(),
+-        return_exceptions=True,
+-    )
+-    if isinstance(status_result, Exception):
+-        status_payload = {
+-            "bot": {"online": True, "db_available": False, "telegram_configured": bool(os.environ.get("TELEGRAM_BOT_TOKEN"))},
+-            "last_scan_at": None,
+-            "last_scan_summary": {},
+-            "stats": {},
+-            "diagnostics_error": str(status_result)[:180],
+-        }
+-    else:
+-        status_payload = status_result
+-    if isinstance(health_result, Exception):
+-        health = {
+-            "generated_at": generated_at,
+-            "ready_for_scanning": bool(status_payload.get("bot", {}).get("db_available")),
+-            "ready_for_pm": bool(status_payload.get("last_scan_at")),
+-            "ready_for_trade_floor": False,
+-            "ready_for_journal_learning": False,
+-            "blockers": [f"System health timed out: {str(health_result)[:120]}"],
+-            "database": {"ok": bool(status_payload.get("bot", {}).get("db_available")), "latest_scan_at": status_payload.get("last_scan_at")},
+-            "alpaca": {"ok": False, "reason": "health_probe_timeout"},
+-            "env": {},
+-        }
+-    else:
+-        health = health_result
+-
+-    db = get_db()
+-    xfactor_count = 0
++        _status_probe(), _health_probe(), return_exceptions=True)
++    status_payload = status_result if isinstance(status_result, dict) else {
++        "bot": {"online": True, "db_available": None,
++                "telegram_configured": bool(os.environ.get("TELEGRAM_BOT_TOKEN"))},
++        "last_scan_at": None, "last_scan_summary": {}, "stats": {},
++        "diagnostics_error": "status_read_unverified",
++    }
++    health = health_result if isinstance(health_result, dict) else {
++        "generated_at": generated_at, "ready_for_scanning": None,
++        "ready_for_pm": None, "ready_for_trade_floor": None,
++        "ready_for_journal_learning": None, "database": {"ok": None},
++        "public_book": {"status": "UNAVAILABLE"},
++        "blockers": ["System diagnostic read unavailable"], "env": {},
++    }
++    xfactor_count = None
+     earnings_cache = None
+-    try:
+-        cutoff = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+-        xfactor_count = await db.x_factor_alerts.count_documents({"fired_at": {"$gte": cutoff}})
+-    except Exception:
+-        xfactor_count = 0
+-    try:
+-        earnings_cache = await db.earnings_snapshots.find_one(
+-            {},
+-            {"_id": 0, "week_of": 1, "created_at": 1, "feature_version": 1, "total": 1},
+-            sort=[("created_at", -1)],
+-        )
+-    except Exception:
+-        earnings_cache = None
++    earnings_read = False
++    if health_svc.display_database_initialized() and health.get("database", {}).get("ok") is True:
++        async def _xfactor():
++            cutoff = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
++            return await asyncio.wait_for(get_db().x_factor_alerts.count_documents(
++                {"fired_at": {"$gte": cutoff}}), timeout=0.6)
++
++        async def _earnings():
++            return await asyncio.wait_for(get_db().earnings_snapshots.find_one(
++                {}, {"_id": 0, "week_of": 1, "created_at": 1, "feature_version": 1, "total": 1},
++                sort=[("created_at", -1)]), timeout=0.6)
++
++        n, earnings = await asyncio.gather(_xfactor(), _earnings(), return_exceptions=True)
++        if type(n) is int and n >= 0:
++            xfactor_count = n
++        if earnings is None or isinstance(earnings, dict):
++            earnings_cache = earnings
++            earnings_read = True
+ 
+     installer = ROOT_DIR.parent / "frontend" / "src-tauri" / "target" / "x86_64-pc-windows-msvc" / "release" / "bundle" / "nsis" / "CaseCapitalTradingTerminal_0.1.1_x64-setup.exe"
+     source_state = {
+@@ -773,22 +764,26 @@
+         "installer_exists": installer.exists(),
+     }
+ 
++    database_ok = health.get("database", {}).get("ok")
++    status_ok = status_payload.get("bot", {}).get("db_available")
++    db_ok = True if database_ok is True and status_ok is True else False if database_ok is False or status_ok is False else None
++    scan_at = health.get("database", {}).get("latest_scan_at") if db_ok is True else None
++    book_status = health.get("public_book", {}).get("status", "UNAVAILABLE")
+     checklist = [
+-        {"key": "backend", "label": "Backend API", "ok": True, "detail": "FastAPI responding on 127.0.0.1:8001"},
+-        {"key": "postgres", "label": "PostgreSQL", "ok": bool(status_payload.get("bot", {}).get("db_available")), "detail": health.get("database", {}).get("reason") or "database reachable"},
+-        {"key": "latest_scan", "label": "Latest Scan", "ok": bool(status_payload.get("last_scan_at") or health.get("database", {}).get("latest_scan_at")), "detail": status_payload.get("last_scan_at") or health.get("database", {}).get("latest_scan_at") or "no scan saved"},
+-        {"key": "pm", "label": "Portfolio Manager", "ok": bool(health.get("ready_for_pm")), "detail": "latest scan available" if health.get("ready_for_pm") else "waiting for scan state"},
+-        {"key": "trade_floor", "label": "Trade Floor", "ok": bool(health.get("ready_for_trade_floor")), "detail": health.get("alpaca", {}).get("reason") or "execution account reachable"},
+-        {"key": "telegram", "label": "Telegram", "ok": bool(status_payload.get("bot", {}).get("telegram_configured")), "detail": "bot token configured" if status_payload.get("bot", {}).get("telegram_configured") else "bot token missing"},
+-        {"key": "earnings_cache", "label": "Earnings Cache", "ok": bool(earnings_cache), "detail": (earnings_cache or {}).get("created_at") or "no earnings cache"},
+-        {"key": "xfactor", "label": "X Factor Alerts", "ok": xfactor_count > 0, "detail": f"{xfactor_count} alerts in 2 days"},
++        {"key": "backend", "label": "Backend API response", "ok": True, "detail": "HTTP response received"},
++        {"key": "postgres", "label": "Database read", "ok": db_ok, "detail": "read confirmed" if db_ok is True else "read not confirmed"},
++        {"key": "latest_scan", "label": "Saved Scan", "ok": bool(scan_at) if db_ok is True else None, "detail": scan_at or "saved scan not verified"},
++        {"key": "pm", "label": "PM readiness", "ok": None, "detail": "not assessed by display"},
++        {"key": "trade_floor", "label": "Public book receipt", "ok": None, "detail": book_status + "; no execution clearance"},
++        {"key": "telegram", "label": "Telegram configuration", "ok": None, "detail": "token configured" if status_payload.get("bot", {}).get("telegram_configured") else "token not confirmed"},
++        {"key": "earnings_cache", "label": "Saved Earnings Cache", "ok": bool(earnings_cache) if earnings_read else None, "detail": (earnings_cache or {}).get("created_at") if earnings_read else "read unverified"},
++        {"key": "xfactor", "label": "X Factor Alerts", "ok": None, "detail": f"{xfactor_count} saved alerts in 2 days" if xfactor_count is not None else "count unavailable"},
+     ]
+-
+-    core_keys = {"backend", "postgres", "latest_scan", "pm"}
+-    core_ready = all(item["ok"] for item in checklist if item["key"] in core_keys)
++    core_ready = db_ok is True and bool(scan_at)
+ 
+     return {
+         "ok": core_ready,
++        "readiness_basis": "TERMINAL_DATA_LOADED_ONLY",
+         "generated_at": generated_at,
+         "app": {
+             "name": "CaseCapitalTradingTerminal",
+@@ -799,7 +794,7 @@
+             "platform": platform.platform(),
+         },
+         "backend": {
+-            "url": "http://127.0.0.1:8001",
++            "url": None,
+             "pid": os.getpid(),
+             "cwd": os.getcwd(),
+             "root": str(ROOT_DIR),
+@@ -809,8 +804,8 @@
+         "health": health,
+         "signals": {
+             "xfactor_2d": xfactor_count,
+-            "latest_scan_at": status_payload.get("last_scan_at"),
+-            "latest_scan_results": (status_payload.get("last_scan_summary") or {}).get("results_count"),
++            "latest_scan_at": scan_at,
++            "latest_scan_results": (status_payload.get("last_scan_summary") or {}).get("results_count") if db_ok is True and status_payload.get("last_scan_at") == scan_at else None,
+         },
+         "earnings_cache": earnings_cache,
+         "checklist": checklist,
+--- /dev/null
++++ b/backend/tests/test_diagnostics_display_receipts.py
+@@ -0,0 +1,72 @@
++from datetime import datetime, timezone, timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++import pytest
++import server
++from services import system_health as h, postgres_store as pg, georisk, backup_health
++
++NOW=datetime(2026,12,26,18,tzinfo=timezone.utc)
++def fixtures(monkeypatch, initialized=True):
++    monkeypatch.setattr(pg,"_schema_ready",initialized)
++    monkeypatch.setattr(pg,"_pool",object() if initialized else None)
++    monkeypatch.setattr(pg,"status",AsyncMock(return_value={"ready":True}))
++    monkeypatch.setattr(pg,"init_schema",AsyncMock(return_value=True))
++    monkeypatch.setattr(h,"_alpaca_probe",AsyncMock(return_value={"ok":True,"account":{"buying_power":"99999"}}))
++    monkeypatch.setattr(h,"_db_counts",AsyncMock(return_value={"ok":True,"counts":{"scan_results":3,"tf_trades":1},"latest_scan_at":NOW.isoformat()}))
++    monkeypatch.setattr(h,"_now",lambda:NOW.isoformat())
++    monkeypatch.setattr(georisk,"_public_overlay",AsyncMock(return_value={"status":"SAVED_RECENT","snapshot_at":NOW.isoformat(),"positions":[]}))
++    monkeypatch.setattr(h,"get_db",Mock(return_value=object()))
++    monkeypatch.setattr(backup_health,"status",lambda:{"ok":True,"status":"RECENT"})
++    monkeypatch.setattr(server,"status",AsyncMock(return_value={"bot":{"db_available":True,"telegram_configured":True},"last_scan_at":NOW.isoformat(),"last_scan_summary":{"results_count":5}}))
++    db=SimpleNamespace(x_factor_alerts=SimpleNamespace(count_documents=AsyncMock(return_value=0)),earnings_snapshots=SimpleNamespace(find_one=AsyncMock(return_value=None)))
++    monkeypatch.setattr(server,"get_db",lambda:db)
++    return db
++
++@pytest.mark.asyncio
++async def test_health_display_does_not_probe_broker_or_schema(monkeypatch):
++    fixtures(monkeypatch)
++    r=await server.system_health()
++    assert r["display_receipt"]["basis"]=="PASSIVE_DIAGNOSTICS"
++    assert r["ready_for_pm"] is None and r["ready_for_trade_floor"] is None
++    assert r["public_book"]["status"]=="SAVED_RECENT"
++    assert "99999" not in str(r)
++    h._alpaca_probe.assert_not_awaited(); pg.status.assert_not_awaited();pg.init_schema.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_offline_schema_no_initialization_no_reads(monkeypatch):
++    fixtures(monkeypatch,False)
++    r=await server.system_health()
++    assert r["database"]["ok"] is None
++    h._db_counts.assert_not_awaited()
++    pg.init_schema.assert_not_awaited();h._alpaca_probe.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_desktop_never_infers_pm_from_scan_and_reports_unknown_xfactor(monkeypatch):
++    db=fixtures(monkeypatch)
++    db.x_factor_alerts.count_documents.side_effect=RuntimeError("fixture-secret")
++    r=await server.desktop_diagnostics()
++    rows={x["key"]:x for x in r["checklist"]}
++    assert rows["pm"]["ok"] is None and rows["trade_floor"]["ok"] is None
++    assert rows["xfactor"]["ok"] is None and r["signals"]["xfactor_2d"] is None
++    assert r["ok"] is True and r["readiness_basis"]=="TERMINAL_DATA_LOADED_ONLY"
++    assert "fixture-secret" not in str(r)
++    assert r["backend"]["url"] is None
++    h._alpaca_probe.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_desktop_health_timeout_does_not_infer_success(monkeypatch):
++    fixtures(monkeypatch)
++    monkeypatch.setattr(h,"overview",AsyncMock(side_effect=TimeoutError("fixture-secret")))
++    monkeypatch.setattr(h,"display_overview",AsyncMock(side_effect=TimeoutError("fixture-secret")),raising=False)
++    r=await server.desktop_diagnostics()
++    assert r["ok"] is False
++    assert r["health"]["ready_for_pm"] is None
++    assert "fixture-secret" not in str(r)
++
++@pytest.mark.asyncio
++async def test_explicit_health_keeps_existing_active_probe(monkeypatch):
++    fixtures(monkeypatch)
++    r=await h.overview()
++    assert r["alpaca"]["ok"] is True
++    h._alpaca_probe.assert_awaited_once()
++    pg.status.assert_awaited_once()
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -1,3 +1,4 @@
++import { passiveDiagnostic, publicBookLabel } from "./SystemDiagnosticReceipt";
+ import { ProtectionEvidence } from "./PublicProtection";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import { guardedPost } from "./guardedPost";
+@@ -352,10 +353,10 @@
+   }), [livePositions]);
+   const integrationFailed = Boolean(readStates["/admin/integration_status"]?.error);
+   const pmSummary = pm?.summary || {};
+-  const account = health?.alpaca?.account || {};
+-  const scannerState = missionState(initialLoad, health?.ready_for_scanning, "READY", "BLOCKED");
+-  const pmState = missionState(initialLoad, health?.ready_for_pm, "READY", "WAITING");
+-  const tradeFloorState = missionState(initialLoad, health?.ready_for_trade_floor, "ARMED", "OFFLINE");
++  const healthReceipt = passiveDiagnostic(health, Boolean(readStates["/system/health"]?.error));
++  const scannerState = missionState(initialLoad, healthReceipt?.database?.ok, "DB READ", "READ FAILED");
++  const pmState = missionState(initialLoad, healthReceipt?.database?.ok === true ? Boolean(healthReceipt.database.latest_scan_at) : null, "SAVED SCAN", "NO SCAN");
++  const tradeFloorState = {value:publicBookLabel(healthReceipt),color:"#fbbf24"};
+   const gateFailed = Boolean(readStates["/execution_gate/overview"]?.error);
+   const gateView = executionGateDisplay(executionGate, gateFailed);
+   const gateDecision = gateView.label;
+@@ -396,7 +397,6 @@
+     try {
+       const { data } = await guardedPost(`${API}/admin/backend_refresh`);
+       setStatus(data.status || null);
+-      setHealth(data.health || null);
+       setManualIntegration(explicitIntegrationReceipt(data));
+       setPriceSource(data.price_source || null);
+       setBackendRefresh({ ok: true, at: data.refreshed_at || new Date().toISOString() });
+@@ -485,9 +485,8 @@
+             scannerState={scannerState}
+             pmState={pmState}
+             tradeFloorState={tradeFloorState}
+-            account={account}
+             pmSummary={pmSummary}
+-            health={health}
++            health={healthReceipt}
+             backendRefresh={backendRefresh}
+           />
+         </OpsPanel>
+@@ -860,19 +859,19 @@
+   ));
+ }
+ 
+-function SystemState({ scannerState, pmState, tradeFloorState, account, pmSummary, health, backendRefresh }) {
++function SystemState({ scannerState, pmState, tradeFloorState, pmSummary, health, backendRefresh }) {
+   const activeCount = finiteValue(pmSummary.active_count) ?? knownSum(finiteValue(pmSummary.accumulate), finiteValue(pmSummary.starter));
+   return (
+     <div>
+       <div className="command-mini-grid command-mini-grid-3" style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8 }}>
+-        <MissionTile label="Scanner" value={scannerState.value} color={scannerState.color} detail="scan state" />
+-        <MissionTile label="PM" value={pmState.value} color={pmState.color} detail={`${activeCount ?? "--"} active`} />
+-        <MissionTile label="Trade Floor" value={tradeFloorState.value} color={tradeFloorState.color} detail={health?.alpaca?.reason || "paper execution"} />
++        <MissionTile label="Scanner data" value={scannerState.value} color={scannerState.color} detail="not scanner readiness" />
++        <MissionTile label="PM data" value={pmState.value} color={pmState.color} detail={`${activeCount ?? "--"} active`} />
++        <MissionTile label="Public book" value={tradeFloorState.value} color={tradeFloorState.color} detail="saved receipt; not execution clearance" />
+       </div>
+       <div className="command-mini-grid command-mini-grid-4" style={{ marginTop: 10, display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 8 }}>
+         <MiniMetric k="MODE" v={pmSummary.mode || "--"} />
+         <MiniMetric k="REGIME" v={(pmSummary.regime?.status || "--").toUpperCase()} />
+-        <MiniMetric k="BUYING POWER" v={fmtMoney(account.buying_power)} />
++        <MiniMetric k="PUBLIC RECEIPT" v={health?.public_book?.snapshot_at ? fmtTime(health.public_book.snapshot_at) : "--"} />
+         <MiniMetric k="REFRESH" v={backendRefresh ? fmtTime(backendRefresh.at) : "AUTO"} color={backendRefresh?.ok === false ? "#f87171" : accent2} />
+       </div>
+     </div>
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -1,3 +1,4 @@
++import { passiveDiagnostic, publicBookLabel } from "./SystemDiagnosticReceipt";
+ import { retainedCurve, curveCoverage } from "./retainedCurve";
+ import { scannerBand, bandText, reportedPrice, reportedNumber, scannerTargetLabel } from "./ScannerEntryEvidence";
+ import PublicProtection from "./PublicProtection";
+@@ -162,7 +163,7 @@
+ 
+   useEffect(() => {
+     readGet(`${API}/system/health`)
+-      .then(r => setHealth(r.data))
++      .then(r => setHealth(passiveDiagnostic(r.data)))
+       .catch(() => setHealth(null));
+   }, [readGet]);
+ 
+@@ -306,7 +307,7 @@
+           load();
+         }}
+         refreshHealth={() => {
+-          readGet(`${API}/system/health`).then(r => setHealth(r.data)).catch(() => {});
++          readGet(`${API}/system/health`).then(r => setHealth(passiveDiagnostic(r.data))).catch(() => setHealth(null));
+         }}
+         refreshOptions={() => {
+           Promise.all([
+@@ -563,7 +564,7 @@
+   const totalRisk = equityRisk + optionRisk;
+   const totalCapital = data.totalCapital;
+   const riskPct = totalCapital > 0 ? (totalRisk / totalCapital) * 100 : NaN;
+-  const fundReady = Boolean(data.health?.ready_for_pm && data.optionsAccount?.ok);
++  const fundReady = false; // Display diagnostics never establish execution readiness.
+   return (
+     <>
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+@@ -864,9 +865,10 @@
+ }
+ 
+ function FundGovernanceView({ fund, rulesets, health, optionsAccount, refreshRules, refreshHealth }) {
++  health = passiveDiagnostic(health);
+   const isOptions = fund === "OPTIONS";
+   const active = pmRows(rulesets?.rulesets).find(r => r.active) || null;
+-  const healthOk = isOptions ? Boolean(optionsAccount?.ok && optionsAccount?.paper_only) : Boolean(health?.alpaca?.ok);
++  const healthOk = isOptions ? Boolean(optionsAccount?.ok && optionsAccount?.paper_only) : false;
+   return (
+     <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))", gap: 18 }}>
+       <Card title={`${fund} PM RULES`} accentColor={accent}>
+@@ -901,11 +903,11 @@
+             <PlanRow k="REASON" v={optionsAccount?.reason || "No diagnostic reason reported"} color={muted} />
+           </>
+         ) : !health ? (
+-          <div style={{ color: muted, padding: 20 }}>Loading equity health...</div>
++          <div style={{ color: muted, padding: 20 }}>Equity diagnostic receipt unavailable.</div>
+         ) : (
+           <>
+             <PlanRow k="TRADE FLOOR DIAGNOSTIC" v={diagnostic(health.ready_for_trade_floor)} color={accent2} />
+-            <PlanRow k="ALPACA" v={health.alpaca?.ok ? "ACCOUNT OK" : "BLOCKED"} color={health.alpaca?.ok ? "#4ade80" : "#f87171"} />
++            <PlanRow k="PUBLIC BOOK RECEIPT" v={publicBookLabel(health)} color="#fbbf24" />
+             <PlanRow k="SCANNING DIAGNOSTIC" v={diagnostic(health.ready_for_scanning)} color={accent2} />
+             <PlanRow k="PM DIAGNOSTIC" v={diagnostic(health.ready_for_pm)} color={accent2} />
+             <PlanRow k="LATEST SCAN" v={health.database?.latest_scan_at || "--"} color={accent2} />
+@@ -1666,6 +1668,7 @@
+ }
+ 
+ function SystemHealthView({ health, refresh }) {
++  health = passiveDiagnostic(health);
+   const [syncResult, setSyncResult] = useState(null);
+   const [probeBusy, setProbeBusy] = useState(false);
+   const syncFills = async () => {
+@@ -1678,7 +1681,7 @@
+       setProbeBusy(false);
+     }
+   };
+-  if (!health) return <Card title="SYSTEM HEALTH"><div style={{ color: muted, padding: 20 }}>Loading system health...</div></Card>;
++  if (!health) return <Card title="SYSTEM HEALTH"><div style={{ color: muted, padding: 20 }}>System diagnostic receipt unavailable.</div></Card>;
+   const readiness = [
+     ["SCANNING", health.ready_for_scanning],
+     ["PM", health.ready_for_pm],
+@@ -1701,14 +1704,10 @@
+         ))}
+       </div>
+       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))", gap: 18 }}>
+-        <Card title="EXECUTION DIAGNOSTIC" accentColor={health.alpaca?.ok ? "#4ade80" : "#f87171"}>
+-          <PlanRow k="ALPACA" v={health.alpaca?.ok ? "ACCOUNT OK" : "BLOCKED"} color={health.alpaca?.ok ? "#4ade80" : "#f87171"} />
+-          <PlanRow k="BASE URL" v={health.alpaca?.base_url || "--"} />
+-          <PlanRow k="KEY" v={health.alpaca?.key_state || "--"} />
+-          <PlanRow k="SECRET" v={health.alpaca?.secret_state || "--"} />
+-          <PlanRow k="HTTP" v={health.alpaca?.status_code || "--"} />
+-          <PlanRow k="REASON" v={health.alpaca?.reason || "--"} color={health.alpaca?.ok ? "#4ade80" : "#f87171"} />
+-          <div role="status" style={{ color: muted, marginTop: 12 }}>Legacy Alpaca equity test orders are retired. Current equity execution is managed through Public.</div>
++        <Card title="SAVED PUBLIC BOOK DIAGNOSTIC" accentColor="#fbbf24">
++          <PlanRow k="PUBLIC BOOK RECEIPT" v={publicBookLabel(health)} color="#fbbf24" />
++          <PlanRow k="RECEIPT TIME" v={health.public_book?.snapshot_at || "--"} />
++          <div role="status" style={{ color: muted, marginTop: 12 }}>Saved Public received-list evidence only. Neither a live broker probe nor execution authorization.</div>
+           <button onClick={syncFills} disabled={probeBusy} style={{
+             width: "100%", marginTop: 8,
+             background: "transparent", border: `0.5px solid ${dim}`,
+@@ -1741,7 +1740,7 @@
+         {(health.blockers || []).length ? (
+           pmText(health.blockers).map((x, i) => <div key={i} style={{ color: "#f87171", padding: "8px 0", borderBottom: hairline, fontSize: 12 }}>{x}</div>)
+         ) : (
+-          <div style={{ color: "#4ade80", padding: 20 }}>No blockers detected.</div>
++          <div style={{ color: "#4ade80", padding: 20 }}>No reported diagnostic details; readiness is not assessed.</div>
+         )}
+       </Card>
+     </>
+--- a/frontend/src/components/SettingsPage.jsx
++++ b/frontend/src/components/SettingsPage.jsx
+@@ -1,3 +1,4 @@
++import { terminalDataLoaded } from "./SystemDiagnosticReceipt";
+ import { useEffect, useState } from "react";
+ import axios from "axios";
+ import { guardedPost } from "./guardedPost";
+@@ -232,20 +233,20 @@
+         {malformedLists.length > 0 && <div>Settings lists are unavailable or malformed: {malformedLists.join(", ")}.</div>}
+       </div>}
+       <div className="settings-display-grid" style={{ display: "grid", gridTemplateColumns: responsiveColumns(360), gap: 14, marginBottom: 18 }}>
+-        <Card title="DESKTOP DIAGNOSTICS" accentColor={diagnostics?.ok ? "#4ade80" : "#fbbf24"}
++        <Card title="DESKTOP DIAGNOSTICS" accentColor={terminalDataLoaded(diagnostics) && !diagnosticsDisplay.error ? "#4ade80" : "#fbbf24"}
+           action={<button data-testid="copy-desktop-diagnostics" onClick={copyDiagnostics} style={btnTeal}>[ COPY DIAGNOSTICS ]</button>}>
+           <div style={{ display: "grid", gridTemplateColumns: responsiveColumns(110), gap: 8, marginBottom: 12 }}>
+             {records(diagnostics?.checklist).slice(0, 8).map(item => (
+-              <div key={item.key} style={{ border: hairline, background: item.ok ? "rgba(74,222,128,0.055)" : "rgba(250,204,21,0.055)", padding: 9 }}>
+-                <div style={{ color: item.ok ? "#4ade80" : "#fbbf24", fontSize: 10, fontWeight: 900 }}>{item.ok ? "READY" : "SYNC"}</div>
+-                <div style={{ color: labelLight, fontSize: 9, letterSpacing: "0.1em", marginTop: 5 }}>{displayText(item.label)}</div>
++              <div key={item.key} style={{ border: hairline, background: terminalDataLoaded(diagnostics) && !diagnosticsDisplay.error && item.ok === true ? "rgba(74,222,128,0.055)" : "rgba(250,204,21,0.055)", padding: 9 }}>
++                <div style={{ color: terminalDataLoaded(diagnostics) && !diagnosticsDisplay.error && item.ok === true ? "#4ade80" : "#fbbf24", fontSize: 10, fontWeight: 900 }}>{terminalDataLoaded(diagnostics) && !diagnosticsDisplay.error && item.ok === true ? "OBSERVED" : "UNVERIFIED"}</div>
++                <div style={{ color: labelLight, fontSize: 9, letterSpacing: "0.1em", marginTop: 5 }}>{displayText(item.label)}</div><div style={{ color: muted, fontSize: 9 }}>{displayText(item.detail)}</div>
+               </div>
+             ))}
+           </div>
+-          <Row k="APP VERSION" v={diagnostics?.app?.version || "0.1.0"} c={accent} />
++          <Row k="BACKEND VERSION (REPORTED)" v={diagnostics?.app?.version || "--"} c={accent} />
+           <Row k="BACKEND PID" v={diagnostics?.backend?.pid || "--"} c={accent2} />
+           <Row k="BACKEND URL" v={diagnostics?.backend?.url || BACKEND_BASE_URL || "Same-origin /api"} />
+-          <Row k="LATEST SCAN" v={diagnostics?.signals?.latest_scan_at || status?.last_scan_at || "UNKNOWN"} />
++          <Row k="LATEST SCAN" v={!diagnosticsDisplay.error && terminalDataLoaded(diagnostics) ? diagnostics?.signals?.latest_scan_at || "UNKNOWN" : "UNKNOWN"} />
+           <Row k="X FACTOR 2D" v={diagnostics?.signals?.xfactor_2d ?? "--"} c={accent2} />
+           <Row k="EARNINGS CACHE" v={diagnostics?.earnings_cache?.created_at || "--"} />
+           <Row k="PRICE SOURCE" v={diagnostics?.backend?.price_source || "--"} c={accent2} />
+--- a/frontend/src/components/StartupGate.jsx
++++ b/frontend/src/components/StartupGate.jsx
+@@ -1,3 +1,4 @@
++import { terminalDataLoaded } from "./SystemDiagnosticReceipt";
+ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+ import axios from "axios";
+ import { API, BACKEND_BASE_URL } from "../config";
+@@ -483,7 +484,7 @@
+     <div style={{ ...styles.checkGrid, gridTemplateColumns: compact ? "repeat(2, minmax(0, 1fr))" : "repeat(4, minmax(0, 1fr))" }}>
+       {visible.map(check => (
+         <div key={check.key || check.label} style={styles.checkItem}>
+-          <span style={{ color: check.ok ? "#4ade80" : "#fbbf24", fontWeight: 900 }}>{check.ok ? "READY" : "SYNC"}</span>
++          <span style={{ color: check.ok ? "#4ade80" : "#fbbf24", fontWeight: 900 }}>{check.ok === true ? "OBSERVED" : "UNVERIFIED"}</span>
+           <span style={styles.checkLabel}>{check.label}</span>
+         </div>
+       ))}
+@@ -642,11 +643,12 @@
+   while (Date.now() - started < timeoutMs) {
+     try {
+       const { data } = await axios.get(`${root}/api/desktop/diagnostics`, { timeout: 4500 });
+-      setBootChecks(data.checklist || []);
+-      if (data.ok) {
++      const checks = Array.isArray(data?.checklist) ? data.checklist.filter(row => row && typeof row === "object") : [];
++      setBootChecks(checks.map(row => ({...row, ok:terminalDataLoaded(data) && row.ok===true ? true : null})));
++      if (terminalDataLoaded(data)) {
+         return { ok: true };
+       }
+-      const waiting = (data.checklist || []).filter(item => !item.ok).map(item => item.label).slice(0, 2).join(", ");
++      const waiting = checks.filter(item => item.ok !== true).map(item => item.label).slice(0, 2).join(", ");
+       lastError = waiting ? `Waiting for ${waiting}` : "Waiting for terminal readiness";
+     } catch (err) {
+       lastError = err?.message || "terminal data unavailable";
+--- /dev/null
++++ b/frontend/src/components/SystemDiagnosticReceipt.js
+@@ -0,0 +1,29 @@
++export function passiveDiagnostic(data, failed=false, now=Date.now()) {
++  const time=Date.parse(data?.generated_at);
++  if (failed || data?.display_receipt?.basis !== "PASSIVE_DIAGNOSTICS" ||
++      data?.display_receipt?.execution_authority !== false ||
++      !Number.isFinite(time) || time>now || now-time>120000) return null;
++  const db=data?.database;
++  const dbOk=db?.ok===true ? true : db?.ok===false ? false : null;
++  const scanAt=Date.parse(db?.latest_scan_at);
++  const scan=dbOk===true && typeof db?.latest_scan_at === "string" && Number.isFinite(scanAt) && scanAt<=time ? db.latest_scan_at : null;
++  return {...data, database:{...db, ok:dbOk,latest_scan_at:scan}, ready_for_scanning:null, ready_for_pm:null,
++    ready_for_trade_floor:null, ready_for_journal_learning:null, alpaca:null};
++}
++export function publicBookLabel(data, now=Date.now()) {
++  const book=passiveDiagnostic(data,false,now)?.public_book;
++  const at=Date.parse(book?.snapshot_at);
++  if (book?.basis !== "SAVED_PUBLIC_RECEIVED_EQUITY_LIST_ONLY" ||
++      !Number.isFinite(at) || at>now || !["SAVED_RECENT","SAVED_STALE"].includes(book?.status)) return "UNVERIFIED";
++  return book.status==="SAVED_RECENT" && now-at<=180000 ? "SAVED RECENT" : "SAVED STALE";
++}
++export function terminalDataLoaded(data) {
++  const checks = data?.checklist;
++  const health=passiveDiagnostic(data?.health);
++  if (data?.ok !== true || data?.readiness_basis !== "TERMINAL_DATA_LOADED_ONLY" ||
++      health?.database?.ok!==true || !health?.database?.latest_scan_at || !Array.isArray(checks)) return false;
++  return ["backend","postgres","latest_scan"].every(key => {
++    const rows=checks.filter(row=>row?.key===key);
++    return rows.length===1 && rows[0].ok===true;
++  });
++}
+--- /dev/null
++++ b/frontend/src/components/SystemDiagnosticReceipt.test.js
+@@ -0,0 +1,21 @@
++import { passiveDiagnostic, publicBookLabel, terminalDataLoaded } from "./SystemDiagnosticReceipt";
++const now=Date.now();
++const saved={generated_at:new Date(now).toISOString(),display_receipt:{basis:"PASSIVE_DIAGNOSTICS",execution_authority:false},
++  database:{ok:true,latest_scan_at:new Date(now).toISOString()},ready_for_trade_floor:true,alpaca:{ok:true,account:{buying_power:99999}},
++  public_book:{basis:"SAVED_PUBLIC_RECEIVED_EQUITY_LIST_ONLY",status:"SAVED_RECENT",snapshot_at:new Date(now).toISOString()}};
++test("legacy live-looking health and stale or failed receipts cannot certify readiness or provide Alpaca money",()=>{
++  expect(passiveDiagnostic({ready_for_trade_floor:true})).toBeNull();
++  expect(passiveDiagnostic(saved,true,now)).toBeNull();
++  expect(passiveDiagnostic(saved,false,now+120001)).toBeNull();
++  expect(passiveDiagnostic(saved,false,now).ready_for_trade_floor).toBeNull();
++  expect(passiveDiagnostic(saved,false,now).alpaca).toBeNull();
++  expect(publicBookLabel(saved,now)).toBe("SAVED RECENT");
++  expect(publicBookLabel({...saved,public_book:{...saved.public_book,snapshot_at:new Date(now-180001).toISOString()}},now)).toBe("SAVED STALE");
++});
++test("desktop boot needs explicit passive data receipt, not top-level success or duplicate check",()=>{
++  const data={ok:true,readiness_basis:"TERMINAL_DATA_LOADED_ONLY",health:saved,checklist:["backend","postgres","latest_scan"].map(key=>({key,ok:true}))};
++  expect(terminalDataLoaded(data)).toBe(true);
++  expect(terminalDataLoaded({ok:true,checklist:[]})).toBe(false);
++  expect(terminalDataLoaded({...data,health:{...saved,database:{ok:"true",latest_scan_at:"invalid"}}})).toBe(false);
++  expect(terminalDataLoaded({...data,checklist:[...data.checklist,{key:"postgres",ok:false}]})).toBe(false);
++});
