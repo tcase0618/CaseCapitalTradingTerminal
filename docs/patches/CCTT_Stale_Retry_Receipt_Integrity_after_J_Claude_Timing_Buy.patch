@@ -1,0 +1,532 @@
+--- a/backend/services/terminal_cycle.py
++++ b/backend/services/terminal_cycle.py
+@@ -10,7 +10,8 @@
+ import logging
+ import os
+ import time
+-from datetime import datetime, timezone
++from datetime import datetime, timezone, time as wall_time
++from zoneinfo import ZoneInfo
+ from typing import Any
+ 
+ from .db import get_db, log_activity
+@@ -56,53 +57,134 @@
+     )
+ 
+ 
++_MARKET_TZ = ZoneInfo("America/New_York")
++_RETRY_PENDING = "PENDING_1030_FULL_RESCAN"
++
++
++def _retry_time(value: Any) -> datetime | None:
++    if not isinstance(value, str):
++        return None
++    try:
++        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return stamp.astimezone(_MARKET_TZ) if stamp.tzinfo else None
++    except (ValueError, OverflowError):
++        return None
++
++
++def _retry_source(row: dict[str, Any]) -> str | None:
++    # Use the same approved strategy identity as the order-recording path.
++    # Reject fabricated fallback CORE when no explicit source was supplied.
++    from .public_execution import _independent_entry_strategy, _strategy_attribution
++    try:
++        entry = _independent_entry_strategy(row)
++    except (TypeError, ValueError, AttributeError):
++        return None
++    scanner = row.get("strategy_scanner")
++    views = row.get("strategy_views")
++    if entry:
++        return entry["screener_id"]
++    if scanner is not None and not isinstance(scanner, dict):
++        return None
++    if views is not None and not isinstance(views, (list, tuple)):
++        return None
++    scanner = scanner or {}
++    ids = [row.get("source_scan"), row.get("screener_id"), row.get("strategy_id"),
++           scanner.get("screener_id"), scanner.get("id"), scanner.get("name")]
++    ids.extend(v.get("screener_id") for v in (views or []) if isinstance(v, dict))
++    if not any(isinstance(value, str) and value.strip() for value in ids):
++        return None
++    try:
++        value = _strategy_attribution(row).get("screener_id")
++    except (TypeError, ValueError, AttributeError):
++        return None
++    return value.strip() if isinstance(value, str) and value.strip() else None
++
++
++def _ticker_receipts(rows: Any) -> dict[str, list[dict[str, Any]]]:
++    result: dict[str, list[dict[str, Any]]] = {}
++    if isinstance(rows, list):
++        for row in rows:
++            if isinstance(row, dict) and isinstance(row.get("ticker"), str):
++                ticker = row["ticker"].strip().upper()
++                if ticker:
++                    result.setdefault(ticker, []).append(row)
++    return result
++
++
++def _retry_approved(row: dict[str, Any]) -> bool:
++    from .equity_sizing import approved_amount
++    return (str(row.get("action") or "").upper() in {"STARTER", "ACCUMULATE"}
++            and bool(approved_amount(row)) and bool(approved_amount(row, original=True)))
++
++
+ async def _persist_stale_execution_retries(
+     *,
+     pm_rows: list[dict[str, Any]],
+     equity_execution: dict[str, Any],
+     cycle_id: str,
+     observed_at: str | None,
++    is_retry_cycle: bool = False,
++    execution_observed_at: str | None = None,
+ ) -> dict[str, Any]:
+-    """Persist only fresh-quote retry candidates for the 10:30 full rescan."""
+-    rejected = equity_execution.get("rejected") or []
+-    stale = [row for row in rejected if isinstance(row, dict) and _is_stale_public_entry_rejection(row.get("reason"))]
++    """Record pre-10:30 stale receipts; the queue grants no execution authority."""
++    empty = {"queued": 0, "tickers": []}
++    when = _retry_time(observed_at)
++    receipt_when = _retry_time(execution_observed_at) if execution_observed_at is not None else when
++    if (is_retry_cycle or not when or not receipt_when or receipt_when.date() != when.date()
++            or receipt_when < when or receipt_when.time() >= wall_time(10, 30)
++            or not cycle_id or equity_execution.get("skipped") is not False):
++        return empty
++    rejected = _ticker_receipts(equity_execution.get("rejected"))
++    executed = _ticker_receipts(equity_execution.get("executed"))
++    current = _ticker_receipts(pm_rows)
++    stale = {ticker: rows[0] for ticker, rows in rejected.items()
++             if len(rows) == 1 and ticker not in executed
++             and _is_stale_public_entry_rejection(rows[0].get("reason"))}
+     if not stale:
+-        return {"queued": 0, "tickers": []}
+-    approved = {
+-        str(row.get("ticker") or "").upper(): row
+-        for row in pm_rows
+-        if str(row.get("action") or "").upper() in {"STARTER", "ACCUMULATE"}
+-    }
+-    today = (observed_at or _now().isoformat())[:10]
++        return empty
++    today = when.date().isoformat()
+     db = get_db()
+     queued: list[str] = []
+-    for rejection in stale:
+-        ticker = str(rejection.get("ticker") or "").upper()
+-        pm_row = approved.get(ticker)
+-        if not ticker or not pm_row:
++    for ticker, rejection in stale.items():
++        candidates = current.get(ticker, [])
++        if len(candidates) != 1 or not _retry_approved(candidates[0]):
+             continue
+-        source_scan = str(pm_row.get("source_scan") or pm_row.get("screener_id") or "CORE")
++        pm_row = candidates[0]
++        source_scan = _retry_source(pm_row)
++        if not source_scan:
++            continue
+         retry_key = f"{today}:{ticker}:{source_scan}"
+-        await db.stale_execution_retries.update_one(
++        previous = await db.stale_execution_retries.find_one({"retry_key": retry_key}, {"_id": 0})
++        latest = {
++            "last_rejection_cycle_id": cycle_id,
++            "last_rejection_observed_at": execution_observed_at or observed_at,
++            "last_rejection_reason": rejection.get("reason"),
++            "last_quote_age_seconds": rejection.get("age_seconds"),
++            "updated_at": _now().isoformat(),
++        }
++        if previous is not None:
++            if previous.get("status") != _RETRY_PENDING:
++                continue
++            # Retain original cycle/PM evidence; never reopen resolved rows.
++            await db.stale_execution_retries.update_one(
++                {"retry_key": retry_key, "status": _RETRY_PENDING,
++                 "source_cycle_id": previous.get("source_cycle_id")}, {"$set": latest})
++            continue
++        saved = await db.stale_execution_retries.update_one(
+             {"retry_key": retry_key},
+-            {"$set": {
+-                "retry_key": retry_key,
+-                "ticker": ticker,
+-                "source_scan": source_scan,
+-                "scanner_family": pm_row.get("scanner_family"),
+-                "source_cycle_id": cycle_id,
+-                "source_observed_at": observed_at,
+-                "pm_action": pm_row.get("action"),
+-                "pm_score": pm_row.get("pm_score"),
+-                "allocation_usd": pm_row.get("allocation_usd"),
+-                "last_rejection_reason": rejection.get("reason"),
+-                "last_quote_age_seconds": rejection.get("age_seconds"),
+-                "status": "PENDING_1030_FULL_RESCAN",
+-                "updated_at": _now().isoformat(),
+-            }, "$setOnInsert": {"created_at": _now().isoformat()}},
+-            upsert=True,
+-        )
+-        queued.append(ticker)
++            {"$setOnInsert": {
++                # PostgresCollection otherwise falls back to ticker as the
++                # physical document key, overwriting other sessions/sources.
++                # Legacy rows keep their existing identity; no migration here.
++                "_id": retry_key, "retry_key": retry_key, "ticker": ticker, "source_scan": source_scan,
++                "retry_market_date": today, "scanner_family": pm_row.get("scanner_family"),
++                "source_cycle_id": cycle_id, "source_observed_at": observed_at,
++                "pm_action": pm_row.get("action"), "pm_score": pm_row.get("pm_score"),
++                "allocation_usd": pm_row.get("allocation_usd"), "status": _RETRY_PENDING,
++                "created_at": _now().isoformat(), **latest,
++            }}, upsert=True)
++        if getattr(saved, "upserted_id", None) is not None:
++            queued.append(ticker)
+     return {"queued": len(queued), "tickers": sorted(set(queued))}
+ 
+ 
+@@ -111,38 +193,91 @@
+     pm_rows: list[dict[str, Any]],
+     equity_execution: dict[str, Any],
+     cycle_id: str,
++    observed_at: str | None,
++    pm_scan_matches: bool,
+ ) -> dict[str, Any]:
+-    """Record the outcome of the 10:30 *new* PM cycle for queued tickers."""
++    """Record only same-session, prior-cycle, source-bound retry evidence."""
++    when = _retry_time(observed_at)
++    result = {"reviewed": 0, "retried": 0, "submitted": 0, "executed": 0,
++              "deferred": 0, "executed_means": "BROKER_SUBMISSION_NOT_FILL"}
++    if not when or not cycle_id or when.time() < wall_time(10, 30):
++        return {**result, "reason": "RETRY_CYCLE_IDENTITY_UNVERIFIED"}
++    day = when.date().isoformat()
+     db = get_db()
+     pending = await db.stale_execution_retries.find(
+-        {"status": "PENDING_1030_FULL_RESCAN"}, {"_id": 0}
+-    ).to_list(500)
+-    if not pending:
+-        return {"reviewed": 0, "retried": 0, "executed": 0}
+-    current = {str(row.get("ticker") or "").upper(): row for row in pm_rows}
+-    executed = {str(row.get("ticker") or "").upper() for row in equity_execution.get("executed") or []}
+-    rejected = {str(row.get("ticker") or "").upper(): row for row in equity_execution.get("rejected") or [] if isinstance(row, dict)}
+-    retried = completed = 0
+-    for item in pending:
++        {"status": _RETRY_PENDING, "retry_key": {"$regex": f"^{day}:"}}, {"_id": 0}
++    ).to_list(501)
++    result["coverage_limited"] = len(pending) > 500
++    current = _ticker_receipts(pm_rows)
++    executed = _ticker_receipts(equity_execution.get("executed"))
++    rejected = _ticker_receipts(equity_execution.get("rejected"))
++    from collections import Counter
++    order_counts = Counter(row["order_id"] for rows in executed.values() for row in rows
++                           if isinstance(row.get("order_id"), str) and row["order_id"].strip())
++    for item in pending[:500]:
+         ticker = str(item.get("ticker") or "").upper()
+-        pm_row = current.get(ticker)
+-        if not pm_row:
+-            status = "NOT_REDISCOVERED_1030"
+-        elif str(pm_row.get("action") or "").upper() not in {"STARTER", "ACCUMULATE"}:
+-            status = "NOT_REAPPROVED_1030"
++        prior = _retry_time(item.get("source_observed_at"))
++        pm_matches = current.get(ticker, [])
++        submissions, failures = executed.get(ticker, []), rejected.get(ticker, [])
++        status = order_id = None
++        deferred_reason = None
++        if (not prior or prior.date() != when.date() or prior >= when
++                or not item.get("source_cycle_id") or item["source_cycle_id"] == cycle_id):
++            deferred_reason = "SOURCE_NOT_PRIOR_CYCLE"
++        elif not pm_scan_matches:
++            deferred_reason = "PM_SCAN_MISMATCH"
++        elif equity_execution.get("skipped") is not False:
++            deferred_reason = "EXECUTION_STAGE_SKIPPED"
++        elif not pm_matches:
++            deferred_reason = "NO_CURRENT_PM_ROW"
++        elif len(pm_matches) != 1:
++            deferred_reason = "PM_ROW_AMBIGUOUS"
++        elif not item.get("source_scan") or _retry_source(pm_matches[0]) != item["source_scan"]:
++            deferred_reason = "PM_SOURCE_MISMATCH"
++        elif not _retry_approved(pm_matches[0]):
++            if submissions or failures:
++                deferred_reason = "PM_RECEIPT_CONFLICT"
++            elif str(pm_matches[0].get("action") or "").upper() in {"WATCH", "PASS", "REJECT", "AVOID"}:
++                status = "NOT_REAPPROVED_1030"
++            else:
++                deferred_reason = "PM_APPROVAL_UNVERIFIED"
++        elif len(submissions) + len(failures) != 1:
++            deferred_reason = "NO_UNIQUE_TICKER_RECEIPT"
++        elif submissions:
++            order_id = submissions[0].get("order_id")
++            if not isinstance(order_id, str) or not order_id.strip():
++                deferred_reason = "SUBMISSION_ID_MISSING"
++            elif order_counts[order_id] != 1:
++                deferred_reason = "SUBMISSION_ID_AMBIGUOUS"
++            else:
++                status = "SUBMITTED_1030"
++        elif not isinstance(failures[0].get("reason"), str) or not failures[0]["reason"].strip():
++            deferred_reason = "REJECTION_REASON_MISSING"
+         else:
+-            retried += 1
+-            if ticker in executed:
+-                status = "EXECUTED_1030"
+-                completed += 1
+-            else:
+-                failure = rejected.get(ticker) or {}
+-                status = "STALE_AGAIN_1030" if _is_stale_public_entry_rejection(failure.get("reason")) else "REJECTED_1030"
+-        await db.stale_execution_retries.update_one(
+-            {"retry_key": item.get("retry_key")},
+-            {"$set": {"status": status, "retry_cycle_id": cycle_id, "resolved_at": _now().isoformat()}},
+-        )
+-    return {"reviewed": len(pending), "retried": retried, "executed": completed}
++            status = ("STALE_AGAIN_1030" if _is_stale_public_entry_rejection(failures[0]["reason"])
++                      else "REJECTED_1030")
++        update = {"last_retry_cycle_id": cycle_id, "last_retry_observed_at": observed_at,
++                  "last_retry_status": status or deferred_reason}
++        if status:
++            update.update(status=status, retry_cycle_id=cycle_id, resolved_at=_now().isoformat())
++            if order_id:
++                update["broker_order_id"] = order_id
++        else:
++            update["last_retry_stage_reason"] = equity_execution.get("reason")
++        saved = await db.stale_execution_retries.update_one(
++            {"retry_key": item.get("retry_key"), "status": _RETRY_PENDING,
++             "source_cycle_id": item.get("source_cycle_id")}, {"$set": update})
++        if not getattr(saved, "matched_count", 0):
++            continue
++        result["reviewed"] += 1
++        if not status:
++            result["deferred"] += 1
++        elif status != "NOT_REAPPROVED_1030":
++            result["retried"] += 1
++            if status == "SUBMITTED_1030":
++                result["submitted"] += 1
++                result["executed"] += 1  # Legacy alias: submission, not fill.
++    return result
+ 
+ 
+ async def _persist_execution_funnel(
+@@ -412,6 +547,8 @@
+             equity_execution=equity_execution,
+             cycle_id=str(scan["cycle_id"]),
+             observed_at=scan.get("finished_at"),
++            is_retry_cycle=triggered_by == "stale_retry_scan_1030",
++            execution_observed_at=_now().isoformat(),
+         ),
+     )
+     stale_retry_resolution = {"reviewed": 0, "retried": 0, "executed": 0}
+@@ -422,6 +559,8 @@
+                 pm_rows=pm_payload.get("recommendations") or [],
+                 equity_execution=equity_execution,
+                 cycle_id=str(scan["cycle_id"]),
++                observed_at=scan.get("finished_at"),
++                pm_scan_matches=bool(scan.get("finished_at") and pm_payload.get("scan_finished_at") == scan.get("finished_at")),
+             ),
+         )
+ 
+@@ -545,7 +684,8 @@
+         "equity_executed": len(equity_execution.get("executed") or []),
+         "equity_rejected": len(equity_execution.get("rejected") or []),
+         "stale_execution_retry_queued": stale_retry_queue.get("queued", 0),
+-        "stale_execution_retry_executed": stale_retry_resolution.get("executed", 0),
++        "stale_execution_retry_submitted": stale_retry_resolution.get("submitted", 0),
++        "stale_execution_retry_executed": stale_retry_resolution.get("executed", 0),  # Compatibility alias; submitted, not filled.
+         "options_submitted": _row_count(options_execution.get("submitted")),
+         "execution_funnel": execution_funnel_payload.get("summary") or {},
+         "options_skipped": _row_count(options_execution.get("skipped")),
+--- /dev/null
++++ b/backend/tests/test_stale_retry_receipt_lifecycle.py
+@@ -0,0 +1,201 @@
++"""Offline retry reporting: the queue has no authority to place orders."""
++from copy import deepcopy
++from types import SimpleNamespace
++from datetime import datetime
++import pytest
++from services import terminal_cycle as c, postgres_store
++
++EARLY="2026-12-21T13:05:00+00:00"
++LATER="2026-12-21T15:35:00+00:00"
++STALE="public_final_quote_unavailable"
++
++class Collection:
++    def __init__(self, rows=()):
++        self.rows=deepcopy(list(rows))
++    def find(self, query, *args):
++        async def to_list(limit):
++            return [deepcopy(r) for r in self.rows if postgres_store._matches(r,query)][:limit]
++        return SimpleNamespace(to_list=to_list)
++    async def find_one(self, query, *args):
++        return next((deepcopy(r) for r in self.rows if postgres_store._matches(r,query)),None)
++    async def update_one(self, query, update, upsert=False):
++        matched=next((r for r in self.rows if postgres_store._matches(r,query)),None)
++        if matched is None:
++            if not upsert:return SimpleNamespace(matched_count=0)
++            matched={**query,**update.get("$setOnInsert",{})}
++            self.rows.append(matched)
++            matched.update(deepcopy(update.get("$set",{})))
++            return SimpleNamespace(matched_count=0,upserted_id=matched.get("retry_key"))
++        matched.update(deepcopy(update.get("$set",{})))
++        return SimpleNamespace(matched_count=1,upserted_id=None)
++
++def pm(ticker="TEST", source="CORE", action="STARTER", **extra):
++    return {"ticker":ticker,"source_scan":source,"action":action,"allocation_usd":6,"pm_score":70,**extra}
++
++def receipt(ticker="TEST", reason=STALE):
++    return {"skipped":False,"executed":[],"rejected":[{"ticker":ticker,"reason":reason}]}
++
++def pending(ticker="TEST",source="CORE",day="2026-12-21",**extra):
++    return {"retry_key":f"{day}:{ticker}:{source}","ticker":ticker,"source_scan":source,
++            "source_cycle_id":"morning","source_observed_at":EARLY,
++            "status":"PENDING_1030_FULL_RESCAN",**extra}
++
++@pytest.fixture
++def install(monkeypatch):
++    def factory(rows=()):
++        col=Collection(rows)
++        monkeypatch.setattr(c,"get_db",lambda:SimpleNamespace(stale_execution_retries=col))
++        return col
++    return factory
++
++async def persist(rows, result, cycle="morning", at=EARLY, retry=False):
++    return await c._persist_stale_execution_retries(pm_rows=rows,equity_execution=result,
++        cycle_id=cycle,observed_at=at,is_retry_cycle=retry)
++
++async def resolve(rows, result, cycle="retry", at=LATER, matches=True):
++    return await c._resolve_stale_execution_retries(pm_rows=rows,equity_execution=result,
++        cycle_id=cycle,observed_at=at,pm_scan_matches=matches)
++
++@pytest.mark.asyncio
++async def test_repeat_rejections_keep_original_cycle_and_do_not_reopen(install):
++    col=install()
++    assert (await persist([pm()],receipt()))["queued"]==1
++    await persist([pm(pm_score=80)],receipt(),cycle="ten",at="2026-12-21T15:05:00+00:00")
++    assert len(col.rows)==1 and col.rows[0]["source_cycle_id"]=="morning"
++    assert col.rows[0]["last_rejection_cycle_id"]=="ten" and col.rows[0]["pm_score"]==70
++    col.rows[0]["status"]="SUBMITTED_1030"
++    await persist([pm()],receipt(),cycle="other")
++    assert col.rows[0]["status"]=="SUBMITTED_1030"
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("at,retry",[(LATER,False),(LATER,True),("2026-12-21T15:29:00+00:00",True),(None,False)])
++async def test_no_new_same_session_retry_after_deadline_or_during_retry(install,at,retry):
++    col=install()
++    assert (await persist([pm()],receipt(),at=at,retry=retry))["queued"]==0
++    assert not col.rows
++
++@pytest.mark.asyncio
++async def test_duplicate_pm_or_rejection_is_not_attributed(install):
++    col=install()
++    assert (await persist([pm(),pm(source="OTHER")],receipt()))["queued"]==0
++    duplicate=receipt();duplicate["rejected"]*=2
++    assert (await persist([pm()],duplicate))["queued"]==0
++    assert not col.rows
++
++@pytest.mark.asyncio
++async def test_same_ticker_older_session_cannot_receive_todays_submission(install):
++    col=install([pending(day="2026-12-18"),pending()])
++    result=await resolve([pm()],{"skipped":False,"executed":[{"ticker":"TEST","order_id":"order"}],"rejected":[]})
++    assert col.rows[0]["status"]=="PENDING_1030_FULL_RESCAN"
++    assert col.rows[1]["status"]=="SUBMITTED_1030"
++    assert col.rows[1]["broker_order_id"]=="order"
++    assert result["reviewed"]==1 and result["submitted"]==1
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("change,result,matches,expected",[
++    ("same",{"skipped":True,"reason":"lock_lost","executed":[],"rejected":[]},True,"EXECUTION_STAGE_SKIPPED"),
++    ("same",{"skipped":False,"reason":"public_halt_feed_unavailable","executed":[],"rejected":[{"ticker":"","reason":"public_halt_feed_unavailable"}]},True,"NO_UNIQUE_TICKER_RECEIPT"),
++    ("same",{"skipped":False,"executed":[],"rejected":[]},False,"PM_SCAN_MISMATCH"),
++    ("none",{"skipped":False,"executed":[],"rejected":[]},True,"NO_CURRENT_PM_ROW"),
++    ("other",{"skipped":False,"executed":[{"ticker":"TEST","order_id":"order"}],"rejected":[]},True,"PM_SOURCE_MISMATCH"),
++    ("duplicate",{"skipped":False,"executed":[{"ticker":"TEST","order_id":"order"}],"rejected":[]},True,"PM_ROW_AMBIGUOUS"),
++    ("same",{"skipped":False,"executed":[{"ticker":"TEST"}],"rejected":[]},True,"SUBMISSION_ID_MISSING"),
++    ("same",{"skipped":False,"executed":[{"ticker":"TEST","order_id":"order"}],"rejected":[{"ticker":"TEST","reason":STALE}]},True,"NO_UNIQUE_TICKER_RECEIPT"),
++])
++async def test_unproved_retry_stays_unresolved(install,change,result,matches,expected):
++    col=install([pending()])
++    rows={"same":[pm()],"none":[],"other":[pm(source="OTHER")],"duplicate":[pm(),pm(source="OTHER")]}[change]
++    out=await resolve(rows,result,matches=matches)
++    assert col.rows[0]["status"]=="PENDING_1030_FULL_RESCAN"
++    assert col.rows[0]["last_retry_status"]==expected
++    assert "resolved_at" not in col.rows[0]
++    assert out["submitted"]==0 and out["retried"]==0 and out["deferred"]==1
++
++@pytest.mark.asyncio
++async def test_current_cycle_cannot_resolve_its_own_new_row(install):
++    col=install([pending(source_cycle_id="retry",source_observed_at=LATER)])
++    out=await resolve([pm()],receipt())
++    assert col.rows[0]["status"]=="PENDING_1030_FULL_RESCAN"
++    assert col.rows[0]["last_retry_status"]=="SOURCE_NOT_PRIOR_CYCLE"
++    assert out["retried"]==0
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("action,result,expected,retried",[
++    ("WATCH",{"skipped":False,"executed":[],"rejected":[]},"NOT_REAPPROVED_1030",0),
++    ("STARTER",receipt(),"STALE_AGAIN_1030",1),
++    ("ACCUMULATE",receipt(reason="public_position_exists"),"REJECTED_1030",1),
++])
++async def test_definite_fresh_results_preserved(install,action,result,expected,retried):
++    col=install([pending()])
++    out=await resolve([pm(action=action)],result)
++    assert col.rows[0]["status"]==expected and col.rows[0]["retry_cycle_id"]=="retry"
++    assert out["retried"]==retried and out["deferred"]==0
++
++@pytest.mark.asyncio
++async def test_retry_uses_selected_strategy_source_not_merged_ticker(install):
++    col=install()
++    entry={"screener_id":"FRESH","strategy_id":"FRESH","family":"CORE","lane":"X",
++           "approved":True,"equity_route":True,"action":"STARTER"}
++    row=pm(entry_strategy=entry,strategy_approvals=[entry])
++    await persist([row],receipt())
++    assert col.rows[0]["source_scan"]=="FRESH"
++    other={**entry,"screener_id":"OTHER","strategy_id":"OTHER"}
++    out=await resolve([pm(entry_strategy=other,strategy_approvals=[other])],
++                      {"skipped":False,"executed":[{"ticker":"TEST","order_id":"order"}],"rejected":[]})
++    assert out["submitted"]==0 and col.rows[0]["last_retry_status"]=="PM_SOURCE_MISMATCH"
++
++@pytest.mark.asyncio
++async def test_late_execution_of_early_scan_does_not_queue_missed_retry(install):
++    col=install()
++    out=await c._persist_stale_execution_retries(pm_rows=[pm()],equity_execution=receipt(),
++        cycle_id="morning",observed_at=EARLY,execution_observed_at=LATER)
++    assert out["queued"]==0 and not col.rows
++
++@pytest.mark.asyncio
++async def test_shared_native_submission_id_cannot_count_as_two_retries(install):
++    col=install([pending(),pending(ticker="OTHER")])
++    out=await resolve([pm(),pm(ticker="OTHER")],{"skipped":False,
++        "executed":[{"ticker":"TEST","order_id":"same"},{"ticker":"OTHER","order_id":"same"}],"rejected":[]})
++    assert out["submitted"]==0 and out["deferred"]==2
++    assert all(r["last_retry_status"]=="SUBMISSION_ID_AMBIGUOUS" for r in col.rows)
++
++@pytest.mark.asyncio
++async def test_zero_funding_is_not_valid_queue_candidate(install):
++    col=install()
++    out=await persist([pm(allocation_usd=0)],receipt())
++    assert out["queued"]==0 and not col.rows
++
++@pytest.mark.asyncio
++async def test_coverage_cap_is_visible_and_only_same_session_considered(install):
++    col=install([pending(ticker=f"T{i:03}") for i in range(501)])
++    out=await resolve([],{"skipped":False,"executed":[],"rejected":[]})
++    assert out["coverage_limited"] and out["reviewed"]==500 and out["deferred"]==500
++    assert all(r["status"]=="PENDING_1030_FULL_RESCAN" for r in col.rows)
++
++@pytest.mark.asyncio
++async def test_missing_or_malformed_source_never_creates_fabricated_core_queue(install):
++    col=install()
++    missing=pm(source=None)
++    malformed=pm(entry_strategy={"approved":True,"equity_route":True,"strategy_id":"A",
++        "screener_id":"A","family":"CORE","lane":"X","action":"STARTER"},strategy_approvals=3)
++    assert (await persist([missing],receipt()))["queued"]==0
++    assert (await persist([malformed],receipt()))["queued"]==0
++    assert not col.rows
++
++@pytest.mark.asyncio
++async def test_early_mislabeled_retry_cycle_cannot_resolve_pending_row(install):
++    col=install([pending()])
++    out=await resolve([pm()],receipt(),at="2026-12-21T15:29:00+00:00")
++    assert out["reviewed"]==0 and col.rows[0]["status"]=="PENDING_1030_FULL_RESCAN"
++
++@pytest.mark.asyncio
++async def test_new_queue_documents_have_distinct_real_postgres_storage_keys(install):
++    col=install()
++    await persist([pm()],receipt())
++    await persist([pm(source="OTHER")],receipt(),cycle="ten")
++    await persist([pm()],receipt(),cycle="tomorrow",at="2026-12-22T13:05:00+00:00")
++    assert len(col.rows)==3
++    keys=[postgres_store.doc_key("stale_execution_retries",r) for r in col.rows]
++    assert keys==["2026-12-21:TEST:CORE","2026-12-21:TEST:OTHER","2026-12-22:TEST:CORE"]
++    legacy=pending()
++    assert postgres_store.doc_key("stale_execution_retries",legacy)=="TEST"
