@@ -1,0 +1,358 @@
+--- a/backend/services/claude_service.py
++++ b/backend/services/claude_service.py
+@@ -5,6 +5,7 @@
+ import os
+ import re
+ from datetime import datetime, timedelta, timezone
++from collections import Counter
+ from typing import Any
+ 
+ from .db import get_db
+@@ -140,22 +141,81 @@
+ 
+ 
+ def _parse_response_results(text: str) -> list[dict[str, Any]]:
+-    """Parse new schema: {\"results\":[{...}]} or fallback to bare array."""
++    """Accept only the expected envelope or a bare array of response rows."""
+     text = _strip_fences(text)
+-    # Try object envelope first
+-    obj_match = re.search(r"\{.*\}", text, re.DOTALL)
+-    if obj_match:
+-        try:
+-            obj = json.loads(obj_match.group(0))
+-            if isinstance(obj, dict) and "results" in obj:
+-                return obj["results"]
+-        except Exception:
+-            pass
+-    # Fallback to bare array
+-    arr_match = re.search(r"\[.*\]", text, re.DOTALL)
+-    if arr_match:
+-        return json.loads(arr_match.group(0))
+-    return []
++    try:
++        obj = json.loads(text)
++    except (TypeError, ValueError):
++        return []
++    rows = obj.get("results") if isinstance(obj, dict) else obj
++    return rows if isinstance(rows, list) else []
++
++
++def _ticker_identity(value: Any) -> str:
++    return value.strip().upper() if isinstance(value, str) else ""
++
++
++def _model_analysis(item: Any, expected_ticker: str, *, scope: str) -> dict[str, Any] | None:
++    """Bind numerical analyst score to the requested ticker and received scope.
++
++    Model text and catalyst dates are suggestions, not verified source receipts.
++    Incomplete optional fields must not invent numerical or boolean evidence.
++    """
++    if not isinstance(item, dict) or _ticker_identity(item.get("ticker")) != expected_ticker:
++        return None
++    score = pne.number(item.get("signal_score"))
++    if score is None or not 1 <= score <= 10 or not score.is_integer():
++        return None
++
++    def text(name, default=""):
++        v = item.get(name)
++        return v.strip() if isinstance(v, str) else default
++
++    def positive(name):
++        v = pne.number(item.get(name))
++        return v if v is not None and v > 0 else None
++
++    lo, hi = positive("entry_low"), positive("entry_high")
++    if lo is None or hi is None or lo > hi:
++        lo = hi = None
++    return {
++        "ticker": expected_ticker,
++        "signal_score": int(score),
++        "signal_score_basis": {
++            "version": "claude_model_receipt_v1", "source": "CLAUDE_MODEL",
++            "scope": scope, "ticker": expected_ticker, "base_signal_score": int(score),
++            "catalyst_date_verified": False,
++        },
++        "thesis": text("thesis"),
++        "entry_low": lo, "entry_high": hi,
++        "catalyst_date": text("catalyst_date"),
++        "conviction": text("conviction").lower() or "medium",
++        "time_horizon": text("time_horizon").lower() or "medium",
++        "stop_loss": positive("stop_loss"),
++        "options_strategy_name": text("options_strategy_name"),
++        "options_one_liner": text("options_one_liner"),
++        "hold_stock_instead": item.get("hold_stock_instead") is True,
++    }
++
++
++def _cached_analysis(doc: Any, ticker: str, *, batch: bool) -> dict[str, Any] | None:
++    if not isinstance(doc, dict):
++        return None
++    if "ticker" in doc and _ticker_identity(doc.get("ticker")) != ticker:
++        return None
++    item = doc.get("analysis")
++    if not isinstance(item, dict):
++        return None
++    basis = item.get("signal_score_basis")
++    scope = basis.get("scope") if isinstance(basis, dict) else "LEGACY_UNKNOWN"
++    if scope not in ("BATCH", "SINGLE", "LEGACY_UNKNOWN") or (batch and scope == "SINGLE"):
++        return None
++    if isinstance(basis, dict) and ("ticker" in basis and _ticker_identity(basis["ticker"]) != ticker):
++        return None
++    analysis = _model_analysis(item, ticker, scope=scope)
++    if analysis is not None:
++        analysis["signal_score_basis"]["cache_scope_verified"] = scope != "LEGACY_UNKNOWN"
++    return analysis
+ 
+ 
+ def _parse_json_array(text: str) -> list[dict[str, Any]]:
+@@ -220,9 +280,12 @@
+     to_analyze: list[dict[str, Any]] = []
+ 
+     for c in candidates:
+-        cached = await get_cached(c["ticker"])
++        t = _ticker_identity(c.get("ticker"))
++        if not t:
++            continue
++        cached = _cached_analysis(await get_cached(t), t, batch=True)
+         if cached:
+-            results[c["ticker"]] = {**cached["analysis"], "cached": True}
++            results[t] = {**cached, "cached": True}
+         else:
+             to_analyze.append(c)
+ 
+@@ -237,45 +300,38 @@
+             prompt = _build_prompt(to_analyze)
+             resp = await _call_claude(system, prompt)
+             if resp:
+-                try:
+-                    parsed = _parse_response_results(resp)
+-                    if not parsed:
+-                        logger.warning("Claude batch returned no parseable analysis rows")
+-                    for item in parsed:
+-                        t = str(item.get("ticker", "")).upper()
+-                        if not t:
+-                            continue
+-                        analysis = {
+-                            "ticker": t,
+-                            "signal_score": int(item.get("signal_score", 0) or 0),
+-                            "thesis": str(item.get("thesis", "")).strip(),
+-                            "entry_low": _num(item.get("entry_low")),
+-                            "entry_high": _num(item.get("entry_high")),
+-                            "catalyst_date": str(item.get("catalyst_date", "")).strip(),
+-                            "conviction": str(item.get("conviction", "")).strip().lower() or "medium",
+-                            "time_horizon": str(item.get("time_horizon", "")).strip().lower() or "medium",
+-                            "stop_loss": _num(item.get("stop_loss")),
+-                            "options_strategy_name": str(item.get("options_strategy_name", "")).strip(),
+-                            "options_one_liner": str(item.get("options_one_liner", "")).strip(),
+-                            "hold_stock_instead": bool(item.get("hold_stock_instead", False)),
+-                        }
++                parsed = _parse_response_results(resp)
++                if not parsed:
++                    logger.warning("Claude batch returned no parseable analysis rows")
++                expected = {_ticker_identity(c.get("ticker")) for c in to_analyze}
++                counts = Counter(_ticker_identity(item.get("ticker")) for item in parsed if isinstance(item, dict))
++                for item in parsed:
++                    t = _ticker_identity(item.get("ticker")) if isinstance(item, dict) else ""
++                    # Unrequested names (including cache hits) cannot enter this batch.
++                    # Duplicate responses are ambiguous even if the text looks alike.
++                    if t not in expected or counts[t] != 1:
++                        continue
++                    analysis = _model_analysis(item, t, scope="BATCH")
++                    if analysis is None:
++                        continue
++                    results[t] = {**analysis, "cached": False}
++                    try:
+                         await set_cached(t, analysis)
+-                        results[t] = {**analysis, "cached": False}
+-                except Exception as e:
+-                    logger.exception("Failed to parse Claude batch JSON: %s", e)
++                    except Exception as exc:
++                        logger.warning("Claude cache write failed for %s: %s", t, type(exc).__name__)
+             else:
+                 logger.warning("Claude batch returned no response")
+ 
+-        missing = [c for c in to_analyze if c["ticker"] not in results]
++        missing = [c for c in to_analyze if _ticker_identity(c.get("ticker")) not in results]
+         if missing:
+             logger.warning("Using fallback analysis for %s candidates", len(missing))
+             for c in missing:
+-                analysis = _fallback_analysis(c)
++                analysis = _fallback_analysis({**c, "ticker": _ticker_identity(c.get("ticker"))})
+                 results[analysis["ticker"]] = {**analysis, "cached": False}
+ 
+     merged: list[dict[str, Any]] = []
+     for c in candidates:
+-        a = results.get(c["ticker"])
++        a = results.get(_ticker_identity(c.get("ticker")))
+         if not a:
+             continue
+         merged.append({
+@@ -290,11 +346,14 @@
+ 
+ 
+ async def analyze_single(ticker: str, context: dict[str, Any] | None = None) -> dict[str, Any] | None:
+-    cached = await get_cached(ticker)
++    ticker = _ticker_identity(ticker)
++    if not ticker:
++        return None
++    cached = _cached_analysis(await get_cached(ticker), ticker, batch=False)
+     if cached:
+-        return {**cached["analysis"], "cached": True}
++        return {**cached, "cached": True}
+     if claude_analysis_disabled():
+-        return {**_fallback_analysis({"ticker": ticker.upper(), **(context or {})}), "cached": False}
++        return {**_fallback_analysis({**(context or {}), "ticker": ticker}), "cached": False}
+ 
+     payload = {"ticker": ticker.upper(), "context": context or {}}
+     prompt = (
+@@ -308,22 +367,10 @@
+     if not resp:
+         return None
+     try:
+-        text = _strip_fences(resp)
+-        m = re.search(r"\{.*\}", text, re.DOTALL)
+-        if m:
+-            text = m.group(0)
+-        item = json.loads(text)
+-        analysis = {
+-            "ticker": ticker.upper(),
+-            "signal_score": int(item.get("signal_score", 0) or 0),
+-            "thesis": str(item.get("thesis", "")).strip(),
+-            "entry_low": _num(item.get("entry_low")),
+-            "entry_high": _num(item.get("entry_high")),
+-            "catalyst_date": str(item.get("catalyst_date", "")).strip(),
+-            "conviction": str(item.get("conviction", "medium")).strip().lower(),
+-            "time_horizon": str(item.get("time_horizon", "medium")).strip().lower(),
+-            "stop_loss": _num(item.get("stop_loss")),
+-        }
++        item = json.loads(_strip_fences(resp))
++        analysis = _model_analysis(item, ticker, scope="SINGLE")
++        if analysis is None:
++            return None
+         await set_cached(ticker, analysis)
+         return {**analysis, "cached": False}
+     except Exception as e:
+--- /dev/null
++++ b/backend/tests/test_claude_analysis_receipt.py
+@@ -0,0 +1,121 @@
++"""Synthetic analyst receipts; no network, cache writes or broker orders."""
++import json
++from unittest.mock import AsyncMock
++import pytest
++from services import claude_service as c, portfolio_manager as pm
++
++def candidate(t):
++    return {"ticker":t,"price":10,"signals":["A","B","C"],"risk_score":0,"squeeze_score":0}
++
++def model(t,score=8,**kw):
++    return {"ticker":t,"signal_score":score,"thesis":"reported model","entry_low":9.9,"entry_high":10.1,"stop_loss":9,"catalyst_date":"2027-01-12",**kw}
++
++def mocks(monkeypatch,receipt,cached=None):
++    monkeypatch.delenv("DISABLE_CLAUDE_ANALYSIS",raising=False)
++    async def cache(t): return (cached or {}).get(t)
++    monkeypatch.setattr(c,"get_cached",AsyncMock(side_effect=cache))
++    write=AsyncMock()
++    monkeypatch.setattr(c,"set_cached",write)
++    monkeypatch.setattr(c,"_call_claude",AsyncMock(return_value=json.dumps(receipt)))
++    return write
++
++@pytest.mark.asyncio
++async def test_foreign_response_cannot_replace_cached_peer_or_seed_cache(monkeypatch):
++    write=mocks(monkeypatch,{"results":[model("CACHED",10),model("FOREIGN",10),model("FRESH",7)]},
++                {"CACHED":{"ticker":"CACHED","analysis":model("CACHED",4)}})
++    out={a["ticker"]:a for a in await c.analyze_batch([candidate("CACHED"),candidate("FRESH")])}
++    assert out["CACHED"]["signal_score"]==4 and out["CACHED"]["cached"] is True
++    assert out["FRESH"]["signal_score"]==7
++    assert [x.args[0] for x in write.await_args_list]==["FRESH"]
++    rows=[{**candidate(t),**a,"risk":{"score":0},"trade_score":12,"learning_score":10,"target_blended":13} for t,a in out.items()]
++    recs={r["ticker"]:r for r in pm.evaluate_rows(rows,equity=1000,mode="BALANCED")}
++    assert recs["CACHED"]["action"]=="WATCH" and recs["CACHED"]["allocation_usd"]==0
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("score",[True,False,100,-1,0,1.5,"bad",float("nan"),float("inf"),None])
++async def test_invalid_score_is_fallback_without_corrupting_valid_peer(monkeypatch,score):
++    write=mocks(monkeypatch,{"results":[model("BAD",score),model("GOOD",8)]})
++    out={a["ticker"]:a for a in await c.analyze_batch([candidate("BAD"),candidate("GOOD")])}
++    assert out["BAD"]["signal_score"]==4
++    assert out["GOOD"]["signal_score"]==8
++    assert [x.args[0] for x in write.await_args_list]==["GOOD"]
++
++@pytest.mark.asyncio
++async def test_invalid_row_does_not_discard_later_valid_peer(monkeypatch):
++    write=mocks(monkeypatch,{"results":[None,model("GOOD",8)]})
++    out=await c.analyze_batch([candidate("GOOD")])
++    assert out[0]["signal_score"]==8 and write.await_count==1
++
++@pytest.mark.asyncio
++async def test_conflicting_duplicate_ticker_is_not_cached(monkeypatch):
++    write=mocks(monkeypatch,{"results":[model("ABC",2),model("ABC",10),model("GOOD",8)]})
++    out={a["ticker"]:a for a in await c.analyze_batch([candidate("ABC"),candidate("GOOD")])}
++    assert out["ABC"]["signal_score"]==4 and out["GOOD"]["signal_score"]==8
++    assert [x.args[0] for x in write.await_args_list]==["GOOD"]
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cached",[{"ticker":"ABC","analysis":model("OTHER",10)},{"ticker":"OTHER","analysis":model("ABC",10)},{"ticker":"ABC","analysis":model("ABC",True)},{"ticker":"ABC","analysis":model("ABC",101)},{"ticker":"ABC","analysis":{**model("ABC",10),"signal_score_basis":{"source":"CLAUDE_MODEL","scope":"SINGLE"}}}])
++async def test_invalid_or_single_scope_cache_requalified(monkeypatch,cached):
++    write=mocks(monkeypatch,{"results":[model("ABC",6)]},{"ABC":cached})
++    out=await c.analyze_batch([candidate("ABC")])
++    assert out[0]["ticker"]=="ABC" and out[0]["signal_score"]==6 and not out[0]["cached"]
++    assert write.await_count==1
++
++@pytest.mark.asyncio
++async def test_single_response_must_match_request(monkeypatch):
++    write=mocks(monkeypatch,model("OTHER",10))
++    assert await c.analyze_single("ABC") is None and write.await_count==0
++
++@pytest.mark.asyncio
++async def test_valid_model_receipt_preserves_score_and_flags_unverified_catalyst(monkeypatch):
++    write=mocks(monkeypatch,{"results":[model("ABC",8,hold_stock_instead="false"),model("GOOD",9)]})
++    out={a["ticker"]:a for a in await c.analyze_batch([candidate("ABC"),candidate("GOOD")])}
++    assert out["ABC"]["signal_score"]==8 and out["ABC"]["hold_stock_instead"] is False
++    assert out["ABC"]["signal_score_basis"]["source"]=="CLAUDE_MODEL"
++    assert out["ABC"]["signal_score_basis"]["scope"]=="BATCH"
++    assert out["ABC"]["signal_score_basis"]["catalyst_date_verified"] is False
++    assert write.await_count==2
++
++@pytest.mark.asyncio
++async def test_valid_single_response_scoped(monkeypatch):
++    write=mocks(monkeypatch,model("ABC",8))
++    out=await c.analyze_single("ABC")
++    assert out["signal_score"]==8 and out["signal_score_basis"]["scope"]=="SINGLE"
++    assert write.await_count==1
++
++@pytest.mark.asyncio
++async def test_bare_array_and_integral_score_string_preserved(monkeypatch):
++    write=mocks(monkeypatch,[model("ABC","8")])
++    out=await c.analyze_batch([candidate("ABC")])
++    assert out[0]["signal_score"]==8 and write.await_count==1
++
++@pytest.mark.asyncio
++async def test_legacy_matching_cache_is_not_discarded_or_certified(monkeypatch):
++    write=mocks(monkeypatch,{"results":[]},{"ABC":{"analysis":model("ABC",8)}})
++    out=await c.analyze_batch([candidate("ABC")])
++    assert out[0]["signal_score"]==8 and out[0]["cached"]
++    assert out[0]["signal_score_basis"]["scope"]=="LEGACY_UNKNOWN"
++    assert not out[0]["signal_score_basis"]["cache_scope_verified"]
++    assert write.await_count==0 and c._call_claude.await_count==0
++
++@pytest.mark.asyncio
++async def test_cache_write_failure_does_not_discard_valid_peers(monkeypatch):
++    write=mocks(monkeypatch,{"results":[model("ABC",8),model("GOOD",9)]})
++    write.side_effect=[RuntimeError("offline cache"),None]
++    out={a["ticker"]:a for a in await c.analyze_batch([candidate("ABC"),candidate("GOOD")])}
++    assert out["ABC"]["signal_score"]==8 and out["GOOD"]["signal_score"]==9
++
++@pytest.mark.asyncio
++async def test_bad_optional_fields_not_manufactured_into_prices(monkeypatch):
++    write=mocks(monkeypatch,{"results":[model("ABC",8)]})
++    c._call_claude.return_value=json.dumps({"results":[{**model("ABC",8),"entry_low":True,"entry_high":10,"stop_loss":float("inf"),"catalyst_date":42}]})
++    out=(await c.analyze_batch([candidate("ABC")]))[0]
++    assert out["entry_low"] is None and out["entry_high"] is None and out["stop_loss"] is None
++    assert out["catalyst_date"]=="" and out["signal_score"]==8
++    assert write.await_count==1
++
++@pytest.mark.asyncio
++async def test_envelope_results_object_is_not_a_list(monkeypatch):
++    write=mocks(monkeypatch,{"results":{"ABC":model("ABC",10)}})
++    out=(await c.analyze_batch([candidate("ABC")]))[0]
++    assert out["signal_score"]==4 and write.await_count==0
