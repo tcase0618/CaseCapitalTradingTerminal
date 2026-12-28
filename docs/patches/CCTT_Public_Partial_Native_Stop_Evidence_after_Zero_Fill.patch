@@ -1,0 +1,457 @@
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -1576,7 +1576,49 @@
+ _ZERO_FILL_STOP_TERMINAL = {"CANCELLED", "CANCELED", "REJECTED", "EXPIRED"}
+ 
+ 
+-def _working_recovery_receipt(order, marker, account, *, allow_terminal=False):
++def _partial_recovery_amounts(order, marker):
++    """Strict cumulative quantity/price; optional fills must reconcile exactly."""
++    values = []
++    for keys in (("filledQuantity", "filled_quantity"), ("averagePrice", "average_price")):
++        numbers = [_recovery_decimal(order[k]) for k in keys if k in order]
++        if not numbers or any(v is None or v <= 0 or v != numbers[0] for v in numbers):
++            return None
++        values.append(numbers[0])
++    qty, average = values
++    requested = _recovery_decimal(marker.get("quantity"))
++    limit = _recovery_decimal(marker.get("limit"))
++    if requested is None or limit is None or qty >= requested or average < limit:
++        return None
++    if order.get("filledAt") is not None and _recovery_time(order["filledAt"]) is None:
++        return None
++    if "trades" in order:
++        trades = order["trades"]
++        if not isinstance(trades, list) or not trades:
++            return None
++        ids, total, gross = set(), Decimal(0), Decimal(0)
++        for fill in trades:
++            if not isinstance(fill, dict):
++                return None
++            identity = fill.get("tradeId")
++            instrument = fill.get("instrument")
++            if (not isinstance(identity, str) or not identity.strip() or identity in ids
++                    or fill.get("side") != "SELL" or not isinstance(instrument, dict)
++                    or instrument.get("symbol") != marker["ticker"] or instrument.get("type") != "EQUITY"):
++                return None
++            q, p = _recovery_decimal(fill.get("quantity")), _recovery_decimal(fill.get("price"))
++            if q is None or p is None or q <= 0 or p < limit:
++                return None
++            if fill.get("timestamp") is not None and _recovery_time(fill["timestamp"]) is None:
++                return None
++            ids.add(identity)
++            total += q
++            gross += q * p
++        if total != qty or gross != qty * average:
++            return None
++    return qty, average
++
++
++def _working_recovery_receipt(order, marker, account, *, allow_terminal=False, allow_partial=False):
+     """Exact STOP_LIMIT shape with affirmative no-execution evidence."""
+     if not isinstance(order, dict):
+         return None
+@@ -1596,7 +1638,7 @@
+         return None
+     if (order.get("bracketId") is not None or order.get("orderClass", "SIMPLE") not in ("SIMPLE", None)
+             or order.get("notionalValue") is not None or order.get("legs") not in (None, [])
+-            or order.get("filledAt") is not None or order.get("replacedAt") is not None):
++            or order.get("replacedAt") is not None):
+         return None
+     # Public's documented legacy GET names the request's CORE session
+     # REGULAR; the portfolio V2 receipt uses CORE. No other alias is allowed.
+@@ -1610,7 +1652,10 @@
+         return None
+     status = observed.pop()
+     terminal = allow_terminal and status in _ZERO_FILL_STOP_TERMINAL
+-    if status not in _WORKING_STOP and not terminal:
++    partial = allow_partial and status == "PARTIALLY_FILLED"
++    if status not in _WORKING_STOP and not terminal and not partial:
++        return None
++    if not partial and order.get("filledAt") is not None:
+         return None
+     # The submit acknowledgement validator deliberately rejects terminal
+     # statuses. Here verify the exact same shape independently of status,
+@@ -1619,17 +1664,21 @@
+     if not _native_stop_ack({"order": normalized}, marker["expected_order_id"], marker["ticker"],
+                             marker["quantity"], marker["stop"], marker["limit"], marker["session"]):
+         return None
+-    fills = [order[k] for k in ("filledQuantity", "filled_quantity") if k in order]
+-    averages = [order[k] for k in ("averagePrice", "average_price") if k in order]
+-    # A zero cumulative field or an explicit empty trade list is required.
+-    # GET can omit/null the cumulative field on unexecuted orders, but
+-    # missing all evidence is not zero. Any reported execution is a blocker.
+-    if any(v is not None and _recovery_decimal(v) != 0 for v in fills + averages):
+-        return None
+-    if "trades" in order and order["trades"] != []:
+-        return None
+-    if not any(v is not None and _recovery_decimal(v) == 0 for v in fills) and order.get("trades") != []:
+-        return None
++    if partial:
++        if _partial_recovery_amounts(order, marker) is None:
++            return None
++    else:
++        fills = [order[k] for k in ("filledQuantity", "filled_quantity") if k in order]
++        averages = [order[k] for k in ("averagePrice", "average_price") if k in order]
++        # A zero cumulative field or an explicit empty trade list is required.
++        # GET can omit/null the cumulative field on unexecuted orders, but
++        # missing all evidence is not zero. Any reported execution is a blocker.
++        if any(v is not None and _recovery_decimal(v) != 0 for v in fills + averages):
++            return None
++        if "trades" in order and order["trades"] != []:
++            return None
++        if not any(v is not None and _recovery_decimal(v) == 0 for v in fills) and order.get("trades") != []:
++            return None
+     expiry = order.get("expiration")
+     if not isinstance(expiry, dict) or expiry.get("timeInForce") != marker["time_in_force"]:
+         return None
+@@ -1644,7 +1693,7 @@
+     return status
+ 
+ 
+-def _working_recovery_book(snapshot, marker, account, held, status):
++def _working_recovery_book(snapshot, marker, account, held, status, *, partial=None):
+     """Independent after-GET account snapshot, one owner and one open stop."""
+     if (not isinstance(snapshot, dict) or snapshot.get("accountId") != account
+             or ("account_id" in snapshot and snapshot["account_id"] != account)
+@@ -1684,7 +1733,10 @@
+         if instr["symbol"].strip().upper() == ticker or expected.upper() in {v.strip().upper() for v in ids}:
+             # A terminal zero-fill observation must be absent from the
+             # later complete open-order list; any competing order conflicts.
+-            if status in _ZERO_FILL_STOP_TERMINAL or _working_recovery_receipt(order, marker, account) != status:
++            if status in _ZERO_FILL_STOP_TERMINAL or _working_recovery_receipt(
++                    order, marker, account, allow_partial=partial is not None) != status:
++                return False
++            if partial is not None and _partial_recovery_amounts(order, marker) != partial:
+                 return False
+             matched_orders += 1
+     return matched_orders == (0 if status in _ZERO_FILL_STOP_TERMINAL else 1)
+@@ -1694,9 +1746,9 @@
+     """Only observe an already working order; never submit/cancel/replay.
+ 
+     Exact working or zero-fill terminal evidence requires an acknowledged
+-    row/intent transition before the marker clears. Positive fills and
+-    ambiguous/unbound evidence remain pending; never infer a sale or rearm
+-    during this recovery pass.
++    row/intent transition before the marker clears. Exact partial evidence
++    may update inventory/gross proceeds once, but retains the pending marker
++    and intent until terminal recovery is proven. Never rearm on this pass.
+     """
+     try:
+         marker = trade.get("protective_submission_pending")
+@@ -1716,11 +1768,36 @@
+             return False
+         qty, stop, limit, held = (_recovery_decimal(v) for v in (
+             marker.get("quantity"), marker.get("stop"), marker.get("limit"), trade.get("qty_remaining")))
++        prior_partial = trade.get("protective_partial_recovery_receipt")
++        prior_fill = _recovery_decimal(trade.get("protective_filled_qty", 0))
+         if (any(v is None or v <= 0 for v in (qty, stop, limit, held)) or qty != qty.to_integral_value()
+-                or qty != min(Decimal(10000), held.to_integral_value(rounding="ROUND_FLOOR"))
+-                or _recovery_decimal(trade.get("protective_filled_qty", 0)) != 0
++                or prior_fill is None or prior_fill < 0
+                 or trade.get("protective_order_id") not in (None, expected)
+                 or (trade.get("protective_order_id") == expected and _recovery_decimal(trade.get("protective_order_qty")) != qty)):
++            return False
++        # Capture original inventory from the persisted, exact partial plan.
++        # Never use the reduced amount to regenerate the original stop key.
++        origin_held = held + prior_fill
++        if qty != min(Decimal(10000), origin_held.to_integral_value(rounding="ROUND_FLOOR")):
++            return False
++        if prior_partial is None:
++            if prior_fill != 0:
++                return False
++        elif (not isinstance(prior_partial, dict) or prior_fill <= 0 or prior_fill >= qty
++                or trade.get("protective_order_id") != expected
++                or prior_partial.get("order_id") != expected or prior_partial.get("key") != key
++                or prior_partial.get("source_order_id") != marker["source_order_id"]
++                or prior_partial.get("account_fingerprint") != marker["account_fingerprint"]
++                or _recovery_decimal(prior_partial.get("original_held")) != origin_held
++                or _recovery_decimal(prior_partial.get("requested_quantity")) != qty
++                or _recovery_decimal(prior_partial.get("stop")) != stop
++                or _recovery_decimal(prior_partial.get("limit")) != limit
++                or prior_partial.get("session") != marker["session"]
++                or prior_partial.get("time_in_force") != marker["time_in_force"]
++                or prior_partial.get("expiration_time") != marker.get("expiration_time")
++                or _recovery_decimal(prior_partial.get("filled_quantity")) != prior_fill
++                or _recovery_decimal(prior_partial.get("remaining_quantity")) != held
++                or _recovery_decimal(prior_partial.get("average_price")) != _recovery_decimal(trade.get("protective_fill_price"))):
+             return False
+         # Recompute the original native-stop key, not a new request or price.
+         key_parts = ("public_protective", owner, ticker, float(stop), int(qty))
+@@ -1762,12 +1839,18 @@
+         # Direct account-specific GET followed by an independent later
+         # portfolio read. Do not use the earlier reconciliation book.
+         receipt = await client.get_order(expected, account_id=account)
+-        observed = _working_recovery_receipt(receipt, marker, account, allow_terminal=True)
++        observed = _working_recovery_receipt(receipt, marker, account, allow_terminal=True, allow_partial=True)
+         if observed is None:
+             return False
++        if prior_partial is not None and observed != "PARTIALLY_FILLED":
++            # Positive terminal recovery requires a separate verified path;
++            # never process a later zero-fill or working receipt instead.
++            return False
++        partial = _partial_recovery_amounts(receipt, marker) if observed == "PARTIALLY_FILLED" else None
++        remaining = origin_held - partial[0] if partial else held
+         observed_at = datetime.now(timezone.utc)
+         after = await client.portfolio(account_id=account)
+-        if (not _working_recovery_book(after, marker, account, held, observed)
++        if (not _working_recovery_book(after, marker, account, remaining, observed, partial=partial)
+                 or (datetime.now(timezone.utc) - observed_at).total_seconds() > 60):
+             return False
+         owners_after = await db.tf_trades.find({"broker_base": BROKER_BASE, "status": "OPEN", "ticker": ticker},
+@@ -1779,7 +1862,72 @@
+             "protective_filled_qty", "realized_exit_qty", "protective_submission_pending",
+             "protective_order_status", "protective_previous_order_id", "emergency_exit_order_id",
+             "emergency_exit_reconcile_pending", "public_phase_order_id", "protective_replace_pending",
+-            "protective_terminal_recovery_pending")}
++            "protective_terminal_recovery_pending", "protective_partial_recovery_receipt",
++            "protective_fill_price", "realized_exit_proceeds", "exit_price_unverified",
++            "accounting_verified", "accounting_match_status", "realized_pnl", "realized_pl_pct")}
++        if partial is not None:
++            if state == "exit_reconciled" or trade.get("protective_terminal_recovery_pending") is not None:
++                return False
++            filled, average = partial
++            realized_qty = _recovery_decimal(trade.get("realized_exit_qty", 0))
++            proceeds = _recovery_decimal(trade.get("realized_exit_proceeds", 0))
++            total_qty = _recovery_decimal(trade.get("qty_total"))
++            if (trade.get("exit_price_unverified") or realized_qty is None or realized_qty < 0
++                    or proceeds is None or proceeds < 0 or total_qty != held + realized_qty
++                    or (realized_qty == 0) != (proceeds == 0)
++                    or ("realized_exit_proceeds" not in trade and realized_qty > 0)):
++                return False
++            if prior_partial is None:
++                base_qty, base_gross = realized_qty, proceeds
++            else:
++                base_qty = _recovery_decimal(prior_partial.get("prior_realized_qty"))
++                base_gross = _recovery_decimal(prior_partial.get("prior_proceeds"))
++                old_average = _recovery_decimal(prior_partial.get("average_price"))
++                if (base_qty is None or base_qty < 0 or base_gross is None or base_gross < 0
++                        or old_average is None or old_average <= 0
++                        or (base_qty == 0) != (base_gross == 0)
++                        or base_qty + prior_fill != realized_qty
++                        or base_gross + prior_fill * old_average != proceeds
++                        or filled < prior_fill or (filled == prior_fill and average != old_average)
++                        or (filled > prior_fill and filled * average - prior_fill * old_average < (filled-prior_fill)*limit)):
++                    return False
++            new_qty, new_gross = base_qty + filled, base_gross + filled * average
++            if remaining <= 0 or new_qty + remaining != total_qty:
++                return False
++            # Operational rows store JSON numbers. Reject an amount if the
++            # exact decimal evidence cannot survive that representation.
++            if any(_recovery_decimal(float(v)) != v for v in (origin_held, base_qty, base_gross,
++                    filled, average, remaining, new_qty, new_gross)):
++                return False
++            plan = {"order_id": expected, "key": key, "source_order_id": marker["source_order_id"],
++                    "account_fingerprint": marker["account_fingerprint"], "original_held": float(origin_held),
++                    "requested_quantity": float(qty), "stop": float(stop), "limit": float(limit),
++                    "session": marker["session"], "time_in_force": marker["time_in_force"],
++                    "expiration_time": marker.get("expiration_time"), "prior_realized_qty": float(base_qty),
++                    "prior_proceeds": float(base_gross), "filled_quantity": float(filled),
++                    "average_price": float(average), "remaining_quantity": float(remaining)}
++            # A single conditional row write stores cumulative receipt and
++            # inventory together. Even a response lost after commit can only
++            # replay the same cumulative totals; the intent/marker stays locked.
++            if prior_partial != plan:
++                applied = await db.tf_trades.update_one(selector, {"$set": {
++                    "protective_partial_recovery_receipt": plan, "protective_order_id": expected,
++                    "protective_order_type": "STOP_LIMIT", "protective_order_session": marker["session"],
++                    "protective_stop_price": float(Decimal(f"{float(stop):.{4 if stop < 1 else 2}f}")),
++                    "protective_order_qty": float(qty), "protective_filled_qty": float(filled),
++                    "protective_fill_price": float(average), "qty_remaining": float(remaining),
++                    "realized_exit_qty": float(new_qty), "realized_exit_proceeds": float(new_gross),
++                    "protective_uncovered_qty": float(origin_held-qty),
++                    "protection_state": "NATIVE_PARTIAL_RECEIPT_TERMINAL_PENDING",
++                    "protective_order_error": "Partial execution observed; terminal recovery pending",
++                    "protective_order_checked_at": observed_at.isoformat(), "protective_order_verified_at": None,
++                    "accounting_verified": False, "accounting_match_status": "AWAITING_POSTED_HISTORY",
++                    "realized_pnl": None, "realized_pl_pct": None}})
++                if getattr(applied, "matched_count", None) != 1:
++                    return False
++            # Receipt alone does not authorize a replacement/sell, mark the
++            # reconciliation incomplete until the terminal event is proven.
++            return False
+         if observed in _ZERO_FILL_STOP_TERMINAL:
+             terminal_receipt = {"order_id": expected, "status": observed, "key": key,
+                 "source_order_id": marker["source_order_id"], "account_fingerprint": marker["account_fingerprint"],
+--- /dev/null
++++ b/backend/tests/test_public_partial_native_stop_recovery.py
+@@ -0,0 +1,179 @@
++"""Exact cumulative partial receipt recovery through the fake Public wire."""
++from copy import deepcopy
++from datetime import datetime, timezone
++from types import SimpleNamespace
++import json
++import httpx
++import pytest
++from services import public_execution as e
++from test_rebound_lifecycle_dry import Broker, setup
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("case", [
++    "valid", "fractional", "prior_realized", "valid_trades", "legacy_session",
++    "duplicate_replay", "larger_cumulative", "cas_failure", "cas_applied_response_lost",
++    "prior_changed_price", "prior_regression", "prior_new_price_below_limit",
++    "wrong_id", "wrong_side", "wrong_instrument", "wrong_qty", "wrong_stop", "wrong_session",
++    "wrong_account", "duplicate_alias", "missing_qty", "missing_avg", "zero_avg",
++    "bool_qty", "overfill", "full_as_partial", "below_limit", "empty_trades",
++    "duplicate_trades", "trade_wrong_side", "trade_totals_conflict",
++    "book_wrong_qty", "book_wrong_avg", "book_wrong_account", "book_wrong_status",
++    "book_duplicate", "book_competitor", "position_mismatch", "position_missing",
++    "position_duplicate", "prior_unverified", "prior_missing_proceeds", "prior_wrong_inventory",
++    "stage_conflict", "terminal_after_partial", "working_after_partial",
++    "tampered_prior_gross", "tampered_marker_limit", "independent_holding", "cas_concurrent_update",
++])
++async def test_partial_native_stop_observation(monkeypatch, case):
++    original=Broker.handle
++    expected=None
++    recovering=False
++    direct_seen=False
++    followup=False
++    def handle(self,request):
++        nonlocal direct_seen
++        path=request.url.path
++        body=json.loads(request.content) if request.content else {}
++        if not recovering and path.endswith("/order") and request.method=="POST" and body.get("orderType")=="STOP_LIMIT" and body["instrument"]["symbol"]==self.symbol:
++            original(self,request)
++            return httpx.Response(200,json={})
++        if recovering and request.method=="GET" and (path.endswith("/order/v2/"+expected) or path.endswith("/order/"+expected)):
++            direct_seen=True
++            row=deepcopy(self.orders[expected])
++            if case=="wrong_id":row["orderId"]="foreign"
++            elif case=="wrong_side":row["side"]="BUY"
++            elif case=="wrong_instrument":row["instrument"]["symbol"]="OTHER"
++            elif case=="wrong_qty":row["quantity"]=3
++            elif case=="wrong_stop":row["stopPrice"]="1.1"
++            elif case=="wrong_session":row["equityMarketSession"]="EXTENDED"
++            elif case=="wrong_account":row["accountId"]="other"
++            elif case=="duplicate_alias":row["filled_quantity"]=1.5
++            elif case=="missing_qty":row.pop("filledQuantity")
++            elif case=="missing_avg":row.pop("averagePrice")
++            elif case=="zero_avg":row["averagePrice"]=0
++            elif case=="bool_qty":row["filledQuantity"]=True
++            elif case=="overfill":row["filledQuantity"]=3
++            elif case=="full_as_partial":row["filledQuantity"]=2
++            elif case=="below_limit":row["averagePrice"]="0.50"
++            elif case=="legacy_session":
++                row["equityMarketSession"]="REGULAR";row["type"]=row.pop("orderType")
++            if case in {"valid_trades","duplicate_trades","trade_wrong_side","trade_totals_conflict","empty_trades"}:
++                fill={"tradeId":"fill-A","instrument":{"symbol":self.symbol,"type":"EQUITY"},"side":"SELL","quantity":"1","price":"2.0","timestamp":datetime.now(timezone.utc).isoformat()}
++                row["trades"]=[fill]
++                if case=="empty_trades":row["trades"]=[]
++                elif case=="duplicate_trades":row["trades"].append(deepcopy(fill))
++                elif case=="trade_wrong_side":fill["side"]="BUY"
++                elif case=="trade_totals_conflict":fill["price"]="2.1"
++            return httpx.Response(200,json=row)
++        response=original(self,request)
++        if recovering and direct_seen and path.endswith("/portfolio/v2"):
++            snap=response.json()
++            o=next((x for x in snap["orders"] if x["orderId"]==expected),None)
++            if case=="book_wrong_qty":o["filledQuantity"]=1.5
++            elif case=="book_wrong_avg":o["averagePrice"]=2.1
++            elif case=="book_wrong_account":snap["accountId"]="other"
++            elif case=="book_wrong_status":o["status"]="NEW"
++            elif case=="book_duplicate":snap["orders"].append(deepcopy(o))
++            elif case=="book_competitor":
++                other=deepcopy(o);other["orderId"]="other-order";snap["orders"].append(other)
++            elif case=="position_mismatch":next(p for p in snap["positions"] if p["instrument"]["symbol"]==self.symbol)["quantity"]=2
++            elif case=="position_missing":snap["positions"]=[p for p in snap["positions"] if p["instrument"]["symbol"]!=self.symbol]
++            elif case=="position_duplicate":snap["positions"].append(deepcopy(next(p for p in snap["positions"] if p["instrument"]["symbol"]==self.symbol)))
++            return httpx.Response(200,json=snap)
++        return response
++    monkeypatch.setattr(Broker,"handle",handle)
++    broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
++    try:
++        assert len((await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle"))["executed"])==1
++        trade=db.tf_trades.rows[0];broker.fill(trade["public_order_id"]);broker.allow_stops=True
++        if case=="independent_holding":
++            broker.orders["second-entry"]={"orderId":"second-entry","instrument":{"symbol":"OTHER","type":"EQUITY"},
++                "side":"BUY","status":"FILLED","quantity":1,"filledQuantity":1,"averagePrice":3}
++            broker.positions["OTHER"]={"qty":1,"entry":3,"cost":3,"mark":3}
++            await db.tf_trades.insert_one({**deepcopy(trade),"client_order_id":"second-client",
++                "public_order_id":"second-entry","ticker":"OTHER","entry_order_shape":{"quantity":1},
++                "qty_remaining":0,"qty_total":0,"fill_status":"PENDING","current_stop":2.5,"pm_active_stop":2.5})
++        assert not (await e.reconcile())["ok"]
++        marker=trade["protective_submission_pending"];expected=marker["expected_order_id"]
++        order=broker.orders[expected]
++        intent=next(x for x in db.execution_intents.rows if x["client_order_id"]==marker["client_order_id"])
++        original_intent=deepcopy(intent)
++        original_held=2
++        if case=="fractional":
++            original_held=2.5;trade.update(qty_total=2.5,qty_remaining=2.5)
++        if case in {"prior_realized","prior_missing_proceeds","prior_wrong_inventory","prior_unverified"}:
++            trade.update(qty_total=3,realized_exit_qty=1,realized_exit_proceeds=1.8)
++            if case=="prior_missing_proceeds":trade.pop("realized_exit_proceeds")
++            if case=="prior_wrong_inventory":trade["qty_total"]=4
++            if case=="prior_unverified":trade["exit_price_unverified"]=True
++        prior_qty=trade.get("realized_exit_qty",0)
++        prior_gross=trade.get("realized_exit_proceeds",0)
++        order.update(status="PARTIALLY_FILLED",filledQuantity=1,averagePrice=2)
++        broker.positions[broker.symbol]["qty"]=original_held-1
++        if case=="stage_conflict":trade["protective_partial_recovery_receipt"]={"order_id":"other"}
++        update=db.tf_trades.update_one
++        async def write(query,change,**kw):
++            fields=change.get("$set",{})
++            if fields.get("protective_partial_recovery_receipt") and not followup:
++                if case=="cas_failure":return SimpleNamespace(matched_count=0)
++                if case=="cas_concurrent_update":
++                    trade["accounting_match_status"]="OTHER_WRITER"
++                    return await update(query,change,**kw)
++                if case=="cas_applied_response_lost":
++                    await update(query,change,**kw);raise RuntimeError("fake response loss after row commit")
++            return await update(query,change,**kw)
++        monkeypatch.setattr(db.tf_trades,"update_one",write)
++        recovering=True
++        def mutations():
++            return [w for w in broker.wire if w["method"] in {"DELETE","PUT"} or (w["method"]=="POST" and w["path"].endswith("/order"))]
++        before=len(mutations())
++        result=await e.reconcile()
++        assert len(mutations())==before
++        good={"valid","fractional","prior_realized","valid_trades","legacy_session","duplicate_replay",
++              "larger_cumulative","cas_applied_response_lost","prior_changed_price","prior_regression",
++              "prior_new_price_below_limit","terminal_after_partial","working_after_partial",
++              "tampered_prior_gross","tampered_marker_limit","independent_holding"}
++        if case in good:
++            assert trade["qty_remaining"]==original_held-1
++            assert trade["realized_exit_qty"]==prior_qty+1 and trade["realized_exit_proceeds"]==prior_gross+2
++            assert trade["protective_filled_qty"]==1 and trade["protective_fill_price"]==2
++            assert trade["protective_partial_recovery_receipt"]["order_id"]==expected
++            assert trade["protective_submission_pending"] and not e._verified_native_stop(trade)
++            assert not trade.get("accounting_verified") and trade.get("realized_pnl") is None
++            assert not result["ok"] # observed partial, terminal still unresolved
++            assert intent==original_intent
++            if case=="independent_holding":
++                assert db.tf_trades.rows[1]["protective_order_id"]
++            if case in {"valid","fractional","prior_realized","valid_trades","legacy_session","independent_holding"}:return
++            followup=True;direct_seen=False
++            if case=="larger_cumulative":
++                order.update(filledQuantity=1.5,averagePrice=2.1);broker.positions[broker.symbol]["qty"]=original_held-1.5
++            elif case=="prior_changed_price":order["averagePrice"]=2.1
++            elif case=="prior_regression":order["filledQuantity"]=.5;broker.positions[broker.symbol]["qty"]=original_held-.5
++            elif case=="prior_new_price_below_limit":
++                order.update(filledQuantity=1.5,averagePrice=1.6);broker.positions[broker.symbol]["qty"]=original_held-1.5
++            elif case=="tampered_prior_gross":
++                trade["protective_partial_recovery_receipt"]["prior_proceeds"]=3
++            elif case=="tampered_marker_limit":
++                marker["limit"]=1.5;order["limitPrice"]="1.5"
++            elif case=="terminal_after_partial":
++                order["status"]="CANCELLED"
++            elif case=="working_after_partial":
++                order.update(status="NEW",filledQuantity=0,averagePrice=None);broker.positions[broker.symbol]["qty"]=original_held
++            assert not (await e.reconcile())["ok"]
++            if case=="larger_cumulative":
++                assert trade["qty_remaining"]==original_held-1.5 and trade["protective_filled_qty"]==1.5
++                assert trade["realized_exit_proceeds"]==pytest.approx(prior_gross+3.15)
++            else:
++                assert trade["qty_remaining"]==original_held-1 and trade["protective_filled_qty"]==1
++                assert trade["realized_exit_proceeds"]==prior_gross+2
++            assert trade["protective_submission_pending"] and len(mutations())==before
++            assert intent==original_intent
++        else:
++            assert not result["ok"] and trade["protective_submission_pending"]
++            assert trade["qty_remaining"]==original_held and trade.get("realized_exit_qty",0)==prior_qty
++            if case=="cas_failure":
++                followup=True;direct_seen=False
++                assert not (await e.reconcile())["ok"] and trade["qty_remaining"]==original_held-1
++            assert len(mutations())==before and intent==original_intent
++    finally:await http.aclose()
