@@ -1,0 +1,484 @@
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -2166,13 +2166,67 @@
+         "emergency_exit_reconcile_pending","accounting_verified","accounting_match_status","realized_pnl","realized_pl_pct")}
+ 
+ 
+-async def _advance_forward_stop(client, trade, order, *, now=None):
++def _native_replace_ack(response, marker, account):
++    """A successful replace acknowledges only the caller's new UUID."""
++    if not isinstance(response,dict) or "orderId" not in response:
++        return False
++    try:
++        payload=marker["payload"]
++        expected=marker["request_id"]
++        normalized=dict(response)
++        statuses=[response[k] for k in ("status","orderStatus") if k in response]
++        if (any(not isinstance(v,str) or v.strip().upper() not in {"NEW","OPEN","WORKING","ACCEPTED",
++                "PENDING","PENDING_REPLACE","SUBMITTED","QUEUED","SUCCESS","OK"} for v in statuses)
++                or len({v.strip().upper() for v in statuses})>1):
++            return False
++        for key in ("status","orderStatus"):
++            normalized.pop(key,None)
++        if normalized.get("equityMarketSession")=="REGULAR":
++            normalized["equityMarketSession"]="CORE"
++        if not _native_stop_ack({"order":normalized},expected,marker["ticker"],
++                float(payload["quantity"]),float(payload["stopPrice"]),float(payload["limitPrice"]),marker["session"]):
++            return False
++        if any(response[k]!=account for k in ("accountId","account_id") if k in response):
++            return False
++        for key,wanted in (("requestId",expected),("request_id",expected),
++                    ("originalOrderId",marker["original_order_id"]),("original_order_id",marker["original_order_id"]),
++                    ("replacesOrderId",marker["original_order_id"]),("replaces_order_id",marker["original_order_id"]),
++                    ("replacedOrderId",marker["original_order_id"]),("replaced_order_id",marker["original_order_id"])):
++            if key in response and (not isinstance(response[key],str) or str(uuid.UUID(response[key]))!=wanted):
++                return False
++        if any(response[k] is not None and _recovery_decimal(response[k])!=0 for k in
++                    ("filledQuantity","filled_quantity","averagePrice","average_price") if k in response):
++            return False
++        if ("trades" in response and response["trades"]!=[]) or response.get("filledAt") is not None:
++            return False
++        if (response.get("bracketId") is not None or response.get("orderClass","SIMPLE") not in ("SIMPLE",None)
++                or response.get("notionalValue") is not None or response.get("legs") not in (None,[])):
++            return False
++        if "expiration" in response:
++            expiry=response["expiration"]
++            if not isinstance(expiry,dict) or expiry.get("timeInForce")!=payload["expiration"]["timeInForce"]:
++                return False
++            if expiry.get("timeInForce")=="GTD":
++                if _recovery_time(expiry.get("expirationTime"))!=_recovery_time(payload["expiration"]["expirationTime"]):
++                    return False
++            elif expiry.get("expirationTime") is not None:
++                return False
++        return True
++    except Exception:
++        return False
++
++
++async def _advance_forward_stop(client, trade, order, *, now=None, verified_working=None):
+     """Tighten a confirmed working broker order; never cancel it ourselves."""
+     if trade.get("entry_protection_policy") != FORWARD_STOP_POLICY:
+         return {}
+     now = now or datetime.now(timezone.utc)
+     pending = trade.get("protective_replace_pending") or {}
+     if pending:
++        # New bound replacement requests must not be resolved by the older
++        # permissive lookup. Exact old/new confirmation is a separate review.
++        if isinstance(pending,dict) and pending.get("version")==1:
++            return {}
+         # Keep the old identity until the broker confirms the replacement.
+         try:
+             new_order = await client.get_order(pending["request_id"])
+@@ -2214,31 +2268,81 @@
+             or quantity <= 0 or remaining < quantity - 1e-8):
+         return {}
+ 
+-    order_id = str(trade["protective_order_id"])
+-    request_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"casecapital:protective-replace:{order_id}:{stop}:{remaining}"))
+-    db = get_db()
+-    selector = {"client_order_id": trade["client_order_id"], "broker_base": BROKER_BASE}
+-    details = {"request_id": request_id, "stop": stop, "quantity": remaining}
+-    await db.tf_trades.update_one(selector, {"$set": {"protective_replace_pending": details}})
++    # Only the ordinary poll's independently matched, same-account working
++    # receipt may authorize this request; a legacy order ID is not enough.
++    marker=trade.get("protective_bound_receipt")
+     try:
+-        limit = stop * 0.99
+-        response = await client.replace_order({
+-            "orderId": order_id, "requestId": request_id, "orderType": "STOP_LIMIT",
+-            "expiration": expiry, "quantity": format(Decimal(str(remaining)).normalize(), "f"),
+-            "stopPrice": f"{stop:.{4 if stop < 1 else 2}f}",
+-            "limitPrice": f"{limit:.{4 if limit < 1 else 2}f}",
+-        })
+-        returned = response.get("orderId")
+-        if returned and str(returned) != order_id:
+-            details["request_id"] = str(returned)
+-        return {"protective_replace_pending": details, "protective_replace_status": "AWAITING_BROKER"}
++        account=client._account()
++        if (not isinstance(verified_working,tuple) or len(verified_working)!=3
++                or not isinstance(marker,dict) or verified_working[2]!=marker
++                or not isinstance(account,str) or not account
++                or marker.get("account_fingerprint")!=_exit_account_fingerprint(account)
++                or marker.get("expected_order_id")!=trade.get("protective_order_id")
++                or marker.get("ticker")!=_symbol(trade) or marker.get("source_order_id")!=trade.get("public_order_id")
++                or trade.get("protective_poll_unverified") or trade.get("protective_submission_pending")
++                or trade.get("protective_ordinary_positive_pending")
++                or not isinstance(verified_working[1],datetime)
++                or not 0 <= (now-verified_working[1]).total_seconds()<=60
++                or trade.get("protective_order_verified_at")!=verified_working[1].isoformat()
++                or _working_recovery_receipt(order,marker,account)!=verified_working[0]
++                or verified_working[0] not in _WORKING_STOP):
++            return {}
++        order_id=str(trade["protective_order_id"])
++        request_id=str(uuid.uuid5(uuid.NAMESPACE_URL,f"casecapital:protective-replace:{order_id}:{stop}:{remaining}"))
++        limit=stop*.99
++        expiry={"timeInForce":marker["time_in_force"]}
++        if marker["time_in_force"]=="GTD":
++            expiry["expirationTime"]=marker["expiration_time"]
++        payload={"orderId":order_id,"requestId":request_id,"orderType":"STOP_LIMIT","expiration":expiry,
++                 "quantity":format(Decimal(str(remaining)).normalize(),"f"),
++                 "stopPrice":f"{stop:.{4 if stop < 1 else 2}f}",
++                 "limitPrice":f"{limit:.{4 if limit < 1 else 2}f}"}
++        if _recovery_decimal(payload["limitPrice"])<=0:
++            return {}
++        details={"version":1,"request_id":request_id,"original_order_id":order_id,
++                 "original_bound_receipt":marker,"account_fingerprint":marker["account_fingerprint"],
++                 "source_order_id":trade["public_order_id"],"owner":trade["client_order_id"],"ticker":_symbol(trade),
++                 "session":marker["session"],"stop":stop,"quantity":remaining,"limit":float(payload["limitPrice"]),
++                 "payload":payload,"claimed_at":now.isoformat(),"original_working_at":verified_working[1].isoformat(),
++                 "original_working_status":verified_working[0],"held_quantity":_qty(trade)}
++        db=get_db()
++        selector={**_ordinary_stop_selector(trade),**{k:trade.get(k) for k in (
++            "current_stop","pm_active_stop","pm_last_ratchet_reference","emergency_exit_triggered_at",
++            "protective_replace_status","protective_replace_ack")}}
++        staged_fields={"protective_replace_pending":details,"protective_replace_status":"OUTCOME_UNKNOWN",
++            "protective_replace_ack":None,"protective_poll_unverified":True,
++            "protective_order_checked_at":None,"protective_order_verified_at":None}
++        claim=await db.tf_trades.update_one(selector,{"$set":staged_fields})
++        if getattr(claim,"matched_count",None)!=1:
++            return {"protective_replace_status":"CLAIM_UNVERIFIED"}
++    except Exception:
++        # Lost response to the claim may have committed the original marker;
++        # no transport and no automatic replay.
++        return {"protective_replace_status":"CLAIM_UNVERIFIED"}
++
++    ack_selector={**selector,**{k:v for k,v in staged_fields.items() if k in selector}}
++    try:
++        response=await client.replace_order(payload,account_id=account)
++        if not _native_replace_ack(response,details,account):
++            return {"protective_replace_status":"OUTCOME_UNKNOWN"}
++        ack={"order_id":request_id,"acknowledged_at":datetime.now(timezone.utc).isoformat()}
++        persisted=await db.tf_trades.update_one(ack_selector,{"$set":{
++            "protective_replace_ack":ack,"protective_replace_status":"AWAITING_BROKER"}})
++        if getattr(persisted,"matched_count",None)!=1:
++            return {"protective_replace_status":"OUTCOME_UNKNOWN"}
++        return {"protective_replace_status":"AWAITING_BROKER"}
+     except public_api.PublicHTTPError as exc:
+-        if exc.status_code == 400:
+-            return {"protective_replace_pending": None, "protective_replace_status": "BROKER_REJECTED",
+-                    "protective_replace_error": str(exc)[:220], "protective_replace_rejected_stop": stop}
+-        return {"protective_replace_status": "OUTCOME_UNKNOWN"}
++        # Even a definite validation rejection is not proof the original
++        # stop is still working. Keep the request until independent evidence.
++        if _definite_exit_rejection(exc):
++            try:
++                await db.tf_trades.update_one(ack_selector,{"$set":{
++                    "protective_replace_status":"REJECTED_RECONCILIATION_PENDING"}})
++            except Exception:
++                pass
++        return {"protective_replace_status":"OUTCOME_UNKNOWN"}
+     except Exception:
+-        return {"protective_replace_status": "OUTCOME_UNKNOWN"}
++        return {"protective_replace_status":"OUTCOME_UNKNOWN"}
+ 
+ 
+ def _public_phase_plan(entry: float, target: float, *, no_capped_tp: bool, proxy_target: bool) -> dict[str, Any]:
+@@ -3217,6 +3321,11 @@
+                 poll_errors += 1
+         for trade in pending:
+             ticker = _symbol(trade)
++            if isinstance(trade.get("protective_replace_pending"),dict) and trade["protective_replace_pending"].get("version")==1:
++                protective_recovery_pass.add(trade.get("client_order_id"))
++                receipt_symbols.add(ticker)
++                poll_errors += 1
++                continue
+             if trade.get("protective_submission_pending"):
+                 protective_recovery_pass.add(trade.get("client_order_id"))
+                 receipt_symbols.add(ticker)
+@@ -3585,6 +3694,11 @@
+             had_receipt = _symbol(trade) in receipt_symbols
+             receipt_symbols.add(_symbol(trade))
+             protective_id = trade.get("protective_order_id")
++            if isinstance(trade.get("protective_replace_pending"),dict) and trade["protective_replace_pending"].get("version")==1:
++                # Neither the earlier book nor an unbound replacement
++                # lookup can release a newly staged replacement request.
++                poll_errors += 1
++                continue
+             if trade.get("protective_replace_pending"):
+                 changed = await _advance_forward_stop(client, trade, {})
+                 if changed:
+@@ -3704,15 +3818,12 @@
+                     # the normal ratchet path after independently verified
+                     # working evidence, never a stale portfolio fallback.
+                     if not trade.get("protective_poll_unverified"):
+-                        changed = await _advance_forward_stop(client,{**trade,**fields},protective)
++                        changed = await _advance_forward_stop(client,{**trade,**fields},protective,
++                                                              verified_working=proof)
+                         if changed:
+-                            # The existing replacement routine stages its own
+-                            # pending request before transport; do not CAS
+-                            # against the now-obsolete pre-replacement marker.
+-                            advanced = await db.tf_trades.update_one({"client_order_id":trade["client_order_id"],
+-                                "broker_base":BROKER_BASE,"protective_order_id":protective_id}, {"$set":changed})
+-                            if getattr(advanced,"matched_count",None) != 1:
+-                                poll_errors += 1
++                            # Dispatch and ACK are already conditionally saved.
++                            # Never overwrite a newer row from the caller.
++                            poll_errors += 1
+                     continue
+             try:
+                 if not ordinary:
+@@ -4359,10 +4470,21 @@
+             if current > stop and not already_triggered:
+                 continue
+             if not already_triggered:
+-                await db.tf_trades.update_one(
+-                    {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
++                latch_selector={"client_order_id":trade.get("client_order_id"),"broker_base":BROKER_BASE}
++                bound_native=(trade.get("entry_protection_policy")==FORWARD_STOP_POLICY
++                              and trade.get("protective_order_id") and isinstance(trade.get("protective_bound_receipt"),dict))
++                if bound_native:
++                    # The replacement claim includes this trigger and the
++                    # same original marker. Whichever CAS wins prevents the
++                    # other from acting on a stale row.
++                    latch_selector.update(_ordinary_stop_selector(trade))
++                    latch_selector["emergency_exit_triggered_at"]=trade.get("emergency_exit_triggered_at")
++                latched=await db.tf_trades.update_one(latch_selector,
+                     {"$set": {"emergency_exit_triggered_at": datetime.now(timezone.utc).isoformat(), "emergency_exit_trigger_stop": stop, "emergency_exit_trigger_price": current, "emergency_exit_trigger_basis": exit_quote.get("price_basis"), "emergency_exit_trigger_session": _public_session_now()}},
+                 )
++                if bound_native and getattr(latched,"matched_count",None)!=1:
++                    deferred.append({"ticker":ticker,"reason":"public_protective_handoff_claim_conflict","breach_known":True})
++                    continue
+             if broker_positions is None:
+                 broker_positions = {
+                     _symbol(position): position
+--- a/backend/tests/test_public_amount_fallback.py
++++ b/backend/tests/test_public_amount_fallback.py
+@@ -98,30 +98,22 @@
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_forward_stop_replaces_only_upward_and_waits_for_broker(monkeypatch):
++async def test_forward_stop_refuses_unbound_replacement(monkeypatch):
+     now = datetime(2026, 12, 18, 15, tzinfo=timezone.utc)
+     db = SimpleNamespace(tf_trades=SimpleNamespace(update_one=AsyncMock()))
+     monkeypatch.setattr(public_execution, "get_db", lambda: db)
+     monkeypatch.setattr(public_execution, "_cached_protective_exit_quote", lambda _: {"reference_price": 12})
+-    replace = AsyncMock(side_effect=lambda payload: {"orderId": payload["requestId"]})
++    replace = AsyncMock()
+     get_order = AsyncMock()
+-    client = SimpleNamespace(replace_order=replace, get_order=get_order)
++    client = SimpleNamespace(replace_order=replace, get_order=get_order, _account=lambda:"offline-account")
+     trade = {"client_order_id": "entry", "protective_order_id": "old", "qty_remaining": 2,
+              "current_stop": 11, "entry_protection_policy": public_execution.FORWARD_STOP_POLICY}
+     old = {"status": "NEW", "type": "STOP_LIMIT", "stopPrice": "10.00", "quantity": "2",
+            "expiration": {"timeInForce": "GTD", "expirationTime": "2027-01-18T20:00:00Z"}}
+     assert await public_execution._advance_forward_stop(client, {**trade, "current_stop": 9}, old, now=now) == {}
+-    pending = await public_execution._advance_forward_stop(client, trade, old, now=now)
+-    assert pending["protective_replace_status"] == "AWAITING_BROKER"
+-    assert "protective_order_id" not in pending
+-    request_id = pending["protective_replace_pending"]["request_id"]
+-    get_order.return_value = {"status": "PENDING_REPLACE", "stopPrice": "11.00"}
+-    assert await public_execution._advance_forward_stop(client, {**trade, **pending}, old, now=now) == {}
+-    get_order.return_value = {"status": "NEW", "stopPrice": "11.00", "quantity": "2"}
+-    result = await public_execution._advance_forward_stop(client, {**trade, **pending}, old, now=now)
+-    assert result["protective_order_id"] == request_id
+-    assert result["protective_replace_pending"] is None
+-    replace.assert_awaited_once()
++    assert await public_execution._advance_forward_stop(client, trade, old, now=now) == {}
++    replace.assert_not_awaited()
++    db.tf_trades.update_one.assert_not_awaited()
+ 
+ 
+ @pytest.mark.asyncio
+--- /dev/null
++++ b/backend/tests/test_public_native_replace_ack.py
+@@ -0,0 +1,198 @@
++"""Replacement dispatch/ack receipts through in-memory Public transport."""
++from copy import deepcopy
++from datetime import datetime, timezone, timedelta
++from types import SimpleNamespace
++import json
++import uuid
++import httpx
++import pytest
++from services import public_execution as e
++from test_rebound_lifecycle_dry import Broker, setup
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("case",[
++    "valid","valid_alias","valid_pending_status","wrong_id","old_id","missing","malformed","empty","timeout",
++    "ambiguous400","validation400","forbidden403","wrong_request","wrong_original",
++    "wrong_side","wrong_symbol","wrong_type","wrong_qty","wrong_stop","wrong_limit",
++    "wrong_account","wrong_session","wrong_expiration","conflicting_id","status_conflict",
++    "false_verdict","positive_ack","claim_failed","claim_lost","ack_write_failed","ack_write_lost",
++    "concurrent_claim","race_trigger_wins","unbound","wrong_bound_account","lower_floor","stale_reference",
++    "fractional","independent","pending_forged_new","pending_old_terminal",
++])
++async def test_native_replacement_durable_ack(monkeypatch,case):
++    original=Broker.handle
++    expected=None
++    active=False
++    sent=[]
++    marker_at_wire=[]
++    trade=None
++    def handle(self,request):
++        path=request.url.path
++        if request.method=="PUT" and path.endswith("/order"):
++            assert request.url.host=="public.invalid"
++            payload=json.loads(request.content)
++            sent.append(deepcopy(payload));marker_at_wire.append(deepcopy(trade.get("protective_replace_pending")))
++            wanted=payload["requestId"]
++            # Asynchronous, no new order/fill is established from this ACK.
++            row={"orderId":wanted}
++            if case=="wrong_id":row["orderId"]="00000000-0000-4000-8000-000000000010"
++            elif case=="old_id":row["orderId"]=payload["orderId"]
++            elif case=="missing":row={}
++            elif case=="malformed":row=[row]
++            elif case=="empty":return httpx.Response(200,content=b"")
++            elif case=="timeout":raise httpx.ReadTimeout("fake after send",request=request)
++            elif case=="ambiguous400":return httpx.Response(400,json={"message":"upstream gateway timeout 504"})
++            elif case=="validation400":return httpx.Response(400,json={"message":"validation failed","code":145})
++            elif case=="forbidden403":return httpx.Response(403,json={"message":"forbidden"})
++            elif case=="wrong_request":row["requestId"]="foreign"
++            elif case=="wrong_original":row["originalOrderId"]="foreign"
++            elif case=="wrong_side":row["side"]="BUY"
++            elif case=="wrong_symbol":row["instrument"]={"symbol":"FOREIGN","type":"EQUITY"}
++            elif case=="wrong_type":row["orderType"]="MARKET"
++            elif case=="wrong_qty":row["quantity"]="1"
++            elif case=="wrong_stop":row["stopPrice"]="1.1"
++            elif case=="wrong_limit":row["limitPrice"]="1.1"
++            elif case=="wrong_account":row["accountId"]="foreign"
++            elif case=="wrong_session":row["equityMarketSession"]="EXTENDED"
++            elif case=="wrong_expiration":row["expiration"]={"timeInForce":"DAY"}
++            elif case=="conflicting_id":row["id"]="foreign"
++            elif case=="status_conflict":row.update(status="NEW",orderStatus="REJECTED")
++            elif case=="false_verdict":row.update(ok=False,outcome="SUCCESS")
++            elif case=="positive_ack":row.update(status="FILLED",filledQuantity=2,averagePrice=2)
++            elif case=="valid_pending_status":row["status"]="PENDING_REPLACE"
++            elif case=="valid_alias":
++                row.update(id=wanted.upper(),requestId=wanted,originalOrderId=payload["orderId"],
++                    side="SELL",instrument={"symbol":self.symbol,"type":"EQUITY"},orderType="STOP_LIMIT",
++                    quantity=payload["quantity"],stopPrice=payload["stopPrice"],limitPrice=payload["limitPrice"],
++                    accountId="offline-account",equityMarketSession="CORE",expiration=payload["expiration"],status="PENDING")
++            return httpx.Response(200,json=row)
++        # Prior mock broker doesn't implement replacement lookup (not needed
++        # at this ACK stage): provide explicit deceptive responses to prove
++        # new bound pending markers cannot be released by the old shortcut.
++        if active and sent and request.method=="GET" and path.endswith("/"+sent[0]["requestId"]):
++            if case=="pending_forged_new":
++                return httpx.Response(200,json={"status":"NEW","stopPrice":sent[0]["stopPrice"],"quantity":sent[0]["quantity"]})
++            return httpx.Response(404,json={"message":"not yet visible"})
++        response=original(self,request)
++        if request.method=="POST" and path.endswith("/order"):
++            payload=json.loads(request.content)
++            if payload.get("orderType")=="STOP_LIMIT":
++                self.orders[payload["orderId"]].update(filledQuantity=0,averagePrice=None,trades=[])
++        return response
++    monkeypatch.setattr(Broker,"handle",handle)
++    broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
++    try:
++        assert len((await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle"))["executed"])==1
++        trade=db.tf_trades.rows[0];broker.fill(trade["public_order_id"]);broker.allow_stops=True
++        assert (await e.reconcile())["ok"]
++        expected=trade["protective_order_id"];bound=deepcopy(trade.get("protective_bound_receipt"))
++        old_stop=float(broker.orders[expected]["stopPrice"])
++        floor=round(old_stop+.1,2)
++        if case=="lower_floor":floor=old_stop-.1
++        broker.bid=broker.ask=3
++        stamp=datetime.now(timezone.utc)-(timedelta(days=1) if case=="stale_reference" else timedelta(0))
++        trade.update(current_stop=floor,pm_active_stop=floor,pm_last_ratchet_reference={
++            "price":3,"timestamp":stamp.isoformat(),"price_basis":"PUBLIC_FRESH_BID"})
++        if case=="unbound":trade.pop("protective_bound_receipt",None)
++        if case=="wrong_bound_account" and trade.get("protective_bound_receipt"):
++            trade["protective_bound_receipt"]["account_fingerprint"]="wrong"
++        if case=="fractional":trade.update(qty_remaining=2.5,qty_total=2.5);broker.positions[broker.symbol]["qty"]=2.5
++        if case=="independent":
++            broker.orders["second-entry"]={"orderId":"second-entry","instrument":{"symbol":"OTHER","type":"EQUITY"},
++                "side":"BUY","status":"FILLED","quantity":1,"filledQuantity":1,"averagePrice":3}
++            broker.positions["OTHER"]={"qty":1,"entry":3,"cost":3,"mark":3}
++            await db.tf_trades.insert_one({**deepcopy(trade),"client_order_id":"second-client",
++                "public_order_id":"second-entry","ticker":"OTHER","entry_order_shape":{"quantity":1},
++                "qty_remaining":0,"qty_total":0,"fill_status":"PENDING","current_stop":2.5,"pm_active_stop":2.5,
++                "protective_order_id":None,"protective_order_qty":None,"protective_bound_receipt":None,
++                "pm_last_ratchet_reference":None})
++        orig_update=db.tf_trades.update_one
++        async def update(query,change,**kw):
++            fields=change.get("$set",{})
++            if query.get("client_order_id")==trade["client_order_id"]:
++                if fields.get("protective_replace_pending") and not sent:
++                    if case=="claim_failed":return SimpleNamespace(matched_count=0)
++                    if case=="claim_lost":await orig_update(query,change,**kw);raise RuntimeError("lost claim response")
++                    if case=="race_trigger_wins":
++                        trade["emergency_exit_triggered_at"]=datetime.now(timezone.utc).isoformat()
++                        return await orig_update(query,change,**kw)
++                    if case=="concurrent_claim":
++                        trade["protective_replace_pending"]={"version":1,"request_id":"competing"}
++                        return await orig_update(query,change,**kw)
++                if sent and fields.get("protective_replace_status")=="AWAITING_BROKER":
++                    if case=="ack_write_failed":return SimpleNamespace(matched_count=0)
++                    if case=="ack_write_lost":await orig_update(query,change,**kw);raise RuntimeError("lost ack response")
++            return await orig_update(query,change,**kw)
++        monkeypatch.setattr(db.tf_trades,"update_one",update)
++        result=await e.reconcile()
++        no_put={"claim_failed","claim_lost","concurrent_claim","race_trigger_wins","unbound","wrong_bound_account","lower_floor","stale_reference"}
++        if case in no_put:
++            assert not sent
++            assert trade["protective_order_id"]==expected
++            if case in {"claim_lost","concurrent_claim"}:assert trade["protective_replace_pending"]
++        else:
++            assert len(sent)==1 and not result["ok"]
++            payload=sent[0];pending=trade["protective_replace_pending"]
++            assert pending==marker_at_wire[0]
++            assert pending["version"]==1 and pending["request_id"]==payload["requestId"]
++            assert pending["original_order_id"]==expected and pending["original_bound_receipt"]==bound
++            assert pending["account_fingerprint"]==e._exit_account_fingerprint("offline-account")
++            assert pending["source_order_id"]==trade["public_order_id"] and pending["owner"]==trade["client_order_id"]
++            assert pending["payload"]==payload and payload["quantity"]=="2"
++            assert trade["protective_order_id"]==expected and not e._verified_native_stop(trade)
++            assert trade["protective_order_checked_at"] is None
++            if case in {"valid","valid_alias","valid_pending_status","fractional","independent","pending_forged_new","pending_old_terminal","ack_write_lost"}:
++                assert trade["protective_replace_status"]=="AWAITING_BROKER"
++                assert trade["protective_replace_ack"]["order_id"]==pending["request_id"]
++            elif case=="validation400":assert trade["protective_replace_status"]=="REJECTED_RECONCILIATION_PENDING"
++            else:assert trade["protective_replace_status"]=="OUTCOME_UNKNOWN"
++            if case=="fractional":assert trade["protective_uncovered_qty"]==.5
++            if case=="independent":assert db.tf_trades.rows[1]["protective_order_verified_at"]
++            # New pending stage is deliberately observation-only until exact
++            # old/new confirmation has its own review. No guessed identity.
++            active=True
++            if case=="pending_old_terminal":broker.orders[expected].update(status="CANCELLED")
++            await e.reconcile()
++            assert len(sent)==1 and trade["protective_order_id"]==expected and trade["protective_replace_pending"]==pending
++            broker.bid=broker.ask=1
++            monitor=await e.process_protective_exits()
++            assert any(x["ticker"]==broker.symbol and x["breach_known"] for x in monitor["deferred"])
++            assert not monitor["submitted"]
++        assert not any(w["method"]=="DELETE" for w in broker.wire)
++    finally:await http.aclose()
++
++
++@pytest.mark.asyncio
++async def test_bound_replace_wins_before_stale_breach_latch(monkeypatch):
++    original=Broker.handle
++    def handle(self,request):
++        response=original(self,request)
++        if request.method=="POST" and request.url.path.endswith("/order"):
++            payload=json.loads(request.content)
++            if payload.get("orderType")=="STOP_LIMIT":
++                self.orders[payload["orderId"]].update(filledQuantity=0,averagePrice=None,trades=[])
++        return response
++    monkeypatch.setattr(Broker,"handle",handle)
++    broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
++    try:
++        assert len((await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle"))["executed"])==1
++        trade=db.tf_trades.rows[0];broker.fill(trade["public_order_id"]);broker.allow_stops=True
++        assert (await e.reconcile())["ok"]
++        old=trade["protective_order_id"]
++        trade.update(current_stop=2.1,pm_active_stop=2.1)
++        broker.bid=broker.ask=1.5
++        write=db.tf_trades.update_one
++        pending={"version":1,"request_id":"competing"}
++        async def rival(query,change,**kw):
++            if change.get("$set",{}).get("emergency_exit_triggered_at"):
++                trade.update(protective_replace_pending=deepcopy(pending),protective_poll_unverified=True)
++            return await write(query,change,**kw)
++        monkeypatch.setattr(db.tf_trades,"update_one",rival)
++        monitor=await e.process_protective_exits()
++        assert any(x["reason"]=="public_protective_handoff_claim_conflict" and x["breach_known"] for x in monitor["deferred"])
++        assert trade["protective_replace_pending"]==pending and trade["protective_order_id"]==old
++        assert not trade.get("emergency_exit_triggered_at")
++        assert not any(w["method"]=="DELETE" for w in broker.wire)
++        assert not monitor["submitted"]
++    finally:await http.aclose()
