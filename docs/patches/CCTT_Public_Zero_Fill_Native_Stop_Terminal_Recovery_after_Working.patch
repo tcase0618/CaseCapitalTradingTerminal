@@ -1,0 +1,329 @@
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -1573,8 +1573,11 @@
+         return None
+ 
+ 
+-def _working_recovery_receipt(order, marker, account):
+-    """An exact working STOP_LIMIT with affirmative no-execution evidence."""
++_ZERO_FILL_STOP_TERMINAL = {"CANCELLED", "CANCELED", "REJECTED", "EXPIRED"}
++
++
++def _working_recovery_receipt(order, marker, account, *, allow_terminal=False):
++    """Exact STOP_LIMIT shape with affirmative no-execution evidence."""
+     if not isinstance(order, dict):
+         return None
+     # GET V2 may omit fields specifically documented as only present for
+@@ -1591,13 +1594,30 @@
+         return None
+     if any(order[k] != account for k in ("accountId", "account_id") if k in order):
+         return None
+-    if order.get("bracketId") is not None or order.get("orderClass", "SIMPLE") not in ("SIMPLE", None):
++    if (order.get("bracketId") is not None or order.get("orderClass", "SIMPLE") not in ("SIMPLE", None)
++            or order.get("notionalValue") is not None or order.get("legs") not in (None, [])
++            or order.get("filledAt") is not None or order.get("replacedAt") is not None):
+         return None
++    # Public's documented legacy GET names the request's CORE session
++    # REGULAR; the portfolio V2 receipt uses CORE. No other alias is allowed.
++    if normalized.get("equityMarketSession") == "REGULAR" and marker["session"] == "CORE":
++        normalized["equityMarketSession"] = "CORE"
++    statuses = [order[k] for k in ("status", "orderStatus") if k in order]
++    if not statuses or any(not isinstance(v, str) for v in statuses):
++        return None
++    observed = {v.strip().upper() for v in statuses}
++    if len(observed) != 1:
++        return None
++    status = observed.pop()
++    terminal = allow_terminal and status in _ZERO_FILL_STOP_TERMINAL
++    if status not in _WORKING_STOP and not terminal:
++        return None
++    # The submit acknowledgement validator deliberately rejects terminal
++    # statuses. Here verify the exact same shape independently of status,
++    # only after the complete status aliases have been checked above.
++    normalized = {k: v for k, v in normalized.items() if k not in {"status", "orderStatus"}}
+     if not _native_stop_ack({"order": normalized}, marker["expected_order_id"], marker["ticker"],
+                             marker["quantity"], marker["stop"], marker["limit"], marker["session"]):
+-        return None
+-    status = str(order.get("status") or order.get("orderStatus") or "").strip().upper()
+-    if status not in _WORKING_STOP:
+         return None
+     fills = [order[k] for k in ("filledQuantity", "filled_quantity") if k in order]
+     averages = [order[k] for k in ("averagePrice", "average_price") if k in order]
+@@ -1617,7 +1637,7 @@
+         expected_expiry = _recovery_time(marker.get("expiration_time"))
+         if expected_expiry is None or _recovery_time(expiry.get("expirationTime")) != expected_expiry:
+             return None
+-        if expected_expiry <= datetime.now(timezone.utc):
++        if not terminal and expected_expiry <= datetime.now(timezone.utc):
+             return None
+     elif expiry.get("expirationTime") is not None or marker.get("expiration_time") is not None:
+         return None
+@@ -1662,18 +1682,21 @@
+         if any(not isinstance(v, str) or v.strip().upper() != instr["symbol"].strip().upper() for v in names):
+             return False
+         if instr["symbol"].strip().upper() == ticker or expected.upper() in {v.strip().upper() for v in ids}:
+-            if _working_recovery_receipt(order, marker, account) != status:
++            # A terminal zero-fill observation must be absent from the
++            # later complete open-order list; any competing order conflicts.
++            if status in _ZERO_FILL_STOP_TERMINAL or _working_recovery_receipt(order, marker, account) != status:
+                 return False
+             matched_orders += 1
+-    return matched_orders == 1
++    return matched_orders == (0 if status in _ZERO_FILL_STOP_TERMINAL else 1)
+ 
+ 
+ async def _recover_working_native_stop(db, client, trade):
+     """Only observe an already working order; never submit/cancel/replay.
+ 
+-    Partial, terminal, ambiguous and unbound evidence retains the original
+-    pending marker and intent. The exact working observation requires an
+-    acknowledged two-stage row/intent transition before the marker clears.
++    Exact working or zero-fill terminal evidence requires an acknowledged
++    row/intent transition before the marker clears. Positive fills and
++    ambiguous/unbound evidence remain pending; never infer a sale or rearm
++    during this recovery pass.
+     """
+     try:
+         marker = trade.get("protective_submission_pending")
+@@ -1729,12 +1752,17 @@
+         elif state == "submitted":
+             if not isinstance(details, dict) or details.get("order_id") != expected or details.get("broker") != BROKER_BASE:
+                 return False
++        elif state == "exit_reconciled":
++            # Only the exact staged terminal receipt may resume an already
++            # reconciled intent after the final row CAS failed.
++            if not isinstance(trade.get("protective_terminal_recovery_pending"), dict):
++                return False
+         else:
+             return False
+         # Direct account-specific GET followed by an independent later
+         # portfolio read. Do not use the earlier reconciliation book.
+         receipt = await client.get_order(expected, account_id=account)
+-        observed = _working_recovery_receipt(receipt, marker, account)
++        observed = _working_recovery_receipt(receipt, marker, account, allow_terminal=True)
+         if observed is None:
+             return False
+         observed_at = datetime.now(timezone.utc)
+@@ -1750,7 +1778,41 @@
+             "public_order_id", "entry_protection_policy", "qty_total", "qty_remaining", "protective_order_id", "protective_order_qty",
+             "protective_filled_qty", "realized_exit_qty", "protective_submission_pending",
+             "protective_order_status", "protective_previous_order_id", "emergency_exit_order_id",
+-            "emergency_exit_reconcile_pending", "public_phase_order_id", "protective_replace_pending")}
++            "emergency_exit_reconcile_pending", "public_phase_order_id", "protective_replace_pending",
++            "protective_terminal_recovery_pending")}
++        if observed in _ZERO_FILL_STOP_TERMINAL:
++            terminal_receipt = {"order_id": expected, "status": observed, "key": key,
++                "source_order_id": marker["source_order_id"], "account_fingerprint": marker["account_fingerprint"],
++                "quantity": float(qty), "filled_quantity": 0, "remaining_quantity": float(held),
++                "stop": float(stop), "limit": float(limit), "session": marker["session"],
++                "time_in_force": marker["time_in_force"], "expiration_time": marker.get("expiration_time")}
++            prior_receipt = trade.get("protective_terminal_recovery_pending")
++            terminal_details = {"order_id": expected, "status": observed,
++                "broker": BROKER_BASE, "recovered_zero_fill_native_stop": True}
++            if (prior_receipt is not None and prior_receipt != terminal_receipt
++                    or state == "exit_reconciled" and (prior_receipt != terminal_receipt or details != terminal_details)):
++                return False
++            staged = await db.tf_trades.update_one(selector, {"$set": {
++                "protective_terminal_recovery_pending": terminal_receipt}})
++            if getattr(staged, "matched_count", None) != 1:
++                return False
++            await execution_safety.mark_execution_intent(key, "exit_reconciled", terminal_details,
++                expected=_exit_intent_expected(key, ticker, {"status": state, "details": details,
++                    "metadata": intent["metadata"]}))
++            selector["protective_terminal_recovery_pending"] = terminal_receipt
++            final = await db.tf_trades.update_one(selector, {"$set": {
++                "protective_submission_pending": None, "protective_terminal_recovery_pending": None,
++                "protective_terminal_recovery_receipt": terminal_receipt,
++                "protective_order_id": None, "protective_previous_order_id": expected,
++                "protective_order_qty": 0.0, "protective_uncovered_qty": float(held),
++                "protective_filled_qty": 0.0, "protective_fill_price": 0.0,
++                "protective_order_status": observed, "last_order_status": observed,
++                "protective_order_error": "Native stop ended without an execution",
++                "protection_state": "NATIVE_STOP_TERMINAL_UNPROTECTED", "protective_rearm_required": True,
++                "protective_order_checked_at": observed_at.isoformat(), "protective_order_verified_at": None}})
++            return getattr(final, "matched_count", None) == 1
++        if state == "exit_reconciled" or trade.get("protective_terminal_recovery_pending") is not None:
++            return False
+         staged = await db.tf_trades.update_one(selector, {"$set": {"protective_order_id": expected,
+             "protective_order_qty": float(qty), "protective_order_type": "STOP_LIMIT",
+             "protective_stop_price": float(Decimal(f"{float(stop):.{4 if stop < 1 else 2}f}")),
+--- a/backend/tests/test_public_working_stop_recovery.py
++++ b/backend/tests/test_public_working_stop_recovery.py
+@@ -11,6 +11,22 @@
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("case,ready",[
++    ("terminal_cancelled",True),("terminal_canceled",True),("terminal_expired",True),
++    ("terminal_rejected",True),("terminal_null_empty",True),("terminal_claimed",True),
++    ("terminal_ack_staged",True),("terminal_intent_submitted",True),("terminal_expired_gtd",True),
++    ("terminal_row_cas_fail",False),("terminal_intent_cas_fail",False),("terminal_final_cas_fail",False),
++    ("terminal_missing_fill",False),("terminal_positive",False),("terminal_wrong_status",False),
++    ("terminal_conflicting_status",False),("terminal_wrong_id",False),("terminal_wrong_qty",False),
++    ("terminal_wrong_account",False),("terminal_wrong_expiry",False),("terminal_competing_order",False),
++    ("terminal_position_changed",False),("terminal_position_missing",False),("terminal_book_wrong_account",False),
++    ("terminal_book_still_working",False),("terminal_bad_trades",False),("terminal_failed_status",False),
++    ("terminal_intent_wrong_details",False),("terminal_partial",False),
++    ("terminal_failed_envelope",False),("terminal_wrong_side",False),("terminal_wrong_type",False),
++    ("terminal_wrong_stop",False),("terminal_wrong_session",False),("terminal_duplicate_position",False),
++    ("terminal_conflicting_stage",False),("terminal_staged_then_conflict",False),
++    ("terminal_documented_legacy",True),("working_documented_legacy",True),
++    ("terminal_wrong_notional",False),("terminal_wrong_legs",False),("terminal_filled_stamp",False),
++    ("terminal_replaced_stamp",False),("terminal_conflicting_session",False),
+     ("valid",True),("valid_null_no_trades",True),("claimed_crash",True),
+     ("ack_persisted",True),("intent_submitted",True),("fractional_residual",True),
+     ("floor_raised",True),("direct_missing",False),("direct_foreign",False),
+@@ -29,6 +45,7 @@
+ ])
+ async def test_exact_working_order_recovery(monkeypatch,case,ready):
+     original=Broker.handle
++    terminal=case.startswith("terminal_")
+     expected=None
+     recovering=False
+     direct_seen=False
+@@ -59,6 +76,36 @@
+             elif case=="direct_trades_conflict":row["trades"]=[{"quantity":"1","price":"2"}]
+             elif case=="direct_wrong_expiry":row["expiration"]["expirationTime"]=(datetime.now(timezone.utc)+timedelta(days=1)).isoformat()
+             elif case=="direct_wrong_account":row["accountId"]="wrong"
++            if terminal:
++                row["status"]={"terminal_canceled":"CANCELED","terminal_expired":"EXPIRED","terminal_rejected":"REJECTED",
++                    "terminal_expired_gtd":"EXPIRED","terminal_failed_status":"FAILED",
++                    "terminal_wrong_status":"PENDING_CANCEL","terminal_partial":"PARTIALLY_FILLED"}.get(case,"CANCELLED")
++                if case=="terminal_null_empty":row["filledQuantity"]=None
++                elif case=="terminal_missing_fill":row.pop("filledQuantity",None);row.pop("trades",None)
++                elif case in {"terminal_positive","terminal_partial"}:row.update(filledQuantity=1,averagePrice=2)
++                elif case=="terminal_conflicting_status":row["orderStatus"]="NEW"
++                elif case=="terminal_wrong_id":row["orderId"]="foreign"
++                elif case=="terminal_wrong_qty":row["quantity"]="1"
++                elif case=="terminal_wrong_account":row["accountId"]="wrong"
++                elif case=="terminal_wrong_expiry":row["expiration"]["expirationTime"]=(datetime.now(timezone.utc)+timedelta(days=1)).isoformat()
++                elif case=="terminal_bad_trades":row["trades"]=[{"quantity":"1","price":"2"}]
++                elif case=="terminal_failed_envelope":row["success"]=False
++                elif case=="terminal_wrong_side":row["side"]="BUY"
++                elif case=="terminal_wrong_type":row["orderType"]="LIMIT"
++                elif case=="terminal_wrong_stop":row["stopPrice"]="1.1"
++                elif case=="terminal_wrong_session":row["equityMarketSession"]="EXTENDED"
++                elif case=="terminal_staged_then_conflict" and retry:row["status"]="EXPIRED"
++                elif case=="terminal_wrong_notional":row["notionalValue"]="5"
++                elif case=="terminal_wrong_legs":row["legs"]=[{"instrument":{"symbol":"OTHER","type":"EQUITY"}}]
++                elif case=="terminal_filled_stamp":row["filledAt"]=datetime.now(timezone.utc).isoformat()
++                elif case=="terminal_replaced_stamp":row["replacedAt"]=datetime.now(timezone.utc).isoformat()
++                elif case=="terminal_conflicting_session":row["session"]="EXTENDED"
++            if case in {"terminal_documented_legacy","working_documented_legacy"}:
++                row["equityMarketSession"]="REGULAR"
++                row["type"]=row.pop("orderType")
++                row.pop("filledQuantity",None);row.pop("averagePrice",None)
++                row["trades"]=[];row["notionalValue"]=None;row["legs"]=None
++                row["openCloseIndicator"]=None
+             return httpx.Response(200,json=row)
+         response=original(self,request)
+         if recovering and direct_seen and path.endswith("/portfolio/v2"):
+@@ -80,6 +127,16 @@
+                 dup=next(p for p in snap["positions"] if p["instrument"]["symbol"]==self.symbol)
+                 snap["positions"].append(deepcopy(dup))
+             elif case=="position_unbound":next(p for p in snap["positions"] if p["instrument"]["symbol"]==self.symbol).pop("instrument")
++            if terminal and case!="terminal_book_still_working":
++                original_order=next(o for o in snap["orders"] if o["orderId"]==expected)
++                snap["orders"]=[o for o in snap["orders"] if o["orderId"]!=expected]
++                if case=="terminal_competing_order":
++                    other=deepcopy(original_order);other["orderId"]="other-sell";snap["orders"].append(other)
++                elif case=="terminal_position_changed":next(p for p in snap["positions"] if p["instrument"]["symbol"]==self.symbol)["quantity"]=1
++                elif case=="terminal_position_missing":snap["positions"]=[p for p in snap["positions"] if p["instrument"]["symbol"]!=self.symbol]
++                elif case=="terminal_book_wrong_account":snap["accountId"]="wrong"
++                elif case=="terminal_duplicate_position":
++                    snap["positions"].append(deepcopy(next(p for p in snap["positions"] if p["instrument"]["symbol"]==self.symbol)))
+             return httpx.Response(200,json=snap)
+         return response
+     monkeypatch.setattr(Broker,"handle",handle)
+@@ -101,9 +158,9 @@
+         order=broker.orders[expected];order.update(filledQuantity=0,averagePrice=None,trades=[])
+         intent=next(x for x in db.execution_intents.rows if x["client_order_id"]==key)
+         if case=="valid_null_no_trades":order["filledQuantity"]=None
+-        if case=="claimed_crash":intent["status"]="claimed";intent.pop("details",None)
+-        if case in {"ack_persisted","intent_submitted"}:trade.update(protective_order_id=expected,protective_order_qty=2)
+-        if case=="intent_submitted":intent.update(status="submitted",details={"order_id":expected,"broker":"public"})
++        if case in {"claimed_crash","terminal_claimed"}:intent["status"]="claimed";intent.pop("details",None)
++        if case in {"ack_persisted","intent_submitted","terminal_ack_staged","terminal_intent_submitted"}:trade.update(protective_order_id=expected,protective_order_qty=2)
++        if case in {"intent_submitted","terminal_intent_submitted"}:intent.update(status="submitted",details={"order_id":expected,"broker":"public"})
+         if case=="fractional_residual":
+             broker.positions[broker.symbol]["qty"]=2.5;trade.update(qty_remaining=2.5,qty_total=2.5)
+         if case=="floor_raised":trade.update(current_stop=1.95,pm_active_stop=1.95)
+@@ -112,26 +169,32 @@
+         if case=="marker_wrong_key":marker["client_order_id"]="other-key"
+         if case=="intent_missing":db.execution_intents.rows.remove(intent)
+         if case=="intent_wrong_source":intent["metadata"]["source_order_id"]="foreign"
+-        if case=="intent_wrong_details":intent["details"]["expected_order_id"]="foreign"
++        if case in {"intent_wrong_details","terminal_intent_wrong_details"}:intent["details"]["expected_order_id"]="foreign"
+         if case=="intent_wrong_scope":intent["scope"]="other"
+         if case=="local_pending_fill":trade.update(fill_status="PENDING",qty_remaining=0,qty_total=0)
+         if case=="owner_duplicate":
+             await db.tf_trades.insert_one({"ticker":broker.symbol,"broker_base":"public","status":"OPEN",
+                 "client_order_id":"unattributed","fill_status":"FILLED","qty_remaining":1})
++        if case=="terminal_expired_gtd":
++            past=(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
++            marker["expiration_time"]=past;order["expiration"]["expirationTime"]=past
++        if case=="terminal_conflicting_stage":
++            trade["protective_terminal_recovery_pending"]={"order_id":expected,"status":"EXPIRED"}
+         retry=False
+         update=db.tf_trades.update_one
+         async def write(query,change,**kwargs):
+             fields=change.get("$set",{})
+             if query.get("client_order_id")==trade["client_order_id"]:
+-                if not retry and case=="row_cas_fail" and fields.get("protective_order_id")==expected:
++                if not retry and ((case=="row_cas_fail" and fields.get("protective_order_id")==expected)
++                    or (case=="terminal_row_cas_fail" and fields.get("protective_terminal_recovery_pending"))):
+                     return SimpleNamespace(matched_count=0)
+-                if not retry and case=="final_cas_fail" and "protective_submission_pending" in fields and fields["protective_submission_pending"] is None:
++                if not retry and case in {"final_cas_fail","terminal_final_cas_fail","terminal_staged_then_conflict"} and "protective_submission_pending" in fields and fields["protective_submission_pending"] is None:
+                     return SimpleNamespace(matched_count=0)
+             return await update(query,change,**kwargs)
+         monkeypatch.setattr(db.tf_trades,"update_one",write)
+         mark=execution_safety.mark_execution_intent
+         async def mark_fail(k,status,details=None,**kwargs):
+-            if not retry and case=="intent_cas_fail" and k==key and status=="submitted":raise RuntimeError("fake intent CAS failure")
++            if not retry and case in {"intent_cas_fail","terminal_intent_cas_fail"} and k==key and status in {"submitted","exit_reconciled"}:raise RuntimeError("fake intent CAS failure")
+             return await mark(k,status,details,**kwargs)
+         monkeypatch.setattr(execution_safety,"mark_execution_intent",mark_fail)
+         recovering=True
+@@ -141,8 +204,18 @@
+         before=len(mutations())
+         result=await e.reconcile()
+         assert len(mutations())==before
++        assert db.tf_trades.rows[1]["protective_order_id"]
+         if ready:
+             assert result["ok"] and not trade.get("protective_submission_pending")
++            if terminal:
++                assert trade["protective_order_id"] is None and trade["protective_previous_order_id"]==expected
++                assert trade["protective_order_status"] in {"CANCELLED","CANCELED","EXPIRED","REJECTED"}
++                assert trade["qty_remaining"]==2 and trade.get("realized_exit_qty",0)==0
++                assert trade["protective_uncovered_qty"]==2 and not e._verified_native_stop(trade)
++                assert trade["protective_terminal_recovery_receipt"]["order_id"]==expected
++                assert intent["status"]=="exit_reconciled" and intent["details"]["order_id"]==expected
++                assert direct_reads>=1 and post_reads>=1
++                return
+             assert trade["protective_order_id"]==expected and trade["protective_order_status"]=="NEW"
+             assert trade["protective_order_qty"]==2 and trade["protective_order_verified_at"]
+             assert direct_reads>=1 and post_reads>=1
+@@ -153,12 +226,21 @@
+             assert not result["ok"] and trade["protective_submission_pending"]
+             assert not e._verified_native_stop(trade)
+             assert trade.get("status")=="OPEN"
+-        if case in {"row_cas_fail","intent_cas_fail","final_cas_fail"}:
++        if case=="terminal_staged_then_conflict":
++            assert intent["status"]=="exit_reconciled"
++            retry=True;direct_seen=False
++            assert not (await e.reconcile())["ok"]
++            assert trade["protective_submission_pending"] and trade["qty_remaining"]==2
++            assert len(mutations())==before
++        if case in {"row_cas_fail","intent_cas_fail","final_cas_fail","terminal_row_cas_fail","terminal_intent_cas_fail","terminal_final_cas_fail"}:
+             retry=True
+             direct_seen=False
+             again=await e.reconcile()
+             assert again["ok"] and not trade.get("protective_submission_pending")
+-            assert trade["protective_order_id"]==expected and intent["status"]=="submitted"
++            if terminal:
++                assert trade["protective_order_id"] is None and intent["status"]=="exit_reconciled"
++                assert trade["qty_remaining"]==2
++            else:assert trade["protective_order_id"]==expected and intent["status"]=="submitted"
+             assert len(mutations())==before
+         assert db.tf_trades.rows[1]["protective_order_id"]
+     finally: await http.aclose()
