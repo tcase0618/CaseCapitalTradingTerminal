@@ -1,0 +1,285 @@
+--- a/backend/services/news_intel.py
++++ b/backend/services/news_intel.py
+@@ -471,3 +471,62 @@
+     await db.bot_state.update_one({"_id": cache_key}, {"$set": payload}, upsert=True)
+     await db.news_intel_snapshots.insert_one(stamped(payload))
+     return payload
++
++
++async def display_latest(limit: int = 60, lane: str = "active") -> dict[str, Any]:
++    """Read one retained producer receipt; ordinary HTTP GET never refreshes."""
++    lane = "discovery" if str(lane or "").lower() == "discovery" else "active"
++
++    def unavailable(status="UNAVAILABLE", saved=None):
++        return {"ok":False,"cache":status,"lane":lane,"generated_at":saved,
++                "articles":None,"summary":None,"display_only":True}
++
++    try:
++        saved = await get_db().bot_state.find_one({"_id":f"news_intel_latest_{lane}"},{"_id":0})
++    except Exception:
++        return unavailable()
++    if not isinstance(saved,dict) or saved.get("lane") != lane:
++        return unavailable()
++    if saved.get("attribution_version") != 2:
++        return unavailable("LEGACY")
++    stamp = saved.get("generated_at")
++    try:
++        when = datetime.fromisoformat(stamp.replace("Z","+00:00"))
++        if when.tzinfo is None or when.utcoffset() is None:
++            return unavailable()
++        age = (_now()-when).total_seconds()
++    except (TypeError,ValueError,AttributeError,OverflowError):
++        return unavailable()
++    if age < 0:
++        return unavailable()
++    counts = [saved.get(k) for k in ("source_count","live_source_count","failed_source_count")]
++    if any(type(v) is not int or v < 0 for v in counts):
++        return unavailable()
++    total,live,failed = counts
++    if total < 1 or live+failed != total:
++        return unavailable()
++    if live == 0:
++        return unavailable("FAILED",stamp)
++    raw = saved.get("articles")
++    if not isinstance(raw,list) or len(raw)>120:
++        return unavailable()
++    # Bounded and attributed by the producer version; reject malformed receipt,
++    # not silently drop entries and claim verified emptiness.
++    seen=set()
++    for row in raw:
++        if (not isinstance(row,dict) or not isinstance(row.get("id"),str) or not row["id"]
++                or row["id"] in seen or not isinstance(row.get("title"),str) or not row["title"]
++                or not isinstance(row.get("tickers"),list)
++                or any(not isinstance(t,str) or not re.fullmatch(_SYMBOL,t) for t in row["tickers"])):
++            return unavailable()
++        seen.add(row["id"])
++    status = "PARTIAL" if failed else "STALE" if age >= CACHE_TTL_SECONDS else "SAVED"
++    if not raw and (failed or age >= CACHE_TTL_SECONDS):
++        return unavailable(status,stamp)
++    rows=raw[:max(1,min(int(limit or 60),120))]
++    summary={"articles":len(rows),"urgent":sum(r.get("intel_lane")=="URGENT" for r in rows),
++             "ticker_mapped":sum(bool(r.get("tickers")) for r in rows),
++             "bullish":sum(r.get("bias")=="BULLISH" for r in rows),
++             "bearish":sum(r.get("bias")=="BEARISH" for r in rows)}
++    return {**saved,"ok":True,"cache":status,"display_only":True,"age_seconds":round(age,1),
++            "stale":age >= CACHE_TTL_SECONDS,"articles":rows,"summary":summary}
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -653,7 +653,7 @@
+ @api.get("/news_intel/latest")
+ async def news_intel_latest(force_refresh: bool = False, limit: int = 60, lane: str = "active"):
+     from services import news_intel
+-    return await news_intel.latest(force_refresh=force_refresh, limit=limit, lane=lane)
++    return await news_intel.display_latest(limit=limit, lane=lane)
+ 
+ 
+ @api.post("/news_intel/refresh")
+--- /dev/null
++++ b/backend/tests/test_news_passive_display.py
+@@ -0,0 +1,75 @@
++from datetime import timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import news_intel as n
++import server
++
++def receipt(**overrides):
++    article = {"id":"r1","title":"$LOVE reports earnings","ticker_hint":"LOVE","tickers":["LOVE"],
++               "source":"Google News","score":60,"bias":"NEUTRAL","intel_lane":"WATCH"}
++    return {"attribution_version":2,"lane":"active","generated_at":n._now().isoformat(),"articles":[article],
++            "source_count":3,"live_source_count":3,"failed_source_count":0,**overrides}
++
++def install(monkeypatch,row):
++    state=SimpleNamespace(find_one=AsyncMock(return_value=row),update_one=AsyncMock(side_effect=AssertionError("no writes")))
++    snapshots=SimpleNamespace(insert_one=AsyncMock(side_effect=AssertionError("no writes")))
++    monkeypatch.setattr(n,"get_db",lambda:SimpleNamespace(bot_state=state,news_intel_snapshots=snapshots))
++    fetch=AsyncMock(side_effect=AssertionError("no feed fetch on GET"))
++    monkeypatch.setattr(n,"_active_universe",fetch)
++    return state,fetch
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("force", [False,True])
++async def test_http_get_never_refreshes_even_when_forced(monkeypatch,force):
++    row=receipt(generated_at=(n._now()-timedelta(minutes=20)).isoformat())
++    state,fetch=install(monkeypatch,row)
++    result=await server.news_intel_latest(force_refresh=force,limit=1,lane="active")
++    assert result["cache"]=="STALE" and result["articles"]==row["articles"]
++    assert result["generated_at"]==row["generated_at"]
++    state.find_one.assert_awaited_once(); state.update_one.assert_not_awaited(); fetch.assert_not_awaited()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("row,state_name", [
++    (None,"UNAVAILABLE"),
++    (receipt(attribution_version=1),"LEGACY"),
++    (receipt(lane="discovery"),"UNAVAILABLE"),
++    (receipt(generated_at="2026-12-01"),"UNAVAILABLE"),
++    (receipt(generated_at=(n._now()+timedelta(days=2)).isoformat()),"UNAVAILABLE"),
++    (receipt(source_count=3,live_source_count=0,failed_source_count=3,articles=[]),"FAILED"),
++    (receipt(source_count=3,live_source_count=1,failed_source_count=0),"UNAVAILABLE"),
++    (receipt(articles=[None]),"UNAVAILABLE"),
++])
++async def test_unknown_evidence_never_calls_provider(monkeypatch,row,state_name):
++    state,fetch=install(monkeypatch,row)
++    result=await server.news_intel_latest()
++    assert result["cache"]==state_name
++    assert result["ok"] is False and result["articles"] is None and result["summary"] is None
++    state.find_one.assert_awaited_once(); fetch.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_verified_empty_not_unknown(monkeypatch):
++    install(monkeypatch,receipt(articles=[]))
++    result=await server.news_intel_latest()
++    assert result["ok"] and result["cache"]=="SAVED" and result["articles"]==[]
++    assert result["summary"]["articles"]==0
++
++@pytest.mark.asyncio
++async def test_partial_empty_not_verified_empty(monkeypatch):
++    install(monkeypatch,receipt(articles=[],live_source_count=2,failed_source_count=1))
++    result=await server.news_intel_latest()
++    assert result["cache"]=="PARTIAL" and result["ok"] is False and result["articles"] is None
++
++@pytest.mark.asyncio
++async def test_valid_partial_has_explicit_status_and_preserves_rows(monkeypatch):
++    row=receipt(live_source_count=2,failed_source_count=1)
++    install(monkeypatch,row)
++    result=await server.news_intel_latest()
++    assert result["cache"]=="PARTIAL" and result["articles"]==row["articles"]
++
++@pytest.mark.asyncio
++async def test_explicit_post_still_calls_producer(monkeypatch):
++    producer=AsyncMock(return_value={"ok":True})
++    monkeypatch.setattr(n,"latest",producer)
++    assert await server.news_intel_refresh(limit=80,lane="discovery")=={"ok":True}
++    producer.assert_awaited_once_with(force_refresh=True,limit=80,lane="discovery")
+--- a/frontend/src/components/CrtShell.jsx
++++ b/frontend/src/components/CrtShell.jsx
+@@ -245,7 +245,7 @@
+   const lane = resource => ({
+     items: resource.data?.articles?.slice(0, 14) || [],
+     loading: resource.loading,
+-    cache: resource.error ? "DOWN" : resource.data?.cache || (resource.data ? "LOADED" : "SYNC"),
++    cache: resource.error ? "DOWN" : resource.data?.cache || (resource.data ? "UNKNOWN" : "SYNC"),
+   });
+   return { active: lane(active), discovery: lane(discovery) };
+ }
+@@ -405,13 +405,13 @@
+           </div>
+         ) : (
+           <span style={{ color: loading ? accent : muted, fontSize: 10, letterSpacing: "0.12em" }}>
+-            {cache === "DOWN" ? `${label} UNAVAILABLE` : loading ? `SYNCING ${label}...` : "NO MAPPED HEADLINES ON THE TAPE"}
++            {loading ? `SYNCING ${label}...` : cache === "SAVED" ? "NO SAVED HEADLINES ON THE TAPE" : `${label} EVIDENCE UNAVAILABLE`}
+           </span>
+         )}
+       </div>
+       <div className="terminal-shell" style={{
+         justifySelf: "end",
+-        color: cache === "DOWN" ? "#f87171" : cache === "CACHE" ? "#fb923c" : "#4ade80",
++        color: ["DOWN","FAILED","UNAVAILABLE","LEGACY"].includes(cache) ? "#f87171" : cache === "SAVED" ? "#4ade80" : "#fb923c",
+         fontSize: 9,
+         letterSpacing: "0.16em",
+         fontWeight: 900,
+--- a/frontend/src/components/IntelPage.jsx
++++ b/frontend/src/components/IntelPage.jsx
+@@ -170,9 +170,12 @@
+   const mounted = useRef(false);
+   const refreshController = useRef(null);
+   const refreshing = useRef(false);
++  const newsPending = useRef(false);
++  const [newsRefreshing, setNewsRefreshing] = useState(false);
++  const [newsRefreshError, setNewsRefreshError] = useState("");
+ 
+   const refresh = useCallback(async (force = false) => {
+-    if (refreshing.current && !refreshController.current?.signal.aborted) return;
++    if (newsPending.current || (refreshing.current && !refreshController.current?.signal.aborted)) return;
+     refreshing.current = true;
+     const controller = new AbortController();
+     refreshController.current = controller;
+@@ -242,6 +245,27 @@
+     return () => { mounted.current = false; refreshController.current?.abort(); document.removeEventListener("visibilitychange", initialRead); };
+   }, [refresh]);
+   useDisplayRefresh(() => refresh(true));
++  const refreshNews = async () => {
++    if (newsPending.current || refreshing.current) return;
++    newsPending.current = true;
++    setNewsRefreshing(true);
++    setNewsRefreshError("");
++    try {
++      // Explicit operator action only. Normal mounts/refreshes read saved news.
++      const response = await axios.post(`${API}/news_intel/refresh?limit=80&lane=active`, null, { timeout: 25000 });
++      if (!response.data?.ok) throw new Error("Refresh did not return a successful receipt");
++      const { data } = await axios.get(`${API}/news_intel/latest?limit=80`, { timeout: 15000 });
++      if (!mounted.current) return;
++      setPayloads(previous => ({ ...previous, newsIntel: data }));
++      setFailedFeeds(previous => previous.filter(key => key !== "newsIntel"));
++      if (!data?.ok || data.cache !== "SAVED") setNewsRefreshError("News refreshed; complete current evidence is unavailable.");
++    } catch {
++      if (mounted.current) setNewsRefreshError("News refresh unavailable; retained evidence may be stale.");
++    } finally {
++      newsPending.current = false;
++      if (mounted.current) setNewsRefreshing(false);
++    }
++  };
+ 
+   const intel = useMemo(() => {
+     const data = payloads || {};
+@@ -431,7 +455,7 @@
+     { key: "newsIntel", label: "Newswire", count: feedCount(payloads?.newsIntel, "articles") },
+     { key: "lseMacro", label: "LSE", count: Array.isArray(payloads?.lseMacro?.economic_calendar) && Array.isArray(payloads?.lseMacro?.bond_yields) ? asArray(payloads.lseMacro.economic_calendar).length + asArray(payloads.lseMacro.bond_yields).length : null },
+     { key: "fred", label: "FRED", count: macroSeries.some(item => item.source) ? macroSeries.filter(item => item.source?.ok && finite(item.source.value) != null).length : null },
+-  ].map(source => ({ ...source, ok: source.count != null && !failedFeeds.includes(source.key) && (source.key!=="georisk" || geo.known), stale: failedFeeds.includes(source.key) || (source.key==="georisk" && geo.usable && !geo.known) }));
++  ].map(source => ({ ...source, ok: source.count != null && !failedFeeds.includes(source.key) && (source.key!=="georisk" || geo.known) && (source.key!=="newsIntel" || newsIntel.cache==="SAVED"), stale: failedFeeds.includes(source.key) || (source.key==="georisk" && geo.usable && !geo.known) || (source.key==="newsIntel" && ["STALE","PARTIAL"].includes(newsIntel.cache)) }));
+   const criticalGeo = georiskEvents.filter(event => ["CRITICAL", "HIGH"].includes(event.severity)).slice(0, 6);
+   const freeConfigured = freeSources.filter(source => source.configured).length;
+   const freeApiNeeded = freeSources.filter(source => !source.configured && String(source.cost || "").toLowerCase().includes("key"));
+@@ -468,7 +492,7 @@
+       headerRight={
+         <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", minWidth: 0 }}>
+           {lastError && <span style={pill("#fb923c")}>{lastError}</span>}
+-          <button onClick={() => refresh(true)} disabled={loading} aria-busy={loading} style={buttonStyle(accent)}>
++          <button onClick={() => refresh(true)} disabled={loading || newsRefreshing} aria-busy={loading} style={buttonStyle(accent)}>
+             {loading ? "SYNCING" : "REFRESH"}
+           </button>
+         </div>
+@@ -657,8 +681,9 @@
+       <Card
+         title="INSTITUTIONAL NEWSWIRE - FREE RSS EVENT TAPE"
+         accentColor="#93c5fd"
+-        action={<span style={{ color: muted, fontSize: 10, letterSpacing: "0.12em" }}>{num(newsIntel?.live_source_count)}/{num(newsIntel?.source_count)} SOURCES / {newsIntel?.cache || "UNKNOWN"}</span>}
++        action={<div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}><span style={{ color: muted, fontSize: 10, letterSpacing: "0.12em" }}>{num(newsIntel?.live_source_count)}/{num(newsIntel?.source_count)} SOURCES / {newsIntel?.cache || "UNKNOWN"}</span><button type="button" disabled={loading || newsRefreshing} onClick={refreshNews} style={buttonStyle(accent2)}>{newsRefreshing ? "REFRESHING NEWS…" : "REFRESH NEWS"}</button></div>}
+       >
++        {newsRefreshError && <div role="status" style={{color:"#fb923c"}}>{newsRefreshError}</div>}
+         <div style={newsWireGrid}>
+           <div style={newsWireCommand}>
+             <div style={eyebrow}>EVENT RADAR</div>
+@@ -682,7 +707,7 @@
+           </div>
+           <div style={newsWireList}>
+             {newsTape.length === 0 ? (
+-              <EmptyState text="No free RSS headlines are mapped to the current universe yet." />
++              <EmptyState text={newsIntel.cache === "SAVED" ? "No saved RSS headlines in this receipt." : "Saved news evidence unavailable or incomplete."} />
+             ) : (
+               newsTape.slice(0, 10).map(item => <NewsWireRow key={item.id || `${item.title}-${item.url}`} item={item} />)
+             )}
+--- a/frontend/src/components/IntelTabDisplayAudit.test.jsx
++++ b/frontend/src/components/IntelTabDisplayAudit.test.jsx
+@@ -157,3 +157,19 @@
+  expect(container.querySelector('[aria-label="SOURCE FUSION MATRIX"]').textContent).toContain("GeoRiskUNKNOWN-");
+  expect(container.querySelector('[aria-label="GEORISK SPILLOVER WATCH"]').textContent).toContain("— HIGH-SCORE SAVED HEADLINES");
+ });
++
++test("normal news reads never POST; explicit news refresh uses producer then saved receipt", async () => {
++  fixtures["/news_intel/latest?limit=80"] = { ok: false, cache: "LEGACY", articles: null, summary: null };
++  await act(async () => root.render(<IntelPage />));
++  expect(axios.post).not.toHaveBeenCalled();
++  const tape = container.querySelector('[aria-label="INSTITUTIONAL NEWSWIRE - FREE RSS EVENT TAPE"]');
++  expect(tape.textContent).toContain("Saved news evidence unavailable");
++  axios.post.mockImplementationOnce(async () => {
++    fixtures["/news_intel/latest?limit=80"] = { ok: true, cache: "SAVED", articles: [], summary: {articles:0, urgent:0, ticker_mapped:0, bullish:0, bearish:0} };
++    return { data:{ok:true} };
++  });
++  await clickText("REFRESH NEWS");
++  expect(axios.post).toHaveBeenCalledTimes(1);
++  expect(axios.post.mock.calls[0][0]).toContain("/news_intel/refresh?limit=80&lane=active");
++  expect(tape.textContent).toContain("No saved RSS headlines in this receipt.");
++});
