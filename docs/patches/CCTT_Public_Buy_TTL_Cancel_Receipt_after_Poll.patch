@@ -1,0 +1,435 @@
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -593,6 +593,32 @@
+     return indexed
+ 
+ 
++def _entry_fallback_identity(payload):
++    """Collect disputed order identities within one broker response only.
++
++    The legacy index remains unchanged for exit consumers. Only entry
++    fallback filters these IDs; an exact direct GET can still resolve them.
++    """
++    seen, disputed = {}, set()
++    rows = payload.get("orders") if isinstance(payload, dict) else None
++    if not isinstance(rows, list):
++        return set(), set()
++    failed = public_api._preflight_reported_failure({k: payload[k] for k in
++        ("outcome", "result", "ok", "success", "valid", "error", "errors") if k in payload})
++    for row in rows:
++        if not isinstance(row, dict):
++            continue
++        raw = [row[k] for k in ("orderId", "id") if k in row]
++        ids = {v.strip().upper() for v in raw if isinstance(v, str) and v.strip()}
++        if failed or len(ids) != 1 or any(not isinstance(v, str) or not v.strip() for v in raw):
++            disputed.update(ids)
++        for key in ids:
++            if key in seen and seen[key] != row:
++                disputed.add(key)
++            seen[key] = row
++    return set(seen), disputed
++
++
+ async def _broker_orders_with_search(
+     client: public_api.PublicAPIClient,
+     portfolio_snapshot: dict[str, Any],
+@@ -605,9 +631,11 @@
+     tests and staged deployments observable without inventing broker state.
+     """
+     combined = _orders_by_id(portfolio_snapshot)
++    _, entry_disputed = _entry_fallback_identity(portfolio_snapshot)
+     search = getattr(client, "search_orders", None)
+     if not callable(search):
+-        return combined, {"source": "portfolio_only", "search_ok": False, "reason": "client_search_orders_unavailable"}
++        return combined, {"source": "portfolio_only", "search_ok": False, "reason": "client_search_orders_unavailable",
++                          "entry_fallback_disputed_ids": sorted(entry_disputed)}
+     now = datetime.now(timezone.utc)
+     try:
+         payload = await search(
+@@ -615,8 +643,14 @@
+             created_before=now.isoformat().replace("+00:00", "Z"),
+         )
+         searched = _orders_by_id(payload)
++        search_ids, search_disputed = _entry_fallback_identity(payload)
++        # Search is later than the portfolio; normal state progression across
++        # these sources is not an intra-response duplicate conflict.
++        entry_disputed = (entry_disputed - search_ids) | search_disputed
+         combined.update(searched)
+         return combined, {
++            "entry_fallback_disputed_ids": sorted(entry_disputed),
++            "entry_fallback_search_keys": {str(key).strip().upper(): key for key in searched},
+             "source": "public_order_search+portfolio",
+             "search_ok": True,
+             "search_order_count": len(searched),
+@@ -628,6 +662,7 @@
+             "source": "portfolio_only",
+             "search_ok": False,
+             "reason": f"public_order_search_failed:{exc.__class__.__name__}",
++            "entry_fallback_disputed_ids": sorted(entry_disputed),
+         }
+ 
+ 
+@@ -2302,6 +2337,7 @@
+ 
+ _ENTRY_TERMINAL = {"CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}
+ _ENTRY_WORKING = {"NEW", "ACCEPTED", "PENDING", "OPEN", "SUBMITTED", "WORKING", "QUEUED"}
++_ENTRY_TRANSITIONAL = {"PENDING_CANCEL", "QUEUED_CANCELLED", "PENDING_REPLACE", "REPLACED"}
+ 
+ 
+ def _entry_order_receipt(trade, order):
+@@ -2333,7 +2369,7 @@
+             ("outcome", "result", "ok", "success", "valid", "error", "errors") if k in order}):
+         raise ValueError("public_entry_receipt_failed")
+     status = aliases(("status", "orderStatus"), required=True)
+-    if status not in _ENTRY_TERMINAL | _ENTRY_WORKING | {"FILLED", "PARTIALLY_FILLED"}:
++    if status not in _ENTRY_TERMINAL | _ENTRY_WORKING | _ENTRY_TRANSITIONAL | {"FILLED", "PARTIALLY_FILLED"}:
+         raise ValueError("public_entry_status_unknown")
+     def number(row, keys, *, default=None):
+         values = [row[k] for k in keys if row.get(k) is not None]
+@@ -2350,6 +2386,12 @@
+         return numbers[0]
+     quantity = number(order, ("filledQuantity", "filled_quantity"), default=0.0)
+     average = number(order, ("averagePrice", "average_price"))
++    # Public reports null cumulative fields for an order with no trades.
++    # A missing field is not evidence of zero, nor is a nonempty trade list.
++    if status in _ENTRY_TERMINAL and quantity == 0 and (
++            not any(k in order for k in ("filledQuantity", "filled_quantity"))
++            or (average is not None and average > 0) or bool(order.get("trades"))):
++        raise ValueError("public_entry_terminal_quantity_unverified")
+     if (status in {"FILLED", "PARTIALLY_FILLED"} and quantity <= 0
+             or status in _ENTRY_WORKING and quantity > 0
+             or quantity > 0 and (average is None or average <= 0 or not math.isfinite(quantity * average))):
+@@ -2385,6 +2427,12 @@
+         unverified_pending_entries = set()
+         fresh_entry_receipts = set()
+         broker_orders, broker_order_reconciliation = await _broker_orders_with_search(client, portfolio_snapshot)
++        disputed_entry_ids = set(broker_order_reconciliation.get("entry_fallback_disputed_ids") or [])
++        entry_orders = {str(key).strip().upper(): value for key, value in broker_orders.items()
++                        if str(key).strip().upper() not in disputed_entry_ids}
++        for normalized, key in (broker_order_reconciliation.get("entry_fallback_search_keys") or {}).items():
++            if normalized not in disputed_entry_ids and key in broker_orders:
++                entry_orders[normalized] = broker_orders[key]
+         # Keep polling filled entries as well as pending entries.  DAY
+         # protective stops can expire outside core hours and must be re-armed
+         # from the broker-confirmed fill rather than left unprotected.
+@@ -2414,46 +2462,73 @@
+             except ValueError:
+                 submitted_dt = None
+             ttl_seconds = max(60, int(_num(os.environ.get("PUBLIC_PENDING_ORDER_TTL_SECONDS"), 900)))
+-            if str(trade.get("fill_status") or "").upper() == "PENDING" and submitted_dt and (datetime.now(timezone.utc) - submitted_dt.astimezone(timezone.utc)).total_seconds() > ttl_seconds:
+-                try:
+-                    cancel_result = await client.cancel_order(str(trade.get("public_order_id")))
+-                    cancel_status = str((cancel_result or {}).get("status") or (cancel_result or {}).get("orderStatus") or "").upper()
+-                    if cancel_status not in {"CANCELLED", "CANCELED", "EXPIRED"}:
+-                        # Some broker cancel endpoints acknowledge with an
+-                        # empty body. Confirm the terminal state before closing
+-                        # the local ledger, otherwise a still-working order can
+-                        # disappear from reconciliation forever.
+-                        current = await _get_order_with_portfolio_fallback(
+-                            client,
+-                            str(trade.get("public_order_id")),
+-                            broker_orders,
+-                        )
+-                        confirmed = str((current or {}).get("status") or (current or {}).get("orderStatus") or "").upper()
+-                        if confirmed not in {"CANCELLED", "CANCELED", "EXPIRED"}:
+-                            raise RuntimeError(f"Public cancellation not confirmed: {confirmed or cancel_status or 'UNKNOWN'}")
+-                    await db.tf_trades.update_one(
+-                        {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
+-                        {"$set": {"status": "CLOSED", "fill_status": "EXPIRED_BY_TERMINAL", "qty_remaining": 0.0, "closed_at": datetime.now(timezone.utc).isoformat(), "close_reason": "public_pending_order_ttl"}},
+-                    )
+-                    await execution_safety.mark_execution_intent(trade.get("client_order_id"), "expired", {"reason": "public_pending_order_ttl"})
+-                    order_updates += 1
+-                except Exception:
+-                    logger.exception("Public stale-order cancellation failed for %s", ticker)
++            pending_entry = str(trade.get("fill_status") or "").upper() == "PENDING"
++            stale_pending = (pending_entry and submitted_dt is not None
++                and submitted_dt.tzinfo is not None
++                and (datetime.now(timezone.utc) - submitted_dt.astimezone(timezone.utc)).total_seconds() > ttl_seconds)
++            cancel_requested = bool(trade.get("entry_cancel_requested_at"))
++            try:
++                order_id = str(trade.get("public_order_id"))
++                if cancel_requested and trade.get("entry_cancel_order_id") != order_id:
++                    raise ValueError("public_entry_cancel_marker_mismatch")
++                fallback = ({order_id: entry_orders[order_id.strip().upper()]}
++                            if order_id.strip().upper() in entry_orders else {})
++                direct_cancel_check = False
++                if stale_pending or cancel_requested:
++                    # A pre-cancel search/portfolio snapshot is not authority
++                    # for cancellation or proof that a cancel settled. A
++                    # validated fallback may still identify an existing fill
++                    # before our first cancel attempt.
++                    try:
++                        order = await client.get_order(order_id)
++                        direct_cancel_check = True
++                    except Exception:
++                        if cancel_requested or order_id not in fallback:
++                            raise
++                        order = fallback[order_id]
++                else:
++                    order = await _get_order_with_portfolio_fallback(client, order_id, fallback)
++                status, filled_qty, filled_average = _entry_order_receipt(trade, order)
++                if stale_pending and not direct_cancel_check and filled_qty == 0:
++                    raise ValueError("public_entry_cancel_requires_direct_observation")
++                if stale_pending and direct_cancel_check and status in _ENTRY_WORKING and not cancel_requested:
++                    # Only our original broker ID can be automatically
++                    # cancelled. An exact current read is necessary, not
++                    # sufficient if an older local row has a different ID.
++                    client_key = trade.get("client_order_id")
++                    if (not isinstance(client_key, str) or not client_key
++                            or order_id.lower() != _public_order_uuid(client_key)):
++                        raise ValueError("public_entry_cancel_identity_unverified")
++                    cancel_at = datetime.now(timezone.utc).isoformat()
++                    claim = await db.tf_trades.update_one({
++                        "client_order_id": client_key, "broker_base": BROKER_BASE,
++                        "public_order_id": order_id, "status": "OPEN",
++                        "fill_status": trade.get("fill_status"),
++                        "qty_total": trade.get("qty_total"),
++                        "qty_remaining": trade.get("qty_remaining"),
++                        "entry_cancel_requested_at": None,
++                    }, {"$set": {"entry_cancel_requested_at": cancel_at,
++                                  "entry_cancel_order_id": order_id}})
++                    if getattr(claim, "matched_count", None) != 1:
++                        raise RuntimeError("public_entry_cancel_claim_not_acknowledged")
++                    cancel_requested = True
++                    # A successful DELETE is asynchronous; even a timeout
++                    # may have taken effect. Always read the exact order
++                    # again; never derive final status from the ack body.
++                    try:
++                        await client.cancel_order(order_id)
++                    except Exception:
++                        logger.warning("Public entry cancellation acknowledgement unavailable")
++                    order = await client.get_order(order_id)
++                    status, filled_qty, filled_average = _entry_order_receipt(trade, order)
++                if status in _ENTRY_TRANSITIONAL or (cancel_requested and status in _ENTRY_WORKING):
+                     poll_errors += 1
+-                continue
+-            try:
+-                order = await _get_order_with_portfolio_fallback(
+-                    client,
+-                    str(trade.get("public_order_id")),
+-                    broker_orders,
+-                )
+-                status, filled_qty, filled_average = _entry_order_receipt(trade, order)
+             except Exception:
+                 poll_errors += 1
+                 if str(trade.get("fill_status") or "").upper() in {"PENDING", "PARTIALLY_FILLED"}:
+                     unverified_pending_entries.add(trade.get("client_order_id"))
+                 continue
+-            if status in {"FILLED", "PARTIALLY_FILLED"} or (status in _ENTRY_TERMINAL and filled_qty > 0):
++            if status in {"FILLED", "PARTIALLY_FILLED"} or (status in _ENTRY_TERMINAL | _ENTRY_TRANSITIONAL and filled_qty > 0):
+                 fill_time = trade.get("filled_at") or order.get("updatedAt") or order.get("updated_at") or datetime.now(timezone.utc).isoformat()
+                 update = {"fill_status": "FILLED" if status == "FILLED" else "PARTIALLY_FILLED", "qty_total": filled_qty, "qty_remaining": filled_qty, "filled_avg_price": filled_average, "filled_at": fill_time, "last_order_status": status}
+                 # The portfolio snapshot was taken before this execution
+@@ -2561,7 +2636,24 @@
+                         logger.exception("Lottery fill ledger failed for Public order %s", trade.get("public_order_id"))
+                 order_updates += 1
+             elif status in _ENTRY_TERMINAL:
+-                await db.tf_trades.update_one({"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE}, {"$set": {"status": "CLOSED", "fill_status": status, "qty_remaining": 0.0, "closed_at": datetime.now(timezone.utc).isoformat(), "close_reason": f"public_order_{status.lower()}", "last_order_status": status}})
++                ttl_confirmed = cancel_requested and status in {"CANCELLED", "CANCELED", "EXPIRED"}
++                query = {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE,
++                         "public_order_id": trade.get("public_order_id"), "status": "OPEN",
++                         "fill_status": trade.get("fill_status"), "qty_total": trade.get("qty_total"),
++                         "qty_remaining": trade.get("qty_remaining")}
++                closed_entry = await db.tf_trades.update_one(query, {"$set": {
++                    "status": "CLOSED", "fill_status": "EXPIRED_BY_TERMINAL" if ttl_confirmed else status,
++                    "qty_remaining": 0.0, "closed_at": datetime.now(timezone.utc).isoformat(),
++                    "close_reason": "public_pending_order_ttl" if ttl_confirmed else f"public_order_{status.lower()}",
++                    "last_order_status": status,
++                }})
++                if getattr(closed_entry, "matched_count", None) != 1:
++                    poll_errors += 1
++                    unverified_pending_entries.add(trade.get("client_order_id"))
++                    continue
++                if ttl_confirmed:
++                    await execution_safety.mark_execution_intent(trade.get("client_order_id"), "expired",
++                        {"reason": "public_pending_order_ttl", "order_id": order_id, "status": status})
+                 order_updates += 1
+             elif str(trade.get("fill_status") or "").upper() == "PENDING":
+                 unverified_pending_entries.add(trade.get("client_order_id"))
+--- /dev/null
++++ b/backend/tests/test_public_buy_ttl_receipts.py
+@@ -0,0 +1,184 @@
++"""Actual offline HTTP lifecycle for stale entry cancel and fallback conflicts."""
++from copy import deepcopy
++from datetime import datetime, timedelta, timezone
++from unittest.mock import AsyncMock
++import httpx
++import pytest
++from services import public_execution as e, lottery
++from test_rebound_lifecycle_dry import Broker, setup
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("case,expected_deletes,expected_state,qty",[
++    ("already_filled",0,"OPEN",2),
++    ("already_partial",0,"OPEN",1),
++    ("already_cancelled_partial",0,"OPEN",1),
++    ("already_cancelled",0,"CLOSED",0),
++    ("wrong_side",0,"OPEN",0),
++    ("wrong_id",0,"OPEN",0),
++    ("missing_direct",0,"OPEN",0),
++    ("fallback_filled",0,"OPEN",2),
++    ("post_null_qty",1,"CLOSED",0),
++    ("post_missing_qty",1,"OPEN",0),
++    ("foreign_ack_confirmed",1,"CLOSED",0),
++    ("pending_cancel_partial",1,"OPEN",1),
++    ("pending_cancel",0,"OPEN",0),
++    ("empty_ack",1,"CLOSED",0),
++    ("foreign_ack",1,"OPEN",0),
++    ("cancel_pending",1,"OPEN",0),
++    ("post_foreign",1,"OPEN",0),
++    ("post_missing",1,"OPEN",0),
++    ("race_filled",1,"OPEN",2),
++    ("race_partial",1,"OPEN",1),
++    ("timeout_confirmed",1,"CLOSED",0),
++    ("unknown_timeout",1,"OPEN",0),
++    ("cas_denied",0,"OPEN",0),
++    ("local_wrong_id",0,"OPEN",0),
++])
++async def test_stale_buy_cancel_requires_direct_bound_status(monkeypatch,case,expected_deletes,expected_state,qty):
++    original=Broker.handle
++    selected=None
++    deletes=[]
++    polls=[]
++    def handle(self,request):
++        path=request.url.path
++        if request.method=="DELETE" and path.endswith("/order/"+selected):
++            deletes.append(selected)
++            if case=="race_filled":
++                self.orders[selected].update(status="FILLED",filledQuantity=2,averagePrice=2)
++            elif case=="race_partial":
++                self.orders[selected].update(status="CANCELLED",filledQuantity=1,averagePrice=2)
++            elif case in {"empty_ack","timeout_confirmed","post_foreign","post_missing"}:
++                self.orders[selected].update(status="CANCELLED",filledQuantity=0)
++            elif case=="pending_cancel_partial":
++                self.orders[selected].update(status="PENDING_CANCEL",filledQuantity=1,averagePrice=2)
++            elif case=="post_null_qty":
++                self.orders[selected].update(status="CANCELLED",filledQuantity=None,averagePrice=None)
++            elif case=="post_missing_qty":
++                self.orders[selected].update(status="CANCELLED"); self.orders[selected].pop("filledQuantity",None)
++            elif case=="foreign_ack_confirmed":
++                self.orders[selected].update(status="CANCELLED",filledQuantity=0)
++            elif case=="cancel_pending":
++                self.orders[selected].update(status="PENDING_CANCEL",filledQuantity=0)
++            if case in {"timeout_confirmed","unknown_timeout"}:
++                raise httpx.ReadTimeout("mock timeout",request=request)
++            if case in {"foreign_ack","foreign_ack_confirmed"}:
++                return httpx.Response(200,json={"orderId":"foreign","status":"CANCELLED"})
++            return httpx.Response(200,content=b"")
++        if request.method=="GET" and (path.endswith("/order/v2/"+selected) or path.endswith("/order/"+selected)):
++            polls.append(selected)
++            if case in {"missing_direct","fallback_filled"} or (case=="post_missing" and deletes):
++                return httpx.Response(404,json={"message":"missing"})
++            row=deepcopy(self.orders[selected])
++            if case=="wrong_side":row.update(side="SELL",orderSide="SELL")
++            if case=="wrong_id" or (case=="post_foreign" and deletes):row["orderId"]="foreign"
++            return httpx.Response(200,json=row)
++        return original(self,request)
++    # During PM dispatch selected is not known yet; keep mock routing normal.
++    def safe_handle(self,request):
++        return handle(self,request) if selected is not None else original(self,request)
++    monkeypatch.setattr(Broker,"handle",safe_handle)
++    broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
++    try:
++        result=await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle")
++        assert len(result["executed"])==1
++        trade=db.tf_trades.rows[0]
++        selected=trade["public_order_id"]
++        trade["submitted_at"]=(datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()
++        trade["entry_order_shape"]={"quantity":2,"session":"CORE"}
++        broker.orders[selected].update(quantity=2,amount=None,filledQuantity=0)
++        if case in {"already_filled","fallback_filled"}:broker.orders[selected].update(status="FILLED",filledQuantity=2,averagePrice=2)
++        if case=="already_partial":broker.orders[selected].update(status="PARTIALLY_FILLED",filledQuantity=1,averagePrice=2)
++        if case=="already_cancelled_partial":broker.orders[selected].update(status="CANCELLED",filledQuantity=1,averagePrice=2)
++        if case=="already_cancelled":broker.orders[selected].update(status="CANCELLED")
++        if case=="pending_cancel":broker.orders[selected].update(status="PENDING_CANCEL")
++        if case=="local_wrong_id":
++            other="00000000-0000-4000-8000-000000000000"
++            broker.orders[other]={**broker.orders[selected],"orderId":other}
++            trade["public_order_id"]=selected=other
++        if case=="cas_denied":
++            from types import SimpleNamespace
++            original_update=db.tf_trades.update_one
++            async def deny_claim(query,update,**kw):
++                if "entry_cancel_requested_at" in update.get("$set",{}):
++                    return SimpleNamespace(matched_count=0)
++                return await original_update(query,update,**kw)
++            monkeypatch.setattr(db.tf_trades,"update_one",deny_claim)
++        if qty:broker.positions[broker.symbol]={"qty":qty,"entry":2,"cost":qty*2}
++        # Second, independent holding still reconciles normally.
++        broker.orders["other-order"]={"orderId":"other-order","instrument":{"symbol":"OTHER","type":"EQUITY"},
++            "side":"BUY","status":"FILLED","quantity":1,"filledQuantity":1,"averagePrice":3}
++        broker.positions["OTHER"]={"qty":1,"entry":3,"cost":3,"mark":3}
++        await db.tf_trades.insert_one({**deepcopy(trade),"client_order_id":"independent-client",
++            "public_order_id":"other-order","ticker":"OTHER","entry_order_shape":{"quantity":1},
++            "submitted_at":datetime.now(timezone.utc).isoformat(),"qty_remaining":0,
++            "qty_total":0,"fill_status":"PENDING","current_stop":2.5,"pm_active_stop":2.5})
++        broker.allow_stops=True
++        ledger=AsyncMock()
++        monkeypatch.setattr(lottery,"record_filled_lottery_entry",ledger)
++        first=await e.reconcile()
++        assert len(deletes)==expected_deletes
++        assert trade["status"]==expected_state and trade["qty_remaining"]==qty
++        assert db.tf_trades.rows[1]["qty_remaining"]==1
++        assert any(w["body"].get("instrument",{}).get("symbol")=="OTHER"
++                   and w["body"].get("orderSide")=="SELL" for w in broker.wire)
++        if expected_deletes:
++            assert len(polls)>=2
++        if expected_state=="OPEN" and qty==0:
++            assert not first["ok"]
++            assert trade["fill_status"]=="PENDING"
++            assert db.execution_intents.rows[0]["status"]!="expired"
++            assert not any(c.kwargs.get("ticker")==broker.symbol for c in ledger.await_args_list)
++        if case in {"foreign_ack","cancel_pending","unknown_timeout"}:
++            # A subsequent poll must not send another asynchronous cancel.
++            await e.reconcile()
++            assert len(deletes)==1
++    finally: await http.aclose()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("case,valid",[
++    ("search_conflict",False),("search_conflict_reversed",False),("portfolio_conflict",False),
++    ("portfolio_then_search",True),("portfolio_case_search",True),("identical",True),("alias_conflict",False),
++    ("search_failed_envelope",False),("direct_overrides_conflict",True)])
++async def test_entry_search_fallback_duplicate_conflicts(monkeypatch,case,valid):
++    original=Broker.handle
++    selected=None
++    def handle(self,request):
++        path=request.url.path
++        if selected and path.endswith("/"+selected) and request.method=="GET" and case!="direct_overrides_conflict":
++            return httpx.Response(404,json={"message":"missing"})
++        response=original(self,request)
++        if selected and (path.endswith("/order/search") or path.endswith("/portfolio/v2")):
++            payload=response.json()
++            good=deepcopy(self.orders[selected])
++            bad={**good,"filledQuantity":1,"status":"PARTIALLY_FILLED"}
++            if path.endswith("/portfolio/v2") and case in {"portfolio_conflict","portfolio_then_search","portfolio_case_search"}:
++                payload["orders"]=[bad,good]
++            if path.endswith("/order/search"):
++                if case=="portfolio_conflict":return httpx.Response(503,json={"message":"outage"})
++                if case in {"search_conflict","direct_overrides_conflict"}:payload["orders"]=[bad,good]
++                if case=="search_conflict_reversed":payload["orders"]=[good,bad]
++                if case=="identical":payload["orders"]=[good,good]
++                if case=="portfolio_case_search":payload["orders"]=[{**good,"orderId":selected.upper()}]
++                if case=="alias_conflict":payload["orders"]=[{**bad,"id":selected,"orderId":"foreign"},good]
++                if case=="search_failed_envelope":payload.update(ok=False,error="failure")
++            return httpx.Response(200,json=payload)
++        return response
++    monkeypatch.setattr(Broker,"handle",handle)
++    broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
++    try:
++        result=await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle")
++        assert len(result["executed"])==1
++        trade=db.tf_trades.rows[0];selected=trade["public_order_id"]
++        trade["entry_order_shape"]={"quantity":2}
++        broker.orders[selected].update(status="FILLED",quantity=2,amount=None,filledQuantity=2,averagePrice=2)
++        broker.positions[broker.symbol]={"qty":2,"entry":2,"cost":4}
++        broker.allow_stops=True
++        result=await e.reconcile()
++        assert result["ok"] is valid
++        assert trade["qty_remaining"]==(2 if valid else 0)
++        assert trade["fill_status"]==("FILLED" if valid else "PENDING")
++        sells=[w for w in broker.wire if w["body"].get("orderSide")=="SELL" and w["path"].endswith("/order")]
++        assert len(sells)==int(valid)
++    finally: await http.aclose()
