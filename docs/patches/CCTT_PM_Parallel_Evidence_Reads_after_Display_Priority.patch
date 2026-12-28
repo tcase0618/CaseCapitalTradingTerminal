@@ -1,0 +1,193 @@
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -1194,6 +1194,33 @@
+     }
+ 
+ 
++async def _read_pm_market_context() -> tuple[dict[str, Any], dict[str, Any]]:
++    """Collect independent evidence with existing source-specific timeout/fallback.
++
++    Both reads must complete before the deterministic evaluator runs. This
++    helper has no broker submission or authorization responsibility.
++    """
++    async def regime_context():
++        try:
++            from . import trade_floor
++            return await asyncio.wait_for(trade_floor.regime_status(), timeout=8.0)
++        except Exception:
++            return {"status": "unknown", "halt_new_entries": False, "source": "timeout_fallback"}
++
++    tasks = (asyncio.create_task(_equity_book_context()), asyncio.create_task(regime_context()))
++    try:
++        equity_book, regime = await asyncio.gather(*tasks)
++        return equity_book, regime
++    finally:
++        # On interruption or an unexpected read exception, do not leave an
++        # orphan observation that could continue after the plan has failed.
++        pending = [task for task in tasks if not task.done()]
++        if pending:
++            for task in pending:
++                task.cancel()
++            await asyncio.gather(*pending, return_exceptions=True)
++
++
+ async def latest_portfolio_plan(
+     equity: float | None = None,
+     mode: str = "AUTO",
+@@ -1233,17 +1260,12 @@
+             "summary": {"pm_rows": 0, "case_court_active_routing": False, "sec_bearish_veto_enabled": False},
+         }
+     rows = _merge_strategy_rows(core_rows, strategy_rows)
+-    equity_book = await _equity_book_context()
++    equity_book, regime = await _read_pm_market_context()
+     account_equity = _num(equity_book.get("equity"))
+     equity_source = str(equity_book.get("broker") or "fallback")
+     equity_basis = float(equity or account_equity or DEFAULT_EQUITY)
+     if equity:
+         equity_source = "manual"
+-    try:
+-        from . import trade_floor
+-        regime = await asyncio.wait_for(trade_floor.regime_status(), timeout=8.0)
+-    except Exception:
+-        regime = {"status": "unknown", "halt_new_entries": False, "source": "timeout_fallback"}
+     requested_mode = (mode or "AUTO").upper()
+     active_mode = _mode_from_regime(regime) if requested_mode == "AUTO" else requested_mode
+     if active_mode not in MODE_PROFILES:
+--- /dev/null
++++ b/backend/tests/test_pm_read_parallel.py
+@@ -0,0 +1,135 @@
++"""Read-only PM evidence acquisition latency with isolated, synthetic inputs."""
++import asyncio
++import time
++from copy import deepcopy
++from types import SimpleNamespace
++import pytest
++from services import portfolio_manager as pm, trade_floor, pm_rules, rebound_entry_policy
++
++BOOK={"broker":"public","equity":1000.0,"cash_buying_power":60.0,"positions":[],"read_ok":True}
++REGIME={"status":"green","weather":"GREEN","halt_new_entries":False,"data_state":"AVAILABLE"}
++SCAN={"results":[],"finished_at":"2026-12-28T13:00:00Z","cycle_id":"mock-read-latency"}
++STRATEGY={"rows":[],"summary":{"pm_rows":0}}
++
++def fixture(monkeypatch,book,regime):
++    writes=[]
++    async def write(*args,**kwargs):writes.append((args,kwargs))
++    async def rules(*args,**kwargs):return {"ruleset_id":"fixture","name":"fixture","active":True}
++    async def profile(*args,**kwargs):return {}
++    async def rebound(*args,**kwargs):return {},{"enabled":False}
++    monkeypatch.setattr(pm,"get_db",lambda:SimpleNamespace(portfolio_manager_history=SimpleNamespace(update_one=write)))
++    monkeypatch.setattr(pm,"_equity_book_context",book)
++    monkeypatch.setattr(trade_floor,"regime_status",regime)
++    monkeypatch.setattr(pm_rules,"get_ruleset",rules)
++    monkeypatch.setattr(pm_rules,"profile_override_for",profile)
++    monkeypatch.setattr(rebound_entry_policy,"candidates",rebound)
++    return writes
++
++@pytest.mark.asyncio
++async def test_both_independent_evidence_reads_start_before_either_finishes(monkeypatch):
++    book_started,regime_started,release=asyncio.Event(),asyncio.Event(),asyncio.Event()
++    async def book():
++        book_started.set();await release.wait();return deepcopy(BOOK)
++    async def regime():
++        regime_started.set();await release.wait();return deepcopy(REGIME)
++    writes=fixture(monkeypatch,book,regime)
++    pending=asyncio.create_task(pm.latest_portfolio_plan(scan=deepcopy(SCAN),strategy_payload=deepcopy(STRATEGY),persist_history=True))
++    try:
++        await asyncio.wait_for(book_started.wait(),.5)
++        for _ in range(6):await asyncio.sleep(0)
++        assert not pending.done() and not writes and regime_started.is_set()
++    finally:
++        release.set();plan=await pending
++    assert plan["equity_execution_book"]["read_ok"] is True
++    assert plan["equity_execution_book"]["cash_buying_power"]==60.0
++    assert len(writes)==1
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("case",["ok","book_unavailable","regime_failure","regime_restricted"])
++async def test_concurrent_evidence_preserves_recommendation_and_failure_contract(monkeypatch,case):
++    expected_book=deepcopy(BOOK)
++    expected_regime=deepcopy(REGIME)
++    if case=="book_unavailable":expected_book.update(read_ok=False,equity=0,cash_buying_power=0,reason="mock_missing")
++    if case=="regime_restricted":expected_regime.update(status="doomsday",halt_new_entries=True)
++    async def book():return deepcopy(expected_book)
++    async def regime():
++        if case=="regime_failure":raise RuntimeError("mock provider")
++        return deepcopy(expected_regime)
++    writes=fixture(monkeypatch,book,regime)
++    plan=await pm.latest_portfolio_plan(scan=deepcopy(SCAN),strategy_payload=deepcopy(STRATEGY))
++    assert not writes and plan["recommendations"]==[] and plan["scan_finished_at"]==SCAN["finished_at"]
++    assert plan["equity_execution_book"]["read_ok"]==expected_book["read_ok"]
++    assert plan["equity_execution_book"]["cash_buying_power"]==expected_book["cash_buying_power"]
++    if case=="regime_restricted":assert plan["mode"]=="RISK_OFF"
++    if case=="book_unavailable":assert plan["equity_execution_book"]["reason"]=="mock_missing"
++
++@pytest.mark.asyncio
++async def test_cancelled_plan_drains_both_mock_reads(monkeypatch):
++    started=[asyncio.Event(),asyncio.Event()];cancelled=[asyncio.Event(),asyncio.Event()]
++    async def reader(i):
++        try:started[i].set();await asyncio.Event().wait()
++        finally:cancelled[i].set()
++    async def book():return await reader(0)
++    async def regime():return await reader(1)
++    writes=fixture(monkeypatch,book,regime)
++    pending=asyncio.create_task(pm.latest_portfolio_plan(scan=deepcopy(SCAN),strategy_payload=deepcopy(STRATEGY),persist_history=True))
++    await asyncio.wait_for(started[0].wait(),.5)
++    for _ in range(6):await asyncio.sleep(0)
++    observed=started[1].is_set()
++    pending.cancel()
++    with pytest.raises(asyncio.CancelledError):await pending
++    assert observed and all(e.is_set() for e in cancelled) and not writes
++
++@pytest.mark.asyncio
++async def test_latency_fixture(monkeypatch):
++    async def book():await asyncio.sleep(.15);return deepcopy(BOOK)
++    async def regime():await asyncio.sleep(.22);return deepcopy(REGIME)
++    fixture(monkeypatch,book,regime)
++    timings=[]
++    for _ in range(3):
++        start=time.monotonic()
++        await pm.latest_portfolio_plan(scan=deepcopy(SCAN),strategy_payload=deepcopy(STRATEGY))
++        timings.append(round(1000*(time.monotonic()-start),1))
++    print("PM_READ_LATENCY_MS",timings)
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("case",["normal","held","missing_cash","restricted"])
++async def test_same_frozen_nonempty_plan_as_sequential_reads(monkeypatch,case):
++    from test_equity_sizing_policy import strong
++    from services import equity_sizing
++    book_value=deepcopy(BOOK);regime_value=deepcopy(REGIME)
++    if case=="held":book_value["positions"]=[{"ticker":"HYP","quantity":1,"market_value":10}]
++    if case=="missing_cash":book_value.update(read_ok=False,cash_buying_power=0,reason="mock_missing")
++    if case=="restricted":regime_value.update(status="doomsday",halt_new_entries=True)
++    async def book():await asyncio.sleep(0);return deepcopy(book_value)
++    async def regime():await asyncio.sleep(0);return deepcopy(regime_value)
++    fixture(monkeypatch,book,regime)
++    monkeypatch.setattr(equity_sizing,"live_policy",lambda:equity_sizing.FIXED)
++    scan={**SCAN,"results":[strong("HYP")]}
++    def normalize(obj):
++        if isinstance(obj,dict):return {k:normalize(v) for k,v in obj.items() if k not in {"generated_at","frozen_at"}}
++        if isinstance(obj,list):return [normalize(v) for v in obj]
++        return obj
++    actual=await pm.latest_portfolio_plan(scan=deepcopy(scan),strategy_payload=deepcopy(STRATEGY))
++    async def sequential():return await book(),await regime()
++    monkeypatch.setattr(pm,"_read_pm_market_context",sequential,raising=False)
++    reference=await pm.latest_portfolio_plan(scan=deepcopy(scan),strategy_payload=deepcopy(STRATEGY))
++    assert len(actual["recommendations"])==1
++    assert normalize(actual)==normalize(reference)
++    row=actual["recommendations"][0]
++    if case=="normal":assert row["action"] in {"STARTER","ACCUMULATE"} and row["allocation_usd"]>0
++    else:assert row["allocation_usd"]==0
++
++@pytest.mark.asyncio
++async def test_unexpected_account_read_failure_does_not_leave_regime_observer_running(monkeypatch):
++    started,cancelled=asyncio.Event(),asyncio.Event()
++    async def book():
++        await asyncio.wait_for(started.wait(),.5)
++        raise ValueError("mock unexpected account transport")
++    async def regime():
++        try:started.set();await asyncio.Event().wait()
++        finally:cancelled.set()
++    writes=fixture(monkeypatch,book,regime)
++    with pytest.raises(ValueError,match="mock unexpected account transport"):
++        await pm.latest_portfolio_plan(scan=deepcopy(SCAN),strategy_payload=deepcopy(STRATEGY),persist_history=True)
++    assert cancelled.is_set() and not writes
