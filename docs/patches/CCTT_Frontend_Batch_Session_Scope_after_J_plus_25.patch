@@ -1,0 +1,179 @@
+--- a/frontend/src/hooks/useDisplayBatch.js
++++ b/frontend/src/hooks/useDisplayBatch.js
+@@ -1,28 +1,35 @@
+-import { useCallback, useEffect, useRef, useState } from "react";
++import { useCallback, useLayoutEffect, useState } from "react";
+ import { displayResource } from "./useDisplayResource";
++import { displaySessionIdentity } from "./displaySessionIdentity";
+ 
+ // Publish each endpoint as it arrives. A slow auxiliary panel cannot hold the
+ // entire workspace behind a Promise.all loading barrier.
+ export default function useDisplayBatch(base, sources, defaultInterval = 30000) {
+   const [states, setStates] = useState({});
+-  const mounted = useRef(false);
+-  useEffect(() => {
+-    mounted.current = true;
++  // The resource cache is scoped to the transport session. A mounted
++  // workspace must also rebind its subscriptions and local values when that
++  // scope changes, rather than keep showing a disposed account's rows.
++  const session = displaySessionIdentity();
++  useLayoutEffect(() => {
++    let active = true;
++    setStates({});
+     const subscriptions = sources.map(([path, setter, period]) => {
+       const interval = typeof period === "number" || period === false ? period : defaultInterval;
+       const resource = displayResource(`${base}${path}`, interval);
+       const apply = () => {
+-        if (!mounted.current) return;
++        if (!active) return;
+         const state = resource.getSnapshot();
+         setStates(previous => previous[path] === state ? previous : { ...previous, [path]: state });
+-        if (state.data != null) setter(state.data);
++        // Null means no receipt in this scope, not an outage of a retained
++        // receipt. Same-scope failures retain resource.data as before.
++        setter(state.data);
+       };
+       const off = resource.subscribe(apply, interval, 1);
+       apply();
+       return off;
+     });
+-    return () => { mounted.current = false; subscriptions.forEach(off => off()); };
+-  }, [base, sources, defaultInterval]);
++    return () => { active = false; subscriptions.forEach(off => off()); };
++  }, [base, sources, defaultInterval, session]);
+   const refresh = useCallback((force = true) => Promise.allSettled(sources.map(([path]) => displayResource(`${base}${path}`).refresh(force, 2))), [base, sources]);
+   const current = sources.map(([path]) => states[path]);
+   return {
+--- a/frontend/src/hooks/useDisplayBatch.test.jsx
++++ b/frontend/src/hooks/useDisplayBatch.test.jsx
+@@ -7,12 +7,12 @@
+ jest.mock("axios", () => ({ get: jest.fn(), post: jest.fn(), defaults: { headers: { common: {} } } }));
+ let root, container, serial = 0;
+ const flush = async () => { for (let i = 0; i < 80; i += 1) await Promise.resolve(); };
+-function Workspace() {
++function Workspace({base="/test"}={}) {
+   const [fast, setFast] = useState(null);
+   const [slow, setSlow] = useState(null);
+   const [tab, setTab] = useState("Positions");
+   const sources = useMemo(() => [["/fast", setFast], ["/slow", setSlow]], []);
+-  const batch = useDisplayBatch("/test", sources, 30000);
++  const batch = useDisplayBatch(base, sources, 30000);
+   return <div><button onClick={() => setTab("Research")}>Research</button>
+     <span>{tab}</span><span data-testid="fast">{fast?.value || "pending"}</span>
+     <span data-testid="slow">{slow?.value || "pending"}</span>
+@@ -67,3 +67,45 @@
+   expect(container.querySelector('[data-testid="fast"]').textContent).toBe("cached");
+   expect(axios.get).toHaveBeenCalledTimes(2);
+ });
++
++test("mounted workspace clears prior-session rows and subscribes to the new session even when new reads fail", async () => {
++  axios.get.mockResolvedValue({data:{value:"OLD ACCOUNT"}});
++  await act(async()=>{root.render(<Workspace/>);await flush();});
++  expect(container.textContent).toContain("OLD ACCOUNT");
++  axios.defaults.headers.common.Authorization="changed-session";
++  axios.get.mockRejectedValue(new Error("new account unavailable"));
++  await act(async()=>{await refreshActiveDisplays();await flush();});
++  expect(container.textContent).not.toContain("OLD ACCOUNT");
++  expect(container.querySelector('[data-testid="fast"]').textContent).toBe("pending");
++  expect(container.querySelector('[data-testid="failed"]').textContent).toBe("2");
++  expect(axios.get).toHaveBeenCalledTimes(4);
++  axios.get.mockResolvedValue({data:{value:"NEW ACCOUNT"}});
++  await act(async()=>{await refreshActiveDisplays();await flush();});
++  expect(container.textContent).toContain("NEW ACCOUNT");
++  expect(container.querySelector('[data-testid="failed"]').textContent).toBe("0");
++});
++test("changing endpoint scope clears old values while the new endpoint is pending", async () => {
++  axios.get.mockResolvedValue({data:{value:"old endpoint"}});
++  await act(async()=>{root.render(<Workspace base="/old"/>);await flush();});
++  expect(container.textContent).toContain("old endpoint");
++  const releases=[];
++  axios.get.mockImplementation(()=>new Promise(resolve=>releases.push(resolve)));
++  await act(async()=>{root.render(<Workspace base="/new"/>);await flush();});
++  expect(container.textContent).not.toContain("old endpoint");
++  expect(container.querySelector('[data-testid="loading"]').textContent).toBe("true");
++  await act(async()=>{releases.forEach(r=>r({data:{value:"new endpoint"}}));await flush();});
++  expect(container.textContent).toContain("new endpoint");
++});
++test("late old-session response cannot repopulate a mounted batch", async () => {
++  let release;
++  axios.get.mockImplementation(url=>url.endsWith("/fast")?Promise.resolve({data:{value:"old fast"}}):new Promise(r=>{release=r;}));
++  await act(async()=>{root.render(<Workspace/>);await flush();});
++  expect(container.textContent).toContain("old fast");
++  axios.defaults.headers.common.Authorization="changed-session-pending";
++  axios.get.mockResolvedValue({data:{value:"fresh account"}});
++  await act(async()=>{await refreshActiveDisplays();await flush();});
++  await act(async()=>{release({data:{value:"old delayed"}});await flush();});
++  expect(container.textContent).not.toContain("old delayed");
++  expect(container.textContent).not.toContain("old fast");
++  expect(container.textContent).toContain("fresh account");
++});
+--- a/frontend/src/hooks/useDisplayResource.js
++++ b/frontend/src/hooks/useDisplayResource.js
+@@ -1,6 +1,7 @@
+ import { useCallback, useSyncExternalStore } from "react";
+ import axios from "axios";
+ import { DISPLAY_REFRESH_EVENT } from "./useDisplayRefresh";
++import { displaySessionIdentity } from "./displaySessionIdentity";
+ 
+ const resources = new Map();
+ const MAX_IDLE_RESOURCES = 100;
+@@ -51,14 +52,8 @@
+   });
+ }
+ 
+-function sessionIdentity() {
+-  let session = "";
+-  try { session = sessionStorage.getItem("case_capital_terminal_session_v1") || ""; } catch { /* Browser storage can be unavailable. */ }
+-  return `${axios.defaults.headers.common.Authorization || ""}|${session}`;
+-}
+-
+ function syncSession() {
+-  const nextIdentity = sessionIdentity();
++  const nextIdentity = displaySessionIdentity();
+   if (identity !== nextIdentity) {
+     const previous = [...resources.values()];
+     resources.clear();
+--- /dev/null
++++ b/frontend/src/hooks/displaySessionIdentity.js
+@@ -0,0 +1,8 @@
++import axios from "axios";
++
++export function displaySessionIdentity() {
++  let session = "";
++  try { session = sessionStorage.getItem("case_capital_terminal_session_v1") || ""; } catch { /* Browser storage can be unavailable. */ }
++  return `${axios.defaults?.headers?.common?.Authorization || ""}|${session}`;
++}
++
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -165,7 +165,7 @@
+   const displayReads = useMemo(() => [
+       ["/status", setStatus, 15000], ["/scan/latest", setScan, 15000],
+       ["/activity?limit=20", data => setActivity(Array.isArray(data) ? data : []), 15000],
+-      ["/contracts?days=90&min_amount=1000000", data => setContracts(data.contracts || []), 300000],
++      ["/contracts?days=90&min_amount=1000000", data => setContracts(Array.isArray(data?.contracts) ? data.contracts : []), 300000],
+       ["/congress/recent?days=30", data => setCongress(Array.isArray(data) ? data : []), 300000], ["/squeeze/leaderboard/top?limit=10", data => setSqueezeLb(Array.isArray(data) ? data : []), 60000],
+       ["/fy/status", setFyStatus, 300000], ["/scan/preview", setPreview, 60000], ["/scan/tabs", setScanTabs, 15000],
+       ["/scan/replay_calendar?days=90", setReplayCalendar, 60000],
+@@ -357,7 +357,7 @@
+           </div>
+ 
+           {/* FY banner */}
+-          {fyStatus.fy_multiplier_active && (
++          {fyStatus?.fy_multiplier_active && (
+             <div data-testid="fy-banner" style={{
+               padding: "8px 20px", background: "rgba(200,168,75,0.05)", borderBottom: hairline,
+               display: "flex", justifyContent: "space-between", alignItems: "center",
+--- a/frontend/src/components/OptionsDeskPage.jsx
++++ b/frontend/src/components/OptionsDeskPage.jsx
+@@ -38,8 +38,8 @@
+   const tradesRead = useDisplayResource(`${API}/options_desk/trades?sync_live=false`, 60000);
+   const refreshRisk = riskRead.refresh;
+   const refreshTrades = tradesRead.refresh;
+-  useEffect(() => { if (riskRead.data != null) setRisk(riskRead.data); }, [riskRead.data]);
+-  useEffect(() => { if (tradesRead.data != null) setTrades(tradesRead.data); }, [tradesRead.data]);
++  useEffect(() => { setRisk(riskRead.data); }, [riskRead.data]);
++  useEffect(() => { setTrades(tradesRead.data); }, [tradesRead.data]);
+ 
+   // Only broker read endpoints poll. Candidate/expectancy GETs retain manual cadence.
+   const displaySources = useMemo(() => [
