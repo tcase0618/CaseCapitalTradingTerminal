@@ -1,0 +1,243 @@
+--- a/frontend/src/hooks/useDisplayResource.js
++++ b/frontend/src/hooks/useDisplayResource.js
+@@ -8,22 +8,54 @@
+ const IDLE_TTL = 5 * 60 * 1000;
+ const normalizeInterval = interval => interval === false ? Infinity : Number.isFinite(interval) && interval > 0 ? Math.max(1000, interval) : 30000;
+ let identity;
++const MAX_DISPLAY_READS = 4;
++const MAX_BACKGROUND_READS = 2;
++const BACKGROUND_AGING_MS = 12000;
+ let activeRequests = 0;
++let activeBackground = 0;
+ const queue = [];
++
++// Keep half the existing transport budget available for visible work when
++// optional tapes are slow. Never increase total concurrent display reads.
++// FIFO within priority; age decorative reads after a normal request timeout
++// so continuously refreshed foreground panels cannot starve them.
++function drainReads() {
++  while (activeRequests < MAX_DISPLAY_READS) {
++    const eligible = read => read.priority >= 0 || activeBackground < MAX_BACKGROUND_READS;
++    const aged = queue.findIndex(read => read.priority < 0 && eligible(read)
++      && performance.now() - read.queuedAt >= BACKGROUND_AGING_MS);
++    const index = aged >= 0 ? aged : queue.findIndex(eligible);
++    if (index < 0) return;
++    const [read] = queue.splice(index, 1);
++    read.start();
++  }
++}
++
++function sortReads() {
++  // Array.sort is stable; equal priority retains enqueue order.
++  queue.sort((a, b) => b.priority - a.priority || a.queuedAt - b.queuedAt);
++}
++
+ function scheduleRead(task, signal, priority = 0) {
+-  return new Promise((resolve, reject) => {
++  const read = { priority, queuedAt: performance.now(), started: false, canceled: false };
++  const promise = new Promise((resolve, reject) => {
+     const cancel = () => {
+-      const index = queue.indexOf(start);
++      read.canceled = true;
++      const index = queue.indexOf(read);
+       if (index !== -1) queue.splice(index, 1);
+       signal.removeEventListener("abort", cancel);
+       const error = new Error("Display read canceled");
+       error.name = "AbortError";
+       reject(error);
++      drainReads();
+     };
+-    const start = () => {
++    read.start = () => {
+       signal.removeEventListener("abort", cancel);
+       if (signal.aborted) { cancel(); return; }
++      read.started = true;
++      const background = read.priority < 0;
+       activeRequests += 1;
++      if (background) activeBackground += 1;
+       let abortRead;
+       const aborted = new Promise((unused, fail) => {
+         abortRead = () => {
+@@ -33,23 +65,27 @@
+         };
+         signal.addEventListener("abort", abortRead, { once: true });
+       });
+-      // Release the scheduler slot even if a transport ignores cancellation.
+-      // Late responses still cannot publish through the resource's signal guard.
++      // Release the logical scheduler slot even if a transport ignores
++      // cancellation. Late responses cannot publish through the signal guard.
+       Promise.race([Promise.resolve().then(task), aborted]).then(resolve, reject).finally(() => {
+         signal.removeEventListener("abort", abortRead);
+         activeRequests -= 1;
+-        queue.shift()?.();
++        if (background) activeBackground -= 1;
++        drainReads();
+       });
+     };
+     if (signal.aborted) { cancel(); return; }
+     signal.addEventListener("abort", cancel, { once: true });
+-    start.priority = priority;
+-    if (activeRequests < 4) start();
+-    else {
+-      const index = queue.findIndex(waiting => waiting.priority < priority);
+-      if (index === -1) queue.push(start); else queue.splice(index, 0, start);
+-    }
++    queue.push(read);
++    sortReads();
++    drainReads();
+   });
++  return { promise, promote(nextPriority) {
++    if (read.started || read.canceled || nextPriority <= read.priority) return;
++    read.priority = nextPriority;
++    sortReads();
++    drainReads();
++  } };
+ }
+ 
+ function syncSession() {
+@@ -77,6 +113,7 @@
+   const resourceIdentity = identity;
+   let snapshot = { data: null, error: null, updatedAt: null, refreshing: false };
+   let pending = null;
++  let scheduled = null;
+   let timer;
+   let controller;
+   let disposed = false;
+@@ -92,17 +129,18 @@
+   };
+   const refresh = (force = false, priority = 0) => {
+     syncSession();
+-    if (disposed || pending) return pending || Promise.resolve();
++    if (disposed) return Promise.resolve();
++    if (pending) { scheduled?.promote(priority); return pending; }
+     if (!force && Date.now() < retryAfter) return Promise.resolve();
+     controller = new AbortController();
+     const requestController = controller;
+     publish({ refreshing: true });
+-    pending = scheduleRead(() => {
++    scheduled = scheduleRead(() => {
+       syncSession();
+       if (disposed || requestController.signal.aborted) throw new Error("Display subscription disposed");
+       return axios.get(url, { timeout: 12000, signal: requestController.signal });
+-    }, requestController.signal, priority)
+-      .then(response => {
++    }, requestController.signal, priority);
++    pending = scheduled.promise.then(response => {
+         syncSession();
+         if (disposed || requestController.signal.aborted || identity !== resourceIdentity) return;
+         if (response.data == null || response.data?.error) throw new Error("Display source returned an unavailable payload");
+@@ -127,7 +165,7 @@
+         if (!disposed) publish({ error });
+       })
+       .finally(() => {
+-        pending = null; controller = null;
++        pending = null; scheduled = null; controller = null;
+         publish({ refreshing: false });
+         if (!listeners.size) { idleAt = Date.now(); pruneIdleResources(); }
+         else if (requestController.signal.aborted) check();
+@@ -148,6 +186,12 @@
+   const resource = {
+     getSnapshot: () => snapshot,
+     refresh,
++    refreshForGlobal() {
++      // A global display refresh should refresh every subscribed source,
++      // not silently upgrade decorative tapes to foreground traffic.
++      const priority = priorities.size ? Math.max(...priorities.values()) : 0;
++      return refresh(true, priority < 0 ? priority : 2);
++    },
+     async refreshAfterMutation() {
+       // A read that started before a confirmed mutation cannot acknowledge
+       // the resulting state. Cancel/discard it, then read again.
+@@ -201,7 +245,7 @@
+ 
+ // Explicit opt-in display GETs only. Never used to authorize or transmit orders.
+ export function refreshActiveDisplays() {
+-  const reads = [...resources.values()].filter(resource => !resource.isIdle()).map(resource => resource.refresh(true, 2));
++  const reads = [...resources.values()].filter(resource => !resource.isIdle()).map(resource => resource.refreshForGlobal());
+   window.dispatchEvent(new Event(DISPLAY_REFRESH_EVENT));
+   return Promise.allSettled(reads);
+ }
+--- a/frontend/src/hooks/useDisplayResource.test.js
++++ b/frontend/src/hooks/useDisplayResource.test.js
+@@ -362,3 +362,81 @@
+   expect(r.getSnapshot().data).toEqual({count:2});
+   r.dispose();
+ });
++
++test("four slow decorative reads cannot block the first visible receipt", async () => {
++  const start = Date.now();
++  const started = [];
++  axios.get.mockImplementation(url => new Promise(resolve => {
++    started.push({url, at:Date.now()-start});
++    setTimeout(() => resolve({data:{url}}),url.includes("visible")?100:3000);
++  }));
++  const bg=Array.from({length:4},(_,i)=>displayResource("/slow-decor-"+i,false));
++  const work=bg.map(r=>r.refresh(false,-1));
++  await flush();
++  const visible=displayResource("/visible-first",false);
++  const ready=visible.refresh(false,1);await flush();
++  // This is a latency budget, not a simulated broker order.
++  const startedBackground=started.filter(x=>x.url.includes("decor")).length;
++  let firstReceiptMs=null;
++  for(let i=0;i<100;i++){
++    jest.advanceTimersByTime(100);await flush();
++    if(firstReceiptMs===null && visible.getSnapshot().data)firstReceiptMs=Date.now()-start;
++  }
++  const observed={startedBackground,visibleStartMs:started.find(x=>x.url.includes("visible")).at,firstReceiptMs};
++  await Promise.all([...work,ready]);[...bg,visible].forEach(r=>r.dispose());
++  expect(observed).toEqual({startedBackground:2,visibleStartMs:0,firstReceiptMs:100});
++});
++
++test("queued decorative receipt is immediately promoted when a foreground consumer asks for the same URL",async()=>{
++  let releases={};axios.get.mockImplementation(url=>new Promise(resolve=>{releases[url]=resolve;}));
++  const bg=Array.from({length:3},(_,i)=>displayResource("/promote-"+i,false));
++  const pending=bg.map(r=>r.refresh(false,-1));await flush();
++  expect(Object.keys(releases)).toHaveLength(2);
++  expect(bg[2].refresh(true,2)).toBe(pending[2]);await flush();
++  expect(Object.keys(releases)).toHaveLength(3);
++  expect(releases["/promote-2"]).toBeDefined();
++  for(const done of Object.values(releases))done({data:{}});
++  await Promise.all(pending);bg.forEach(r=>r.dispose());
++});
++
++test("all queued decorative reads drain without a foreground subscriber and never exceed two background slots",async()=>{
++  let active=0,peak=0;const releases=[];
++  axios.get.mockImplementation(()=>new Promise(resolve=>{active++;peak=Math.max(peak,active);releases.push(()=>{active--;resolve({data:{ok:true}})});}));
++  const bg=Array.from({length:7},(_,i)=>displayResource("/decor-drain-"+i,false));
++  const pending=bg.map(r=>r.refresh(false,-1));await flush();
++  expect(releases).toHaveLength(2);
++  for(let i=0;i<7;i++){expect(releases[i]).toBeDefined();releases[i]();await flush();}
++  await Promise.all(pending);expect(peak).toBe(2);expect(active).toBe(0);
++  bg.forEach(r=>r.dispose());
++});
++
++test("an aged decorative read takes a slot instead of starving behind endless foreground work",async()=>{
++  const releases={};axios.get.mockImplementation(url=>new Promise(resolve=>{releases[url]=resolve;}));
++  const fg=Array.from({length:7},(_,i)=>displayResource("/priority-fg-"+i,false));
++  const initial=fg.slice(0,4).map(r=>r.refresh(false,1));await flush();
++  const bg=displayResource("/priority-aged-bg",false);const b=bg.refresh(false,-1);
++  const more=fg.slice(4).map(r=>r.refresh(false,1));await flush();
++  jest.advanceTimersByTime(12001);await flush();
++  releases["/priority-fg-0"]({data:{}});await flush();
++  expect(releases["/priority-aged-bg"]).toBeDefined();
++  for(let i=1;i<7;i++){await flush();if(releases["/priority-fg-"+i])releases["/priority-fg-"+i]({data:{}});else if(i===4){releases["/priority-aged-bg"]({data:{}});await flush();releases["/priority-fg-"+i]({data:{}});}}
++  releases["/priority-aged-bg"]({data:{}});await flush();
++  Object.values(releases).forEach(done=>done({data:{}}));await Promise.all([...initial,...more,b]);[...fg,bg].forEach(r=>r.dispose());
++});
++
++test("global refresh keeps decorative traffic in the background reservation without dropping sources",async()=>{
++  const bg=Array.from({length:4},(_,i)=>displayResource("/global-decor-"+i,false));
++  const fg=displayResource("/global-critical",false);
++  axios.get.mockResolvedValue({data:{initial:true}});
++  const offs=bg.map(r=>r.subscribe(jest.fn(),false,-1));offs.push(fg.subscribe(jest.fn(),false,1));
++  await flush();await flush();expect(axios.get).toHaveBeenCalledTimes(5);
++  axios.get.mockClear();const releases={};
++  axios.get.mockImplementation(url=>new Promise(resolve=>{releases[url]=resolve;}));
++  const refreshing=refreshActiveDisplays();await flush();
++  expect(Object.keys(releases).filter(x=>x.includes("decor"))).toHaveLength(2);
++  expect(releases["/global-critical"]).toBeDefined();
++  for(let i=0;i<4;i++){await flush();releases["/global-decor-"+i]({data:{updated:true}});}
++  releases["/global-critical"]({data:{updated:true}});await refreshing;
++  expect(axios.get).toHaveBeenCalledTimes(5);[...bg,fg].forEach(r=>expect(r.getSnapshot().data.updated).toBe(true));
++  offs.forEach(off=>off());[...bg,fg].forEach(r=>r.dispose());
++});
