@@ -1,0 +1,542 @@
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -1492,7 +1492,7 @@
+                     "protective_submission_pending": None, "emergency_exit_order_id": None,
+                     "public_phase_order_id": None, "protective_replace_pending": None},
+                     {"$set": {"protective_submission_pending": details, "protective_bound_receipt": None,
+-                              "protective_order_id": None,
++                              "protective_replacement_lineage": None, "protective_order_id": None,
+                               "protective_order_qty": 0, "protective_order_status": "OUTCOME_UNKNOWN",
+                               "protection_state": "NATIVE_SUBMISSION_UNVERIFIED",
+                               "protective_order_error": "Native stop submission unresolved"}})
+@@ -1640,7 +1640,7 @@
+             return None
+     if not isinstance(order.get("instrument"), dict):
+         return None
+-    if any(order[k] != account for k in ("accountId", "account_id") if k in order):
++    if any(order[k] != account for k in ("accountId", "account_id", "accountNumber", "account_number") if k in order):
+         return None
+     if (order.get("bracketId") is not None or order.get("orderClass", "SIMPLE") not in ("SIMPLE", None)
+             or order.get("notionalValue") is not None or order.get("legs") not in (None, [])
+@@ -1702,7 +1702,7 @@
+ def _working_recovery_book(snapshot, marker, account, held, status, *, partial=None):
+     """Independent after-GET account snapshot, one owner and one open stop."""
+     if (not isinstance(snapshot, dict) or snapshot.get("accountId") != account
+-            or ("account_id" in snapshot and snapshot["account_id"] != account)
++            or any(snapshot[k]!=account for k in ("account_id","accountNumber","account_number") if k in snapshot)
+             or not isinstance(snapshot.get("positions"), list) or not isinstance(snapshot.get("orders"), list)
+             or public_api._preflight_reported_failure({k: snapshot[k] for k in
+                 ("outcome", "result", "ok", "success", "valid", "error", "errors") if k in snapshot})):
+@@ -2090,6 +2090,235 @@
+         return False
+ 
+ 
++def _replacement_child(request, original, trade, account):
++    """Validate a saved replacement request; derive its new bound identity."""
++    try:
++        if (not isinstance(request,dict) or request.get("version")!=1 or not isinstance(original,dict)
++                or request.get("original_bound_receipt")!=original
++                or request.get("original_order_id")!=original.get("expected_order_id")
++                or request.get("owner")!=trade.get("client_order_id")
++                or request.get("ticker")!=_symbol(trade) or request.get("source_order_id")!=trade.get("public_order_id")
++                or request.get("account_fingerprint")!=_exit_account_fingerprint(account)
++                or original.get("account_fingerprint")!=request["account_fingerprint"]
++                or original.get("source_order_id")!=request["source_order_id"]
++                or original.get("ticker")!=request["ticker"] or request.get("session")!="CORE"
++                or original.get("session")!="CORE" or original.get("time_in_force") not in {"DAY","GTD"}
++                or request.get("original_working_status") not in _WORKING_STOP):
++            return None
++        qty,stop,limit,held,old_qty,old_stop=(_recovery_decimal(v) for v in (
++            request.get("quantity"),request.get("stop"),request.get("limit"),request.get("held_quantity"),
++            original.get("quantity"),original.get("stop")))
++        if any(v is None or v<=0 for v in (qty,stop,limit,held,old_qty,old_stop)):
++            return None
++        old_wire_stop=Decimal(f"{float(old_stop):.{4 if old_stop<1 else 2}f}")
++        if (qty!=qty.to_integral_value() or qty!=min(Decimal(10000),held.to_integral_value(rounding="ROUND_FLOOR"))
++                or qty<old_qty or stop<old_wire_stop or (stop==old_wire_stop and qty<=old_qty)):
++            return None
++        old_id=request["original_order_id"]
++        new_id=str(uuid.uuid5(uuid.NAMESPACE_URL,f"casecapital:protective-replace:{old_id}:{float(stop)}:{int(qty)}"))
++        if (str(uuid.UUID(old_id))!=old_id or request.get("request_id")!=new_id or new_id==old_id):
++            return None
++        expiry={"timeInForce":original["time_in_force"]}
++        if original["time_in_force"]=="GTD":
++            expiry["expirationTime"]=original.get("expiration_time")
++            if _recovery_time(expiry["expirationTime"]) is None:return None
++        elif original.get("expiration_time") is not None:return None
++        raw_limit=float(stop)*.99
++        payload={"orderId":old_id,"requestId":new_id,"orderType":"STOP_LIMIT","expiration":expiry,
++                 "quantity":format(qty.normalize(),"f"),
++                 "stopPrice":f"{float(stop):.{4 if stop<1 else 2}f}",
++                 "limitPrice":f"{raw_limit:.{4 if raw_limit<1 else 2}f}"}
++        if (request.get("payload")!=payload or limit!=Decimal(payload["limitPrice"])
++                or stop!=Decimal(payload["stopPrice"])):
++            return None
++        claimed,working=_recovery_time(request.get("claimed_at")),_recovery_time(request.get("original_working_at"))
++        if (claimed is None or working is None or not 0<=(claimed-working).total_seconds()<=60
++                or claimed>datetime.now(timezone.utc)):
++            return None
++        generation=original.get("replacement_generation",0)
++        if isinstance(generation,bool) or not isinstance(generation,int) or generation<0 or generation>=100:
++            return None
++        return {"expected_order_id":new_id,"client_order_id":original["client_order_id"],
++                "ticker":request["ticker"],"account_fingerprint":request["account_fingerprint"],
++                "source_order_id":request["source_order_id"],"quantity":int(qty),"stop":float(stop),"limit":float(limit),
++                "session":"CORE","time_in_force":original["time_in_force"],"expiration_time":original.get("expiration_time"),
++                "requested_at":request["claimed_at"],"replacement_generation":generation+1}
++    except Exception:
++        return None
++
++
++async def _native_bound_root(db, trade, marker, account):
++    """Bind the current native ID to one original submitted intent and a
++    validated, locally retained zero-fill replacement lineage. No new intent."""
++    try:
++        lineage=trade.get("protective_replacement_lineage")
++        if lineage is None:lineage=[]
++        if not isinstance(lineage,list) or len(lineage)>100:return None
++        root=marker if not lineage else lineage[0]["request"]["original_bound_receipt"]
++        prev=trade.get("protective_previous_order_id") if not lineage else lineage[0]["root_previous_order_id"]
++        if (not isinstance(root,dict) or root.get("replacement_generation",0)!=0
++                or root.get("account_fingerprint")!=_exit_account_fingerprint(account)
++                or root.get("source_order_id")!=trade.get("public_order_id")
++                or root.get("ticker")!=_symbol(trade)):
++            return None
++        key=root.get("client_order_id");rid=root.get("expected_order_id")
++        qty,stop=(_recovery_decimal(root.get(k)) for k in ("quantity","stop"))
++        if (not isinstance(key,str) or not key or rid!=_public_order_uuid(key)
++                or qty is None or qty<=0 or qty!=qty.to_integral_value() or stop is None or stop<=0):
++            return None
++        parts=("public_protective",trade["client_order_id"],_symbol(trade),float(stop),int(qty))
++        if prev:parts+=(prev,)
++        if key!=execution_safety.stable_client_order_id(*parts,prefix="public"):return None
++        current=root;ids={rid}
++        prior_at=None
++        for record in lineage:
++            if not isinstance(record,dict) or record.get("root_previous_order_id")!=prev:return None
++            req=record.get("request")
++            child=_replacement_child(req,current,trade,account)
++            at=_recovery_time(record.get("verified_at"))
++            if (child is None or child["expected_order_id"] in ids or record.get("new_bound_receipt")!=child
++                    or record.get("old_status")!="REPLACED" or record.get("new_status") not in _WORKING_STOP
++                    or at is None or at<_recovery_time(req["claimed_at"]) or at>datetime.now(timezone.utc)
++                    or (prior_at is not None and at<prior_at) or record.get("held_quantity")!=req.get("held_quantity")):
++                return None
++            ack=record.get("ack")
++            if ack is not None:
++                ack_at=_recovery_time(ack.get("acknowledged_at")) if isinstance(ack,dict) else None
++                if (not isinstance(ack,dict) or ack.get("order_id")!=child["expected_order_id"]
++                        or ack_at is None or not _recovery_time(req["claimed_at"])<=ack_at<=at):
++                    return None
++            replaced_at=record.get("old_replaced_at")
++            if replaced_at is not None:
++                old_at=_recovery_time(replaced_at)
++                if old_at is None or not _recovery_time(req["claimed_at"]).replace(microsecond=0)<=old_at<=at:return None
++            ids.add(child["expected_order_id"]);current=child;prior_at=at
++        if current!=marker or (lineage and trade.get("protective_previous_order_id")!=lineage[-1]["request"]["original_order_id"]):
++            return None
++        intent=await db.execution_intents.find_one({"_id":f"intent:{key}"},{"_id":0})
++        if (not isinstance(intent,dict) or intent.get("client_order_id")!=key
++                or intent.get("scope")!="public_equity_exit" or intent.get("symbol")!=_symbol(trade)
++                or intent.get("side")!="sell" or intent.get("status")!="submitted"
++                or not isinstance(intent.get("metadata"),dict) or not isinstance(intent.get("details"),dict)
++                or intent["metadata"].get("source_order_id")!=root["source_order_id"]
++                or _recovery_decimal(intent["metadata"].get("stop"))!=stop
++                or intent["details"].get("order_id")!=rid or intent["details"].get("broker")!=BROKER_BASE):
++            return None
++        return root,prev,lineage
++    except Exception:
++        return None
++
++
++def _replacement_order_links(receipt, *, original_id, replacement_id, old):
++    """Optional broker relationship aliases cannot contradict known UUIDs."""
++    if not isinstance(receipt,dict):return False
++    keys=(("replacementOrderId","replacement_order_id","replacedByOrderId","replaced_by_order_id") if old else
++          ("originalOrderId","original_order_id","replacesOrderId","replaces_order_id","replacedOrderId","replaced_order_id"))
++    expected=replacement_id if old else original_id
++    try:
++        if any(str(uuid.UUID(receipt[k]))!=expected for k in keys if k in receipt and receipt[k] is not None):
++            return False
++        if "effective" in receipt and receipt["effective"] is not (not old):return False
++        if not old and receipt.get("closedAt") is not None:return False
++        return True
++    except Exception:
++        return False
++
++
++async def _recover_working_native_replacement(db,client,trade):
++    """Only confirm documented REPLACED old zero + exact new working zero."""
++    try:
++        request=trade.get("protective_replace_pending")
++        old=trade.get("protective_bound_receipt")
++        account=client._account()
++        if (not isinstance(account,str) or not account or not isinstance(old,dict)
++                or trade.get("entry_protection_policy")!=FORWARD_STOP_POLICY or trade.get("status")!="OPEN"
++                or trade.get("fill_status") not in {"FILLED","PARTIALLY_FILLED"}
++                or trade.get("protective_order_id")!=old.get("expected_order_id")
++                or _recovery_decimal(trade.get("protective_order_qty"))!=_recovery_decimal(old.get("quantity"))
++                or _recovery_decimal(trade.get("protective_filled_qty",0))!=0
++                or any(trade.get(k) for k in ("protective_submission_pending","protective_ordinary_positive_pending",
++                    "emergency_exit_order_id","emergency_exit_reconcile_pending","public_phase_order_id"))):
++            return False
++        child=_replacement_child(request,old,trade,account)
++        root_info=await _native_bound_root(db,trade,old,account)
++        held=_recovery_decimal(trade.get("qty_remaining"))
++        if child is None or root_info is None or held is None or held!=_recovery_decimal(request.get("held_quantity")):
++            return False
++        root,prev,lineage=root_info
++        owner,ticker=trade["client_order_id"],_symbol(trade)
++        ack=trade.get("protective_replace_ack")
++        if (trade.get("protective_replace_status") not in {"AWAITING_BROKER","OUTCOME_UNKNOWN","REJECTED_RECONCILIATION_PENDING"}
++                or (ack is not None and (not isinstance(ack,dict) or ack.get("order_id")!=child["expected_order_id"]
++                    or _recovery_time(ack.get("acknowledged_at")) is None
++                    or not _recovery_time(request["claimed_at"])<=_recovery_time(ack.get("acknowledged_at"))<=datetime.now(timezone.utc)))
++                or (trade.get("protective_replace_status")=="AWAITING_BROKER" and ack is None)):
++            return False
++        owners=await db.tf_trades.find({"broker_base":BROKER_BASE,"status":"OPEN","ticker":ticker},
++                                       {"_id":0,"client_order_id":1}).to_list(2)
++        if len(owners)!=1 or owners[0].get("client_order_id")!=owner:return False
++        started=datetime.now(timezone.utc)
++        old_id,new_id=old["expected_order_id"],child["expected_order_id"]
++        old_receipt=await client.get_order(old_id,account_id=account)
++        new_receipt=await client.get_order(new_id,account_id=account)
++        if (not _replacement_order_links(old_receipt,original_id=old_id,replacement_id=new_id,old=True)
++                or not _replacement_order_links(new_receipt,original_id=old_id,replacement_id=new_id,old=False)):
++            return False
++        statuses=[old_receipt[k] for k in ("status","orderStatus") if k in old_receipt]
++        if not statuses or any(not isinstance(v,str) or v.strip().upper()!="REPLACED" for v in statuses):
++            return False
++        # GET documents REPLACED and optionally replacedAt. Validate supplied
++        # clocks, then reuse exact zero-terminal shape only (not a cancellation).
++        for k in ("replacedAt","closedAt"):
++            if old_receipt.get(k) is not None:
++                at=_recovery_time(old_receipt[k])
++                # Public documents second-resolution ISO timestamps; the
++                # same second as the claim is compatible, earlier is not.
++                if at is None or at<_recovery_time(request["claimed_at"]).replace(microsecond=0) or at>datetime.now(timezone.utc):
++                    return False
++        old_shape={k:v for k,v in old_receipt.items() if k not in {"status","orderStatus","replacedAt"}}
++        old_shape["status"]="CANCELLED"
++        if (_working_recovery_receipt(old_shape,old,account,allow_terminal=True)!="CANCELLED"
++                or _positive_recovery_amounts(old_shape,old,"CANCELLED") is not None):
++            return False
++        new_status=_working_recovery_receipt(new_receipt,child,account)
++        if new_status not in _WORKING_STOP:return False
++        after=await client.portfolio(account_id=account)
++        if (not _working_recovery_book(after,child,account,held,new_status)
++                or (datetime.now(timezone.utc)-started).total_seconds()>60):
++            return False
++        ids=set()
++        retired={old_id.upper(),*(r["request"]["original_order_id"].upper() for r in lineage)}
++        for order in after["orders"]:
++            aliases=[order[k] for k in ("orderId","id") if k in order]
++            norm={v.strip().upper() for v in aliases if isinstance(v,str)}
++            if not aliases or len(norm)!=1 or retired.intersection(norm) or ids.intersection(norm):return False
++            ids.update(norm)
++            if new_id.upper() in norm and not _replacement_order_links(order,original_id=old_id,replacement_id=new_id,old=False):
++                return False
++        if await db.tf_trades.find({"broker_base":BROKER_BASE,"status":"OPEN","ticker":ticker},
++                                   {"_id":0,"client_order_id":1}).to_list(2)!=owners:
++            return False
++        if await _native_bound_root(db,trade,old,account)!=root_info:return False
++        checked=datetime.now(timezone.utc).isoformat()
++        record={"request":request,"new_bound_receipt":child,"root_previous_order_id":prev,
++                "old_status":"REPLACED","old_replaced_at":old_receipt.get("replacedAt"),
++                "new_status":new_status,"verified_at":checked,"held_quantity":request["held_quantity"],"ack":ack}
++        selector={**_ordinary_stop_selector(trade),**{k:trade.get(k) for k in ("protective_replace_status","protective_replace_ack",
++                    "emergency_exit_triggered_at")}}
++        saved=await db.tf_trades.update_one(selector,{"$set":{
++            "protective_order_id":new_id,"protective_previous_order_id":old_id,
++            "protective_bound_receipt":child,"protective_replacement_lineage":[*lineage,record],
++            "protective_replace_pending":None,"protective_replace_status":"CONFIRMED","protective_replace_ack":None,
++            "protective_poll_unverified":False,"protective_order_status":new_status,
++            "protective_order_qty":child["quantity"],"protective_stop_price":child["stop"],
++            "protective_order_checked_at":checked,"protective_order_verified_at":checked,
++            "protective_order_error":None,"protective_uncovered_qty":round(float(held)-child["quantity"],8),
++            "protection_state":"NATIVE_STOP_OBSERVED"}})
++        return getattr(saved,"matched_count",None)==1
++    except Exception:
++        return False
++
++
+ async def _observe_managed_zero_stop(db, client, trade, receipt, account):
+     """Read-only verification of an ordinary, originally bound, unfilled stop.
+ 
+@@ -2111,33 +2340,22 @@
+                     "public_phase_order_id", "protective_replace_pending", "protective_submission_pending"))
+                 or _recovery_decimal(trade.get("protective_filled_qty", 0)) != 0):
+             return None
+-        key = marker.get("client_order_id")
+-        qty, stop, limit, held = (_recovery_decimal(v) for v in (marker.get("quantity"),
+-            marker.get("stop"), marker.get("limit"), trade.get("qty_remaining")))
+-        if (not isinstance(key, str) or not key or expected != _public_order_uuid(key)
+-                or any(v is None or v <= 0 for v in (qty, stop, limit, held))
+-                or qty != qty.to_integral_value() or qty != _recovery_decimal(trade.get("protective_order_qty"))
+-                or qty != min(Decimal(10000), held.to_integral_value(rounding="ROUND_FLOOR"))):
++        qty,stop,limit,held=(_recovery_decimal(v) for v in (marker.get("quantity"),marker.get("stop"),
++            marker.get("limit"),trade.get("qty_remaining")))
++        if (any(v is None or v<=0 for v in (qty,stop,limit,held))
++                or qty!=qty.to_integral_value() or qty!=_recovery_decimal(trade.get("protective_order_qty"))
++                or qty!=min(Decimal(10000),held.to_integral_value(rounding="ROUND_FLOOR"))):
+             return None
+-        parts = ("public_protective", owner, ticker, float(stop), int(qty))
+-        if trade.get("protective_previous_order_id"):
+-            parts += (trade["protective_previous_order_id"],)
+-        if key != execution_safety.stable_client_order_id(*parts, prefix="public"):
++        root_binding=await _native_bound_root(db,trade,marker,account)
++        if root_binding is None:return None
++        owners=await db.tf_trades.find({"broker_base":BROKER_BASE,"status":"OPEN","ticker":ticker},
++                                       {"_id":0,"client_order_id":1}).to_list(2)
++        if len(owners)!=1 or owners[0].get("client_order_id")!=owner:return None
++        observed = _working_recovery_receipt(receipt, marker, account, allow_terminal=True)
++        lineage=trade.get("protective_replacement_lineage")
++        if lineage and observed in _WORKING_STOP and not _replacement_order_links(
++                receipt,original_id=lineage[-1]["request"]["original_order_id"],replacement_id=expected,old=False):
+             return None
+-        owners = await db.tf_trades.find({"broker_base": BROKER_BASE, "status":"OPEN", "ticker":ticker},
+-                                          {"_id":0,"client_order_id":1}).to_list(2)
+-        if len(owners) != 1 or owners[0].get("client_order_id") != owner:
+-            return None
+-        intent = await db.execution_intents.find_one({"_id":f"intent:{key}"},{"_id":0})
+-        if (not isinstance(intent, dict) or intent.get("client_order_id") != key
+-                or intent.get("scope") != "public_equity_exit" or intent.get("symbol") != ticker
+-                or intent.get("side") != "sell" or intent.get("status") != "submitted"
+-                or not isinstance(intent.get("metadata"), dict) or not isinstance(intent.get("details"), dict)
+-                or intent["metadata"].get("source_order_id") != marker["source_order_id"]
+-                or _recovery_decimal(intent["metadata"].get("stop")) != stop
+-                or intent["details"].get("order_id") != expected or intent["details"].get("broker") != BROKER_BASE):
+-            return None
+-        observed = _working_recovery_receipt(receipt, marker, account, allow_terminal=True)
+         if (observed not in _WORKING_STOP | _ZERO_FILL_STOP_TERMINAL
+                 or _positive_recovery_amounts(receipt, marker, observed) is not None):
+             return None
+@@ -2149,6 +2367,15 @@
+         if await db.tf_trades.find({"broker_base": BROKER_BASE, "status":"OPEN","ticker":ticker},
+                                    {"_id":0,"client_order_id":1}).to_list(2) != owners:
+             return None
++        if await _native_bound_root(db,trade,marker,account)!=root_binding:return None
++        if lineage and observed in _WORKING_STOP:
++            previous={r["request"]["original_order_id"].upper() for r in lineage}
++            for item in after["orders"]:
++                identities={v.strip().upper() for k in ("orderId","id") if isinstance((v:=item.get(k)),str)}
++                if identities & previous:return None
++                if expected.upper() in identities and not _replacement_order_links(item,
++                        original_id=lineage[-1]["request"]["original_order_id"],replacement_id=expected,old=False):
++                    return None
+         return observed, at, marker
+     except Exception:
+         return None
+@@ -2158,7 +2385,7 @@
+     return {k: trade.get(k) for k in ("client_order_id","broker_base","ticker","status","fill_status",
+         "public_order_id","entry_protection_policy","qty_remaining","qty_total","protective_order_id",
+         "protective_order_qty","protective_filled_qty","protective_order_status","protective_bound_receipt",
+-        "protective_poll_unverified","protective_submission_pending","protective_replace_pending",
++        "protective_replacement_lineage","protective_poll_unverified","protective_submission_pending","protective_replace_pending",
+         "emergency_exit_order_id","public_phase_order_id","protective_previous_order_id",
+         "protective_order_checked_at","protective_order_verified_at","realized_exit_qty",
+         "protective_ordinary_positive_pending","protective_partial_recovery_receipt","protective_terminal_recovery_pending",
+@@ -3324,7 +3551,10 @@
+             if isinstance(trade.get("protective_replace_pending"),dict) and trade["protective_replace_pending"].get("version")==1:
+                 protective_recovery_pass.add(trade.get("client_order_id"))
+                 receipt_symbols.add(ticker)
+-                poll_errors += 1
++                if await _recover_working_native_replacement(db,client,trade):
++                    order_updates += 1
++                else:
++                    poll_errors += 1
+                 continue
+             if trade.get("protective_submission_pending"):
+                 protective_recovery_pass.add(trade.get("client_order_id"))
+--- /dev/null
++++ b/backend/tests/test_public_native_replace_working.py
+@@ -0,0 +1,189 @@
++"""Exact old/new replacement working confirmation through fake Public HTTP."""
++from copy import deepcopy
++from datetime import datetime, timezone, timedelta
++from types import SimpleNamespace
++import json
++import httpx
++import pytest
++from services import public_execution as e
++from test_rebound_lifecycle_dry import Broker, setup
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("case",[
++    "valid","lost_ack","legacy_session","fractional","independent","second_generation","root_rearm",
++    "missing_replaced_time","replaced_clock_second","old_stale_replaced_clock","old_still_working","old_cancelled","old_partial","old_wrong_id",
++    "old_missing_id","old_wrong_account","old_wrong_terms","old_missing_zero","old_bad_replaced_at",
++    "old_wrong_link","old_effective","old_positive_valid_shape","new_wrong_id","new_missing_id","new_wrong_side","new_wrong_symbol",
++    "new_wrong_account","new_wrong_quantity","new_wrong_stop","new_wrong_limit","new_wrong_expiry",
++    "new_positive","new_missing_zero","new_terminal","new_effective_false","new_missing",
++    "book_old_present","book_new_missing","book_new_conflict","book_duplicate","book_competing",
++    "book_qty_mismatch","book_wrong_account","book_wrong_account_alias","book_failed","marker_payload","marker_account",
++    "marker_owner","marker_wrong_request","marker_missing_bound","intent_wrong","duplicate_owner",
++    "cas_fail","cas_lost","next_poll_foreign","lineage_tampered","lineage_ack_tampered",
++])
++async def test_exact_replacement_working_confirmation(monkeypatch,case):
++    original=Broker.handle
++    sent=[]
++    active=False
++    retry=False
++    old_id=new_id=None
++    direct_seen=set()
++    def handle(self,request):
++        path=request.url.path
++        if request.method=="PUT" and path.endswith("/order"):
++            assert request.url.host=="public.invalid"
++            body=json.loads(request.content);sent.append(deepcopy(body))
++            if case=="lost_ack" and not active:return httpx.Response(200,json={})
++            return httpx.Response(200,json={"orderId":body["requestId"]})
++        if active and request.method=="GET" and path.endswith("/"+str(new_id)) and case=="new_missing":
++            return httpx.Response(404,json={"message":"missing"})
++        if active and request.method=="GET" and any(path.endswith("/"+str(x)) for x in (old_id,new_id)):
++            oid=path.rsplit("/",1)[-1];direct_seen.add(oid)
++            row=deepcopy(self.orders[oid])
++            if not retry and oid==old_id:
++                if case=="old_still_working":row["status"]="NEW"
++                elif case=="old_cancelled":row["status"]="CANCELLED"
++                elif case=="old_partial":row.update(filledQuantity=1,averagePrice=2)
++                elif case=="old_positive_valid_shape":row.update(filledQuantity=1,averagePrice=2);row.pop("trades")
++                elif case=="old_wrong_id":row["orderId"]="foreign"
++                elif case=="old_missing_id":row.pop("orderId")
++                elif case=="old_wrong_account":row["accountNumber"]="foreign"
++                elif case=="old_wrong_terms":row["stopPrice"]="1.00"
++                elif case=="old_missing_zero":row.pop("filledQuantity");row.pop("trades")
++                elif case=="old_bad_replaced_at":row["replacedAt"]="bad"
++                elif case=="old_wrong_link":row["replacementOrderId"]="foreign"
++                elif case=="old_effective":row["effective"]=True
++                elif case=="missing_replaced_time":row.pop("replacedAt",None)
++            if not retry and oid==new_id:
++                if case=="new_wrong_id":row["orderId"]="foreign"
++                elif case=="new_missing_id":row.pop("orderId")
++                elif case=="new_wrong_side":row.update(side="BUY",orderSide="BUY")
++                elif case=="new_wrong_symbol":row["instrument"]["symbol"]="FOREIGN"
++                elif case=="new_wrong_account":row["accountNumber"]="foreign"
++                elif case=="new_wrong_quantity":row["quantity"]="1"
++                elif case=="new_wrong_stop":row["stopPrice"]="1.10"
++                elif case=="new_wrong_limit":row["limitPrice"]="1.10"
++                elif case=="new_wrong_expiry":row["expiration"]["timeInForce"]="DAY"
++                elif case=="new_positive":row.update(status="PARTIALLY_FILLED",filledQuantity=1,averagePrice=2)
++                elif case=="new_missing_zero":row.pop("filledQuantity");row.pop("trades")
++                elif case=="new_terminal":row["status"]="CANCELLED"
++                elif case=="new_effective_false":row["effective"]=False
++            if case=="legacy_session":
++                row["equityMarketSession"]="REGULAR";row["type"]=row.pop("orderType")
++            if retry and case=="next_poll_foreign" and oid==new_id:row["orderId"]="foreign"
++            return httpx.Response(200,json=row)
++        response=original(self,request)
++        if request.method=="POST" and path.endswith("/order"):
++            body=json.loads(request.content)
++            if body.get("orderType")=="STOP_LIMIT":
++                self.orders[body["orderId"]].update(filledQuantity=0,averagePrice=None,trades=[])
++        if active and path.endswith("/portfolio/v2"):
++            b=response.json();b["orders"]=[o for o in b["orders"] if o["status"]!="REPLACED"]
++            if len(direct_seen)==2 and not retry:
++                if case=="book_old_present":b["orders"].append(deepcopy(self.orders[old_id]))
++                elif case=="book_new_missing":b["orders"]=[o for o in b["orders"] if o["orderId"]!=new_id]
++                elif case=="book_new_conflict":next(o for o in b["orders"] if o["orderId"]==new_id)["stopPrice"]="1.1"
++                elif case=="book_duplicate":b["orders"].append(deepcopy(self.orders[new_id]))
++                elif case=="book_competing":b["orders"].append({**deepcopy(self.orders[new_id]),"orderId":"competing"})
++                elif case=="book_qty_mismatch":next(p for p in b["positions"] if p["instrument"]["symbol"]==self.symbol)["quantity"]=1
++                elif case=="book_wrong_account":b["accountId"]="foreign"
++                elif case=="book_wrong_account_alias":b["accountNumber"]="foreign"
++                elif case=="book_failed":b["success"]=False
++            return httpx.Response(200,json=b)
++        return response
++    monkeypatch.setattr(Broker,"handle",handle)
++    broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
++    try:
++        assert len((await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle"))["executed"])==1
++        trade=db.tf_trades.rows[0]
++        if case=="root_rearm":trade["protective_previous_order_id"]="earlier-stop"
++        broker.fill(trade["public_order_id"]);broker.allow_stops=True
++        assert (await e.reconcile())["ok"]
++        old_id=trade["protective_order_id"];root=deepcopy(trade["protective_bound_receipt"])
++        intent=next(x for x in db.execution_intents.rows if x.get("scope")=="public_equity_exit")
++        root_intent=deepcopy(intent)
++        if case=="fractional":trade.update(qty_remaining=2.5,qty_total=2.5);broker.positions[broker.symbol]["qty"]=2.5
++        floor=round(float(broker.orders[old_id]["stopPrice"])+.1,2)
++        trade.update(current_stop=floor,pm_active_stop=floor,pm_last_ratchet_reference={"price":3,
++            "timestamp":datetime.now(timezone.utc).isoformat(),"price_basis":"PUBLIC_FRESH_BID"})
++        broker.bid=broker.ask=3
++        assert not (await e.reconcile())["ok"] and len(sent)==1
++        pending=trade["protective_replace_pending"];new_id=pending["request_id"]
++        def broker_replace(old_id,new_id,payload):
++            old=broker.orders[old_id]
++            old.update(status="REPLACED",replacedAt=datetime.now(timezone.utc).isoformat(),effective=False)
++            broker.orders[new_id]={**deepcopy(old),**deepcopy(payload),"orderId":new_id,"status":"NEW","effective":True}
++            broker.orders[new_id].pop("replacedAt",None)
++            broker.orders[new_id].pop("requestId",None)
++        broker_replace(old_id,new_id,sent[0])
++        if case in {"replaced_clock_second","old_stale_replaced_clock"}:
++            clock=datetime.fromisoformat(pending["claimed_at"]).replace(microsecond=0)
++            if case=="old_stale_replaced_clock":clock-=timedelta(seconds=1)
++            broker.orders[old_id]["replacedAt"]=clock.isoformat()
++        if case=="marker_payload":pending["payload"]["stopPrice"]="1.1"
++        elif case=="marker_account":pending["account_fingerprint"]="foreign"
++        elif case=="marker_owner":pending["owner"]="foreign"
++        elif case=="marker_wrong_request":pending["request_id"]="foreign"
++        elif case=="marker_missing_bound":trade.pop("protective_bound_receipt")
++        elif case=="intent_wrong":intent["metadata"]["source_order_id"]="foreign"
++        elif case=="duplicate_owner":
++            await db.tf_trades.insert_one({"broker_base":"public","status":"OPEN","ticker":broker.symbol,
++                                          "client_order_id":"other","qty_remaining":1})
++        elif case=="independent":
++            broker.orders["second-entry"]={"orderId":"second-entry","instrument":{"symbol":"OTHER","type":"EQUITY"},
++                "side":"BUY","status":"FILLED","quantity":1,"filledQuantity":1,"averagePrice":3}
++            broker.positions["OTHER"]={"qty":1,"entry":3,"cost":3,"mark":3}
++            await db.tf_trades.insert_one({**deepcopy(trade),"client_order_id":"second-client",
++                "public_order_id":"second-entry","ticker":"OTHER","entry_order_shape":{"quantity":1},
++                "qty_remaining":0,"qty_total":0,"fill_status":"PENDING","current_stop":2.5,"pm_active_stop":2.5,
++                "protective_order_id":None,"protective_order_qty":None,"protective_bound_receipt":None,
++                "protective_replace_pending":None,"protective_replace_ack":None,"protective_poll_unverified":False,
++                "pm_last_ratchet_reference":None})
++        write=db.tf_trades.update_one
++        async def cas(query,change,**kw):
++            f=change.get("$set",{})
++            if not retry and f.get("protective_order_id")==new_id and f.get("protective_replace_pending","absent") is None:
++                if case=="cas_fail":return SimpleNamespace(matched_count=0)
++                if case=="cas_lost":await write(query,change,**kw);raise RuntimeError("lost final response")
++            return await write(query,change,**kw)
++        monkeypatch.setattr(db.tf_trades,"update_one",cas)
++        active=True
++        result=await e.reconcile()
++        good={"valid","lost_ack","legacy_session","fractional","independent","second_generation","root_rearm","missing_replaced_time","replaced_clock_second","cas_lost","next_poll_foreign","lineage_tampered","lineage_ack_tampered"}
++        if case=="cas_fail":
++            assert not result["ok"] and trade["protective_replace_pending"]==pending
++            retry=True;direct_seen.clear();result=await e.reconcile();good.add(case)
++        if case in good:
++            assert trade["protective_order_id"]==new_id and trade["protective_replace_pending"] is None
++            assert trade["protective_bound_receipt"]["expected_order_id"]==new_id
++            assert trade["protective_replacement_lineage"][0]["request"]==pending
++            assert trade["protective_replacement_lineage"][0]["root_previous_order_id"]==("earlier-stop" if case=="root_rearm" else None)
++            assert trade["protective_order_verified_at"] and len(sent)==1
++            assert trade["qty_remaining"]==(2.5 if case=="fractional" else 2)
++            assert not trade.get("realized_exit_qty") and intent==root_intent
++            if case=="fractional":assert trade["protective_uncovered_qty"]==.5 and not e._verified_native_stop(trade)
++            if case=="independent":assert db.tf_trades.rows[1]["protective_order_verified_at"]
++            retry=True;direct_seen.clear()
++            if case=="lineage_tampered":trade["protective_replacement_lineage"][0]["request"]["payload"]["stopPrice"]="1.1"
++            if case=="lineage_ack_tampered":trade["protective_replacement_lineage"][0]["ack"]["order_id"]="foreign"
++            after=await e.reconcile()
++            if case in {"next_poll_foreign","lineage_tampered","lineage_ack_tampered"}:
++                assert not after["ok"] and not e._verified_native_stop(trade)
++            else:assert after["ok"] and trade["protective_order_id"]==new_id
++            if case=="second_generation":
++                old_id=new_id
++                trade.update(current_stop=floor+.1,pm_active_stop=floor+.1)
++                assert not (await e.reconcile())["ok"] and len(sent)==2
++                new_id=sent[-1]["requestId"];broker_replace(old_id,new_id,sent[-1])
++                direct_seen.clear()
++                assert (await e.reconcile())["ok"] and trade["protective_order_id"]==new_id
++                assert len(trade["protective_replacement_lineage"])==2 and intent==root_intent
++                assert (await e.reconcile())["ok"]
++        else:
++            assert not result["ok"] and trade["protective_order_id"]==old_id
++            assert trade["protective_replace_pending"] and not e._verified_native_stop(trade)
++            assert trade["qty_remaining"]==2 and not trade.get("realized_exit_qty")
++        assert not any(w["method"]=="DELETE" for w in broker.wire)
++        assert len(sent)==(2 if case=="second_generation" else 1)
++    finally:await http.aclose()
