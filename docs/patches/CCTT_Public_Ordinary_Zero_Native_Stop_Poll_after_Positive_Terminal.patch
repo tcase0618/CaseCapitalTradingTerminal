@@ -1,0 +1,496 @@
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -100,7 +100,7 @@
+     active = bool(plan.get("enabled")) and str(row.get("protection_state") or "").upper() == "MONITORED_EXIT_ONLY"
+     shape, _reason = _exit_order_shape(_qty(row), now=now)
+     full_quantity_eligible = bool(shape and _num(shape.get("quantity")) >= _qty(row) - 1e-8)
+-    return bool(not row.get("protective_submission_pending") and active and full_quantity_eligible and stop > 0 and age is not None and age <= _monitored_exit_max_age_seconds()), age
++    return bool(not row.get("protective_submission_pending") and not row.get("protective_poll_unverified") and active and full_quantity_eligible and stop > 0 and age is not None and age <= _monitored_exit_max_age_seconds()), age
+ 
+ 
+ def _num(value: Any, default: float = 0.0) -> float:
+@@ -1398,7 +1398,7 @@
+ def _verified_native_stop(row):
+     stamp = row.get("protective_order_checked_at") or row.get("protective_order_verified_at")
+     floor = max(_num(row.get("pm_active_stop")), _num(row.get("current_stop")))
+-    if row.get("protective_submission_pending") or row.get("protective_replace_pending") or (floor > 0 and
++    if row.get("protective_submission_pending") or row.get("protective_poll_unverified") or row.get("protective_replace_pending") or (floor > 0 and
+             _num(row.get("protective_stop_price")) < round(floor, 4 if floor < 1 else 2)):
+         return False
+     return bool(row.get("protective_order_id") and _public_session_now() == "CORE"
+@@ -1491,7 +1491,8 @@
+         claim = await db.tf_trades.update_one({**selector, "protective_order_id": trade.get("protective_order_id"),
+                     "protective_submission_pending": None, "emergency_exit_order_id": None,
+                     "public_phase_order_id": None, "protective_replace_pending": None},
+-                    {"$set": {"protective_submission_pending": details, "protective_order_id": None,
++                    {"$set": {"protective_submission_pending": details, "protective_bound_receipt": None,
++                              "protective_order_id": None,
+                               "protective_order_qty": 0, "protective_order_status": "OUTCOME_UNKNOWN",
+                               "protection_state": "NATIVE_SUBMISSION_UNVERIFIED",
+                               "protective_order_error": "Native stop submission unresolved"}})
+@@ -1545,7 +1546,8 @@
+             expected=_exit_intent_expected(key, ticker, {"status": "exit_outcome_unknown",
+                 "details.expected_order_id": expected}))
+         released = await db.tf_trades.update_one({**lock_query, "protective_order_id": expected},
+-            {"$set": {"protective_submission_pending": None, "protective_order_status": "SUBMITTED",
++            {"$set": {"protective_submission_pending": None, "protective_bound_receipt": details,
++                      "protective_poll_unverified": False, "protective_order_status": "SUBMITTED",
+                       "protective_order_error": None, "protection_state": trade.get("protection_state"),
+                       "protective_order_checked_at": None, "protective_order_verified_at": None}})
+         return getattr(released, "matched_count", None) == 1
+@@ -1889,6 +1891,7 @@
+         selector = {k: trade.get(k) for k in ("client_order_id", "broker_base", "ticker", "status", "fill_status",
+             "public_order_id", "entry_protection_policy", "qty_total", "qty_remaining", "protective_order_id", "protective_order_qty",
+             "protective_filled_qty", "realized_exit_qty", "protective_submission_pending",
++            "protective_bound_receipt", "protective_poll_unverified",
+             "protective_order_status", "protective_previous_order_id", "emergency_exit_order_id",
+             "emergency_exit_reconcile_pending", "public_phase_order_id", "protective_replace_pending",
+             "protective_terminal_recovery_pending", "protective_partial_recovery_receipt",
+@@ -1958,7 +1961,8 @@
+                         "metadata": intent["metadata"]}))
+                 selector["protective_terminal_recovery_pending"] = terminal_receipt
+                 complete_gross = base_qty == 0 or trade.get("direct_exit_gross_verified") is True
+-                fields = {"protective_submission_pending": None, "protective_terminal_recovery_pending": None,
++                fields = {"protective_submission_pending": None, "protective_bound_receipt": None,
++                    "protective_poll_unverified": False, "protective_terminal_recovery_pending": None,
+                     "protective_partial_recovery_receipt": None,
+                     "protective_terminal_recovery_receipt": terminal_receipt,
+                     "protective_order_id": None, "protective_previous_order_id": expected,
+@@ -2024,7 +2028,8 @@
+                     "metadata": intent["metadata"]}))
+             selector["protective_terminal_recovery_pending"] = terminal_receipt
+             final = await db.tf_trades.update_one(selector, {"$set": {
+-                "protective_submission_pending": None, "protective_terminal_recovery_pending": None,
++                "protective_submission_pending": None, "protective_bound_receipt": None,
++                    "protective_poll_unverified": False, "protective_terminal_recovery_pending": None,
+                 "protective_terminal_recovery_receipt": terminal_receipt,
+                 "protective_order_id": None, "protective_previous_order_id": expected,
+                 "protective_order_qty": 0.0, "protective_uncovered_qty": float(held),
+@@ -2053,12 +2058,86 @@
+         selector.update(protective_order_id=expected, protective_order_qty=float(qty))
+         final = await db.tf_trades.update_one(selector, {"$set": {"protective_submission_pending": None,
+             "protective_order_status": observed, "protective_order_error": None,
++            "protective_bound_receipt": marker, "protective_poll_unverified": False,
+             "protection_state": "NATIVE_STOP_OBSERVED",
+             "protective_order_checked_at": observed_at.isoformat(),
+             "protective_order_verified_at": observed_at.isoformat()}})
+         return getattr(final, "matched_count", None) == 1
+     except Exception:
+         return False
++
++
++async def _observe_managed_zero_stop(db, client, trade, receipt, account):
++    """Read-only verification of an ordinary, originally bound, unfilled stop.
++
++    Receipt and later inventory must agree; a legacy ID by itself is not a
++    request receipt. This does not authorize replacement or cancellation.
++    """
++    marker = trade.get("protective_bound_receipt")
++    ticker, owner, expected = _symbol(trade), trade.get("client_order_id"), trade.get("protective_order_id")
++    try:
++        if (not isinstance(marker, dict) or not isinstance(account, str) or not account
++                or not owner or not ticker or not expected
++                or marker.get("expected_order_id") != expected
++                or marker.get("ticker") != ticker or not trade.get("public_order_id")
++                or marker.get("source_order_id") != trade.get("public_order_id")
++                or marker.get("account_fingerprint") != _exit_account_fingerprint(account)
++                or marker.get("session") != "CORE" or marker.get("time_in_force") not in {"DAY","GTD"}
++                or trade.get("status") != "OPEN" or trade.get("fill_status") not in {"FILLED","PARTIALLY_FILLED"}
++                or any(trade.get(k) for k in ("emergency_exit_order_id", "emergency_exit_reconcile_pending",
++                    "public_phase_order_id", "protective_replace_pending", "protective_submission_pending"))
++                or _recovery_decimal(trade.get("protective_filled_qty", 0)) != 0):
++            return None
++        key = marker.get("client_order_id")
++        qty, stop, limit, held = (_recovery_decimal(v) for v in (marker.get("quantity"),
++            marker.get("stop"), marker.get("limit"), trade.get("qty_remaining")))
++        if (not isinstance(key, str) or not key or expected != _public_order_uuid(key)
++                or any(v is None or v <= 0 for v in (qty, stop, limit, held))
++                or qty != qty.to_integral_value() or qty != _recovery_decimal(trade.get("protective_order_qty"))
++                or qty != min(Decimal(10000), held.to_integral_value(rounding="ROUND_FLOOR"))):
++            return None
++        parts = ("public_protective", owner, ticker, float(stop), int(qty))
++        if trade.get("protective_previous_order_id"):
++            parts += (trade["protective_previous_order_id"],)
++        if key != execution_safety.stable_client_order_id(*parts, prefix="public"):
++            return None
++        owners = await db.tf_trades.find({"broker_base": BROKER_BASE, "status":"OPEN", "ticker":ticker},
++                                          {"_id":0,"client_order_id":1}).to_list(2)
++        if len(owners) != 1 or owners[0].get("client_order_id") != owner:
++            return None
++        intent = await db.execution_intents.find_one({"_id":f"intent:{key}"},{"_id":0})
++        if (not isinstance(intent, dict) or intent.get("client_order_id") != key
++                or intent.get("scope") != "public_equity_exit" or intent.get("symbol") != ticker
++                or intent.get("side") != "sell" or intent.get("status") != "submitted"
++                or not isinstance(intent.get("metadata"), dict) or not isinstance(intent.get("details"), dict)
++                or intent["metadata"].get("source_order_id") != marker["source_order_id"]
++                or _recovery_decimal(intent["metadata"].get("stop")) != stop
++                or intent["details"].get("order_id") != expected or intent["details"].get("broker") != BROKER_BASE):
++            return None
++        observed = _working_recovery_receipt(receipt, marker, account, allow_terminal=True)
++        if (observed not in _WORKING_STOP | _ZERO_FILL_STOP_TERMINAL
++                or _positive_recovery_amounts(receipt, marker, observed) is not None):
++            return None
++        at = datetime.now(timezone.utc)
++        after = await client.portfolio(account_id=account)
++        if (not _working_recovery_book(after, marker, account, held, observed)
++                or (datetime.now(timezone.utc)-at).total_seconds() > 60):
++            return None
++        if await db.tf_trades.find({"broker_base": BROKER_BASE, "status":"OPEN","ticker":ticker},
++                                   {"_id":0,"client_order_id":1}).to_list(2) != owners:
++            return None
++        return observed, at, marker
++    except Exception:
++        return None
++
++
++def _ordinary_stop_selector(trade):
++    return {k: trade.get(k) for k in ("client_order_id","broker_base","ticker","status","fill_status",
++        "public_order_id","entry_protection_policy","qty_remaining","qty_total","protective_order_id",
++        "protective_order_qty","protective_filled_qty","protective_order_status","protective_bound_receipt",
++        "protective_poll_unverified","protective_submission_pending","protective_replace_pending",
++        "emergency_exit_order_id","public_phase_order_id","protective_previous_order_id",
++        "protective_order_checked_at","protective_order_verified_at","realized_exit_qty")}
+ 
+ 
+ async def _advance_forward_stop(client, trade, order, *, now=None):
+@@ -2456,6 +2535,7 @@
+             "protective_stop_price": 1,
+             "protective_replace_pending": 1,
+             "protective_submission_pending": 1,
++            "protective_poll_unverified": 1,
+         },
+     ).to_list(500)
+     unprotected = []
+@@ -3119,6 +3199,14 @@
+                 else:
+                     poll_errors += 1
+                 continue
++            # A fully filled forward entry with a managed stop is already
++            # owned. The original buy receipt is older than the current
++            # inventory and must not reset its held quantity before the
++            # independent native-stop observation. Partial entries still poll.
++            if (trade.get("entry_protection_policy") == FORWARD_STOP_POLICY
++                    and trade.get("protective_order_id") and trade.get("fill_status") == "FILLED"
++                    and trade.get("filled_at") and _num(trade.get("filled_avg_price")) > 0):
++                continue
+             if not _needs_entry_order_poll(trade):
+                 continue
+             submitted_at = trade.get("submitted_at")
+@@ -3480,12 +3568,77 @@
+                     )
+                     trade = {**trade, **changed}
+                     protective_id = trade.get("protective_order_id")
++            ordinary = (trade.get("entry_protection_policy") == FORWARD_STOP_POLICY
++                        and not trade.get("protective_replace_pending"))
++            if ordinary:
++                # A direct account-specific poll is the only basis for an
++                # ordinary native zero-fill receipt. Never use the old book.
++                try:
++                    account = client._account()
++                    protective = await client.get_order(str(protective_id), account_id=account)
++                except Exception:
++                    account, protective = None, {}
++                # Positive ordinary execution attribution is a distinct path.
++                # Do not let invalid/absent zero-fill evidence clear this ID.
++                status = str(protective.get("status") or protective.get("orderStatus") or "").upper() if isinstance(protective, dict) else ""
++                fill = _recovery_decimal(protective.get("filledQuantity", protective.get("filled_quantity"))) if isinstance(protective, dict) else None
++                positive = status in {"FILLED","PARTIALLY_FILLED","CANCELLED","CANCELED","EXPIRED"} and fill is not None and fill > 0
++                if not positive:
++                    proof = await _observe_managed_zero_stop(db, client, trade, protective, account)
++                    selector = _ordinary_stop_selector(trade)
++                    if proof is None:
++                        await db.tf_trades.update_one(selector, {"$set": {
++                            "protective_poll_unverified": True, "protective_order_status":"OUTCOME_UNKNOWN",
++                            "protective_order_checked_at":None, "protective_order_verified_at":None,
++                            "protective_order_error":"Ordinary native stop receipt or inventory unverified"}})
++                        poll_errors += 1
++                        continue
++                    observed, checked_at, marker = proof
++                    if observed in _ZERO_FILL_STOP_TERMINAL:
++                        # Reuse the exact staged terminal receipt and intent
++                        # transitions; if interrupted the existing recovery
++                        # loop resumes without issuing a second order.
++                        stage = await db.tf_trades.update_one(selector, {"$set":{
++                            "protective_submission_pending":marker, "protective_order_status":"OUTCOME_UNKNOWN",
++                            "protective_poll_unverified":True,"protective_order_checked_at":None,
++                            "protective_order_verified_at":None}})
++                        if getattr(stage,"matched_count",None) != 1 or not await _recover_working_native_stop(
++                                db,client,{**trade,"protective_submission_pending":marker,
++                                    "protective_order_status":"OUTCOME_UNKNOWN","protective_poll_unverified":True,
++                                    "protective_order_checked_at":None,"protective_order_verified_at":None}):
++                            poll_errors += 1
++                        else:
++                            order_updates += 1
++                        continue
++                    checked = checked_at.isoformat()
++                    fields = {"protective_poll_unverified":False,"protective_order_status":observed,
++                              "protective_stop_price":float(Decimal(f"{float(marker['stop']):.{4 if float(marker['stop']) < 1 else 2}f}")),
++                              "protective_uncovered_qty":round(_qty(trade)-float(marker["quantity"]),8),
++                              "protective_order_checked_at":checked,"protective_order_verified_at":checked,
++                              "protective_order_error":None}
++                    saved = await db.tf_trades.update_one(selector, {"$set":fields})
++                    if getattr(saved,"matched_count",None) != 1:
++                        poll_errors += 1
++                        continue
++                    # Recovery from uncertainty is observation-only. Preserve
++                    # the normal ratchet path after independently verified
++                    # working evidence, never a stale portfolio fallback.
++                    if not trade.get("protective_poll_unverified"):
++                        changed = await _advance_forward_stop(client,{**trade,**fields},protective)
++                        if changed:
++                            # The existing replacement routine stages its own
++                            # pending request before transport; do not CAS
++                            # against the now-obsolete pre-replacement marker.
++                            advanced = await db.tf_trades.update_one({"client_order_id":trade["client_order_id"],
++                                "broker_base":BROKER_BASE,"protective_order_id":protective_id}, {"$set":changed})
++                            if getattr(advanced,"matched_count",None) != 1:
++                                poll_errors += 1
++                    continue
+             try:
+-                protective = await _get_order_with_portfolio_fallback(
+-                    client,
+-                    str(protective_id),
+-                    broker_orders,
+-                )
++                if not ordinary:
++                    protective = await _get_order_with_portfolio_fallback(
++                        client, str(protective_id), broker_orders,
++                    )
+             except Exception:
+                 poll_errors += 1
+                 continue
+@@ -4081,7 +4234,7 @@
+                 errors.append({"ticker": owner_symbol, "reason": "public_exit_position_ownership_ambiguous"})
+                 continue
+             ticker = _symbol(trade)
+-            if trade.get("protective_submission_pending"):
++            if trade.get("protective_submission_pending") or trade.get("protective_poll_unverified"):
+                 quote = ((refreshed.get("resolved") or {}).get(ticker) or {}).get("execution_quote") or {}
+                 reference = _num(quote.get("reference_price"))
+                 floor = max(_num(trade.get("pm_active_stop")), _num(trade.get("current_stop")))
+--- a/backend/services/saved_protection.py
++++ b/backend/services/saved_protection.py
+@@ -175,7 +175,7 @@
+         elif lot_bound:
+             if pending:
+                 status = "EXIT_PENDING_OR_TRIGGERED"
+-            elif r.get("protective_submission_pending"):
++            elif r.get("protective_submission_pending") or r.get("protective_poll_unverified"):
+                 status = "PROTECTIVE_SUBMISSION_UNVERIFIED"
+             elif r.get("protective_replace_pending"):
+                 status = "PROTECTIVE_REPLACEMENT_PENDING"
+--- /dev/null
++++ b/backend/tests/test_public_ordinary_zero_stop_poll.py
+@@ -0,0 +1,143 @@
++"""Ordinary native stop polling: exact original request, no guessed coverage."""
++from copy import deepcopy
++from datetime import datetime, timezone
++import json
++import httpx
++import pytest
++from services import public_execution as e
++from test_rebound_lifecycle_dry import Broker, setup
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("case,valid", [
++    ("working",True),("terminal",True),("terminal_missing_fill",False),
++    ("terminal_invalid_fill",False),("terminal_failed",False),
++    ("terminal_foreign",False),("terminal_still_open",False),
++    ("terminal_inventory_changed",False),("working_missing_id",False),
++    ("working_wrong_side",False),("working_missing_shape",False),
++    ("working_wrong_stop",False),("working_wrong_account",False),
++    ("working_book_mismatch",False),("working_missing_direct",False),
++    ("working_missing_fill",False),("working_positive",False),
++    ("working_conflict",False),("working_unbound",False),
++    ("working_wrong_source",False),("working_wrong_intent",False),
++    ("working_duplicate_owner",False),("working_fractional",True),
++    ("working_recovery",False),("working_independent",False),
++])
++async def test_ordinary_managed_zero_poll(monkeypatch,case,valid):
++    original=Broker.handle
++    expected=None
++    active=False
++    direct=False
++    later=0
++    def handle(self, request):
++        nonlocal direct,later
++        path=request.url.path
++        response=original(self,request) if not (active and case=="working_missing_direct" and request.method=="GET" and path.endswith("/"+expected)) else httpx.Response(404,json={"message":"missing"})
++        if path.endswith("/order") and request.method=="POST":
++            payload=json.loads(request.content)
++            if payload.get("orderType")=="STOP_LIMIT":
++                self.orders[payload["orderId"]].update(filledQuantity=0,averagePrice=None,trades=[])
++        if active and request.method=="GET" and path.endswith("/"+expected):
++            direct=True
++            if case=="working_missing_direct":return response
++            row=deepcopy(response.json())
++            if case.startswith("terminal"):
++                row["status"]="FAILED" if case=="terminal_failed" else "CANCELLED"
++                if case=="terminal_missing_fill":row.pop("filledQuantity");row.pop("trades")
++                elif case=="terminal_invalid_fill":row["filledQuantity"]="bad"
++                elif case=="terminal_foreign":row["orderId"]="foreign"
++            elif case=="working_missing_id":row.pop("orderId")
++            elif case in {"working_wrong_side","working_recovery","working_independent"}:row.update(side="BUY",orderSide="BUY")
++            elif case=="working_missing_shape":row.pop("expiration")
++            elif case=="working_wrong_stop":row["stopPrice"]="1.1"
++            elif case=="working_wrong_account":row["accountId"]="foreign"
++            elif case=="working_missing_fill":row.pop("filledQuantity");row.pop("trades")
++            elif case=="working_positive":row["filledQuantity"]=1
++            elif case=="working_conflict":row["orderStatus"]="CANCELLED"
++            return httpx.Response(200,json=row)
++        if active and direct and path.endswith("/portfolio/v2"):
++            later+=1
++            snap=response.json()
++            if case.startswith("terminal") and case!="terminal_still_open":
++                snap["orders"]=[o for o in snap["orders"] if o["orderId"]!=expected]
++                if case=="terminal_inventory_changed":snap["positions"][0]["quantity"]=1
++            elif case=="working_book_mismatch":
++                next(o for o in snap["orders"] if o["orderId"]==expected)["stopPrice"]="1.1"
++            return httpx.Response(200,json=snap)
++        return response
++    monkeypatch.setattr(Broker,"handle",handle)
++    broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
++    try:
++        assert len((await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle"))["executed"])==1
++        trade=db.tf_trades.rows[0]
++        broker.allow_stops=True
++        broker.fill(trade["public_order_id"])
++        await e.reconcile()
++        expected=trade["protective_order_id"]
++        # Build only the original persisted evidence; do not invent it for old rows.
++        assert expected and trade["protective_order_status"]=="NEW"
++        bound=trade.get("protective_bound_receipt")
++        if case=="working_unbound":trade.pop("protective_bound_receipt",None)
++        elif case=="working_wrong_source" and bound:bound["source_order_id"]="foreign"
++        elif case=="working_wrong_intent":
++            intent=next(r for r in db.execution_intents.rows if r.get("scope")=="public_equity_exit")
++            intent["metadata"]["source_order_id"]="foreign"
++        elif case=="working_duplicate_owner":
++            await db.tf_trades.insert_one({"broker_base":"public","status":"OPEN","ticker":broker.symbol,"client_order_id":"other","qty_remaining":1})
++        elif case=="working_fractional":
++            trade.update(qty_remaining=2.5,qty_total=2.5)
++            broker.positions[broker.symbol]["qty"]=2.5
++        if case=="working_independent":
++            broker.orders["second-entry"]={"orderId":"second-entry","instrument":{"symbol":"OTHER","type":"EQUITY"},
++                "side":"BUY","status":"FILLED","quantity":1,"filledQuantity":1,"averagePrice":3}
++            broker.positions["OTHER"]={"qty":1,"entry":3,"cost":3,"mark":3}
++            await db.tf_trades.insert_one({**deepcopy(trade),"client_order_id":"second-client",
++                "public_order_id":"second-entry","ticker":"OTHER","entry_order_shape":{"quantity":1},
++                "qty_remaining":0,"qty_total":0,"fill_status":"PENDING","current_stop":2.5,"pm_active_stop":2.5,
++                "protective_order_id":None,"protective_order_qty":None,"protective_bound_receipt":None})
++            await e.reconcile()
++        active=True
++        before=len([w for w in broker.wire if w["method"] in {"PUT","DELETE"} or (w["method"]=="POST" and w["path"].endswith("/order"))])
++        result=await e.reconcile()
++        assert len([w for w in broker.wire if w["method"] in {"PUT","DELETE"} or (w["method"]=="POST" and w["path"].endswith("/order"))])==before
++        if valid:
++            assert result["ok"] and direct and later
++            assert bound and bound["expected_order_id"]==expected
++            if case=="terminal":
++                assert trade["protective_order_id"] is None and trade["protective_previous_order_id"]==expected
++                assert trade["qty_remaining"]==2 and not e._verified_native_stop(trade)
++            else:
++                assert trade["protective_order_id"]==expected and trade["protective_order_verified_at"]
++                if case=="working_fractional":
++                    assert trade["protective_uncovered_qty"]==.5 and not e._verified_native_stop(trade)
++        else:
++            assert not result["ok"]
++            assert trade["protective_order_id"]==expected
++            assert not e._verified_native_stop(trade)
++            assert trade["protective_order_checked_at"] is None
++            assert trade["protective_poll_unverified"] is True
++        assert trade["status"]=="OPEN" and not trade.get("realized_exit_qty")
++        if case=="working_independent":
++            second=db.tf_trades.rows[1]
++            assert second["protective_order_id"]!=expected and second["protective_order_verified_at"]
++            assert not second.get("protective_poll_unverified")
++        if case=="working_recovery":
++            # An uncertain ordinary poll must also defer a competing sell,
++            # then return to verified observation on the next exact receipt.
++            broker.bid=broker.ask=1.5
++            monitor=await e.process_protective_exits()
++            assert any(r["ticker"]==broker.symbol and r["breach_known"] for r in monitor["deferred"])
++            assert len([w for w in broker.wire if w["method"] in {"PUT","DELETE"} or (w["method"]=="POST" and w["path"].endswith("/order"))])==before
++            active=False
++            assert (await e.reconcile())["ok"]
++            assert trade["protective_poll_unverified"] is False and trade["protective_order_verified_at"]
++            assert trade["protective_order_id"]==expected
++    finally:
++        await http.aclose()
++
++
++def test_saved_protection_does_not_certify_unverified_ordinary_stop():
++    from test_saved_protection import setup as saved_setup, build, NOW
++    snapshot,row=saved_setup()
++    row.update(protective_poll_unverified=True,protective_order_id="test-order",protective_order_checked_at=NOW.isoformat())
++    assert build(snapshot,[row],NOW)["rows"][0]["status"]=="PROTECTIVE_SUBMISSION_UNVERIFIED"
+--- a/backend/tests/test_public_native_stop_ack.py
++++ b/backend/tests/test_public_native_stop_ack.py
+@@ -52,8 +52,13 @@
+                 row.update(id=row["orderId"].upper(),instrument=body["instrument"],side="SELL",
+                     type=body["orderType"],quantity=body["quantity"],stopPrice=body["stopPrice"],
+                     limitPrice=body["limitPrice"],session=body["equityMarketSession"])
++            if case in {"valid","valid_alias"}:
++                self.orders[body["orderId"]].update(filledQuantity=0,averagePrice=None,trades=[])
+             return httpx.Response(200,json=row)
+-        return original(self,request)
++        response=original(self,request)
++        if request.method=="POST" and request.url.path.endswith("/order") and body.get("orderType")=="STOP_LIMIT":
++            self.orders[body["orderId"]].update(filledQuantity=0,averagePrice=None,trades=[])
++        return response
+     monkeypatch.setattr(Broker,"handle",handle)
+     broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
+     monkeypatch.setattr(pm_rebalance,"get_db",lambda:db)
+--- a/backend/tests/test_public_working_stop_recovery.py
++++ b/backend/tests/test_public_working_stop_recovery.py
+@@ -108,6 +108,10 @@
+                 row["openCloseIndicator"]=None
+             return httpx.Response(200,json=row)
+         response=original(self,request)
++        # Explicit no-trade evidence for the independently acknowledged stop.
++        # The target's lost-ack fixture above remains intentionally incomplete.
++        if request.method=="POST" and path.endswith("/order") and body.get("orderType")=="STOP_LIMIT":
++            self.orders[body["orderId"]].update(filledQuantity=0,averagePrice=None,trades=[])
+         if recovering and direct_seen and path.endswith("/portfolio/v2"):
+             post_reads+=1
+             snap=response.json()
+--- a/backend/tests/test_rebound_lifecycle_dry.py
++++ b/backend/tests/test_rebound_lifecycle_dry.py
+@@ -281,6 +281,15 @@
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("session", ["CORE", "TWENTY_FOUR_HOURS"])
+ async def test_new_whole_share_fill_gets_one_core_broker_stop(monkeypatch, session):
++    original = Broker.handle
++    def acknowledged_stop(self,request):
++        response=original(self,request)
++        if request.method=="POST" and request.url.path.endswith("/order"):
++            body=json.loads(request.content)
++            if body.get("orderType")=="STOP_LIMIT":
++                self.orders[body["orderId"]].update(filledQuantity=0,averagePrice=None,trades=[])
++        return response
++    monkeypatch.setattr(Broker,"handle",acknowledged_stop)
+     broker, db, http, plan = await setup(monkeypatch, "lottery_serial_runner", session)
+     broker.allow_stops = True
+     try:
+--- a/backend/tests/test_public_buy_ttl_receipts.py
++++ b/backend/tests/test_public_buy_ttl_receipts.py
+@@ -149,11 +149,17 @@
+         if selected and path.endswith("/"+selected) and request.method=="GET" and case!="direct_overrides_conflict":
+             return httpx.Response(404,json={"message":"missing"})
+         response=original(self,request)
++        if request.method=="POST" and path.endswith("/order"):
++            import json
++            body=json.loads(request.content)
++            if body.get("orderType")=="STOP_LIMIT":
++                self.orders[body["orderId"]].update(filledQuantity=0,averagePrice=None,trades=[])
+         if selected and (path.endswith("/order/search") or path.endswith("/portfolio/v2")):
+             payload=response.json()
+             good=deepcopy(self.orders[selected])
+             bad={**good,"filledQuantity":1,"status":"PARTIALLY_FILLED"}
+-            if path.endswith("/portfolio/v2") and case in {"portfolio_conflict","portfolio_then_search","portfolio_case_search"}:
++            if (path.endswith("/portfolio/v2") and case in {"portfolio_conflict","portfolio_then_search","portfolio_case_search"}
++                    and not any(o.get("orderType")=="STOP_LIMIT" for o in self.orders.values())):
+                 payload["orders"]=[bad,good]
+             if path.endswith("/order/search"):
+                 if case=="portfolio_conflict":return httpx.Response(503,json={"message":"outage"})
