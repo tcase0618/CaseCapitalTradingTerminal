@@ -1,0 +1,220 @@
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -1863,6 +1863,54 @@
+     return await submit(replacement, preflight_spend_cap=budget), replacement
+ 
+ 
++def _pm_buy_ack(result: Any, expected: str, ticker: str) -> tuple[str | None, str | None]:
++    """Accept an async submission receipt only for our client-generated UUID.
++
++    A malformed acknowledgement does not prove the request failed. Do not
++    persist another order's ID or treat a status here as executed inventory.
++    """
++    order = result.get("order") if isinstance(result, dict) else None
++    if not isinstance(order, dict):
++        return None, "public_submission_receipt_invalid"
++    ids = [order[key] for key in ("orderId", "id") if key in order]
++    if not ids:
++        return None, "public_submission_missing_order_id"
++    try:
++        if any(not isinstance(value, str) or str(uuid.UUID(value)) != expected for value in ids):
++            return None, "public_submission_order_identity_mismatch"
++    except (ValueError, TypeError, AttributeError):
++        return None, "public_submission_order_identity_mismatch"
++    for key in ("side", "orderSide"):
++        if key in order and (not isinstance(order[key], str) or order[key].strip().upper() != "BUY"):
++            return None, "public_submission_side_mismatch"
++    for key in ("ticker", "symbol"):
++        if key in order and (not isinstance(order[key], str) or order[key].strip().upper() != ticker):
++            return None, "public_submission_instrument_mismatch"
++    if "instrument" in order:
++        instrument = order["instrument"]
++        if (not isinstance(instrument, dict) or not isinstance(instrument.get("symbol"), str)
++                or instrument["symbol"].strip().upper() != ticker
++                or not isinstance(instrument.get("type"), str) or instrument["type"].strip().upper() != "EQUITY"):
++            return None, "public_submission_instrument_mismatch"
++    # Public's documented ack carries only the order ID. Other fields are
++    # optional; explicit adverse or contradictory outcome evidence is unknown.
++    verdict = {key: order[key] for key in ("outcome", "result", "ok", "success", "valid", "error", "errors") if key in order}
++    if public_api._preflight_reported_failure(verdict):
++        return None, "public_submission_receipt_unverified"
++    statuses = []
++    for key in ("status", "orderStatus"):
++        if key in order:
++            value = order[key]
++            if not isinstance(value, str) or value.strip().upper() not in {
++                    "NEW", "ACCEPTED", "PENDING", "OPEN", "SUBMITTED", "WORKING",
++                    "PARTIALLY_FILLED", "FILLED", "QUEUED", "SUCCESS", "OK"}:
++                return None, "public_submission_receipt_unverified"
++            statuses.append(value.strip().upper())
++    if len(set(statuses)) > 1:
++        return None, "public_submission_receipt_unverified"
++    return expected, None
++
++
+ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | None = None,
+                             watch_entry: dict[str, Any] | None = None) -> dict[str, Any]:
+     """Submit only PM-approved equity rows, with Public preflight first."""
+@@ -2083,14 +2131,23 @@
+                     isinstance(exc, public_api.PublicHTTPError) and exc.status_code == 400)
+                 await execution_safety.mark_execution_intent(client_id, "placement_unknown" if uncertain else "broker_rejected",
+                     {"error": detail, "reason": reason, "expected_order_id": _public_order_uuid(client_id)})
+-                rejected.append({"ticker": ticker, "reason": reason, "detail": detail})
++                if uncertain:
++                    # A sent request may still consume the approved allocation.
++                    # The earlier portfolio snapshot cannot clear that risk.
++                    pending_buys.add(ticker)
++                    buying_power -= amount
++                rejected.append({"ticker": ticker, "reason": reason, "detail": detail, "placement_unknown": uncertain})
+                 continue
+             protection_capability = _broker_protection_capability(order_shape, stop_price)
+-            order = result.get("order") or {}
+-            order_id = order.get("orderId") or order.get("id")
++            expected_order_id = _public_order_uuid(client_id)
++            order_id, ack_reason = _pm_buy_ack(result, expected_order_id, ticker)
+             if not order_id:
+-                await execution_safety.mark_execution_intent(client_id, "placement_unknown", {"response_keys": sorted(order.keys()), "expected_order_id": _public_order_uuid(client_id)})
+-                rejected.append({"ticker": ticker, "reason": "public_submission_missing_order_id"})
++                await execution_safety.mark_execution_intent(client_id, "placement_unknown",
++                    {"reason": ack_reason, "expected_order_id": expected_order_id})
++                pending_buys.add(ticker)
++                buying_power -= amount
++                rejected.append({"ticker": ticker, "reason": ack_reason, "placement_unknown": True,
++                                 "expected_order_id": expected_order_id})
+                 continue
+             attribution = _strategy_attribution(row)
+             ratchet_plan = row.get("ratchet_plan") or {"enabled": False}
+--- /dev/null
++++ b/backend/tests/test_public_buy_ack_identity.py
+@@ -0,0 +1,78 @@
++"""Public PM order acknowledgement: fake HTTP only, no broker credentials."""
++from copy import deepcopy
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import httpx
++import pytest
++from services import public_execution as e, public_api, trading_halts
++from test_rebound_lifecycle_dry import Broker, setup
++from test_public_halt_receipt import mock_dispatch
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("case",["wrong_id","alias_conflict","bool_id","wrong_side","wrong_instrument","failed","bad_envelope","status_conflict","malformed_body","timeout","missing","empty","valid","valid_alias"])
++async def test_actual_mock_buy_ack_never_attributes_foreign_or_failed_receipt(monkeypatch,case):
++    original=Broker.handle
++    def handle(self,request):
++        response=original(self,request)
++        if request.method=="POST" and request.url.path.endswith("/order"):
++            row=response.json()
++            if case=="wrong_id":row["orderId"]="00000000-0000-4000-8000-000000000000"
++            elif case=="alias_conflict":row["id"]="00000000-0000-4000-8000-000000000000"
++            elif case=="bool_id":row["orderId"]=True
++            elif case=="wrong_side":row["orderSide"]="SELL"
++            elif case=="wrong_instrument":row["instrument"]={"symbol":"OTHER","type":"EQUITY"}
++            elif case=="failed":row.update(outcome="SUCCESS",status="REJECTED")
++            elif case=="bad_envelope":row["error"]="failure"
++            elif case=="status_conflict":row.update(status="NEW",orderStatus="FILLED")
++            elif case=="malformed_body":row=[row]
++            elif case=="timeout":raise httpx.ReadTimeout("offline simulated timeout",request=request)
++            elif case=="missing":row={}
++            elif case=="empty":row["orderId"]=""
++            elif case=="valid_alias":row["id"]=row["orderId"].upper()
++            return httpx.Response(200,json=row)
++        return response
++    monkeypatch.setattr(Broker,"handle",handle)
++    broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
++    try:
++        result=await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle")
++        assert len(broker.orders)==1 # request was actually sent to the fake broker
++        expected=next(iter(broker.orders))
++        intent=db.execution_intents.rows[0]
++        if case in {"valid","valid_alias"}:
++            assert len(result["executed"])==1
++            assert db.tf_trades.rows[0]["public_order_id"]==expected
++            assert intent["status"]=="submitted"
++        else:
++            assert not result["executed"] and not db.tf_trades.rows
++            assert result["rejected"][0]["placement_unknown"] is True
++            assert intent["status"]=="placement_unknown"
++            assert intent["details"]["expected_order_id"]==expected
++            # Simulate a subsequent provider snapshot before the order is
++            # visible. The unresolved intent must still prevent a second buy.
++            monkeypatch.setattr(Broker,"portfolio",lambda self: {"positions":[],"buyingPower":{"cashOnlyBuyingPower":"1000"}})
++            again=await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle")
++            assert not again["executed"] and len(broker.orders)==1
++            # A new PM cycle may generate a different client ID; the
++            # actual durable per-symbol scope must still reject its claim.
++            claim=await e.execution_safety.claim_execution_intent(
++                scope="public_equity",client_order_id="later-cycle-different-id",symbol=broker.symbol,side="buy")
++            assert not claim["ok"] and claim["reason"]=="public_placement_requires_reconciliation"
++    finally: await http.aclose()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cash,valid_count",[("12",1),("6",0)])
++async def test_unknown_placement_reserves_budget_and_blocks_only_same_symbol(monkeypatch,cash,valid_count):
++    c,rows,claim,stored=mock_dispatch(monkeypatch)
++    async def portfolio():return {"positions":[],"buyingPower":{"cashOnlyBuyingPower":cash}}
++    c.portfolio=portfolio
++    async def submit(**kw):
++        c.submitted.append(kw)
++        if kw["symbol"]=="ABC":
++            return {"order":{}}  # may have placed; do not spend its budget again
++        return {"order":{"orderId":e._public_order_uuid(kw["client_order_id"])}}
++    c.submit_equity_order=submit
++    monkeypatch.setattr(trading_halts,"fetch_halts",AsyncMock(return_value={"ok":True,"halts":[]}))
++    result=await e.execute_pm_equity([rows[0],deepcopy(rows[0]),rows[1]],cycle_id="unknown-budget")
++    assert [x["symbol"] for x in c.submitted]==["ABC"]+(["DEF"] if valid_count else [])
++    assert len(result["executed"])==valid_count
++    assert result["rejected"][0]["placement_unknown"]
+--- a/backend/tests/test_day2_sequence_and_attribution.py
++++ b/backend/tests/test_day2_sequence_and_attribution.py
+@@ -175,7 +175,7 @@
+             return {"quotes": [{"symbol": "ABC", "bid": 9.99, "ask": 10.01, "quoteTime": stamp.isoformat()}]}
+         async def submit_equity_order(self, **kwargs):
+             self.submitted.append(kwargs)
+-            return {"preflight": {"orderValue": "6"}, "order": {"orderId": "test-order"}}
++            return {"preflight": {"orderValue": "6"}, "order": {"orderId": execution._public_order_uuid(kwargs["client_order_id"])}}
+     client, stored = Client(), []
+     async def insert(doc): stored.append(doc)
+     monkeypatch.setattr(execution.public_api, "PublicAPIClient", lambda **kw: client)
+--- a/backend/tests/test_public_halt_receipt.py
++++ b/backend/tests/test_public_halt_receipt.py
+@@ -83,7 +83,7 @@
+             return {"quotes":[{"symbol":s,"bid":9.99,"ask":10.01,"quoteTime":datetime.now(timezone.utc).isoformat()} for s in symbols]}
+         async def submit_equity_order(self,**kw):
+             self.submitted.append(kw)
+-            return {"preflight":{"outcome":"SUCCESS"},"order":{"orderId":"mock-"+kw["symbol"]}}
++            return {"preflight":{"outcome":"SUCCESS"},"order":{"orderId":ex._public_order_uuid(kw["client_order_id"])}}
+     c=Client(); stored=AsyncMock()
+     monkeypatch.setattr(ex.public_api,"PublicAPIClient",lambda **kw:c)
+     monkeypatch.setattr(ex.public_api,"config",lambda:SimpleNamespace(account_id="mock"))
+--- a/backend/tests/test_public_execution_helpers.py
++++ b/backend/tests/test_public_execution_helpers.py
+@@ -790,7 +790,7 @@
+ 
+         async def submit_equity_order(self, **kwargs):
+             self.submitted.append(kwargs)
+-            return {"preflight": {"outcome": "SUCCESS"}, "order": {"orderId": "order-1"}}
++            return {"preflight": {"outcome": "SUCCESS"}, "order": {"orderId": public_execution._public_order_uuid(kwargs["client_order_id"])}}
+ 
+     class FakeCollection:
+         def __init__(self):
+@@ -907,7 +907,7 @@
+ 
+         async def submit_equity_order(self, **kwargs):
+             self.submitted.append(kwargs)
+-            return {"preflight": {"outcome": "SUCCESS"}, "order": {"orderId": "order-1"}}
++            return {"preflight": {"outcome": "SUCCESS"}, "order": {"orderId": public_execution._public_order_uuid(kwargs["client_order_id"])}}
+ 
+     class FakeCollection:
+         def __init__(self):
+--- a/backend/tests/test_rebound_entry_policy.py
++++ b/backend/tests/test_rebound_entry_policy.py
+@@ -192,7 +192,7 @@
+     policy_allowed = enabled and (sid != "lottery_day2_continuation" or day2_scope)
+     assert recommendation["action"] == ("STARTER" if policy_allowed else baseline["action"])
+     await pilot.prepare([row], plan["recommendations"], cycle_id="cycle", now=now)
+-    submitted = AsyncMock(return_value={"order": {"orderId": "order-1"}, "preflight": {"orderValue": 6}})
++    submitted = AsyncMock(side_effect=lambda **kw: {"order": {"orderId": public_execution._public_order_uuid(kw["client_order_id"])}, "preflight": {"orderValue": 6}})
+     class Client:
+         async def __aenter__(self):
+             return self
