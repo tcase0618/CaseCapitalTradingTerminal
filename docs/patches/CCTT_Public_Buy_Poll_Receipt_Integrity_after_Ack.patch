@@ -1,0 +1,253 @@
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -2300,6 +2300,78 @@
+         raise RuntimeError("Emergency reconciliation receipt changed")
+ 
+ 
++_ENTRY_TERMINAL = {"CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}
++_ENTRY_WORKING = {"NEW", "ACCEPTED", "PENDING", "OPEN", "SUBMITTED", "WORKING", "QUEUED"}
++
++
++def _entry_order_receipt(trade, order):
++    """Bind cumulative entry evidence before creating inventory or protection."""
++    if not isinstance(order, dict):
++        raise ValueError("public_entry_receipt_invalid")
++    expected = trade.get("public_order_id")
++    ticker = _symbol(trade)
++    def aliases(keys, expected_value=None, *, required=False):
++        values = [order[k] for k in keys if k in order]
++        if (required and not values) or any(not isinstance(v, str) or not v.strip() for v in values):
++            raise ValueError("public_entry_identity_unverified")
++        normalized = [v.strip().upper() for v in values]
++        if len(set(normalized)) > 1 or (expected_value is not None and any(v != expected_value for v in normalized)):
++            raise ValueError("public_entry_identity_mismatch")
++        return normalized[0] if normalized else None
++    if not isinstance(expected, str) or not expected or not ticker:
++        raise ValueError("public_entry_identity_unverified")
++    aliases(("orderId", "id"), expected.upper(), required=True)
++    aliases(("side", "orderSide"), "BUY", required=True)
++    aliases(("ticker", "symbol"), ticker)
++    instrument = order.get("instrument")
++    if (not isinstance(instrument, dict) or not isinstance(instrument.get("symbol"), str)
++            or instrument["symbol"].strip().upper() != ticker
++            or not isinstance(instrument.get("type"), str)
++            or instrument["type"].strip().upper() != "EQUITY"):
++        raise ValueError("public_entry_instrument_mismatch")
++    if public_api._preflight_reported_failure({k: order[k] for k in
++            ("outcome", "result", "ok", "success", "valid", "error", "errors") if k in order}):
++        raise ValueError("public_entry_receipt_failed")
++    status = aliases(("status", "orderStatus"), required=True)
++    if status not in _ENTRY_TERMINAL | _ENTRY_WORKING | {"FILLED", "PARTIALLY_FILLED"}:
++        raise ValueError("public_entry_status_unknown")
++    def number(row, keys, *, default=None):
++        values = [row[k] for k in keys if row.get(k) is not None]
++        if not values:
++            return default
++        if any(isinstance(v, bool) or not isinstance(v, (int, float, str, Decimal)) for v in values):
++            raise ValueError("public_entry_numeric_invalid")
++        try:
++            numbers = [float(v) for v in values]
++        except (ValueError, TypeError, OverflowError) as exc:
++            raise ValueError("public_entry_numeric_invalid") from exc
++        if any(not math.isfinite(v) or v < 0 for v in numbers) or any(v != numbers[0] for v in numbers):
++            raise ValueError("public_entry_numeric_conflict")
++        return numbers[0]
++    quantity = number(order, ("filledQuantity", "filled_quantity"), default=0.0)
++    average = number(order, ("averagePrice", "average_price"))
++    if (status in {"FILLED", "PARTIALLY_FILLED"} and quantity <= 0
++            or status in _ENTRY_WORKING and quantity > 0
++            or quantity > 0 and (average is None or average <= 0 or not math.isfinite(quantity * average))):
++        raise ValueError("public_entry_fill_unverified")
++    previous = number(trade, ("qty_total",), default=0.0)
++    if quantity + 1e-8 < previous:
++        raise ValueError("public_entry_cumulative_quantity_regressed")
++    shape = trade.get("entry_order_shape") or {}
++    if not isinstance(shape, dict):
++        raise ValueError("public_entry_order_shape_invalid")
++    local_qty = number(shape, ("quantity",))
++    broker_qty = number(order, ("quantity",))
++    if local_qty is not None and broker_qty is not None and abs(local_qty - broker_qty) > 1e-8:
++        raise ValueError("public_entry_requested_quantity_mismatch")
++    for bound in (local_qty, broker_qty):
++        if bound is not None and (bound <= 0 or quantity > bound + 1e-8):
++            raise ValueError("public_entry_exceeds_requested_quantity")
++    if status == "FILLED" and local_qty is not None and abs(quantity - local_qty) > 1e-8:
++        raise ValueError("public_entry_full_quantity_mismatch")
++    return status, quantity, average
++
++
+ async def reconcile() -> dict[str, Any]:
+     if not enabled():
+         return {"skipped": True, "reason": "public_live_equity_disabled"}
+@@ -2310,6 +2382,8 @@
+         # These observations predate order polling. Never import or resize
+         # these names using that earlier book, even after a full close.
+         receipt_symbols = set()
++        unverified_pending_entries = set()
++        fresh_entry_receipts = set()
+         broker_orders, broker_order_reconciliation = await _broker_orders_with_search(client, portfolio_snapshot)
+         # Keep polling filled entries as well as pending entries.  DAY
+         # protective stops can expire outside core hours and must be re-armed
+@@ -2373,14 +2447,21 @@
+                     str(trade.get("public_order_id")),
+                     broker_orders,
+                 )
++                status, filled_qty, filled_average = _entry_order_receipt(trade, order)
+             except Exception:
+                 poll_errors += 1
+-                continue
+-            status = str(order.get("status") or "").upper()
+-            if status in {"FILLED", "PARTIALLY_FILLED"}:
+-                filled_qty = _num(order.get("filledQuantity") or order.get("filled_quantity"))
++                if str(trade.get("fill_status") or "").upper() in {"PENDING", "PARTIALLY_FILLED"}:
++                    unverified_pending_entries.add(trade.get("client_order_id"))
++                continue
++            if status in {"FILLED", "PARTIALLY_FILLED"} or (status in _ENTRY_TERMINAL and filled_qty > 0):
+                 fill_time = trade.get("filled_at") or order.get("updatedAt") or order.get("updated_at") or datetime.now(timezone.utc).isoformat()
+-                update = {"fill_status": status, "qty_total": filled_qty, "qty_remaining": filled_qty, "filled_avg_price": _num(order.get("averagePrice") or order.get("average_price")), "filled_at": fill_time, "last_order_status": status}
++                update = {"fill_status": "FILLED" if status == "FILLED" else "PARTIALLY_FILLED", "qty_total": filled_qty, "qty_remaining": filled_qty, "filled_avg_price": filled_average, "filled_at": fill_time, "last_order_status": status}
++                # The portfolio snapshot was taken before this execution
++                # receipt; a newly observed fill cannot be erased or enlarged
++                # by that older same-symbol position snapshot.
++                if (str(trade.get("fill_status") or "").upper() == "PENDING"
++                        or filled_qty > _num(trade.get("qty_total")) + 1e-8):
++                    fresh_entry_receipts.add(trade.get("client_order_id"))
+                 stop = _num(trade.get("pm_active_stop") or trade.get("current_stop"))
+                 protective_id = trade.get("protective_order_id")
+                 protective_qty = _num(trade.get("protective_order_qty"))
+@@ -2479,9 +2560,13 @@
+                     except Exception:
+                         logger.exception("Lottery fill ledger failed for Public order %s", trade.get("public_order_id"))
+                 order_updates += 1
+-            elif status in {"CANCELLED", "REJECTED", "EXPIRED", "FAILED"}:
++            elif status in _ENTRY_TERMINAL:
+                 await db.tf_trades.update_one({"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE}, {"$set": {"status": "CLOSED", "fill_status": status, "qty_remaining": 0.0, "closed_at": datetime.now(timezone.utc).isoformat(), "close_reason": f"public_order_{status.lower()}", "last_order_status": status}})
+                 order_updates += 1
++            elif str(trade.get("fill_status") or "").upper() == "PENDING":
++                unverified_pending_entries.add(trade.get("client_order_id"))
++                if _qty(live_positions.get(ticker) or {}) > 0:
++                    poll_errors += 1
+ 
+         # An emergency exit is a distinct Public order. Poll and record it
+         # before the generic portfolio-absence pass so a broker fill is never
+@@ -2777,7 +2862,9 @@
+         updated = closed = 0
+         for trade in rows:
+             ticker = _symbol(trade)
+-            if (ticker in receipt_symbols or trade.get("public_phase_order_id")
++            if (trade.get("client_order_id") in unverified_pending_entries
++                    or trade.get("client_order_id") in fresh_entry_receipts
++                    or ticker in receipt_symbols or trade.get("public_phase_order_id")
+                     or (trade.get("emergency_exit_recovery_key") and trade.get("emergency_exit_order_id"))):
+                 continue
+             position = positions.get(ticker)
+--- a/backend/tests/test_public_execution_helpers.py
++++ b/backend/tests/test_public_execution_helpers.py
+@@ -1070,7 +1070,7 @@
+         async def get_order(self, _order_id):
+             if _order_id != "entry-1":
+                 return {"status": "NEW", "filledQuantity": 0, "side": "SELL", "orderId": _order_id}
+-            return {"status": "PARTIALLY_FILLED", "filledQuantity": 2, "averagePrice": 10.0}
++            return {"orderId": "entry-1", "instrument": {"symbol": "AAPL", "type": "EQUITY"}, "side": "BUY", "status": "PARTIALLY_FILLED", "filledQuantity": 2, "averagePrice": 10.0}
+ 
+         async def cancel_order(self, order_id):
+             self.cancelled.append(order_id)
+--- /dev/null
++++ b/backend/tests/test_public_buy_poll_receipts.py
+@@ -0,0 +1,96 @@
++"""Pending entry polling over actual fake Public HTTP; no live access."""
++from copy import deepcopy
++from datetime import datetime, timezone
++from unittest.mock import AsyncMock
++import httpx
++import pytest
++from services import public_execution as e, lottery
++from test_rebound_lifecycle_dry import Broker, setup
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("case",[
++    "wrong_id","id_alias","wrong_side","side_alias","wrong_symbol","symbol_alias",
++    "wrong_type","missing_id","missing_side","missing_instrument","status_alias",
++    "bool_quantity","nan_quantity","qty_alias","overfill","regressive",
++    "missing_price","bool_price","negative_price","price_alias","false_error",
++    "cancelled_foreign","cancelled_partial","valid","valid_fractional","valid_lagged_book","working_with_position"])
++async def test_entry_poll_requires_bound_cumulative_evidence(monkeypatch,case):
++    original=Broker.handle
++    bad_id=None
++    def handle(self,request):
++        response=original(self,request)
++        if "/order/v2/" not in request.url.path or request.url.path.rsplit("/",1)[-1]!=bad_id:
++            return response
++        row=response.json()
++        if case=="wrong_id": row["orderId"]="other-id"
++        elif case=="id_alias": row["id"]="other-id"
++        elif case=="wrong_side": row.update(side="SELL",orderSide="SELL")
++        elif case=="side_alias": row["orderSide"]="SELL"
++        elif case=="wrong_symbol": row["instrument"]["symbol"]="OTHER"
++        elif case=="symbol_alias": row["symbol"]="OTHER"
++        elif case=="wrong_type": row["instrument"]["type"]="OPTION"
++        elif case=="missing_id": row.pop("orderId")
++        elif case=="missing_side": row.pop("side");row.pop("orderSide")
++        elif case=="missing_instrument": row.pop("instrument")
++        elif case=="status_alias": row["orderStatus"]="CANCELED"
++        elif case=="bool_quantity": row["filledQuantity"]=True
++        elif case=="nan_quantity": row["filledQuantity"]="NaN"
++        elif case=="qty_alias": row["filled_quantity"]=1
++        elif case=="overfill": row["filledQuantity"]=4
++        elif case=="regressive": row.update(status="PARTIALLY_FILLED",filledQuantity=.5)
++        elif case=="missing_price": row.pop("averagePrice")
++        elif case=="bool_price": row["averagePrice"]=True
++        elif case=="negative_price": row["averagePrice"]=-2
++        elif case=="price_alias": row["average_price"]=3
++        elif case=="false_error": row["error"]="failure"
++        elif case=="cancelled_foreign": row.update(orderId="foreign",status="CANCELED",filledQuantity=0)
++        elif case=="cancelled_partial": row.update(status="CANCELED",filledQuantity=1)
++        elif case=="working_with_position": row.update(status="NEW",filledQuantity=None,averagePrice=None)
++        elif case=="valid_fractional": row.pop("quantity",None);row["amount"]="6";row["filledQuantity"]=1.5
++        return httpx.Response(200,json=row)
++    monkeypatch.setattr(Broker,"handle",handle)
++    broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
++    try:
++        result=await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle")
++        assert len(result["executed"])==1
++        trade=db.tf_trades.rows[0]
++        bad_id=trade["public_order_id"]
++        broker.orders[bad_id].update(status="FILLED",filledQuantity=2,averagePrice=2,quantity=2,amount=None)
++        trade["entry_order_shape"]={"quantity":2,"session":"CORE"}
++        if case=="valid_fractional":
++            trade["entry_order_shape"]={"amount":6,"session":"CORE"}
++            broker.positions[broker.symbol]={"qty":1.5,"entry":2,"cost":3}
++        if case=="cancelled_partial":broker.positions[broker.symbol]={"qty":1,"entry":2,"cost":2}
++        # Actual portfolio snapshot must not promote a pending unknown order
++        # to a verified execution on its own.
++        if case not in {"valid_fractional","cancelled_partial","regressive","valid_lagged_book"}:
++            broker.positions[broker.symbol]={"qty":2,"entry":2,"cost":4}
++        if case=="regressive":
++            trade.update(fill_status="PARTIALLY_FILLED",qty_total=1,qty_remaining=1,filled_avg_price=2)
++            broker.positions[broker.symbol]={"qty":1,"entry":2,"cost":2}
++        # A separately verified holding still gets its ordinary protection.
++        other="independent-order"
++        broker.orders[other]={"orderId":other,"instrument":{"symbol":"OTHER","type":"EQUITY"},
++            "side":"BUY","status":"FILLED","quantity":1,"filledQuantity":1,"averagePrice":3}
++        broker.positions["OTHER"]={"qty":1,"entry":3,"cost":3,"mark":3}
++        await db.tf_trades.insert_one({**deepcopy(trade),"client_order_id":"independent-client",
++            "public_order_id":other,"ticker":"OTHER","entry_order_shape":{"quantity":1},
++            "qty_remaining":0,"qty_total":0,"fill_status":"PENDING","current_stop":2.5,"pm_active_stop":2.5})
++        broker.allow_stops=True
++        ledger=AsyncMock()
++        monkeypatch.setattr(lottery,"record_filled_lottery_entry",ledger)
++        result=await e.reconcile()
++        fresh=[w["body"] for w in broker.wire if w["method"]=="POST" and w["path"].endswith("/order") and w["body"].get("orderSide")=="SELL"]
++        assert any(o["instrument"]["symbol"]=="OTHER" for o in fresh)
++        if case in {"valid","valid_fractional","cancelled_partial","valid_lagged_book"}:
++            assert trade["status"]=="OPEN" and trade["qty_remaining"]=={"valid":2,"valid_fractional":1.5,"cancelled_partial":1,"valid_lagged_book":2}[case]
++            assert trade["filled_avg_price"]==2
++            assert trade["last_order_status"]==("CANCELED" if case=="cancelled_partial" else "FILLED")
++        else:
++            assert not result["ok"]
++            assert trade["status"]=="OPEN"
++            assert trade["fill_status"]==("PARTIALLY_FILLED" if case=="regressive" else "PENDING")
++            assert trade["qty_remaining"]==(1 if case=="regressive" else 0)
++            assert all(o["instrument"]["symbol"]!=broker.symbol for o in fresh)
++            assert all(k.kwargs["ticker"]!=broker.symbol for k in ledger.await_args_list)
++    finally: await http.aclose()
