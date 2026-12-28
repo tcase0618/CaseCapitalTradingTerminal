@@ -1,0 +1,510 @@
+--- a/backend/services/scheduler.py
++++ b/backend/services/scheduler.py
+@@ -17,6 +17,7 @@
+ 
+ from . import learning_engine, lottery, options_engine, pnl_tracker, scanner, telegram_service
+ from .db import get_db, log_activity, stamped
++from .scan_cadence import STOCK_SCAN_CADENCE_ET
+ 
+ 
+ def _now_iso():
+@@ -60,21 +61,7 @@
+         or part.startswith("public_protection_coverage:") else part
+         for part in str(value or "").split("|") if part
+     }))
+-STOCK_SCAN_CADENCE_ET = [
+-    ("midnight_scan", 0, 0),
+-    ("morning_scan", 8, 0),
+-    # Full coordinated pass after the first market-hour options window. This
+-    # is a terminal scan, not a standalone options refresh, so every family
+-    # reaches its PM and the single consolidated Telegram report together.
+-    ("ten_am_scan", 10, 0),
+-    # Re-evaluate overnight/premarket candidates whose Public execution quote
+-    # was stale or non-executable. This is another full terminal cycle: old
+-    # PM decisions are never blindly replayed into a new market.
+-    ("stale_retry_scan_1030", 10, 30),
+-    ("midday_scan", 12, 0),
+-    ("afternoon_scan", 15, 0),
+-    ("evening_scan", 18, 30),
+-]
++
+ 
+ 
+ def _noncritical_start_delay_seconds() -> float:
+--- /dev/null
++++ b/backend/services/scan_cadence.py
+@@ -0,0 +1,16 @@
++"""Source-configured stock scan cadence; no scheduler or database side effects."""
++STOCK_SCAN_CADENCE_ET = [
++    ("midnight_scan", 0, 0),
++    ("morning_scan", 8, 0),
++    # Full coordinated pass after the first market-hour options window. This
++    # is a terminal scan, not a standalone options refresh, so every family
++    # reaches its PM and the single consolidated Telegram report together.
++    ("ten_am_scan", 10, 0),
++    # Re-evaluate overnight/premarket candidates whose Public execution quote
++    # was stale or non-executable. This is another full terminal cycle: old
++    # PM decisions are never blindly replayed into a new market.
++    ("stale_retry_scan_1030", 10, 30),
++    ("midday_scan", 12, 0),
++    ("afternoon_scan", 15, 0),
++    ("evening_scan", 18, 30),
++]
+--- a/backend/services/early_finding.py
++++ b/backend/services/early_finding.py
+@@ -5,6 +5,7 @@
+ from zoneinfo import ZoneInfo
+ 
+ from .market_dates import is_trading_day
++from .scan_cadence import STOCK_SCAN_CADENCE_ET
+ 
+ ET = ZoneInfo("America/New_York")
+ WINDOW = 24
+@@ -90,7 +91,21 @@
+             event.update(index=index, period="Earlier" if day < today else (
+                 "Current session" if session else "Off session" if session is False else "Unknown"))
+             history.setdefault(ticker, []).append(event)
++    # This is source configuration, not a live scheduler receipt. Do not infer a
++    # missed cycle, execution readiness or future market-open status from it.
++    remaining = []
++    if session is True:
++        for _, hour, minute in STOCK_SCAN_CADENCE_ET:
++            slot = datetime(today.year, today.month, today.day, hour, minute, tzinfo=ET)
++            if slot > now:
++                remaining.append(slot.astimezone(timezone.utc))
++    cadence = {
++        "scope": "SOURCE_CONFIGURATION_ONLY",
++        "slots_et": [f"{hour:02d}:{minute:02d}" for _,hour,minute in STOCK_SCAN_CADENCE_ET],
++        "next_today_at": min(remaining).isoformat() if remaining else None,
++    }
+     return {
++        "configured_cadence": cadence,
+         "as_of": now.isoformat(), "day": today.isoformat(), "session": session,
+         "latest": latest.isoformat() if latest else None,
+         "snapshots": len(snapshots), "invalid": invalid, "duplicates": duplicates,
+--- a/backend/tests/test_early_finding.py
++++ b/backend/tests/test_early_finding.py
+@@ -91,3 +91,41 @@
+     result = await route.endpoint()
+     assert result["latest_count"] == result["duplicates"] == 1
+     assert result["rows"][0]["ticker"] == "DEMO"
++
++
++def test_scan_schedule_is_reference_not_an_outage_verdict():
++    from services.scheduler import STOCK_SCAN_CADENCE_ET
++    now = datetime(2026, 12, 28, 19, 48, tzinfo=timezone.utc)
++    result = project([dict(finished_at="2026-12-28T17:01:00+00:00", results=[HIT])], now)
++    cadence = result["configured_cadence"]
++    assert cadence["slots_et"] == [f"{h:02d}:{m:02d}" for _,h,m in STOCK_SCAN_CADENCE_ET]
++    assert cadence["next_today_at"] == "2026-12-28T20:00:00+00:00"
++    assert cadence["scope"] == "SOURCE_CONFIGURATION_ONLY"
++    assert "missed" not in cadence
++    assert result["latest"] == "2026-12-28T17:01:00+00:00"
++
++@pytest.mark.parametrize("now", [
++    datetime(2026,12,25,15,tzinfo=timezone.utc), # holiday
++    datetime(2026,12,26,15,tzinfo=timezone.utc), # weekend
++    datetime(2026,12,28,23,31,tzinfo=timezone.utc), # after last slot
++])
++def test_no_more_today_slot_does_not_invent_next_run(now):
++    assert project([], now)["configured_cadence"]["next_today_at"] is None
++
++@pytest.mark.asyncio
++async def test_storage_unavailable_then_later_recovers_without_schema_init(monkeypatch):
++    import server
++    from services import postgres_store
++    ready = MagicMock(side_effect=[False,True])
++    monkeypatch.setattr(postgres_store,"schema_ready",ready)
++    init=AsyncMock()
++    monkeypatch.setattr(postgres_store,"init_schema",init)
++    cursor=MagicMock(spec=["sort","limit","to_list"])
++    cursor.sort.return_value=cursor.limit.return_value=cursor
++    cursor.to_list=AsyncMock(return_value=[scan(HIT)])
++    db=SimpleNamespace(scan_results=SimpleNamespace(find=lambda *args:cursor))
++    monkeypatch.setattr(server,"get_db",lambda:db)
++    with pytest.raises(server.HTTPException):
++        await server.scan_early_finding()
++    assert (await server.scan_early_finding())["latest_count"]==1
++    init.assert_not_awaited()
+--- a/frontend/src/hooks/useDisplayResource.js
++++ b/frontend/src/hooks/useDisplayResource.js
+@@ -11,6 +11,7 @@
+ const MAX_DISPLAY_READS = 4;
+ const MAX_BACKGROUND_READS = 2;
+ const BACKGROUND_AGING_MS = 12000;
++const DISPLAY_TRANSPORT_TIMEOUT_MS = 12000;
+ let activeRequests = 0;
+ let activeBackground = 0;
+ const queue = [];
+@@ -134,11 +135,19 @@
+     if (!force && Date.now() < retryAfter) return Promise.resolve();
+     controller = new AbortController();
+     const requestController = controller;
++    let timedOut = false;
++    let transportDeadline;
+     publish({ refreshing: true });
+     scheduled = scheduleRead(() => {
+       syncSession();
+       if (disposed || requestController.signal.aborted) throw new Error("Display subscription disposed");
+-      return axios.get(url, { timeout: 12000, signal: requestController.signal });
++      // Match the transport budget even when an adapter fails to honor its
++      // timeout. Start only on dispatch, not while waiting for a queue slot.
++      transportDeadline = setTimeout(() => {
++        timedOut = true;
++        requestController.abort();
++      }, DISPLAY_TRANSPORT_TIMEOUT_MS);
++      return axios.get(url, { timeout: DISPLAY_TRANSPORT_TIMEOUT_MS, signal: requestController.signal });
+     }, requestController.signal, priority);
+     pending = scheduled.promise.then(response => {
+         syncSession();
+@@ -159,16 +168,18 @@
+       })
+       .catch(error => {
+         syncSession();
+-        if (disposed || requestController.signal.aborted) return;
++        if (disposed || (requestController.signal.aborted && !timedOut)) return;
++        if (timedOut) error = new Error("Display request timed out");
+         failures += 1;
+         retryAfter = Date.now() + Math.min(120000, 15000 * (2 ** failures));
+         if (!disposed) publish({ error });
+       })
+       .finally(() => {
++        clearTimeout(transportDeadline);
+         pending = null; scheduled = null; controller = null;
+         publish({ refreshing: false });
+         if (!listeners.size) { idleAt = Date.now(); pruneIdleResources(); }
+-        else if (requestController.signal.aborted) check();
++        else if (requestController.signal.aborted && !timedOut) check();
+       });
+     return pending;
+   };
+--- a/frontend/src/hooks/useDisplayResource.test.js
++++ b/frontend/src/hooks/useDisplayResource.test.js
+@@ -440,3 +440,45 @@
+   expect(axios.get).toHaveBeenCalledTimes(5);[...bg,fg].forEach(r=>expect(r.getSnapshot().data.updated).toBe(true));
+   offs.forEach(off=>off());[...bg,fg].forEach(r=>r.dispose());
+ });
++
++test("hard started-read deadline clears stuck pending even if transport ignores timeout, retains evidence and retries", async () => {
++  const resource=make();
++  axios.get.mockResolvedValueOnce({data:{count:1}});
++  await resource.refresh();
++  const old=resource.getSnapshot().updatedAt;
++  let late;
++  axios.get.mockImplementationOnce(()=>new Promise(resolve=>{late=resolve;}));
++  const pending=resource.refresh(true);
++  await flush();
++  jest.advanceTimersByTime(12000); await flush();
++  expect(resource.getSnapshot().refreshing).toBe(false);
++  expect(resource.getSnapshot().error.message).toContain("timed out");
++  expect(resource.getSnapshot().data).toEqual({count:1});
++  expect(resource.getSnapshot().updatedAt).toBe(old);
++  await pending;
++  axios.get.mockResolvedValueOnce({data:{count:2}});
++  await resource.refresh(true);
++  late({data:{count:999}});await flush();
++  expect(resource.getSnapshot().data).toEqual({count:2});
++  resource.dispose();
++});
++
++test("queued time is not charged to transport deadline; waiting read gets full budget", async () => {
++  const done=[];
++  axios.get.mockImplementation(()=>new Promise(resolve=>done.push(resolve)));
++  const blockers=Array.from({length:4},make);
++  const promises=blockers.map(r=>r.refresh());
++  await flush();
++  const queued=make();const pending=queued.refresh();
++  jest.advanceTimersByTime(11000);await flush();
++  expect(axios.get).toHaveBeenCalledTimes(4);
++  done[0]({data:{}});await flush();
++  expect(axios.get).toHaveBeenCalledTimes(5);
++  jest.advanceTimersByTime(2000);await flush();
++  expect(queued.getSnapshot().refreshing).toBe(true);
++  expect(blockers[1].getSnapshot().error.message).toContain("timed out");
++  done[4]({data:{current:true}});await pending;
++  expect(queued.getSnapshot().data.current).toBe(true);
++  await Promise.all(promises);
++  [...blockers,queued].forEach(r=>r.dispose());
++});
+--- a/frontend/src/components/EarlyFindingPage.jsx
++++ b/frontend/src/components/EarlyFindingPage.jsx
+@@ -1,4 +1,4 @@
+-import { useState } from "react";
++import { useEffect, useState } from "react";
+ import { API } from "../config";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import { Card, CrtShell, Stat, tokens } from "./CrtShell";
+@@ -77,7 +77,23 @@
+ }
+ 
+ export default function EarlyFindingPage() {
+-  const { data, loading, error, refresh, refreshing } = useDisplayResource(API + "/scan/early_finding", 60000);
++  const { data, loading, error, refresh, refreshing, updatedAt } = useDisplayResource(API + "/scan/early_finding", 60000, 1);
++  // This is only a presentation clock, never a network refresh. Advance old
++  // scan/quote ages even while a receipt is retained, hidden or still loading.
++  const [, tick] = useState(0);
++  useEffect(() => {
++    const update = () => tick(value => value + 1);
++    const timer = setInterval(update, 15000);
++    document.addEventListener("visibilitychange", update);
++    window.addEventListener("focus", update);
++    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", update); window.removeEventListener("focus", update); };
++  }, []);
++  const sourceClock = Date.parse(data?.as_of);
++  const elapsed = Number.isFinite(updatedAt) ? Date.now() - updatedAt : null;
++  const clockKnown = Number.isFinite(sourceClock) && elapsed !== null && elapsed >= 0;
++  const ageClock = clockKnown ? new Date(sourceClock + elapsed).toISOString() : data?.as_of;
++  const receiptMinutes = elapsed !== null && elapsed >= 0 ? Math.floor(elapsed / 60000) : null;
++  const cadence = data?.configured_cadence?.scope === "SOURCE_CONFIGURATION_ONLY" ? data.configured_cadence : null;
+   const [watch, setWatch] = useState(readWatch);
+   const [volatile, setVolatile] = useState(false);
+   const [query, setQuery] = useState("");
+@@ -91,10 +107,11 @@
+     setWatch(next);
+     try { localStorage.setItem(key, JSON.stringify(next)); } catch { setVolatile(true); }
+   }
+-  const valid = !error && Array.isArray(data?.rows) && data.rows.every(r =>
++  const valid = Array.isArray(data?.rows) && data.rows.every(r =>
+     typeof r?.ticker === "string" && Array.isArray(r.events) && r.events.length && r.events.every(e => Array.isArray(e?.signals)));
+   const rows = valid ? data.rows : [];
+   const available = valid && data.latest;
++  const currentRead = available && !error;
+   const lanes = [...new Set(rows.flatMap(row => row.events[0].signals))].sort();
+   const visible = rows.filter(({ ticker, events: [hit] }) =>
+     (!saved || watch.includes(ticker)) && ticker.includes(query.trim().toUpperCase()) &&
+@@ -106,22 +123,24 @@
+   return <CrtShell title="EARLY FINDING">
+     <div style={{ display: "grid", gap: 16, fontSize: 12, lineHeight: 1.65, color: labelLight, overflowWrap: "anywhere", minWidth: 0 }}>
+       <div style={grid}>
+-        <Stat label="LATEST HITS" value={available ? data.latest_count : "—"} color={accent} accentBar />
+-        <Stat label="UNIQUE" value={available ? rows.length : "—"} sub="SCAN WINDOW"/>
+-        <Stat label="PASS" value={available ? rows.filter(r => r.events[0].screen === "Pass").length : "—"} color={accent2} sub="LAST OBSERVATION"/>
++        <Stat label="LATEST HITS" value={currentRead && !(data.invalid && data.latest_count === 0) ? data.latest_count : "—"} color={accent} accentBar />
++        <Stat label="UNIQUE" value={currentRead ? rows.length : "—"} sub="SCAN WINDOW"/>
++        <Stat label="PASS" value={currentRead ? rows.filter(r => r.events[0].screen === "Pass").length : "—"} color={accent2} sub="LAST OBSERVATION"/>
+         <Stat label="WATCHLIST" value={watch.length} sub={volatile ? "IN MEMORY" : "THIS BROWSER"}/>
+       </div>
+-      <Card title="SCAN EVIDENCE" action={<button style={control} disabled={refreshing} onClick={() => refresh()}>Refresh</button>}>
++      <Card title="SCAN EVIDENCE" action={<button style={control} disabled={refreshing} aria-busy={!!refreshing} onClick={() => refresh()}>{refreshing ? "Reading…" : "Refresh"}</button>}>
+         <div role="status" style={{ color: accent }}>
+           {loading ? "Loading saved scans…" : !valid ? "Scan unavailable · status unknown" : !available ? "No usable snapshot · coverage unknown" :
+-            <>Saved scanner · {clock(data.latest)} · {age(data.latest, data.as_of, 60)} · {data.snapshots} snapshots
+-              {data.latest_count === 0 && !data.invalid && " · No hits in latest saved scan"}</>}
++            <>{error ? "Latest read failed · retained research · " : ""}Saved scanner · {clock(data.latest)} · {age(data.latest, ageClock, 60)} · {data.snapshots} snapshots
++              {!error && data.latest_count === 0 && !data.invalid && " · No hits in latest saved scan"}</>}
++          {refreshing && " · Read pending"}
+           {!!data?.invalid && <> · Partial coverage · {data.invalid} invalid records skipped</>}
+           {!!data?.duplicates && <> · {data.duplicates} duplicate rows collapsed</>}
+         </div>
+         <div>Research only · Up to 24 saved scans. Pass requires two distinct signal tags. The scanner already filters for this, so failures may be rare. Scores can include model adjustments or defaults. They do not measure probability or PM approval.</div>
+-        <div>Each tag is a research lane. Expand a ticker for questions and evidence. Filters use its last observation. Current session includes extended hours on today's NYSE trading date. Repeats can reflect unchanged signals. Signal dates and live volume may be unavailable.</div>
+-        <div>Age at {clock(data?.as_of)} · Stale after 60m for scans and 15m for quotes. Atlas experiments are research only and excluded from this screen. No order routing.</div>
++        <div>Each tag is a research lane. Expand a ticker for questions and evidence. Filters use its last observation and the saved receipt's session date. Current session includes extended hours on that NYSE trading date. Repeats can reflect unchanged signals. Signal dates and live volume may be unavailable.</div>
++        <div>Saved receipt at {clock(data?.as_of)} · {receiptMinutes == null ? "Receipt age unknown" : `Receipt age · ${receiptMinutes}m`} · {clockKnown ? "Estimated age now" : "Age at saved receipt only"}. Stale after 60m for scans and 15m for quotes. Atlas experiments are research only and excluded from this screen. No order routing.</div>
++        {cadence && <div>Configured next scan (at receipt): {cadence.next_today_at ? clock(cadence.next_today_at) : "No further configured slot today"} · source schedule is not proof of a completed or missed scan.</div>}
+       </Card>
+       <Card title={saved ? "WATCHLIST" : "DISCOVERY"} action={<button style={control} onClick={() => setSaved(!saved)}>{saved ? "Show all" : "Watchlist"}</button>}>
+         <div style={{ ...grid, marginBottom: 12 }}>
+@@ -133,7 +152,7 @@
+         </div>
+         {available && !visible.length && (rows.length ? "No matches for these filters." : data.invalid ? "No usable rows." : "No hits in the saved window.")}
+         {saved && missing.map(t => <div key={t}>{t} · No observation available <button style={control} onClick={() => toggle(t)}>Remove</button></div>)}
+-        {visible.map(row => <Finding key={row.ticker} row={row} now={data.as_of} partial={data.invalid} watched={watch.includes(row.ticker)} toggle={() => toggle(row.ticker)}/>)}
++        {visible.map(row => <Finding key={row.ticker} row={row} now={ageClock} partial={data.invalid} watched={watch.includes(row.ticker)} toggle={() => toggle(row.ticker)}/>)}
+       </Card>
+     </div>
+   </CrtShell>;
+--- a/frontend/src/components/EarlyFindingPage.test.js
++++ b/frontend/src/components/EarlyFindingPage.test.js
+@@ -1,3 +1,5 @@
++import { act } from "react";
++import { createRoot } from "react-dom/client";
+ import { pages } from "../lib/pageRegistry";
+ import Page, { age } from "./EarlyFindingPage";
+ import { renderToStaticMarkup } from "react-dom/server.node";
+@@ -31,3 +33,55 @@
+   useDisplayResource.mockReturnValue({ data });
+   expect(renderToStaticMarkup(<Page />)).toContain(message);
+ });
++
++test("receipt age advances independently from a stuck refresh and quote age stays honest", () => {
++  jest.useFakeTimers();
++  try {
++    jest.setSystemTime(new Date("2026-12-28T20:57:00Z"));
++    const data={ rows: [], latest:"2026-12-28T20:01:00Z", as_of:"2026-12-28T20:16:00Z",
++      latest_count:0, snapshots:24, configured_cadence:{scope:"SOURCE_CONFIGURATION_ONLY",next_today_at:"2026-12-28T23:30:00Z",slots_et:["15:00","18:30"]}};
++    useDisplayResource.mockReturnValue({data, updatedAt:Date.parse(data.as_of), refreshing:true});
++    const html=renderToStaticMarkup(<Page />);
++    expect(html).toContain("Recent · 56m");
++    expect(html).toContain("Receipt age · 41m");
++    expect(html).toContain("Read pending");
++    expect(html).toContain("Configured next scan");
++    expect(html).toContain("schedule is not proof");
++  } finally {jest.useRealTimers();}
++});
++
++test("failed refresh shows retained research rather than removing the history or claiming a current count", () => {
++  jest.useFakeTimers();
++  try {
++    const now="2026-12-28T20:57:00Z";jest.setSystemTime(new Date(now));
++    const event={at:"2026-12-28T20:01:00Z",signals:["one","two"],screen:"Pass",score:4,price:2,quoted:"2026-12-28T20:00:00Z",index:0,period:"Current session"};
++    const data={as_of:"2026-12-28T20:16:00Z",latest:event.at,latest_count:1,snapshots:24,rows:[{ticker:"DEMO",events:[event]}]};
++    useDisplayResource.mockReturnValue({data,updatedAt:Date.parse(data.as_of),error:new Error("timeout")});
++    const html=renderToStaticMarkup(<Page />);
++    expect(html).toContain("Latest read failed");
++    expect(html).toContain("DEMO");
++    expect(html).toContain("Stale · 57m");
++    expect(html).not.toContain("Scan unavailable · status unknown");
++  } finally {jest.useRealTimers();}
++});
++
++test("mounted view ages without a new GET or user refresh", async () => {
++  jest.useFakeTimers();
++  global.IS_REACT_ACT_ENVIRONMENT=true;
++  const element=document.createElement("div");document.body.append(element);
++  const root=createRoot(element);
++  try {
++    const receipt="2026-12-28T20:16:00Z";
++    jest.setSystemTime(new Date(receipt));
++    const refresh=jest.fn();
++    useDisplayResource.mockReturnValue({data:{as_of:receipt,latest:"2026-12-28T20:01:00Z",latest_count:0,snapshots:24,rows:[]},updatedAt:Date.parse(receipt),refresh,refreshing:true});
++    await act(async()=>root.render(<Page/>));
++    expect(element.textContent).toContain("Recent · 15m");
++    await act(async()=>jest.advanceTimersByTime(46*60000));
++    expect(element.textContent).toContain("Stale · 61m");
++    expect(element.textContent).toContain("Receipt age · 46m");
++    expect(refresh).not.toHaveBeenCalled();
++  } finally {
++    await act(async()=>root.unmount());element.remove();jest.useRealTimers();
++  }
++});
+--- a/frontend/src/components/SettingsDisplay.test.jsx
++++ b/frontend/src/components/SettingsDisplay.test.jsx
+@@ -95,22 +95,37 @@
+   expect(axios.get).toHaveBeenCalledTimes(16);
+ });
+ 
+-test("pending reads never overlap their resource or exceed four concurrent GETs", async () => {
+-  let active = 0;
++test("pending reads never overlap their resource or exceed four concurrent GETs, including timeout recovery", async () => {
++  const active = new Set();
+   let peak = 0;
+   const releases = [];
+-  axios.get.mockImplementation(url => new Promise(resolve => {
+-    active += 1; peak = Math.max(peak, active);
+-    releases.push(() => { active -= 1; resolve({ data: fixtures[url.slice(4)] }); });
++  axios.get.mockImplementation((url, {signal}) => new Promise((resolve,reject) => {
++    expect(active.has(url)).toBe(false);
++    active.add(url); peak = Math.max(peak, active.size);
++    let settled=false;
++    const finish = (result, failed) => {
++      if (settled) return;
++      settled=true;active.delete(url);
++      signal.removeEventListener("abort",abort);
++      failed ? reject(result) : resolve(result);
++    };
++    const abort=()=>finish(new Error("aborted"),true);
++    signal.addEventListener("abort",abort,{once:true});
++    releases.push(()=>finish({data:fixtures[url.slice(4)]},false));
+   }));
+-  await renderPage(); await advance(90000);
+-  await act(async () => { window.dispatchEvent(new Event("focus")); document.dispatchEvent(new Event("visibilitychange")); await flush(); });
++  await renderPage();
++  await advance(11999);
++  await act(async()=>{window.dispatchEvent(new Event("focus"));document.dispatchEvent(new Event("visibilitychange"));await flush();});
+   expect(axios.get).toHaveBeenCalledTimes(4);
+-  await act(async () => { releases.splice(0).forEach(release => release()); await flush(); });
+-  expect(axios.get).toHaveBeenCalledTimes(8);
+-  await act(async () => { releases.splice(0).forEach(release => release()); await flush(); });
++  const first=axios.get.mock.calls.map(([,o])=>o.signal);
++  await advance(1);
++  expect(first.every(signal=>signal.aborted)).toBe(true);
++  expect(axios.get).toHaveBeenCalledTimes(8);
++  expect(active.size).toBe(4);
++  await act(async()=>{releases.splice(0).forEach(release=>release());await flush();});
++  expect(active.size).toBe(0);
+   expect(peak).toBe(4);
+-  expect(new Set(axios.get.mock.calls.map(([url]) => url)).size).toBe(8);
++  expect(new Set(axios.get.mock.calls.map(([url])=>url)).size).toBe(8);
+ });
+ 
+ test("unmount aborts active GETs, removes queued reads and stops polling", async () => {
+--- a/frontend/src/components/ScannerDisplay.test.jsx
++++ b/frontend/src/components/ScannerDisplay.test.jsx
+@@ -137,22 +137,33 @@
+   expect(container.querySelector('[data-testid="next-scan-countdown"]').textContent).toContain("00:15:00");
+ });
+ 
+-test("overlapping automatic refreshes stay bounded and unmount cancels queued reads", async () => {
++test("overlapping automatic refreshes stay bounded, deadlines release canceled reads, and unmount cancels queued reads", async () => {
+   const actual = jest.requireActual("../hooks/useDisplayResource").displayResource;
+   displayResource.mockImplementation((url, interval) => actual(url, interval));
+-  const signals = [];
+-  axios.get.mockImplementation((url, config) => new Promise(() => signals.push(config.signal)));
++  const signals = [], active = new Set();
++  let peak=0;
++  axios.get.mockImplementation((url, config) => new Promise((resolve,reject) => {
++    expect(active.has(url)).toBe(false);
++    active.add(url);peak=Math.max(peak,active.size);
++    signals.push(config.signal);
++    config.signal.addEventListener("abort",()=>{active.delete(url);reject(new Error("aborted"));},{once:true});
++  }));
+   await act(async () => { root.render(<Dashboard />); await flush(); });
+   await act(async () => {
+-    jest.advanceTimersByTime(45000);
++    jest.advanceTimersByTime(11999);
+     document.dispatchEvent(new Event("visibilitychange"));
+     document.dispatchEvent(new Event("visibilitychange"));
+     await flush();
+   });
+   expect(axios.get).toHaveBeenCalledTimes(4);
++  await act(async()=>{jest.advanceTimersByTime(1);await flush();});
++  expect(signals.slice(0,4).every(signal=>signal.aborted)).toBe(true);
++  expect(axios.get).toHaveBeenCalledTimes(8);
++  expect(peak).toBe(4);
+   await act(async () => { root.unmount(); await flush(); });
+   expect(signals.every(signal => signal.aborted)).toBe(true);
+-  expect(axios.get).toHaveBeenCalledTimes(4);
++  expect(active.size).toBe(0);
++  expect(axios.get).toHaveBeenCalledTimes(8);
+   root = createRoot(container);
+ });
+ 
+--- a/frontend/src/components/ResearchTabsDisplayAudit.test.jsx
++++ b/frontend/src/components/ResearchTabsDisplayAudit.test.jsx
+@@ -140,19 +140,30 @@
+   expect(axios.get.mock.calls.some(([url]) => url.includes("sync_live=true"))).toBe(false);
+ });
+ 
+-test("Kronos hidden mount makes no requests and guarded batch does not overlap", async () => {
++test("Kronos hidden mount makes no requests and guarded batch does not overlap after deadline", async () => {
+   visibility.mockReturnValue("hidden"); await render(KronosPage); await advance(120000);
+   expect(axios.get).not.toHaveBeenCalled();
++  const active=new Set();let peak=0;
++  const overview = url => !url.includes("/price/history/") && !url.includes("/kronos/candle_forecast/");
+   axios.get.mockImplementation((url, options) => new Promise((resolve, reject) => {
+-    options.signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
++    expect(active.has(url)).toBe(false);
++    active.add(url);peak=Math.max(peak,[...active].filter(overview).length);
++    options.signal.addEventListener("abort", () => {active.delete(url);reject(new Error("cancelled"));}, { once: true });
+   }));
+-  await show(); const count = axios.get.mock.calls.length;
+-  await advance(120000);
+-  expect(axios.get.mock.calls.filter(([url]) => !url.includes("/price/history/") && !url.includes("/kronos/candle_forecast/"))).toHaveLength(4);
++  await show(); const initial=axios.get.mock.calls.length;
++  await advance(11999);
++  expect(axios.get.mock.calls.length).toBe(initial);
++  const first=axios.get.mock.calls.filter(([url])=>overview(url)).map(([,o])=>o.signal);
++  await advance(1);
++  expect(first.every(signal=>signal.aborted)).toBe(true);
++  expect(axios.get.mock.calls.filter(([url]) => !url.includes("/price/history/") && !url.includes("/kronos/candle_forecast/"))).toHaveLength(8);
+   expect(overviewCalls("/portfolio_manager/latest").length).toBeLessThanOrEqual(1);
++  expect(peak).toBeLessThanOrEqual(4);
+   const batchSignals = axios.get.mock.calls.map(([, options]) => options.signal);
++  const count=axios.get.mock.calls.length;
+   await act(async () => { root.unmount(); await flush(); });
+   expect(batchSignals.every(signal => signal.aborted)).toBe(true);
++  expect(active.size).toBe(0);
+   expect(axios.get.mock.calls.length).toBe(count);
+   root = createRoot(container);
+ });
