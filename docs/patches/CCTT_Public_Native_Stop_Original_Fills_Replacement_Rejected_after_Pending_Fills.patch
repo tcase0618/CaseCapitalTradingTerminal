@@ -1,0 +1,436 @@
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -1895,6 +1895,7 @@
+             return False
+         # Direct account-specific GET followed by an independent later
+         # portfolio read. Do not use the earlier reconciliation book.
++        direct_started=datetime.now(timezone.utc)
+         receipt = direct_receipt if direct_receipt is not None else await client.get_order(expected, account_id=account)
+         observed = _working_recovery_receipt(receipt, marker, account, allow_terminal=True, allow_partial=True)
+         if observed is None:
+@@ -1944,28 +1945,66 @@
+             # A zero-fill or working receipt after a known positive partial
+             # cannot silently release the original order's lock.
+             return False
++        # A rejected replacement whose original executed stays tied to
++        # both exact receipts. Re-read the rejected child before each book,
++        # including retries after an uncertain adoption or final CAS.
++        history_info=_replacement_rejection_history(trade,account)
++        if history_info is None:return False
++        original_records=[r for r in history_info[0] if r.get("original_positive_observation") is not None
++                          and r["request"].get("original_order_id")==expected]
++        original_execution=None
++        if original_records or trade.get("protective_replace_status")=="ORIGINAL_EXECUTION_OBSERVED":
++            if (len(original_records)!=1 or original_records[0]!=history_info[0][-1]
++                    or trade.get("protective_replace_status")!="ORIGINAL_EXECUTION_OBSERVED"
++                    or not positive_terminal or partial is None or prior_partial is not None
++                    or ordinary_zero is not None):return False
++            original_execution=original_records[0]
++            req=original_execution["request"]
++            rejected=_replacement_child(req,marker,trade,account)
++            if (rejected is None or original_execution["original_positive_observation"]!=ordinary_positive
++                    or _recovery_decimal(req.get("held_quantity"))!=origin_held
++                    or observed!=original_execution["original_status"]
++                    or not _replacement_order_links(receipt,original_id=expected,
++                        replacement_id=rejected["expected_order_id"],old=True,working=False)):
++                return False
++            if receipt.get("closedAt") is not None:
++                at=_recovery_time(receipt["closedAt"])
++                if at is None or not _recovery_time(req["original_working_at"]).replace(microsecond=0)<=at<=datetime.now(timezone.utc):return False
++            rejected_receipt=await client.get_order(rejected["expected_order_id"],account_id=account)
++            if (_working_recovery_receipt(rejected_receipt,rejected,account,allow_terminal=True)!="REJECTED"
++                    or not _replacement_order_links(rejected_receipt,original_id=expected,
++                        replacement_id=rejected["expected_order_id"],old=False,working=False)):
++                return False
++            if rejected_receipt.get("closedAt") is not None:
++                at=_recovery_time(rejected_receipt["closedAt"])
++                if at is None or not _recovery_time(req["claimed_at"]).replace(microsecond=0)<=at<=datetime.now(timezone.utc):return False
++            if (original_execution.get("replacement_closed_at") is not None
++                    and rejected_receipt.get("closedAt")!=original_execution["replacement_closed_at"]):return False
++            if (original_execution.get("original_closed_at") is not None
++                    and receipt.get("closedAt")!=original_execution["original_closed_at"]):return False
++            replacement_evidence["rejected_replacement_execution"]=original_execution
+         remaining = origin_held - partial[0] if partial else held
+         observed_at = datetime.now(timezone.utc)
+         after = await client.portfolio(account_id=account)
+         if (not _working_recovery_book(after, marker, account, remaining, observed, partial=partial)
+-                or (datetime.now(timezone.utc) - observed_at).total_seconds() > 60):
++                or (datetime.now(timezone.utc) - observed_at).total_seconds() > 60
++                or (original_execution is not None and (datetime.now(timezone.utc)-direct_started).total_seconds()>60)):
+             return False
+         owners_after = await db.tf_trades.find({"broker_base": BROKER_BASE, "status": "OPEN", "ticker": ticker},
+                                                {"_id": 0, "client_order_id": 1}).to_list(2)
+         if owners_after != owners:
+             return False
+-        if replacement:
+-            history_info=_replacement_rejection_history(trade,account)
+-            if history_info is None or await _native_bound_root(db,trade,marker,account,allow_active_terminal_resume=True)!=root_binding:
++        if replacement or history_info[1]:
++            if replacement and await _native_bound_root(db,trade,marker,account,allow_active_terminal_resume=True)!=root_binding:
+                 return False
+-            retired={*(r["request"]["original_order_id"].upper() for r in lineage),*(v.upper() for v in history_info[1])}
++            retired={*(r["request"]["original_order_id"].upper() for r in (lineage if replacement else [])),*(v.upper() for v in history_info[1])}
+             ids=set()
+             for order in after["orders"]:
+                 aliases=[order[k] for k in ("orderId","id") if k in order]
+                 norm={v.strip().upper() for v in aliases if isinstance(v,str)}
+                 if not aliases or len(norm)!=1 or retired.intersection(norm) or ids.intersection(norm):return False
+                 ids.update(norm)
+-                if expected.upper() in norm and not _replacement_order_links(order,
++                if replacement and expected.upper() in norm and not _replacement_order_links(order,
+                         original_id=lineage[-1]["request"]["original_order_id"],replacement_id=expected,
+                         old=False,working=observed=="PARTIALLY_FILLED"):
+                     return False
+@@ -1979,7 +2018,9 @@
+             "protective_fill_price", "realized_exit_proceeds", "exit_price_unverified",
+             "accounting_verified", "accounting_match_status", "realized_pnl", "realized_pl_pct",
+             "direct_exit_gross_verified","protective_replacement_lineage","protective_replacement_rejections",
+-            "protective_replacement_terminal_pending","protective_replacement_terminal_receipt")}
++            "protective_replacement_terminal_pending","protective_replacement_terminal_receipt",
++            "protective_replace_status","protective_replace_ack","protective_replace_rejected_original_id",
++            "protective_replace_rejected_stop")}
+         if partial is not None:
+             if not positive_terminal and (state == "exit_reconciled" or trade.get("protective_terminal_recovery_pending") is not None):
+                 return False
+@@ -2028,6 +2069,8 @@
+                     "recovered_positive_native_stop": True, "filled_quantity": float(filled),
+                     "average_price": float(average)}
+                 if replacement:terminal_details=_active_replacement_terminal_details(terminal_receipt)
++                if original_execution is not None:
++                    terminal_details["rejected_replacement_order_id"]=original_execution["request"]["request_id"]
+                 prior_receipt = trade.get("protective_terminal_recovery_pending")
+                 if (prior_receipt is not None and prior_receipt != terminal_receipt
+                         or state == "exit_reconciled" and (prior_receipt != terminal_receipt or details != terminal_details)):
+@@ -2061,6 +2104,7 @@
+                     "realized_exit_proceeds": float(new_gross), "direct_exit_gross_verified": complete_gross,
+                     "last_exit_synced_at": observed_at.isoformat(), "accounting_verified": False,
+                     "accounting_match_status": "AWAITING_POSTED_HISTORY", "realized_pnl": None, "realized_pl_pct": None}
++                if original_execution is not None:fields["protective_replace_status"]="ORIGINAL_EXECUTION_RECONCILED"
+                 if remaining == 0:
+                     fields.update(status="CLOSED", fill_status="EXIT_FILLED",
+                         close_reason="public_protective_stop_filled", closed_at=observed_at.isoformat(),
+@@ -2226,6 +2270,8 @@
+                        average_price=receipt["average_price"])
+     else:
+         details["recovered_zero_fill_native_stop"]=True
++    if isinstance(receipt.get("rejected_replacement_execution"),dict):
++        details["rejected_replacement_order_id"]=receipt["rejected_replacement_execution"]["request"]["request_id"]
+     return details
+ 
+ 
+@@ -2366,10 +2412,29 @@
+             checked=_recovery_time(record.get("verified_at"))
+             if (child is None or child["expected_order_id"] in ids
+                     or record.get("replacement_status")!="REJECTED"
+-                    or record.get("original_status") not in _WORKING_STOP
++                    or record.get("original_status") not in _WORKING_STOP | _POSITIVE_STOP_TERMINAL
+                     or record.get("held_quantity")!=req.get("held_quantity")
+                     or checked is None or not _recovery_time(req["claimed_at"])<=checked<=datetime.now(timezone.utc)):
+                 return None
++            first=record.get("original_positive_observation")
++            if record["original_status"] in _POSITIVE_STOP_TERMINAL:
++                old=req["original_bound_receipt"]
++                if (not isinstance(first,dict) or first.get("order_id")!=old["expected_order_id"]
++                        or first.get("account_fingerprint")!=old["account_fingerprint"]
++                        or first.get("status")!=record["original_status"]
++                        or _recovery_decimal(record.get("replacement_filled_quantity"))!=0):
++                    return None
++                q,a=(_recovery_decimal(first.get(k)) for k in ("filled_quantity","average_price"))
++                requested=_recovery_decimal(old["quantity"])
++                if (q is None or a is None or q<=0 or a<_recovery_decimal(old["limit"])
++                        or (first["status"]=="FILLED" and q!=requested)
++                        or (first["status"]!="FILLED" and q>=requested)):
++                    return None
++                ended=record.get("original_closed_at")
++                if ended is not None:
++                    at=_recovery_time(ended)
++                    if at is None or not _recovery_time(req["original_working_at"]).replace(microsecond=0)<=at<=checked:return None
++            elif first is not None:return None
+             closed=record.get("replacement_closed_at")
+             if closed is not None:
+                 at=_recovery_time(closed)
+@@ -2387,21 +2452,33 @@
+ 
+ async def _recover_rejected_native_replacement(db,client,trade,request,old,child,account,
+         old_receipt,new_receipt,held,owners,root_info,history_info,started):
+-    """A rejected replacement releases only when the original still works."""
++    """A rejected replacement can retain the working original or reconcile its exact terminal fill."""
+     try:
+         old_id,new_id=old["expected_order_id"],child["expected_order_id"]
+         root,prev,lineage=root_info
+         history,rejected_ids=history_info
+         if len(history)>=100 or new_id in rejected_ids:return False
+-        if (not _replacement_order_links(old_receipt,original_id=old_id,replacement_id=new_id,old=True,working=True)
++        old_status=_working_recovery_receipt(old_receipt,old,account,allow_terminal=True)
++        new_status=_working_recovery_receipt(new_receipt,child,account,allow_terminal=True)
++        positive=_positive_recovery_amounts(old_receipt,old,old_status) if old_status in _POSITIVE_STOP_TERMINAL else None
++        working=old_status in _WORKING_STOP
++        if (not working and positive is None) or new_status!="REJECTED":return False
++        if (not _replacement_order_links(old_receipt,original_id=old_id,replacement_id=new_id,old=True,working=working)
+                 or not _replacement_order_links(new_receipt,original_id=old_id,replacement_id=new_id,old=False,working=False)):
+             return False
+         if lineage and not _replacement_order_links(old_receipt,
+-                original_id=lineage[-1]["request"]["original_order_id"],replacement_id=old_id,old=False,working=True):
++                original_id=lineage[-1]["request"]["original_order_id"],replacement_id=old_id,old=False,working=working):
+             return False
+-        old_status=_working_recovery_receipt(old_receipt,old,account)
+-        new_status=_working_recovery_receipt(new_receipt,child,account,allow_terminal=True)
+-        if old_status not in _WORKING_STOP or new_status!="REJECTED":return False
++        remaining=held
++        if positive is not None:
++            if any(trade.get(k) is not None for k in ("protective_ordinary_zero_pending",
++                    "protective_partial_recovery_receipt","protective_terminal_recovery_pending")):return False
++            if _recovery_decimal(old["quantity"])!=min(Decimal(10000),held.to_integral_value(rounding="ROUND_FLOOR")):return False
++            if old_receipt.get("closedAt") is not None:
++                at=_recovery_time(old_receipt["closedAt"])
++                if at is None or not _recovery_time(request["original_working_at"]).replace(microsecond=0)<=at<=datetime.now(timezone.utc):return False
++            remaining=held-positive[0]
++            if remaining<0 or any(_recovery_decimal(float(v))!=v for v in (*positive,remaining)):return False
+         if (_positive_recovery_amounts(new_receipt,child,new_status) is not None
+                 or new_receipt.get("replacedAt") is not None):return False
+         closed=new_receipt.get("closedAt")
+@@ -2410,7 +2487,7 @@
+             if at is None or not _recovery_time(request["claimed_at"]).replace(microsecond=0)<=at<=datetime.now(timezone.utc):
+                 return False
+         after=await client.portfolio(account_id=account)
+-        if (not _working_recovery_book(after,old,account,held,old_status)
++        if (not _working_recovery_book(after,old,account,remaining,old_status,partial=positive)
+                 or (datetime.now(timezone.utc)-started).total_seconds()>60):return False
+         retired={new_id.upper(),*(v.upper() for v in rejected_ids),*(r["request"]["original_order_id"].upper() for r in lineage)}
+         ids=set()
+@@ -2420,6 +2497,7 @@
+             if not aliases or len(norm)!=1 or retired.intersection(norm) or ids.intersection(norm):return False
+             ids.update(norm)
+             if old_id.upper() in norm:
++                if not working:return False
+                 if not _replacement_order_links(order,original_id=old_id,replacement_id=new_id,old=True,working=True):
+                     return False
+                 if lineage and not _replacement_order_links(order,
+@@ -2434,6 +2512,22 @@
+                 "ack":trade.get("protective_replace_ack")}
+         selector={**_ordinary_stop_selector(trade),**{k:trade.get(k) for k in ("protective_replace_status","protective_replace_ack",
+                     "emergency_exit_triggered_at")}}
++        if positive is not None:
++            first={"order_id":old_id,"account_fingerprint":old["account_fingerprint"],"status":old_status,
++                   "filled_quantity":float(positive[0]),"average_price":float(positive[1])}
++            record.update(original_positive_observation=first,original_closed_at=old_receipt.get("closedAt"),
++                          replacement_filled_quantity=0)
++            fields={"protective_replacement_rejections":[*history,record],"protective_replace_pending":None,
++                    "protective_replace_status":"ORIGINAL_EXECUTION_OBSERVED","protective_replace_ack":None,
++                    "protective_replace_rejected_original_id":old_id,"protective_replace_rejected_stop":request["stop"],
++                    "protective_submission_pending":old,"protective_ordinary_positive_pending":first,
++                    "protective_order_status":"OUTCOME_UNKNOWN","protective_poll_unverified":True,
++                    "protective_order_verified_at":None,"protective_order_checked_at":checked,
++                    "protective_uncovered_qty":float(held),"protection_state":"NATIVE_ORIGINAL_EXECUTION_PENDING",
++                    "protective_order_error":"Original execution after replacement request; reconciliation pending"}
++            saved=await db.tf_trades.update_one(selector,{"$set":fields})
++            if getattr(saved,"matched_count",None)!=1:return False
++            return await _recover_working_native_stop(db,client,{**trade,**fields})
+         saved=await db.tf_trades.update_one(selector,{"$set":{
+             "protective_replacement_rejections":[*history,record],
+             "protective_replace_pending":None,"protective_replace_status":"REJECTED_CONFIRMED",
+--- /dev/null
++++ b/backend/tests/test_public_native_replace_original_fill.py
+@@ -0,0 +1,202 @@
++"""Pending replacement execution accounting uses the original root intent."""
++from copy import deepcopy
++from datetime import datetime,timezone,timedelta
++from types import SimpleNamespace
++import json
++import httpx
++import pytest
++from services import public_execution as e,execution_safety
++from test_rebound_lifecycle_dry import Broker,setup
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("case",[
++    "full","fractional","cancel_partial","expired_partial","second_generation","second_generation_intent_lost","independent","prior_other_exit","rearm",
++    "adopt_fail","adopt_lost","adopt_tampered","stage_fail","stage_lost","intent_fail","intent_lost","final_fail","final_lost",
++    "second_book_missing","retry_child_conflict","retry_old_conflict","retry_child_foreign","old_wrong_id","old_wrong_qty",
++    "old_wrong_terms","old_wrong_account","old_wrong_link","old_bad_clock","old_missing_avg","old_underfill","old_overfill",
++    "old_replaced_positive","old_working_positive","old_partial","new_wrong_id","new_wrong_terms","new_wrong_account",
++    "new_wrong_link","new_bad_clock","new_missing_zero","new_positive","new_working","new_cancelled","new_status_alias",
++    "book_qty","book_old_foreign","book_child_foreign","book_competing","book_wrong_account","book_duplicate",
++    "root_intent_tampered","already_reconciled","legacy_session",
++])
++async def test_original_replacement_fill(monkeypatch,case):
++    orig=Broker.handle
++    sent=[];active=False;retry=False;old_id=child_id=None;seen=False;books=0
++    def handle(self,request):
++        nonlocal seen,books
++        path=request.url.path
++        if request.method=="PUT" and path.endswith("/order"):
++            assert request.url.host=="public.invalid"
++            payload=json.loads(request.content);sent.append(deepcopy(payload))
++            return httpx.Response(200,json={"orderId":payload["requestId"]})
++        raw=orig(self,request)
++        if request.method=="POST" and path.endswith("/order"):
++            payload=json.loads(request.content)
++            if payload.get("orderType")=="STOP_LIMIT":
++                self.orders[payload["orderId"]].update(filledQuantity=0,averagePrice=None,effective=True)
++        if active and request.method=="GET" and path.endswith("/"+str(old_id)):
++            row=deepcopy(raw.json())
++            if case=="old_wrong_id":row["orderId"]="foreign"
++            elif case=="old_wrong_qty":row["quantity"]=3
++            elif case=="old_wrong_terms":row["limitPrice"]="1.1"
++            elif case=="old_wrong_account":row["accountNumber"]="foreign"
++            elif case=="old_wrong_link":row["replacementOrderId"]="foreign"
++            elif case=="old_bad_clock":row["closedAt"]="1900-01-01T00:00:00Z"
++            elif case=="old_missing_avg":row.pop("averagePrice")
++            elif case=="old_underfill":row["filledQuantity"]=1
++            elif case=="old_overfill":row["filledQuantity"]=3
++            elif case=="old_replaced_positive":row["status"]="REPLACED"
++            elif case=="old_working_positive":row.update(status="NEW",effective=True)
++            elif case=="old_partial":row.update(status="PARTIALLY_FILLED",filledQuantity=1,effective=True)
++            if retry and case=="retry_old_conflict":row["averagePrice"]=2.1
++            if case=="legacy_session":row["equityMarketSession"]="REGULAR";row["type"]=row.pop("orderType")
++            return httpx.Response(200,json=row)
++        if active and request.method=="GET" and path.endswith("/"+str(child_id)):
++            seen=True;row=deepcopy(raw.json())
++            if case=="new_wrong_id":row["orderId"]="foreign"
++            elif case=="new_wrong_terms":row["limitPrice"]="1.1"
++            elif case=="new_wrong_account":row["accountNumber"]="foreign"
++            elif case=="new_wrong_link":row["originalOrderId"]="foreign"
++            elif case=="new_bad_clock":row["closedAt"]="1900-01-01T00:00:00Z"
++            elif case=="new_missing_zero":row.pop("filledQuantity")
++            elif case=="new_positive" or (retry and case=="retry_child_conflict"):row.update(filledQuantity=1,averagePrice=2)
++            elif case=="new_working":row.update(status="NEW",effective=True)
++            elif case=="new_cancelled":row["status"]="CANCELLED"
++            elif case=="new_status_alias":row["orderStatus"]="NEW"
++            if case=="legacy_session":row["equityMarketSession"]="REGULAR";row["type"]=row.pop("orderType")
++            return httpx.Response(200,json=row)
++        if path.endswith("/portfolio/v2"):
++            b=raw.json();b["orders"]=[o for o in b["orders"] if o["status"]!="REPLACED"]
++            if active and seen and retry and case=="retry_child_foreign":
++                extra=deepcopy(self.orders[child_id]);extra["instrument"]["symbol"]="OTHER";b["orders"].append(extra)
++            if active and seen and not retry:
++                books+=1
++                if case=="second_book_missing" and books>=2:b.pop("positions",None)
++                if case=="book_qty":b["positions"]=[p for p in b["positions"] if p["instrument"]["symbol"]!=self.symbol]+[{"instrument":{"symbol":self.symbol,"type":"EQUITY"},"quantity":1}]
++                elif case in {"book_old_foreign","book_child_foreign"}:
++                    o=deepcopy(self.orders[old_id if case=="book_old_foreign" else child_id]);o["instrument"]["symbol"]="OTHER";b["orders"].append(o)
++                elif case=="book_competing":b["orders"].append({**deepcopy(self.orders[child_id]),"orderId":"competing","status":"NEW"})
++                elif case=="book_wrong_account":b["accountNumber"]="foreign"
++                elif case=="book_duplicate":
++                    o={"instrument":{"symbol":"OTHER","type":"EQUITY"},"orderId":"other"};b["orders"].extend([o,deepcopy(o)])
++            return httpx.Response(200,json=b)
++        return raw
++    monkeypatch.setattr(Broker,"handle",handle)
++    broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
++    try:
++        assert len((await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle"))["executed"])==1
++        trade=db.tf_trades.rows[0];broker.fill(trade["public_order_id"]);broker.allow_stops=True
++        assert (await e.reconcile())["ok"]
++        old_id=trade["protective_order_id"]
++        root=deepcopy(trade["protective_bound_receipt"])
++        intent=next(x for x in db.execution_intents.rows if x.get("scope")=="public_equity_exit")
++        held=2.5 if case=="fractional" else 2
++        if case=="fractional":trade.update(qty_remaining=held,qty_total=held);broker.positions[broker.symbol]["qty"]=held
++        floor=round(float(broker.orders[old_id]["stopPrice"])+.1,2)
++        trade.update(current_stop=floor,pm_active_stop=floor,pm_last_ratchet_reference={"price":3,
++            "timestamp":datetime.now(timezone.utc).isoformat(),"price_basis":"PUBLIC_FRESH_BID"})
++        broker.bid=broker.ask=3
++        assert not (await e.reconcile())["ok"] and len(sent)==1
++        def replaced():
++            nonlocal child_id
++            child_id=sent[-1]["requestId"];old=broker.orders[old_id]
++            old.update(status="REPLACED",replacedAt=datetime.now(timezone.utc).isoformat(),effective=False)
++            broker.orders[child_id]={**deepcopy(old),**deepcopy(sent[-1]),"orderId":child_id,"status":"NEW","effective":True}
++            broker.orders[child_id].pop("replacedAt",None);broker.orders[child_id].pop("requestId",None)
++        replaced()
++        if case in {"second_generation","second_generation_intent_lost"}:
++            assert (await e.reconcile())["ok"] and trade["protective_order_id"]==child_id
++            old_id=child_id;floor=round(floor+.1,2);trade.update(current_stop=floor,pm_active_stop=floor)
++            assert not (await e.reconcile())["ok"] and len(sent)==2
++            replaced()
++        if case=="independent":
++            broker.orders["second-entry"]={"orderId":"second-entry","instrument":{"symbol":"OTHER","type":"EQUITY"},"side":"BUY",
++                "status":"FILLED","quantity":1,"filledQuantity":1,"averagePrice":3}
++            broker.positions["OTHER"]={"qty":1,"entry":3,"cost":3,"mark":3}
++            await db.tf_trades.insert_one({**deepcopy(trade),"client_order_id":"second-client","public_order_id":"second-entry",
++                "ticker":"OTHER","entry_order_shape":{"quantity":1},"qty_remaining":0,"qty_total":0,"fill_status":"PENDING",
++                "current_stop":2.5,"pm_active_stop":2.5,"protective_order_id":None,"protective_order_qty":None,
++                "protective_bound_receipt":None,"protective_replacement_lineage":None,"protective_replace_pending":None,
++                "protective_replace_ack":None,"protective_replace_status":None,"protective_poll_unverified":False,"pm_last_ratchet_reference":None})
++        base_qty=base_gross=0
++        if case=="prior_other_exit":
++            base_qty=1;base_gross=1.8;trade.update(qty_total=3,realized_exit_qty=1,realized_exit_proceeds=1.8)
++        if case=="lineage_tampered":trade["protective_replacement_lineage"][0]["request"]["payload"]["quantity"]="3"
++        if case=="root_intent_tampered":intent["metadata"]["source_order_id"]="foreign"
++        if case=="already_reconciled":intent.update(status="exit_reconciled",details={"order_id":child_id,"root_order_id":root["expected_order_id"]})
++        status="CANCELLED" if case in {"cancel_partial","rearm"} else "EXPIRED" if case=="expired_partial" else "FILLED"
++        filled=2 if status=="FILLED" else 1
++        order=broker.orders[old_id];order.pop("replacedAt",None)
++        order.update(status=status,filledQuantity=filled,averagePrice=2,effective=False,closedAt=datetime.now(timezone.utc).isoformat())
++        broker.orders[child_id].update(status="REJECTED",filledQuantity=0,averagePrice=None,effective=False,closedAt=datetime.now(timezone.utc).isoformat())
++        broker.positions[broker.symbol]["qty"]=held-filled
++        old=deepcopy(trade)
++        write=db.tf_trades.update_one
++        async def cas(query,change,**kw):
++            f=change.get("$set",{})
++            if not retry and query.get("client_order_id")==trade["client_order_id"]:
++                if f.get("protective_replace_pending","absent") is None and f.get("protective_ordinary_positive_pending"):
++                    if case=="adopt_fail":return SimpleNamespace(matched_count=0)
++                    if case in {"adopt_lost","adopt_tampered","retry_child_conflict","retry_old_conflict","retry_child_foreign"}:await write(query,change,**kw);raise RuntimeError("lost adoption response")
++                if f.get("protective_terminal_recovery_pending"):
++                    if case in {"stage_fail","zero_recovery_working","zero_recovery_positive","zero_stage_retry"}:return SimpleNamespace(matched_count=0)
++                    if case=="stage_lost":await write(query,change,**kw);raise RuntimeError("lost stage response")
++                if f.get("protective_terminal_recovery_receipt") and f.get("protective_order_id","absent") is None:
++                    if case in {"final_fail","retry_conflict"}:return SimpleNamespace(matched_count=0)
++                    if case=="final_lost":await write(query,change,**kw);raise RuntimeError("lost final response")
++            return await write(query,change,**kw)
++        monkeypatch.setattr(db.tf_trades,"update_one",cas)
++        mark=execution_safety.mark_execution_intent
++        async def mark_fault(k,status,details=None,**kwargs):
++            if not retry and status=="exit_reconciled":
++                if case=="intent_fail":raise RuntimeError("failed intent")
++                if case in {"intent_lost","second_generation_intent_lost"}:await mark(k,status,details,**kwargs);raise RuntimeError("lost intent response")
++            return await mark(k,status,details,**kwargs)
++        monkeypatch.setattr(execution_safety,"mark_execution_intent",mark_fault)
++        active=True;before=len([w for w in broker.wire if w["method"] in {"PUT","DELETE"} or (w["method"]=="POST" and w["path"].endswith("/order"))])
++        result=await e.reconcile()
++        good={"full","fractional","cancel_partial","expired_partial","second_generation","independent","prior_other_exit","final_lost","legacy_session","rearm"}
++        def unchanged():
++            assert not result["ok"] and trade["protective_order_id"]==old_id and trade["status"]=="OPEN"
++            assert trade["qty_remaining"]==old["qty_remaining"] and trade.get("realized_exit_qty")==old.get("realized_exit_qty")
++            assert trade.get("realized_exit_proceeds")==old.get("realized_exit_proceeds") and not e._verified_native_stop(trade)
++        def terminal_ok():
++            assert trade["protective_order_id"] is None and trade["protective_previous_order_id"]==old_id
++            assert trade["protective_submission_pending"] is None and trade["qty_remaining"]==held-filled
++            assert trade.get("realized_exit_qty",0)==base_qty+filled and trade.get("realized_exit_proceeds",0)==pytest.approx(base_gross+filled*2)
++            receipt=trade["protective_terminal_recovery_receipt"];record=receipt["rejected_replacement_execution"]
++            assert receipt["order_id"]==old_id
++            assert record["request"]==old["protective_replace_pending"] and record["original_status"]==status
++            assert record["replacement_status"]=="REJECTED" and record["original_positive_observation"]["filled_quantity"]==filled
++            assert trade["protective_replacement_rejections"][-1]==record
++            assert intent["status"]=="exit_reconciled" and intent["details"]["order_id"]==old_id
++            assert intent["details"]["rejected_replacement_order_id"]==child_id
++            if case in {"second_generation","second_generation_intent_lost"}:assert intent["details"]["root_order_id"]==root["expected_order_id"]
++            assert trade.get("realized_pnl") is None and not trade.get("accounting_verified")
++            assert trade["status"]==("OPEN" if held-filled else "CLOSED")
++            if held-filled:assert trade["protective_uncovered_qty"]==held-filled and not e._verified_native_stop(trade)
++        if case in {"second_book_missing","adopt_fail","adopt_lost","adopt_tampered","stage_fail","stage_lost","intent_fail","intent_lost","final_fail",
++                    "retry_child_conflict","retry_old_conflict","retry_child_foreign","second_generation_intent_lost"}:
++            unchanged();retry=True;seen=False
++            if case in {"retry_child_conflict","retry_old_conflict","retry_child_foreign","second_generation_intent_lost","adopt_lost","adopt_tampered"}:
++                assert trade["protective_ordinary_positive_pending"]["filled_quantity"]==filled
++                assert trade["protective_replace_pending"] is None
++            if case=="second_book_missing":assert trade["protective_ordinary_positive_pending"]["filled_quantity"]==filled
++            if case=="adopt_tampered":trade["protective_ordinary_positive_pending"]["average_price"]=2.1
++            result=await e.reconcile()
++            if case not in {"adopt_tampered","retry_child_conflict","retry_old_conflict","retry_child_foreign"}:good.add(case)
++        if case in good:
++            terminal_ok()
++            if case=="independent":assert db.tf_trades.rows[1]["protective_order_verified_at"]
++            if case=="prior_other_exit":assert not trade["direct_exit_gross_verified"] and trade["broker_exit_price"] is None
++            if case=="rearm":
++                retry=True;seen=False
++                assert (await e.reconcile())["ok"] and trade["protective_order_id"] not in (None,old_id,child_id)
++                assert intent["status"]=="exit_reconciled"
++        else:unchanged()
++        assert not any(w["method"]=="DELETE" for w in broker.wire)
++        assert len(sent)==(2 if case in {"second_generation","second_generation_intent_lost"} else 1)
++        after=len([w for w in broker.wire if w["method"] in {"PUT","DELETE"} or (w["method"]=="POST" and w["path"].endswith("/order"))])
++        assert after==before+(1 if case in {"independent","rearm"} else 0)
++    finally:await http.aclose()
