@@ -1,0 +1,277 @@
+# CCTT consolidated review handoff: J + 15 increments
+2026-12-28 • T-Dot • exact offline review, NOT deployment authorization
+
+## Decision
+The completed sequence is the prior consolidated J candidate followed by 15 tested receipt-integrity increments. It is one ordered review package, not 15 unrelated release branches. Main remains e1912bf355d35ea90cb60c1aa492509fa64229f4. The previously reported VPS checkpoint 2f1d7981c367a119184c48b1330cdd2105232189 is not a verified running SHA. Do not infer deployed status from a repository branch.
+
+## Latest repair: positive terminal stop recovery
+A lost native-stop acknowledgement followed by a full or partial terminal execution was still unresolved after the earlier working, zero-fill and cumulative-partial patches. The final increment records only an exact account-bound terminal receipt:
+- FILLED must equal original requested quantity. CANCELLED/CANCELED/EXPIRED with positive fill must be strictly partial; REJECTED with positive fill, FAILED and transitional statuses remain unresolved.
+- Original order UUID/key/source/owner/whole-share request, stop, limit, expiry and exact intent must match. Positive cumulative average and optional identified trade detail must reconcile; no fill below limit, overfill, conflicting alias, regression or changed prior gross.
+- An independent later complete same-account portfolio must show exact remaining shares and no matching/competing open order. Full close requires absence in a well-formed book, not missing data. Verified fractional residual remains open; unrelated legitimate short holdings do not invalidate the proof.
+- Stable terminal receipt is staged before exact intent CAS; a single final row CAS records sold/remaining quantity and gross, closes only if remaining is zero, and clears the marker. No sale is counted twice on repeat, crash or lost final response. No new submission, cancel, replay or rearm on that recovery pass.
+- Direct gross remains provisional until posted reconciliation; no invented net P&L, execution timestamp, or lottery performance. Prior unverified gross does not become verified. Closed receipt is not falsely advertised as a working stop.
+
+Public documentation: [Get order](https://public.com/api/docs/resources/order-placement/get-order), [portfolio V2](https://public.com/api/docs/resources/account-details/get-account-portfolio-v2). These references support identity, cumulative fills, current positions and open orders, not a claim that any live account was tested.
+
+### Latest regression verification
+- 56 added fake-HTTP cases: prior 20 failures / 36 passes; repaired 56 passes. Combined native-stop tests 194 passed. Positive terminal after prior partial, fractional residual, full close, 3 CAS failures, final response lost, changed staged receipt, wrong-account/shape/quantity, incomplete or conflicting book, and unrelated holding all tested.
+- Full controlled offline backend: **3,090 passed, 14 skipped, 154 deselected, 126 subtests passed**, exit 0. This includes all 15 increments. Frontend unchanged since J; prior 603 tests and optimized build remain the last verified frontend results, not newly rerun.
+- Latest patch: 205 predecessor and 206 resulting paths independently verified, exact zero-fuzz replay; source identities of latest three changed paths are below.
+- Independently copy exact J, apply all 15 patches in the order below with zero fuzz, check all 206 final path blobs. This was done: 618 source files (py/js/jsx/ts/tsx/css/html/json/toml/rs/sql/yaml/yml, excluding cache/build/dependencies) matched the final tested tree exactly.
+
+| Latest changed path | Previous Git blob | Result Git blob |
+|---|---|---|
+| backend/services/public_execution.py | 2149fc8efb98d3359a562f7b34e208be2e564e04 | a1d12c706bbdfef8957ee598d6bfbf0f83786dbb |
+| backend/tests/test_public_partial_native_stop_recovery.py | a257b87295cba47c53eed6c23c0b05a743a78628 | 5888dede4f88b83bfffc3adb2e5ae6cd47d4340f |
+| backend/tests/test_public_positive_terminal_stop_recovery.py | new | 4213f5f39ea8377845fb6e559d2d9f3a0a92e081 |
+
+## Exact application and ordered evidence
+1. Start with exact main e1912bf355d35ea90cb60c1aa492509fa64229f4. V4 is already on main; do not reapply. If and only if the old reported checkpoint is independently verified, use the earlier J handoff's exact V4-first compatibility instructions. Do not deploy from an unverified runtime.
+2. Reconstruct [consolidated J](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/c0923c49115e7e465d2c5f9a267a449ecc2bfc86/docs/patches/CCTT_Consolidated_Release_Handoff_J_2026-12-27.md) exactly. J represents 62 of 73 original review artifacts using 60 ordered files. Exclusions and staged feature defaults remain as specified in J.
+3. Apply the following 15 sequential increments ONLY in this order (immutable file links; verify SHA256 and Git blob for each).
+
+1. [CCTT_Claude_Analysis_Receipt_Integrity_after_J.patch](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/4917343d10aabe1d057c9e6de40fad2647797ff9/docs/patches/CCTT_Claude_Analysis_Receipt_Integrity_after_J.patch)
+   SHA256 `044ce265d5598f7ec77f456e10494c3aac221cf2afdc13ea83d3e8d3e6e36fe1`; Git blob `623268d4d53b7b0ba754c84bd6496a0c568faf7d`.
+2. [CCTT_Catalyst_Timing_Receipt_Integrity_after_J_Claude.patch](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/7a5d3e7a10f6309e99dd5cc168373a958d73b82e/docs/patches/CCTT_Catalyst_Timing_Receipt_Integrity_after_J_Claude.patch)
+   SHA256 `54705db108a0001f58fbce08f2096c46a50348a07e7ddddbb02e301f32138527`; Git blob `ed2a4276ebf3dacc3660bc966c202306252232df`.
+3. [CCTT_Public_Buy_Receipt_Integrity_after_J_Claude_Timing.patch](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/6dcd846706310ce82d7a90cf66d4587871a0c851/docs/patches/CCTT_Public_Buy_Receipt_Integrity_after_J_Claude_Timing.patch)
+   SHA256 `01c8fd0ba15a4702984dc83f58e309b347cb94c48271253bbd641e922d91ab6e`; Git blob `16d2a64ea09c520c6628b25dcbba5a8affacfe2b`.
+4. [CCTT_Stale_Retry_Receipt_Integrity_after_J_Claude_Timing_Buy.patch](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/9a19dfe23b6fd10b7380e40cd7afb93c5675e415/docs/patches/CCTT_Stale_Retry_Receipt_Integrity_after_J_Claude_Timing_Buy.patch)
+   SHA256 `ec2ee9bee439c780775a9629e09f09519a36bf343f8f1aa5bee60f9d2befab6a`; Git blob `6b0369996f97f3b514a5c315f8d680de3f6b481d`.
+5. [CCTT_Public_Execution_Quote_Identity_after_J_Claude_Timing_Buy_Retry.patch](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/610748ebce22c1b6310a0304b2fba337b2cf3901/docs/patches/CCTT_Public_Execution_Quote_Identity_after_J_Claude_Timing_Buy_Retry.patch)
+   SHA256 `87d8f4652a016eaa1528aee59371c872bfa6e8f3bd8b53feb287d25fd8c43e32`; Git blob `ca10a11954f5f9b0ed40f53183566b3342217470`.
+6. [CCTT_Public_Quote_Numeric_Clock_Integrity_after_J_Claude_Timing_Buy_Retry_Identity.patch](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/69064097575be253a357ba53e877b8c2015fdef5/docs/patches/CCTT_Public_Quote_Numeric_Clock_Integrity_after_J_Claude_Timing_Buy_Retry_Identity.patch)
+   SHA256 `c8e9a2b793e443f332e7ac6078cb8d35aa2cafed625f4e5f41b5b7aa484fcc7c`; Git blob `d5977c9a257fb9b28edc7192550b36c42b438955`.
+7. [CCTT_Public_Preflight_Receipt_Integrity_after_Quote_Clock.patch](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/251e826cb0e9cd89821dff601394c04b9a664a0a/docs/patches/CCTT_Public_Preflight_Receipt_Integrity_after_Quote_Clock.patch)
+   SHA256 `ce907fc7711417d171c971b65c347800f7a6749d3da27d910564011a35077085`; Git blob `4557e54c0a8650a2330476d3318a816a6a390deb`.
+8. [CCTT_Public_Buy_Ack_Identity_after_Preflight.patch](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/3be4ad5ca5154074b70cf67de199558a987a8de9/docs/patches/CCTT_Public_Buy_Ack_Identity_after_Preflight.patch)
+   SHA256 `7b3f52b42ef97cba00cc7d8f85f7f6635fe9940125065bcb53ca955354cb8322`; Git blob `f8ebcbb53605e9c67d96e9944b05378cdf1ebee6`.
+9. [CCTT_Public_Buy_Poll_Receipt_Integrity_after_Ack.patch](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/cc0fd3c7be4edc2952641a2523ef56e924766bc9/docs/patches/CCTT_Public_Buy_Poll_Receipt_Integrity_after_Ack.patch)
+   SHA256 `f55332534a34b5ebce472e6291327071d06c4d932ce199008982da917e50e0a2`; Git blob `b5e926fe6fbab0d9537af562ed4d94ce81904a68`.
+10. [CCTT_Public_Buy_TTL_Cancel_Receipt_after_Poll.patch](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/e8ed63f90d6cca080eb5c2e2dc5e553dd98574de/docs/patches/CCTT_Public_Buy_TTL_Cancel_Receipt_after_Poll.patch)
+   SHA256 `b876680a0f3e9689fbd7cfd23df6f051f06f25ee89d010923e7e12a7b9e90adf`; Git blob `65c588a9fd399b0f917dfa39f6bffd2f2fb11c37`.
+11. [CCTT_Public_Native_Stop_Ack_Integrity_after_Buy_TTL.patch](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/9e3bd71c00b184b2de69f5acc6d2e78051a59af8/docs/patches/CCTT_Public_Native_Stop_Ack_Integrity_after_Buy_TTL.patch)
+   SHA256 `21007342a3db685763a5eb27f0e6e91355e1a6912c9cb0f39093de677019edad`; Git blob `a18388e33f6a760ae90577f228ff87f0cffe025d`.
+12. [CCTT_Public_Working_Native_Stop_Recovery_after_Ack.patch](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/acafca8c0533853520c3f295ec2445856c4c23c2/docs/patches/CCTT_Public_Working_Native_Stop_Recovery_after_Ack.patch)
+   SHA256 `7590388a25037ec551639afe6ae4405789b091c2501307768c403a9fe4de4640`; Git blob `10accdc12603b5b413610fc7fef44bdd5802607d`.
+13. [CCTT_Public_Zero_Fill_Native_Stop_Terminal_Recovery_after_Working.patch](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/00d355cd4c2b74902b8f272a029010dcf90f757b/docs/patches/CCTT_Public_Zero_Fill_Native_Stop_Terminal_Recovery_after_Working.patch)
+   SHA256 `7cc77d12ed9dbfc7870c9e2733d566760d92580869c735645e7a880302690e70`; Git blob `8abdfd21b13f659c5b4b7dc3a0fa05f866ca45db`.
+14. [CCTT_Public_Partial_Native_Stop_Evidence_after_Zero_Fill.patch](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/fefb67ca82c316a6b88911574f8db74ff88ff523/docs/patches/CCTT_Public_Partial_Native_Stop_Evidence_after_Zero_Fill.patch)
+   SHA256 `c0b16f2eb5b54e1f47da184243223b8bd26278d30d6b8ac66c7be691f99da9da`; Git blob `5e0095d372d5fd7310fc846a429cb7f369ccfcef`.
+15. [CCTT_Public_Positive_Terminal_Native_Stop_Recovery_after_Partial.patch](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/b9ad91433e2d210f93dd01d72a046e530db6d7f1/docs/patches/CCTT_Public_Positive_Terminal_Native_Stop_Recovery_after_Partial.patch)
+   SHA256 `aa183c22e933d9fd52b8c1aa7509f200aa91835681b9473c5243b21acab4a612`; Git blob `3860dea10d7d9d8dcc88e13a3432b2cde8e7d7ec`.
+ 
+## Release gates / exclusions
+Review-ready, not VPS-ready: regular protective-order polling still permits permissive identity and cumulative evidence; replacement/legacy cancellation and stale book reappearance after a later close require independent review. Real broker compatibility, PostgreSQL concurrency, actual running VPS SHA, native Windows/Rust bridge and authorized live frontend verification remain unverified. No live access/deploy or order actions occurred. All 11 J optional/shadow exclusions remain excluded; #28 entry-plan enforcement opt-in default false and other feature gates unchanged. No new profitable strategy or historical loss attribution is claimed. Do not blindly apply every archived artifact.
+
+For Codex: verify the actual current running source and branch lineage, apply exact selected dependency sequence on a review checkout, rerun tests and report unresolved integration/preflight blockers. Never deploy or alter live orders/setting/restart without the separate operator decision. 
+## Final path identities (Git blob, path)
+```text
+fb3bce89d7f90ad4c117dcdc95e3a6ca48ef6f2b backend/data_ingest_cli.py
+d9ec017249f4086e20385433320ac26d97cf6457 backend/server.py
+1555caf85d9c277c1d37eeba6916fe4bfdecee6d backend/services/claude_service.py
+badfa32ec783d3561d44a4de86491914a4eb24c6 backend/services/daily_pnl.py
+ea0a71791633bfa5c537a5eee134eed029b36676 backend/services/data_quality.py
+153275be25fa4aa5c0dbbb20d344c2626cbf0702 backend/services/data_truth.py
+ca5e77fd7402ac5506eeb135fb66c9af3ddb9842 backend/services/edge_dashboard.py
+024ae7caaffd0a8be1c2e3aaf5e58285b00f87d1 backend/services/equity_sizing.py
+72414e53accfc150d1c514b2e0e5984c9530cac2 backend/services/execution_gate.py
+59dc17fd622fe7f94a139b8a3c0fe4965e8533ac backend/services/execution_safety.py
+bbcba93b1f40f78597892766c4eab76cf857ef7d backend/services/expectancy_ledger.py
+3cafaf0041d8c9f924b5c0a2519e2a3515fdd3a3 backend/services/free_data.py
+c131bb8bf187f68bda913b4611e02e64c28f2a08 backend/services/georisk.py
+5bdeaacabbb5ba141c2d1f5bb6b77756f0f100ea backend/services/integration_status.py
+5c84ef2e719e45bdaa34b053bf5f6484a44aefef backend/services/kronos.py
+47e8153846f3f2f0d0123f4267ca9760aac48328 backend/services/lottery.py
+d5aedf7fd32e80acf0da2dd3eebe77cf185de657 backend/services/lottery_risk_evidence.py
+640a0d81fdf6d0e2f57028f8052fce87ab289f19 backend/services/options_desk.py
+ec29842ae0cf9276973330c7c3c92ff6eda2e38e backend/services/options_engine.py
+0839ac60fc700f52740e7c34294eacbdaff63eba backend/services/options_risk_evidence.py
+8da181e752720c2c22ef0990bf6d02af71ec9ed4 backend/services/pm_entry_plan_enforcement.py
+71b617c884d65da0c50aaa7c6753536c191b76b3 backend/services/pm_entry_reprice.py
+9dd551d79a5fce05cf60c934bc74abc7bc0da75e backend/services/pm_independent_theses.py
+6b6bea61549c8e48b1e1552523ca425237dff6c0 backend/services/pm_numeric_evidence.py
+92f1b39dc435c69cef7c53608ecea8ecbf102b9e backend/services/pm_portfolio.py
+a99cfc7674727eb91bcdc72134f1f9e9d9e4c858 backend/services/pm_ratchet.py
+5a269046fcc782f4ad6357f7f7a9d375ef9b4976 backend/services/pm_rebalance.py
+20ace932aff5c1e2485d7b73c5562e5f9df1270b backend/services/pnl_tracker.py
+dd4868fc6f889e27636470a24302a49a80d06e46 backend/services/portfolio_manager.py
+0368d472295c57dfd00d38d6364b85077a302e67 backend/services/postgres_store.py
+e8d6a3d6d64e1c12d74c5f938cbdc907f3ace51c backend/services/pricer.py
+15a6ed7f921449f5222a6e33df42ab0d55a95b8e backend/services/public_accounting.py
+ee2db05d9b89fe3a88a02bfa7b63fb87142eb705 backend/services/public_api.py
+a1d12c706bbdfef8957ee598d6bfbf0f83786dbb backend/services/public_execution.py
+32cdf1564261013a9c912b929b41293bb6efa2f1 backend/services/public_exit_receipt_review.py
+c7c74b4654e309d978784502e62af15bea8bfb55 backend/services/public_membership.py
+4b52f3144af82d28140739183e9816e5f98d28a4 backend/services/public_price_stream.py
+c4c72240b6e51b076a7c14271920bed785d57b00 backend/services/public_protective_reconciliation_review.py
+ff75b2514227c9b5caf7dc488c5210b97837929d backend/services/public_quote_identity.py
+b6cad4ad2fab0fa3c22d15f07a2aba306b7807c4 backend/services/public_quote_refresh.py
+0164a539818eef8cf7493a9bd70230af02b2341f backend/services/rebound_entry_policy.py
+f83bc768d06b11800f014b332c0b48a6e5028500 backend/services/research_lab.py
+5704677f6e3b0c70966b964beb563964fbf3d9f1 backend/services/retained_curves.py
+a43373ae8451312f16c8e7ee9009853eef1d961a backend/services/retained_performance.py
+5bb018115c2afb1368ad55bdf4e55eac57b53d5f backend/services/risk_target.py
+11bdef4803dd51156e6d16aee5510d3e05ff31a3 backend/services/saved_book_display.py
+af9637568dd44935365a6659bdaa4b6ec5577c77 backend/services/saved_protection.py
+81da69792cdbd5004fb33b5971032c8b2c4ccc5a backend/services/scanner.py
+6493776f88db4ab38dafb0b7c58c428faeb0aae0 backend/services/schedule_control.py
+0ceaa1302ccdb7ac4b7a672f33788739a358ef36 backend/services/scheduler.py
+4179a49c2bc2ac230a1a5ddf4b147e64cbf9e28e backend/services/scrapers.py
+1a71f19fe90d0f4253f690f568ac7886862a2492 backend/services/signal_labels.py
+8d4523f5474705870928b145ff881224150fe8d5 backend/services/strategy_ideology.py
+25af618865658b44d96b463743d9a34b896bc025 backend/services/strategy_screeners.py
+4f6ea7b488828cbc311311d21c9f31286b0461e4 backend/services/system_health.py
+00036d47ae26f87bb054f332c9d3abb8a2874dd5 backend/services/tail_hunter.py
+d9eac7f21fed86ffe701da1235a3b71356673854 backend/services/terminal_cycle.py
+3ff021a279be7818fac72bf281df472996bc769b backend/services/time_target.py
+d5b2243cb5a1bf29dbc6162606f7dafbb6ec3cb1 backend/services/trade_journal.py
+1f5b8fb9fa02d3b5dcac276c20b5d44bb2fa0578 backend/services/trading_halts.py
+3f6649279a9ca42b38abbb5d03f67564531f9b17 backend/services/truth_review.py
+4e399331835187a85d7afb69625e447a393eee72 backend/services/usaspending.py
+d6fba0879e6f75ec914d468f6a1ef0c235bb619c backend/tests/test_catalyst_timing_receipt.py
+542807e46beb94dd3621022732bf6d80f1434cc1 backend/tests/test_claude_analysis_receipt.py
+c0493e392a40bfd93c41b90faa9433eec2d40044 backend/tests/test_daily_pnl.py
+502093f5f729fe0b995b27c6cc524b395003cad2 backend/tests/test_data_truth_passive_display.py
+416f31441cdc7b426dc8b8df403a3718638f9734 backend/tests/test_day2_sequence_and_attribution.py
+7c915c0b0ceae6e0675a44555f6afd26eb4be301 backend/tests/test_diagnostics_display_receipts.py
+9a8e1d4455b336d95c4be53c8c401eb9b9896896 backend/tests/test_edge_passive_display.py
+6ace09b67e3099a223f42f8571cc30152dd16ade backend/tests/test_execution_gate_display_receipt.py
+a5459ccb6183a1f45672801c60391f3c0410e2f4 backend/tests/test_frontend_history_receipt.py
+4bb115d2d505ded545d3f6e9bc739be6714db706 backend/tests/test_frontend_kronos_status_receipt.py
+ae46bb80059a85c3b0b0f52a7287b538d7943759 backend/tests/test_frontend_options_desk_receipt.py
+ab7a857fc8107a3853701abdd732f27f9ad6de6c backend/tests/test_frontend_provider_identity.py
+25d4362752bf9977a661cf267caddd79359bb6d4 backend/tests/test_frontend_sec_map_receipt.py
+d9d21a799a50e36c7d9b1098c2b9e35bb291551e backend/tests/test_frontend_session_receipt.py
+02fc85647deb439b0010985ac637c7c8a18f5cd1 backend/tests/test_georisk_receipts.py
+0a59beb01be90f0d5d0d5c8d8d2a4afeca6b6677 backend/tests/test_government_history_authority.py
+70cdf394e028823ca2f2e9f22aa41d186d442e3b backend/tests/test_government_novelty_evidence.py
+9897a33b0411c912c9719712aeb37885ec08a6d2 backend/tests/test_insider_purchase_source.py
+c536602d03b418a9ab6b13613c7bda022ce42e86 backend/tests/test_integration_passive_display.py
+f0e30873c1be3984322a6e381d6f09d9f9820574 backend/tests/test_leaps_display_receipts.py
+ea02ee945213a13f572c06bc86af26b453be6085 backend/tests/test_lottery_halt_qualification.py
+e16e3102863826fb56ed3c1091f13f88b7465c87 backend/tests/test_lottery_risk_evidence.py
+7484afd7d092e48fc05b70c4978e00f44f2c6858 backend/tests/test_option_flow_display_evidence.py
+a7823a8ca29b6dd0bafe0dcdef5fa7747c818504 backend/tests/test_options_actual_fill_receipts.py
+7381c35ae41eeaa4c11ffe7a435595ad09c12a49 backend/tests/test_options_book_display_receipt.py
+50464df3b2acc82a18786f03a652051969132f81 backend/tests/test_options_display_snapshot.py
+65eee75acf494ed72c1b649b74dc7871db9d7363 backend/tests/test_options_expectancy_display.py
+d02c52654a00a70d7c1c5d30a49449292f4c4f4c backend/tests/test_options_fill_replay_integrity.py
+f8ee0ed17595cb126e144a2e90b1913d9d7769ea backend/tests/test_options_qc_evidence.py
+ed30d6a5e0c96712044d9c8c921fb7c8ee70fea5 backend/tests/test_options_ratchet_continuity.py
+093b5eb7784b2434fe267fa99f93a5817f1cda33 backend/tests/test_options_sync_coverage.py
+cedf305523c8c4f180fe8e27d1a02db1140eab3d backend/tests/test_pm_entry_plan_enforcement.py
+85351a3f01aafed17911c96b641ad58d6ad29e47 backend/tests/test_pm_entry_reprice.py
+429751d79c61eedf5a126b1b0e108252a9a7cb4e backend/tests/test_pm_funding_authority.py
+7060e0f10272c0ad19f73c86adc5875b8bae3248 backend/tests/test_pm_independent_theses.py
+062ce4cce6cc8063832c44c205ef389d8b4a1112 backend/tests/test_pm_label_integrity.py
+ea1cbcbe41978bc70423890158c1d994da1e990d backend/tests/test_pm_numeric_integrity.py
+557f8c0cc2c3d395ca8431a468439d9dc931dfc5 backend/tests/test_pm_portfolio.py
+b9fef4066b18b30e1e4078ba9d7ca9bada3e1441 backend/tests/test_pm_ratchet_public.py
+a36c1c2ca1dc86f6e8c3fc507a3c373149e56253 backend/tests/test_pm_risk_credit.py
+3426c5f0634d0fdbbfda392f0a9d5866b8e49122 backend/tests/test_postgres_exit_intent_cas.py
+055e4f15c7accb0246f30cbda01645af7c9686a7 backend/tests/test_probe_configuration_lifecycle.py
+0f5fd8d391609b68621872c3cf2dc2435ae24d45 backend/tests/test_protection_analytics_semantics.py
+43f5f758a087a593aea22beb70d85723bb1c0169 backend/tests/test_public_account_receipt_scope.py
+5e52a63992d35bc7b195cbbb7ceed94a8260c191 backend/tests/test_public_accounting.py
+8ce6874b7b4d1be396677e7b945174235f985338 backend/tests/test_public_buy_ack_identity.py
+cfd44b93c633734729f7c897297666590d8deed9 backend/tests/test_public_buy_poll_receipts.py
+dbd0ddc7d9d96d793c5b4150c392aed8b5a4a0ef backend/tests/test_public_buy_receipt_integrity.py
+d2170da913847f496c5f3ff1c7ddb1fc10eb378c backend/tests/test_public_buy_ttl_receipts.py
+83ed275075c2e085336b0bd7627d5c43ed8fb156 backend/tests/test_public_direct_receipt_reproduction.py
+1dbbf3d5c55a13e40b6cb047009f502b66e0809a backend/tests/test_public_execution_helpers.py
+d8965bf5018b1a70e89730ce948104ab6682d8ea backend/tests/test_public_execution_quote_identity.py
+13910e4d63b8ee50151fdf7884d3b3c3ee842f70 backend/tests/test_public_exit_fill_progress.py
+0ca837c19e14584cd71bc461d1b967cd0e72215f backend/tests/test_public_exit_receipt_review.py
+3d6f179e3192f56beb183df26c1addc798c50f63 backend/tests/test_public_grade_a_exit_reconciliation.py
+2bc61b012e29268b81d52912bc1bd29e40bb5aaa backend/tests/test_public_halt_receipt.py
+1891718cb1c752eb825a097add75658f44829e54 backend/tests/test_public_membership_evidence.py
+4a347ec55f146b6b57196122f1a300d798f99cf6 backend/tests/test_public_native_stop_ack.py
+f6cb5db8a2575bc96cf5c388c4f486e0d4a0a466 backend/tests/test_public_outcome_evidence.py
+5888dede4f88b83bfffc3adb2e5ae6cd47d4340f backend/tests/test_public_partial_native_stop_recovery.py
+97b903883df74167a974f94d56fe7e06140cf767 backend/tests/test_public_phase_exits.py
+4213f5f39ea8377845fb6e559d2d9f3a0a92e081 backend/tests/test_public_positive_terminal_stop_recovery.py
+0dae54c5964e7a90afd8e30260e02473ea8e9406 backend/tests/test_public_posted_exit_price.py
+167db852e25bf964f7c5d8545dbe776d91c24f9e backend/tests/test_public_preflight_receipts.py
+631b1761caff6e0166b83c61344a1a8e04589ec1 backend/tests/test_public_protective_reconciliation_review.py
+d59e6a90c9c1c0b6bc5a03fad797036aac777e33 backend/tests/test_public_quote_numeric_clock.py
+0b33913706bb29493d5b8144e82db4bea700a4b9 backend/tests/test_public_ratchet_closed_lot.py
+095aade042187b75e0d0368aba6b144910e22021 backend/tests/test_public_ratchet_recovery.py
+6436a32ad33031a0840ca953e0fdd029915483b7 backend/tests/test_public_working_stop_recovery.py
+1f4ee9bfa48328b1fc7b38fe84023885a47f4759 backend/tests/test_quality_passive_display.py
+d33751913a34af9dbedfa39dbee6a12fe62560a5 backend/tests/test_rebound_entry_policy.py
+aaba2b1b951fabf64f0e685c5570c90d40f03e45 backend/tests/test_rebound_lifecycle_dry.py
+178169f126fc9fc2e2da587391bd27e18926c384 backend/tests/test_research_display_receipts.py
+4acd0ddc35a40e7d0552983dfb3fc088cc50a9a0 backend/tests/test_retained_curves.py
+25b4e8ec28254886fd3938696a2a201e327316be backend/tests/test_retained_performance.py
+4ecbc7d2a7e77a5cf540708aa0d64a5a02865476 backend/tests/test_saved_protection.py
+6f9769a2a0efa9588fd8f597c806f12d70e4e2f9 backend/tests/test_saved_protection_account_evidence.py
+c42d488386748e3baac8fc6b500db65e253cab3d backend/tests/test_stale_retry_receipt_lifecycle.py
+d62a61ed476a91d0de3f2999a1a071c9598c16e1 backend/tests/test_tail_display_receipts.py
+8fe9b96b79b923b333edd3a0051209100c840ae0 backend/tests/test_tracker_passive_display.py
+ff57e5c399d15fcb26f463b4830b562f6ad9c400 backend/tests/test_trade_journal_receipts.py
+8a7cd48aaa3f68c9307caa1337035ebdbd557034 backend/tests/test_truth_review_passive_display.py
+1af2842429c3406a8aea0f5d4920f0017602d375 docs/LOTTERY_RISK_EVIDENCE_REVIEW.md
+1deb1d0ec83528de57ed402e2b906db2e8a29137 docs/PM_ENTRY_REPAIR_REVIEW.md
+5bff1fb4cb82afd4a4ea4029c53d2b091aa4b0b0 frontend/scripts/fixture-ui-audit.cjs
+70ccab9062a094a2c41a737e9bde9a7b69348957 frontend/src/components/ChartIdentity.test.jsx
+a7c726d9ae2fdfe277f9e8cb3d91c92c96780215 frontend/src/components/CommandCenterLayout.test.jsx
+55a9484f0e09cd0fafedf2f36a7f2fcaddb69386 frontend/src/components/CommandCenterPage.jsx
+ffdb0f4102e41d7b0e1c7f550aef17a7ffe090cc frontend/src/components/CrtShell.jsx
+0f2fc8b9be4a068f23bb118cfc9f706135437461 frontend/src/components/Dashboard.jsx
+3771cf214de5f03551f7afa362b948eba6963153 frontend/src/components/DisplayReadStatus.jsx
+7202287b31d288f70a91a1d5e011a9f3f3f38dea frontend/src/components/ExecutionGateReceipt.js
+a1adde3f365ee9647dc3b0102de754f01d3d0b5b frontend/src/components/FrontendAuditOct12.test.jsx
+3e85c18205ae956d8dcd6522d3332ea522c39417 frontend/src/components/FrontendConnectivityAudit.test.jsx
+2b319155305e81ccf7c37d9132f8691e468bd8ef frontend/src/components/FrontendEvidenceReceipts.test.jsx
+74d0df7c7ae7934ced31787663a88b477cbee4b8 frontend/src/components/FrontendTransportAudit.test.jsx
+1bf969fbc47a160992a7308bb4b5d69f72ef89f5 frontend/src/components/GeoRiskPage.jsx
+efcca0a5d5f71952e4885d2ab40ba389b87a1173 frontend/src/components/IntegrationReceipt.jsx
+46db06b3a16e3d08e2dfed9a29a4e57961b3e409 frontend/src/components/IntelPage.jsx
+0eab6f2ad9f03934ae29af839ebbdb899e422ebc frontend/src/components/IntelTabDisplayAudit.test.jsx
+60464ff6e114996f3957bf55b70e67008cd759ad frontend/src/components/KronosBattleReceipt.js
+f4c6f08fd12560b87614ad82f388cec69e406dfa frontend/src/components/KronosBattleReceiptFixture.js
+b804f5e7dd3f09b516ac1dc578fa4323276dc96b frontend/src/components/KronosPage.jsx
+b2001e2c3105453c260637184cb4ef559f035a2a frontend/src/components/LearningPage.jsx
+dd42a323f14d9b37ad4118b20fe7fc1b617637c1 frontend/src/components/LotteryPage.jsx
+8a78f89071ea0eca9c924341f5e0d45fe210e8c4 frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+04cc16af89fe7f36316c58bf39567aba57ca7b2d frontend/src/components/OptionsDeskPage.jsx
+2051dc9105a23e83976e3b0f0d57876946ecdecf frontend/src/components/OptionsRiskEvidence.js
+23219a6127d7eeb7c338c23f5952dffd069c3754 frontend/src/components/PageAuditOct12.test.jsx
+bbc8e9b4cb613080f1c71574176e9e72c4555155 frontend/src/components/PerformanceDisplay.test.jsx
+714fa66e5cb58927c0b80f9fa8ec5acc076dcdd6 frontend/src/components/PerformancePage.jsx
+1ca2f994419bccecf3050003fc9d60efcd8e86de frontend/src/components/PharmaPage.jsx
+0f04dd891f0e055f6f31bea2b9cdcb17bbc442f0 frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+8f733d7936d7604fefe9992bd3187c42a6466ab3 frontend/src/components/PortfolioManagerPage.jsx
+83afefb0ddc9bb6204b38554943a49dbe2587763 frontend/src/components/PublicProtection.jsx
+1c0a7a3591d8e09a626f126ecfda9f970c451403 frontend/src/components/PublicProtection.test.jsx
+05164fcc695e3576bbae31af6350412162a8cc73 frontend/src/components/QualityPage.jsx
+f1a9249862ec49ae0460e25f7d83d54a0fa67d6a frontend/src/components/ResearchDisplay.test.jsx
+76c9ebf088e73d364ceb2a233ee2033b705ac3e6 frontend/src/components/ResearchTabsDisplayAudit.test.jsx
+f8323ae1c16891b57aca16a1c2ceacd5273129c7 frontend/src/components/ScannerDisplay.test.jsx
+88ebfdb5a637ad8663a534d6d8e4623d1636040d frontend/src/components/ScannerEntryEvidence.js
+37e315be1cd1d2428ca899a40d99adb87bb0c1a5 frontend/src/components/SettingsDisplay.test.jsx
+077529186613ecd0a7d665c6f199735c96cea982 frontend/src/components/SettingsPage.jsx
+b5ce8d9285b3e448d2bf87f29eccf9de03d24d52 frontend/src/components/ShellAuditOct12.test.jsx
+b852b3a16dca1847c751bff051d9b938c2330f4b frontend/src/components/StartupGate.jsx
+3a7fb9ba665806dc830364e41d6a09aa11edae56 frontend/src/components/SystemDiagnosticReceipt.js
+a97a1d0f42f7aefeafa5a6c4bca64b182afa736c frontend/src/components/SystemDiagnosticReceipt.test.js
+9569dd851ab87d1d178e3c618706c2057194ed5f frontend/src/components/TickerDisplay.test.jsx
+0c74d4fc3804dc8886d94197fbe6952e8e0bf8ec frontend/src/components/TickerPage.jsx
+0dbe1bbcb152b96e6b2c77ce7d2b4a071aeed70f frontend/src/components/TradeFloorPage.jsx
+53e0189ee7e00ae4242ec9fb33db06e7837c306b frontend/src/components/TradeJournalDisplay.test.jsx
+58cc3858c3f9f67c911f0679c70ab662b949f4db frontend/src/components/TradeJournalPage.jsx
+6add52bbd05dd50756eebaab32432abfb3fc6875 frontend/src/components/TradingLegacyLotteryDisplay.test.jsx
+35a138468089888608e659a639df43407fe77ea8 frontend/src/components/TradingViewMiniChart.jsx
+322984fc31ba9ab3429122c644c183a784115e7d frontend/src/components/TruthReviewPage.jsx
+3aeaaac8d489fa0ff4e1bf3b51436fa728a8fa23 frontend/src/components/Workbench.test.jsx
+211e8df681a3370751003339aec1161d17a9c51a frontend/src/components/geoDisplay.js
+aea77a5b078b2ee566b96913ecd9643068bba884 frontend/src/components/guardedPost.js
+2d284cb2a2b412f89a4913651ce4b1b2475b558e frontend/src/components/retainedCurve.js
+256974bca37b5f8fcfc1a5140aeb8ccb4ce8c697 frontend/src/config.js
+5e326a7734f56787240980d31225eebd1f4bf69a frontend/src/hooks/useDisplayResource.js
+288c2816eaadc7bdaee125b2a851564451ca1634 frontend/src/hooks/useDisplayResource.test.js
+0aca70992737e8c1fdc6bec66e8176c3f4d2d5ea frontend/src/testFixtures/terminalApiRoutes.json
+27ea2d7252ffaaf733c97e05efeca1c6cad877ec frontend/src/testFixtures/terminalAuditFixtures.json
+```
