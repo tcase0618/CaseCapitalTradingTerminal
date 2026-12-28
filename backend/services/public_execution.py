@@ -2250,7 +2250,18 @@ async def _reconcile_public_phase_exits(
             cumulative_qty = _num(order.get("filledQuantity") or order.get("filled_quantity"))
             prior_qty = _num(trade.get("public_phase_filled_qty"))
             delta_qty = max(0.0, cumulative_qty - prior_qty)
-            fill_price = _num(order.get("averagePrice") or order.get("average_price") or order.get("limitPrice") or order.get("limit_price"))
+            fill_price = _num(order.get("averagePrice") or order.get("average_price"))
+            lot_qty = _num(trade.get("qty_total"), _qty(trade) + prior_qty)
+            lot_qty = min(lot_qty, _qty(trade) + prior_qty)
+            if fill_price <= 0 or cumulative_qty <= 0 or lot_qty <= 0 or cumulative_qty > lot_qty + 1e-8:
+                reason = "phase_fill_price_unverified" if fill_price <= 0 else "phase_fill_quantity_unverified"
+                await db.tf_trades.update_one(
+                    {"client_order_id": trade.get("client_order_id"), "broker_base": BROKER_BASE},
+                    {"$set": {**update, "public_phase_fill_price": None,
+                              "public_phase_receipt_reason": reason}})
+                await _record_exit_attempt_blocked(_symbol(trade), reason)
+                poll_errors += 1
+                continue
             if delta_qty > 0 and fill_price > 0:
                 entry = _num(trade.get("filled_avg_price") or trade.get("entry_price_ref"))
                 await db.public_phase_exits.insert_one(stamped({

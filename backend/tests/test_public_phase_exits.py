@@ -3,6 +3,33 @@ from types import SimpleNamespace
 import pytest
 
 from services import public_execution
+from test_claude_audit_exit_recovery import MemoryCollection
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipt", [
+    {"status": "FILLED", "filledQuantity": 1, "limitPrice": 12},
+    {"status": "FILLED", "filledQuantity": 3, "averagePrice": 12},
+])
+async def test_unverified_phase_receipt_keeps_phase_and_no_priced_exit(monkeypatch, receipt):
+    trade = dict(client_order_id="entry", broker_base="public", ticker="TEST",
+                 status="OPEN", qty_total=2, qty_remaining=2, phase=1,
+                 current_stop=9, public_phase_order_id="phase", public_phase_order_phase=1)
+    db = SimpleNamespace(tf_trades=MemoryCollection([trade]), public_phase_exits=MemoryCollection())
+    alerts = []
+    async def alert(*args):
+        alerts.append(args)
+    class Client:
+        async def get_order(self, order_id):
+            return receipt
+    monkeypatch.setattr(public_execution, "get_db", lambda: db)
+    monkeypatch.setattr(public_execution, "_record_exit_attempt_blocked", alert)
+    await public_execution._reconcile_public_phase_exits(Client(), {})
+    assert trade["status"] == "OPEN" and trade["phase"] == 1
+    assert trade["current_stop"] == 9 and trade["public_phase_order_id"] == "phase"
+    assert trade.get("public_phase_fill_price") is None
+    assert not db.public_phase_exits.rows
+    assert alerts
 
 
 @pytest.mark.asyncio
@@ -88,6 +115,8 @@ def test_no_cap_lottery_plan_never_creates_a_partial_profit_target():
 async def test_public_phase_fill_advances_phase_and_raises_remaining_stop(monkeypatch):
     trade = {
         "client_order_id": "public-entry-2",
+        "qty_total": 10.0,
+        "qty_remaining": 10.0,
         "broker_base": "public",
         "ticker": "RUN",
         "status": "OPEN",
