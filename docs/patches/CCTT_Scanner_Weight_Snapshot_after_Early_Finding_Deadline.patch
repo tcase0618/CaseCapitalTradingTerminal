@@ -1,0 +1,182 @@
+--- a/backend/services/scanner.py
++++ b/backend/services/scanner.py
+@@ -3,6 +3,7 @@
+ single batched Claude call (only thesis/conviction/horizon/stop_loss). 24h cache."""
+ from __future__ import annotations
+ import asyncio
++from copy import deepcopy
+ import hashlib
+ import json
+ import logging
+@@ -22,6 +23,21 @@
+ 
+ def _execution_enabled() -> bool:
+     return os.environ.get("ENABLE_TRADE_EXECUTION", "false").strip().lower() in {"1", "true", "yes", "on"}
++
++
++async def _attach_trade_scores(rows: list[dict[str, Any]]) -> None:
++    """Use one scan-local weight snapshot; no process cache or risk changes."""
++    if not rows:
++        return
++    try:
++        from . import trade_floor_learning as _tfle
++        weights = deepcopy(await _tfle.get_weights())
++        # No suspension inside this loop. Preserve the former ordered prefix
++        # behavior on malformed input, and never turn a lookup error into zero.
++        for row in rows:
++            row["trade_score"] = _tfle.score_from_weights(row.get("signals") or {}, weights)
++    except Exception as exc:
++        logger.warning("trade_score attach failed: %s", exc)
+ 
+ 
+ def _scan_signature(rows: list[dict[str, Any]]) -> str:
+@@ -471,13 +487,7 @@
+ 
+     # v5.0 — attach Trade Score (computed from Trade Floor Engine weights)
+     # MUST happen BEFORE inserting scan_doc so DB rows carry trade_score.
+-    try:
+-        from . import trade_floor_learning as _tfle
+-        for r in final:
+-            sigs = r.get("signals") or {}
+-            r["trade_score"] = await _tfle.get_trade_score(sigs)
+-    except Exception as e:
+-        logger.warning("trade_score attach failed: %s", e)
++    await timed("trade_score_attachment", _attach_trade_scores(final))
+ 
+     signature = _scan_signature(final)
+     previous = await db.scan_results.find_one(
+--- a/backend/services/trade_floor_learning.py
++++ b/backend/services/trade_floor_learning.py
+@@ -79,11 +79,15 @@
+     return (doc or {}).get("weights") or {}
+ 
+ 
+-async def get_trade_score(signals: list[str] | dict[str, Any]) -> float:
+-    """Sum the Trade Floor engine weight × signal contribution."""
+-    weights = await get_weights()
++def score_from_weights(signals: list[str] | dict[str, Any], weights: dict[str, float]) -> float:
++    """Same key order, duplicate-list semantics and rounding as single scoring."""
+     keys = list(signals.keys()) if isinstance(signals, dict) else list(signals)
+     return round(sum(weights.get(k, 0) for k in keys), 2)
++
++
++async def get_trade_score(signals: list[str] | dict[str, Any]) -> float:
++    """Single-score API still reads the current engine weights."""
++    return score_from_weights(signals, await get_weights())
+ 
+ 
+ # ─────── Per-trade learning hooks ───────
+--- a/backend/tests/test_catalyst_timing_receipt.py
++++ b/backend/tests/test_catalyst_timing_receipt.py
+@@ -63,9 +63,10 @@
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_bad_analyst_date_cannot_abort_whole_core_scan(monkeypatch):
++@pytest.mark.parametrize("count",[2,84])
++async def test_bad_analyst_date_cannot_abort_whole_core_scan(monkeypatch,count):
+     from services import scanner, trade_floor, trade_floor_learning, postgres_store, candidate_ledger
+-    symbols = ["BADDATE", "VALID"]
++    symbols = ["BADDATE", "VALID"] + [f"TEST{i:02d}" for i in range(count-2)]
+     raw = {"insider_clusters": [], "high_short_interest": [
+         {"ticker": s} for s in symbols], "upcoming_earnings": [
+         {"ticker": s} for s in symbols]}
+@@ -85,14 +86,15 @@
+     valid_date = (date.today() + timedelta(days=10)).isoformat()
+     mock(scanner.claude_service, "analyze_batch", [
+         {"ticker": "BADDATE", "signal_score": 7, "catalyst_date": "9999-12-31", "stop_loss": 9},
+-        {"ticker": "VALID", "signal_score": 7, "catalyst_date": valid_date, "stop_loss": 9}])
++        {"ticker": "VALID", "signal_score": 7, "catalyst_date": valid_date, "stop_loss": 9}] + [{"ticker":s,"signal_score":7,"catalyst_date":valid_date,"stop_loss":9} for s in symbols[2:]])
+     mock(scanner.learning_engine, "get_weights", {})
+     monkeypatch.setattr(scanner.ticker_hygiene, "filter_rows", lambda rows: {
+         "rows": rows, "rejected": [], "rejected_count": 0})
+     mock(scanner.ticker_hygiene, "record_rejections", None)
+     mock(scanner, "_run_v32_pipeline", {})
+     mock(trade_floor, "regime_status", {})
+-    mock(trade_floor_learning, "get_trade_score", 1)
++    weight_read = AsyncMock(return_value={"weights":{"high_short_interest":0.4,"upcoming_earnings":0.6}})
++    monkeypatch.setattr(trade_floor_learning,"get_db",lambda:Obj(tf_weights=Obj(find_one=weight_read)))
+     mock(candidate_ledger, "build_from_scan", {})
+     mock(postgres_store, "mirror_document", None)
+     mock(postgres_store, "upsert_snapshot", None)
+@@ -108,7 +110,10 @@
+     assert rows["VALID"]["time_target"]["catalyst_status"] == "ESTIMATED"
+     assert rows["VALID"]["signal_score"] == rows["BADDATE"]["signal_score"] == 7
+     db.scan_results.insert_one.assert_awaited_once()
+-    assert len(db.scan_results.insert_one.await_args.args[0]["results"]) == 2
++    persisted = db.scan_results.insert_one.await_args.args[0]["results"]
++    assert len(persisted) == count
++    assert all(r["trade_score"] == 1 for r in persisted)
++    weight_read.assert_awaited_once_with({"_id":"current"})
+     scanner.pnl_tracker.record_scan_picks.assert_awaited_once()
+ 
+ 
+--- /dev/null
++++ b/backend/tests/test_scanner_weight_snapshot.py
+@@ -0,0 +1,66 @@
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++from copy import deepcopy
++import pytest
++from services import scanner,trade_floor_learning as learning
++
++@pytest.mark.asyncio
++async def test_one_snapshot_per_scan_preserves_reference_math_and_order(monkeypatch):
++    weights={"a":1.234,"b":-0.325,"c":4.444}
++    later={"a":100,"b":200}
++    read=AsyncMock(side_effect=[{"weights":weights},{"weights":later}])
++    monkeypatch.setattr(learning,"get_db",lambda:SimpleNamespace(tf_weights=SimpleNamespace(find_one=read)))
++    patterns=[["a","b","a"],{"c":False,"a":999},[],["unknown","b"],["c","b","a"]]
++    rows=[{"ticker":f"T{i}","signals":deepcopy(patterns[i%len(patterns)])} for i in range(84)]
++    before=deepcopy(rows)
++    expected=[round(sum(weights.get(k,0) for k in r["signals"]),2) for r in rows]
++    await scanner._attach_trade_scores(rows)
++    assert [r["trade_score"] for r in rows]==expected
++    assert [{k:v for k,v in r.items() if k!="trade_score"} for r in rows]==before
++    read.assert_awaited_once_with({"_id":"current"})
++    followup=[{"signals":["a","b"]}]
++    await scanner._attach_trade_scores(followup)
++    assert followup[0]["trade_score"]==300
++    assert read.await_count==2
++
++@pytest.mark.asyncio
++async def test_empty_scan_does_not_pull_weights(monkeypatch):
++    read=AsyncMock(side_effect=AssertionError("unexpected"))
++    monkeypatch.setattr(learning,"get_weights",read)
++    await scanner._attach_trade_scores([])
++    read.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_absent_weights_retains_existing_zero_semantics(monkeypatch):
++    read=AsyncMock(return_value=None)
++    monkeypatch.setattr(learning,"get_db",lambda:SimpleNamespace(tf_weights=SimpleNamespace(find_one=read)))
++    rows=[{"signals":["a"]},{"signals":None}]
++    await scanner._attach_trade_scores(rows)
++    assert [r["trade_score"] for r in rows]==[0,0]
++    read.assert_awaited_once()
++
++@pytest.mark.asyncio
++async def test_storage_failure_does_not_fabricate_scores(monkeypatch):
++    read=AsyncMock(side_effect=RuntimeError("storage offline"))
++    monkeypatch.setattr(learning,"get_weights",read)
++    rows=[{"signals":["a"]},{"signals":["b"]}]
++    await scanner._attach_trade_scores(rows)
++    assert all("trade_score" not in r for r in rows)
++    read.assert_awaited_once()
++
++@pytest.mark.asyncio
++async def test_malformed_weight_retains_prior_prefix_failure_semantics(monkeypatch):
++    read=AsyncMock(return_value={"a":2,"bad":None})
++    monkeypatch.setattr(learning,"get_weights",read)
++    rows=[{"signals":["a"]},{"signals":["bad"]},{"signals":["a"]}]
++    await scanner._attach_trade_scores(rows)
++    assert rows[0]["trade_score"]==2 and all("trade_score" not in r for r in rows[1:])
++    read.assert_awaited_once()
++
++@pytest.mark.asyncio
++async def test_single_score_api_retains_original_behavior(monkeypatch):
++    read=AsyncMock(return_value={"a":1.237,"b":-0.1})
++    monkeypatch.setattr(learning,"get_weights",read)
++    assert await learning.get_trade_score(["a","a","b"])==2.37
++    assert await learning.get_trade_score({"a":False,"b":999})==1.14
++    assert read.await_count==2
