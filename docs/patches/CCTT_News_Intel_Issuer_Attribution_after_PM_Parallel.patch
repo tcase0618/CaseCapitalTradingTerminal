@@ -1,0 +1,212 @@
+--- a/backend/services/news_intel.py
++++ b/backend/services/news_intel.py
+@@ -165,13 +165,14 @@
+ 
+ 
+ def _ticker_terms(ticker: str, company: str | None = None) -> str:
+-    terms = [ticker.upper(), "stock"]
++    # The word "stock" is a constraint, never its own OR branch.
++    terms = [f'"{ticker.upper()} stock"', f'"${ticker.upper()}"']
+     if company:
+         cleaned = re.sub(r"[^A-Za-z0-9 &.-]", " ", company)
+         cleaned = re.sub(r"\s+", " ", cleaned).strip()
+         if cleaned:
+-            terms.insert(1, f'"{cleaned}"')
+-    return " OR ".join(terms)
++            terms.insert(0, f'"{cleaned}"')
++    return "(" + " OR ".join(terms) + ") stock"
+ 
+ 
+ def _rss_items(xml_text: str, *, source: str, source_key: str, lane: str, ticker_hint: str | None = None) -> list[dict[str, Any]]:
+@@ -277,35 +278,61 @@
+     return [*MARKET_FEEDS, *DISCOVERY_FEEDS]
+ 
+ 
++# A feed/search hint is provenance, not issuer evidence. Bare symbols and
++# parentheses are ambiguous (LOVE, PLAY, AI, NDAA, etc.).
++_SYMBOL = r"[A-Z][A-Z0-9]{0,5}(?:[.-][A-Z0-9]{1,2})?"
++_EXPLICIT = re.compile(
++    rf"(?<![A-Za-z0-9])(?:\$|(?i:NYSEAMERICAN|NYSE|NASDAQ|AMEX|OTC)\s*:\s*)"
++    rf"({_SYMBOL})(?![A-Za-z0-9])"
++)
++_LEGAL = {"INC", "INCORPORATED", "CORP", "CORPORATION", "LTD", "LIMITED", "PLC", "LLC", "CO", "COMPANY"}
++_COMMON = {"THE", "AND", "OF", "GROUP", "HOLDINGS", "ENTERTAINMENT", "TECHNOLOGIES", "TECHNOLOGY"}
++
++
++def _normalized_words(value: str) -> str:
++    return " ".join(re.findall(r"[A-Z0-9]+", value.upper()))
++
++
++def _issuer_match(name: str, text: str) -> bool:
++    normalized = _normalized_words(name)
++    words = normalized.split()
++    # Require meaningful multiword issuer name or fully spelled legal name.
++    # Single words alone are not sufficient. Do not strip issuer fragments.
++    if len(words) < 2:
++        return False
++    bounded = f" {_normalized_words(text)} "
++    if f" {normalized} " in bounded:
++        return True
++    shortened = list(words)
++    while shortened and shortened[-1] in _LEGAL:
++        shortened.pop()
++    # Permit omission of a legal suffix only for distinctive multiword names.
++    if len([w for w in shortened if w not in _COMMON and w not in _LEGAL]) < 2:
++        return False
++    return f" {' '.join(shortened)} " in bounded
++
++
++def _explicit_symbols(article: dict[str, Any]) -> set[str]:
++    # Keep the original case; lower-case generic words are not ticker markers.
++    text = f"{article.get('title', '')} {article.get('summary', '')}"
++    return set(_EXPLICIT.findall(text))
++
++
+ def _map_tickers(article: dict[str, Any], universe: list[dict[str, str]]) -> list[str]:
+-    haystack = f"{article.get('title', '')} {article.get('summary', '')}".upper()
++    text = f"{article.get('title', '')} {article.get('summary', '')}"
++    explicit = _explicit_symbols(article)
+     mapped: set[str] = set()
+-    if article.get("ticker_hint"):
+-        mapped.add(str(article["ticker_hint"]).upper())
+     for item in universe:
+-        ticker = item["ticker"].upper()
+-        company = (item.get("company") or "").upper()
+-        if re.search(rf"(?<![A-Z]){re.escape(ticker)}(?![A-Z])", haystack):
+-            mapped.add(ticker)
+-        elif company and len(company) > 4 and company in haystack:
++        ticker = str(item.get("ticker") or "").upper()
++        company = str(item.get("company") or "")
++        if ticker and (ticker in explicit or _issuer_match(company, text)):
+             mapped.add(ticker)
+     return sorted(mapped)
+ 
+ 
+ def _extract_discovery_tickers(article: dict[str, Any], active_tickers: set[str]) -> list[str]:
+-    haystack = f"{article.get('title', '')} {article.get('summary', '')}"
+-    candidates: set[str] = set()
+-    patterns = [
+-        r"\b(?:NYSE|NASDAQ|AMEX|NYSEAMERICAN|OTC)\s*:\s*([A-Z][A-Z0-9.]{0,5})\b",
+-        r"\$([A-Z][A-Z0-9.]{0,5})\b",
+-        r"\(([A-Z][A-Z0-9.]{0,5})\)",
+-    ]
+-    for pattern in patterns:
+-        for match in re.findall(pattern, haystack):
+-            ticker = str(match).upper().strip(".")
+-            if ticker and ticker not in TICKER_STOPLIST and ticker not in active_tickers:
+-                candidates.add(ticker)
+-    return sorted(candidates)[:6]
++    # Explicit mentions are research candidates, not proof of listing/eligibility.
++    return sorted(_explicit_symbols(article) - TICKER_STOPLIST - active_tickers)[:6]
+ 
+ 
+ def _score_article(article: dict[str, Any], mapped: list[str]) -> dict[str, Any]:
+@@ -384,7 +411,7 @@
+     db = get_db()
+     cache_key = f"news_intel_latest_{lane}"
+     cached = await db.bot_state.find_one({"_id": cache_key}, {"_id": 0})
+-    if cached and not force_refresh:
++    if cached and cached.get("attribution_version") == 2 and not force_refresh:
+         generated = _parse_dt(cached.get("generated_at"))
+         if generated and (_now() - generated).total_seconds() < CACHE_TTL_SECONDS:
+             return {**cached, "cache": "hit"}
+@@ -421,8 +448,9 @@
+         "generated_at": _now().isoformat(),
+         "cache": "refresh",
+         "provider": "free_rss",
++        "attribution_version": 2,
+         "lane": lane,
+-        "source_note": "Free RSS only: Yahoo Finance ticker feeds, Google News ticker searches, CNBC, MarketWatch.",
++        "source_note": "Free RSS only: Yahoo Finance, Google News, CNBC, MarketWatch. Ticker search hints are not issuer evidence; explicit symbols and supported issuer names are research mentions, not verified catalysts.",
+         "universe": universe,
+         "source_count": len(feeds),
+         "live_source_count": len(live_sources),
+--- /dev/null
++++ b/backend/tests/test_news_attribution.py
+@@ -0,0 +1,86 @@
++import pytest
++from services import news_intel as n
++
++UNIVERSE = [
++    {"ticker":"LOVE", "company":"The Lovesac Company"},
++    {"ticker":"ASAN", "company":"Asana Inc."},
++    {"ticker":"AI", "company":"C3.ai Inc."},
++    {"ticker":"CSIQ", "company":"Canadian Solar Inc."},
++    {"ticker":"PLAY", "company":"Dave & Buster's Entertainment Inc."},
++    {"ticker":"RH", "company":"RH"},
++]
++
++@pytest.mark.parametrize("hint,title", [
++    ("LOVE","Jordan Love DEEP to Christian Watson | Packers vs. Bears"),
++    ("ASAN","Grading Dolphins’ loss to Chargers; plus stock up, stock down"),
++    ("AI","AI’s Impact on Jobs Is Becoming Clearer"),
++    ("CSIQ","Prediction: A $10,000 Investment in Broadcom Stock"),
++    ("PLAY","Cowboys-Jaguars: How to Watch, Listen, Stream in Week 16"),
++    ("RH","Why Cleveland-Cliffs Stock Surged This Week"),
++    (None,"AI washing: how to check a company's AI claims"),
++    (None,"Love the new play in this football game"),
++    ("AI","BREST-AI Outperforms Mirai in 3-Year Breast Cancer Risk Prediction"),
++    ("CSIQ","AT&T (T) Stock Looks Like A Bargain On Earnings"),
++])
++def test_live_mismatches_do_not_map(hint,title):
++    assert n._map_tickers({"ticker_hint":hint,"title":title},UNIVERSE)==[]
++
++@pytest.mark.parametrize("title,expected", [
++    ("NASDAQ:CSIQ announces guidance",["CSIQ"]),
++    ("$LOVE reports quarterly results",["LOVE"]),
++    ("Canadian Solar announces a project",["CSIQ"]),
++    ("C3.ai Inc. reports earnings",["AI"]),
++    ("Asana Inc. reports earnings",["ASAN"]),
++    ("Dave & Buster's Entertainment Inc. results",["PLAY"]),
++    ("NYSE:AI and NASDAQ:CSIQ publish results",["AI","CSIQ"]),
++    ("Broadcom (AVGO) gains; NASDAQ:CSIQ reports earnings",["CSIQ"]),
++])
++def test_explicit_or_full_issuer_evidence(title,expected):
++    assert n._map_tickers({"title":title,"ticker_hint":"RH"},UNIVERSE)==expected
++
++def test_search_is_constrained_not_broad_stock_or():
++    assert " OR STOCK" not in n._ticker_terms("LOVE","The Lovesac Company").upper()
++
++@pytest.mark.parametrize("title",["Clinical trial (FDA) update","Football (LOVE) and clinical (ABC)","Budget (NDAA) affects contractors"])
++def test_discovery_bare_parentheses_are_not_issuer_evidence(title):
++    assert n._extract_discovery_tickers({"title":title},set())==[]
++
++def test_discovery_explicit_symbols_still_work():
++    assert n._extract_discovery_tickers({"title":"NASDAQ:ABCD and $WXYZ earnings"},set())==["ABCD","WXYZ"]
++
++def test_ambiguous_alias_and_substring_not_evidence():
++    assert n._map_tickers({"title":"Canadian Solarization study; asana yoga; RH factor"},UNIVERSE)==[]
++
++@pytest.mark.asyncio
++async def test_unverified_legacy_cache_not_returned(monkeypatch):
++    from unittest.mock import AsyncMock
++    from types import SimpleNamespace
++    cached = {"generated_at":n._now().isoformat(),"articles":[{"title":"Football","tickers":["LOVE"]}]}
++    state = SimpleNamespace(find_one=AsyncMock(return_value=cached),update_one=AsyncMock())
++    snapshots = SimpleNamespace(insert_one=AsyncMock())
++    monkeypatch.setattr(n,"get_db",lambda:SimpleNamespace(bot_state=state,news_intel_snapshots=snapshots))
++    monkeypatch.setattr(n,"_active_universe",AsyncMock(return_value=UNIVERSE))
++    monkeypatch.setattr(n,"_build_feeds",lambda universe:[{"key":"google_love","source":"Google News"}])
++    article={"title":"Jordan Love DEEP to Christian Watson","ticker_hint":"LOVE","source":"Google News"}
++    monkeypatch.setattr(n,"_fetch_feed",AsyncMock(return_value={"ok":True,"articles":[article]}))
++    payload=await n.latest()
++    assert payload["attribution_version"]==2
++    assert payload["articles"][0]["tickers"]==[]
++    assert payload["summary"]["ticker_mapped"]==0
++    assert payload["cache"]=="refresh"
++    assert article["score"]==n._score_article(article,[])["score"]
++    assert cached["articles"][0]["tickers"]==["LOVE"] # historical receipt immutable
++    state.update_one.assert_awaited_once()
++    snapshots.insert_one.assert_awaited_once()
++
++@pytest.mark.asyncio
++async def test_verified_cache_keeps_existing_freshness_behavior(monkeypatch):
++    from unittest.mock import AsyncMock
++    from types import SimpleNamespace
++    cached={"generated_at":n._now().isoformat(),"attribution_version":2,"articles":[{"title":"$LOVE reports earnings","tickers":["LOVE"]}]}
++    monkeypatch.setattr(n,"get_db",lambda:SimpleNamespace(bot_state=SimpleNamespace(find_one=AsyncMock(return_value=cached))))
++    producer=AsyncMock(side_effect=AssertionError("cache hit must not fetch"))
++    monkeypatch.setattr(n,"_active_universe",producer)
++    result=await n.latest()
++    assert result["cache"]=="hit" and result["articles"]==cached["articles"]
++    producer.assert_not_awaited()
