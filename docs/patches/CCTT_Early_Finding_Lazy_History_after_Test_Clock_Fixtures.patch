@@ -1,0 +1,95 @@
+--- a/frontend/src/components/EarlyFindingPage.jsx
++++ b/frontend/src/components/EarlyFindingPage.jsx
+@@ -42,12 +42,13 @@
+ }
+ 
+ function Finding({ row, now, watched, toggle, partial }) {
++  const [expanded, setExpanded] = useState(false);
+   const [hit, prior] = row.events;
+   const returned = prior && prior.index > hit.index + 1 && !partial;
+   const quoteAge = hit.warning || hit.price == null ? "Unverified" : age(hit.quoted, now, 15);
+   return <div style={{ borderTop: hairline, padding: "14px 0" }}>
+     <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+-      <details style={{ flex: 1, minWidth: 0 }}>
++      <details style={{ flex: 1, minWidth: 0 }} onToggle={event => setExpanded(event.currentTarget.open)}>
+         <summary style={{ cursor: "pointer", color: labelLight }}>
+           <strong style={{ color: accent, fontSize: 15 }}>{row.ticker}</strong>
+           {" · "}{hit.index ? "Prior hit" : "Latest scan"} · {hit.period} · {clock(hit.at)}
+@@ -57,7 +58,7 @@
+             <span>{row.events.length} scan(s) · {returned ? "Returned after gap" : prior ? "Repeat" : "First in window"}<br/>Avg vol {hit.average_volume?.toLocaleString() ?? "Unknown"}</span>
+           </div>
+         </summary>
+-        <div style={{ marginTop: 12, padding: 12, background: cardBg }}>
++        {expanded && <div style={{ marginTop: 12, padding: 12, background: cardBg }}>
+           <b>{hit.screen}</b> · {hit.conflict ? "Conflicting copies. Showing first record." : hit.screen === "Unknown" ? "Missing or malformed signal list." : hit.signals.length + " distinct scanner tags against a minimum of 2."}
+           {hit.signals.map(tag => <div key={tag} style={{ margin: "6px 0", color: accent2 }}>
+             {questions[tag] && typeof questions[tag] === "string" ? questions[tag] : tag + " · Verify the source, date and scale of this signal."}
+@@ -69,7 +70,7 @@
+           {row.events.map(e => <div key={e.at} style={{ borderTop: hairline, marginTop: 8, paddingTop: 8 }}>
+             {clock(e.at)} · {e.period} · {e.screen} · {tags(e)} · Score {e.score ?? "—"} · {price(e)} · Quote {clock(e.quoted)}
+           </div>)}
+-        </div>
++        </div>}
+       </details>
+       <button style={{ ...control, color: watched ? accent : labelLight }} aria-pressed={watched} onClick={toggle}>{watched ? "Saved" : "+ Watch"}</button>
+     </div>
+--- /dev/null
++++ b/frontend/src/components/EarlyFindingHistory.test.js
+@@ -0,0 +1,57 @@
++import { act } from "react";
++import { createRoot } from "react-dom/client";
++import Page from "./EarlyFindingPage";
++import useDisplayResource from "../hooks/useDisplayResource";
++jest.mock("./CrtShell", () => ({ tokens: {}, CrtShell: ({ children }) => children, Card: ({ children, action }) => <>{action}{children}</>, Stat: () => null }));
++jest.mock("../hooks/useDisplayResource", () => jest.fn());
++
++const asOf="2026-12-28T20:16:00Z";
++const event=(i,extra={})=>({at:new Date(Date.parse(asOf)-(i+1)*60e3).toISOString(), signals:["insider_cluster_buy","upcoming_earnings"], screen:"Pass",price:2,score:i,quoted:asOf,index:i,period:"Current session",...extra});
++const data=(count=45,depth=24)=>({as_of:asOf,latest:event(0).at,latest_count:count,snapshots:24,rows:Array.from({length:count},(_,i)=>({ticker:"T"+String(count-i).padStart(2,"0"),events:Array.from({length:depth},(_,j)=>event(j))}))});
++let element,root,refresh;
++beforeEach(()=>{global.IS_REACT_ACT_ENVIRONMENT=true;localStorage.clear();element=document.createElement("div");document.body.append(element);root=createRoot(element);refresh=jest.fn();});
++afterEach(async()=>{await act(async()=>root.unmount());element.remove();});
++function receipt(value,extra={}){useDisplayResource.mockReturnValue({data:value,refresh,updatedAt:Date.now(),...extra});}
++async function render(){await act(async()=>root.render(<Page/>));}
++function find(ticker){return [...element.querySelectorAll("details")].find(x=>x.querySelector("summary strong").textContent===ticker);}
++async function toggle(detail,open){await act(async()=>{detail.open=open;detail.dispatchEvent(new Event("toggle",{bubbles:false}));});}
++const countHistory=()=>[...element.querySelectorAll("details")].filter(d=>d.textContent.includes("Catalyst date unverified")).length;
++function select(label,value){const s=element.querySelector('select[aria-label="'+label+'"]');s.value=value;s.dispatchEvent(new Event("change",{bubbles:true}));}
++
++test("45 x 24 retained observations: collapsed rows do not mount evidence, opening shows the entire history",async()=>{
++  receipt(data());const start=performance.now();await render();const ms=performance.now()-start;
++  console.log("EARLY_FINDING_RENDER",element.querySelectorAll("*").length,"nodes",ms.toFixed(1),"ms");
++  expect(element.querySelectorAll("details")).toHaveLength(45);
++  expect(element.textContent).toContain("24 scan(s)");
++  expect(countHistory()).toBe(0);
++  const t=find("T45");await toggle(t,true);
++  expect(t.textContent).toContain("Catalyst date unverified");
++  expect(t.textContent).toContain("Score 23");
++  expect(countHistory()).toBe(1);
++  expect(t.querySelectorAll("summary")).toHaveLength(1);
++  expect(refresh).not.toHaveBeenCalled();
++  await toggle(t,false);expect(countHistory()).toBe(0);
++  await toggle(t,true);
++  expect(t.textContent.match(/Catalyst date unverified/g)).toHaveLength(1);
++});
++
++test("open state stays on the same ticker through sorting and retained refresh; watch filtering works",async()=>{
++  const original=data(3,4);receipt(original);await render();
++  const t=find("T03");await toggle(t,true);
++  await act(async()=>select("Sort","Ticker A–Z"));
++  expect(element.querySelector("details summary strong").textContent).toBe("T01");
++  expect(find("T03")).toBe(t);expect(t.textContent).toContain("Score 3");
++  receipt({...original,rows:original.rows.map(r=>r.ticker==="T03"?{...r,events:[event(0,{score:99}),...r.events.slice(1)]}:r)},{error:new Error("retained")});
++  await render();expect(find("T03")).toBe(t);expect(t.textContent).toContain("Score 99");expect(countHistory()).toBe(1);
++  const watch=t.parentElement.querySelector("button");await act(async()=>watch.click());expect(watch.getAttribute("aria-pressed")).toBe("true");
++  const watchlist=[...element.querySelectorAll("button")].find(b=>b.textContent==="Watchlist");await act(async()=>watchlist.click());
++  expect(element.querySelectorAll("details")).toHaveLength(1);expect(find("T03")).toBe(t);
++  expect(refresh).not.toHaveBeenCalled();
++});
++
++test("filtering out an expanded ticker releases its history; showing it again is collapsed",async()=>{
++  receipt(data(3,4));await render();await toggle(find("T03"),true);
++  await act(async()=>select("Outcome","Fail"));expect(element.querySelectorAll("details")).toHaveLength(0);
++  await act(async()=>select("Outcome","All outcomes"));expect(element.querySelectorAll("details")).toHaveLength(3);
++  expect(find("T03").open).toBe(false);expect(countHistory()).toBe(0);
++});
