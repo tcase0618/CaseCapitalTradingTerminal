@@ -1,0 +1,287 @@
+--- a/backend/services/pricer.py
++++ b/backend/services/pricer.py
+@@ -82,13 +82,24 @@
+         return False
+ 
+ 
++def _positive_price(value: Any) -> float | None:
++    """Provider price values may be decimal strings, but not booleans or nonfinite values."""
++    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
++        return None
++    try:
++        price = float(value)
++        return price if math.isfinite(price) and price > 0 else None
++    except (TypeError, ValueError, OverflowError):
++        return None
++
++
+ def _parse_provider_ts(value: Any) -> datetime | None:
+-    if not value:
++    if not isinstance(value, (str, datetime)) or not value:
+         return None
+     try:
+         ts = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+-        if ts.tzinfo is None:
+-            ts = ts.replace(tzinfo=timezone.utc)
++        if ts.tzinfo is None or ts.utcoffset() is None:
++            return None  # A timezone-free provider timestamp cannot establish freshness.
+         return ts.astimezone(timezone.utc)
+     except Exception:
+         return None
+@@ -98,7 +109,10 @@
+     ts = _parse_provider_ts(provider_ts)
+     if not ts:
+         return None
+-    return max(0.0, (_now() - ts).total_seconds())
++    elapsed = (_now() - ts).total_seconds()
++    # Preserve the existing two-second skew budget, but don't report larger
++    # future observations as a zero-age quote.
++    return max(0.0, elapsed) if elapsed >= -2 else None
+ 
+ 
+ def _live_price_max_age_seconds() -> int:
+@@ -152,8 +166,8 @@
+                 return None
+             data = r.json()
+             trade = data.get("trade") or {}
+-            price = trade.get("p")
+-            if not price:
++            price = _positive_price(trade.get("p"))
++            if price is None:
+                 return None
+             age_s = _age_seconds(trade.get("t"))
+             is_delayed = (feed or "").lower() == "delayed_sip"
+@@ -162,7 +176,7 @@
+             if feed:
+                 source = f"{source}_{feed}"
+             return {
+-                "price": float(price),
++                "price": price,
+                 "source": source,
+                 "provider_ts": trade.get("t"),
+                 "age_seconds": round(age_s, 2) if age_s is not None else None,
+@@ -181,7 +195,7 @@
+     meta = await _alpaca_trade_meta(ticker, feed=os.environ.get("ALPACA_STOCK_FEED") or None)
+     if not meta:
+         meta = await _alpaca_trade_meta(ticker, feed="iex")
+-    return float(meta["price"]) if meta and meta.get("price") else None
++    return _positive_price(meta.get("price")) if isinstance(meta, dict) else None
+ 
+ 
+ def _equity_quote_index(rows, targets):
+@@ -254,8 +268,8 @@
+             quote = _batch.get(ticker, {})
+             if str(quote.get("outcome", "SUCCESS")).upper() != "SUCCESS":
+                 quote = {}
+-            price = quote.get("lastPrice") or quote.get("last") or quote.get("price") or quote.get("close")
+-            if price is not None and math.isfinite(float(price)) and float(price) > 0:
++            price = _positive_price(quote.get("lastPrice") or quote.get("last") or quote.get("price") or quote.get("close"))
++            if price is not None:
+                 # The displayed last price must use its own trade timestamp,
+                 # not a newer bid/ask update or the local request time.
+                 provider_ts = quote.get("lastTimestamp") or quote.get("updatedAt") or quote.get("timestamp")
+@@ -299,9 +313,12 @@
+         except Exception as exc:
+             logger.debug("alpaca quote %s feed %s failed: %s", ticker, feed, exc)
+             continue
+-        if not meta:
++        if not isinstance(meta, dict) or _positive_price(meta.get("price")) is None:
++            continue
++        if meta.get("ticker") is not None and meta.get("ticker") != ticker:
+             continue
+         meta = dict(meta)
++        meta["price"] = _positive_price(meta["price"])
+         provider_ts = _parse_provider_ts(meta.get("provider_ts"))
+         age_s = _age_seconds(meta.get("provider_ts"))
+         delayed = bool(meta.get("delayed") or feed == "delayed_sip")
+@@ -310,15 +327,16 @@
+             if delayed and max_age_seconds is None else max_age
+         )
+         fresh = bool(
+-            (not delayed or max_age_seconds is None) and meta.get("fresh") and provider_ts
++            (not delayed or max_age_seconds is None) and meta.get("fresh") is True and provider_ts
+             and provider_ts <= _now() + timedelta(seconds=2)
+             and age_s is not None and age_s <= effective_max_age
+         )
+         meta.update({
+             "ticker": ticker,
++            "age_seconds": round(age_s, 2) if age_s is not None else None,
+             "fresh": fresh,
+             "delayed": delayed,
+-            "execution_eligible": bool(fresh and not delayed and meta.get("execution_eligible")),
++            "execution_eligible": bool(fresh and not delayed and meta.get("execution_eligible") is True),
+             "premarket_confirmed": bool(fresh and not delayed),
+             "warning": "alpaca_delayed_sip_15m" if delayed else (None if fresh else "alpaca_trade_timestamp_stale"),
+         })
+@@ -336,19 +354,19 @@
+     if max_age_seconds is not None:
+         # The price-only Finnhub helper cannot prove a caller's timestamp budget.
+         return empty
+-    fh_price = await _finnhub_quote(ticker)
++    fh_price = _positive_price(await _finnhub_quote(ticker))
+     if fh_price is not None:
+         return {
+             "ticker": ticker,
+             "price": float(fh_price),
+             "source": "finnhub_quote",
+-            "provider_ts": _now().isoformat(),
+-            "age_seconds": 0,
+-            "fresh": True,
++            "provider_ts": None,
++            "age_seconds": None,
++            "fresh": False,
+             "premarket_confirmed": False,
+             "delayed": True,
+             "execution_eligible": False,
+-            "warning": "not_confirmed_24h_market",
++            "warning": "finnhub_price_timestamp_unverified",
+         }
+ 
+     return empty
+@@ -406,6 +424,14 @@
+             except Exception as exc:
+                 meta = {"ticker": t, "price": None, "source": "unavailable", "fresh": False,
+                         "execution_eligible": False, "warning": type(exc).__name__}
++            # Do not publish or cache a malformed/wrong-symbol result even if
++            # an upstream adapter unexpectedly violates its contract.
++            if (not isinstance(meta, dict) or meta.get("ticker") != t or
++                    (meta.get("price") is not None and _positive_price(meta.get("price")) is None) or
++                    (meta.get("price") is None and any(meta.get(k) for k in ("fresh", "premarket_confirmed", "execution_eligible")))):
++                meta = {"ticker": t, "price": None, "source": "unavailable", "provider_ts": None,
++                        "age_seconds": None, "fresh": False, "premarket_confirmed": False,
++                        "execution_eligible": False, "warning": "invalid_price_evidence"}
+             if t in errors:
+                 meta = {**meta, "public_read_error": errors[t]}
+             return t, meta
+@@ -524,10 +550,7 @@
+         if r.status_code != 200:
+             return None
+         data = r.json()
+-        price = data.get("c")
+-        if price is None or price == 0:
+-            return None
+-        return float(price)
++        return _positive_price(data.get("c"))
+     except Exception as e:
+         logger.debug("finnhub quote %s failed: %s", ticker, e)
+         return None
+--- a/backend/tests/test_pricer_discovery_fallback.py
++++ b/backend/tests/test_pricer_discovery_fallback.py
+@@ -166,3 +166,117 @@
+         live.assert_awaited_once_with("TEST", max_age_seconds=90)
+     assert result == {"TEST": meta}
+     assert update.call_args.args[1]["$set"]["provider_ts"] == meta["provider_ts"]
++
++
++@pytest.mark.parametrize("invalid", [True, False, float("nan"), float("inf"), float("-inf"), -5, 0, "NaN", "Infinity", "invalid", [], {}])
++def test_malformed_public_price_cannot_preempt_valid_alpaca(providers, invalid):
++    providers.quote.update(lastPrice=invalid, lastTimestamp=NOW.isoformat())
++    providers.alpaca.return_value=trade()
++    result=asyncio.run(pricer.live_price_meta("TEST"))
++    assert result["source"]=="alpaca_latest_trade"
++    assert result["price"]==101
++    assert result["fresh"] is True
++
++
++@pytest.mark.parametrize("invalid", [True, False, float("nan"), float("inf"), float("-inf"), -5, 0, "NaN", "Infinity", "invalid", [], {}])
++def test_malformed_alpaca_price_cannot_preempt_valid_later_feed(providers, invalid):
++    providers.quote["lastTimestamp"]=(NOW-timedelta(hours=2)).isoformat()
++    providers.alpaca.side_effect=[{**trade(),"price":invalid},trade()]
++    result=asyncio.run(pricer.live_price_meta("TEST"))
++    assert result["source"]=="alpaca_latest_trade" and result["price"]==101
++    assert providers.alpaca.await_count==2
++
++
++def test_finnhub_price_only_fallback_is_not_a_provider_time_receipt(monkeypatch, providers):
++    monkeypatch.setattr(pricer,"_public_configured",lambda:False)
++    result=asyncio.run(pricer.live_price_meta("TEST"))
++    assert result["price"]==99 and result["source"]=="finnhub_quote"
++    assert result["provider_ts"] is None and result["age_seconds"] is None
++    assert result["fresh"] is False and result["execution_eligible"] is False
++    assert result["premarket_confirmed"] is False
++    assert result["warning"]
++
++
++@pytest.mark.parametrize("invalid", [True, False, float("nan"),float("inf"),-1,0,"NaN","bad",{},[]])
++def test_finnhub_invalid_price_remains_unavailable(monkeypatch, providers, invalid):
++    monkeypatch.setattr(pricer,"_public_configured",lambda:False)
++    providers.finnhub.return_value=invalid
++    result=asyncio.run(pricer.live_price_meta("TEST"))
++    assert result["price"] is None and result["source"]=="unavailable"
++    assert result["fresh"] is False and result["execution_eligible"] is False
++
++
++def test_valid_public_numeric_string_and_zoned_timestamp_preserved(providers):
++    providers.quote.update(lastPrice="100.25",lastTimestamp=NOW.isoformat())
++    result=asyncio.run(pricer.live_price_meta("TEST"))
++    assert result["price"]==100.25 and result["fresh"] is True
++    assert result["provider_ts"]==NOW.isoformat()
++
++
++@pytest.mark.parametrize("ts",["2026-11-18","2026-11-18T15:00:00","bad",(NOW+timedelta(seconds=10)).isoformat()])
++def test_unzoned_or_future_public_clock_not_fresh(providers,ts):
++    providers.quote["lastTimestamp"]=ts
++    result=asyncio.run(pricer.live_price_meta("TEST"))
++    assert result["source"]=="public_quote" and result["price"]==100
++    assert result["fresh"] is False and result["execution_eligible"] is False
++    assert result["age_seconds"] is None
++
++
++def test_alpaca_age_is_recomputed_from_zoned_observation(providers):
++    providers.quote["lastTimestamp"]=(NOW-timedelta(hours=2)).isoformat()
++    old={**trade(120),"age_seconds":0}
++    providers.alpaca.side_effect=[old, None]
++    result=asyncio.run(pricer.live_price_meta("TEST",max_age_seconds=90))
++    assert result["source"]=="public_quote"       # incumbent stale-Public precedence
++    providers.alpaca.side_effect=[old,None]
++    # No Public mark; preserve stale Alpaca but derive its own age, not helper's claim.
++    providers.quote["lastPrice"]=None
++    result=asyncio.run(pricer.live_price_meta("TEST",max_age_seconds=90))
++    assert result["source"]=="alpaca_latest_trade" and result["price"]==101
++    assert result["age_seconds"]==120 and not result["fresh"]
++
++
++@pytest.mark.parametrize("invalid",[True,False,float("nan"),float("inf"),-1,0,"bad",None])
++def test_batch_invalid_price_cannot_be_cached_or_returned(monkeypatch,invalid):
++    monkeypatch.setattr(pricer,"_public_configured",lambda:False)
++    meta={"ticker":"TEST",**trade(),"price":invalid}
++    monkeypatch.setattr(pricer,"live_price_meta",AsyncMock(return_value=meta))
++    update=AsyncMock()
++    monkeypatch.setattr(pricer,"get_db",lambda:SimpleNamespace(price_cache=SimpleNamespace(update_one=update)))
++    result=asyncio.run(pricer.batch_live_price_meta(["TEST"]))
++    assert result["TEST"]["price"] is None
++    assert result["TEST"]["fresh"] is False and result["TEST"]["execution_eligible"] is False
++    assert update.await_count==0
++
++
++def test_batch_price_identity_mismatch_does_not_cache_another_ticker(monkeypatch):
++    monkeypatch.setattr(pricer,"_public_configured",lambda:False)
++    monkeypatch.setattr(pricer,"live_price_meta",AsyncMock(return_value={"ticker":"OTHER",**trade()}))
++    update=AsyncMock()
++    monkeypatch.setattr(pricer,"get_db",lambda:SimpleNamespace(price_cache=SimpleNamespace(update_one=update)))
++    result=asyncio.run(pricer.batch_live_price_meta(["TEST"]))
++    assert result["TEST"]["ticker"]=="TEST" and result["TEST"]["price"] is None
++    assert update.await_count==0
++
++
++@pytest.mark.parametrize("invalid",[True,False,float("nan"),float("inf"),-1,0,"bad",None])
++def test_direct_alpaca_provider_parser_rejects_bad_price(monkeypatch,invalid):
++    monkeypatch.setattr(pricer,"_alpaca_credentials",lambda:("fake","fake"))
++    monkeypatch.setattr(pricer,"_now",lambda:NOW)
++    response=SimpleNamespace(status_code=200,json=lambda:{"trade":{"p":invalid,"t":NOW.isoformat()}})
++    class C:
++        def __init__(self,**kwargs):pass
++        async def __aenter__(self):return self
++        async def __aexit__(self,*args):pass
++        async def get(self,*args,**kwargs):return response
++    monkeypatch.setattr(pricer.httpx,"AsyncClient",C)
++    assert asyncio.run(pricer._alpaca_trade_meta("TEST")) is None
++
++
++@pytest.mark.parametrize("invalid",[True,False,float("nan"),float("inf"),-1,0,"bad",None])
++def test_direct_finnhub_provider_parser_rejects_bad_price(monkeypatch,invalid):
++    monkeypatch.setattr(pricer,"FINNHUB_KEY","fake")
++    monkeypatch.setattr(pricer,"_finnhub_throttle",AsyncMock())
++    response=SimpleNamespace(status_code=200,json=lambda:{"c":invalid})
++    monkeypatch.setattr(pricer,"_get_client",AsyncMock(return_value=SimpleNamespace(get=AsyncMock(return_value=response))))
++    assert asyncio.run(pricer._finnhub_quote("TEST")) is None
