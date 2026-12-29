@@ -1,0 +1,459 @@
+diff --git a/backend/services/shadow_lineage.py b/backend/services/shadow_lineage.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/shadow_lineage.py
+@@ -0,0 +1,177 @@
++"""Research-only observation lineage. Never used to grant entry authority.
++
++The existing shadow ID names a PM route, not the immutable discovery row.
++Carry the actual source identity forward from the existing ledger write.
++A write receipt is only a candidate link until independent readback.
++"""
++from __future__ import annotations
++
++from collections import Counter, defaultdict
++from datetime import datetime
++import hashlib
++import json
++import math
++
++_FIELDS = (
++    "observation_id", "cycle_id", "ticker", "screener_id", "observed_at",
++    "scanner_family", "strategy_lane", "strategy_version", "pm_routable", "read_only",
++    "entry_price", "entry_quote_timestamp", "entry_quote_age_seconds", "entry_price_source",
++    "signals", "signal_groups", "independent_signal_count", "case_score", "strategy_confidence",
++    "target", "target_source", "target_is_proxy", "stop", "risk_plan_source",
++)
++
++
++def _stamp(value):
++    try:
++        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return dt if dt.tzinfo and dt.utcoffset() is not None else None
++    except (AttributeError, TypeError, ValueError, OverflowError):
++        return None
++
++
++def _identity(cycle, ticker, screener):
++    return hashlib.sha256(f"{cycle}|{ticker.upper()}|{screener}".encode()).hexdigest()[:32]
++
++
++def _fingerprint(row):
++    return hashlib.sha256(json.dumps({k: row.get(k) for k in _FIELDS}, sort_keys=True,
++                                    separators=(",", ":"), allow_nan=False).encode()).hexdigest()
++
++
++def _valid_identity(ref):
++    if not isinstance(ref, dict):
++        return False
++    cycle, ticker, screener = (ref.get(k) for k in ("cycle_id", "ticker", "screener_id"))
++    return (all(isinstance(v, str) and v and v.strip() == v for v in (cycle, ticker, screener))
++            and ticker == ticker.upper()
++            and ref.get("observation_id") == _identity(cycle, ticker, screener)
++            and _stamp(ref.get("observed_at")) is not None)
++
++
++def write_reference(observation, result):
++    """Metadata only; an existing-row claim is not a new immutable receipt."""
++    if not _valid_identity(observation) or not getattr(result, "upserted_id", None):
++        return None
++    try:
++        result = {k: observation.get(k) for k in (
++            "observation_id", "cycle_id", "ticker", "screener_id", "observed_at",
++            "entry_price", "entry_quote_timestamp", "entry_price_source")}
++        result["fingerprint"] = _fingerprint(observation)
++        result["status"] = "WRITE_ACKNOWLEDGED_READBACK_REQUIRED"
++        return result
++    except (TypeError, ValueError, OverflowError):
++        # Malformed diagnostic data must not change the original scan result.
++        return None
++
++
++def decision_lineage(row):
++    sources = row.get("_entry_strategy_rows") or [row]
++    if len(sources) != 1:
++        return {"status": "AMBIGUOUS_MERGED_SOURCES", "source_count": len(sources)}
++    source = sources[0]
++    ref = source.get("_source_observation_ref")
++    if not _valid_identity(ref) or ref.get("status") != "WRITE_ACKNOWLEDGED_READBACK_REQUIRED":
++        return {"status": "NO_ACKNOWLEDGED_SOURCE"}
++    scanner = source.get("strategy_scanner") or {}
++    sid = str(scanner.get("screener_id") or source.get("source_scan") or "CORE")
++    if ref["ticker"] != str(source.get("ticker") or "").upper() or ref["screener_id"] != sid:
++        return {"status": "SOURCE_IDENTITY_MISMATCH"}
++    return {"status": ref["status"], "reference": dict(ref)}
++
++
++def shadow_link(row, *, cycle_id, core_cycle_id, observed_at):
++    lineage = row.get("source_observation_lineage")
++    lineage = lineage if isinstance(lineage, dict) else {}
++    ref = lineage.get("reference")
++    if not _valid_identity(ref) or lineage.get("status") != "WRITE_ACKNOWLEDGED_READBACK_REQUIRED":
++        return {"status": lineage.get("status") or "NO_ACKNOWLEDGED_SOURCE"}
++    if ref["ticker"] != str(row.get("ticker") or "").upper():
++        return {"status": "SOURCE_IDENTITY_MISMATCH"}
++    if ref["cycle_id"] not in {cycle_id, core_cycle_id}:
++        return {"status": "SOURCE_CYCLE_MISMATCH"}
++    pm_stamp = _stamp(observed_at)
++    if pm_stamp is None or _stamp(ref["observed_at"]) > pm_stamp:
++        return {"status": "SOURCE_TIME_UNVERIFIED"}
++    entry = row.get("entry_strategy")
++    if isinstance(entry, dict) and (entry.get("screener_id") or entry.get("strategy_id")) != ref["screener_id"]:
++        return {"status": "SELECTED_SOURCE_MISMATCH"}
++    return {"status": ref["status"], "reference": dict(ref),
++            "scope": "FULL_CYCLE" if ref["cycle_id"] == cycle_id else "CORE_CYCLE"}
++
++
++def audit_links(observations, contracts):
++    """Offline readback only. Legacy route hashes are diagnostics, not lineage."""
++    by_id = defaultdict(list)
++    for o in observations:
++        if isinstance(o, dict) and isinstance(o.get("observation_id"), str):
++            by_id[o["observation_id"]].append(o)
++    counts = Counter()
++    linked_counts = Counter(s["source_observation_id"] for s in contracts if isinstance(s, dict)
++                            and isinstance(s.get("source_observation_id"), str))
++    matched_ids = set()
++    for shadow in contracts:
++        counts["contracts"] += 1
++        if not isinstance(shadow, dict):
++            counts["malformed_contract"] += 1
++            continue
++        legacy_id = shadow.get("observation_id")
++        if isinstance(legacy_id, str) and len(by_id.get(legacy_id, [])) == 1:
++            counts["legacy_direct_unique"] += 1
++        lineage = shadow.get("source_observation_lineage") or {}
++        ref = lineage.get("reference") if isinstance(lineage, dict) and lineage.get("status") == "WRITE_ACKNOWLEDGED_READBACK_REQUIRED" else None
++        if not _valid_identity(ref) or shadow.get("source_observation_id") != ref["observation_id"]:
++            counts["unbound"] += 1
++            continue
++        scope = lineage.get("scope")
++        expected_cycle = shadow.get("cycle_id") if scope == "FULL_CYCLE" else shadow.get("core_observation_cycle_id") if scope == "CORE_CYCLE" else None
++        shadow_stamp = _stamp(shadow.get("observed_at"))
++        if (shadow.get("ticker") != ref["ticker"] or expected_cycle != ref["cycle_id"]
++                or shadow_stamp is None or _stamp(ref["observed_at"]) > shadow_stamp):
++            counts["conflicting"] += 1
++            continue
++        if linked_counts[ref["observation_id"]] != 1:
++            counts["ambiguous"] += 1
++            continue
++        found = by_id.get(ref["observation_id"], [])
++        if len(found) != 1:
++            counts["ambiguous" if found else "missing_observation"] += 1
++            continue
++        obs = found[0]
++        try:
++            valid = (_valid_identity(obs) and ref.get("fingerprint") == _fingerprint(obs)
++                     and all(ref.get(k) == obs.get(k) for k in ("cycle_id", "ticker", "screener_id",
++                             "observed_at", "entry_price", "entry_quote_timestamp", "entry_price_source")))
++        except (TypeError, ValueError, OverflowError):
++            valid = False
++        if not valid:
++            counts["conflicting"] += 1
++            continue
++        counts["exact_readback"] += 1
++        matched_ids.add(ref["observation_id"])
++        price = obs.get("entry_price")
++        quote = _stamp(obs.get("entry_quote_timestamp"))
++        asof = _stamp(obs.get("observed_at"))
++        if (isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price)
++                or price <= 0 or not quote or not asof or quote > asof
++                or not isinstance(obs.get("entry_price_source"), str) or not obs["entry_price_source"].strip()):
++            counts["missing_quote_evidence"] += 1
++    counts["unmatched_observation_ids"] = len(set(by_id) - matched_ids)
++    return dict(counts)
++
++
++def main():
++    """Read only explicitly supplied local JSON arrays (no database/network)."""
++    import argparse
++    from pathlib import Path
++    parser = argparse.ArgumentParser(description="Audit immutable observation and shadow-contract JSON exports.")
++    parser.add_argument("observations")
++    parser.add_argument("contracts")
++    args = parser.parse_args()
++    data = [json.loads(Path(p).read_text(encoding="utf-8")) for p in (args.observations, args.contracts)]
++    if not all(isinstance(v, list) for v in data):
++        parser.error("Each export must be a JSON array.")
++    print(json.dumps(audit_links(*data), sort_keys=True))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/backend/services/pnl_tracker.py b/backend/services/pnl_tracker.py
+--- a/backend/services/pnl_tracker.py
++++ b/backend/services/pnl_tracker.py
+@@ -118,6 +118,16 @@
+         today = _today_iso()
+     cycle_id = str(scan_doc.get("cycle_id") or scan_doc.get("scan_finished_at") or scan_doc.get("finished_at") or observed_at)
+     written = 0
++    from . import shadow_lineage
++    # Clear inherited references even if a later ledger write fails. Duplicate
++    # natural IDs cannot prove which row was inserted for this cycle.
++    identity_counts = Counter()
++    for r in scan_doc.get("results", []):
++        r.pop("_source_observation_ref", None)
++        if r.get("ticker"):
++            scanner = r.get("strategy_scanner") or {}
++            sid = str(scanner.get("screener_id") or r.get("source_scan") or "CORE")
++            identity_counts[_observation_id(cycle_id=cycle_id, ticker=str(r["ticker"]), screener_id=sid)] += 1
+     try:
+         cohort_seed = await db.bot_state.find_one({"_id":"strategy_cohort_first_seen_seed"},{"_id":0}) or {}
+     except Exception:
+@@ -147,11 +157,16 @@
+             except Exception as exc:
+                 logger.warning("Research first-sighting capture unavailable: %s",type(exc).__name__)
+         observation = _observation_contract(r, cycle_id=cycle_id, observed_at=observed_at, first_strategy_sighting=first_sighting)
+-        await db.strategy_observations.update_one(
++        saved_observation = await db.strategy_observations.update_one(
+             {"observation_id": observation["observation_id"]},
+             {"$setOnInsert": observation},
+             upsert=True,
+         )
++
++        if identity_counts[observation["observation_id"]] == 1:
++            ref = shadow_lineage.write_reference(observation, saved_observation)
++            if ref is not None:
++                r["_source_observation_ref"] = ref
+ 
+         # signal_first_seen remains a ticker-level Core discovery ledger.
+         if include_first_seen:
+diff --git a/backend/services/portfolio_manager.py b/backend/services/portfolio_manager.py
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -633,6 +633,11 @@
+             "reasons": reasons,
+             "cautions": cautions,
+         })
++        # Research lineage follows the exact source used by this evaluation;
++        # merged rows are explicitly ambiguous. Independent evaluations replace
++        # the metadata together with the rest of their selected source decision.
++        from . import shadow_lineage
++        out[-1]["source_observation_lineage"] = shadow_lineage.decision_lineage(row)
+         # Independent entry-price policy candidate, frozen before order routing.
+         # Used for offline replay and shadow observation only.
+         try:
+diff --git a/backend/services/pm_independent_theses.py b/backend/services/pm_independent_theses.py
+--- a/backend/services/pm_independent_theses.py
++++ b/backend/services/pm_independent_theses.py
+@@ -58,6 +58,8 @@
+             result.update(pm_score=0.0,score_breakdown={},signals=[],risk_reward=0.0,target=None,stop=None)
+         result["entry_reprice_contract"]=None
+         result["entry_strategy"]=None
++        # A display representative is not an independently selected thesis.
++        result["source_observation_lineage"]=baseline.get("source_observation_lineage")
+         result["strategy_approvals"]=summaries
+         result["cautions"]=[*result.get("cautions",[]),"Offline candidate: no independently qualified non-Day2 equity thesis."]
+         result["independent_thesis_preview"]={**meta,"result":"NO_INDEPENDENT_EQUITY_APPROVAL"}
+diff --git a/backend/services/strategy_contracts.py b/backend/services/strategy_contracts.py
+--- a/backend/services/strategy_contracts.py
++++ b/backend/services/strategy_contracts.py
+@@ -128,8 +128,10 @@
+     cycle_id: str,
+     observed_at: str | None,
+     persist: bool = True,
++    core_observation_cycle_id: str | None = None,
+ ) -> dict[str, Any]:
+     """Build immutable, forward-only contracts from the frozen PM output."""
++    from . import shadow_lineage
+     tickets = _ticket_map(options_payload)
+     rows: list[dict[str, Any]] = []
+     counts: dict[str, int] = {}
+@@ -144,10 +146,15 @@
+         ticket = tickets.get(ticker)
+         contract = _contract_assessment(row, lifecycle, target, ticket, observed_at)
+         observation_id = pnl_tracker._observation_id(cycle_id=cycle_id, ticker=ticker, screener_id=strategy_id)
++        lineage = shadow_lineage.shadow_link(row, cycle_id=cycle_id,
++                                             core_cycle_id=core_observation_cycle_id, observed_at=observed_at)
+         status = "SHADOW_ONLY" if action in {"ACCUMULATE", "STARTER"} else "NOT_ACTIONABLE"
+         shadow = stamped({
+             "contract_id": f"{observation_id}:shadow",
+-            "observation_id": observation_id,
++            "observation_id": observation_id,  # legacy PM-route identity; not a discovery join
++            "source_observation_id": lineage.get("reference", {}).get("observation_id"),
++            "source_observation_lineage": lineage,
++            "core_observation_cycle_id": core_observation_cycle_id,
+             "cycle_id": cycle_id,
+             "observed_at": observed_at,
+             "version": SHADOW_CONTRACT_VERSION,
+diff --git a/backend/services/terminal_cycle.py b/backend/services/terminal_cycle.py
+--- a/backend/services/terminal_cycle.py
++++ b/backend/services/terminal_cycle.py
+@@ -335,6 +335,9 @@
+     shock_task = asyncio.create_task(timed("pharma_shock_scan", pharma.run_catalyst_shock_scan(triggered_by=triggered_by, force_refresh=True, notify=False)))
+ 
+     scan = await core_task
++    # The Core ledger uses its original cycle ID (often finished_at), before
++    # the coordinator assigns the full-terminal cycle namespace.
++    core_observation_cycle_id = scan.get("cycle_id") or scan.get("finished_at")
+     # Core scans predate full-cycle orchestration and may not carry an id. A
+     # full cycle must always have one so execution idempotency and replay point
+     # to the same immutable PM packet.
+@@ -493,6 +496,7 @@
+             cycle_id=str(scan["cycle_id"]),
+             observed_at=pm_payload.get("generated_at") or scan.get("finished_at"),
+             persist=True,
++            core_observation_cycle_id=core_observation_cycle_id,
+         ),
+     )
+     scan["options_payload"] = options_payload
+diff --git a/backend/tests/test_shadow_observation_lineage.py b/backend/tests/test_shadow_observation_lineage.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_shadow_observation_lineage.py
+@@ -0,0 +1,155 @@
++import asyncio
++from copy import deepcopy
++from datetime import datetime,timezone
++from types import SimpleNamespace
++import pytest
++from services import pnl_tracker, portfolio_manager as pm, strategy_contracts, shadow_lineage
++from test_day2_sequence_and_attribution import source as day2_source
++
++CORE = "2026-12-29T15:00:00+00:00"
++FULL = "full_terminal:"+CORE
++PM = "2026-12-29T15:00:05+00:00"
++QUOTE = "2026-12-29T14:59:59+00:00"
++
++def row(ticker, sid=None, **kw):
++    r = {"ticker":ticker,"price":10,"target":13,"stop_loss":9,"risk":{"score":20},
++         "signals":["MOMENTUM","VOLUME","CATALYST"],"signal_score":10,"trade_score":40,
++         "case_score":80,"price_timestamp":QUOTE,"price_source":"synthetic",
++         "pm_routable":True, "scanner_family":"CORE"}
++    if sid is not None:
++        r.update(source_scan=sid,strategy_scanner={"screener_id":sid,"family":"PHARMA","lane":"EVENT","pm_routable":True},
++                 scanner_family="PHARMA")
++    r.update(kw)
++    return r
++
++def fixture(monkeypatch):
++    calls=[]
++    observations={}
++    class Collection:
++        def __init__(self,name):self.name=name
++        async def update_one(self,q,u,upsert=False):
++            calls.append((self.name,deepcopy(q),deepcopy(u)))
++            if self.name=="strategy_observations":
++                key=q["observation_id"]
++                if key in observations:return SimpleNamespace(matched_count=1,upserted_id=None)
++                observations[key]=deepcopy(u["$setOnInsert"])
++                return SimpleNamespace(matched_count=0,upserted_id=key)
++            return SimpleNamespace(matched_count=0,upserted_id="fixture")
++        async def find_one(self,*a,**kw):return {}
++        async def delete_many(self,*a,**kw):calls.append((self.name,"delete",{}))
++        async def insert_many(self,rows):calls.append((self.name,"insert",deepcopy(rows)))
++    db=SimpleNamespace(**{n:Collection(n) for n in ["strategy_observations","strategy_first_seen","signal_first_seen","signal_performance","bot_state","strategy_shadow_contracts","strategy_shadow_contract_history"]})
++    monkeypatch.setattr(pnl_tracker,"get_db",lambda:db)
++    monkeypatch.setattr(strategy_contracts,"get_db",lambda:db)
++    monkeypatch.setattr(pnl_tracker,"log_activity",lambda *a,**k:asyncio.sleep(0))
++    monkeypatch.setattr(pnl_tracker,"_now",lambda:datetime.fromisoformat(CORE))
++    monkeypatch.setattr(pnl_tracker,"stamped",lambda r:r)
++    monkeypatch.setattr(strategy_contracts,"stamped",lambda r:r)
++    return SimpleNamespace(calls=calls,observations=observations)
++
++async def record(core, specialist):
++    await pnl_tracker.record_scan_picks({"finished_at":CORE,"results":core})
++    await pnl_tracker.record_scan_picks({"cycle_id":FULL,"scan_finished_at":CORE,"results":specialist},include_first_seen=False)
++
++async def shadow(recs,persist=False):
++    return (await strategy_contracts.build_shadow_contracts(recs,options_payload=None,cycle_id=FULL,
++            observed_at=PM,persist=persist,core_observation_cycle_id=CORE))["contracts"]
++
++def evaluate(core,specialist):
++    return pm.evaluate_rows(pm._merge_strategy_rows(core,specialist),equity=1000,mode="BALANCED",regime={"status":"green"})
++
++async def scenario(monkeypatch):
++    f=fixture(monkeypatch)
++    core=[row("AAA"),row("CCC"),row("EEE",price_timestamp=None,price_source=None)]
++    specialist=[row("BBB","EARNINGS_A"),row("CCC","mixed_lane"),row("DDD","lower_lane"),
++                row("FFF","duplicate"),row("FFF","duplicate")]
++    await record(core,specialist)
++    recs=evaluate(core,specialist)
++    shadows=await shadow(recs, persist=True)
++    return f, recs, shadows
++
++@pytest.mark.asyncio
++async def test_exact_lineage_mixed_case_core_cycle_and_ambiguous(monkeypatch):
++    f,recs,shadows=await scenario(monkeypatch)
++    by_t={s["ticker"]:s for s in shadows}
++    assert len(by_t)==6
++    assert by_t["AAA"]["source_observation_id"]==pnl_tracker._observation_id(cycle_id=CORE,ticker="AAA",screener_id="CORE")
++    assert by_t["BBB"]["source_observation_id"]==pnl_tracker._observation_id(cycle_id=FULL,ticker="BBB",screener_id="EARNINGS_A")
++    assert by_t["CCC"]["source_observation_id"] is None
++    assert by_t["CCC"]["source_observation_lineage"]["status"]=="AMBIGUOUS_MERGED_SOURCES"
++    assert by_t["FFF"]["source_observation_id"] is None
++    assert by_t["AAA"]["observation_id"]!=by_t["AAA"]["source_observation_id"]
++    assert by_t["BBB"]["observation_id"]!=by_t["BBB"]["source_observation_id"]
++    a=shadow_lineage.audit_links(list(f.observations.values()),shadows)
++    assert a=={"contracts":6,"exact_readback":4,"legacy_direct_unique":2,
++               "unbound":2,"missing_quote_evidence":1,"unmatched_observation_ids":3}
++    assert all(s["execution_effect"]=="none" for s in shadows)
++    assert len([c for c in f.calls if c[0]=="strategy_shadow_contract_history"])==1
++
++@pytest.mark.asyncio
++async def test_selected_alternative_carries_own_observation(monkeypatch):
++    f=fixture(monkeypatch)
++    a,b=day2_source("DAY2_CONTINUATION",target=20),day2_source("SUPERNOVA",target=15)
++    await record([], [a,b])
++    rec=evaluate([], [a,b])[0]
++    assert rec["entry_strategy"]["strategy_id"]=="lottery_supernova"
++    result=(await shadow([rec]))[0]
++    assert result["source_observation_id"]==b["_source_observation_ref"]["observation_id"]
++    assert result["source_observation_id"]!=a["_source_observation_ref"]["observation_id"]
++
++@pytest.mark.asyncio
++async def test_existing_row_and_stale_reference_do_not_rebind(monkeypatch):
++    f=fixture(monkeypatch)
++    x=row("AAA")
++    await record([x],[])
++    assert "_source_observation_ref" in x
++    await record([x],[])
++    assert "_source_observation_ref" not in x
++    assert (await shadow(evaluate([x],[])))[0]["source_observation_id"] is None
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("kind",["missing","duplicate","fingerprint","scope","duplicate_shadow","wrong_ticker","wrong_mark"])
++async def test_readback_no_guessing(monkeypatch,kind):
++    f=fixture(monkeypatch); x=row("AAA")
++    await record([x],[])
++    s=(await shadow(evaluate([x],[])))[0]
++    obs=list(f.observations.values())
++    if kind=="missing":obs=[]
++    elif kind=="duplicate":obs*=2
++    elif kind=="fingerprint":obs[0]["signals"]=["OTHER"]
++    elif kind=="scope":s["core_observation_cycle_id"]="different"
++    elif kind=="wrong_ticker":s["ticker"]="OTHER"
++    elif kind=="wrong_mark":s["source_observation_lineage"]["reference"]["entry_price"]=999
++    contracts=[s,s] if kind=="duplicate_shadow" else [s]
++    a=shadow_lineage.audit_links(obs,contracts)
++    assert not a.get("exact_readback")
++    assert a.get("conflicting",0)+a.get("missing_observation",0)+a.get("ambiguous",0)==len(contracts)
++
++@pytest.mark.asyncio
++async def test_reference_from_wrong_cycle_cannot_be_shadow_join(monkeypatch):
++    f=fixture(monkeypatch);x=row("AAA")
++    await record([x],[])
++    rec=evaluate([x],[])[0]
++    s=(await strategy_contracts.build_shadow_contracts([rec],options_payload=None,cycle_id="OTHER",
++            observed_at=PM,persist=False))["contracts"][0]
++    assert s["source_observation_id"] is None and s["source_observation_lineage"]["status"]=="SOURCE_CYCLE_MISMATCH"
++
++@pytest.mark.asyncio
++async def test_ledger_write_failure_drops_previous_reference(monkeypatch):
++    f=fixture(monkeypatch);x=row("AAA")
++    await record([x],[])
++    assert x.get("_source_observation_ref")
++    async def failure(*a,**kw):raise RuntimeError("offline write failed")
++    monkeypatch.setattr(pnl_tracker.get_db().strategy_observations,"update_one",failure)
++    with pytest.raises(RuntimeError, match="offline write failed"):
++        await record([x],[])
++    assert "_source_observation_ref" not in x
++
++@pytest.mark.asyncio
++async def test_offline_preview_unqualified_representative_is_not_selected_source(monkeypatch):
++    from test_pm_independent_theses import sources
++    f=fixture(monkeypatch);a,b=sources()
++    await record([a],[b])
++    rec=pm.evaluate_rows(pm._merge_strategy_rows([a],[b]),equity=1000,mode="BALANCED",independent_equity_theses=True)[0]
++    assert rec["entry_strategy"] is None
++    assert (await shadow([rec]))[0]["source_observation_id"] is None
