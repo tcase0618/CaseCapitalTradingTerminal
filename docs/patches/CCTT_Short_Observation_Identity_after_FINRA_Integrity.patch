@@ -1,0 +1,180 @@
+--- a/backend/services/squeeze.py
++++ b/backend/services/squeeze.py
+@@ -59,16 +59,24 @@
+         return
+     db = get_db()
+     now = datetime.now(timezone.utc)
++    symbol = ticker.upper()
++    receipt = now.isoformat()
++    # The collection adapter otherwise keys on ticker alone, so every
++    # later observation is an ON CONFLICT no-op. Explicit receipt identity
++    # retains distinct observations and makes a repeated receipt idempotent.
++    # Do not change the global doc_key policy: legacy rows without _id keep
++    # their original ticker keys and can still be removed by normal pruning.
+     await db.short_history.insert_one({
+-        "ticker": ticker.upper(),
++        "_id": f"short-observation:{symbol}:{receipt}",
++        "ticker": symbol,
+         "short_pct": short_pct,
+-        "ts": now.isoformat(),
++        "ts": receipt,
+         "timestamp_basis": "OBSERVED_LOCAL_RECEIPT_NOT_REPORT_DATE",
+         "report_date_status": "UNVERIFIED",
+     })
+     # Trim old samples beyond 60 days
+     cutoff = (now - timedelta(days=60)).isoformat()
+-    await db.short_history.delete_many({"ticker": ticker.upper(), "ts": {"$lt": cutoff}})
++    await db.short_history.delete_many({"ticker": symbol, "ts": {"$lt": cutoff}})
+ 
+ 
+ async def _short_30d_change(ticker: str, current_pct: float | None) -> float | None:
+--- /dev/null
++++ b/backend/tests/test_short_observation_identity.py
+@@ -0,0 +1,147 @@
++"""Exercise the actual PostgreSQL adapter's business key and write/prune paths.
++Only the connection and read materialization are synthetic.
++"""
++from contextlib import asynccontextmanager
++from datetime import datetime, timedelta, timezone
++import json
++from types import SimpleNamespace
++import pytest
++from services import squeeze, postgres_store as store
++
++BASE = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
++
++
++class SnapshotConnection:
++    def __init__(self):
++        self.rows = {}
++        self.events = []
++        self.calls = []
++
++    async def execute(self, sql, *args):
++        self.calls.append((sql, args))
++        if "insert into cc_collection_snapshots" in sql:
++            collection, key, payload = args
++            assert collection == "short_history"
++            assert "on conflict(collection, doc_key) do nothing" in sql
++            if key in self.rows:
++                return "INSERT 0 0"
++            self.rows[key] = json.loads(payload)
++            return "INSERT 0 1"
++        if "insert into cc_events" in sql:
++            collection, key, event, source, at, payload = args
++            assert collection == "short_history" and event == "insert"
++            self.events.append((key, json.loads(payload)))
++            return "INSERT 0 1"
++        if "delete from cc_collection_snapshots" in sql:
++            collection, key = args
++            assert collection == "short_history"
++            return "DELETE 1" if self.rows.pop(key, None) is not None else "DELETE 0"
++        raise AssertionError(sql)
++
++    @asynccontextmanager
++    async def acquire(self):
++        yield self
++
++
++@pytest.fixture
++def database(monkeypatch):
++    connection = SnapshotConnection()
++    history = store.PostgresCollection("short_history")
++    clock = SimpleNamespace(now=BASE)
++
++    class FrozenDatetime(datetime):
++        @classmethod
++        def now(cls, tz=None):
++            return clock.now.astimezone(tz) if tz else clock.now.replace(tzinfo=None)
++
++    async def ready():
++        return True
++
++    async def read(query, *, sort=None, limit=None, skip=0):
++        # Match using the production Python predicate and cursor sorting;
++        # SQL transport is intentionally replaced, no real database connection.
++        return [r.copy() for r in connection.rows.values() if store._matches(r, query)], False
++
++    monkeypatch.setattr(squeeze, "datetime", FrozenDatetime)
++    monkeypatch.setattr(store, "_pool", connection)
++    monkeypatch.setattr(store, "init_schema", ready)
++    monkeypatch.setattr(store, "_last_error", None)
++    monkeypatch.setattr(history, "_read", read)
++    monkeypatch.setattr(squeeze, "get_db", lambda: SimpleNamespace(short_history=history))
++    return connection, history, clock
++
++
++async def test_each_observation_retained_with_real_adapter_key(database):
++    conn, _, clock = database
++    await squeeze.record_short_observation("abc", 10)
++    clock.now += timedelta(days=1)
++    await squeeze.record_short_observation("ABC", 20)
++    assert len(conn.rows) == 2
++    assert len(conn.events) == 2
++    assert {r["short_pct"] for r in conn.rows.values()} == {10, 20}
++    assert all(store.doc_key("short_history", row) == key for key, row in conn.rows.items())
++    for key, row in conn.rows.items():
++        assert row["ticker"] == "ABC"
++        assert row["timestamp_basis"] == "OBSERVED_LOCAL_RECEIPT_NOT_REPORT_DATE"
++        assert row["report_date_status"] == "UNVERIFIED"
++        assert row["ts"] in key and "report_date" not in row
++
++
++async def test_exact_receipt_retry_idempotent_and_never_overwrites(database):
++    conn, _, clock = database
++    await squeeze.record_short_observation("ABC", 10)
++    await squeeze.record_short_observation("abc", 10)
++    assert len(conn.rows) == len(conn.events) == 1
++    await squeeze.record_short_observation("ABC", 99)
++    assert next(iter(conn.rows.values()))["short_pct"] == 10
++    assert len(conn.events) == 1
++    clock.now += timedelta(microseconds=1)
++    await squeeze.record_short_observation("ABC", 99)
++    assert len(conn.rows) == len(conn.events) == 2
++
++
++async def test_roc_uses_latest_eligible_real_observation_not_first(database):
++    conn, _, clock = database
++    await squeeze.record_short_observation("ABC", 10)
++    clock.now += timedelta(days=9)
++    await squeeze.record_short_observation("ABC", 20)
++    clock.now += timedelta(days=31)
++    await squeeze.record_short_observation("ABC", 25)
++    result = await squeeze.compute_squeeze("ABC", 25, {"short_ratio": 4.5})
++    assert len(conn.rows) == 3
++    assert result["components"]["rate_of_change_30d"] == 25
++    assert result["score"] == round((20/45*.35 + 3.5/19*.30 + .5*.20 + .5*.15)*100)
++    assert result["components"]["rate_of_change_basis"] == "OBSERVATION_CLOCK_NOT_REPORT_DATE"
++
++
++async def test_pruning_old_legacy_and_new_rows_without_deleting_other_symbols(database):
++    conn, _, clock = database
++    legacy = {"ticker":"ABC","ts":BASE.isoformat(),"short_pct":4}
++    conn.rows[store.doc_key("short_history", legacy)] = legacy.copy()
++    await squeeze.record_short_observation("ABC", 5)
++    await squeeze.record_short_observation("DEF", 6)
++    clock.now += timedelta(days=1)
++    await squeeze.record_short_observation("ABC", 9)
++    clock.now += timedelta(days=60)
++    await squeeze.record_short_observation("ABC", 11)
++    rows = sorted((r["ticker"], r["short_pct"]) for r in conn.rows.values())
++    assert rows == [("ABC",9),("ABC",11),("DEF",6)]
++    assert all(store.doc_key("short_history", row) == key for key, row in conn.rows.items())
++    assert len(conn.events) == 4  # retention prunes snapshots, not audit events
++
++
++async def test_legacy_valid_observation_remains_evidence(database):
++    conn, _, clock = database
++    legacy = {"ticker":"ABC","ts":BASE.isoformat(),"short_pct":20}
++    conn.rows["ABC"] = legacy.copy()
++    clock.now += timedelta(days=31)
++    await squeeze.record_short_observation("ABC", 25)
++    assert conn.rows["ABC"] == legacy and len(conn.rows) == 2
++    result = await squeeze.compute_squeeze("ABC", 25, {"short_ratio": 4.5})
++    assert result["components"]["rate_of_change_30d"] == 25
++
++
++async def test_missing_value_creates_no_observation_or_storage_calls(database):
++    conn, _, _ = database
++    await squeeze.record_short_observation("ABC", None)
++    assert not conn.calls and not conn.rows and not conn.events
