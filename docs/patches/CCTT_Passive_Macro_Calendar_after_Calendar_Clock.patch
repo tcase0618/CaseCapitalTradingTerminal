@@ -1,0 +1,452 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -1403,6 +1403,12 @@
+         "stocktwits": None if isinstance(twits, Exception) else twits,
+         "google_trends": None if isinstance(trends, Exception) else trends,
+     }
++
++
++@api.get("/v32/macro/saved")
++async def v32_macro_saved(days_ahead: int = 14):
++    from services import macro_display
++    return await macro_display.read_saved(days_ahead)
+ 
+ 
+ @api.get("/v32/macro")
+--- /dev/null
++++ b/backend/services/macro_display.py
+@@ -0,0 +1,137 @@
++"""Passive Forex Factory calendar presentation. Never runs the producer."""
++from datetime import date, datetime, timedelta
++from . import macro_pulse as macro
++
++_MAX_ROWS = 1000
++_TEXT = ("name", "tag", "country", "source", "source_url", "impact", "forecast", "previous", "actual")
++
++
++def _stamp(v):
++    if not isinstance(v, str):
++        return None
++    try:
++        dt = datetime.fromisoformat(v)
++        return dt if dt.tzinfo is not None and dt.utcoffset() is not None else None
++    except (ValueError, TypeError, OverflowError):
++        return None
++
++
++def _base(now, days):
++    return {"source": "forex_factory", "display_only": True, "fresh": False,
++            "status": "unavailable", "fetched_at": None, "attempted_at": None,
++            "age_minutes": None, "coverage_end": None, "events_count": None,
++            "same_week": False, "coverage_scope": "this_week_only",
++            "requested_through": (now+timedelta(days=days)).isoformat(),
++            "window_covered": False, "warning_coverage": "unknown"}
++
++
++def _row(row, fetched, boundary):
++    if (not isinstance(row, dict) or any(not isinstance(row.get(k), str) or not row[k].strip()
++                                         for k in ("name", "tag", "date"))
++            or row.get("country") != "USD" or row.get("source") != "ForexFactory/FairEconomy XML"):
++        return None
++    try:
++        day = date.fromisoformat(row["date"])
++    except (ValueError, TypeError):
++        return None
++    if day.isoformat() != row["date"] or not fetched.astimezone(macro.ET).date() <= day < boundary.date():
++        return None
++    if any(row.get(k) is not None and not isinstance(row[k], str) for k in _TEXT):
++        return None
++    out = {k: row.get(k) for k in _TEXT}
++    out["date"] = row["date"]
++    dt = _stamp(row.get("datetime_et"))
++    if dt is None:
++        if (row.get("datetime_et") is not None or row.get("time_et") is not None
++                or row.get("time_status") != "unknown"):
++            return None
++        out.update(datetime_et=None, time_et=None, time_status="unknown")
++    else:
++        if (row.get("source_url") != macro.FOREX_FACTORY_THIS_WEEK or row.get("time_status") == "unknown"
++                or not fetched <= dt < boundary or dt.astimezone(macro.ET).date() != day
++                or row.get("time_et") != dt.astimezone(macro.ET).strftime("%H:%M")):
++            return None
++        for k in ("warns_sectors", "boosts_sectors"):
++            values = row.get(k)
++            if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
++                return None
++            out[k] = list(values)
++        out.update(datetime_et=dt.isoformat(), time_et=row["time_et"])
++    return out, dt, day
++
++
++async def read_saved(days_ahead=14):
++    now = macro._now()
++    days = days_ahead if type(days_ahead) is int and 0 <= days_ahead <= 30 else 14
++    source = _base(now, days)
++    active, historical = [], []
++    try:
++        doc = await macro.get_db().macro_cache.find_one({"_id":"events"}, {"_id":0})
++        if not isinstance(doc, dict):
++            return _payload(source, active, historical)
++        fetched, boundary = _stamp(doc.get("fetched_at")), _stamp(doc.get("coverage_end"))
++        attempted = _stamp(doc.get("attempted_at"))
++        meta, rows = doc.get("meta"), doc.get("events")
++        if (doc.get("source") != "forex_factory" or fetched is None or fetched > now
++                or boundary is None or boundary != macro._week_end(fetched)
++                or attempted is None or attempted > now
++                or not isinstance(meta, dict) or meta.get("error")
++                or meta.get("source") != "ForexFactory/FairEconomy XML"
++                or meta.get("source_url") != macro.FOREX_FACTORY_THIS_WEEK
++                or meta.get("country_filter") != "USD" or _stamp(meta.get("fetched_at")) != fetched
++                or not isinstance(rows, list) or len(rows) > _MAX_ROWS
++                or type(meta.get("events_count")) is not int or meta["events_count"] != len(rows)):
++            return _payload(source, active, historical)
++        # A failed attempt may postdate a valid earlier fetch. Successful
++        # producer start cannot be later than its fetch timestamp.
++        error = doc.get("last_error")
++        if (not error and attempted > fetched) or (error and not isinstance(error, str)):
++            return _payload(source, active, historical)
++        parsed = [_row(row, fetched, boundary.astimezone(macro.ET)) for row in rows]
++        if any(r is None for r in parsed):
++            return _payload(source, active, historical)
++        identity = [(r["date"], r["name"], r["tag"], r["datetime_et"]) for r, _, _ in parsed]
++        if len(set(identity)) != len(identity):
++            return _payload(source, active, historical)
++        age = (now-fetched).total_seconds()/60
++        same_week = now < boundary
++        fresh = same_week and age <= macro.FOREX_FACTORY_CACHE_TTL_MIN and not error
++        end = now+timedelta(days=days)
++        source.update(fetched_at=fetched.isoformat(), attempted_at=attempted.isoformat(),
++                      coverage_end=boundary.isoformat(), age_minutes=age, events_count=len(rows),
++                      same_week=same_week, fresh=fresh,
++                      status="failed" if error else "stale" if not fresh else "fresh",
++                      window_covered=bool(fresh and end < boundary))
++        visible = []
++        if same_week:
++            for row, dt, day in parsed:
++                if dt is not None:
++                    if not now <= dt <= end:
++                        continue
++                elif not now.astimezone(macro.ET).date() <= day <= end.astimezone(macro.ET).date():
++                    continue
++                delta = dt-now if dt is not None and fresh else None
++                row.update(hours_until=delta.total_seconds()/3600 if delta is not None else None,
++                           days_until=delta.days if delta is not None else None,
++                           is_imminent=bool(delta is not None and delta <= timedelta(hours=48)))
++                visible.append(row)
++        if fresh:
++            active = sorted(visible, key=lambda r: (r["hours_until"] is None,
++                r["hours_until"] if r["hours_until"] is not None else 0,r["tag"],r["name"]))
++            source["status"] = "fresh" if active else "empty"
++            source["warning_coverage"] = ("partial" if end < now+timedelta(hours=48)
++                or now+timedelta(hours=48) >= boundary or any(r["datetime_et"] is None for r in active)
++                else "feed_window")
++        else:
++            historical = visible
++        return _payload(source, active, historical)
++    except Exception:
++        # Display failures don't trigger provider calls or writes.
++        return _payload(_base(now, days), [], [])
++
++
++def _payload(source, events, historical):
++    return {"events":events, "last_good_events":historical,
++            "next_event":next((r for r in events if r["hours_until"] is not None), None),
++            "imminent_warnings":[r for r in events if r["is_imminent"] and r.get("warns_sectors")],
++            "source":source, "macro_source":"forex_factory", "fred_available":macro.has_fred()}
+--- /dev/null
++++ b/backend/tests/test_macro_saved_display.py
+@@ -0,0 +1,90 @@
++"""Mock-only tests for the calendar's retained display route."""
++from datetime import datetime,timedelta,timezone
++from types import SimpleNamespace as Obj
++from unittest.mock import AsyncMock
++from copy import deepcopy
++import pytest
++import server
++from services import macro_pulse as macro
++
++NOW=datetime(2026,12,28,15,tzinfo=timezone.utc)
++XML='<weeklyevents><event><country>USD</country><date>12-28-2026</date><time>16:00</time><title>CPI</title></event></weeklyevents>'
++def fixture():
++    rows=macro._parse_forex_factory_us_events(XML,now_utc=NOW,days_ahead=8)
++    return dict(source='forex_factory',events=rows,fetched_at=NOW.isoformat(),
++        attempted_at=NOW.isoformat(),coverage_end=macro._week_end(NOW).isoformat(),last_error=None,
++        meta=dict(source='ForexFactory/FairEconomy XML',source_url=macro.FOREX_FACTORY_THIS_WEEK,country_filter='USD',fetched_at=NOW.isoformat(),events_count=len(rows)))
++@pytest.fixture
++def state(monkeypatch):
++    s=Obj(doc=fixture(),now=NOW,read=AsyncMock(),write=AsyncMock(),provider=AsyncMock(side_effect=RuntimeError('no provider allowed')))
++    s.read.side_effect=lambda *x:deepcopy(s.doc)
++    db=Obj(macro_cache=Obj(find_one=s.read,update_one=s.write))
++    monkeypatch.setattr(macro,'get_db',lambda:db)
++    monkeypatch.setattr(server,'get_db',lambda:db)
++    monkeypatch.setattr(macro,'_now',lambda:s.now)
++    monkeypatch.setattr(macro,'_fetch_forex_factory_us_events',s.provider)
++    return s
++
++async def read(s):
++    # Exercise incumbent route against baseline and new route after repair.
++    result=await getattr(server,'v32_macro_saved',server.v32_macro)(14)
++    s.write.assert_not_awaited()
++    s.provider.assert_not_awaited()
++    assert s.read.await_count==1
++    return result
++
++async def test_fresh(state):
++    r=await read(state)
++    assert r['source']['fresh'] and r['source']['status']=='fresh'
++    assert r['next_event']['name']=='CPI'
++    assert r['source']['display_only'] is True
++
++async def test_stale_no_fetch(state):
++    state.now+=timedelta(minutes=16)
++    r=await read(state)
++    assert r['source']['status']=='stale' and not r['events']
++    assert len(r['last_good_events'])==1 and r['next_event'] is None
++
++@pytest.mark.parametrize('modify',[
++    lambda d:d.update(meta=[]),
++    lambda d:d.update(meta={'events_count':3}),
++    lambda d:d['meta'].update(events_count=2),
++    lambda d:d.update(coverage_end='bad'),
++    lambda d:d.update(coverage_end=(NOW+timedelta(days=30)).isoformat()),
++    lambda d:d.update(fetched_at=(NOW+timedelta(seconds=1)).isoformat()),
++    lambda d:d.update(fetched_at=NOW.replace(tzinfo=None).isoformat()),
++    lambda d:d['events'][0].update(datetime_et='bad'),
++    lambda d:d['events'][0].update(datetime_et='2026-12-28T11:00:00'),
++    lambda d:d['events'][0].update(date='2026-12-29'),
++    lambda d:d['events'][0].update(warns_sectors='TECH'),
++    lambda d:d['events'].append(None),
++])
++async def test_invalid_receipts(state,modify):
++    modify(state.doc)
++    r=await read(state)
++    assert not r['source']['fresh'] and r['source']['status']=='unavailable'
++    assert not r['events'] and r['next_event'] is None and not r['imminent_warnings']
++
++async def test_failed_preserves_valid_historical(state):
++    state.doc['last_error']='TimeoutError'
++    state.doc['attempted_at']=(NOW+timedelta(minutes=1)).isoformat()
++    state.now+=timedelta(minutes=2)
++    r=await read(state)
++    assert r['source']['status']=='failed' and not r['events']
++    assert r['last_good_events'][0]['hours_until'] is None
++
++async def test_verified_empty(state):
++    state.doc['events']=[];state.doc['meta']['events_count']=0
++    r=await read(state)
++    assert r['source']['fresh'] and r['source']['status']=='empty'
++    assert r['events']==[]
++
++async def test_missing(state):
++    state.doc={}
++    r=await read(state)
++    assert r['source']['status']=='unavailable' and not r['source']['fresh']
++
++async def test_read_failure(state):
++    state.read.side_effect=RuntimeError('db down')
++    r=await read(state)
++    assert r['source']['status']=='unavailable' and not r['source']['fresh']
+--- a/frontend/src/components/CrtShell.jsx
++++ b/frontend/src/components/CrtShell.jsx
+@@ -1,3 +1,4 @@
++import { macroView, useCalendarClock } from "./CalendarEvidence";
+ // Shared CRT shell — sidebar nav + page wrapper. Used by all sub-pages.
+ // Refined Bloomberg terminal aesthetic: corner brackets, live system bar,
+ // status dots, micro-animations.
+@@ -154,9 +155,29 @@
+   }
+ }
+ 
+-function useNextMacroEvent() {
+-  const { data, error } = useDisplayResource(`${API}/v32/macro?days_ahead=14`, 300000);
+-  return error ? null : data?.next_event || data?.events?.find(event => event.days_until >= 0) || null;
++function useNextMacroEvent(now = new Date()) {
++  const { data, error } = useDisplayResource(`${API}/v32/macro/saved?days_ahead=14`, 300000);
++  return macroView(data, Boolean(error), now.getTime()).next;
++}
++
++function SidebarMacroCountdown() {
++  useCalendarClock();
++  const nextMacro = useNextMacroEvent();
++  if (!nextMacro) return null;
++  return (
++    <div style={{
++      marginTop: 10, paddingTop: 8, borderTop: hairline,
++      fontSize: 9, color: muted, letterSpacing: "0.14em",
++      display: "flex", justifyContent: "space-between", gap: 6,
++    }}>
++      <span style={{ color: nextMacro.is_imminent ? "#fb923c" : accent2 }}>
++        🌐 {nextMacro.tag}
++      </span>
++      <span className="num" style={{
++        color: nextMacro.is_imminent ? "#fb923c" : labelLight, fontWeight: 700,
++      }}>{timeUntilEvent(nextMacro) || "—"}</span>
++    </div>
++  );
+ }
+ 
+ function useClock() {
+@@ -171,7 +192,7 @@
+ function SystemBar({ safety = {} }) {
+   const now = useClock();
+   const market = getMarketStatus(safety.trading?.public_equity_session_window, now);
+-  const nextMacro = useNextMacroEvent();
++  const nextMacro = useNextMacroEvent(now);
+   const dateStr = now.toLocaleDateString("en-US", {
+     timeZone: "America/New_York",
+     weekday: "short", month: "short", day: "2-digit",
+@@ -462,7 +483,6 @@
+ 
+ export function CrtShell({ title, children, headerRight = null }) {
+   const loc = useLocation();
+-  const nextMacro = useNextMacroEvent();
+   const alerts = useLiveAlertCounts();
+   const safety = useSafetyFrame();
+   const [isMobile, setIsMobile] = useState(() => window.innerWidth <= 768);
+@@ -575,20 +595,7 @@
+                 }} />
+               </div>
+               {/* macro micro-row inside brand */}
+-              {nextMacro && (
+-                <div style={{
+-                  marginTop: 10, paddingTop: 8, borderTop: hairline,
+-                  fontSize: 9, color: muted, letterSpacing: "0.14em",
+-                  display: "flex", justifyContent: "space-between", gap: 6,
+-                }}>
+-                  <span style={{ color: nextMacro.is_imminent ? "#fb923c" : accent2 }}>
+-                    🌐 {nextMacro.tag}
+-                  </span>
+-                  <span className="num" style={{
+-                    color: nextMacro.is_imminent ? "#fb923c" : labelLight, fontWeight: 700,
+-                  }}>{timeUntilEvent(nextMacro) || "—"}</span>
+-                </div>
+-              )}
++              <SidebarMacroCountdown />
+             </div>
+           </Link>
+ 
+--- a/frontend/src/components/IntelPage.jsx
++++ b/frontend/src/components/IntelPage.jsx
+@@ -186,7 +186,7 @@
+       darkHorse: "/v32/dark_horse?days=14",
+       xFactor: "/v32/x_factor?days=14",
+       discoveries: "/v32/x_factor/discoveries?days=7",
+-      macro: "/v32/macro",
++      macro: "/v32/macro/saved",
+       scan: "/scan/latest",
+       sec: "/sec/filings?days=7",
+       contracts: "/contracts?days=90&min_amount=1000000",
+--- a/frontend/src/components/MacroPage.jsx
++++ b/frontend/src/components/MacroPage.jsx
+@@ -18,7 +18,7 @@
+   const [error, setError] = useState(false);
+   const requestRef = useRef(null);
+ 
+-  const load = useCallback(async () => {
++  const load = useCallback(async (explicit = false) => {
+     requestRef.current?.abort();
+     const controller = new AbortController();
+     requestRef.current = controller;
+@@ -27,7 +27,7 @@
+     try {
+       const [overviewRes, eventsRes] = await Promise.allSettled([
+         axios.get(`${API}/macro/overview`, { timeout: 45000, signal: controller.signal }),
+-        axios.get(`${API}/v32/macro`, { params: { days_ahead: 14 }, timeout: 25000, signal: controller.signal }),
++        axios.get(`${API}/v32/macro${explicit === true ? "" : "/saved"}`, { params: { days_ahead: 14 }, timeout: 25000, signal: controller.signal }),
+       ]);
+       if (controller.signal.aborted) return;
+       if (overviewRes.status === "fulfilled") {
+@@ -68,7 +68,7 @@
+   return (
+     <CrtShell
+       title="MACRO COMMAND"
+-      headerRight={<button onClick={load} disabled={loading} style={buttonStyle(accent2)}>{loading ? "SYNCING" : "SYNC MACRO DATA"}</button>}
++      headerRight={<button onClick={() => load(true)} disabled={loading} style={buttonStyle(accent2)}>{loading ? "SYNCING" : "SYNC MACRO DATA"}</button>}
+     >
+       <MacroCoverage data={eventsData} failed={calendarFailed}/>
+       {error && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>Macro refresh incomplete. Available prior data is retained; unavailable feeds are not empty results.</div>}
+@@ -102,7 +102,7 @@
+           rows={eventRows}
+           nextEvent={nextEvent}
+           loading={loading}
+-          refresh={load}
++          refresh={() => load(true)}
+         />
+       ) : current ? (
+         <>
+--- a/frontend/src/components/IntelTabDisplayAudit.test.jsx
++++ b/frontend/src/components/IntelTabDisplayAudit.test.jsx
+@@ -93,7 +93,7 @@
+ 
+ test("failed refresh retains good evidence with stale label; no timer triggers backend reads", async () => {
+   fixtures["/scan/latest"] = { results: [{ ticker: "KEEP" }] };
+-  fixtures["/v32/macro"] = { fred_available: false, events: [], imminent_warnings: [] };
++  fixtures["/v32/macro/saved"] = { fred_available: false, events: [], imminent_warnings: [] };
+   await act(async () => root.render(<IntelPage />));
+   const initialCalls = axios.get.mock.calls.length;
+   failed.add("/scan/latest");
+@@ -179,7 +179,7 @@
+   try {
+     const n=Date.now(),iso=v=>new Date(v).toISOString();
+     const event={tag:"CPI",name:"Boundary CPI",date:iso(n).slice(0,10),datetime_et:iso(n+10000),hours_until:1,is_imminent:true,warns_sectors:["TECH"]};
+-    fixtures["/v32/macro"]={source:{source:"forex_factory",status:"fresh",fresh:true,fetched_at:iso(n-1000),coverage_end:iso(n+72*3600000),requested_through:iso(n+60*3600000),warning_coverage:"feed_window"},events:[event],next_event:event,imminent_warnings:[event]};
++    fixtures["/v32/macro/saved"]={source:{source:"forex_factory",status:"fresh",fresh:true,fetched_at:iso(n-1000),coverage_end:iso(n+72*3600000),requested_through:iso(n+60*3600000),warning_coverage:"feed_window"},events:[event],next_event:event,imminent_warnings:[event]};
+     await act(async()=>root.render(<IntelPage/>));
+     expect(container.querySelector('[data-stat="MACRO WARNINGS"]').textContent).toBe("1|<48H");
+     const count=axios.get.mock.calls.length;
+--- a/frontend/src/components/ResearchDisplay.test.jsx
++++ b/frontend/src/components/ResearchDisplay.test.jsx
+@@ -50,7 +50,7 @@
+ const event = {date:new Date(Date.now()+4*3600000).toISOString().slice(0,10), name:"Fixture CPI", impact:"High",tag:"CPI",datetime_et:new Date(Date.now()+4*3600000).toISOString(),hours_until:4,time_et:"08:30"};
+ const source = (status) => ({source:"forex_factory",status,fresh:true,fetched_at:new Date(Date.now()-1000).toISOString(),coverage_end:new Date(Date.now()+72*3600000).toISOString(),requested_through:new Date(Date.now()+60*3600000).toISOString(),warning_coverage:"partial"});
+ async function openEvents(payload) {
+-  axios.get.mockImplementation(async url=>({data:url.endsWith("/v32/macro")?payload:{regions:[]}}));
++  axios.get.mockImplementation(async url=>({data:(url.endsWith("/v32/macro/saved") || url.endsWith("/v32/macro"))?payload:{regions:[]}}));
+   await act(async()=>{root.render(<MacroPage/>);await flush();});
+   await act(async()=>{Array.from(container.querySelectorAll("button")).find(b=>b.textContent.trim()==="EVENTS").click();await flush();});
+ }
+@@ -119,3 +119,11 @@
+   expect(container.textContent).not.toContain("EVENTS0");
+   expect(container.textContent).not.toContain("NEXT U.S.");
+ });
++
++test("calendar mount uses saved route; explicit event refresh retains producer action",async()=>{
++  await openEvents({source:source("empty"),events:[]});
++  expect(axios.get.mock.calls.some(([u])=>u.endsWith("/v32/macro/saved"))).toBe(true);
++  expect(axios.get.mock.calls.some(([u])=>u.endsWith("/v32/macro"))).toBe(false);
++  await act(async()=>{Array.from(container.querySelectorAll("button")).find(b=>b.textContent==="REFRESH EVENTS").click();await flush();});
++  expect(axios.get.mock.calls.filter(([u])=>u.endsWith("/v32/macro"))).toHaveLength(1);
++});
+--- a/frontend/src/components/ShellAuditOct12.test.jsx
++++ b/frontend/src/components/ShellAuditOct12.test.jsx
+@@ -184,3 +184,17 @@
+   await act(async()=>root.render(<CrtShell title="Scanner">Content</CrtShell>));
+   expect(container.querySelector('[data-testid="public-session-window"]').textContent).toContain(expected);
+ });
++
++test("global countdown rejects retained explicit null or unverified macro evidence",async()=>{
++  const n=Date.now(),iso=ms=>new Date(ms).toISOString();
++  const e={name:"Fixture CPI",tag:"FIXTURE-CPI",date:iso(n).slice(0,10),datetime_et:iso(n+3600000),hours_until:1,days_until:0};
++  mockResource={data:{source:{source:"forex_factory",status:"fresh",fresh:true,fetched_at:iso(n-60000),coverage_end:iso(n+72*3600000),requested_through:iso(n+48*3600000)},events:[e],next_event:null},error:null};
++  await act(async()=>root.render(<CrtShell title="Scanner">Content</CrtShell>));
++  expect(container.textContent).not.toContain("FIXTURE-CPI");
++  mockResource={...mockResource,data:{...mockResource.data,next_event:e}};
++  await act(async()=>root.render(<CrtShell title="Scanner">Content</CrtShell>));
++  expect(container.textContent).toContain("FIXTURE-CPI");
++  mockResource={...mockResource,data:{...mockResource.data,source:{...mockResource.data.source,fetched_at:iso(n-16*60000)}}};
++  await act(async()=>root.render(<CrtShell title="Scanner">Content</CrtShell>));
++  expect(container.textContent).not.toContain("FIXTURE-CPI");
++});
+--- a/frontend/src/testFixtures/terminalApiRoutes.json
++++ b/frontend/src/testFixtures/terminalApiRoutes.json
+@@ -498,6 +498,10 @@
+   {
+     "method": "GET",
+     "path": "/api/v32/macro"
++  },
++  {
++    "method": "GET",
++    "path": "/api/v32/macro/saved"
+   },
+   {
+     "method": "GET",
