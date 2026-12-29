@@ -1,0 +1,402 @@
+--- a/backend/services/x_factor.py
++++ b/backend/services/x_factor.py
+@@ -67,47 +67,110 @@
+ 
+ from .provider_review import shared_read
+ 
++def _fresh_list(cache: tuple[datetime, set[str]] | None, ttl: int) -> set[str] | None:
++    if cache is not None and 0 <= (_now() - cache[0]).total_seconds() < ttl:
++        return cache[1]
++    return None
++
++
++def _yahoo_symbols(data: Any) -> set[str] | None:
++    if not isinstance(data, dict) or not isinstance(data.get("finance"), dict):
++        return None
++    finance = data["finance"]
++    result = finance.get("result")
++    if finance.get("error") is not None or not isinstance(result, list) or len(result) != 1 or not isinstance(result[0], dict):
++        return None
++    quotes = result[0].get("quotes")
++    if not isinstance(quotes, list):
++        return None
++    out = set()
++    for row in quotes:
++        if not isinstance(row, dict) or not isinstance(row.get("symbol"), str) or not row["symbol"].strip():
++            return None
++        symbol = row["symbol"].upper()
++        # Retain the existing US symbol-format filter.
++        if re.fullmatch(r"[A-Z]{1,5}", symbol):
++            out.add(symbol)
++    return out
++
++
++def _barchart_symbols(html: str) -> set[str] | None:
++    """Only accept actual unusual-options table rows, not page navigation,
++    challenge pages, or an unpopulated client-side shell."""
++    from bs4 import BeautifulSoup
++    soup = BeautifulSoup(html, "html.parser")
++    if not any("unusual options activity" in h.get_text(" ", strip=True).lower()
++               for h in soup.select("h1, h2")):
++        return None
++    tables = []
++    for table in soup.select("table"):
++        headers = [re.sub(r"[^a-z]", "", h.get_text(" ", strip=True).lower())
++                   for h in table.select("thead th")]
++        if "symbol" in headers and any(h in ("volumeopeninterest", "volumeopeninterestratio", "voloi", "voloiratio") for h in headers):
++            tables.append((table, headers.index("symbol")))
++    if len(tables) != 1:
++        return None
++    table, index = tables[0]
++    rows = table.select("tbody tr")
++    if len(rows) == 1 and rows[0].get_text(" ", strip=True).lower() == "no results found":
++        return set()
++    if not rows:
++        return None
++    result = set()
++    for row in rows:
++        cells = row.find_all("td", recursive=False)
++        if len(cells) <= index:
++            return None
++        cell = cells[index]
++        symbols = {item.get("data-current-symbol") for item in cell.select("[data-current-symbol]")}
++        if cell.has_attr("data-current-symbol"):
++            symbols.add(cell["data-current-symbol"])
++        displayed = cell.get_text(" ", strip=True).upper()
++        if len(symbols) != 1 or displayed not in symbols or not re.fullmatch(r"[A-Z]{1,5}", displayed):
++            return None
++        result.add(displayed)
++    return result
++
++
+ @shared_read
+-async def yahoo_trending_set() -> set[str]:
++async def yahoo_trending_set() -> set[str] | None:
+     global _yahoo_trending
+-    if _yahoo_trending and (_now() - _yahoo_trending[0]).total_seconds() < TRENDING_TTL:
+-        return _yahoo_trending[1]
++    cached = _fresh_list(_yahoo_trending, TRENDING_TTL)
++    if cached is not None:
++        return cached
+     try:
+         async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": UA}) as c:
+             r = await c.get(YAHOO_TRENDING)
+             if r.status_code != 200:
+-                return _yahoo_trending[1] if _yahoo_trending else set()
+-            data = r.json()
+-            quotes = (data.get("finance", {}).get("result") or [{}])[0].get("quotes") or []
+-            # Only US-listed equities — drop foreign exchanges (.HK .L .TO etc)
+-            # and private placeholders (.PVT)
+-            syms = {q["symbol"].upper() for q in quotes
+-                     if q.get("symbol") and "." not in q["symbol"]
+-                     and re.match(r"^[A-Z]{1,5}$", q["symbol"].upper())}
+-            _yahoo_trending = (_now(), syms)
++                return None
++            syms = _yahoo_symbols(r.json())
++            if syms is not None:
++                _yahoo_trending = (_now(), syms)
+             return syms
+     except Exception as e:
+         logger.debug("yahoo trending: %s", e)
+-        return _yahoo_trending[1] if _yahoo_trending else set()
++        return None
+ 
+ 
+ @shared_read
+-async def barchart_unusual_set() -> set[str]:
++async def barchart_unusual_set() -> set[str] | None:
+     global _barchart_unusual
+-    if _barchart_unusual and (_now() - _barchart_unusual[0]).total_seconds() < BARCHART_TTL:
+-        return _barchart_unusual[1]
++    cached = _fresh_list(_barchart_unusual, BARCHART_TTL)
++    if cached is not None:
++        return cached
+     try:
+         async with httpx.AsyncClient(timeout=12.0, headers={"User-Agent": UA},
+                                        follow_redirects=True) as c:
+             r = await c.get(BARCHART_UNUSUAL)
+             if r.status_code != 200:
+-                return _barchart_unusual[1] if _barchart_unusual else set()
+-            syms = set(re.findall(r'data-current-symbol="([A-Z]{1,5})"', r.text))
+-            _barchart_unusual = (_now(), syms)
++                return None
++            syms = _barchart_symbols(r.text)
++            if syms is not None:
++                _barchart_unusual = (_now(), syms)
+             return syms
+     except Exception as e:
+         logger.debug("barchart: %s", e)
+-        return _barchart_unusual[1] if _barchart_unusual else set()
++        return None
+ 
+ 
+ # ────────────────────── Per-ticker fetchers ──────────────────────
+@@ -492,10 +555,17 @@
+ 
+ 
+ # ────────────────────── Main evaluator ──────────────────────
++class _NotFetched:
++    pass
++
++
++_NOT_FETCHED = _NotFetched()
++
++
+ async def evaluate_x_factor(ticker: str, *, fast: bool = False,
+                               company: str | None = None,
+-                              trending_set: set[str] | None = None,
+-                              barchart_set: set[str] | None = None) -> dict[str, Any] | None:
++                              trending_set: set[str] | None | _NotFetched = _NOT_FETCHED,
++                              barchart_set: set[str] | None | _NotFetched = _NOT_FETCHED) -> dict[str, Any] | None:
+     """Evaluate all six triggers. fast=True skips Google Trends + Reddit
+     (each ~3-5s) — used during scans to keep latency bounded. The Yahoo
+     Trending + Barchart sets can be passed in pre-fetched to avoid N copies."""
+@@ -503,9 +573,9 @@
+     t = ticker.upper()
+ 
+     # Pre-fetched module-level sets if caller didn't pass them
+-    if trending_set is None:
++    if trending_set is _NOT_FETCHED:
+         trending_set = await yahoo_trending_set()
+-    if barchart_set is None:
++    if barchart_set is _NOT_FETCHED:
+         barchart_set = await barchart_unusual_set()
+ 
+     # Concurrent fetches
+@@ -546,6 +616,8 @@
+         "stocktwits_mentions": twits.get("mentions_24h") if twits else None,
+         "stocktwits_bullish_pct": twits.get("bullish_pct") if twits else None,
+         "news_velocity": news,
++        "yahoo_trending_observed": trending_set is not None,
++        "barchart_unusual_observed": barchart_set is not None,
+         "stocktwits_coverage_status": twits.get("coverage_status") if twits else None,
+         "reddit_mentions": reddit,
+         "google_trends_current": trends.get("current") if trends else None,
+@@ -605,10 +677,10 @@
+             "ratio": trends["ratio"],
+         })
+     # 6) Yahoo trending list
+-    if t in trending_set:
++    if trending_set is not None and t in trending_set:
+         triggers.append({"platform": "YAHOO_TRENDING", "type": "ON_LIST"})
+     # 7) Barchart unusual options
+-    if t in barchart_set:
++    if barchart_set is not None and t in barchart_set:
+         triggers.append({"platform": "BARCHART", "type": "UNUSUAL_OPTIONS"})
+ 
+     if not triggers:
+@@ -670,15 +742,15 @@
+     unusual — candidates worth surfacing for universe expansion."""
+     trending = await yahoo_trending_set()
+     barchart = await barchart_unusual_set()
+-    fired = (trending | barchart) - {t.upper() for t in universe_tickers}
++    fired = ((trending or set()) | (barchart or set())) - {t.upper() for t in universe_tickers}
+     if not fired:
+         return []
+     out: list[dict[str, Any]] = []
+     for t in sorted(fired):
+         sources = []
+-        if t in trending:
++        if trending is not None and t in trending:
+             sources.append("YAHOO_TRENDING")
+-        if t in barchart:
++        if barchart is not None and t in barchart:
+             sources.append("BARCHART_UNUSUAL")
+         out.append({"ticker": t, "sources": sources,
+                      "discovered_at": _now().isoformat()})
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -678,13 +678,13 @@
+         logger.warning("Lottery League attention universe failed: %s", exc)
+         return []
+     out: list[dict[str, Any]] = []
+-    for ticker in sorted((trending | unusual))[:80]:
++    for ticker in sorted((trending or set()) | (unusual or set()))[:80]:
+         sources = []
+         signals = ["ATTENTION"]
+-        if ticker in trending:
++        if trending is not None and ticker in trending:
+             sources.append("YAHOO_TRENDING")
+             signals.append("YAHOO_TRENDING")
+-        if ticker in unusual:
++        if unusual is not None and ticker in unusual:
+             sources.append("BARCHART_UNUSUAL")
+             signals.append("UNUSUAL_OPTIONS")
+         out.append({
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -422,7 +422,7 @@
+     try:
+         from . import x_factor
+ 
+-        trending = sorted(await x_factor.yahoo_trending_set())
++        trending = sorted((await x_factor.yahoo_trending_set()) or set())
+         for ticker in trending[:25]:
+             add(
+                 ticker,
+--- a/backend/services/data_quality.py
++++ b/backend/services/data_quality.py
+@@ -610,7 +610,9 @@
+             from . import x_factor
+ 
+             syms = await _bounded_attempt(x_factor.barchart_unusual_set())
+-            return _finish_attempt(attempt, "refreshed", f"{len(syms or [])} unusual-options tickers pulled", trading_impact="x_factor_cache_refreshed")
++            if syms is None:
++                return _finish_attempt(attempt, "still_down", "Barchart unusual-options list unavailable", trading_impact="x_factor_probe")
++            return _finish_attempt(attempt, "refreshed", f"{len(syms)} unusual-options tickers observed", trading_impact="x_factor_cache_refreshed")
+ 
+         if source_key == "stocktwits":
+             attempt["action"] = "probe_stocktwits_symbol_feed"
+--- /dev/null
++++ b/backend/tests/test_attention_list_freshness.py
+@@ -0,0 +1,150 @@
++from datetime import datetime,timedelta,timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import x_factor as xf, lottery, data_quality
++
++NOW=datetime(2026,12,29,10,tzinfo=timezone.utc)
++def yahoo(quotes):
++    return {"finance":{"error":None,"result":[{"quotes":quotes}]}}
++
++def table(rows):
++    return '<h1>Unusual Options Activity</h1><table><thead><tr><th>Symbol</th><th>Volume/Open Interest</th></tr></thead><tbody>'+rows+'</tbody></table>'
++ROW='<tr><td><a data-current-symbol="ABC">ABC</a></td><td>4.5</td></tr>'
++@pytest.fixture
++def feed(monkeypatch):
++    monkeypatch.setattr(xf,'_now',lambda:NOW)
++    monkeypatch.setattr(xf,'_yahoo_trending',None)
++    monkeypatch.setattr(xf,'_barchart_unusual',None)
++    req=AsyncMock()
++    class Client:
++        def __init__(self,**kw): pass
++        async def __aenter__(self): return SimpleNamespace(get=req)
++        async def __aexit__(self,*a): pass
++    monkeypatch.setattr(xf.httpx,'AsyncClient',Client)
++    def response(payload=None,body='',status=200):
++        req.return_value=SimpleNamespace(status_code=status,text=body,json=lambda:payload)
++        return req
++    return response
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('which,cache,ttl', [('yahoo_trending_set','_yahoo_trending',xf.TRENDING_TTL),('barchart_unusual_set','_barchart_unusual',xf.BARCHART_TTL)])
++@pytest.mark.parametrize('age',[0,1,-1])
++async def test_cache_clock_and_expiry(monkeypatch,feed,which,cache,ttl,age):
++    # age 0=exact expiry, 1=one second before, -1=future cache
++    elapsed=ttl if age==0 else ttl-1 if age==1 else -1
++    retained=(NOW-timedelta(seconds=elapsed),{'OLD'})
++    monkeypatch.setattr(xf,cache,retained)
++    req=feed(status=503)
++    a=await getattr(xf,which)()
++    if age==1:
++        assert a=={'OLD'} and req.await_count==0
++    else:
++        assert a is None and req.await_count==1
++        assert getattr(xf,cache)==retained
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('payload',[{}, {'finance':{'result':[]}}, yahoo(None), yahoo([{'symbol':None}]), yahoo([{'symbol':'ABC'},{}]), {'finance':{'error':{'code':'down'},'result':[{'quotes':[]}]}}])
++async def test_malformed_yahoo_does_not_replace_good_cache(monkeypatch,feed,payload):
++    old=(NOW-timedelta(hours=2),{'OLD'})
++    monkeypatch.setattr(xf,'_yahoo_trending',old)
++    feed(payload)
++    assert await xf.yahoo_trending_set() is None
++    assert xf._yahoo_trending==old
++
++@pytest.mark.asyncio
++async def test_yahoo_valid_empty_and_symbols(feed):
++    req=feed(yahoo([{'symbol':'abc'},{'symbol':'ABC'},{'symbol':'SPY'},{'symbol':'0001.HK'}]))
++    assert await xf.yahoo_trending_set()=={'ABC','SPY'}
++    assert await xf.yahoo_trending_set()=={'ABC','SPY'}
++    assert req.await_count==1
++    xf._yahoo_trending=None
++    feed(yahoo([]))
++    assert await xf.yahoo_trending_set()==set()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('html',['','<html>Access denied <a data-current-symbol="BAD">BAD</a></html>', '<h1>Unusual Options Activity</h1><a data-current-symbol="BAD">BAD</a>', '<table><tr><th>Symbol</th><th>Price</th></tr>'+ROW+'</table>',table(''),table('<tr><td colspan="2">No data available</td></tr>'),table('<tr><td><a data-current-symbol="ABC">DEF</a></td><td>4</td></tr>')])
++async def test_barchart_invalid_or_unproven_table(monkeypatch,feed,html):
++    old=(NOW-timedelta(hours=2),{'OLD'})
++    monkeypatch.setattr(xf,'_barchart_unusual',old)
++    feed(body=html)
++    assert await xf.barchart_unusual_set() is None
++    assert xf._barchart_unusual==old
++
++@pytest.mark.asyncio
++async def test_barchart_only_table_symbols(feed):
++    req=feed(body='<nav><a data-current-symbol="BAD">BAD</a></nav>'+table(ROW+ROW))
++    assert await xf.barchart_unusual_set()=={'ABC'}
++    assert await xf.barchart_unusual_set()=={'ABC'}
++    assert req.await_count==1
++
++@pytest.mark.asyncio
++async def test_barchart_explicit_empty(feed):
++    feed(body=table('<tr><td colspan="2">No results found</td></tr>'))
++    assert await xf.barchart_unusual_set()==set()
++
++@pytest.mark.asyncio
++async def test_lottery_partial_source_keeps_good_candidates(monkeypatch):
++    monkeypatch.setattr(xf,'yahoo_trending_set',AsyncMock(return_value=None))
++    monkeypatch.setattr(xf,'barchart_unusual_set',AsyncMock(return_value={'ABC'}))
++    rows=await lottery._attention_candidates()
++    assert [r['ticker'] for r in rows]==['ABC']
++    assert rows[0]['sources']==['BARCHART_UNUSUAL']
++
++@pytest.mark.asyncio
++async def test_batch_unavailable_lists_not_refetched(monkeypatch):
++    y=AsyncMock(return_value=None); b=AsyncMock(return_value=None)
++    monkeypatch.setattr(xf,'yahoo_trending_set',y)
++    monkeypatch.setattr(xf,'barchart_unusual_set',b)
++    monkeypatch.setattr(xf,'fetch_stocktwits',AsyncMock(return_value=None))
++    monkeypatch.setattr(xf,'fetch_news_velocity',AsyncMock(return_value=None))
++    monkeypatch.setattr(xf,'baseline_for_ticker',AsyncMock(return_value={'avg_st_mentions':0,'avg_bull_pct':.5,'avg_reddit':0}))
++    db=SimpleNamespace(x_factor_history=SimpleNamespace(insert_one=AsyncMock()),x_factor_alerts=SimpleNamespace(update_one=AsyncMock()))
++    monkeypatch.setattr(xf,'get_db',lambda:db)
++    assert await xf.batch_evaluate(['ABC','DEF'])==[]
++    assert y.await_count==b.await_count==1
++    assert db.x_factor_history.insert_one.await_count==2
++    assert db.x_factor_alerts.update_one.await_count==0
++
++@pytest.mark.asyncio
++async def test_exception_does_not_revive_expired_cache(monkeypatch,feed):
++    old=(NOW-timedelta(hours=2),{'OLD'})
++    monkeypatch.setattr(xf,'_yahoo_trending',old)
++    monkeypatch.setattr(xf,'_barchart_unusual',old)
++    req=feed()
++    req.side_effect=RuntimeError('network unavailable')
++    assert await xf.yahoo_trending_set() is None
++    assert await xf.barchart_unusual_set() is None
++    assert xf._yahoo_trending==xf._barchart_unusual==old
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('symbols,outcome',[(None,'still_down'),(set(),'refreshed'),({'ABC'},'refreshed')])
++async def test_probe_distinguishes_unknown_and_empty(monkeypatch,symbols,outcome):
++    monkeypatch.setattr(xf,'barchart_unusual_set',AsyncMock(return_value=symbols))
++    r=await data_quality._attempt_remediation({'key':'integration:barchart','status':'DOWN'})
++    assert r['outcome']==outcome
++
++@pytest.mark.asyncio
++async def test_discovery_partial_source_preserves_unrelated_lane(monkeypatch):
++    monkeypatch.setattr(xf,'yahoo_trending_set',AsyncMock(return_value={'ABC','DEF'}))
++    monkeypatch.setattr(xf,'barchart_unusual_set',AsyncMock(return_value=None))
++    update=AsyncMock()
++    monkeypatch.setattr(xf,'get_db',lambda:SimpleNamespace(x_factor_discoveries=SimpleNamespace(update_one=update)))
++    rows=await xf.discovery_candidates({'DEF'})
++    assert [x['ticker'] for x in rows]==['ABC']
++    assert rows[0]['sources']==['YAHOO_TRENDING']
++    assert update.await_count==1
++
++@pytest.mark.asyncio
++async def test_batch_stores_unavailable_distinct_from_observed_empty(monkeypatch):
++    monkeypatch.setattr(xf,'yahoo_trending_set',AsyncMock(return_value=None))
++    monkeypatch.setattr(xf,'barchart_unusual_set',AsyncMock(return_value=set()))
++    monkeypatch.setattr(xf,'fetch_stocktwits',AsyncMock(return_value=None))
++    monkeypatch.setattr(xf,'fetch_news_velocity',AsyncMock(return_value=None))
++    monkeypatch.setattr(xf,'baseline_for_ticker',AsyncMock(return_value={'avg_st_mentions':0,'avg_bull_pct':.5,'avg_reddit':0}))
++    insert=AsyncMock()
++    monkeypatch.setattr(xf,'get_db',lambda:SimpleNamespace(x_factor_history=SimpleNamespace(insert_one=insert)))
++    assert await xf.batch_evaluate(['ABC'])==[]
++    row=insert.call_args.args[0]
++    assert row['yahoo_trending_observed'] is False
++    assert row['barchart_unusual_observed'] is True
