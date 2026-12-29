@@ -1,0 +1,297 @@
+--- a/backend/services/spread_watch.py
++++ b/backend/services/spread_watch.py
+@@ -2,6 +2,8 @@
+ import asyncio
+ import math
+ import os
++import json
++from copy import deepcopy
+ from datetime import datetime, timedelta, timezone
+ 
+ from . import advisory_locks, execution_safety, public_api, public_execution, public_quote_refresh
+@@ -15,6 +17,74 @@
+ MODE = "SHADOW_ONLY"
+ LIVE = "LIVE"
+ _FINAL = {"EXPIRED", "ATTEMPTING", "SUBMITTED", "REJECTED", "OUTCOME_UNKNOWN"}
++_OBSERVED = {"WAITING", "SPREAD_WIDE", "QUOTE_UNAVAILABLE", "OUTSIDE_ENTRY_RANGE", "INSIDE_SPREAD_AND_LIMIT"}
++_IMMUTABLE = ("ticker", "strategy_id", "entry_ceiling", "stop", "target", "initial_spread_bps")
++_OBSERVE_TIMEOUT = 8
++
++
++def _stamp(value):
++    if not isinstance(value, str):
++        return None
++    try:
++        parsed = datetime.fromisoformat(value)
++        return parsed if parsed.tzinfo is not None and parsed.utcoffset() is not None else None
++    except (ValueError, TypeError, OverflowError):
++        return None
++
++
++def _positive_number(value):
++    return type(value) in (int, float) and _price(value) is not None
++
++
++def _watch_rows_valid(rows, *, queued_only=False):
++    if not isinstance(rows, list) or len(rows) > MAX_SYMBOLS:
++        return False
++    seen = set()
++    for row in rows:
++        if not isinstance(row, dict):
++            return False
++        ticker, strategy = row.get("ticker"), row.get("strategy_id")
++        if (not isinstance(ticker, str) or not ticker or ticker != ticker.strip().upper()
++                or ticker in seen or not isinstance(strategy, str) or not strategy.strip()
++                or not all(_positive_number(row.get(k)) for k in ("stop", "entry_ceiling", "target"))
++                or not row["stop"] < row["entry_ceiling"] < row["target"]
++                or not isinstance(row.get("status"), str)
++                or row["status"] not in ({"WAITING"} if queued_only else _OBSERVED | _FINAL)
++                or not all(k in row for k in _IMMUTABLE)):
++            return False
++        seen.add(ticker)
++    return True
++
++
++def _quote_diagnostics(result, active):
++    # A duplicate or malformed diagnostic cannot be positive quote evidence.
++    # The quote producer remains responsible for broker timestamp/spread validity.
++    diagnostics, seen = {}, set()
++    expected = {row["ticker"] for row in active}
++    entries = result.get("rows")
++    if not isinstance(entries, list):
++        return {}
++    for quote in entries:
++        if not isinstance(quote, dict) or not isinstance(quote.get("ticker"), str):
++            continue
++        ticker = quote["ticker"]
++        if ticker not in expected:
++            continue
++        if ticker in seen:
++            diagnostics.pop(ticker, None)
++            continue
++        seen.add(ticker)
++        if type(quote.get("fresh")) is not bool:
++            continue
++        if quote["fresh"] and not all(_positive_number(quote.get(k)) for k in ("price", "ask")):
++            continue
++        try:
++            json.dumps(quote, allow_nan=False)
++        except (ValueError, TypeError, OverflowError):
++            continue
++        diagnostics[ticker] = quote
++    return diagnostics
++
+ 
+ 
+ def _live_enabled():
+@@ -72,30 +142,60 @@
+     """Check one quote batch without holding the full scan lock."""
+     db = get_db()
+     packet = await db.bot_state.find_one({"_id": STATE_KEY}, {"_id": 0}) or {}
+-    rows = packet.get("rows") or []
+-    if not rows or packet.get("mode") not in {MODE, LIVE}:
++    if (not isinstance(packet, dict) or not isinstance(packet.get("cycle_id"), str)
++            or not packet["cycle_id"].strip() or not isinstance(packet.get("mode"), str)
++            or packet["mode"] not in {MODE, LIVE}
++            or not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None):
++        return
++    queued, expires = _stamp(packet.get("queued_at")), _stamp(packet.get("expires_at"))
++    original = packet.get("rows")
++    if (queued is None or expires is None or queued > now or expires - queued != WINDOW
++            or not original or not _watch_rows_valid(original, queued_only=True)):
+         return
+     prior = await db.bot_state.find_one({"_id": RESULT_KEY}, {"_id": 0}) or {}
+-    if prior.get("cycle_id") == packet.get("cycle_id") and prior.get("queued_at") == packet.get("queued_at"):
+-        rows = prior.get("rows") or rows
++    if not isinstance(prior, dict):
++        return
++    rows = deepcopy(original)
++    if prior.get("cycle_id") == packet["cycle_id"] and prior.get("queued_at") == packet["queued_at"]:
++        retained = prior.get("rows")
++        if (prior.get("mode") != packet["mode"] or not _watch_rows_valid(retained)
++                or len(retained) != len(original)
++                or any(any(a[k] != b[k] for k in _IMMUTABLE) for a, b in zip(retained, original))):
++            return
++        previous_check = prior.get("last_check_at")
++        if previous_check is not None:
++            stamp = _stamp(previous_check)
++            if stamp is None or not queued <= stamp <= now:
++                return
++        for row in retained:
++            for field in ("first_eligible_quote_at", "first_ask_inside_ceiling_at"):
++                if field in row:
++                    stamp = _stamp(row[field])
++                    if stamp is None or not queued <= stamp < expires or stamp > now:
++                        return
++        rows = deepcopy(retained)
+     active = [r for r in rows if r["status"] not in _FINAL]
+     if not active:
+         return
+-    expires = datetime.fromisoformat(packet["expires_at"])
++    checked_at = now
+     if now >= expires:
+         for row in active:
+             row["status"] = "EXPIRED"
+     else:
+         async with public_api.PublicAPIClient(use_sdk=False) as client:
+             result = await public_quote_refresh.fetch(client, [r["ticker"] for r in active], attempts=1)
+-        checked_at = datetime.fromisoformat(result["checked_at"])
+-        diagnostics = {d["ticker"]: d for d in result["rows"]}
++        if not isinstance(result, dict):
++            return
++        checked_at = _stamp(result.get("checked_at"))
++        if checked_at is None or not now <= checked_at <= now + timedelta(seconds=_OBSERVE_TIMEOUT):
++            return
++        diagnostics = _quote_diagnostics(result, active)
+         for row in active:
+             quote = diagnostics.get(row["ticker"]) or {}
+             row["last_quote"] = quote
+             if checked_at >= expires:
+                 row["status"] = "EXPIRED"
+-            elif not quote.get("fresh"):
++            elif quote.get("fresh") is not True:
+                 row["status"] = "SPREAD_WIDE" if quote.get("quote_reason") == WIDE_REASON else "QUOTE_UNAVAILABLE"
+             elif not row["stop"] < quote["price"] <= row["entry_ceiling"]:
+                 row["status"] = "OUTSIDE_ENTRY_RANGE"
+@@ -104,7 +204,13 @@
+                 row.setdefault("first_eligible_quote_at", checked_at.isoformat())
+                 if quote["ask"] <= row["entry_ceiling"]:
+                     row.setdefault("first_ask_inside_ceiling_at", checked_at.isoformat())
+-    await _save(db, packet, rows, now)
++    # Re-read both retained receipts after the slow quote fetch. This is not
++    # a transactional lock; do not publish a result already known superseded.
++    if (await db.bot_state.find_one({"_id": STATE_KEY}, {"_id": 0}) or {}) != packet:
++        return
++    if (await db.bot_state.find_one({"_id": RESULT_KEY}, {"_id": 0}) or {}) != prior:
++        return
++    await _save(db, packet, rows, checked_at)
+     return packet, rows, expires
+ 
+ 
+@@ -184,7 +290,7 @@
+ 
+ 
+ async def check(*, now=None, allow_submission=True):
+-    observed = await asyncio.wait_for(_observe(now or datetime.now(timezone.utc)), timeout=8)
++    observed = await asyncio.wait_for(_observe(now or datetime.now(timezone.utc)), timeout=_OBSERVE_TIMEOUT)
+     if observed and observed[0]["mode"] == LIVE and allow_submission:
+         # Do not cancel the broker call as part of the read-only poll timeout.
+         await _submit_one(*observed)
+--- /dev/null
++++ b/backend/tests/test_spread_watch_receipt_integrity.py
+@@ -0,0 +1,115 @@
++from copy import deepcopy
++from datetime import timedelta
++from unittest.mock import AsyncMock
++import pytest
++from test_spread_watch import state, pm, blocked, NOW
++from services import spread_watch as w
++
++async def capture(state):
++    await w.capture(cycle_id="current",pm_rows=[pm("YES")],now=NOW,equity_execution={"rejected":[blocked("YES")]})
++    return state[w.STATE_KEY]
++
++@pytest.fixture
++def provider(monkeypatch):
++    fake=AsyncMock();fake.__aenter__.return_value=fake
++    monkeypatch.setattr(w.public_api,"PublicAPIClient",lambda **_:fake)
++    fetch=AsyncMock(return_value={"checked_at":(NOW+timedelta(minutes=1)).isoformat(),"rows":[{"ticker":"YES","fresh":True,"price":9.9,"ask":9.99}]})
++    monkeypatch.setattr(w.public_quote_refresh,"fetch",fetch)
++    return fetch
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("field,value",[
++    ("queued_at",None),("queued_at","bad"),("queued_at",(NOW+timedelta(minutes=5)).isoformat()),
++    ("queued_at",NOW.replace(tzinfo=None).isoformat()),
++    ("expires_at",None),("expires_at","bad"),("expires_at",NOW.replace(tzinfo=None).isoformat()),
++    ("expires_at",(NOW+timedelta(days=1)).isoformat()),("cycle_id",""),("mode",[]),("rows",[None]),
++])
++async def test_invalid_packet_clock_never_reads_provider_or_publishes(state,provider,field,value):
++    packet=await capture(state);packet[field]=value
++    assert await w._observe(NOW+timedelta(minutes=1)) is None
++    provider.assert_not_awaited()
++    assert w.RESULT_KEY not in state
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("change",[
++    {"ticker":"OTHER"},{"strategy_id":"CORE"},{"entry_ceiling":100},
++    {"target":100},{"stop":1},{"status":"UNRECOGNIZED"},{"status":[]}
++])
++async def test_prior_result_cannot_change_immutable_request(state,provider,change):
++    pkt=await capture(state);prior=deepcopy(pkt);prior["rows"][0].update(change)
++    state[w.RESULT_KEY]=prior
++    assert await w._observe(NOW+timedelta(minutes=1)) is None
++    provider.assert_not_awaited()
++    assert state[w.RESULT_KEY]==prior
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("rows",[
++    [],[None],[{"ticker":"YES","fresh":"true","price":9.9,"ask":9.99}],
++    [{"ticker":"YES","fresh":True,"price":None,"ask":9.99}],
++    [{"ticker":"YES","fresh":True,"price":9.9,"ask":None}],
++    [{"ticker":"YES","fresh":True,"price":True,"ask":9.99}],
++    [{"ticker":"YES","fresh":True,"price":float("nan"),"ask":9.99}],
++    [{"ticker":"YES","fresh":True,"price":9.9,"ask":9.99}]*2,
++])
++async def test_bad_quote_receipt_cannot_record_inside_range(state,provider,rows):
++    await capture(state);provider.return_value["rows"]=rows
++    await w._observe(NOW+timedelta(minutes=1))
++    assert state[w.RESULT_KEY]["rows"][0]["status"]=="QUOTE_UNAVAILABLE"
++    assert "first_eligible_quote_at" not in state[w.RESULT_KEY]["rows"][0]
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("checked",[None,"bad",NOW.isoformat(),(NOW+timedelta(minutes=3)).isoformat()])
++async def test_bad_check_clock_never_publishes_ready_receipt(state,provider,checked):
++    await capture(state);provider.return_value["checked_at"]=checked
++    assert await w._observe(NOW+timedelta(minutes=1)) is None
++    assert w.RESULT_KEY not in state
++
++@pytest.mark.asyncio
++async def test_changed_packet_during_fetch_does_not_publish_old_observation(state,provider):
++    await capture(state)
++    old=deepcopy(state[w.STATE_KEY])
++    async def changes(*args,**kw):
++        await w.capture(cycle_id="new",pm_rows=[],now=NOW+timedelta(minutes=1),equity_execution={})
++        return {"checked_at":(NOW+timedelta(minutes=1)).isoformat(),"rows":[{"ticker":"YES","fresh":True,"price":9.9,"ask":9.99}]}
++    provider.side_effect=changes
++    assert await w._observe(NOW+timedelta(minutes=1)) is None
++    assert state[w.STATE_KEY]["cycle_id"]!="current" and state[w.STATE_KEY]!=old
++    assert w.RESULT_KEY not in state
++
++@pytest.mark.asyncio
++async def test_checked_at_uses_receipt_not_request_time_and_preserves_valid_row(state,provider):
++    await capture(state);stamp=(NOW+timedelta(minutes=1,seconds=2)).isoformat()
++    provider.return_value["checked_at"]=stamp
++    observed=await w._observe(NOW+timedelta(minutes=1))
++    assert observed and state[w.RESULT_KEY]["last_check_at"]==stamp
++    assert state[w.RESULT_KEY]["rows"][0]["first_eligible_quote_at"]==stamp
++
++@pytest.mark.asyncio
++async def test_valid_prior_final_stays_final(state,provider):
++    pkt=await capture(state);prior=deepcopy(pkt)
++    prior["rows"][0]["status"]="OUTCOME_UNKNOWN";state[w.RESULT_KEY]=prior
++    assert await w._observe(NOW+timedelta(minutes=1)) is None
++    provider.assert_not_awaited()
++    assert state[w.RESULT_KEY]==prior
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("field,value",[("rows",[]),("mode",w.LIVE),("last_check_at",(NOW+timedelta(minutes=2)).isoformat())])
++async def test_matching_prior_missing_or_future_evidence_does_not_restart(state,provider,field,value):
++    pkt=await capture(state);prior=deepcopy(pkt);prior[field]=value
++    # Use opposite mode even if test environment has live enabled.
++    if field=="mode":prior[field]=w.MODE if pkt["mode"]==w.LIVE else w.LIVE
++    state[w.RESULT_KEY]=prior
++    assert await w._observe(NOW+timedelta(minutes=1)) is None
++    provider.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_result_changed_to_terminal_during_quote_fetch_not_overwritten(state,provider):
++    pkt=await capture(state)
++    prior=deepcopy(pkt);state[w.RESULT_KEY]=prior
++    async def changes(*args,**kwargs):
++        state[w.RESULT_KEY]["rows"][0]["status"]="OUTCOME_UNKNOWN"
++        return {"checked_at":(NOW+timedelta(minutes=1)).isoformat(),"rows":[{"ticker":"YES","fresh":True,"price":9.9,"ask":9.99}]}
++    provider.side_effect=changes
++    assert await w._observe(NOW+timedelta(minutes=1)) is None
++    assert state[w.RESULT_KEY]["rows"][0]["status"]=="OUTCOME_UNKNOWN"
