@@ -1,0 +1,264 @@
+--- a/backend/services/early_finding.py
++++ b/backend/services/early_finding.py
+@@ -56,6 +56,45 @@
+     }
+ 
+ 
++# Only stages produced before the scanner's existing snapshot write.
++# The discovery aggregate overlaps its component durations.
++TIMING_STAGES = frozenset({
++    "discovery_and_analysis", "signal_collection", "signal_aggregation",
++    "fundamentals", "candidate_filter", "quote_overlay", "risk_target_squeeze",
++    "options", "analyst_batch", "learning_weights", "analysis_merge_and_hygiene",
++    "v32_enrichment", "regime_snapshot", "trade_score_attachment",
++    "signature_and_freshness", "candidate_ledger",
++})
++
++
++def _seconds(value):
++    try:
++        return type(value) in (int, float) and math.isfinite(value) and value >= 0
++    except (OverflowError, TypeError):
++        return False
++
++
++def _core_timing(raw, at, now):
++    if not isinstance(raw, dict) or raw.get("scope") != "PRE_SNAPSHOT_INSERT":
++        return None
++    ready, observed = instant(raw.get("candidate_ready_at")), instant(raw.get("as_of"))
++    if ready != at or observed is None or not at <= observed <= now:
++        return None
++    elapsed, stages = raw.get("elapsed_sec"), raw.get("stage_times_sec")
++    if (not _seconds(elapsed) or not isinstance(stages, dict)
++            or "discovery_and_analysis" not in stages
++            or raw.get("aggregate_includes_substages") != ["discovery_and_analysis"]
++            or any(k not in TIMING_STAGES or not _seconds(v) or v > elapsed
++                   for k, v in stages.items())):
++        return None
++    return {
++        "scope": "PRE_SNAPSHOT_INSERT", "candidate_ready_at": at.isoformat(),
++        "as_of": observed.isoformat(), "elapsed_sec": elapsed,
++        "stage_times_sec": dict(stages),
++        "aggregate_includes_substages": ["discovery_and_analysis"],
++    }
++
++
+ def project(scans, now):
+     today = now.astimezone(ET).date()
+     try:
+@@ -65,11 +104,19 @@
+     history = {}
+     invalid = duplicates = 0
+     snapshots = {}
++    timing_by_snapshot = {}
+     for doc in scans:
+         at = instant(doc.get("finished_at")) if isinstance(doc, dict) else None
+         if not at or at > now or not isinstance(doc.get("results"), list):
+             invalid += 1
+             continue
++        timing = _core_timing(doc.get("core_stage_timing_receipt"), at, now)
++        if at not in timing_by_snapshot:
++            timing_by_snapshot[at] = timing
++        elif timing_by_snapshot[at] != timing:
++            # Conflicting or absent timing in any duplicate copy means the
++            # latest snapshot's timing is not independently attributable.
++            timing_by_snapshot[at] = None
+         hits = snapshots.setdefault(at, {})
+         for row in doc["results"]:
+             ticker = label(row.get("ticker") or row.get("symbol")).upper() if isinstance(row, dict) else ""
+@@ -108,6 +155,7 @@
+         "configured_cadence": cadence,
+         "as_of": now.isoformat(), "day": today.isoformat(), "session": session,
+         "latest": latest.isoformat() if latest else None,
++        "latest_core_timing": timing_by_snapshot.get(latest),
+         "snapshots": len(snapshots), "invalid": invalid, "duplicates": duplicates,
+         "latest_count": len(snapshots[latest]) if latest else None,
+         "rows": [{"ticker": ticker, "events": events} for ticker, events in history.items()],
+@@ -116,6 +164,6 @@
+ 
+ async def read(db):
+     scans = await db.scan_results.find(
+-        {}, {"_id": 0, "finished_at": 1, "results": 1}
++        {}, {"_id": 0, "finished_at": 1, "results": 1, "core_stage_timing_receipt": 1}
+     ).sort("finished_at", -1).limit(WINDOW).to_list(WINDOW)
+     return project(scans, datetime.now(timezone.utc))
+--- a/backend/tests/test_early_finding.py
++++ b/backend/tests/test_early_finding.py
+@@ -129,3 +129,68 @@
+         await server.scan_early_finding()
+     assert (await server.scan_early_finding())["latest_count"]==1
+     init.assert_not_awaited()
++
++def timed_scan(hours=1):
++    row = scan(HIT, hours=hours)
++    at = datetime.fromisoformat(row["finished_at"])
++    row["core_stage_timing_receipt"] = dict(
++        scope="PRE_SNAPSHOT_INSERT", candidate_ready_at=at.isoformat(),
++        as_of=(at + timedelta(seconds=2)).isoformat(), elapsed_sec=12.5,
++        stage_times_sec={"discovery_and_analysis": 9, "signal_collection": 4, "quote_overlay": 0},
++        aggregate_includes_substages=["discovery_and_analysis"],
++    )
++    return row
++
++
++def test_timing_is_bound_to_latest_valid_snapshot():
++    doc = timed_scan()
++    result = project([timed_scan(2), doc], NOW)
++    timing = result["latest_core_timing"]
++    assert timing == {**doc["core_stage_timing_receipt"]}
++    assert result["latest"] == timing["candidate_ready_at"]
++    assert result["latest_count"] == 1
++    assert project([doc, dict(doc)], NOW)["latest_core_timing"] == timing
++    assert project([doc, scan(HIT)], NOW)["latest_core_timing"] is None
++    assert project([doc, scan(HIT, hours=1)], NOW)["latest_core_timing"] is None
++    assert project([doc, dict(doc, core_stage_timing_receipt=dict(timing, elapsed_sec=13))], NOW)["latest_core_timing"] is None
++
++
++def test_no_snapshot_no_timing():
++    assert project([], NOW)["latest_core_timing"] is None
++
++
++@pytest.mark.parametrize("key,value", [
++    ("scope", "FULL_CYCLE"), ("candidate_ready_at", NOW.isoformat()),
++    ("as_of", (NOW + timedelta(seconds=1)).isoformat()),
++    ("as_of", (NOW - timedelta(hours=2)).isoformat()),
++    ("as_of", "2026-06-08T15:00:02"),
++    ("elapsed_sec", True), ("elapsed_sec", "12.5"), ("elapsed_sec", float("nan")),
++    ("elapsed_sec", float("inf")), ("elapsed_sec", -1), ("elapsed_sec", 8),
++    ("stage_times_sec", None), ("stage_times_sec", []), ("stage_times_sec", {}),
++    ("stage_times_sec", {"discovery_and_analysis": 9, "quote_overlay": -1}),
++    ("stage_times_sec", {"discovery_and_analysis": 9, "quote_overlay": True}),
++    ("stage_times_sec", {"discovery_and_analysis": 9, "quote_overlay": "4"}),
++    ("stage_times_sec", {"discovery_and_analysis": 9, "quote_overlay": float("inf")}),
++    ("stage_times_sec", {"discovery_and_analysis": 9, "core_snapshot_insert": 1}),
++    ("stage_times_sec", {"discovery_and_analysis": 9, "quote_overlay": 13}),
++    ("aggregate_includes_substages", []),
++])
++def test_invalid_timing_never_invalidates_usable_scanner_rows(key, value):
++    doc = timed_scan()
++    doc["core_stage_timing_receipt"][key] = value
++    result = project([timed_scan(2), doc], NOW)
++    assert result["latest_core_timing"] is None
++    assert result["latest_count"] == 1
++
++
++@pytest.mark.asyncio
++async def test_timing_uses_same_passive_read():
++    cursor = MagicMock(spec=["sort", "limit", "to_list"])
++    cursor.sort.return_value = cursor.limit.return_value = cursor
++    cursor.to_list = AsyncMock(return_value=[timed_scan()])
++    collection = MagicMock(spec=["find"])
++    collection.find.return_value = cursor
++    result = await read(SimpleNamespace(scan_results=collection))
++    assert result["latest_core_timing"]["elapsed_sec"] == 12.5
++    collection.find.assert_called_once_with({}, {"_id": 0, "finished_at": 1, "results": 1, "core_stage_timing_receipt": 1})
++    cursor.to_list.assert_awaited_once_with(WINDOW)
+--- a/frontend/src/components/EarlyFindingPage.jsx
++++ b/frontend/src/components/EarlyFindingPage.jsx
+@@ -18,6 +18,48 @@
+   const minutes = (Date.parse(now) - Date.parse(value)) / 60000;
+   if (!(minutes >= 0)) return "Unknown";
+   return (minutes > limit ? "Stale" : "Recent") + " · " + Math.floor(minutes) + "m";
++}
++
++const timingLabels = {
++  discovery_and_analysis: "Discovery and analysis (aggregate)",
++  signal_collection: "Signal collection", signal_aggregation: "Signal aggregation",
++  fundamentals: "Fundamentals", candidate_filter: "Candidate filter",
++  quote_overlay: "Quote overlay", risk_target_squeeze: "Risk, targets and squeeze",
++  options: "Options", analyst_batch: "Analyst batch", learning_weights: "Learning weights",
++  analysis_merge_and_hygiene: "Analysis merge and hygiene", v32_enrichment: "V3.2 enrichment",
++  regime_snapshot: "Regime snapshot", trade_score_attachment: "Trade score attachment",
++  signature_and_freshness: "Signature and freshness", candidate_ledger: "Candidate ledger",
++};
++const isSeconds = v => typeof v === "number" && Number.isFinite(v) && v >= 0;
++const timingClock = v => typeof v === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(v) ? Date.parse(v) : NaN;
++// Compare preserved sub-millisecond source precision as well as Date.parse.
++function clockOrder(a,b) {
++  const delta = timingClock(a) - timingClock(b);
++  if (!Number.isFinite(delta) || delta !== 0) return delta;
++  const frac = x => x.match(/\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/)?.[1] || "";
++  const aa=frac(a), bb=frac(b), w=Math.max(aa.length, bb.length);
++  return aa.padEnd(w,"0") === bb.padEnd(w,"0") ? 0 : aa.padEnd(w,"0") < bb.padEnd(w,"0") ? -1 : 1;
++}
++function savedTiming(data) {
++  const r=data?.latest_core_timing;
++  if (!r || r.scope !== "PRE_SNAPSHOT_INSERT" || r.candidate_ready_at !== data.latest ||
++      !(clockOrder(r.as_of,r.candidate_ready_at) >= 0) || !(clockOrder(data.as_of,r.as_of) >= 0) ||
++      !isSeconds(r.elapsed_sec) || !Array.isArray(r.aggregate_includes_substages) ||
++      r.aggregate_includes_substages.length !== 1 || r.aggregate_includes_substages[0] !== "discovery_and_analysis" ||
++      !r.stage_times_sec || typeof r.stage_times_sec !== "object" || Array.isArray(r.stage_times_sec) ||
++      !Object.prototype.hasOwnProperty.call(r.stage_times_sec,"discovery_and_analysis") ||
++      Object.entries(r.stage_times_sec).some(([k,v])=>!Object.prototype.hasOwnProperty.call(timingLabels,k) || !isSeconds(v) || v > r.elapsed_sec)) return null;
++  return r;
++}
++function ScannerTiming({data, available, retained, ageClock}) {
++  const r=available ? savedTiming(data) : null;
++  if (!r) return <div>Scanner timing unavailable · no verified timing for this saved scan.</div>;
++  return <details style={{marginTop:8}}>
++    <summary style={{cursor:"pointer",color:accent}}>Scanner timing · {r.elapsed_sec.toFixed(3)}s · {retained ? "Retained timing · " : ""}{age(data.latest,ageClock,60)}</summary>
++    <div>Pre-insert only · measured at {clock(r.as_of)}. Not full-cycle completion, broker latency or provider success.</div>
++    <div>Do not add the discovery aggregate to its overlapping stages. Unattempted stages are not shown.</div>
++    <div style={grid}>{Object.entries(r.stage_times_sec).map(([k,v])=><span key={k}>{timingLabels[k]} · {v.toFixed(3)}s</span>)}</div>
++  </details>;
+ }
+ 
+ const questions = {
+@@ -141,6 +183,7 @@
+         <div>Research only · Up to 24 saved scans. Pass requires two distinct signal tags. The scanner already filters for this, so failures may be rare. Scores can include model adjustments or defaults. They do not measure probability or PM approval.</div>
+         <div>Each tag is a research lane. Expand a ticker for questions and evidence. Filters use its last observation and the saved receipt's session date. Current session includes extended hours on that NYSE trading date. Repeats can reflect unchanged signals. Signal dates and live volume may be unavailable.</div>
+         <div>Saved receipt at {clock(data?.as_of)} · {receiptMinutes == null ? "Receipt age unknown" : `Receipt age · ${receiptMinutes}m`} · {clockKnown ? "Estimated age now" : "Age at saved receipt only"}. Stale after 60m for scans and 15m for quotes. Atlas experiments are research only and excluded from this screen. No order routing.</div>
++        <ScannerTiming data={data} available={available} retained={!!error} ageClock={ageClock}/>
+         {cadence && <div>Configured next scan (at receipt): {cadence.next_today_at ? clock(cadence.next_today_at) : "No further configured slot today"} · source schedule is not proof of a completed or missed scan.</div>}
+       </Card>
+       <Card title={saved ? "WATCHLIST" : "DISCOVERY"} action={<button style={control} onClick={() => setSaved(!saved)}>{saved ? "Show all" : "Watchlist"}</button>}>
+--- a/frontend/src/components/EarlyFindingPage.test.js
++++ b/frontend/src/components/EarlyFindingPage.test.js
+@@ -85,3 +85,47 @@
+     await act(async()=>root.unmount());element.remove();jest.useRealTimers();
+   }
+ });
++
++const timingData = {
++  rows: [], latest: "2026-06-08T15:00:00Z", as_of: "2026-06-08T15:01:00Z", latest_count: 0, snapshots: 1,
++  latest_core_timing: {scope: "PRE_SNAPSHOT_INSERT", candidate_ready_at: "2026-06-08T15:00:00Z",
++    as_of: "2026-06-08T15:00:02Z", elapsed_sec:12.5,
++    stage_times_sec:{discovery_and_analysis:9, signal_collection:4, quote_overlay:0},
++    aggregate_includes_substages:["discovery_and_analysis"]}
++};
++test("saved timing distinguishes the pre-insert receipt from full cycle and order latency", () => {
++  useDisplayResource.mockReturnValue({data:timingData});
++  const html=renderToStaticMarkup(<Page/>);
++  expect(html).toContain("Scanner timing · 12.500s");
++  expect(html).toContain("Pre-insert only");
++  expect(html).toContain("Do not add");
++  expect(html).toContain("Quote overlay");
++  expect(html).toContain("0.000s");
++  expect(html).not.toContain("Core snapshot insert");
++});
++
++test.each([
++  null, {...timingData.latest_core_timing, scope:"FULL_CYCLE"},
++  {...timingData.latest_core_timing, candidate_ready_at:"2026-06-08T14:00:00Z"},
++  {...timingData.latest_core_timing, as_of:"2026-06-08T15:02:00Z"},
++  {...timingData.latest_core_timing, elapsed_sec:"12.5"},
++  {...timingData.latest_core_timing, elapsed_sec:Infinity},
++  {...timingData.latest_core_timing, stage_times_sec:{discovery_and_analysis:9, quote_overlay:true}},
++  {...timingData.latest_core_timing, stage_times_sec:{discovery_and_analysis:9, core_snapshot_insert:1}},
++  {...timingData.latest_core_timing, stage_times_sec:{discovery_and_analysis:13}},
++  {...timingData.latest_core_timing, aggregate_includes_substages:[]},
++])("invalid/legacy timing does not replace the scan evidence: %j", timing => {
++  useDisplayResource.mockReturnValue({data:{...timingData,latest_core_timing:timing}});
++  const html=renderToStaticMarkup(<Page/>);
++  expect(html).toContain("Scanner timing unavailable");
++  expect(html).toContain("No hits in latest saved scan");
++  expect(html).not.toContain("Scanner timing ·");
++});
++
++test("retained timing is historical, not a current speed reading", () => {
++  useDisplayResource.mockReturnValue({data:timingData,error:new Error("offline")});
++  const html=renderToStaticMarkup(<Page/>);
++  expect(html).toContain("Scanner timing · 12.500s");
++  expect(html).toContain("Retained timing");
++  expect(html).toContain("Latest read failed");
++});
