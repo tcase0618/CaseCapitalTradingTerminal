@@ -1,0 +1,165 @@
+--- a/frontend/src/hooks/useDisplayResource.js
++++ b/frontend/src/hooks/useDisplayResource.js
+@@ -14,6 +14,7 @@
+ const MAX_BACKGROUND_READS = 2;
+ const BACKGROUND_AGING_MS = 12000;
+ const DISPLAY_TRANSPORT_TIMEOUT_MS = 12000;
++const DISPLAY_QUEUE_TIMEOUT_MS = 15000;
+ let activeRequests = 0;
+ let activeBackground = 0;
+ const queue = [];
+@@ -137,16 +138,24 @@
+     if (!force && Date.now() < retryAfter) return Promise.resolve();
+     controller = new AbortController();
+     const requestController = controller;
+-    let timedOut = false;
++    let timedOut = null;
+     let transportDeadline;
+     publish({ refreshing: true });
++    // A dispatch timeout cannot bound time spent waiting for other reads.
++    // Expire a queued display read separately so a retained page never stays
++    // permanently busy behind a congested shell. Do not increase concurrency.
++    const queueDeadline = setTimeout(() => {
++      timedOut = "DISPLAY_QUEUE_TIMEOUT";
++      requestController.abort();
++    }, DISPLAY_QUEUE_TIMEOUT_MS);
+     scheduled = scheduleRead(() => {
++      clearTimeout(queueDeadline);
+       syncSession();
+       if (disposed || requestController.signal.aborted) throw new Error("Display subscription disposed");
+       // Match the transport budget even when an adapter fails to honor its
+       // timeout. Start only on dispatch, not while waiting for a queue slot.
+       transportDeadline = setTimeout(() => {
+-        timedOut = true;
++        timedOut = "DISPLAY_TRANSPORT_TIMEOUT";
+         requestController.abort();
+       }, DISPLAY_TRANSPORT_TIMEOUT_MS);
+       return axios.get(url, { timeout: DISPLAY_TRANSPORT_TIMEOUT_MS, signal: requestController.signal });
+@@ -172,12 +181,18 @@
+       .catch(error => {
+         syncSession();
+         if (disposed || (requestController.signal.aborted && !timedOut)) return;
+-        if (timedOut) error = new Error("Display request timed out");
++        if (timedOut) {
++          error = new Error(timedOut === "DISPLAY_QUEUE_TIMEOUT"
++            ? "Display request timed out waiting for a read slot"
++            : "Display request timed out");
++          error.code = timedOut;
++        }
+         failures += 1;
+         retryAfter = Date.now() + Math.min(120000, 15000 * (2 ** failures));
+         if (!disposed) publish({ error });
+       })
+       .finally(() => {
++        clearTimeout(queueDeadline);
+         clearTimeout(transportDeadline);
+         pending = null; scheduled = null; controller = null;
+         publish({ refreshing: false });
+--- a/frontend/src/hooks/useDisplayResource.test.js
++++ b/frontend/src/hooks/useDisplayResource.test.js
+@@ -482,3 +482,45 @@
+   await Promise.all(promises);
+   [...blockers,queued].forEach(r=>r.dispose());
+ });
++
++test("a visible scan read cannot stay refreshing indefinitely in the display queue", async () => {
++  axios.get.mockResolvedValueOnce({ data: { count: 28 } });
++  const waiting = make();
++  await waiting.refresh();
++  const receipt = waiting.getSnapshot().updatedAt;
++  axios.get.mockImplementation(() => new Promise(() => {}));
++  const blockers = Array.from({ length: 8 }, make);
++  const reads = blockers.map(resource => resource.refresh(true, 2));
++  const pending = waiting.refresh(true, 1);
++  await flush();
++  expect(axios.get).toHaveBeenCalledTimes(5);
++  jest.advanceTimersByTime(12000); await flush();
++  expect(axios.get).toHaveBeenCalledTimes(9);
++  expect(waiting.getSnapshot().refreshing).toBe(true);
++  jest.advanceTimersByTime(3000); await flush();
++  expect(waiting.getSnapshot().refreshing).toBe(false);
++  expect(waiting.getSnapshot().error.code).toBe("DISPLAY_QUEUE_TIMEOUT");
++  expect(waiting.getSnapshot().updatedAt).toBe(receipt);
++  expect(waiting.getSnapshot().data).toEqual({ count: 28 });
++  await pending;
++  expect(axios.get.mock.calls.filter(([url]) => url === axios.get.mock.calls[0][0])).toHaveLength(1);
++  blockers.forEach(resource => resource.dispose());
++  await Promise.all(reads);
++  axios.get.mockResolvedValue({ data: { count: 29 } });
++  await waiting.refresh(true, 1);
++  expect(waiting.getSnapshot().data).toEqual({ count: 29 });
++  expect(waiting.getSnapshot().error).toBeNull();
++  waiting.dispose();
++});
++
++test("dispatched deadline and queue timeout are distinguished", async () => {
++  axios.get.mockImplementation(() => new Promise(() => {}));
++  const resource = make();
++  const pending = resource.refresh();
++  await flush();
++  jest.advanceTimersByTime(12000); await flush();
++  await pending;
++  expect(resource.getSnapshot().error.code).toBe("DISPLAY_TRANSPORT_TIMEOUT");
++  expect(resource.getSnapshot().refreshing).toBe(false);
++  resource.dispose();
++});
+--- a/frontend/src/components/EarlyFindingPage.jsx
++++ b/frontend/src/components/EarlyFindingPage.jsx
+@@ -176,6 +176,8 @@
+           {loading ? "Loading saved scans…" : !valid ? "Scan unavailable · status unknown" : !available ? "No usable snapshot · coverage unknown" :
+             <>{error ? (error.code === "EARLY_FINDING_RECEIPT_NOT_NEWER" ? "No newer saved receipt · retained research · " : "Latest read failed · retained research · ") : ""}Saved scanner · {clock(data.latest)} · {age(data.latest, ageClock, 60)} · {data.snapshots} snapshots
+               {!error && data.latest_count === 0 && !data.invalid && " · No hits in latest saved scan"}</>}
++          {error?.code === "DISPLAY_QUEUE_TIMEOUT" && " · Read queue congested; retry available"}
++          {error?.code === "DISPLAY_TRANSPORT_TIMEOUT" && " · Backend response timed out; retry available"}
+           {refreshing && " · Read pending"}
+           {!!data?.invalid && <> · Partial coverage · {data.invalid} invalid records skipped</>}
+           {!!data?.duplicates && <> · {data.duplicates} duplicate rows collapsed</>}
+--- a/frontend/src/components/EarlyFindingPage.test.js
++++ b/frontend/src/components/EarlyFindingPage.test.js
+@@ -129,3 +129,13 @@
+   expect(html).toContain("Retained timing");
+   expect(html).toContain("Latest read failed");
+ });
++
++test.each([
++  ["DISPLAY_QUEUE_TIMEOUT", "Read queue congested; retry available"],
++  ["DISPLAY_TRANSPORT_TIMEOUT", "Backend response timed out; retry available"]
++])("identifies %s without treating missing scan as zero", (code, message) => {
++  useDisplayResource.mockReturnValue({ data: null, error: Object.assign(new Error("fixture"), { code }), refreshing:false });
++  const html = renderToStaticMarkup(<Page/>);
++  expect(html).toContain("Scan unavailable · status unknown");
++  expect(html).toContain(message);
++});
+--- a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
++++ b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+@@ -23,7 +23,17 @@
+   expect(button).toBeDefined();
+   await act(async () => { button.click(); await flush(); });
+ };
+-const advance = async ms => { await act(async () => { jest.advanceTimersByTime(ms); await flush(); }); };
++// Fake timers must drain resolved mock transport promises between clock
++// steps; otherwise a 60s jump artificially blocks the four read slots for
++// the whole minute and expires requests that would have completed instantly.
++const advance = async ms => { await act(async () => {
++  for (let remaining = ms; remaining > 0;) {
++    const step = Math.min(remaining, 1000);
++    jest.advanceTimersByTime(step);
++    await flush();
++    remaining -= step;
++  }
++}); };
+ const change = async (node, value) => {
+   await act(async () => {
+     const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), "value").set;
+@@ -84,7 +94,10 @@
+   axios.get.mockClear();
+   await advance(60000);
+   expect(axios.get.mock.calls.map(([url]) => url).sort()).toEqual([
+-    "/api/options_desk/account", "/api/options_desk/orders", "/api/options_desk/positions",
++    // Account, orders, and positions poll each 30s; risk/trades each 60s.
++    "/api/options_desk/account", "/api/options_desk/account",
++    "/api/options_desk/orders", "/api/options_desk/orders",
++    "/api/options_desk/positions", "/api/options_desk/positions",
+     "/api/options_desk/risk", "/api/options_desk/trades?sync_live=false",
+   ]);
+   axios.get.mockClear();
