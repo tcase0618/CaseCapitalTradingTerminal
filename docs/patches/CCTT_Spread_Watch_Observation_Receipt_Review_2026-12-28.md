@@ -1,0 +1,14 @@
+# CCTT J+37 — Spread-watch observation receipt integrity
+Dec 28, 2026 ET; review only after exact J+36 review 5f75c3044f47db2f6a94967fe0ac21509f6be999, main base e1912bf355d35ea90cb60c1aa492509fa64229f4. Patch docs/patches/CCTT_Spread_Watch_Observation_Receipt_after_Closed_Replacement.patch, immutable b2a55c989d205397c45b5971f73e61f94516ff55, SHA256 0388465e662df324ad2aea64f3b45b1173a0c3f37a1701407c10dd0220894dfe, blob 5651abb58b5789ec6a64ee6bd007ff359e399aef.
+
+## Reproduction and change
+Offline source and mocked quote-only observation: prior implementation accepted malformed/future queued-at timestamps, inconsistent expiry windows, mutable same-cycle previous-result ticker/strategy/plan, duplicate or malformed numeric quote diagnostics, timestamps earlier than request or beyond bounded observation window, and already superseded queue/result rows during an asynchronous quote fetch. Some crashed, others saved unreliable inside-range evidence. Actual production incidence unknown.
+
+Validate zoned exact 15-minute packet window, nonfuture queue, bounded unique rows and finite ordered frozen plan. Matching prior result must preserve exact same ordered row identities and immutable fields, same mode, valid prior timestamps/statuses; malformed, missing or changed result does not restart. Fresh quote diagnostic must be explicit boolean with finite positive price/ask; duplicate or malformed diagnostic maps to QUOTE_UNAVAILABLE (no invented eligible time). Existing producer still determines quote spread/freshness; no relaxed thresholds. Validate observation timestamp against same 8-second observation timeout and use receipt time for saved check instead of request start. Reread source packet and prior result after observation, discard already known changed receipt. This is **not** a transaction or atomic CAS claim; residual check/write race and exact PM approval plan binding in submission are separate review items. No broker calls made outside mocks, no changes to capture, submit, claim, allocation, strategy, stop, live switch, retry cadence, eligibility expansion, scheduling or order authority. Valid existing mock cases unchanged. No deployment or real transactions.
+
+New baseline 35 failures/2 pass; candidate 37/37 new tests, 45/45 including existing spread-watch mocks; independent replay45/45. Full 3714 backend /14skip/154deselect/126subtests. Frontend unchanged (prior 628/36/build). Independent zero-fuzz replay 241 paths exact.
+```
+3c65e40de795080f96638e09199def7cc01cbafa 26b8838a4af901d3d3c5f59541a7fb6b6d3cb503 backend/services/spread_watch.py
+- f1115e2e74df691e25f0f2d820031b1a850decf7 backend/tests/test_spread_watch_receipt_integrity.py
+```
+VPS disk/protection/reconciliation blockers and Windows rerun remain outstanding.
