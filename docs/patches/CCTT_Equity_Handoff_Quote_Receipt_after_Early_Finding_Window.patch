@@ -1,0 +1,296 @@
+diff --git a/backend/services/terminal_cycle.py b/backend/services/terminal_cycle.py
+index d9eac7f..8a08af7 100644
+--- a/backend/services/terminal_cycle.py
++++ b/backend/services/terminal_cycle.py
+@@ -414,6 +414,16 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
+             persist_history=True,
+         ),
+     )
++    pm_returned_at = _now().isoformat()
++    pm_returned_clock = time.monotonic()
++    equity_handoff_timing = {
++        "scope": "LOCAL_PM_TO_EQUITY_STAGE_NOT_FILL",
++        "pm_returned_at": pm_returned_at,
++        "equity_stage_started_at": None,
++        "equity_stage_returned_at": None,
++        "pm_to_equity_stage_seconds": None,
++        "equity_stage_elapsed_seconds": None,
++    }
+     # PM memory is written from this frozen decision packet before execution.
+     # It records the rationale of both traded and untraded decisions without
+     # granting new execution authority.
+@@ -500,15 +510,26 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
+             equity_execution = {"skipped": True, "reason": "pm_scan_mismatch", "executed": [], "rejected": []}
+         else:
+             if public_execution.enabled():
+-                execution_freshness = await timed(
+-                    "execution_freshness",
+-                    public_execution.refresh_execution_freshness(pm_payload.get("recommendations") or []),
+-                )
++                # The former diagnostic-only refresh made a separate Public
++                # quote round trip before the actual execution batch. Reuse
++                # the latter's recorded diagnostics instead; it still runs
++                # after reconciliation, safety, account and halt checks and
++                # before the unchanged per-symbol final quote and preflight.
++                # Do not reuse the earlier diagnostic as execution authority.
+                 if not await cycle_lease.healthy():
+                     lock_lost = True
+                     equity_execution = {"skipped": True, "reason": "full_terminal_scan_lock_lost", "executed": [], "rejected": []}
+                 else:
++                    equity_started = time.monotonic()
++                    equity_handoff_timing.update(
++                        equity_stage_started_at=_now().isoformat(),
++                        pm_to_equity_stage_seconds=round(equity_started - pm_returned_clock, 4),
++                    )
+                     equity_execution = await timed("public_equity_execution", public_execution.execute_pm_equity(pm_payload.get("recommendations") or [], cycle_id=scan.get("cycle_id")))
++                    equity_handoff_timing.update(
++                        equity_stage_returned_at=_now().isoformat(),
++                        equity_stage_elapsed_seconds=round(time.monotonic() - equity_started, 4),
++                    )
+             else:
+                 # Public is the sole equity broker. Alpaca is intentionally
+                 # isolated to the options desk and must never become an equity
+@@ -520,6 +541,21 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
+                     "rejected": [],
+                 }
+ 
++    actual_quote_receipt = equity_execution.get("quote_refresh")
++    if isinstance(actual_quote_receipt, dict) and isinstance(actual_quote_receipt.get("rows"), list):
++        execution_freshness = {
++            **{key: value for key, value in actual_quote_receipt.items() if key != "quotes"},
++            "scope": "PUBLIC_EXECUTION_QUOTE_BATCH",
++        }
++    else:
++        # A gate can stop the path without ever requesting quotes. Do not
++        # convert an unobserved batch into fresh/stale zero counts.
++        execution_freshness = {
++            "skipped": True,
++            "reason": equity_execution.get("reason") or "execution_quote_batch_not_observed",
++            "scope": "PUBLIC_EXECUTION_QUOTE_BATCH",
++        }
++
+     try:
+         from . import rebound_live_pilot
+         await asyncio.wait_for(rebound_live_pilot.record_execution(
+@@ -589,6 +625,7 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
+         "equity_rejection_reason_counts": equity_execution.get("rejection_reason_counts") or _reason_counts(equity_execution.get("rejected")),
+         "equity_rejected_sample": (equity_execution.get("rejected") or [])[:8],
+         "equity_freshness": execution_freshness,
++        "equity_handoff_timing": equity_handoff_timing,
+         "equity_submitted_rows": equity_execution.get("executed") or [],
+         "stale_execution_retry_queue": stale_retry_queue,
+         "stale_execution_retry_resolution": stale_retry_resolution,
+@@ -722,6 +759,7 @@ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_
+         "portfolio_manager": pm_payload.get("summary") or {},
+         "equity_execution": equity_execution,
+         "execution_freshness": execution_freshness,
++        "equity_handoff_timing": equity_handoff_timing,
+         "stale_execution_retry_queue": stale_retry_queue,
+         "stale_execution_retry_resolution": stale_retry_resolution,
+         "options_execution": options_execution,
+diff --git a/backend/tests/test_equity_handoff_quote_receipts.py b/backend/tests/test_equity_handoff_quote_receipts.py
+new file mode 100644
+index 0000000..ad6f7df
+--- /dev/null
++++ b/backend/tests/test_equity_handoff_quote_receipts.py
+@@ -0,0 +1,200 @@
++"""Offline full-cycle replay. No real broker calls or orders."""
++import asyncio
++import time
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++from services import (terminal_cycle, public_execution as equity, public_api, portfolio_manager,
++                      trading_halts, rebound_live_pilot, spread_watch, equity_shadow_lab)
++from test_claude_audit_lock_reporting import cycle_case
++
++REAL_EXECUTE = equity.execute_pm_equity
++REAL_DIAGNOSTIC = equity.refresh_execution_freshness
++
++
++class Broker:
++    def __init__(self, mode="fresh", delay=.04):
++        self.mode = mode
++        self.delay = delay
++        self.calls = []
++        self.submissions = []
++        self.submit_times = []
++        self.quote_calls = 0
++        self.batch_calls = 0
++
++    async def __aenter__(self):
++        return self
++
++    async def __aexit__(self, *_):
++        return None
++
++    async def portfolio(self):
++        self.calls.append("portfolio")
++        return {"positions": [], "orders": [], "buyingPower": {"cashOnlyBuyingPower": "100.00"}}
++
++    async def accounts(self):
++        self.calls.append("accounts")
++        return {"accounts": [{"accountId": "synthetic", "tradePermissions": "FULL"}]}
++
++    async def quotes(self, symbols):
++        self.quote_calls += 1
++        self.calls.append(("quotes", tuple(symbols)))
++        await asyncio.sleep(self.delay)
++        # Two unique approved equities share the required initial batch;
++        # never substitute the final per-symbol quote.
++        batch = len(symbols) == 2
++        if batch:
++            self.batch_calls += 1
++        current = datetime.now(timezone.utc) - timedelta(minutes=10 if self.mode == "stale" else 0)
++        result = []
++        for symbol in symbols:
++            if self.mode == "unavailable":
++                raise TimeoutError("synthetic broker")
++            px = 10.50 if self.mode == "drift" and not batch else 10.00
++            bid, ask = px-.01, px
++            result.append({"symbol": symbol, "bid": bid, "ask": ask,
++                           "quoteTime": current.isoformat()})
++        return {"quotes": result}
++
++    async def submit_equity_order(self, **kwargs):
++        self.calls.append(("submit", kwargs["symbol"]))
++        self.submissions.append(kwargs)
++        self.submit_times.append(time.monotonic())
++        return {"preflight": {"outcome": "SUCCESS"}, "order": {
++            "orderId": equity._public_order_uuid(kwargs["client_order_id"])}}
++
++
++def setup(monkeypatch, cycle_case, mode="fresh", approved=True, delay=.04):
++    db, _, _, _, _, _ = cycle_case
++    broker = Broker(mode, delay)
++    trades = []
++    async def insert(doc):
++        trades.append(doc)
++    monkeypatch.setattr(public_api, "PublicAPIClient", lambda **kwargs: broker)
++    monkeypatch.setattr(public_api, "config", lambda: SimpleNamespace(account_id="synthetic"))
++    monkeypatch.setattr(equity, "execute_pm_equity", REAL_EXECUTE)
++    monkeypatch.setattr(equity, "refresh_execution_freshness", REAL_DIAGNOSTIC)
++    monkeypatch.setattr(equity, "reconciliation_health", AsyncMock(return_value={"ok": True, "entry_ok": True}))
++    monkeypatch.setattr(equity.execution_safety, "add_risk_allowed", AsyncMock(return_value=(True, {})))
++    monkeypatch.setattr(equity.execution_safety, "claim_execution_intent", AsyncMock(return_value={"ok": True}))
++    monkeypatch.setattr(equity.execution_safety, "mark_execution_intent", AsyncMock())
++    monkeypatch.setattr(equity, "get_db", lambda: SimpleNamespace(tf_trades=SimpleNamespace(insert_one=insert)))
++    monkeypatch.setattr(equity, "log_activity", AsyncMock())
++    monkeypatch.setattr(equity, "_public_session_now", lambda: "CORE")
++    monkeypatch.setattr(trading_halts, "fetch_halts", AsyncMock(return_value={"ok": True}))
++    monkeypatch.setattr(trading_halts, "entry_halt_sets", lambda payload: (set(),set()))
++    monkeypatch.setattr(rebound_live_pilot, "prepare", AsyncMock(return_value={}))
++    monkeypatch.setattr(rebound_live_pilot, "record_execution", AsyncMock(return_value={}))
++    monkeypatch.setattr(spread_watch, "capture", AsyncMock(return_value={}))
++    monkeypatch.setattr(equity_shadow_lab, "capture", AsyncMock(return_value={}))
++    monkeypatch.setenv("EQUITY_SIZING_POLICY", "FIXED_6_CASH_ONLY")
++    monkeypatch.setenv("EXECUTION_FRESHNESS_RETRY_SECONDS", "0")
++    monkeypatch.setenv("EXECUTION_FRESHNESS_ATTEMPTS", "2")
++    monkeypatch.setenv("PUBLIC_MAX_EQUITY_SPREAD_BPS", "300")
++    rows = [{"ticker": symbol, "action": "STARTER" if approved else "WATCH",
++             "allocation_usd": 6, "price": 10, "stop": 9, "target": 18, "source_scan":"CORE",
++             "scanner_family": "CORE", "pm_score": 80} for symbol in ("SYN","TST")]
++    pm = portfolio_manager.latest_portfolio_plan
++    pm.return_value["recommendations"] = rows
++    pm_return_clock = []
++    async def decide(**kwargs):
++        pm_return_clock.append(time.monotonic())
++        return pm.return_value
++    pm.side_effect = decide
++    return broker, trades, db, pm_return_clock
++
++
++async def run(monkeypatch, cycle_case, *, mode="fresh", approved=True, delay=.04, healthy=(True,True,True)):
++    broker, trades, db, clock = setup(monkeypatch,cycle_case,mode,approved,delay)
++    lease = SimpleNamespace(healthy=AsyncMock(side_effect=list(healthy)))
++    start = time.monotonic()
++    result = await terminal_cycle._run_full_terminal_scan("offline-quote-timing", cycle_lease=lease)
++    first_ms = (broker.submit_times[0]-clock[-1])*1000 if broker.submit_times else None
++    last_ms = (broker.submit_times[-1]-clock[-1])*1000 if broker.submit_times else None
++    print(f"mode={mode} approvals={approved} quote_requests={broker.quote_calls} batch_requests={broker.batch_calls} submissions={len(broker.submissions)} cycle_wall_ms={(time.monotonic()-start)*1000:.2f} equity_stage_seconds={result['stage_times'].get('public_equity_execution')} diagnostic_seconds={result['stage_times'].get('execution_freshness')} pm_clock={bool(clock)} pm_to_first_mock_submit_ms={first_ms} pm_to_last_mock_submit_ms={last_ms}")
++    return result, broker, trades, db, lease
++
++
++async def test_fresh_batch_is_measured_once_and_final_quotes_remain(monkeypatch, cycle_case):
++    result, broker, trades, db, lease = await run(monkeypatch,cycle_case)
++    assert len(broker.submissions) == len(trades) == 2
++    assert [x["symbol"] for x in broker.submissions] == ["SYN","TST"]
++    assert [x["limit_price"] for x in broker.submissions] == [10,10]
++    assert broker.batch_calls == 1
++    assert [x for x in broker.calls if isinstance(x,tuple) and x[0]=="quotes"] == [
++        ("quotes",("SYN","TST")), ("quotes",("SYN",)), ("quotes",("TST",))]
++    receipt = result["execution_freshness"]
++    assert receipt["scope"] == "PUBLIC_EXECUTION_QUOTE_BATCH"
++    assert receipt["fresh"]==2 and receipt["stale"]==0
++    assert receipt["rows"]==result["equity_execution"]["quote_refresh"]["rows"]
++    assert "quotes" not in receipt
++    assert db.scan_results.rows[0]["execution_freshness"]==receipt
++    assert lease.healthy.await_count==3
++    assert trades[0]["fill_status"] == "PENDING"
++    assert "execution_freshness" not in result["stage_times"]
++    timing = result["equity_handoff_timing"]
++    assert timing["scope"] == "LOCAL_PM_TO_EQUITY_STAGE_NOT_FILL"
++    stamps = [datetime.fromisoformat(timing[key]) for key in
++              ("pm_returned_at","equity_stage_started_at","equity_stage_returned_at")]
++    assert stamps == sorted(stamps)
++    assert timing["pm_to_equity_stage_seconds"] >= 0
++    assert timing["equity_stage_elapsed_seconds"] >= .10
++    assert db.scan_results.rows[0]["execution_summary"]["equity_handoff_timing"] == timing
++
++
++@pytest.mark.parametrize("mode,reason,expected_batch,expected_quotes", [
++    ("stale","public_execution_quote_stale_or_unverifiable",2,2),
++    ("unavailable",None,2,2),
++    ("drift","public_quote_changed_before_submit",1,3),
++])
++async def test_stale_unavailable_and_changed_price_never_submit(monkeypatch,cycle_case,mode,reason,expected_batch,expected_quotes):
++    result, broker, trades, db, _ = await run(monkeypatch,cycle_case,mode=mode)
++    assert not broker.submissions and not trades
++    assert broker.batch_calls==expected_batch and broker.quote_calls==expected_quotes
++    assert len(result["equity_execution"]["rejected"])==2
++    if reason:
++        assert all(r["reason"]==reason for r in result["equity_execution"]["rejected"])
++    receipt=result["execution_freshness"]
++    assert receipt["scope"]=="PUBLIC_EXECUTION_QUOTE_BATCH"
++    assert receipt["fresh"] == (2 if mode=="drift" else 0)
++    assert receipt["stale"] == (0 if mode=="drift" else 2)
++    assert receipt["rows"]==result["equity_execution"]["quote_refresh"]["rows"]
++
++
++async def test_no_approvals_does_not_invent_a_quote_receipt(monkeypatch,cycle_case):
++    result,broker,trades,_,_=await run(monkeypatch,cycle_case,approved=False)
++    assert broker.quote_calls==0 and not broker.submissions and not trades
++    receipt=result["execution_freshness"]
++    assert receipt["skipped"] and receipt["reason"]=="no_pm_equity_approvals"
++    assert "fresh" not in receipt and "stale" not in receipt
++
++
++async def test_lock_lost_before_equity_keeps_no_quote_receipt(monkeypatch,cycle_case):
++    result,broker,trades,_,_=await run(monkeypatch,cycle_case,healthy=(True,False))
++    assert broker.quote_calls==0 and not broker.submissions and not trades
++    assert result["lock_lost"]
++    assert result["execution_freshness"]["skipped"]
++    assert result["execution_freshness"]["reason"]=="full_terminal_scan_lock_lost"
++    timing = result["equity_handoff_timing"]
++    assert timing["pm_returned_at"] and timing["equity_stage_started_at"] is None
++    assert timing["pm_to_equity_stage_seconds"] is None
++
++
++@pytest.mark.parametrize("gate", ["risk","account","halts"])
++async def test_gates_do_not_issue_diagnostic_quotes_or_invent_freshness(monkeypatch,cycle_case,gate):
++    broker,trades,db,_=setup(monkeypatch,cycle_case,delay=0)
++    if gate=="risk":
++        equity.execution_safety.add_risk_allowed.return_value=(False,{"reason":"safety_halt"})
++    elif gate=="account":
++        monkeypatch.setattr(broker,"accounts",AsyncMock(return_value={
++            "accounts":[{"accountId":"synthetic","tradePermissions":"CLOSE_ONLY"}]}))
++    else:
++        monkeypatch.setattr(trading_halts,"entry_halt_sets",lambda payload: None)
++    result = await terminal_cycle._run_full_terminal_scan("offline-gate",cycle_lease=SimpleNamespace(healthy=AsyncMock(return_value=True)))
++    assert not broker.quote_calls and not broker.submissions and not trades
++    receipt=result["execution_freshness"]
++    assert receipt["skipped"]
++    assert receipt["reason"]==result["equity_execution"]["reason"]
++    assert "fresh" not in receipt and "stale" not in receipt
