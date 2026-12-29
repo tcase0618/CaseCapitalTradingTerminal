@@ -1,0 +1,282 @@
+diff --git a/backend/services/accountant_research.py b/backend/services/accountant_research.py
+--- a/backend/services/accountant_research.py
++++ b/backend/services/accountant_research.py
+@@ -20,6 +20,7 @@
+ DECISION_AUTHORITY = "NONE"
+ PACKET_VERSION = "ACCOUNTANT_RESEARCH_PACKET_V2"
+ RESEARCH_BUDGET_SECONDS = 15.0
++_DIAGNOSTIC_BATCH_SIZE = 24
+ 
+ 
+ def _now() -> str:
+@@ -259,11 +260,12 @@
+         return None, exc.__class__.__name__.lower()
+ 
+ 
+-async def ticker_research(ticker: str, *, force_refresh: bool = False) -> dict[str, Any]:
++async def ticker_research(ticker: str, *, force_refresh: bool = False,
++                          _diagnostic: dict[str, Any] | None = None) -> dict[str, Any]:
+     """Bound cache access, both HTTP requests and persistence by one deadline."""
+     try:
+         return await asyncio.wait_for(
+-            _ticker_research(ticker, force_refresh=force_refresh), timeout=RESEARCH_BUDGET_SECONDS,
++            _ticker_research(ticker, force_refresh=force_refresh, _diagnostic=_diagnostic), timeout=RESEARCH_BUDGET_SECONDS,
+         )
+     except asyncio.TimeoutError:
+         return {
+@@ -275,7 +277,8 @@
+         }
+ 
+ 
+-async def _ticker_research(ticker: str, *, force_refresh: bool = False) -> dict[str, Any]:
++async def _ticker_research(ticker: str, *, force_refresh: bool = False,
++                           _diagnostic: dict[str, Any] | None = None) -> dict[str, Any]:
+     """Validate current producer evidence; cached evidence is diagnostic only.
+ 
+     force_refresh remains API-compatible, but every request checks readiness and
+@@ -300,7 +303,11 @@
+         return {**base, "reason": "missing_accountant_api_base_url", "acceptance": _acceptance("UNAVAILABLE", ["missing_accountant_api_base_url"])}
+ 
+     db = get_db()
+-    cached = await db.accountant_research_snapshots.find_one({"ticker": symbol}, {"_id": 0}) or {}
++    # Empty dict represents a verified absence in the bounded cache read,
++    # not a successful packet. None or suspect identity uses the old path.
++    cached = _diagnostic if isinstance(_diagnostic, dict) and (not _diagnostic or _diagnostic.get("ticker") == symbol) else None
++    if cached is None:
++        cached = await db.accountant_research_snapshots.find_one({"ticker": symbol}, {"_id": 0}) or {}
+     def reject(reason: str, *, packet: dict[str, Any] | None = None, reasons: list[str] | None = None) -> dict[str, Any]:
+         result = {
+             **base, "reason": reason,
+@@ -339,6 +346,43 @@
+         return snapshot
+ 
+ 
++async def _batch_diagnostics(symbols: list[str]) -> dict[str, dict[str, Any]]:
++    """Only retain unambiguous existing cache rows in this enrichment run.
++
++    A complete bounded response establishes diagnostic presence/absence at
++    its read time, including an empty result. Duplicate, over-limit, malformed
++    or unsupported responses fall back to the original single-symbol read.
++    Neither presence nor absence supplies a validated packet.
++    """
++    if len(symbols) < 2:
++        return {}
++    result = {}
++    for offset in range(0, len(symbols), _DIAGNOSTIC_BATCH_SIZE):
++        chunk = symbols[offset:offset + _DIAGNOSTIC_BATCH_SIZE]
++        if len(chunk) < 2:
++            continue
++        try:
++            collection = get_db().accountant_research_snapshots
++            rows = await collection.find({"ticker": {"$in": chunk}}, {"_id": 0}).to_list(len(chunk) + 1)
++            if not isinstance(rows, list) or len(rows) > len(chunk):
++                continue
++            found = {}
++            for row in rows:
++                if not isinstance(row, dict) or not isinstance(row.get("ticker"), str):
++                    break
++                key = row["ticker"]
++                if key not in chunk or key in found or "_id" in row:
++                    break
++                found[key] = row
++            else:
++                result.update({key: found.get(key, {}) for key in chunk})
++        except Exception:
++            # Preserve the old read path on any adapter or read error.
++            # CancelledError propagates, retaining the outer scan deadline.
++            continue
++    return result
++
++
+ def _priority(row: dict[str, Any]) -> tuple[float, float, str]:
+     return (
+         -float(row.get("case_score") or (row.get("strategy_case") or {}).get("case_score") or 0),
+@@ -372,15 +416,19 @@
+             break
+     semaphore = asyncio.Semaphore(4)
+ 
+-    async def load(symbol: str) -> tuple[str, dict[str, Any]]:
+-        async with semaphore:
+-            return symbol, await ticker_research(symbol)
+-
+-    try:
+-        results = await asyncio.wait_for(
+-            asyncio.gather(*(load(symbol) for symbol in selected), return_exceptions=True),
+-            timeout=RESEARCH_BUDGET_SECONDS,
+-        )
++    async def run_batch():
++        diagnostics = await _batch_diagnostics(selected)
++
++        async def load(symbol: str) -> tuple[str, dict[str, Any]]:
++            async with semaphore:
++                if symbol in diagnostics:
++                    return symbol, await ticker_research(symbol, _diagnostic=diagnostics[symbol])
++                return symbol, await ticker_research(symbol)
++
++        return await asyncio.gather(*(load(symbol) for symbol in selected), return_exceptions=True)
++
++    try:
++        results = await asyncio.wait_for(run_batch(), timeout=RESEARCH_BUDGET_SECONDS)
+     except asyncio.TimeoutError:
+         # gather cancellation drains both active loads and semaphore waiters.
+         # Do not attach partial/cached evidence when the batch missed its budget.
+diff --git a/backend/tests/test_accountant_research.py b/backend/tests/test_accountant_research.py
+--- a/backend/tests/test_accountant_research.py
++++ b/backend/tests/test_accountant_research.py
+@@ -87,6 +87,7 @@
+     monkeypatch.setenv('ACCOUNTANT_RESEARCH_ENABLED', 'true')
+     monkeypatch.setattr(accountant_research, 'RESEARCH_BUDGET_SECONDS', 0.02, raising=False)
+     active = set()
++    monkeypatch.setattr(accountant_research, 'get_db', lambda: SimpleNamespace(accountant_research_snapshots=_Snapshots()))
+ 
+     async def delayed(ticker):
+         active.add(ticker)
+diff --git a/backend/tests/test_accountant_diagnostic_batch.py b/backend/tests/test_accountant_diagnostic_batch.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_accountant_diagnostic_batch.py
+@@ -0,0 +1,144 @@
++"""Bounded scan diagnostics; no network or actual database."""
++import asyncio
++from collections import Counter
++from copy import deepcopy
++from datetime import datetime, timezone
++from types import SimpleNamespace
++import pytest
++from services import accountant_research as ar
++
++
++class Store:
++    def __init__(self, mode="valid", warm=True):
++        self.mode = mode
++        self.rows = {f"T{i:02d}": {"ticker": f"T{i:02d}", "ok": True, "marker": i} for i in range(36)} if warm else {}
++        self.single = []
++        self.batch = []
++        self.writes = []
++    async def find_one(self, query, projection):
++        self.single.append(query["ticker"])
++        await asyncio.sleep(.020)
++        return deepcopy(self.rows.get(query["ticker"]))
++    def find(self, query, projection):
++        symbols = query["ticker"]["$in"]
++        self.batch.append(tuple(symbols))
++        assert projection == {"_id": 0}
++        async def to_list(length):
++            assert length == len(symbols) + 1
++            await asyncio.sleep(.020)
++            rows = [deepcopy(self.rows[s]) for s in symbols if s in self.rows]
++            if self.mode == "error":
++                raise RuntimeError("read failure")
++            if self.mode == "duplicate":
++                return rows[:-1] + rows[:1]
++            if self.mode == "foreign":
++                return rows[:-1] + [{"ticker": "OTHER"}]
++            if self.mode == "malformed":
++                return rows[:-1] + [None]
++            if self.mode == "overlimit":
++                return rows + rows[:1]
++            if self.mode == "missing":
++                return rows[1:]
++            return rows
++        return SimpleNamespace(to_list=to_list)
++    async def update_one(self, query, update, upsert):
++        self.writes.append((query["ticker"], deepcopy(update)))
++        await asyncio.sleep(.005)
++
++
++def fixture(monkeypatch, mode="valid", warm=True):
++    store = Store(mode, warm)
++    monkeypatch.setenv("ACCOUNTANT_API_BASE_URL", "https://accountant.invalid")
++    monkeypatch.setenv("ACCOUNTANT_RESEARCH_ENABLED", "true")
++    monkeypatch.setenv("ACCOUNTANT_RESEARCH_SCAN_MAX_TICKERS", "36")
++    monkeypatch.setattr(ar, "get_db", lambda: SimpleNamespace(accountant_research_snapshots=store))
++    now = datetime.now(timezone.utc).isoformat()
++    monkeypatch.setattr(ar, "_now", lambda: now)
++    calls = []
++    active = 0
++    max_active = 0
++    rejected = {"T02", "T19"}
++    class Client:
++        async def __aenter__(self):
++            nonlocal active, max_active
++            active += 1
++            max_active = max(max_active, active)
++            return self
++        async def __aexit__(self, *args):
++            nonlocal active
++            active -= 1
++    monkeypatch.setattr(ar.httpx, "AsyncClient", lambda **kw: Client())
++    async def get_json(client, path):
++        calls.append(path)
++        await asyncio.sleep(.005)
++        symbol = path.split("/")[-1]
++        if "/integration/" in path:
++            return {"ticker": symbol, "generated_at": now, "ready_for_readonly_integration": symbol not in rejected}, None
++        return {"ticker": symbol, "packet_version": ar.PACKET_VERSION, "generated_at": now,
++                "research_only": True, "execution_allowed": False,
++                "operating_mode": {"terminal_handoff_allowed": True},
++                "source_integrity": {"source_grade": "STRONG"},
++                "acceptance": {"status": "VALIDATED", "accepted": True, "reasons": [],
++                               "source_as_of": now, "report_as_of": now},
++                "report": {"ticker": symbol, "composite_score": 55}}, None
++    monkeypatch.setattr(ar, "_get_json", get_json)
++    rows = [{"ticker": f"T{i:02d}", "pm_routable": True, "case_score": 100-i, "action": "STARTER"}
++            for i in range(36)]
++    return store, calls, rows, lambda: max_active
++
++
++@pytest.mark.parametrize("mode,expected_single", [("valid", 0), ("missing", 0), ("duplicate", 36),
++    ("foreign", 36), ("malformed", 36), ("overlimit", 36), ("error", 36)])
++def test_batch_scope_and_current_evidence(monkeypatch, mode, expected_single):
++    store, calls, rows, active = fixture(monkeypatch, mode)
++    result = asyncio.run(ar.enrich_scan_candidates(rows))
++    assert result["requested"] == 36 and result["enriched"] == 34
++    assert result["errors"] == {"T02": "accountant_not_ready", "T19": "accountant_not_ready"}
++    assert len(store.single) == expected_single
++    assert [len(x) for x in store.batch] == [24,12]
++    assert len(calls) == 70 and len(store.writes) == 34
++    assert all(n == 1 for n in Counter(calls).values())
++    assert active() <= 4
++    assert all(r["action"] == "STARTER" for r in rows)
++    assert all(not r["accountant_research"]["execution_allowed"] for r in rows if "accountant_research" in r)
++
++
++def test_batch_cold_reads_do_not_invent_cache_rows(monkeypatch):
++    store, calls, rows, _ = fixture(monkeypatch, warm=False)
++    assert asyncio.run(ar.enrich_scan_candidates(rows))["enriched"] == 34
++    assert not store.single and [len(x) for x in store.batch] == [24,12]
++    assert len(store.writes) == 34 and len(calls) == 70
++
++
++def test_standalone_current_veto_with_diagnostic(monkeypatch):
++    store, calls, _, _ = fixture(monkeypatch)
++    result = asyncio.run(ar.ticker_research("T02", _diagnostic=store.rows["T02"]))
++    assert result["ok"] is False and result["stale_diagnostics"]["marker"] == 2
++    assert result["stale_diagnostics"]["acceptance"]["accepted"] is False
++    assert len(calls) == 1 and not store.writes and not store.single
++
++
++def test_batch_deadline_drains_and_never_accepts_cache(monkeypatch):
++    store, calls, rows, _ = fixture(monkeypatch)
++    monkeypatch.setattr(ar, "RESEARCH_BUDGET_SECONDS", .015)
++    cancelled = []
++    def hanging(*args):
++        async def read(*args):
++            try:
++                await asyncio.Event().wait()
++            finally:
++                cancelled.append(True)
++        return SimpleNamespace(to_list=read)
++    monkeypatch.setattr(store, "find", hanging)
++    result = asyncio.run(ar.enrich_scan_candidates(rows))
++    assert result["reason"] == "accountant_research_timeout"
++    assert cancelled == [True] and not calls and not store.writes
++    assert all("accountant_research" not in r for r in rows)
++
++
++def test_verified_cache_absence_never_grants_authority(monkeypatch):
++    store, calls, _, _ = fixture(monkeypatch, warm=False)
++    result = asyncio.run(ar.ticker_research("T02", _diagnostic={}))
++    assert result["ok"] is False and "stale_diagnostics" not in result
++    assert not result["acceptance"]["accepted"] and not store.single
++    assert len(calls) == 1 and not store.writes
