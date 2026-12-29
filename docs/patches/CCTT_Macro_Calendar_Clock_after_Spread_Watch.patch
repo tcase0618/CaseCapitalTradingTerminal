@@ -1,0 +1,262 @@
+--- a/frontend/src/components/CalendarEvidence.jsx
++++ b/frontend/src/components/CalendarEvidence.jsx
+@@ -22,34 +22,60 @@
+   );
+ }
+ 
+-export function macroView(data, failed = false) {
++// Require explicit zoned source clocks. Receipt age and the upcoming window
++// advance locally; an HTTP success or a retained "fresh" flag is not proof.
++const zonedStamp = value => typeof value === "string" &&
++  /(?:Z|[+-]\d\d:\d\d)$/.test(value) ? Date.parse(value) : NaN;
++const HOUR = 3600000;
++const sameEvent = (a,b) => a?.name === b?.name && a?.tag === b?.tag &&
++  a?.date === b?.date && a?.datetime_et === b?.datetime_et && timed(a) && timed(b);
++const unknownTiming = e => ({...e, is_imminent:false, hours_until:null, days_until:null});
++
++export function macroView(data, failed = false, now = Date.now()) {
+   const s = data?.source;
+   const events = rows(data?.events);
+   const valid = events.length === data?.events?.length && Array.isArray(data?.events);
+-  // Forex Factory cache lifetime in services/macro_pulse.py.
+-  const expired = s?.fetched_at && Date.now() - Date.parse(s.fetched_at) > 15 * 60000;
+-  const status = failed
+-    ? "failed"
+-    : expired
+-      ? "stale"
+-      : s?.status || (s?.fresh === false ? "stale" : s?.fresh === true ? "fresh" : "unknown");
+-  const fresh =
+-    valid &&
+-    (!s?.coverage_end || Date.parse(s.coverage_end) > Date.now()) &&
+-    s?.fresh === true &&
+-    ["fresh", "empty"].includes(status);
+-  const active = fresh || (s?.fresh !== false && valid && status === "unknown" && events.length > 0);
+-  const next =
+-    data?.next_event === undefined ? events.find((e) => timed(e) && e.hours_until >= 0) : data.next_event;
++  const fetched = zonedStamp(s?.fetched_at), end = zonedStamp(s?.coverage_end);
++  const requested = zonedStamp(s?.requested_through);
++  const ageMinutes = Number.isFinite(fetched) && fetched <= now ? (now-fetched)/60000 : null;
++  const validClock = s?.source === "forex_factory" && ageMinutes !== null &&
++    Number.isFinite(end) && end > fetched;
++  const expired = validClock && (ageMinutes > 15 || end <= now);
++  let status = failed ? "failed" : expired ? "stale" : s?.status ||
++    (s?.fresh === false ? "stale" : s?.fresh === true ? "fresh" : "unknown");
++  const fresh = valid && validClock && !expired && !failed &&
++    s?.fresh === true && (status === "fresh" && events.length > 0 || status === "empty" && events.length === 0);
++  if (!fresh && ["empty","fresh"].includes(status)) status = "unavailable";
++  const legacy = !failed && !s && valid && events.length > 0;
++  const active = fresh || legacy;
++  // Keep untimed source rows visible, but never count them as imminent.
++  // Remove passed timed events from the upcoming docket, without editing
++  // the retained response or making another provider request.
++  const current = fresh ? events.flatMap(e => {
++    if (!timed(e)) return [unknownTiming(e)];
++    const delta = zonedStamp(e.datetime_et)-now;
++    if (delta < 0) return [];
++    if (zonedStamp(e.datetime_et) >= end || (Number.isFinite(requested) && zonedStamp(e.datetime_et)>requested))
++      return [unknownTiming(e)];
++    return [{...e,hours_until:delta/HOUR,days_until:Math.floor(delta/(24*HOUR)),is_imminent:delta<=48*HOUR}];
++  }) : legacy ? events.map(unknownTiming) : [];
++  const timedUpcoming = current.filter(timed).sort((a,b)=>zonedStamp(a.datetime_et)-zonedStamp(b.datetime_et));
++  const claimed = data?.next_event;
++  const boundNext = claimed === undefined || (claimed !== null &&
++    events.filter(e=>sameEvent(e,claimed)).length===1);
++  // An explicit null or a mismatched row is not authority to invent a countdown.
++  const next = fresh && boundNext ? timedUpcoming[0] || null : null;
+   const prior = rows(data?.last_good_events);
++  const warnings = fresh && s.warning_coverage === "feed_window" &&
++    Number.isFinite(requested) && requested >= now+48*HOUR && end > now+48*HOUR &&
++    current.every(timed);
++  const warningCount = warnings && current.every(e=>Array.isArray(e.warns_sectors) &&
++    e.warns_sectors.every(v=>typeof v==="string" && v.trim())) ?
++    current.filter(e=>e.is_imminent && e.warns_sectors.length>0).length : null;
+   return {
+-    status: !fresh && ["empty", "fresh"].includes(status) ? "unavailable" : status,
+-    fresh,
+-    active,
+-    events: active ? events : [],
++    status, fresh, active, events:current,
+     prior: active ? [] : prior.length ? prior : events,
+-    next: fresh && timed(next) && Date.parse(next.datetime_et) > Date.now() ? next : null,
+-    warnings: fresh && s.warning_coverage === "feed_window",
++    next, warnings, warningCount, ageMinutes,
+   };
+ }
+ export function MacroCoverage({ data, failed }) {
+@@ -67,7 +93,7 @@
+             : "partial"
+           : "unknown"}{" "}
+         · Feed ends {text(s?.coverage_end)} · 48h warning coverage{" "}
+-        {view.fresh ? text(s?.warning_coverage) : "unknown"}
++        {view.warnings ? "feed_window" : view.fresh ? "partial / unverified" : "unknown"}
+       </div>
+       {view.prior.length > 0 && (
+         <div>
+--- /dev/null
++++ b/frontend/src/components/CalendarEvidence.test.js
+@@ -0,0 +1,75 @@
++import { macroView } from './CalendarEvidence';
++const now = Date.parse('2026-12-28T15:00:00Z');
++const iso = ms => new Date(ms).toISOString();
++const h=3600000, m=60000;
++const row=(name,delta,extras={})=>({name,tag:name,date:'2026-12-28',datetime_et:iso(now+delta),hours_until:delta/h,days_until:Math.floor(delta/24/h),is_imminent:delta<=48*h,warns_sectors:['TECH'],...extras});
++const packet=(events=[],source={})=>({source:{source:'forex_factory',status:events.length?'fresh':'empty',fresh:true,fetched_at:iso(now-5*m),coverage_end:iso(now+72*h),requested_through:iso(now+60*h),warning_coverage:'feed_window',...source},events,next_event:events[0]??null,imminent_warnings:events.filter(e=>e.is_imminent)});
++let clock;
++beforeEach(()=>{ clock=jest.spyOn(Date,'now').mockReturnValue(now); });
++afterEach(()=>clock.mockRestore());
++
++test.each([
++ ['missing fetch',{fetched_at:undefined}],
++ ['malformed fetch',{fetched_at:'bad'}],
++ ['naive fetch',{fetched_at:'2026-12-28T14:55:00'}],
++ ['future fetch',{fetched_at:iso(now+1)}],
++ ['missing coverage',{coverage_end:undefined}],
++ ['naive coverage',{coverage_end:'2026-12-31T15:00:00'}],
++ ['wrong source',{source:'other'}],
++])('%s cannot advertise a current empty feed',(_,source)=>{
++ const v=macroView(packet([],source));
++ expect(v.fresh).toBe(false);
++ expect(v.active).toBe(false);
++ expect(v.warnings).toBe(false);
++ expect(v.status).not.toBe('empty');
++});
++
++test('retained clocks age locally and expired events leave the upcoming list',()=>{
++ const a=row('passed',-m),b=row('now imminent',48*h-1),c=row('later',50*h);
++ // The feed was fetched before the boundary; original values are receipt-time data.
++ const v=macroView(packet([{...a,is_imminent:true,hours_until:1},{...b,is_imminent:false,hours_until:49},c]));
++ expect(v.events.map(e=>e.name)).toEqual(['now imminent','later']);
++ expect(v.events[0].is_imminent).toBe(true);
++ expect(v.events[0].hours_until).toBeLessThan(48);
++ expect(v.next?.name).toBe('now imminent');
++ expect(v.warningCount).toBe(1);
++ expect(v.ageMinutes).toBe(5);
++});
++test.each([
++ {coverage_end:iso(now+47*h)},
++ {requested_through:iso(now+47*h)},
++ {requested_through:undefined},
++ {requested_through:'2026-12-31T12:00:00'}
++])('partially covered future 48h cannot certify no warnings: %o',source=>{
++ const v=macroView(packet([],source));
++ expect(v.fresh).toBe(true);
++ expect(v.warnings).toBe(false);
++ expect(v.warningCount).toBeNull();
++});
++test('missing or invalid time in a row does not certify 48h warning coverage',()=>{
++ const v=macroView(packet([row('TBA',h,{datetime_et:null,hours_until:null,is_imminent:true})]));
++ expect(v.fresh).toBe(true);
++ expect(v.warnings).toBe(false);
++ expect(v.events[0].is_imminent).toBe(false);
++ expect(v.next).toBeNull();
++});
++test('next event must be bound to a received row and explicit null preserved',()=>{
++ const p=packet([row('real',h)]);
++ expect(macroView({...p,next_event:row('unreceived',h)}).next).toBeNull();
++ expect(macroView({...p,next_event:null}).next).toBeNull();
++ expect(macroView(p).next.name).toBe('real');
++});
++test('unknown legacy row can display but cannot assert current timing',()=>{
++ const v=macroView({events:[row('legacy',h)]});
++ expect(v.active).toBe(true);
++ expect(v.fresh).toBe(false);
++ expect(v.events[0].is_imminent).toBe(false);
++ expect(v.events[0].hours_until).toBeNull();
++});
++test('valid empty, stale and failed remain distinct',()=>{
++ const p=packet([]);
++ expect(macroView(p)).toMatchObject({fresh:true,active:true,status:'empty',warningCount:0});
++ clock.mockReturnValue(now+11*m);
++ expect(macroView(p)).toMatchObject({fresh:false,active:false,status:'stale'});
++ expect(macroView(p,true).status).toBe('failed');
++});
+--- a/frontend/src/components/MacroPage.jsx
++++ b/frontend/src/components/MacroPage.jsx
+@@ -280,7 +280,7 @@
+           <div style={{ display: "grid", gap: 10 }}>
+             <MiniBox label="SOURCE" value={(data?.source?.meta?.source || "ForexFactory/FairEconomy XML").toUpperCase()} color={accent2} />
+             <MiniBox label="STATUS" value={String(calendar.status).toUpperCase()} color={calendar.fresh ? "#4ade80" : "#fbbf24"} />
+-            <MiniBox label="AGE" value={data?.source?.age_minutes != null ? `${data.source.age_minutes}M` : "-"} color={labelLight} />
++            <MiniBox label="AGE" value={calendar.ageMinutes != null ? `${Math.floor(calendar.ageMinutes)}M` : "-"} color={labelLight} />
+             <button onClick={refresh} disabled={loading} style={buttonStyle(accent2)}>{loading ? "SYNCING" : "REFRESH EVENTS"}</button>
+           </div>
+         </Card>
+--- a/frontend/src/components/IntelPage.jsx
++++ b/frontend/src/components/IntelPage.jsx
+@@ -406,7 +406,6 @@
+   const fusionLoaded = [[payloads?.scan, "results"], [payloads?.pm, "recommendations"], [payloads?.tradeFloor, "db_positions"], [payloads?.conviction, "top3"], [payloads?.darkHorse, "alerts"], [payloads?.xFactor, "alerts"], [payloads?.discoveries, "discoveries"], [payloads?.sec, "filings"], [payloads?.contracts, "contracts"]].some(([payload, key]) => feedCount(payload, key) != null);
+   const macro=macroView(payloads?.macro,failedFeeds.includes("macro"));
+   const macroEvents=macro.events;
+-  const imminent = asArray(payloads?.macro, "imminent_warnings");
+   const pmSummary = payloads?.pm?.summary || {};
+   const scanFinished = payloads?.scan?.finished_at || payloads?.scan?.created_at;
+   const activePositions = asArray(payloads?.tradeFloor, "db_positions");
+@@ -506,7 +505,7 @@
+         <Stat label="TRADE FLOOR" value={feedCount(payloads?.tradeFloor, "db_positions") ?? "-"} sub="ACTIVE POSITIONS" color="#a78bfa" />
+         <Stat label="CATALYSTS" value={fusionLoaded ? catalystTape.length : "-"} sub="SEC / CONTRACT / TAPE" color="#fb923c" />
+         <Stat label="DARK POOL" value={darkPoolSummary.prints ?? "-"} sub="FINRA PROXY PRINTS" color={darkPoolSummary.prints ? "#f59e0b" : muted} />
+-        <Stat label="MACRO WARNINGS" value={macro.warnings?feedCount(payloads?.macro, "imminent_warnings") ?? "-":"—"} sub="<48H" color={imminent.length ? "#f87171" : muted} />
++        <Stat label="MACRO WARNINGS" value={macro.warningCount ?? "—"} sub="<48H" color={macro.warningCount > 0 ? "#f87171" : muted} />
+       </div>
+ 
+       <section style={commandDeck}>
+--- a/frontend/src/components/ResearchDisplay.test.jsx
++++ b/frontend/src/components/ResearchDisplay.test.jsx
+@@ -47,7 +47,8 @@
+   expect(container.textContent).toContain("GLOBAL CATALYST MAP");
+ });
+ 
+-const event = {date:"2099-12-23", name:"Fixture CPI", impact:"High",tag:"CPI",datetime_et:"2099-12-23T08:30:00-05:00",hours_until:4,time_et:"08:30"};
++const event = {date:new Date(Date.now()+4*3600000).toISOString().slice(0,10), name:"Fixture CPI", impact:"High",tag:"CPI",datetime_et:new Date(Date.now()+4*3600000).toISOString(),hours_until:4,time_et:"08:30"};
++const source = (status) => ({source:"forex_factory",status,fresh:true,fetched_at:new Date(Date.now()-1000).toISOString(),coverage_end:new Date(Date.now()+72*3600000).toISOString(),requested_through:new Date(Date.now()+60*3600000).toISOString(),warning_coverage:"partial"});
+ async function openEvents(payload) {
+   axios.get.mockImplementation(async url=>({data:url.endsWith("/v32/macro")?payload:{regions:[]}}));
+   await act(async()=>{root.render(<MacroPage/>);await flush();});
+@@ -61,12 +62,12 @@
+   expect(container.textContent).not.toContain("NEXT U.S.");
+ });
+ test("successful empty calendar is scoped to feed",async()=>{
+-  await openEvents({source:{status:"empty",fresh:true,window_covered:false,warning_coverage:"partial"},events:[]});
++  await openEvents({source:{...source("empty"),window_covered:false},events:[]});
+   expect(container.textContent).toContain("EVENTS0");
+   expect(container.textContent).toContain("IMMINENT—");
+ });
+ test("TBA and explicit null next_event never become countdowns",async()=>{
+-  await openEvents({source:{status:"fresh",fresh:true},next_event:null,events:[{...event,hours_until:null,time_et:null,datetime_et:null},event]});
++  await openEvents({source:source("fresh"),next_event:null,events:[{...event,hours_until:null,time_et:null,datetime_et:null},event]});
+   expect(container.textContent).toContain("TBA");
+   expect(container.textContent).not.toContain("NEXT U.S.");
+   axios.get.mockRejectedValue(new Error("offline"));
+@@ -111,3 +112,10 @@
+  expect(container.textContent).toContain("LSE MACRO CACHE--");
+  expect(container.querySelector('button[title="Fixture policy story"]')).toBeNull();
+ });
++
++test("invalid source clock never displays a verified zero event count",async()=>{
++  await openEvents({source:{...source("empty"),fetched_at:"malformed"},events:[]});
++  expect(container.textContent).toContain("UNAVAILABLE");
++  expect(container.textContent).not.toContain("EVENTS0");
++  expect(container.textContent).not.toContain("NEXT U.S.");
++});
+--- a/frontend/src/components/IntelTabDisplayAudit.test.jsx
++++ b/frontend/src/components/IntelTabDisplayAudit.test.jsx
+@@ -173,3 +173,19 @@
+   expect(axios.post.mock.calls[0][0]).toContain("/news_intel/refresh?limit=80&lane=active");
+   expect(tape.textContent).toContain("No saved RSS headlines in this receipt.");
+ });
++
++test("Macro warning count ages from verified rows, not the saved warning list, without provider traffic",async()=>{
++  jest.useFakeTimers();
++  try {
++    const n=Date.now(),iso=v=>new Date(v).toISOString();
++    const event={tag:"CPI",name:"Boundary CPI",date:iso(n).slice(0,10),datetime_et:iso(n+10000),hours_until:1,is_imminent:true,warns_sectors:["TECH"]};
++    fixtures["/v32/macro"]={source:{source:"forex_factory",status:"fresh",fresh:true,fetched_at:iso(n-1000),coverage_end:iso(n+72*3600000),requested_through:iso(n+60*3600000),warning_coverage:"feed_window"},events:[event],next_event:event,imminent_warnings:[event]};
++    await act(async()=>root.render(<IntelPage/>));
++    expect(container.querySelector('[data-stat="MACRO WARNINGS"]').textContent).toBe("1|<48H");
++    const count=axios.get.mock.calls.length;
++    await act(async()=>jest.advanceTimersByTime(30000));
++    expect(container.querySelector('[data-stat="MACRO WARNINGS"]').textContent).toBe("0|<48H");
++    expect(axios.get.mock.calls.length).toBe(count);
++    expect(axios.post).not.toHaveBeenCalled();
++  } finally { jest.useRealTimers(); }
++});
