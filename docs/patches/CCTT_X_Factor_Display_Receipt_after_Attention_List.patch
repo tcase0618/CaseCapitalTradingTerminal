@@ -1,0 +1,712 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -739,13 +739,13 @@
+         "blockers": ["System diagnostic read unavailable"], "env": {},
+     }
+     xfactor_count = None
++    xfactor_sample = None
+     earnings_cache = None
+     earnings_read = False
+     if health_svc.display_database_initialized() and health.get("database", {}).get("ok") is True:
+         async def _xfactor():
+-            cutoff = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+-            return await asyncio.wait_for(get_db().x_factor_alerts.count_documents(
+-                {"fired_at": {"$gte": cutoff}}), timeout=0.6)
++            from services import x_factor
++            return await asyncio.wait_for(x_factor.recent_alerts_receipt(days=2, db=get_db()), timeout=0.6)
+ 
+         async def _earnings():
+             return await asyncio.wait_for(get_db().earnings_snapshots.find_one(
+@@ -753,8 +753,9 @@
+                 sort=[("created_at", -1)]), timeout=0.6)
+ 
+         n, earnings = await asyncio.gather(_xfactor(), _earnings(), return_exceptions=True)
+-        if type(n) is int and n >= 0:
+-            xfactor_count = n
++        if isinstance(n, dict) and n.get("scope") == "RETAINED_X_FACTOR_ALERTS":
++            xfactor_count = n["active_count"]
++            xfactor_sample = n
+         if earnings is None or isinstance(earnings, dict):
+             earnings_cache = earnings
+             earnings_read = True
+@@ -780,7 +781,7 @@
+         {"key": "trade_floor", "label": "Public book receipt", "ok": None, "detail": book_status + "; no execution clearance"},
+         {"key": "telegram", "label": "Telegram configuration", "ok": None, "detail": "token configured" if status_payload.get("bot", {}).get("telegram_configured") else "token not confirmed"},
+         {"key": "earnings_cache", "label": "Saved Earnings Cache", "ok": bool(earnings_cache) if earnings_read else None, "detail": (earnings_cache or {}).get("created_at") if earnings_read else "read unverified"},
+-        {"key": "xfactor", "label": "X Factor Alerts", "ok": None, "detail": f"{xfactor_count} saved alerts in 2 days" if xfactor_count is not None else "count unavailable"},
++        {"key": "xfactor", "label": "X Factor Alerts", "ok": None, "detail": (f"{xfactor_count} active saved alerts in 2-day retained sample" + (" (sample limited)" if xfactor_sample["truncated"] else "")) if xfactor_count is not None else "count unavailable"},
+     ]
+     core_ready = db_ok is True and bool(scan_at)
+ 
+@@ -807,6 +808,9 @@
+         "health": health,
+         "signals": {
+             "xfactor_2d": xfactor_count,
++            "xfactor_2d_scope": xfactor_sample["scope"] if xfactor_sample is not None else None,
++            "xfactor_2d_truncated": xfactor_sample["truncated"] if xfactor_sample is not None else None,
++            "xfactor_2d_as_of": xfactor_sample["as_of"] if xfactor_sample is not None else None,
+             "latest_scan_at": scan_at,
+             "latest_scan_results": (status_payload.get("last_scan_summary") or {}).get("results_count") if db_ok is True and status_payload.get("last_scan_at") == scan_at else None,
+         },
+@@ -1377,8 +1381,10 @@
+ 
+ 
+ @api.get("/v32/x_factor")
+-async def v32_x_factor(days: int = 7):
++async def v32_x_factor(days: int = 7, receipt: bool = False):
+     from services import x_factor
++    if receipt:
++        return await x_factor.recent_alerts_receipt(days=days)
+     return await x_factor.recent_alerts(days=days)
+ 
+ 
+--- a/backend/services/x_factor.py
++++ b/backend/services/x_factor.py
+@@ -765,6 +765,89 @@
+     return out
+ 
+ 
++_DISPLAY_TRIGGERS = {
++    ("NEWS", "VELOCITY_SPIKE"),
++    ("STOCKTWITS", "MENTION_SPIKE"), ("STOCKTWITS", "SENTIMENT_FLIP"),
++    ("REDDIT", "MENTION_SPIKE"), ("REDDIT", "MENTION_SURGE"),
++    ("GOOGLE_TRENDS", "SEARCH_SPIKE"),
++    ("YAHOO_TRENDING", "ON_LIST"), ("BARCHART", "UNUSUAL_OPTIONS"),
++}
++_DISPLAY_SAMPLE_LIMIT = 200
++
++
++def _display_trigger(trigger: Any) -> bool:
++    return (
++        isinstance(trigger, dict)
++        and isinstance(trigger.get("platform"), str)
++        and isinstance(trigger.get("type"), str)
++        and (trigger["platform"], trigger["type"]) in _DISPLAY_TRIGGERS
++    )
++
++
++async def recent_alerts_receipt(days: int = 7, *, db=None) -> dict[str, Any]:
++    """Bounded passive retained-record sample, not a provider census.
++    Preserve the original array endpoint for callers that did not opt in."""
++    if type(days) is not int or not 1 <= days <= 30:
++        raise ValueError("display window must be between 1 and 30 days")
++    db = db if db is not None else get_db()
++    now = _now()
++    cutoff = now - timedelta(days=days)
++    rows = await db.x_factor_alerts.find(
++        {"fired_at": {"$gte": cutoff.isoformat(), "$lte": now.isoformat()}}, {"_id": 0},
++    ).sort("fired_at", -1).to_list(_DISPLAY_SAMPLE_LIMIT + 1)
++    if not isinstance(rows, list):
++        raise ValueError("unverified alert sample")
++    truncated = len(rows) > _DISPLAY_SAMPLE_LIMIT
++    rows = rows[:_DISPLAY_SAMPLE_LIMIT]
++    groups = {}
++    conflicts = set()
++    for row in rows:
++        if not isinstance(row, dict) or passive_only_alert(row):
++            continue
++        ticker = row.get("ticker")
++        if not isinstance(ticker, str) or not re.fullmatch(r"[A-Z0-9][A-Z0-9.\-]{0,10}", ticker):
++            continue
++        try:
++            at = datetime.fromisoformat(row["fired_at"].replace("Z", "+00:00"))
++            if at.tzinfo is None or not cutoff <= at <= now:
++                continue
++        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
++            continue
++        identity = (ticker, at)
++        if identity in groups:
++            if groups[identity] != row:
++                conflicts.add(identity)
++            continue
++        groups[identity] = row
++    alerts = []
++    for identity, row in groups.items():
++        if identity in conflicts:
++            continue
++        triggers = row.get("triggers")
++        # Prefer the returned trigger list. Only legacy rows lacking that list
++        # may use their recorded primary trigger as evidence.
++        if not isinstance(triggers, list) or not triggers:
++            triggers = [row.get("primary_trigger")]
++        active = [t for t in triggers if _display_trigger(t)]
++        primary = row.get("primary_trigger")
++        if active and primary not in active:
++            primary = active[0]
++        alerts.append({
++            **row,
++            "evidence_status": "ACTIVE_SAVED" if active else "LEGACY_UNVERIFIED",
++            "triggers": active,
++            "primary_trigger": primary if active else None,
++        })
++    count = sum(a["evidence_status"] == "ACTIVE_SAVED" for a in alerts)
++    return {
++        "scope": "RETAINED_X_FACTOR_ALERTS", "days": days,
++        "as_of": now.isoformat(), "sample_limit": _DISPLAY_SAMPLE_LIMIT,
++        "scanned_count": len(rows), "truncated": truncated,
++        "active_count": count, "legacy_count": len(alerts) - count,
++        "excluded_count": len(rows) - len(alerts), "alerts": alerts,
++    }
++
++
+ async def recent_alerts(days: int = 7) -> list[dict[str, Any]]:
+     db = get_db()
+     cutoff = (_now() - timedelta(days=days)).isoformat()
+--- /dev/null
++++ b/backend/tests/test_x_factor_display_receipt.py
+@@ -0,0 +1,105 @@
++from datetime import datetime,timedelta,timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock,Mock
++import pytest
++import server
++from services import x_factor as xf
++from test_diagnostics_display_receipts import fixtures
++
++NOW=datetime(2026,12,29,10,30,tzinfo=timezone.utc)
++def row(ticker='ABC',when=NOW,types=None):
++    triggers=types if types is not None else [{'platform':'YAHOO_TRENDING','type':'ON_LIST'}]
++    return {'ticker':ticker,'fired_at':when.isoformat() if isinstance(when,datetime) else when,'triggers':triggers,'primary_trigger':triggers[0] if isinstance(triggers,list) and triggers else None}
++
++def mockdb(monkeypatch,rows):
++    monkeypatch.setattr(xf,'_now',lambda:NOW)
++    read=AsyncMock(return_value=rows)
++    find=Mock(return_value=SimpleNamespace(sort=Mock(return_value=SimpleNamespace(to_list=read))))
++    db=SimpleNamespace(x_factor_alerts=SimpleNamespace(find=find))
++    monkeypatch.setattr(xf,'get_db',lambda:db)
++    return db,find,read
++
++@pytest.mark.asyncio
++async def test_bounded_receipt_separates_active_legacy_passive_and_invalid(monkeypatch):
++    mixed=row('MIX',types=[{'platform':'STOCKTWITS','type':'BASELINE_SEEDING'},{'platform':'NEWS','type':'VELOCITY_SPIKE'}])
++    passive=row('SEED',types=[{'platform':'STOCKTWITS','type':'BASELINE_SEEDING'}])
++    legacy=row('LEG',types=[])
++    rows=[row(),mixed,passive,legacy,row('FUT',NOW+timedelta(seconds=1)),row('OLD',NOW-timedelta(days=3)),row('BAD','unknown'),None]
++    _,find,read=mockdb(monkeypatch,rows)
++    r=await server.v32_x_factor(days=2,receipt=True)
++    assert r['scope']=='RETAINED_X_FACTOR_ALERTS' and r['days']==2 and r['as_of']==NOW.isoformat()
++    assert r['scanned_count']==8 and r['active_count']==2 and r['legacy_count']==1 and r['excluded_count']==5
++    assert r['truncated'] is False and r['sample_limit']==200
++    assert [a['ticker'] for a in r['alerts']]==['ABC','MIX','LEG']
++    assert [a['evidence_status'] for a in r['alerts']]==['ACTIVE_SAVED','ACTIVE_SAVED','LEGACY_UNVERIFIED']
++    assert r['alerts'][1]['primary_trigger']['type']=='VELOCITY_SPIKE'
++    assert rows[1]['primary_trigger']['type']=='BASELINE_SEEDING'
++    read.assert_awaited_once_with(201)
++    assert find.call_args.args[0]['fired_at']['$lte']==NOW.isoformat()
++
++@pytest.mark.asyncio
++async def test_cap_is_not_total_even_if_all_scanned_rows_are_passive(monkeypatch):
++    rows=[row(f'X{i}',types=[{'platform':'STOCKTWITS','type':'BASELINE_SEEDING'}]) for i in range(201)]
++    mockdb(monkeypatch,rows)
++    r=await server.v32_x_factor(days=2,receipt=True)
++    assert r['truncated'] is True and r['active_count']==0 and r['scanned_count']==200 and r['excluded_count']==200
++    assert r['alerts']==[]
++
++@pytest.mark.asyncio
++async def test_genuine_empty_and_legacy_array_api(monkeypatch):
++    mockdb(monkeypatch,[])
++    r=await server.v32_x_factor(days=2,receipt=True)
++    assert r['active_count']==r['scanned_count']==0 and r['truncated'] is False
++    assert await server.v32_x_factor(days=2)==[]
++
++@pytest.mark.asyncio
++async def test_database_failure_not_empty(monkeypatch):
++    _,_,read=mockdb(monkeypatch,[])
++    read.side_effect=TimeoutError('fixture')
++    with pytest.raises(TimeoutError):
++        await server.v32_x_factor(days=2,receipt=True)
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('bad',[None, True, 'x', {'bad':True}])
++async def test_non_list_db_response_not_empty(monkeypatch,bad):
++    mockdb(monkeypatch,bad)
++    with pytest.raises(ValueError):
++        await server.v32_x_factor(days=2,receipt=True)
++
++@pytest.mark.asyncio
++async def test_duplicate_identity_does_not_inflate_count(monkeypatch):
++    a=row()
++    mockdb(monkeypatch,[a,dict(a)])
++    r=await server.v32_x_factor(days=2,receipt=True)
++    assert r['active_count']==1 and r['excluded_count']==1
++
++@pytest.mark.asyncio
++async def test_desktop_diagnostics_counts_same_retained_sample(monkeypatch):
++    db=fixtures(monkeypatch)
++    mock,find,read=mockdb(monkeypatch,[row(),row('SEED',types=[{'platform':'STOCKTWITS','type':'BASELINE_SEEDING'}]),row('LEG',types=[])])
++    monkeypatch.setattr(server,'get_db',lambda:db)
++    db.x_factor_alerts=mock.x_factor_alerts
++    r=await server.desktop_diagnostics()
++    assert r['signals']['xfactor_2d']==1
++    assert r['signals']['xfactor_2d_scope']=='RETAINED_X_FACTOR_ALERTS'
++    assert r['signals']['xfactor_2d_truncated'] is False
++    read.assert_awaited_once_with(201)
++
++@pytest.mark.asyncio
++async def test_conflicting_duplicate_quarantines_both_versions(monkeypatch):
++    mockdb(monkeypatch,[row(),row(types=[{'platform':'NEWS','type':'VELOCITY_SPIKE'}])])
++    r=await server.v32_x_factor(days=2,receipt=True)
++    assert r['active_count']==0 and r['excluded_count']==2 and r['alerts']==[]
++
++@pytest.mark.asyncio
++async def test_unknown_trigger_shown_only_as_unverified(monkeypatch):
++    mockdb(monkeypatch,[row(types=[{'platform':'NEWS','type':'UNRECOGNIZED'}])])
++    r=await server.v32_x_factor(days=2,receipt=True)
++    assert r['active_count']==0 and r['legacy_count']==1
++    assert r['alerts'][0]['primary_trigger'] is None
++
++@pytest.mark.asyncio
++async def test_sample_exactly_200_not_truncated(monkeypatch):
++    mockdb(monkeypatch,[row(f'X{i}') for i in range(200)])
++    r=await server.v32_x_factor(days=2,receipt=True)
++    assert r['active_count']==200 and r['truncated'] is False
+--- /dev/null
++++ b/frontend/src/components/XFactorDisplay.js
+@@ -0,0 +1,75 @@
++// Saved-alert display contract. No providers, trades or data writes.
++const kindPairs = new Set([
++  "NEWS:VELOCITY_SPIKE","STOCKTWITS:MENTION_SPIKE","STOCKTWITS:SENTIMENT_FLIP",
++  "REDDIT:MENTION_SPIKE","REDDIT:MENTION_SURGE","GOOGLE_TRENDS:SEARCH_SPIKE",
++  "YAHOO_TRENDING:ON_LIST","BARCHART:UNUSUAL_OPTIONS",
++]);
++const object = value => value && typeof value === "object" && !Array.isArray(value);
++export const measuredNumber = (value,{max=Infinity,integer=false}={}) =>
++  typeof value==="number" && Number.isFinite(value) && value>=0 && value<=max && (!integer||Number.isInteger(value)) ? value : null;
++const time = value => typeof value==="string" && /(?:Z|[+-]\d\d:\d\d)$/.test(value) ? Date.parse(value) : NaN;
++const knownTrigger = value => object(value) && kindPairs.has(value.platform+":"+value.type);
++const validTicker = value => typeof value==="string" && /^[A-Z0-9][A-Z0-9.\-]{0,10}$/.test(value);
++
++export function xFactorView(payload,days,failed=false,now=Date.now()) {
++  const unknown={known:false,stale:false,truncated:false,count:null,legacy:null,rows:[],active:[],displayCount:null};
++  if (!object(payload) || payload.scope!=="RETAINED_X_FACTOR_ALERTS" || payload.days!==days ||
++      payload.sample_limit!==200 || typeof payload.truncated!=="boolean" || !Array.isArray(payload.alerts)) return unknown;
++  const at=time(payload.as_of);
++  if (!Number.isFinite(at) || at>now+2000) return unknown;
++  const {scanned_count:scanned,active_count:count,legacy_count:legacy,excluded_count:excluded}=payload;
++  if ([scanned,count,legacy,excluded].some(v=>measuredNumber(v,{max:200,integer:true})===null) ||
++      count+legacy+excluded!==scanned || payload.alerts.length!==count+legacy ||
++      (payload.truncated && scanned!==200)) return unknown;
++  const identities=new Set();
++  const rows=[];
++  for (const record of payload.alerts) {
++    if (!object(record)||!validTicker(record.ticker)||!Array.isArray(record.triggers)) return unknown;
++    const fired=time(record.fired_at);
++    if (!Number.isFinite(fired)||fired>at||fired<at-days*86400000) return unknown;
++    const key=record.ticker+":"+fired;
++    if (identities.has(key)) return unknown;
++    identities.add(key);
++    const active=record.evidence_status==="ACTIVE_SAVED";
++    if (active) {
++      if (!knownTrigger(record.primary_trigger)||!record.triggers.length||!record.triggers.every(knownTrigger)||
++          !record.triggers.some(t=>t.platform===record.primary_trigger.platform&&t.type===record.primary_trigger.type)) return unknown;
++    } else if (record.evidence_status!=="LEGACY_UNVERIFIED"||record.triggers.length||record.primary_trigger!=null) return unknown;
++    rows.push(record);
++  }
++  const active=rows.filter(r=>r.evidence_status==="ACTIVE_SAVED");
++  if(active.length!==count) return unknown;
++  // Two expected 60-second display cache intervals; no new reads on aging.
++  const stale=failed||now-at>120000;
++  return {known:true,stale,truncated:payload.truncated,count,legacy,rows,active:stale?[]:active,asOf:payload.as_of,
++    displayCount:stale||payload.truncated&&count===0?null:payload.truncated?count+"+":count};
++}
++
++export function xFactorMetrics(alert) {
++  const st=object(alert.stocktwits)?alert.stocktwits:{};
++  const google=object(alert.google_trends)?alert.google_trends:{};
++  const active=alert.evidence_status==="ACTIVE_SAVED";
++  const partial=active&&st.coverage_status==="PARTIAL_PAGE";
++  const measured=active&&st.coverage_status==="OBSERVED_PAGE";
++  const messages=measured?measuredNumber(st.mentions_24h,{integer:true}):null;
++  const observed=partial?measuredNumber(st.observed_mentions_24h,{integer:true}):null;
++  const bullish=measured?measuredNumber(st.bullish_pct,{max:1}):null;
++  const googleScore=active?measuredNumber(google.current,{max:100}):null;
++  // Historic Reddit receipts did not distinguish provider failure and zero.
++  const reddit=active?measuredNumber(alert.reddit_mentions,{integer:true}):null;
++  const trigger=active&&knownTrigger(alert.primary_trigger)?alert.primary_trigger:null;
++  let ratio=null;
++  const recorded=trigger&&Array.isArray(alert.triggers)?alert.triggers.find(t=>t.platform===trigger.platform&&t.type===trigger.type):null;
++  if(trigger?.type==="MENTION_SPIKE"&&recorded?.spike_x===trigger.spike_x) ratio=measuredNumber(trigger.spike_x);
++  else if(trigger?.platform==="GOOGLE_TRENDS"&&trigger.type==="SEARCH_SPIKE"&&recorded?.ratio===trigger.ratio) ratio=measuredNumber(trigger.ratio);
++  if(ratio!==null&&ratio<=0) ratio=null;
++  return {partial,measured,messages,observed,bullish:bullish===null?null:bullish*100,googleScore,reddit:reddit===0?null:reddit,trigger,ratio};
++}
++
++export function diagnosticXFactorCount(signals,failed,now=Date.now()) {
++  const value=signals?.xfactor_2d;
++  const at=time(signals?.xfactor_2d_as_of);
++  if(failed || !Number.isFinite(at) || at>now+2000 || now-at>120000 || signals?.xfactor_2d_scope!=="RETAINED_X_FACTOR_ALERTS" ||
++    typeof signals?.xfactor_2d_truncated!=="boolean" || measuredNumber(value,{max:200,integer:true})===null) return null;
++  return signals.xfactor_2d_truncated?value===0?null:value+"+":value;
++}
+--- a/frontend/src/components/IntelPage.jsx
++++ b/frontend/src/components/IntelPage.jsx
+@@ -1,3 +1,4 @@
++import { xFactorView, xFactorMetrics } from "./XFactorDisplay";
+ import { geoDisplay } from "./geoDisplay";
+ import { useCalendarClock, macroView, MacroCoverage, timed } from "./CalendarEvidence";
+ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+@@ -184,7 +185,7 @@
+     const endpoints = {
+       conviction: "/v32/conviction",
+       darkHorse: "/v32/dark_horse?days=14",
+-      xFactor: "/v32/x_factor?days=14",
++      xFactor: "/v32/x_factor?days=14&receipt=true",
+       discoveries: "/v32/x_factor/discoveries?days=7",
+       macro: "/v32/macro/saved",
+       scan: "/scan/latest",
+@@ -267,6 +268,7 @@
+     }
+   };
+ 
++  const xFactor = xFactorView(payloads?.xFactor,14,failedFeeds.includes("xFactor"));
+   const intel = useMemo(() => {
+     const data = payloads || {};
+     const map = new Map();
+@@ -315,13 +317,14 @@
+       row.updatedAt = item.fired_at || item.created_at || row.updatedAt;
+     });
+ 
+-    asArray(data.xFactor, "alerts").forEach(item => {
++    xFactorView(data.xFactor,14,xFactor.stale).active.forEach(item => {
+       const row = ensure(map, item.ticker);
+       if (!row) return;
+       const trigger = item.primary_trigger || {};
+       addSource(row, "X_FACTOR", `${trigger.platform || "social"} ${trigger.type || "surge"}`);
+       addUnique(row.catalysts, `${trigger.platform || "Retail"} ${trigger.type || "trigger"}`);
+-      if (item.stocktwits?.bullish_pct != null) addUnique(row.reasons, `${percent(item.stocktwits.bullish_pct * 100, 0)} StockTwits bullish`);
++      const metrics=xFactorMetrics(item);
++      if (metrics.bullish != null) addUnique(row.reasons, `${percent(metrics.bullish, 0)} StockTwits page bullish`);
+       row.updatedAt = item.fired_at || item.created_at || row.updatedAt;
+     });
+ 
+@@ -390,7 +393,7 @@
+ 
+     rows.sort((a, b) => b.score - a.score || b.sources.length - a.sources.length || a.ticker.localeCompare(b.ticker));
+     return rows;
+-  }, [payloads]);
++  }, [payloads,xFactor.stale]);
+ 
+   const visibleIntel = useMemo(() => {
+     if (lane === "all") return intel;
+@@ -403,13 +406,13 @@
+   }, [intel, lane]);
+ 
+   const top = intel[0] || null;
+-  const fusionLoaded = [[payloads?.scan, "results"], [payloads?.pm, "recommendations"], [payloads?.tradeFloor, "db_positions"], [payloads?.conviction, "top3"], [payloads?.darkHorse, "alerts"], [payloads?.xFactor, "alerts"], [payloads?.discoveries, "discoveries"], [payloads?.sec, "filings"], [payloads?.contracts, "contracts"]].some(([payload, key]) => feedCount(payload, key) != null);
++  const fusionLoaded = xFactor.known&&!xFactor.stale || [[payloads?.scan, "results"], [payloads?.pm, "recommendations"], [payloads?.tradeFloor, "db_positions"], [payloads?.conviction, "top3"], [payloads?.darkHorse, "alerts"], [payloads?.discoveries, "discoveries"], [payloads?.sec, "filings"], [payloads?.contracts, "contracts"]].some(([payload, key]) => feedCount(payload, key) != null);
+   const macro=macroView(payloads?.macro,failedFeeds.includes("macro"));
+   const macroEvents=macro.events;
+   const pmSummary = payloads?.pm?.summary || {};
+   const scanFinished = payloads?.scan?.finished_at || payloads?.scan?.created_at;
+   const activePositions = asArray(payloads?.tradeFloor, "db_positions");
+-  const xFactorTape = asArray(payloads?.xFactor, "alerts");
++  const xFactorTape = xFactor.rows;
+   const xDiscoveries = asArray(payloads?.discoveries, "discoveries");
+   const { darkPoolTape, darkPoolSummary } = useMemo(() => {
+     const tape = asArray(payloads?.darkHorse, "alerts")
+@@ -449,12 +452,12 @@
+     { key: "tradeFloor", label: "Trade Floor", count: feedCount(payloads?.tradeFloor, "db_positions") },
+     { key: "sec", label: "SEC", count: feedCount(payloads?.sec, "filings") },
+     { key: "contracts", label: "Contracts", count: feedCount(payloads?.contracts, "contracts") },
+-    { key: "xFactor", label: "X Factor", count: feedCount(payloads?.xFactor, "alerts") },
++    { key: "xFactor", label: "X Factor (saved)", count:xFactor.known&&!xFactor.stale?xFactor.count:null, labelCount:xFactor.displayCount, limited:xFactor.truncated, sourceStale:xFactor.stale },
+     { key: "georisk", label: "GeoRisk", count: geo.count },
+     { key: "newsIntel", label: "Newswire", count: feedCount(payloads?.newsIntel, "articles") },
+     { key: "lseMacro", label: "LSE", count: Array.isArray(payloads?.lseMacro?.economic_calendar) && Array.isArray(payloads?.lseMacro?.bond_yields) ? asArray(payloads.lseMacro.economic_calendar).length + asArray(payloads.lseMacro.bond_yields).length : null },
+     { key: "fred", label: "FRED", count: macroSeries.some(item => item.source) ? macroSeries.filter(item => item.source?.ok && finite(item.source.value) != null).length : null },
+-  ].map(source => ({ ...source, ok: source.count != null && !failedFeeds.includes(source.key) && (source.key!=="georisk" || geo.known) && (source.key!=="newsIntel" || newsIntel.cache==="SAVED"), stale: failedFeeds.includes(source.key) || (source.key==="georisk" && geo.usable && !geo.known) || (source.key==="newsIntel" && ["STALE","PARTIAL"].includes(newsIntel.cache)) }));
++  ].map(source => ({ ...source, ok: source.count != null && !source.limited && !source.sourceStale && !failedFeeds.includes(source.key) && (source.key!=="georisk" || geo.known) && (source.key!=="newsIntel" || newsIntel.cache==="SAVED"), stale: source.sourceStale || failedFeeds.includes(source.key) || (source.key==="georisk" && geo.usable && !geo.known) || (source.key==="newsIntel" && ["STALE","PARTIAL"].includes(newsIntel.cache)) }));
+   const criticalGeo = georiskEvents.filter(event => ["CRITICAL", "HIGH"].includes(event.severity)).slice(0, 6);
+   const freeConfigured = freeSources.filter(source => source.configured).length;
+   const freeApiNeeded = freeSources.filter(source => !source.configured && String(source.cost || "").toLowerCase().includes("key"));
+@@ -560,10 +563,10 @@
+               <div key={source.label} style={matrixCell(source.ok)}>
+                 <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}>
+                   <span style={{ color: source.ok ? labelLight : muted, fontSize: 10, letterSpacing: "0.12em" }}>{source.label}</span>
+-                  <span style={{ color: source.ok ? "#4ade80" : muted, fontSize: 10 }}>{source.stale ? "STALE" : source.ok ? "LOADED" : "UNKNOWN"}</span>
++                  <span style={{ color: source.ok ? "#4ade80" : muted, fontSize: 10 }}>{source.stale ? "STALE" : source.limited ? "SAMPLE" : source.ok ? "LOADED" : "UNKNOWN"}</span>
+                 </div>
+-                <div style={{ color: source.ok ? accent : muted, fontSize: 24, fontWeight: 900, marginTop: 8 }}>{source.count ?? "-"}</div>
+-                <PulseBar value={Math.min(100, source.count * 8)} color={source.ok ? "#4ade80" : "#f87171"} />
++                <div style={{ color: source.ok ? accent : muted, fontSize: 24, fontWeight: 900, marginTop: 8 }}>{source.key==="xFactor"?source.labelCount??"-":source.count??"-"}</div>
++                <PulseBar value={Math.min(100, (source.count??0) * 8)} color={source.ok ? "#4ade80" : "#f87171"} />
+               </div>
+             ))}
+           </div>
+@@ -648,12 +651,15 @@
+       <Card
+         title="X FACTOR RADAR - GOOGLE TRENDS / STOCKTWITS / RETAIL TAPE"
+         accentColor="#22d3ee"
+-        action={<span style={{ color: muted, fontSize: 10, letterSpacing: "0.12em" }}>{xFactorTape.length} ALERTS / {xDiscoveries.length} DISCOVERIES</span>}
++        action={<span style={{ color: muted, fontSize: 10, letterSpacing: "0.12em" }}>{xFactor.known ? `${xFactor.count} ACTIVE ${xFactor.truncated ? "IN SAMPLE" : "SAVED"} / ${xFactor.legacy} LEGACY UNVERIFIED` : "ALERT COUNT UNVERIFIED"} / {feedCount(payloads?.discoveries,"discoveries") ?? "-"} DISCOVERIES</span>}
+       >
+         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 250px), 1fr))", gap: 14 }}>
+           <div style={{ display: "grid", gap: 8 }}>
++            {xFactor.known && <div style={{color:muted}}>SAVED AS OF {new Date(xFactor.asOf).toISOString().slice(0,16).replace("T"," ")} UTC</div>}
++            {xFactor.stale && <div style={{color:muted}}>RETAINED / STALE</div>}
++            {xFactor.truncated && <div style={{color:muted}}>SAMPLE LIMITED · latest 200 retained records; not total</div>}
+             {xFactorTape.length === 0 ? (
+-              <EmptyState text="No X Factor alerts in the current 14 day window." />
++              <EmptyState text={!xFactor.known ? "X Factor saved evidence unavailable." : xFactor.truncated ? "No active alerts in the inspected sample; older records not inspected." : "No active saved alerts in the 14 day window."} />
+             ) : (
+               xFactorTape.slice(0, 10).map(alert => <XFactorRow key={`${alert.ticker}-${alert.fired_at}`} alert={alert} />)
+             )}
+@@ -908,12 +914,7 @@
+ }
+ 
+ function XFactorRow({ alert }) {
+-  const trigger = alert.primary_trigger || {};
+-  const stocktwits = alert.stocktwits || {};
+-  const google = alert.google_trends || {};
+-  const bullish = stocktwits.bullish_pct != null ? stocktwits.bullish_pct * 100 : null;
+-  const trendScore = google.score ?? google.current ?? google.value ?? google.trend_score;
+-  const trendRatio = trigger.spike_x ?? trigger.ratio ?? google.spike_x ?? google.ratio;
++  const {trigger,partial,measured,messages,observed,bullish,googleScore,reddit,ratio}=xFactorMetrics(alert);
+ 
+   return (
+     <div style={xfRow}>
+@@ -925,19 +926,19 @@
+       </div>
+       <div style={{ flex: 1, minWidth: 180 }}>
+         <div style={{ display: "flex", gap: 7, flexWrap: "wrap", marginBottom: 7 }}>
+-          <span style={pill("#22d3ee")}>{trigger.platform || "RETAIL"}</span>
+-          <span style={pill(accent)}>{trigger.type || "TRIGGER"}</span>
+-          {trendRatio != null && <span style={pill("#4ade80")}>{trendRatio}X SPIKE</span>}
++          <span style={pill("#22d3ee")}>{trigger?.platform || "LEGACY"}</span>
++          <span style={pill(accent)}>{trigger?.type || "UNVERIFIED"}</span>
++          {ratio != null && <span style={pill("#4ade80")}>{ratio}X SPIKE</span>}
+         </div>
+         <div style={{ color: labelLight, fontSize: 11, lineHeight: 1.45 }}>
+-          {asArray(alert.triggers).map(item => `${item.platform || "FEED"}:${item.type || "signal"}`).join(" / ") || "Retail tape alert"}
++          {asArray(alert.triggers).map(item => `${item.platform || "FEED"}:${item.type || "signal"}`).join(" / ") || "LEGACY UNVERIFIED"}
+         </div>
+       </div>
+       <div style={xfMetricWrap}>
+-        <MiniMetric label="ST MSGS" value={stocktwits.mentions_24h != null ? num(stocktwits.mentions_24h) : "-"} color="#22d3ee" />
+-        <MiniMetric label="BULLISH" value={bullish != null ? percent(bullish, 0) : "-"} color={bullish >= 60 ? "#4ade80" : bullish < 40 ? "#f87171" : labelLight} />
+-        <MiniMetric label="GOOGLE" value={trendScore != null ? num(trendScore, 0) : "NO DATA"} color={trendScore != null ? accent : muted} />
+-        <MiniMetric label="REDDIT" value={alert.reddit_mentions != null ? num(alert.reddit_mentions) : "-"} color="#a78bfa" />
++        <MiniMetric label={partial?"ST PARTIAL":measured?"ST PAGE":"ST UNVERIFIED"} value={partial?observed===null?"-":`≥${num(observed)}`:messages===null?"-":num(messages)} color={messages===null&&observed===null?muted:"#22d3ee"} />
++        <MiniMetric label="BULLISH" value={bullish != null ? percent(bullish, 0) : "-"} color={bullish===null?muted:bullish >= 60 ? "#4ade80" : bullish < 40 ? "#f87171" : labelLight} />
++        <MiniMetric label="GOOGLE" value={googleScore != null ? num(googleScore, 0) : "NO DATA"} color={googleScore != null ? accent : muted} />
++        <MiniMetric label="REDDIT RETAINED" value={reddit != null ? num(reddit) : "-"} color="#a78bfa" />
+       </div>
+     </div>
+   );
+--- a/frontend/src/components/CrtShell.jsx
++++ b/frontend/src/components/CrtShell.jsx
+@@ -1,3 +1,4 @@
++import { xFactorView } from "./XFactorDisplay";
+ import { macroView, useCalendarClock } from "./CalendarEvidence";
+ // Shared CRT shell — sidebar nav + page wrapper. Used by all sub-pages.
+ // Refined Bloomberg terminal aesthetic: corner brackets, live system bar,
+@@ -249,12 +250,12 @@
+ 
+ function useLiveAlertCounts() {
+   const dh = useDisplayResource(`${API}/v32/dark_horse?days=2`, 60000, -1);
+-  const xf = useDisplayResource(`${API}/v32/x_factor?days=2`, 60000, -1);
++  const xf = useDisplayResource(`${API}/v32/x_factor?days=2&receipt=true`, 60000, -1);
+   const conv = useDisplayResource(`${API}/v32/conviction`, 60000, -1);
+   const lot = useDisplayResource(`${API}/v32/lottery/current`, 60000, -1);
+   return {
+     dh: dh.error || !Array.isArray(dh.data) ? null : dh.data.length,
+-    xf: xf.error || !Array.isArray(xf.data) ? null : xf.data.length,
++    xf: xFactorView(xf.data,2,Boolean(xf.error)).displayCount,
+     locks: conv.error || !Array.isArray(conv.data?.narrative_locks_14d) ? null : conv.data.narrative_locks_14d.length,
+     lottery_hot: lot.error || !Array.isArray(lot.data?.picks) ? null : lot.data.picks.filter(p => p.tier === "JACKPOT" || p.tier === "HOT").length,
+   };
+@@ -1227,12 +1228,13 @@
+ }
+ 
+ function AlertChip({ icon, label, count, color, to }) {
++  const hasCount=typeof count==="string"?Number.parseInt(count,10)>0:count>0;
+   return (
+     <Link to={to} style={{
+       display: "flex", alignItems: "center", gap: 8,
+       padding: "6px 8px",
+-      background: count > 0 ? `${color}10` : "transparent",
+-      border: `0.5px solid ${count > 0 ? color + "55" : "transparent"}`,
++      background: hasCount ? `${color}10` : "transparent",
++      border: `0.5px solid ${hasCount ? color + "55" : "transparent"}`,
+       textDecoration: "none",
+       transition: "all 0.18s",
+     }}>
+@@ -1242,21 +1244,21 @@
+         display: "inline-flex",
+         alignItems: "center",
+         justifyContent: "center",
+-        border: `0.5px solid ${count > 0 ? color + "66" : "rgba(255,255,255,0.10)"}`,
+-        color: count > 0 ? color : muted,
+-        background: count > 0 ? `${color}12` : "rgba(255,255,255,0.02)",
++        border: `0.5px solid ${hasCount ? color + "66" : "rgba(255,255,255,0.10)"}`,
++        color: hasCount ? color : muted,
++        background: hasCount ? `${color}12` : "rgba(255,255,255,0.02)",
+         fontSize: 8,
+         fontWeight: 900,
+         letterSpacing: "0.04em",
+       }}>{icon}</span>
+       <span style={{
+         flex: 1, fontSize: 9.5, letterSpacing: "0.14em",
+-        color: count > 0 ? color : muted, fontWeight: 600,
++        color: hasCount ? color : muted, fontWeight: 600,
+       }}>{label}</span>
+       <span style={{
+         fontSize: 11, fontWeight: 700, fontFamily: "JetBrains Mono",
+-        color: count > 0 ? color : muted,
+-        textShadow: count > 0 ? `0 0 6px ${color}80` : "none",
++        color: hasCount ? color : muted,
++        textShadow: hasCount ? `0 0 6px ${color}80` : "none",
+         minWidth: 16, textAlign: "right",
+       }}>{count ?? "--"}</span>
+     </Link>
+--- a/frontend/src/components/SettingsPage.jsx
++++ b/frontend/src/components/SettingsPage.jsx
+@@ -1,3 +1,4 @@
++import { diagnosticXFactorCount } from "./XFactorDisplay";
+ import { terminalDataLoaded } from "./SystemDiagnosticReceipt";
+ import { useEffect, useState } from "react";
+ import axios from "axios";
+@@ -247,7 +248,7 @@
+           <Row k="BACKEND PID" v={diagnostics?.backend?.pid || "--"} c={accent2} />
+           <Row k="BACKEND URL" v={diagnostics?.backend?.url || BACKEND_BASE_URL || "Same-origin /api"} />
+           <Row k="LATEST SCAN" v={!diagnosticsDisplay.error && terminalDataLoaded(diagnostics) ? diagnostics?.signals?.latest_scan_at || "UNKNOWN" : "UNKNOWN"} />
+-          <Row k="X FACTOR 2D" v={diagnostics?.signals?.xfactor_2d ?? "--"} c={accent2} />
++          <Row k="X FACTOR 2D SAVED" v={diagnosticXFactorCount(diagnostics?.signals,Boolean(diagnosticsDisplay.error)) ?? "--"} c={accent2} />
+           <Row k="EARNINGS CACHE" v={diagnostics?.earnings_cache?.created_at || "--"} />
+           <Row k="PRICE SOURCE" v={diagnostics?.backend?.price_source || "--"} c={accent2} />
+         </Card>
+--- a/frontend/src/components/IntelTabDisplayAudit.test.jsx
++++ b/frontend/src/components/IntelTabDisplayAudit.test.jsx
+@@ -59,7 +59,7 @@
+   fixtures["/scan/latest"] = { results: [null, { ticker: "SCAN", signals: {}, price: null }] };
+   fixtures["/portfolio_manager/latest"] = { recommendations: [null, { ticker: "PM", action: "STARTER", pm_score: "85", signals: "bad", reasons: {}, cautions: null, allocation_usd: 0, risk_reward: 0 }], summary: {} };
+   fixtures["/v32/conviction"] = { top3: [null, { ticker: "CONV", components: {} }] };
+-  fixtures["/v32/x_factor?days=14"] = [null, { ticker: "XF", triggers: {}, stocktwits: {} }];
++  fixtures["/v32/x_factor?days=14&receipt=true"] = [null, { ticker: "XF", triggers: {}, stocktwits: {} }];
+   fixtures["/v32/x_factor/discoveries?days=7"] = [null, { ticker: "DISC", sources: {} }];
+   fixtures["/georisk/live"] = { events: [null, { title: "Risk", severity: "HIGH", sectors: {}, tickers: "bad" }] };
+   fixtures["/news_intel/latest?limit=80"] = { articles: [null, { title: "Headline", tickers: {}, urgency_terms: {}, age_minutes: null }] };
+@@ -189,3 +189,77 @@
+     expect(axios.post).not.toHaveBeenCalled();
+   } finally { jest.useRealTimers(); }
+ });
++
++const xfNow = () => new Date().toISOString();
++const xfRow = (ticker, fields={}) => ({ticker,fired_at:xfNow(),evidence_status:"ACTIVE_SAVED",primary_trigger:{platform:"YAHOO_TRENDING",type:"ON_LIST"},triggers:[{platform:"YAHOO_TRENDING",type:"ON_LIST"}],...fields});
++const xfReceipt = (alerts=[], fields={}) => ({scope:"RETAINED_X_FACTOR_ALERTS",days:14,as_of:xfNow(),sample_limit:200,scanned_count:alerts.length,active_count:alerts.filter(x=>x.evidence_status==="ACTIVE_SAVED").length,legacy_count:alerts.filter(x=>x.evidence_status==="LEGACY_UNVERIFIED").length,excluded_count:0,truncated:false,alerts,...fields});
++const xfCard = () => container.querySelector('[aria-label="X FACTOR RADAR - GOOGLE TRENDS / STOCKTWITS / RETAIL TAPE"]');
++
++test("attention receipt distinguishes genuine empty, unverified and truncated records", async () => {
++  fixtures["/v32/x_factor?days=14&receipt=true"]=xfReceipt([], {scanned_count:200,excluded_count:200,truncated:true});
++  await act(async()=>root.render(<IntelPage/>));
++  expect(xfCard().textContent).toContain("0 ACTIVE IN SAMPLE");
++  expect(xfCard().textContent).toContain("SAMPLE LIMITED");
++  expect(xfCard().textContent).not.toContain("No X Factor alerts in the current");
++  fixtures["/v32/x_factor?days=14&receipt=true"]=xfReceipt();
++  await clickText("REFRESH");
++  expect(xfCard().textContent).toContain("No active saved alerts");
++  fixtures["/v32/x_factor?days=14&receipt=true"]={alerts:[]};
++  await clickText("REFRESH");
++  expect(xfCard().textContent).toContain("ALERT COUNT UNVERIFIED");
++});
++
++test("attention cards label partial and legacy data and do not borrow unrelated multiplier", async () => {
++  const a=xfRow("ACTIVE",{stocktwits:{coverage_status:"PARTIAL_PAGE",mentions_24h:42,bullish_pct:.9,observed_mentions_24h:3},google_trends:{current:45,ratio:99},reddit_mentions:"42"});
++  const b=xfRow("EMPTY",{stocktwits:{coverage_status:"OBSERVED_PAGE",mentions_24h:0,bullish_pct:null},google_trends:{current:0},reddit_mentions:0});
++  const legacy=xfRow("LEG",{evidence_status:"LEGACY_UNVERIFIED",primary_trigger:null,triggers:[],stocktwits:{mentions_24h:5,bullish_pct:.1}});
++  fixtures["/v32/x_factor?days=14&receipt=true"]=xfReceipt([a,b,legacy]);
++  await act(async()=>root.render(<IntelPage/>));
++  const content=xfCard().textContent;
++  expect(content).toContain("2 ACTIVE SAVED");
++  expect(content).toContain("1 LEGACY UNVERIFIED");
++  expect(content).toContain("ST PARTIAL≥3");
++  expect(content).toContain("ST PAGE0");
++  expect(content).toContain("GOOGLE0");
++  expect(content).toContain("LEGACY UNVERIFIED");
++  expect(content).not.toContain("99X SPIKE");
++  expect(content).not.toContain("90%");
++  expect(content).not.toContain("REDDIT42");
++  expect(content).not.toContain("10%");
++  await clickText("EXPAND");
++  expect(container.querySelector("#intel-action-lanes").textContent).not.toContain("$LEG");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test.each([false,"8",Infinity,-1])("attention invalid metrics are unknown: %p",async invalid=>{
++  fixtures["/v32/x_factor?days=14&receipt=true"]=xfReceipt([xfRow("BAD",{primary_trigger:{platform:"STOCKTWITS",type:"MENTION_SPIKE",spike_x:invalid},triggers:[{platform:"STOCKTWITS",type:"MENTION_SPIKE"}],stocktwits:{coverage_status:"OBSERVED_PAGE",mentions_24h:invalid,bullish_pct:invalid},google_trends:{current:invalid},reddit_mentions:invalid})]);
++  await act(async()=>root.render(<IntelPage/>));
++  expect(xfCard().textContent).toContain("ST PAGE-");
++  expect(xfCard().textContent).not.toContain("X SPIKE");
++  expect(xfCard().textContent).not.toMatch(/Infinity|NaN/);
++});
++
++test("valid trigger multiplier only comes from the primary trigger; receipt tampering unverified",async()=>{
++  const a=xfRow("SPIKE",{primary_trigger:{platform:"STOCKTWITS",type:"MENTION_SPIKE",spike_x:3.5},triggers:[{platform:"STOCKTWITS",type:"MENTION_SPIKE",spike_x:3.5}]});
++  fixtures["/v32/x_factor?days=14&receipt=true"]=xfReceipt([a]);
++  await act(async()=>root.render(<IntelPage/>));
++  expect(xfCard().textContent).toContain("3.5X SPIKE");
++  failed.add("/v32/x_factor?days=14&receipt=true");
++  await clickText("REFRESH");
++  expect(xfCard().textContent).toContain("RETAINED / STALE");
++  failed.clear();
++  fixtures["/v32/x_factor?days=14&receipt=true"]=xfReceipt([a],{active_count:99});
++  await clickText("REFRESH");
++  expect(xfCard().textContent).toContain("ALERT COUNT UNVERIFIED");
++});
++
++test("old or future receipt never supplies an exact current count",async()=>{
++  const old=new Date(Date.now()-180000).toISOString();
++  fixtures["/v32/x_factor?days=14&receipt=true"]=xfReceipt([xfRow("OLD",{fired_at:old})],{as_of:old});
++  await act(async()=>root.render(<IntelPage/>));
++  expect(xfCard().textContent).toContain("RETAINED / STALE");
++  expect(xfCard().textContent).toContain("SAVED AS OF");
++  fixtures["/v32/x_factor?days=14&receipt=true"]=xfReceipt([],{as_of:new Date(Date.now()+60000).toISOString()});
++  await clickText("REFRESH");
++  expect(xfCard().textContent).toContain("ALERT COUNT UNVERIFIED");
++});
+--- a/frontend/src/components/FrontendAuditOct12.test.jsx
++++ b/frontend/src/components/FrontendAuditOct12.test.jsx
+@@ -302,7 +302,7 @@
+   const alerts = () => [...container.querySelectorAll(".sidebar-alerts a")].map(link => link.lastElementChild.textContent);
+   expect(alerts()).toEqual(["--", "--", "--", "--"]);
+   fixtures.set("/v32/dark_horse?days=2", loaded([]));
+-  fixtures.set("/v32/x_factor?days=2", loaded([]));
++  fixtures.set("/v32/x_factor?days=2&receipt=true", loaded({scope:"RETAINED_X_FACTOR_ALERTS",days:2,as_of:new Date().toISOString(),sample_limit:200,scanned_count:0,active_count:0,legacy_count:0,excluded_count:0,truncated:false,alerts:[]}));
+   fixtures.set("/v32/conviction", loaded({ narrative_locks_14d: [] }));
+   fixtures.set("/v32/lottery/current", loaded({ picks: [] }));
+   await mount(shell());
+@@ -366,3 +366,16 @@
+   await mount(shell());
+   expect(container.querySelector(".mobile-command-deck").textContent).toContain("GLOBAL KILL");
+ });
++
++test("X Factor sidebar shows bounded receipt count and rejects unsupported old arrays", async () => {
++  const now=new Date().toISOString();
++  const xf={ticker:"TEST",fired_at:now,evidence_status:"ACTIVE_SAVED",primary_trigger:{platform:"NEWS",type:"VELOCITY_SPIKE"},triggers:[{platform:"NEWS",type:"VELOCITY_SPIKE"}]};
++  const p={scope:"RETAINED_X_FACTOR_ALERTS",days:2,as_of:now,sample_limit:200,scanned_count:200,active_count:1,legacy_count:0,excluded_count:199,truncated:true,alerts:[xf]};
++  fixtures.set("/v32/x_factor?days=2&receipt=true",loaded(p));
++  await mount(shell());
++  const value=()=>[...container.querySelectorAll(".sidebar-alerts a")][1].lastElementChild.textContent;
++  expect(value()).toBe("1+");
++  fixtures.set("/v32/x_factor?days=2&receipt=true",loaded([]));
++  await mount(shell());
++  expect(value()).toBe("--");
++});
+--- a/frontend/src/components/SettingsDisplay.test.jsx
++++ b/frontend/src/components/SettingsDisplay.test.jsx
+@@ -347,3 +347,15 @@
+   expect(panel()).not.toContain("42");
+   expect(panel()).not.toContain("SAVED SAMPLE OK");
+ });
++
++test("desktop X Factor is scoped to a saved sample; old raw counts stay unknown",async()=>{
++  fixtures["/desktop/diagnostics"].signals={xfactor_2d:900};
++  await renderPage();
++  expect(container.textContent).toContain("X FACTOR 2D SAVED--");
++  fixtures["/desktop/diagnostics"].signals={xfactor_2d:3,xfactor_2d_scope:"RETAINED_X_FACTOR_ALERTS",xfactor_2d_truncated:true,xfactor_2d_as_of:new Date(Date.now()+30000).toISOString()};
++  await advance(30000);
++  expect(container.textContent).toContain("X FACTOR 2D SAVED3+");
++  fixtures["/desktop/diagnostics"].signals={xfactor_2d:0,xfactor_2d_scope:"RETAINED_X_FACTOR_ALERTS",xfactor_2d_truncated:false,xfactor_2d_as_of:new Date(Date.now()+30000).toISOString()};
++  await advance(30000);
++  expect(container.textContent).toContain("X FACTOR 2D SAVED0");
++});
