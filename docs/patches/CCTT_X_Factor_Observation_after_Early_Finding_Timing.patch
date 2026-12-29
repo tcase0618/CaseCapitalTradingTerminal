@@ -1,0 +1,459 @@
+--- a/backend/services/x_factor.py
++++ b/backend/services/x_factor.py
+@@ -17,6 +17,7 @@
+ from __future__ import annotations
+ import asyncio
+ import logging
++import math
+ import re
+ from datetime import datetime, timedelta, timezone
+ from typing import Any
+@@ -301,63 +302,90 @@
+ 
+ 
+ # ────────────────────── Baseline ──────────────────────
+-async def baseline_for_ticker(ticker: str) -> dict[str, float]:
+-    """7-day rolling baseline of sentiment metrics. Excludes the snapshot
+-    just inserted by `evaluate_x_factor` (rows from last 30 minutes) so the
+-    multiplier doesn't always equal 1.0 on the first run."""
++def _observed_number(value: Any, *, maximum: float | None = None,
++                     count: bool = False) -> float | None:
++    if isinstance(value, bool) or not isinstance(value, (int, float)):
++        return None
++    try:
++        valid = math.isfinite(value) and value >= 0
++    except (OverflowError, ValueError):
++        return None
++    if not valid or (maximum is not None and value > maximum):
++        return None
++    if count and int(value) != value:
++        return None
++    return value
++
++
++def passive_only_alert(alert: Any) -> bool:
++    """Recognize retained cold-start observations, not active triggers.
++
++    Keep legacy summary-only alerts compatible; a real trigger in a mixed
++    record still contributes. This does not rewrite persisted history.
++    """
++    if not isinstance(alert, dict):
++        return False
++    triggers = alert.get("triggers")
++    if not isinstance(triggers, list) or not triggers:
++        triggers = [alert.get("primary_trigger")]
++    kinds = [t.get("type") for t in triggers if isinstance(t, dict)]
++    return bool(kinds) and all(k == "BASELINE_SEEDING" for k in kinds)
++
++
++async def baseline_for_ticker(ticker: str) -> dict[str, Any]:
++    """Use actual observations aged 30 minutes to seven days, not seeds."""
+     db = get_db()
+-    cutoff_old = (_now() - timedelta(days=7)).isoformat()
+-    cutoff_recent = (_now() - timedelta(minutes=30)).isoformat()
++    now = _now()
++    old, recent = now - timedelta(days=7), now - timedelta(minutes=30)
+     docs = await db.x_factor_history.find(
+         {"ticker": ticker.upper(),
+-          "ts": {"$gte": cutoff_old, "$lt": cutoff_recent}}, {"_id": 0},
++         "ts": {"$gte": old.isoformat(), "$lt": recent.isoformat()},
++         "_synthetic_seed": {"$ne": True}}, {"_id": 0},
+     ).to_list(200)
+-    if not docs:
+-        return {"avg_st_mentions": 0, "avg_bull_pct": 0.5, "avg_reddit": 0,
+-                 "has_baseline": False}
+-    sm = [d.get("stocktwits_mentions") for d in docs if d.get("stocktwits_mentions") is not None]
+-    bp = [d.get("stocktwits_bullish_pct") for d in docs if d.get("stocktwits_bullish_pct") is not None]
+-    rd = [d.get("reddit_mentions") for d in docs if d.get("reddit_mentions") is not None]
++    sm, bp, rd = [], [], []
++    for row in docs:
++        if not isinstance(row, dict) or row.get("ticker") != ticker.upper() or row.get("_synthetic_seed"):
++            continue
++        try:
++            ts = datetime.fromisoformat(row["ts"].replace("Z", "+00:00"))
++            if ts.tzinfo is None or not old <= ts < recent:
++                continue
++        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
++            continue
++        mentions = _observed_number(row.get("stocktwits_mentions"), count=True)
++        bullish = _observed_number(row.get("stocktwits_bullish_pct"), maximum=1)
++        reddit = _observed_number(row.get("reddit_mentions"), count=True)
++        if mentions is not None:
++            sm.append(mentions)
++        if bullish is not None:
++            bp.append(bullish)
++        # Old fast-mode zeros and Reddit provider failures are indistinguishable
++        # from a real zero. Do not let the unknowns depress a positive baseline.
++        if reddit is not None and reddit > 0:
++            rd.append(reddit)
++    def average(values, default):
++        if not values:
++            return default
++        try:
++            mean = sum(values) / len(values)
++            if math.isfinite(mean):
++                return mean
++        except OverflowError:
++            pass
++        return sum(v / len(values) for v in values)
++
+     return {
+-        "avg_st_mentions": (sum(sm)/len(sm)) if sm else 0,
+-        "avg_bull_pct": (sum(bp)/len(bp)) if bp else 0.5,
+-        "avg_reddit": (sum(rd)/len(rd)) if rd else 0,
+-        "has_baseline": True,
++        "avg_st_mentions": average(sm, 0),
++        "avg_bull_pct": average(bp, 0.5),
++        "avg_reddit": average(rd, 0),
++        "has_baseline": bool(sm or bp or rd),
+     }
+ 
+ 
+ async def seed_baseline(tickers: list[str]) -> int:
+-    """One-time per-ticker baseline seed used on startup so the multiplier
+-    has something to compare against. Writes a synthetic snapshot dated 4d
+-    ago for each ticker with the CURRENT live sentiment counts halved —
+-    that way the first real scan can fire a >2x spike trigger.
+-    Idempotent: only seeds tickers that don't already have any history."""
+-    db = get_db()
+-    seeded = 0
+-    for t in tickers:
+-        existing = await db.x_factor_history.count_documents({"ticker": t.upper()})
+-        if existing:
+-            continue
+-        twits = await fetch_stocktwits(t)
+-        reddit = await fetch_reddit_mentions(t) if not twits else 0
+-        if not twits and not reddit:
+-            continue
+-        synth_ts = (_now() - timedelta(days=4)).isoformat()
+-        await db.x_factor_history.insert_one(stamped({
+-            "ticker": t.upper(),
+-            "ts": synth_ts,
+-            "stocktwits_mentions": int((twits.get("mentions_24h") or 0) / 2) if twits else 0,
+-            "stocktwits_bullish_pct": (twits.get("bullish_pct") if twits else 0.5),
+-            "news_velocity": 0,
+-            "reddit_mentions": int(reddit / 2),
+-            "google_trends_current": None,
+-            "google_trends_baseline": None,
+-            "_synthetic_seed": True,
+-        }))
+-        seeded += 1
+-    if seeded:
+-        await log_activity(f"X-Factor baseline seeded for {seeded} tickers", "info")
+-    return seeded
++    """Compatibility no-op. Historical observations cannot be backfilled
++    from current counts. Normal evaluation records current evidence."""
++    return 0
+ 
+ 
+ # ────────────────────── Main evaluator ──────────────────────
+@@ -381,7 +409,7 @@
+         twits, news, reddit, trends = await asyncio.gather(
+             fetch_stocktwits(t),
+             fetch_news_velocity(t),
+-            asyncio.sleep(0, result=0),  # skip reddit (slow)
++            asyncio.sleep(0, result=None),  # unobserved, not zero
+             asyncio.sleep(0, result=None),  # skip trends (slow)
+         )
+     else:
+@@ -392,6 +420,19 @@
+             fetch_google_trends(t),
+         )
+ 
++    # Validate per-field observations before storage or arithmetic.
++    if isinstance(twits, dict):
++        twits = {
++            **twits,
++            "mentions_24h": _observed_number(twits.get("mentions_24h"), count=True),
++            "bullish_pct": _observed_number(twits.get("bullish_pct"), maximum=1),
++        }
++    else:
++        twits = None
++    reddit = _observed_number(reddit, count=True)
++    # The legacy Reddit fetcher reports 0 on provider failure as well as empty.
++    if reddit == 0:
++        reddit = None
+     baseline = await baseline_for_ticker(t)
+ 
+     # Record snapshot for baseline learning
+@@ -446,7 +487,7 @@
+         # Cold-start: no baseline yet — fire if absolute mentions are loud
+         triggers.append({
+             "platform": "REDDIT", "type": "MENTION_SURGE",
+-            "spike_x": "∞", "mentions": reddit, "baseline": 0,
++            "spike_x": None, "mentions": reddit, "baseline": None,
+         })
+     # 5) Google Trends spike
+     if trends and trends.get("baseline") is not None and trends["baseline"] < TREND_SPIKE_BASELINE \
+@@ -465,17 +506,8 @@
+         triggers.append({"platform": "BARCHART", "type": "UNUSUAL_OPTIONS"})
+ 
+     if not triggers:
+-        # Cold-start: surface StockTwits sentiment as a passive observation
+-        # so the UI shows the bullish % column even before a spike fires.
+-        if twits and (twits.get("mentions_24h") or 0) >= 5 and not baseline.get("has_baseline"):
+-            triggers.append({
+-                "platform": "STOCKTWITS", "type": "BASELINE_SEEDING",
+-                "mentions": twits["mentions_24h"],
+-                "bullish_pct": round((twits.get("bullish_pct") or 0) * 100, 0),
+-                "note": "establishing 7-day baseline",
+-            })
+-        else:
+-            return None
++        # The observation is already saved in history. It is not an alert.
++        return None
+ 
+     alert = {
+         "ticker": t,
+@@ -559,7 +591,7 @@
+     rows = await db.x_factor_alerts.find(
+         {"fired_at": {"$gte": cutoff}}, {"_id": 0},
+     ).sort("fired_at", -1).to_list(200)
+-    return rows
++    return [row for row in rows if not passive_only_alert(row)]
+ 
+ 
+ async def recent_discoveries(days: int = 7) -> list[dict[str, Any]]:
+--- a/backend/services/scanner.py
++++ b/backend/services/scanner.py
+@@ -765,9 +765,7 @@
+         return ctx
+ 
+     # 2) Run independent modules in parallel
+-    # X-Factor: seed baselines for any new tickers BEFORE evaluating so the
+-    # multipliers have history to compare against
+-    await x_factor.seed_baseline(tickers)
++    # X-Factor learns from genuine observations during evaluation.
+     dh_ctx_task = _build_dh_context()
+     xf_task = x_factor.batch_evaluate(tickers)
+     xf_discovery_task = x_factor.discovery_candidates(set(tickers))
+--- a/backend/services/conviction.py
++++ b/backend/services/conviction.py
+@@ -25,6 +25,7 @@
+ from typing import Any
+ 
+ from .db import get_db, log_activity, stamped
++from .x_factor import passive_only_alert
+ 
+ 
+ def _now():
+@@ -42,7 +43,7 @@
+     parts: list[tuple[str, int]] = []
+     if dark_horse:
+         parts.append(("DARK_HORSE", 3))
+-    if x_factor:
++    if x_factor and not passive_only_alert(x_factor):
+         parts.append(("X_FACTOR", 3))
+     if "UNUSUAL_FLOW" in sigs or flow_score >= 75:
+         parts.append(("UNUSUAL_FLOW", 2))
+@@ -67,7 +68,7 @@
+ 
+ def detect_narrative_lock(result: dict[str, Any], dark_horse: dict | None,
+                             x_factor: dict | None) -> bool:
+-    if not dark_horse or not x_factor:
++    if not dark_horse or not x_factor or passive_only_alert(x_factor):
+         return False
+     flow_score = (result.get("flow") or {}).get("score") or 0
+     if "UNUSUAL_FLOW" in (result.get("signals") or []):
+@@ -107,7 +108,7 @@
+             "thesis": r.get("thesis") or r.get("axiom_thesis"),
+             "narrative_lock": nl,
+             "dark_horse": bool(dh),
+-            "x_factor": bool(xf),
++            "x_factor": bool(xf) and not passive_only_alert(xf),
+             "lottery_score": lottery_by_ticker.get(t),
+             "earnings_this_week": t in earnings_tickers,
+         }
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -315,7 +315,11 @@
+     if row.get("pead") or row.get("earnings_this_week") or "UPCOMING_EARNINGS" in signals:
+         score = max(score, 15.0)
+         chips.append("EARNINGS")
+-    if row.get("x_factor") or "X_FACTOR" in signals or "DARK_HORSE" in signals:
++    from .x_factor import passive_only_alert
++    if "DARK_HORSE" in signals or (
++        (row.get("x_factor") or "X_FACTOR" in signals)
++        and not passive_only_alert(row.get("x_factor"))
++    ):
+         score = max(score, 10.0)
+         chips.append("ATTENTION")
+     return score, chips
+--- a/backend/services/candidate_ledger.py
++++ b/backend/services/candidate_ledger.py
+@@ -185,7 +185,10 @@
+         ticker = _ticker(row.get("ticker"))
+         if ticker:
+             _merge_source(ensure(ticker), "discovery", row, ["DISCOVERY", "X_FACTOR"])
++    from .x_factor import passive_only_alert
+     for row in v32.get("x_factor") or []:
++        if passive_only_alert(row):
++            continue
+         ticker = _ticker(row.get("ticker"))
+         if ticker:
+             _merge_source(ensure(ticker), "x_factor", row, ["X_FACTOR"])
+--- /dev/null
++++ b/backend/tests/test_x_factor_observation_evidence.py
+@@ -0,0 +1,162 @@
++from datetime import datetime,timedelta,timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock,Mock
++import pytest
++from services import x_factor as xf, conviction, lottery
++
++NOW=datetime(2026,12,29,9,tzinfo=timezone.utc)
++def history(**extra):
++    return dict(ticker="ABC",ts=(NOW-timedelta(days=1)).isoformat(),stocktwits_mentions=2,stocktwits_bullish_pct=.2,reddit_mentions=2,**extra)
++
++@pytest.fixture
++def env(monkeypatch):
++    rows=[]
++    cursor=SimpleNamespace(to_list=AsyncMock(side_effect=lambda n:list(rows)))
++    hist=SimpleNamespace(find=Mock(return_value=cursor),insert_one=AsyncMock(),count_documents=AsyncMock(return_value=0))
++    alerts=SimpleNamespace(update_one=AsyncMock())
++    db=SimpleNamespace(x_factor_history=hist,x_factor_alerts=alerts)
++    monkeypatch.setattr(xf,"get_db",lambda:db)
++    monkeypatch.setattr(xf,"_now",lambda:NOW)
++    monkeypatch.setattr(xf,"stamped",lambda x:x)
++    monkeypatch.setattr(xf,"log_activity",AsyncMock())
++    for name,value in (("fetch_stocktwits",{"mentions_24h":6,"bullish_pct":.8}),("fetch_news_velocity",0),("fetch_reddit_mentions",0),("fetch_google_trends",None)):
++        monkeypatch.setattr(xf,name,AsyncMock(return_value=value))
++    return rows,hist,alerts
++
++async def evaluate(**kw):
++    return await xf.evaluate_x_factor("ABC",fast=True,trending_set=set(),barchart_set=set(),**kw)
++
++@pytest.mark.asyncio
++async def test_synthetic_history_never_creates_spike_or_flip(env):
++    rows,hist,alerts=env
++    rows.append(history(_synthetic_seed=True))
++    assert await evaluate() is None
++    hist.insert_one.assert_awaited_once()
++    alerts.update_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_no_passive_alert_on_cold_start(env):
++    rows,hist,alerts=env
++    assert await evaluate() is None
++    hist.insert_one.assert_awaited_once()
++    alerts.update_one.assert_not_awaited()
++    assert hist.insert_one.call_args.args[0]["stocktwits_mentions"]==6
++    assert hist.insert_one.call_args.args[0]["reddit_mentions"] is None
++    xf.fetch_reddit_mentions.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_seed_compatibility_no_io(env):
++    rows,hist,alerts=env
++    assert await xf.seed_baseline(["ABC","DEF"])==0
++    hist.count_documents.assert_not_awaited()
++    hist.insert_one.assert_not_awaited()
++    xf.fetch_stocktwits.assert_not_awaited()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad",[
++    {"_synthetic_seed":True},{"ticker":"DEF"},{"ts":"bad"},{"ts":"2026-12-28T09:00:00"},
++    {"ts":(NOW-timedelta(minutes=1)).isoformat()},{"ts":(NOW-timedelta(days=8)).isoformat()},
++    {"stocktwits_mentions":True,"stocktwits_bullish_pct":False,"reddit_mentions":False},
++    {"stocktwits_mentions":float("nan"),"stocktwits_bullish_pct":-1,"reddit_mentions":-2},
++    {"stocktwits_mentions":"2","stocktwits_bullish_pct":"0.2","reddit_mentions":"2"},
++])
++async def test_bad_history_does_not_contaminate_real_baseline(env,bad):
++    rows,_,_=env
++    real=history(); real.update(stocktwits_mentions=4,stocktwits_bullish_pct=.6,reddit_mentions=4)
++    bogus=history();bogus.update(bad)
++    rows.extend([real,bogus])
++    b=await xf.baseline_for_ticker("ABC")
++    assert (b["avg_st_mentions"],b["avg_bull_pct"],b["avg_reddit"])==(4,.6,4)
++
++@pytest.mark.asyncio
++async def test_real_history_produces_existing_triggers(env):
++    rows,hist,alerts=env
++    rows.append(history())
++    a=await evaluate()
++    assert [t["type"] for t in a["triggers"]]==["MENTION_SPIKE","SENTIMENT_FLIP"]
++    assert a["triggers"][0]["spike_x"]==3
++    alerts.update_one.assert_awaited_once()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("lane",["news","trending","options"])
++async def test_nonbaseline_genuine_triggers_preserved(env,lane):
++    if lane=="news": xf.fetch_news_velocity.return_value=6
++    a=await xf.evaluate_x_factor("ABC",fast=True,trending_set={"ABC"} if lane=="trending" else set(),barchart_set={"ABC"} if lane=="options" else set())
++    assert len(a["triggers"])==1 and a["primary_trigger"]["type"]=={"news":"VELOCITY_SPIKE","trending":"ON_LIST","options":"UNUSUAL_OPTIONS"}[lane]
++
++@pytest.mark.asyncio
++async def test_legacy_fast_zero_not_reddit_baseline(env):
++    rows,_,_=env
++    r=history();r["reddit_mentions"]=0
++    rows.extend([r,history()])
++    assert (await xf.baseline_for_ticker("ABC"))["avg_reddit"]==2
++
++@pytest.mark.asyncio
++async def test_current_invalid_metrics_do_not_fire(env):
++    rows,hist,alerts=env
++    rows.append(history())
++    xf.fetch_stocktwits.return_value={"mentions_24h":float("inf"),"bullish_pct":2}
++    assert await evaluate() is None
++    saved=hist.insert_one.call_args.args[0]
++    assert saved["stocktwits_mentions"] is None and saved["stocktwits_bullish_pct"] is None
++
++@pytest.mark.parametrize("passive",[{"triggers":[{"type":"BASELINE_SEEDING","platform":"STOCKTWITS"}]},{"primary_trigger":{"type":"BASELINE_SEEDING"}}])
++def test_old_passive_alert_cannot_inflate_conviction_or_catalyst(passive):
++    row={"flow":{"score":75},"x_factor":passive,"signals":["X_FACTOR"]}
++    assert ("X_FACTOR",3) not in conviction.conviction_score(row,{"active":True},passive,None,False)["components"]
++    assert not conviction.detect_narrative_lock(row,{"active":True},passive)
++    assert lottery._catalyst_score(row)==(0,[])
++    
++def test_active_alert_with_passive_metadata_retains_credit():
++    active={"triggers":[{"type":"BASELINE_SEEDING"},{"type":"ON_LIST","platform":"YAHOO_TRENDING"}]}
++    row={"flow":{"score":75},"x_factor":active}
++    assert ("X_FACTOR",3) in conviction.conviction_score(row,{"active":True},active,None,False)["components"]
++    assert conviction.detect_narrative_lock(row,{"active":True},active)
++    assert lottery._catalyst_score(row)==(10,["ATTENTION"])
++
++@pytest.mark.asyncio
++async def test_pipeline_no_serial_seed_and_preserves_core_candidates(monkeypatch):
++    from services import scanner
++    seed=AsyncMock(return_value=0)
++    monkeypatch.setattr(xf,"seed_baseline",seed)
++    for obj,method,value in [
++        (scanner.pricer,"batch_history",{}),(xf,"batch_evaluate",[]),(xf,"discovery_candidates",[]),
++        (scanner.macro_pulse,"upcoming_events",[]),(scanner.earnings_engine,"current_week_with_probability",{"by_day":{}}),
++        (scanner.dark_horse,"batch_evaluate",[]),(scanner.lottery,"evaluate_for_scan",[]),
++        (scanner.lottery,"log_picks",None),(conviction,"compute_for_scan",{"top3":[],"narrative_locks":[]}),
++    ]:
++        monkeypatch.setattr(obj,method,AsyncMock(return_value=value))
++    rows=[{"ticker":f"T{i}","signal_score":70} for i in range(84)]
++    result=await scanner._run_v32_pipeline(rows)
++    seed.assert_not_awaited()
++    xf.batch_evaluate.assert_awaited_once_with([r["ticker"] for r in rows])
++    assert len(rows)==84 and all(r["signal_score"]==70 for r in rows)
++    assert result["x_factor"]==[]
++
++@pytest.mark.asyncio
++async def test_candidate_ledger_retains_core_and_real_alert_only(monkeypatch):
++    from services import candidate_ledger as ledger
++    monkeypatch.setattr(ledger,"get_db",lambda:SimpleNamespace())
++    monkeypatch.setattr(ledger,"stamped",lambda x:x)
++    passive={"ticker":"ABC","triggers":[{"type":"BASELINE_SEEDING"}]}
++    active={"ticker":"DEF","triggers":[{"type":"ON_LIST"}]}
++    doc=await ledger.build_from_scan({"results":[{"ticker":"ABC"}],"v32":{"x_factor":[passive,active]}},include_external=False)
++    records={r["ticker"]:r for r in doc["candidates"]}
++    assert set(records)=={"ABC","DEF"}
++    assert records["ABC"]["sources"]==["core_scan"]
++    assert records["DEF"]["sources"]==["x_factor"]
++
++@pytest.mark.asyncio
++async def test_recent_alerts_keeps_observation_out_of_display(monkeypatch):
++    passive={"ticker":"ABC","triggers":[{"type":"BASELINE_SEEDING"}]}
++    active={"ticker":"DEF","triggers":[{"type":"ON_LIST"}]}
++    cur=SimpleNamespace(sort=Mock(return_value=SimpleNamespace(to_list=AsyncMock(return_value=[passive,active]))))
++    monkeypatch.setattr(xf,"get_db",lambda:SimpleNamespace(x_factor_alerts=SimpleNamespace(find=Mock(return_value=cur))))
++    assert await xf.recent_alerts()==[active]
++
++@pytest.mark.asyncio
++async def test_reddit_absolute_surge_not_claimed_infinite_multiplier(env):
++    xf.fetch_reddit_mentions.return_value=8
++    a=await xf.evaluate_x_factor("ABC",fast=False,trending_set=set(),barchart_set=set())
++    assert a["primary_trigger"]["type"]=="MENTION_SURGE"
++    assert a["primary_trigger"]["spike_x"] is None and a["primary_trigger"]["baseline"] is None
