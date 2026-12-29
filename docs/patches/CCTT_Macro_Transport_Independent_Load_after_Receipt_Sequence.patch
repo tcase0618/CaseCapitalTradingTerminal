@@ -1,0 +1,211 @@
+--- a/backend/services/macro_intel.py
++++ b/backend/services/macro_intel.py
+@@ -9,6 +9,7 @@
+ 
+ import asyncio
+ import os
++from contextvars import ContextVar
+ from datetime import datetime, timezone
+ from typing import Any
+ 
+@@ -119,7 +120,29 @@
+         return None
+ 
+ 
++# One transport per dashboard build; context isolation prevents unrelated
++# concurrent requests sharing or closing another build's connection pool.
++_overview_client: ContextVar[httpx.AsyncClient | None] = ContextVar("macro_overview_client", default=None)
++
++
++async def _gather_owned(*coroutines):
++    tasks = [asyncio.create_task(coro) for coro in coroutines]
++    try:
++        return await asyncio.gather(*tasks)
++    except BaseException:
++        # Drain children before the caller closes its shared transport.
++        for task in tasks:
++            task.cancel()
++        await asyncio.gather(*tasks, return_exceptions=True)
++        raise
++
++
+ async def _get_json(url: str, params: dict[str, Any], timeout: float = 14.0) -> Any:
++    shared = _overview_client.get()
++    if shared is not None:
++        resp = await shared.get(url, params=params, timeout=timeout)
++        resp.raise_for_status()
++        return resp.json()
+     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+         resp = await client.get(url, params=params)
+         resp.raise_for_status()
+@@ -477,7 +500,7 @@
+ 
+ 
+ async def _build_region(region: dict[str, Any]) -> dict[str, Any]:
+-    rows = await asyncio.gather(*[_build_indicator(region, key) for group in CATEGORIES for key in group["indicators"]])
++    rows = await _gather_owned(*[_build_indicator(region, key) for group in CATEGORIES for key in group["indicators"]])
+     by_key = {row["key"]: row for row in rows}
+     for key, row in list(by_key.items()):
+         if row.get("bias") == "missing":
+@@ -505,7 +528,12 @@
+ 
+ 
+ async def overview() -> dict[str, Any]:
+-    regions = await asyncio.gather(*[_build_region(region) for region in REGIONS])
++    async with httpx.AsyncClient(timeout=14.0, follow_redirects=True) as client:
++        token = _overview_client.set(client)
++        try:
++            regions = await _gather_owned(*[_build_region(region) for region in REGIONS])
++        finally:
++            _overview_client.reset(token)
+     return {
+         "ok": True,
+         "generated_at": _now_iso(),
+--- /dev/null
++++ b/backend/tests/test_macro_transport.py
+@@ -0,0 +1,67 @@
++"""Mock transport only: client reuse and isolated request lifetimes."""
++import asyncio
++from types import SimpleNamespace
++import pytest
++from services import macro_intel as macro
++
++@pytest.fixture
++def transport(monkeypatch):
++    clients=[]
++    requests=[]
++    class Client:
++        def __init__(self, **kwargs):
++            self.closed=False
++            clients.append(self)
++        async def __aenter__(self): return self
++        async def __aexit__(self,*args): self.closed=True
++        async def get(self,url,params,**kwargs):
++            assert not self.closed
++            requests.append((self,url,dict(params),kwargs))
++            await asyncio.sleep(0)
++            assert not self.closed
++            if "/fred/" in url:
++                data={"observations":[{"date":"2025-12-01","value":"105"},{"date":"2024-12-01","value":"100"}]}
++            else:
++                data=[{},[{"date":"2025","value":2.5},{"date":"2024","value":2}]]
++            return SimpleNamespace(raise_for_status=lambda:None,json=lambda:data)
++    monkeypatch.setattr(macro.httpx,"AsyncClient",Client)
++    monkeypatch.setenv("FRED_API_KEY","fixture")
++    return clients,requests
++
++async def test_overview_one_client_retains_all_indicators(transport):
++    clients,requests=transport
++    result=await macro.overview()
++    assert len(requests)>60
++    assert len(clients)==1
++    assert clients[0].closed
++    assert len(result["regions"])==8
++    assert all(r["coverage"]["total"]==13 for r in result["regions"])
++    assert {p[1].split("/")[2] for p in requests}=={"api.stlouisfed.org","api.worldbank.org"}
++
++async def test_parallel_overviews_isolated_and_outside_request_closes(transport):
++    clients,requests=transport
++    one,two=await asyncio.gather(macro.overview(),macro.overview())
++    assert one["regions"]==two["regions"]
++    assert len(clients)==2 and all(c.closed for c in clients)
++    await macro._get_json("https://api.worldbank.org/v2/fixture",{},timeout=2)
++    assert len(clients)==3 and all(c.closed for c in clients)
++
++async def test_cancel_drains_children_before_closing_client(transport,monkeypatch):
++    clients,requests=transport
++    entered=asyncio.Event()
++    exited=[]
++    original=macro._get_json
++    async def blocked(*args,**kwargs):
++        await original(*args,**kwargs)
++        entered.set()
++        try:
++            await asyncio.Event().wait()
++        finally:
++            exited.append(all(not c.closed for c in clients))
++    monkeypatch.setattr(macro,"_get_json",blocked)
++    task=asyncio.create_task(macro.overview())
++    await entered.wait()
++    task.cancel()
++    with pytest.raises(asyncio.CancelledError): await task
++    assert len(clients)==1 and clients[0].closed
++    assert exited and all(exited)
+--- a/frontend/src/components/MacroPage.jsx
++++ b/frontend/src/components/MacroPage.jsx
+@@ -25,18 +25,25 @@
+     setLoading(true);
+     setError(false);
+     try {
+-      const [overviewRes, eventsRes] = await Promise.allSettled([
+-        axios.get(`${API}/macro/overview`, { timeout: 45000, signal: controller.signal }),
+-        axios.get(`${API}/v32/macro${explicit === true ? "" : "/saved"}`, { params: { days_ahead: 14 }, timeout: 25000, signal: controller.signal }),
+-      ]);
+-      if (controller.signal.aborted) return;
+-      if (overviewRes.status === "fulfilled") {
+-        setData(overviewRes.value.data);
+-        setActive(prev => prev === "EVENTS" || rowsOf(overviewRes.value.data?.regions).some(r => r.key === prev) ? prev : "WORLD");
+-      }
+-      setCalendarFailed(eventsRes.status==="rejected");
+-      if (eventsRes.status === "fulfilled") setEventsData(eventsRes.value.data);
+-      setError(overviewRes.status === "rejected" || eventsRes.status === "rejected");
++      // Publish each independent result as soon as it completes. A pending
++      // provider overview must not hide an already returned saved calendar.
++      const overview = axios.get(`${API}/macro/overview`, { timeout: 45000, signal: controller.signal })
++        .then(({ data: result }) => {
++          if (controller.signal.aborted) return;
++          setData(result);
++          setActive(prev => prev === "EVENTS" || rowsOf(result?.regions).some(r => r.key === prev) ? prev : "WORLD");
++        }).catch(() => { if (!controller.signal.aborted) setError(true); });
++      const events = axios.get(`${API}/v32/macro${explicit === true ? "" : "/saved"}`, { params: { days_ahead: 14 }, timeout: 25000, signal: controller.signal })
++        .then(({ data: result }) => {
++          if (controller.signal.aborted) return;
++          setCalendarFailed(false);
++          setEventsData(result);
++        }).catch(() => {
++          if (controller.signal.aborted) return;
++          setCalendarFailed(true);
++          setError(true);
++        });
++      await Promise.allSettled([overview, events]);
+     } finally {
+       if (!controller.signal.aborted) setLoading(false);
+     }
+--- a/frontend/src/components/ResearchDisplay.test.jsx
++++ b/frontend/src/components/ResearchDisplay.test.jsx
+@@ -127,3 +127,35 @@
+   await act(async()=>{Array.from(container.querySelectorAll("button")).find(b=>b.textContent==="REFRESH EVENTS").click();await flush();});
+   expect(axios.get.mock.calls.filter(([u])=>u.endsWith("/v32/macro"))).toHaveLength(1);
+ });
++
++test("fast retained calendar becomes usable while macro provider is pending",async()=>{
++  let finish;
++  axios.get.mockImplementation(url=>url.endsWith("/macro/overview")?new Promise(resolve=>{finish=resolve;}):Promise.resolve({data:{source:source("fresh"),events:[event],next_event:null}}));
++  await act(async()=>{root.render(<MacroPage/>);await flush();});
++  expect(container.textContent).toContain("EVENTS1");
++  await act(async()=>{Array.from(container.querySelectorAll("button")).find(b=>b.textContent.trim()==="EVENTS").click();await flush();});
++  expect(container.textContent).toContain("Fixture CPI");
++  expect(container.textContent).toContain("SYNCING");
++  await act(async()=>{finish({data:{ok:true,regions:[]}});await flush();});
++  expect(container.textContent).toContain("SYNC MACRO DATA");
++});
++test("fast macro model renders while calendar waits; failure does not erase it",async()=>{
++  let fail;
++  axios.get.mockImplementation(url=>url.endsWith("/macro/overview")?Promise.resolve({data:{ok:true,regions:[{key:"WORLD",label:"World",categories:[],signal:{label:"FIXTURE REGIME"}}]}}):new Promise((_,reject)=>{fail=reject;}));
++  await act(async()=>{root.render(<MacroPage/>);await flush();});
++  expect(container.textContent).toContain("FIXTURE REGIME");
++  await act(async()=>{fail(new Error("offline"));await flush();});
++  expect(container.textContent).toContain("FIXTURE REGIME");
++  expect(container.textContent).toContain("Macro refresh incomplete");
++});
++test("superseded macro requests cannot overwrite newer independent results",async()=>{
++  let oldModel,oldCalendar;
++  axios.get.mockImplementationOnce(()=>new Promise(resolve=>{oldModel=resolve;})).mockImplementationOnce(()=>new Promise(resolve=>{oldCalendar=resolve;}))
++    .mockImplementation(url=>Promise.resolve({data:url.endsWith("/macro/overview")?{ok:true,regions:[{key:"WORLD",label:"World",categories:[],signal:{label:"NEW REGIME"}}]}:{source:source("fresh"),events:[event],next_event:null}}));
++  await act(async()=>{root.render(<MacroPage/>);await flush();});
++  await act(async()=>{window.dispatchEvent(new Event("case-capital:display-refresh"));await flush();});
++  expect(container.textContent).toContain("NEW REGIME");
++  await act(async()=>{oldModel({data:{ok:true,regions:[]}});oldCalendar({data:{events:[]}});await flush();});
++  expect(container.textContent).toContain("NEW REGIME");
++  expect(container.textContent).toContain("EVENTS1");
++});
