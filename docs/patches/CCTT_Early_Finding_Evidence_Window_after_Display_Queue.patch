@@ -1,0 +1,302 @@
+diff --git a/backend/services/early_finding.py b/backend/services/early_finding.py
+index 59f6f80..09c6918 100644
+--- a/backend/services/early_finding.py
++++ b/backend/services/early_finding.py
+@@ -163,7 +163,13 @@ def project(scans, now):
+ 
+ 
+ async def read(db):
+-    scans = await db.scan_results.find(
+-        {}, {"_id": 0, "finished_at": 1, "results": 1, "core_stage_timing_receipt": 1}
+-    ).sort("finished_at", -1).limit(WINDOW).to_list(WINDOW)
++    from .postgres_store import PostgresCollection
++
++    collection = db.scan_results
++    if isinstance(collection, PostgresCollection):
++        scans = await collection.early_finding_window(WINDOW)
++    else:
++        scans = await collection.find(
++            {}, {"_id": 0, "finished_at": 1, "results": 1, "core_stage_timing_receipt": 1}
++        ).sort("finished_at", -1).limit(WINDOW).to_list(WINDOW)
+     return project(scans, datetime.now(timezone.utc))
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+index e931466..97ac00d 100644
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -585,6 +585,68 @@ class PostgresCollection:
+             raise ValueError("Invalid projected scan status receipt")
+         return payload
+ 
++    async def early_finding_window(self, limit: int) -> list[dict[str, Any]]:
++        """Transfer saved scan evidence, not analysis bodies, to Early Finding.
++
++        The window is selected before projection with the existing timestamp
++        ordering. Retain malformed results and every array element in order;
++        the display projector, not SQL, adjudicates validity and duplicates.
++        Other scanner/PM consumers still read the original documents.
++        """
++        if self.name != "scan_results" or type(limit) is not int or not 0 <= limit <= 24:
++            raise ValueError("Invalid Early Finding scan window")
++        # This route is intentionally passive, including on initialization races.
++        if not schema_ready() or _pool is None:
++            raise RuntimeError("Scan storage unavailable")
++        _read_stats["reads"] += 1
++        async with _pool.acquire() as conn:
++            rows = await conn.fetch(
++                """
++                select case when jsonb_typeof(s.payload) = 'object' then
++                    jsonb_build_object(
++                        'finished_at', s.payload -> 'finished_at',
++                        'core_stage_timing_receipt', s.payload -> 'core_stage_timing_receipt',
++                        'results', case when jsonb_typeof(s.payload -> 'results') = 'array' then
++                            coalesce((
++                                select jsonb_agg(
++                                    case when jsonb_typeof(item.value) = 'object' then
++                                        jsonb_build_object(
++                                            'ticker', item.value -> 'ticker',
++                                            'symbol', item.value -> 'symbol',
++                                            'signals', item.value -> 'signals',
++                                            'signal_score', item.value -> 'signal_score',
++                                            'price', item.value -> 'price',
++                                            'price_timestamp', item.value -> 'price_timestamp',
++                                            'price_source', item.value -> 'price_source',
++                                            'price_warning', item.value -> 'price_warning',
++                                            'price_fresh', item.value -> 'price_fresh',
++                                            'short_summary', case
++                                                when jsonb_typeof(item.value -> 'short_summary') = 'object'
++                                                then jsonb_build_object(
++                                                    'average_volume', item.value #> '{short_summary,average_volume}',
++                                                    'source', item.value #> '{short_summary,source}',
++                                                    'short_float_pct', item.value #> '{short_summary,short_float_pct}'
++                                                )
++                                                else item.value -> 'short_summary' end
++                                        )
++                                    else item.value end order by item.ordinality)
++                                from jsonb_array_elements(s.payload -> 'results')
++                                    with ordinality as item(value, ordinality)
++                            ), '[]'::jsonb)
++                            else s.payload -> 'results' end
++                    ) else s.payload end as payload
++                from (
++                    select payload from cc_collection_snapshots
++                    where collection=$1 and (true)
++                    order by payload #>> string_to_array($2, '.') DESC nulls last
++                    offset $3 limit $4
++                ) as s
++                order by s.payload #>> string_to_array($2, '.') DESC nulls last
++                """,
++                self.name, "finished_at", 0, limit,
++            )
++        return [payload for row in rows if isinstance(payload := _decode_payload(row), dict)]
++
+     async def insert_one(self, doc: dict[str, Any]) -> PostgresResult:
+         global _last_error
+         clean = normalize_json(doc)
+diff --git a/backend/tests/test_early_finding_window_projection.py b/backend/tests/test_early_finding_window_projection.py
+new file mode 100644
+index 0000000..214419b
+--- /dev/null
++++ b/backend/tests/test_early_finding_window_projection.py
+@@ -0,0 +1,202 @@
++"""Early Finding reads only display evidence; no provider or order calls."""
++import json
++import os
++from contextlib import asynccontextmanager
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++
++from services import early_finding as ef
++from services import postgres_store as pg
++
++NOW = datetime(2026, 12, 29, 16, tzinfo=timezone.utc)
++TOP = ("finished_at", "results", "core_stage_timing_receipt")
++ROW = ("ticker", "symbol", "signals", "signal_score", "price", "price_timestamp",
++       "price_source", "price_warning", "price_fresh", "short_summary")
++SHORT = ("average_volume", "source", "short_float_pct")
++PROJECTION = {**dict.fromkeys(TOP, 1), "_id": 0}
++
++
++def trim(doc):
++    if not isinstance(doc, dict):
++        return doc
++    out = {k: doc.get(k) for k in TOP}
++    if isinstance(out["results"], list):
++        out["results"] = []
++        for row in doc["results"]:
++            if isinstance(row, dict):
++                projected = {k: row.get(k) for k in ROW}
++                if isinstance(row.get("short_summary"), dict):
++                    projected["short_summary"] = {k: row["short_summary"].get(k) for k in SHORT}
++                out["results"].append(projected)
++            else:
++                out["results"].append(row)
++    return out
++
++
++def scan(i, results):
++    return {"finished_at": (NOW - timedelta(minutes=i)).isoformat(),
++            "results": results, "analysis": "x"*4096}
++
++
++def hit(i=1, **extra):
++    return {"ticker": f"S{i}", "signals": ["one", "two"], "price": 2.1,
++            "price_fresh": False, "price_source": "fixture", "signal_score": 5,
++            "price_timestamp": (NOW - timedelta(minutes=100)).isoformat(),
++            "short_summary": {"average_volume": 321, "source": "fixture", "short_float_pct": 12.1,
++                              "unused": "g"*1000}, "analysis": "x"*4000, **extra}
++
++
++def fixture():
++    # Enough old snapshots to verify the window; unrelated content is dense.
++    scans = [scan(i+1, [hit(j) for j in range(28)]) for i in range(28)]
++    scans[0]["results"] += [None, [], {"ticker": "!"}, {"symbol": "ALT", "signals": None},
++                            hit(2, unused=True), {**hit(3), "price": 99},
++                            {"ticker": "V", "short_summary": [], "signals": []}]
++    at = scans[0]["finished_at"]
++    scans[0]["core_stage_timing_receipt"] = {
++        "scope": "PRE_SNAPSHOT_INSERT", "candidate_ready_at": at,
++        "as_of": at, "elapsed_sec": 6, "stage_times_sec": {"discovery_and_analysis": 5},
++        "aggregate_includes_substages": ["discovery_and_analysis"],
++    }
++    scans[1]["core_stage_timing_receipt"] = {"scope": "invalid"}
++    scans[2]["results"] = "not a result list"
++    scans[3]["results"] = {}
++    scans[4]["results"] = None
++    scans[5]["results"] = []
++    scans += [None, [], "old", {"finished_at": "invalid", "results": []}]
++    return scans
++
++
++class Pool:
++    def __init__(self, docs):
++        self.docs = docs
++        self.calls = []
++        self.bytes = 0
++        self.fail = False
++
++    @asynccontextmanager
++    async def acquire(self):
++        yield self
++
++    async def fetch(self, sql, *args):
++        self.calls.append((sql, args))
++        if self.fail:
++            raise TimeoutError("fixture timeout")
++        assert args == ("scan_results", "finished_at", 0, ef.WINDOW)
++        assert "desc nulls last" in sql.lower()
++        assert "offset $3 limit $4" in sql.lower()
++        def key(doc):
++            v = doc.get("finished_at") if isinstance(doc, dict) else None
++            return (v is not None, str(v or ""))
++        selected = sorted(self.docs, key=key, reverse=True)[:ef.WINDOW]
++        if "jsonb_array_elements" in sql.lower():
++            assert "with ordinality" in sql.lower()
++            assert "order by item.ordinality" in sql.lower()
++            for k in TOP + ROW + SHORT:
++                assert f"'{k}'" in sql
++            selected = [trim(doc) for doc in selected]
++        encoded = [json.dumps(doc) for doc in selected]
++        self.bytes += sum(len(x.encode()) for x in encoded)
++        return [{"payload": x} for x in encoded]
++
++
++def setup(monkeypatch, docs):
++    pool = Pool(docs)
++    monkeypatch.setattr(pg, "_pool", pool)
++    monkeypatch.setattr(pg, "_schema_ready", True)
++    monkeypatch.setattr(pg, "init_schema", AsyncMock(return_value=True))
++    return pool, pg.PostgresCollection("scan_results")
++
++
++async def test_endpoint_projects_only_required_evidence(monkeypatch):
++    import server
++    pool, coll = setup(monkeypatch, fixture())
++    legacy = await coll.find({}, PROJECTION).sort("finished_at", -1).limit(ef.WINDOW).to_list(ef.WINDOW)
++    full_bytes = pool.bytes
++    pool.bytes = 0
++    monkeypatch.setattr(server, "get_db", lambda: SimpleNamespace(scan_results=coll))
++    # Freeze time for exact same result, including malformed rows and conflicts.
++    class Clock(datetime):
++        @classmethod
++        def now(cls, tz=None):
++            return NOW
++    monkeypatch.setattr(ef, "datetime", Clock)
++    result = await server.scan_early_finding()
++    assert result == ef.project(legacy, NOW)
++    assert len(pool.calls) == 2
++    assert "jsonb_array_elements" in pool.calls[-1][0].lower()
++    assert pool.bytes < full_bytes * .10
++    assert result["invalid"] > 0 and result["duplicates"] > 0
++    assert result["latest_core_timing"]["elapsed_sec"] == 6
++    print(f"synthetic JSON transfer: {full_bytes} -> {pool.bytes} bytes")
++
++
++@pytest.mark.parametrize("docs", [[], [None, [], "legacy"], [scan(1,None)],
++                                 [scan(1,[])], [scan(1, [None,[],"legacy",{}, {"symbol":"A"}])],
++                                 [scan(1,[{"ticker":"A","signals":[None,"a"],"price":True,"short_summary":False}])],
++                                 [scan(1,[hit(1),{**hit(1),"price_warning":"stale"}])]])
++async def test_projection_preserves_malformed_and_empty_semantics(monkeypatch, docs):
++    pool, coll = setup(monkeypatch, docs)
++    before = await coll.find({}, PROJECTION).sort("finished_at", -1).limit(ef.WINDOW).to_list(ef.WINDOW)
++    after = await coll.early_finding_window(ef.WINDOW)
++    assert ef.project(before, NOW) == ef.project(after, NOW)
++
++
++async def test_failure_does_not_retry_full_documents(monkeypatch):
++    pool, coll = setup(monkeypatch, [])
++    pool.fail = True
++    with pytest.raises(TimeoutError):
++        await ef.read(SimpleNamespace(scan_results=coll))
++    assert len(pool.calls) == 1
++    assert "jsonb_array_elements" in pool.calls[0][0].lower()
++
++
++async def test_other_consumers_keep_full_snapshot(monkeypatch):
++    pool, coll = setup(monkeypatch, [scan(1,[hit()])])
++    rows = await coll.find({}, {"_id":0}).sort("finished_at", -1).limit(ef.WINDOW).to_list(ef.WINDOW)
++    assert rows[0]["analysis"] and rows[0]["results"][0]["analysis"]
++    assert "jsonb_array_elements" not in pool.calls[0][0].lower()
++
++
++async def test_real_postgres_exact_early_finding_projection(monkeypatch):
++    # Never use application database configuration. Explicitly isolated TEMP only.
++    dsn = os.environ.get("POSTGRES_TEST_DSN")
++    if not dsn:
++        pytest.skip("explicit isolated POSTGRES_TEST_DSN required")
++    asyncpg = pytest.importorskip("asyncpg")
++    conn = await asyncpg.connect(dsn)
++    class LocalPool:
++        @asynccontextmanager
++        async def acquire(self):
++            yield conn
++    try:
++        await conn.execute("create temp table cc_collection_snapshots(collection text, doc_key text, payload jsonb, primary key(collection,doc_key))")
++        await conn.executemany("insert into pg_temp.cc_collection_snapshots values('scan_results',$1,$2::jsonb)",
++                               [(str(i),json.dumps(doc)) for i,doc in enumerate(fixture())])
++        monkeypatch.setattr(pg,"_pool",LocalPool())
++        monkeypatch.setattr(pg,"_schema_ready",True)
++        coll = pg.PostgresCollection("scan_results")
++        before = await coll.find({}, PROJECTION).sort("finished_at",-1).limit(ef.WINDOW).to_list(ef.WINDOW)
++        after = await coll.early_finding_window(ef.WINDOW)
++        assert ef.project(before,NOW) == ef.project(after,NOW)
++        assert len(json.dumps(after)) < len(json.dumps(before))*.10
++    finally:
++        await conn.close()
++
++async def test_no_schema_initialization_on_race(monkeypatch):
++    pool, coll = setup(monkeypatch, [])
++    monkeypatch.setattr(pg, "_schema_ready", False)
++    with pytest.raises(RuntimeError, match="Scan storage unavailable"):
++        await coll.early_finding_window(ef.WINDOW)
++    pg.init_schema.assert_not_awaited()
++    assert not pool.calls
++
++@pytest.mark.parametrize("collection,limit", [("alerts",24), ("scan_results",25), ("scan_results",-1), ("scan_results",True)])
++async def test_reader_scope_is_bounded(monkeypatch, collection, limit):
++    pool, _ = setup(monkeypatch, [])
++    with pytest.raises(ValueError):
++        await pg.PostgresCollection(collection).early_finding_window(limit)
++    assert not pool.calls
