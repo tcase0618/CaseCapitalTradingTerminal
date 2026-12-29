@@ -1,0 +1,287 @@
+diff --git a/backend/services/public_quote_refresh.py b/backend/services/public_quote_refresh.py
+--- a/backend/services/public_quote_refresh.py
++++ b/backend/services/public_quote_refresh.py
+@@ -2,6 +2,8 @@
+ import asyncio
+ import math
+ import os
++import time
++from contextlib import aclosing
+ from datetime import datetime, timezone
+ 
+ 
+@@ -30,7 +32,13 @@
+             "response_received_at": received_at, "receipt_time_used_for_execution": False}
+ 
+ 
+-async def fetch(client, symbols, *, attempts=None, recover_spread=False):
++async def progress(client, symbols, *, attempts=None, recover_spread=False, yield_initial=False):
++    """Yield a first receipt only if some quotes are ready and others pending.
++
++    No background task or request is outstanding across a yield. The caller
++    must finish recovery before processing the first unresolved priority row.
++    The ordinary fetch path consumes the full sequence before returning.
++    """
+     from . import public_execution as execution
+     from .public_quote_identity import quote_index
+ 
+@@ -65,11 +73,32 @@
+                 )
+             if diagnostics[ticker]["fresh"]: pending.discard(ticker)
+ 
++    def snapshot(*, deferred=False):
++        result = {"quotes": [raw[t] for t in tickers if raw.get(t)],
++                  "rows": [dict(diagnostics[t]) for t in tickers], "attempts": used,
++                  "max_attempts": limit+int(recover_spread), "fresh": len(tickers)-len(pending),
++                  "stale": len(pending), "errors": list(errors),
++                  "checked_at": datetime.now(timezone.utc).isoformat()}
++        if deferred:
++            result["pending_recovery_symbols"] = sorted(pending)
++        return result
++
++    first_pause_at = None
+     for attempt in range(1, limit+1):
+         if not pending: break
+         used = attempt
+         await sample(sorted(pending), attempt, timeout)
+-        if pending and attempt < limit and delay: await asyncio.sleep(delay)
++        if attempt == 1 and yield_initial and pending and len(pending) < len(tickers):
++            # Existing quote timestamps are unchanged. Time spent processing
++            # only the ready priority prefix counts toward the minimum retry wait.
++            first_pause_at = time.monotonic()
++            yield snapshot(deferred=True)
++        if pending and attempt < limit and delay:
++            remaining = delay
++            if attempt == 1 and first_pause_at is not None:
++                remaining = max(0.0, delay-(time.monotonic()-first_pause_at))
++            if remaining:
++                await asyncio.sleep(remaining)
+ 
+     wide = {
+         ticker: diagnostics[ticker]["spread_bps"]
+@@ -80,7 +109,11 @@
+     if wide:
+         # Don't immediately read the same book again or prolong the cycle
+         # on another illiquid or unavailable quote.
+-        await asyncio.sleep(1.5)
++        remaining = 1.5
++        if used == 1 and first_pause_at is not None:
++            remaining = max(0.0, remaining-(time.monotonic()-first_pause_at))
++        if remaining:
++            await asyncio.sleep(remaining)
+         used += 1
+         await sample(list(wide), used, min(timeout, 3.0))
+         for ticker, previous in wide.items():
+@@ -89,6 +122,10 @@
+                 spread_before_recheck_bps=previous,
+                 spread_recovered=diagnostics[ticker]["fresh"],
+             )
+-    return {"quotes": [raw[t] for t in tickers if raw.get(t)], "rows": [diagnostics[t] for t in tickers],
+-            "attempts": used, "max_attempts": limit+int(recover_spread), "fresh": len(tickers)-len(pending),
+-            "stale": len(pending), "errors": errors, "checked_at": datetime.now(timezone.utc).isoformat()}
++    yield snapshot()
++
++
++async def fetch(client, symbols, *, attempts=None, recover_spread=False):
++    """Existing complete-refresh API; does not expose a partial receipt."""
++    async with aclosing(progress(client, symbols, attempts=attempts, recover_spread=recover_spread)) as receipts:
++        return await anext(receipts)
+diff --git a/backend/services/public_execution.py b/backend/services/public_execution.py
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -9,6 +9,7 @@
+ import uuid
+ import copy
+ from collections import Counter
++from contextlib import AsyncExitStack, aclosing
+ from datetime import datetime, timedelta, timezone
+ from decimal import Decimal
+ from typing import Any
+@@ -3583,7 +3584,7 @@
+     rejected: list[dict[str, Any]] = []
+     if not approved:
+         return {"skipped": False, "reason": "no_pm_equity_approvals", "executed": [], "rejected": []}
+-    async with public_api.PublicAPIClient(use_sdk=False) as client:
++    async with public_api.PublicAPIClient(use_sdk=False) as client, AsyncExitStack() as quote_stack:
+         health = await reconciliation_health()
+         if not health.get("entry_ok", health.get("ok")):
+             # Bootstrap the health record once after deployment. This performs
+@@ -3650,18 +3651,19 @@
+                     quote_symbols.append(ticker)
+             prequote_rejections.append(denied)
+         from . import public_quote_refresh
++        recovery = None
+         if quote_symbols:
+-            quote_refresh = await public_quote_refresh.fetch(client, quote_symbols, recover_spread=True)
++            recovery = await quote_stack.enter_async_context(aclosing(public_quote_refresh.progress(
++                client, quote_symbols, recover_spread=True, yield_initial=True)))
++            quote_refresh = await anext(recovery)
+         else:
+             quote_refresh = {"skipped": True,
+                              "reason": "all_rows_static_rejected" if all(prequote_rejections) else "no_valid_quote_symbols",
+                              "quotes": [], "rows": [], "attempts": 0,
+                              "fresh": None, "stale": None, "errors": [], "checked_at": None}
+-        quote_refresh.update(
+-            approved_row_count=len(approved),
+-            queried_symbol_count=len(set(quote_symbols)),
+-            excluded_rows=[{"row_index": i, **denied} for i, denied in enumerate(prequote_rejections) if denied is not None],
+-        )
++        pending_recovery = set(quote_refresh.get("pending_recovery_symbols", []))
++        deferred_recovery = bool(pending_recovery)
++        released_prefix_rows = 0
+         quote_rows = quote_refresh["quotes"]
+         quote_diagnostics = {item["ticker"]: item for item in quote_refresh["rows"]}
+         from .public_quote_identity import quote_index
+@@ -3671,6 +3673,16 @@
+                 rejected.append(denied)
+                 continue
+             ticker = _symbol(row)
++            # The original order is binding. Complete all outstanding retries
++            # before the first unresolved row, never let a lower-ranked ready
++            # row consume its cash or intent slot first.
++            if ticker in pending_recovery:
++                quote_refresh = await anext(recovery)
++                pending_recovery.clear()
++                quote_diagnostics = {item["ticker"]: item for item in quote_refresh["rows"]}
++                quote_by_symbol, initial_invalid = quote_index({"quotes": quote_refresh["quotes"]}, quote_symbols)
++            elif pending_recovery:
++                released_prefix_rows += 1
+             amount = _allocation(row)
+             # Still recheck authority at its original point for every
+             # initially eligible row. A mid-cycle disable cannot be bypassed.
+@@ -3928,6 +3940,17 @@
+             executed.append({"ticker": ticker, "allocation_usd": amount, "limit_price": price, "order_id": order_id, "quote_source": quote_source, "rebound_pilot": pilot_packet, "entry_session": str(order_shape["session"]), "entry_order_shape": dict(order_shape)})
+             held.add(ticker)
+             buying_power -= amount
++        # Every queried symbol had an eligible row, but ensure diagnostics
++        # are complete even if a future caller changes row enumeration.
++        if pending_recovery:
++            quote_refresh = await anext(recovery)
++        quote_refresh.update(
++            approved_row_count=len(approved),
++            queried_symbol_count=len(set(quote_symbols)),
++            excluded_rows=[{"row_index": i, **denied} for i, denied in enumerate(prequote_rejections) if denied is not None],
++            deferred_recovery=deferred_recovery,
++            ready_prefix_rows_before_recovery=released_prefix_rows,
++        )
+     await log_activity("Public equity execution completed", "info", {"executed": len(executed), "rejected": len(rejected)})
+     return {"skipped": False, "executed": executed, "rejected": rejected, "quote_refresh": {key:value for key,value in quote_refresh.items() if key != "quotes"}, "rejection_reason_counts": dict(Counter(item.get("reason", "unknown") for item in rejected))}
+ 
+diff --git a/backend/tests/test_public_quote_priority_prefix.py b/backend/tests/test_public_quote_priority_prefix.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_public_quote_priority_prefix.py
+@@ -0,0 +1,113 @@
++"""Mocked Public only: priority-prefix dispatch never overtakes an unresolved row."""
++import asyncio
++import time
++from datetime import datetime, timezone, timedelta
++from unittest.mock import AsyncMock
++import pytest
++from services import public_execution as ex, public_quote_refresh as qr, trading_halts as th
++from test_public_halt_receipt import mock_dispatch
++
++def fixture(monkeypatch, *, wide_first=False, recovered=False, cash=100, stale=False, change_final=False):
++    client, rows, claim, stored = mock_dispatch(monkeypatch)
++    good, wide = rows
++    good.update(ticker="GOOD",symbol="GOOD")
++    wide.update(ticker="WIDE",symbol="WIDE")
++    if wide_first: rows=[wide,good]
++    monkeypatch.setattr(th, "fetch_halts", AsyncMock(return_value={"ok":True,"halts":[]}))
++    monkeypatch.setenv("EXECUTION_FRESHNESS_ATTEMPTS","2")
++    monkeypatch.setenv("EXECUTION_FRESHNESS_RETRY_SECONDS",".10")
++    monkeypatch.setattr(client,"portfolio", lambda:asyncio.sleep(0,result={"positions":[],"buyingPower":{"cashOnlyBuyingPower":str(cash)}}))
++    events=[]; times=[]; counts={"GOOD":0,"WIDE":0}
++    async def quotes(symbols):
++        events.append(("quote",tuple(symbols)))
++        await asyncio.sleep(.02)
++        out=[]
++        for t in symbols:
++            counts[t]+=1
++            bad=t=="WIDE" and (not recovered or counts[t]<2)
++            stamp=(datetime.now(timezone.utc)-timedelta(hours=1 if bad and stale else 0)).isoformat()
++            bid,ask=(6,14) if bad and not stale else (9.99,10.01)
++            if change_final and t=="GOOD" and counts[t]>1:bid,ask=10.49,10.51
++            out.append({"symbol":t,"bid":bid,"ask":ask,"quoteTime":stamp})
++        return {"quotes":out}
++    original=client.submit_equity_order
++    async def submit(**kw):
++        events.append(("submit",kw["symbol"]));times.append(time.monotonic())
++        await asyncio.sleep(.07)
++        return await original(**kw)
++    monkeypatch.setattr(client,"quotes",quotes)
++    monkeypatch.setattr(client,"submit_equity_order",submit)
++    return client,rows,claim,stored,events,times
++
++@pytest.mark.asyncio
++async def test_ready_prefix_before_unrelated_wide_retry(monkeypatch):
++    client,rows,claim,stored,events,times=fixture(monkeypatch)
++    result=await ex.execute_pm_equity(rows,cycle_id="prefix")
++    assert events==[("quote",("GOOD","WIDE")),("quote",("GOOD",)),("submit","GOOD"),
++                    ("quote",("WIDE",)),("quote",("WIDE",))]
++    assert [p["symbol"] for p in client.submitted]==["GOOD"]
++    assert result["rejected"][0]["reason"]=="public_execution_quote_spread_too_wide"
++    assert claim.await_count==stored.await_count==1
++    receipt=result["quote_refresh"]
++    assert receipt["attempts"]==3 and receipt["fresh"]==1 and receipt["stale"]==1
++    assert receipt["deferred_recovery"] is True and receipt["ready_prefix_rows_before_recovery"]==1
++    assert next(x for x in receipt["rows"] if x["ticker"]=="WIDE")["spread_recovered"] is False
++
++@pytest.mark.asyncio
++async def test_unresolved_higher_priority_retains_cash_and_never_overtaken(monkeypatch):
++    client,rows,claim,stored,events,_=fixture(monkeypatch,wide_first=True,recovered=True,cash=6)
++    result=await ex.execute_pm_equity(rows,cycle_id="priority")
++    assert events==[("quote",("GOOD","WIDE")),("quote",("WIDE",)),("quote",("WIDE",)),("submit","WIDE")]
++    assert [p["symbol"] for p in client.submitted]==["WIDE"]
++    assert result["rejected"][0]["reason"]=="public_buying_power_insufficient"
++    assert claim.await_count==stored.await_count==1
++    assert result["quote_refresh"]["ready_prefix_rows_before_recovery"]==0
++
++@pytest.mark.asyncio
++async def test_both_recover_same_priority_and_order_count(monkeypatch):
++    client,rows,claim,stored,events,_=fixture(monkeypatch,recovered=True)
++    result=await ex.execute_pm_equity(rows,cycle_id="both")
++    assert events==[("quote",("GOOD","WIDE")),("quote",("GOOD",)),("submit","GOOD"),
++                    ("quote",("WIDE",)),("quote",("WIDE",)),("submit","WIDE")]
++    assert result["quote_refresh"]["fresh"]==2 and claim.await_count==stored.await_count==2
++    assert [p["symbol"] for p in client.submitted]==["GOOD","WIDE"]
++
++@pytest.mark.asyncio
++async def test_final_quote_still_rejects_drift_and_stale_sibling(monkeypatch):
++    client,rows,claim,stored,events,_=fixture(monkeypatch,stale=True,change_final=True)
++    result=await ex.execute_pm_equity(rows,cycle_id="freshness")
++    assert not client.submitted and claim.await_count==stored.await_count==0
++    assert [r["reason"] for r in result["rejected"]]==["public_quote_changed_before_submit","public_execution_quote_stale_or_unverifiable"]
++    assert result["quote_refresh"]["attempts"]==2
++
++@pytest.mark.asyncio
++async def test_abandon_during_ready_prefix_does_not_start_background_retry(monkeypatch):
++    client,rows,claim,stored,events,_=fixture(monkeypatch,stale=True)
++    entered=asyncio.Event()
++    async def pending_submit(**kw):
++        entered.set()
++        await asyncio.Event().wait()
++    monkeypatch.setattr(client,"submit_equity_order",pending_submit)
++    task=asyncio.create_task(ex.execute_pm_equity(rows,cycle_id="abandon"))
++    try:
++        await asyncio.wait_for(entered.wait(),1)
++        assert events==[("quote",("GOOD","WIDE")),("quote",("GOOD",))]
++    finally:
++        task.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await task
++    assert events==[("quote",("GOOD","WIDE")),("quote",("GOOD",))]
++    assert not client.submitted and stored.await_count==0
++
++@pytest.mark.asyncio
++async def test_partial_receipt_does_not_mutate_and_plain_fetch_remains_complete(monkeypatch):
++    client,rows,claim,stored,events,_=fixture(monkeypatch,recovered=True)
++    gen=qr.progress(client,["GOOD","WIDE"],yield_initial=True,recover_spread=True)
++    initial=await anext(gen)
++    assert initial["pending_recovery_symbols"]==["WIDE"] and initial["fresh"]==1
++    finished=await anext(gen)
++    await gen.aclose()
++    assert finished["fresh"]==2 and "pending_recovery_symbols" not in finished
++    assert initial["fresh"]==1 and initial["rows"][1]["fresh"] is False
++    all_ready=await qr.fetch(client,["GOOD","WIDE"],recover_spread=True)
++    assert all_ready["fresh"]==2 and all_ready["attempts"]==1
