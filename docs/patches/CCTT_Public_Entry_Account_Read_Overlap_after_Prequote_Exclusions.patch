@@ -1,0 +1,227 @@
+diff --git a/backend/services/public_api.py b/backend/services/public_api.py
+--- a/backend/services/public_api.py
++++ b/backend/services/public_api.py
+@@ -536,6 +536,9 @@
+                     raise
+             client = self._mutation_client() if mutation else self._client()
+             request = getattr(client, method.lower())
++            # Bind a 401 to the token actually used for this request.
++            # A concurrent read may rotate self.cfg before its response arrives.
++            dispatched_token = self.cfg.access_token
+             kwargs: dict[str, Any] = {"headers": _auth_headers(self.cfg)}
+             if payload is not None:
+                 kwargs["json"] = payload
+@@ -554,7 +557,7 @@
+                 return self._decode(response)
+             if response.status_code == 401 and not refreshed:
+                 refreshed = True
+-                await self._refresh_access_token()
++                await self._refresh_access_token(dispatched_token)
+                 continue
+             if response.status_code == 429:
+                 if attempt < 2:
+@@ -780,12 +783,16 @@
+             raise PublicAPIError("Public order mutations require PUBLIC_API_ACCESS_TOKEN")
+         return self._client()
+ 
+-    async def _refresh_access_token(self) -> None:
++    async def _refresh_access_token(self, rejected_token: str) -> None:
+         """Refresh the bearer token in memory without logging credentials."""
+         global _RUNTIME_ACCESS_TOKEN
+         if not self.cfg.secret:
+             raise PublicAPIError("Public access token rejected and no secret is configured for refresh")
+         async with _TOKEN_REFRESH_LOCK:
++            # A sibling on this same client may already have refreshed the
++            # rejected token. This also covers explicitly configured clients.
++            if self.cfg.access_token != rejected_token:
++                return
+             # Another concurrent monitor task may have refreshed while this
+             # request was waiting. Reuse that token instead of hitting the
+             # token endpoint again and causing a refresh storm.
+diff --git a/backend/services/public_execution.py b/backend/services/public_execution.py
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -3557,6 +3557,22 @@
+     return expected, None
+ 
+ 
++async def _read_entry_account_receipts(client):
++    """Read independent broker receipts, then preserve sequential error priority."""
++    portfolio_task = asyncio.create_task(client.portfolio())
++    account_task = asyncio.create_task(client.accounts())
++    try:
++        # Portfolio errors still take precedence even if accounts finish first.
++        return await portfolio_task, await account_task
++    finally:
++        # Drain both reads before leaving the shared client context on failure
++        # or cancellation; never leave an orphan broker request behind.
++        for task in (portfolio_task, account_task):
++            if not task.done():
++                task.cancel()
++        await asyncio.gather(portfolio_task, account_task, return_exceptions=True)
++
++
+ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | None = None,
+                             watch_entry: dict[str, Any] | None = None) -> dict[str, Any]:
+     """Submit only PM-approved equity rows, with Public preflight first."""
+@@ -3583,8 +3599,7 @@
+         risk_allowed, safety_status = await execution_safety.add_risk_allowed("public_equity")
+         if not risk_allowed:
+             return {"skipped": False, "reason": safety_status.get("reason") or "safety_halt", "executed": [], "rejected": []}
+-        portfolio = await client.portfolio()
+-        account = await client.accounts()
++        portfolio, account = await _read_entry_account_receipts(client)
+         account_id = public_api.config().account_id
+         allowed, permission_reason = _account_allows_buys(account, account_id)
+         if not allowed:
+diff --git a/backend/tests/test_public_entry_account_overlap.py b/backend/tests/test_public_entry_account_overlap.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_public_entry_account_overlap.py
+@@ -0,0 +1,146 @@
++"""Read-only safety acquisition overlaps without waiving any entry guard."""
++import asyncio
++import time
++from collections import deque
++from unittest.mock import AsyncMock
++import httpx
++import pytest
++
++from services import public_execution as ex, public_api as api, trading_halts as th
++from test_public_halt_receipt import mock_dispatch
++from test_public_rest_dispatch_pacing import config
++
++@pytest.fixture(autouse=True)
++def pacer(monkeypatch):
++    monkeypatch.setattr(api,"_NEXT_REQUEST_AT",0.)
++    monkeypatch.setattr(api,"_REQUEST_BACKOFF_LOCK",asyncio.Lock())
++    monkeypatch.setattr(api,"_REQUEST_WAITERS",deque())
++    monkeypatch.setattr(api,"_TOKEN_REFRESH_LOCK",asyncio.Lock())
++    monkeypatch.setenv("PUBLIC_API_MIN_REQUEST_INTERVAL_SECONDS",".12")
++
++def setup(monkeypatch):
++    c,rows,claim,stored=mock_dispatch(monkeypatch)
++    halt=AsyncMock(return_value={"ok":True,"halts":[]})
++    monkeypatch.setattr(th,"fetch_halts",halt)
++    return c,rows,claim,stored,halt
++
++async def test_actual_entry_waits_for_both_account_receipts(monkeypatch):
++    c,rows,claim,stored,halt=setup(monkeypatch)
++    initial=[]
++    async def portfolio():
++        initial.append("portfolio");await asyncio.sleep(.25)
++        return {"positions":[],"buyingPower":{"cashOnlyBuyingPower":"100"}}
++    async def accounts():
++        initial.append("accounts");await asyncio.sleep(.25)
++        return {"accounts":[{"accountId":"mock","tradePermissions":"FULL"}]}
++    monkeypatch.setattr(c,"portfolio",portfolio);monkeypatch.setattr(c,"accounts",accounts)
++    start=time.monotonic()
++    task=asyncio.create_task(ex.execute_pm_equity(rows,cycle_id="offline-parallel-account"))
++    await asyncio.sleep(.045)
++    concurrent=list(initial)
++    assert not halt.await_count and not claim.await_count and not stored.await_count
++    out=await task
++    print(f"ENTRY_MOCK_MS={(time.monotonic()-start)*1000:.3f} SUBMISSIONS={len(c.submitted)}")
++    assert [r["ticker"] for r in out["executed"]]==[r["ticker"] for r in rows]
++    assert len(c.submitted)==claim.await_count==stored.await_count==2
++    assert concurrent==["portfolio","accounts"]
++
++@pytest.mark.parametrize("permission,cash,expected",[
++    ("CLOSE_ONLY",None,"public_account_close_only"),("FULL",None,"public_cash_buying_power_unavailable"),
++])
++async def test_denied_account_or_missing_cash_stays_ahead_of_halts(monkeypatch,permission,cash,expected):
++    c,rows,claim,stored,halt=setup(monkeypatch)
++    c.portfolio=AsyncMock(return_value={"positions":[],"buyingPower":{"cashOnlyBuyingPower":cash}})
++    c.accounts=AsyncMock(return_value={"accounts":[{"accountId":"mock","tradePermissions":permission}]})
++    out=await ex.execute_pm_equity(rows,cycle_id="denied")
++    assert out["reason"]==expected and not halt.await_count and not claim.await_count and not stored.await_count
++
++async def test_error_keeps_portfolio_exception_precedence_and_drains_sibling(monkeypatch):
++    c,rows,claim,stored,halt=setup(monkeypatch)
++    started=asyncio.Event();cleaned=asyncio.Event()
++    async def accounts():
++        try:
++            started.set();await asyncio.Event().wait()
++        finally:cleaned.set()
++    async def portfolio():
++        await asyncio.wait_for(started.wait(),.15);raise ValueError("portfolio failed")
++    c.portfolio=portfolio;c.accounts=accounts
++    with pytest.raises(ValueError,match="portfolio failed"):
++        await ex.execute_pm_equity(rows,cycle_id="error")
++    assert cleaned.is_set() and not halt.await_count and not claim.await_count
++
++async def test_cancelled_entry_drains_both_before_client_exit(monkeypatch):
++    c,rows,claim,stored,halt=setup(monkeypatch)
++    started=set();cleaned=set()
++    async def hanging(name):
++        try:started.add(name);await asyncio.Event().wait()
++        finally:cleaned.add(name)
++    c.portfolio=lambda:hanging("portfolio")
++    c.accounts=lambda:hanging("accounts")
++    task=asyncio.create_task(ex.execute_pm_equity(rows,cycle_id="cancel"))
++    await asyncio.sleep(.035);task.cancel()
++    with pytest.raises(asyncio.CancelledError):await task
++    assert started==cleaned=={"portfolio","accounts"} and not halt.await_count and not claim.await_count
++
++async def test_two_401s_on_same_client_refresh_only_once(monkeypatch):
++    # Pure MockTransport; expired responses arrive after both original requests.
++    old=0;refreshed=0;both=asyncio.Event();dispatch=[]
++    async def handler(req):
++        nonlocal old,refreshed
++        if req.url.path.endswith("/access-tokens"):
++            refreshed+=1
++            return httpx.Response(200,json={"accessToken":"new"})
++        dispatch.append((req.url.path,time.monotonic()))
++        if req.headers.get("authorization")=="Bearer fake":
++            old+=1
++            if old==2:both.set()
++            await asyncio.wait_for(both.wait(),.5)
++            return httpx.Response(401)
++        assert req.headers.get("authorization")=="Bearer new"
++        return httpx.Response(200,json={"ok":True})
++    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
++        async with api.PublicAPIClient(config(),http,use_sdk=False) as client:
++            a,b=await asyncio.gather(client.portfolio(),client.accounts())
++    assert a==b=={"ok":True} and old==2 and refreshed==1
++    assert len(dispatch)==4
++    assert min(b[1]-a[1] for a,b in zip(dispatch,dispatch[1:]))>=.095
++
++async def test_both_reads_use_existing_rest_pacer(monkeypatch):
++    calls=[]
++    async def handler(req):
++        calls.append((req.url.path,time.monotonic()))
++        await asyncio.sleep(.25)
++        return httpx.Response(200,json={"ok":True})
++    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
++        async with api.PublicAPIClient(config(),http,use_sdk=False) as client:
++            start=time.monotonic()
++            # invoke the production helper if present, otherwise baseline pair
++            if hasattr(ex,"_read_entry_account_receipts"):
++                a,b=await ex._read_entry_account_receipts(client)
++            else:
++                a,b=await client.portfolio(),await client.accounts()
++            elapsed=(time.monotonic()-start)*1000
++    print(f"ACCOUNT_STAGE_MS={elapsed:.3f} REST_GAP_MS={(calls[1][1]-calls[0][1])*1000:.3f} READS={len(calls)}")
++    assert a==b=={"ok":True} and len(calls)==2
++    assert calls[0][0].endswith("/portfolio/v2") and calls[1][0].endswith("/account")
++    assert calls[1][1]-calls[0][1]>=.095
++
++async def test_failure_of_both_reads_preserves_first_exception(monkeypatch):
++    c,rows,claim,stored,halt=setup(monkeypatch)
++    async def fail_portfolio():
++        await asyncio.sleep(.03)
++        raise ValueError("first portfolio error")
++    async def fail_accounts():
++        raise RuntimeError("second account error")
++    c.portfolio=fail_portfolio;c.accounts=fail_accounts
++    with pytest.raises(ValueError,match="first portfolio error"):
++        await ex.execute_pm_equity(rows,cycle_id="double-error")
++    assert not halt.await_count and not claim.await_count
++
++async def test_global_safety_denial_starts_neither_read(monkeypatch):
++    c,rows,claim,stored,halt=setup(monkeypatch)
++    c.portfolio=AsyncMock();c.accounts=AsyncMock()
++    monkeypatch.setattr(ex.execution_safety,"add_risk_allowed",AsyncMock(return_value=(False,{"reason":"mock_global_gate"})))
++    out=await ex.execute_pm_equity(rows,cycle_id="global-denial")
++    assert out["reason"]=="mock_global_gate"
++    assert not c.portfolio.await_count and not c.accounts.await_count and not halt.await_count and not claim.await_count
