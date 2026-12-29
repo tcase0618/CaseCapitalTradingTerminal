@@ -1,0 +1,361 @@
+diff --git a/backend/services/public_api.py b/backend/services/public_api.py
+index ee2db05..8c8e353 100644
+--- a/backend/services/public_api.py
++++ b/backend/services/public_api.py
+@@ -75,6 +75,32 @@ class PublicPreflightBudgetExceeded(PublicAPIError):
+     """A definite preflight-only rejection; nothing was placed."""
+ 
+ 
++class PublicEntryQuoteExpired(PublicTradingBlocked):
++    """Local pre-placement freshness refusal; no order request was sent."""
++    order_phase = "preflight"
++
++    def __init__(self, message, *, age_seconds=None):
++        super().__init__(message)
++        self.age_seconds = age_seconds
++
++
++def _check_entry_quote(payload, quote_time):
++    from . import public_sessions, safety
++    if payload.get("orderSide") != "BUY" or public_sessions.session_now() != payload.get("equityMarketSession"):
++        exc = PublicTradingBlocked("Public entry session changed before placement")
++        exc.order_phase = "preflight"
++        raise exc
++    try:
++        parsed = datetime.fromisoformat(str(quote_time).replace("Z", "+00:00"))
++        if parsed.tzinfo is None or parsed.utcoffset() is None:
++            raise ValueError("missing provider timezone")
++    except (ValueError, TypeError, OverflowError):
++        raise PublicEntryQuoteExpired("Public entry quote time unverifiable before placement")
++    fresh, age = safety.quote_is_fresh({"ts": parsed})
++    if not fresh:
++        raise PublicEntryQuoteExpired("Public entry quote expired before placement", age_seconds=age)
++
++
+ def _check_dispatch(payload, now=None):
+     from . import public_sessions
+     session = public_sessions.session_now(now) if now is not None else public_sessions.session_now()
+@@ -82,11 +108,13 @@ def _check_dispatch(payload, now=None):
+         raise PublicTradingBlocked("Public early-close entry hold")
+ 
+ 
+-def _check_queued_placement(payload, quote_time=None, *, require_exit_quote=False, deadline=None):
++def _check_queued_placement(payload, quote_time=None, *, require_exit_quote=False, require_entry_quote=False, deadline=None):
+     from . import public_sessions, safety
+     _check_dispatch(payload)
+     if deadline is not None and datetime.now(timezone.utc) >= deadline:
+         raise PublicTradingBlocked("Public placement deadline elapsed in queue")
++    if require_entry_quote:
++        _check_entry_quote(payload, quote_time)
+     if require_exit_quote:
+         if public_sessions.session_now() != payload.get("equityMarketSession"):
+             raise PublicTradingBlocked("Public exit session changed in queue")
+@@ -867,14 +895,15 @@ class PublicAPIClient:
+         )
+ 
+     async def place_order(self, payload: dict[str, Any], account_id: str | None = None, *,
+-                          quote_time=None, require_exit_quote=False, placement_deadline=None) -> dict[str, Any]:
++                          quote_time=None, require_exit_quote=False, require_entry_quote=False,
++                          placement_deadline=None) -> dict[str, Any]:
+         cfg = self.cfg
+         if cfg.research_only or not cfg.live_equity_enabled:
+             raise PublicTradingBlocked("Public equity order blocked by configuration")
+         account = self._account(account_id)
+         return await self._request("POST", f"/userapigateway/trading/{account}/order", payload=payload, mutation=True,
+             dispatch_check=lambda: _check_queued_placement(payload, quote_time,
+-                require_exit_quote=require_exit_quote, deadline=placement_deadline))
++                require_exit_quote=require_exit_quote, require_entry_quote=require_entry_quote, deadline=placement_deadline))
+ 
+     async def submit_equity_order(
+         self,
+@@ -898,6 +927,7 @@ class PublicAPIClient:
+         placement_deadline: datetime | None = None,
+         before_place: Any = None,
+         quote_time=None,
++        require_entry_quote: bool = False,
+     ) -> dict[str, Any]:
+         """Preflight, then submit one Public equity order.
+ 
+@@ -921,6 +951,11 @@ class PublicAPIClient:
+             stop_loss=stop_loss,
+             stop_loss_limit=stop_loss_limit,
+         )
++        if require_entry_quote:
++            # Do not spend a preflight request on an already unusable quote.
++            # The same exact provider clock is checked again at REST dispatch
++            # after preflight and any shared request-slot wait.
++            _check_entry_quote(payload, quote_time)
+         try:
+             preflight = await self.preflight_single_leg(payload, account_id=account_id)
+         except Exception as exc:
+@@ -945,7 +980,8 @@ class PublicAPIClient:
+         try:
+             placed = await self.place_order(payload, account_id=account_id,
+                 quote_time=quote_time, require_exit_quote=before_place is not None,
+-                placement_deadline=placement_deadline)
++                placement_deadline=placement_deadline,
++                **({"require_entry_quote": True} if require_entry_quote else {}))
+         except Exception as exc:
+             if not getattr(exc, "order_phase", None):
+                 exc.order_phase = "placement"
+diff --git a/backend/services/public_execution.py b/backend/services/public_execution.py
+index ac0100d..e9aa0c2 100644
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -3452,18 +3452,27 @@ async def protection_coverage() -> dict[str, Any]:
+     }
+ 
+ 
+-async def _submit_pm_entry(client, *, ticker, price, amount, buying_power, order_shape, client_id, deadline=None):
++async def _submit_pm_entry(client, *, ticker, price, amount, buying_power, order_shape, client_id,
++                           deadline=None, final_quote=None):
++    dispatch_quote = dict(final_quote) if isinstance(final_quote, dict) else {}
++
+     async def submit(shape, **extra):
+         if deadline is not None:
+             extra["placement_deadline"] = deadline
+-        return await client.submit_equity_order(
++        result = await client.submit_equity_order(
+             symbol=ticker, side="BUY", amount=shape.get("amount"), quantity=shape.get("quantity"),
+-            limit_price=price, session=str(shape["session"]), client_order_id=client_id, **extra,
++            limit_price=price, session=str(shape["session"]), client_order_id=client_id,
++            quote_time=dispatch_quote.get("quote_time"), require_entry_quote=True, **extra,
+         )
++        # Preserve the exact quote used at dispatch separately from the
++        # original final-quote/PM evidence; fallbacks may verify a newer quote
++        # at the same limit. Do not alter the broker acknowledgement.
++        return {**result, "entry_dispatch_quote": dict(dispatch_quote)} if isinstance(result, dict) else result
+ 
+     from . import public_quote_refresh
+ 
+     async def verify_original_limit(session):
++        nonlocal dispatch_quote
+         refresh = await public_quote_refresh.fetch(client, [ticker], attempts=1)
+         from .public_quote_identity import quote_index
+         verified, _ = quote_index({"quotes": refresh["quotes"]}, [ticker])
+@@ -3472,6 +3481,7 @@ async def _submit_pm_entry(client, *, ticker, price, amount, buying_power, order
+         fresh, _ = safety.quote_is_fresh({"ts": _execution_quote_timestamp(quote_row)})
+         if not fresh or not quote or quote["limit_price"] != price or _public_session_now() != session:
+             raise public_api.PublicAPIError(f"Public whole-share fallback requires the original fresh limit in {session}")
++        dispatch_quote = dict(quote)
+ 
+     try:
+         spend_check = {"preflight_spend_cap": min(amount, buying_power)} if order_shape.get("quantity") else {}
+@@ -3752,7 +3762,7 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
+             try:
+                 result, order_shape = await _submit_pm_entry(
+                     client, ticker=ticker, price=price, amount=amount, buying_power=buying_power,
+-                    order_shape=order_shape, client_id=client_id, deadline=deadline,
++                    order_shape=order_shape, client_id=client_id, deadline=deadline, final_quote=final_quote,
+                 )
+             except Exception as exc:
+                 amount_restricted = (
+@@ -3761,7 +3771,9 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
+                     and exc.status_code == 400
+                     and str(exc.code) == "125"
+                 )
+-                reason = "public_symbol_disallows_amount_orders" if amount_restricted else "public_preflight_or_submission_failed"
++                stale_dispatch = isinstance(exc, public_api.PublicEntryQuoteExpired)
++                reason = ("public_entry_quote_expired_before_placement" if stale_dispatch else
++                          "public_symbol_disallows_amount_orders" if amount_restricted else "public_preflight_or_submission_failed")
+                 detail = str(exc)[:220]
+                 uncertain = getattr(exc, "order_phase", None) == "placement" and not (
+                     isinstance(exc, public_api.PublicHTTPError) and exc.status_code == 400)
+@@ -3772,7 +3784,8 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
+                     # The earlier portfolio snapshot cannot clear that risk.
+                     pending_buys.add(ticker)
+                     buying_power -= amount
+-                rejected.append({"ticker": ticker, "reason": reason, "detail": detail, "placement_unknown": uncertain})
++                rejected.append({"ticker": ticker, "reason": reason, "detail": detail, "placement_unknown": uncertain,
++                                 **({"age_seconds": exc.age_seconds} if stale_dispatch else {})})
+                 continue
+             protection_capability = _broker_protection_capability(order_shape, stop_price)
+             expected_order_id = _public_order_uuid(client_id)
+@@ -3810,6 +3823,8 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
+             )
+             entry_decision["entry_reprice_preview"] = entry_reprice_preview
+             entry_decision["entry_plan_check"] = plan_check
++            dispatch_quote = result.get("entry_dispatch_quote")
++            entry_decision["entry_dispatch_quote"] = dispatch_quote
+             await get_db().tf_trades.insert_one(stamped({
+                 "client_order_id": client_id, "public_order_id": order_id, "broker_base": BROKER_BASE,
+                 "ticker": ticker, "instrument": "EQUITY", "notional": amount, "allocation_usd": amount,
+@@ -3823,6 +3838,7 @@ async def execute_pm_equity(pm_rows: list[dict[str, Any]], *, cycle_id: str | No
+                 "lifecycle_plan": dict(row.get("lifecycle_plan") or {}),
+                 "quote_source": quote_source,
+                 "execution_quote": final_quote,
++                "entry_dispatch_quote": dispatch_quote,
+                 "rebound_pilot": pilot_packet,
+                 "rebound_entry_policy": dict(row.get("rebound_entry_policy") or {}),
+                 "equity_sizing_policy": row.get("sizing_policy"),
+diff --git a/backend/services/terminal_cycle.py b/backend/services/terminal_cycle.py
+index 8a08af7..bbee572 100644
+--- a/backend/services/terminal_cycle.py
++++ b/backend/services/terminal_cycle.py
+@@ -23,6 +23,7 @@ _STALE_PUBLIC_ENTRY_REASONS = {
+     "public_execution_quote_stale_or_unverifiable",
+     "public_final_quote_stale_or_unverifiable",
+     "public_final_quote_unavailable",
++    "public_entry_quote_expired_before_placement",
+ }
+ 
+ 
+diff --git a/backend/tests/test_public_amount_fallback.py b/backend/tests/test_public_amount_fallback.py
+index 1950329..35b903d 100644
+--- a/backend/tests/test_public_amount_fallback.py
++++ b/backend/tests/test_public_amount_fallback.py
+@@ -31,13 +31,18 @@ async def test_whole_share_fallback_never_retries_a_placement_error(monkeypatch,
+     call = public_execution._submit_pm_entry(
+         SimpleNamespace(submit_equity_order=submit), ticker="LIDR", price=price, amount=6,
+         buying_power=20, order_shape={"amount": 6, "session": "CORE"}, client_id="one-intent",
++        final_quote={"limit_price":price,"quote_time":(datetime.now(timezone.utc)-timedelta(seconds=10)).isoformat()},
+     )
+     if retry:
+-        _, shape = await call
++        record, shape = await call
++        assert record["entry_dispatch_quote"]["quote_time"] == stamp
++        assert submit.await_args_list[0].kwargs["quote_time"] != stamp
+         assert shape == {"quantity": 5, "session": "CORE", "fallback": "amount_not_supported"}
+         assert submit.await_args.kwargs["amount"] is None
+         assert submit.await_args.kwargs["client_order_id"] == "one-intent"
+         assert submit.await_args.kwargs["preflight_spend_cap"] == 6
++        assert submit.await_args.kwargs["require_entry_quote"] is True
++        assert submit.await_args.kwargs["quote_time"] == stamp
+     else:
+         with pytest.raises(public_api.PublicAPIError):
+             await call
+diff --git a/backend/tests/test_public_entry_dispatch_freshness.py b/backend/tests/test_public_entry_dispatch_freshness.py
+new file mode 100644
+index 0000000..ae826a8
+--- /dev/null
++++ b/backend/tests/test_public_entry_dispatch_freshness.py
+@@ -0,0 +1,129 @@
++"""MockTransport only: no live Public API, no live trading."""
++import asyncio
++import inspect
++import time
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import httpx
++import pytest
++
++from services import public_api as api, public_execution as execution, public_sessions, safety, terminal_cycle
++from test_claude_audit_lock_reporting import cycle_case
++from test_equity_handoff_quote_receipts import setup as setup_cycle
++from test_stale_retry_receipt_lifecycle import install, pm, receipt, persist
++
++NOW = datetime(2026,12,29,15,0,tzinfo=timezone.utc)
++KEY = "synthetic-entry-no-broker"
++ACCOUNT = "synthetic-account"
++UUID = execution._public_order_uuid(KEY)
++
++
++def quote(stamp, price=5.00):
++    return {"bid":price-.01,"ask":price+.01,"mid":price,"limit_price":price,"quote_time":stamp}
++
++
++async def replay(monkeypatch, case, *, delay=.015):
++    """Exercise the real PM adapter, preflight and REST dispatch path against mock HTTP."""
++    clock = {"time":NOW, "session":"CORE"}
++    monkeypatch.setenv("QUOTE_MAX_AGE_S","90")
++    monkeypatch.setenv("QUOTE_MAX_FUTURE_S","5")
++    monkeypatch.setattr(safety,"_now", lambda:clock["time"])
++    monkeypatch.setattr(public_sessions,"session_now", lambda *args:clock["session"])
++    seen = []
++    slots = 0
++    async def slot():
++        nonlocal slots
++        slots += 1
++        if slots==2:
++            if case=="queue_stale": clock["time"] += timedelta(seconds=91)
++            if case=="rollover": clock["session"]="EXTENDED"
++    monkeypatch.setattr(api,"_wait_for_request_slot",slot)
++    async def transport(request):
++        path=request.url.path
++        seen.append(path)
++        await asyncio.sleep(delay)
++        if path.endswith("/preflight/single-leg"):
++            if case=="preflight_stale": clock["time"] += timedelta(seconds=91)
++            return httpx.Response(200,json={"outcome":"SUCCESS","estimatedCost":"5","buyingPowerRequirement":"5"})
++        assert path.endswith("/order")
++        return httpx.Response(200,json={"orderId":UUID})
++    cfg=api.PublicAPIConfig(enabled=True,api_base="https://mock.invalid",secret="fake",
++        access_token="fake",account_id=ACCOUNT,research_only=False,live_equity_enabled=True,
++        max_account_usd=100,max_order_usd=10,timeout_seconds=3)
++    stamp = {"initial_stale":(NOW-timedelta(seconds=91)).isoformat(),
++             "initial_naive":NOW.replace(tzinfo=None).isoformat(),
++             "initial_missing":None,"future":(NOW+timedelta(seconds=9)).isoformat()}.get(case,NOW.isoformat())
++    start=time.monotonic()
++    error=None
++    result=None
++    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
++        async with api.PublicAPIClient(cfg,http,use_sdk=False) as client:
++            kw=dict(ticker="TEST",price=5,amount=6,buying_power=20,
++                    order_shape={"quantity":1,"session":"CORE"},client_id=KEY)
++            # Exact incumbent form sent no quote into the adapter. The test
++            # reproduces its actual behavior before applying the new binding.
++            if "final_quote" in inspect.signature(execution._submit_pm_entry).parameters:
++                kw["final_quote"]=quote(stamp)
++            try: result=await execution._submit_pm_entry(client,**kw)
++            except Exception as exc: error=exc
++    elapsed=(time.monotonic()-start)*1000
++    placements=sum(path.endswith("/order") for path in seen)
++    preflights=sum(path.endswith("/preflight/single-leg") for path in seen)
++    print(f"case={case} preflights={preflights} mock_placements={placements} adapter_ms={elapsed:.3f}",flush=True)
++    return result,error,placements,preflights
++
++
++@pytest.mark.parametrize("case,preflights",[
++    ("preflight_stale",1),("queue_stale",1),("initial_stale",0),
++    ("initial_naive",0),("initial_missing",0),("future",0),("rollover",1)])
++async def test_expired_or_session_changed_buy_never_places(monkeypatch,case,preflights):
++    result,error,placements,count=await replay(monkeypatch,case)
++    assert placements==0
++    assert count==preflights and result is None
++    assert isinstance(error,api.PublicTradingBlocked)
++    assert error.order_phase=="preflight"
++    if case!="rollover":
++        assert isinstance(error,api.PublicEntryQuoteExpired)
++
++
++async def test_fresh_buy_uses_same_order_payload(monkeypatch):
++    result,error,placements,count=await replay(monkeypatch,"fresh")
++    assert error is None and placements==count==1
++    record,shape=result
++    assert shape=={"quantity":1,"session":"CORE"}
++    assert record["order"]["orderId"]==UUID
++    assert record["payload"]["limitPrice"]=="5.00"
++    assert record["entry_dispatch_quote"]["quote_time"]==NOW.isoformat()
++
++
++async def test_mixed_queue_expiry_does_not_block_unrelated_fresh_symbol(monkeypatch,cycle_case):
++    broker,trades,_,_=setup_cycle(monkeypatch,cycle_case,delay=0)
++    original=broker.submit_equity_order
++    received=[]
++    async def submit(**kw):
++        received.append(kw)
++        if kw["symbol"]=="SYN":
++            assert kw["require_entry_quote"] is True and kw["quote_time"]
++            raise api.PublicEntryQuoteExpired("fixture expiry",age_seconds=91)
++        return await original(**kw)
++    monkeypatch.setattr(broker,"submit_equity_order",submit)
++    result=await terminal_cycle._run_full_terminal_scan("offline-entry-expiry",cycle_lease=SimpleNamespace(healthy=AsyncMock(return_value=True)))
++    executed=result["equity_execution"]["executed"]
++    rejected=result["equity_execution"]["rejected"]
++    assert [row["ticker"] for row in executed]==["TST"]
++    assert len(rejected)==1 and rejected[0]["ticker"]=="SYN"
++    assert rejected[0]["reason"]=="public_entry_quote_expired_before_placement"
++    assert rejected[0]["age_seconds"]==91 and rejected[0]["placement_unknown"] is False
++    assert len(received)==2 and len(trades)==1
++    assert trades[0]["entry_dispatch_quote"]["quote_time"]==received[1]["quote_time"]
++    assert trades[0]["fill_status"]=="PENDING"
++
++
++async def test_new_expiry_is_eligible_for_existing_fresh_rescan_only(install):
++    col=install()
++    result=await persist([pm()],receipt(reason="public_entry_quote_expired_before_placement"))
++    assert result["queued"]==1
++    assert col.rows[0]["status"]=="PENDING_1030_FULL_RESCAN"
++    assert col.rows[0]["last_rejection_reason"]=="public_entry_quote_expired_before_placement"
