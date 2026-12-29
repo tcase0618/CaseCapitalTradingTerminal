@@ -1,0 +1,165 @@
+diff --git a/backend/services/lottery.py b/backend/services/lottery.py
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -8,6 +8,7 @@
+ """
+ from __future__ import annotations
+ 
++import asyncio
+ import logging
+ import math
+ import re
+@@ -773,6 +774,27 @@
+     return annotate_lottery_candidate(scored)
+ 
+ 
++async def _enrich_docket(rows: list[dict[str, Any]], halted: set[str] | None) -> list[dict[str, Any]]:
++    """Overlap two independent local filing reads, preserving docket order.
++
++    No external calls, shared candidate mutation, or persistence occurs in
++    these workers. The Postgres adapter is capped at two pool connections.
++    Keep a bounded pair rather than enqueueing the entire 220-row docket.
++    Any error/cancellation drains the pair and aborts before scan publication.
++    """
++    candidates = []
++    for offset in range(0, len(rows), 2):
++        tasks = [asyncio.create_task(_enrich_candidate(row, halted)) for row in rows[offset:offset + 2]]
++        try:
++            candidates.extend(await asyncio.gather(*tasks))
++        finally:
++            for task in tasks:
++                if not task.done():
++                    task.cancel()
++            await asyncio.gather(*tasks, return_exceptions=True)
++    return candidates
++
++
+ async def run_dedicated_lottery_scan(triggered_by: str = "operator") -> dict[str, Any]:
+     """Run the League universe scan and persist an ll_scans snapshot."""
+     db = get_db()
+@@ -818,9 +840,7 @@
+             unfinished.append((not needs_structure, row))
+     unfinished.sort(key=lambda item: item[0])
+     await discovery_evidence.enrich([row for _, row in unfinished], budget_seconds=8)
+-    candidates = []
+-    for row in universe_rows:
+-        candidates.append(await _enrich_candidate(row, halted))
++    candidates = await _enrich_docket(universe_rows, halted)
+     from . import day2_setup
+     await day2_setup.enrich(candidates)
+     candidates = [annotate_lottery_candidate(row) for row in candidates]
+diff --git a/backend/tests/test_lottery_dilution_overlap.py b/backend/tests/test_lottery_dilution_overlap.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_lottery_dilution_overlap.py
+@@ -0,0 +1,110 @@
++"""Exercise the actual dedicated Lottery scan with fixed synthetic sources."""
++import asyncio
++from copy import deepcopy
++from datetime import datetime, timezone
++from types import SimpleNamespace
++import pytest
++from services import lottery, discovery_evidence, day2_setup
++
++NOW = datetime(2026, 12, 29, 15, 0, tzinfo=timezone.utc)
++
++def fixture(monkeypatch, *, n=220, fail=False, hang=False):
++    tickers = [f"Z{chr(65+i//26)}{chr(65+i%26)}" for i in range(n)]
++    rows = [{"ticker": t, "price": 4, "change_pct": 20, "volume": 2_000_000,
++             "relative_volume": 8, "source": "synthetic", "signals": ["FINVIZ_UNIVERSE"]}
++            for t in tickers]
++    reads, writes, events = [], [], []
++    active = set()
++    peak = 0
++    wait_started = asyncio.Event()
++    class SEC:
++        def find(self, query, projection):
++            ticker = query["ticker"]
++            reads.append((deepcopy(query), deepcopy(projection)))
++            assert query["created_at"]["$gte"] == "2026-09-30T15:00:00+00:00"
++            assert "$or" in query and projection["_id"] == 0
++            class Cursor:
++                def sort(self, field, direction):
++                    assert (field, direction) == ("created_at", -1)
++                    return self
++                async def to_list(self, limit):
++                    nonlocal peak
++                    assert limit == 5
++                    active.add(ticker)
++                    peak = max(peak, len(active))
++                    events.append(("start", ticker))
++                    if len(active) == 2:
++                        wait_started.set()
++                    try:
++                        if hang:
++                            await asyncio.Event().wait()
++                        await asyncio.sleep(.008 if ticker != tickers[0] else .016)
++                        if fail and ticker == tickers[1]:
++                            raise RuntimeError("synthetic SEC read failure")
++                        return [{"form": "S-3", "title": "Offering", "created_at": NOW.isoformat()}] if tickers.index(ticker)%3 == 0 else []
++                    finally:
++                        active.remove(ticker)
++                        events.append(("end", ticker))
++            return Cursor()
++    class scans:
++        async def insert_one(self, doc):
++            writes.append(("insert", deepcopy(doc)))
++        async def update_one(self, query, update, upsert):
++            writes.append(("update", deepcopy(update)))
++    db = SimpleNamespace(sec_filings=SEC(), ll_scans=scans())
++    monkeypatch.setattr(lottery, "get_db", lambda: db)
++    monkeypatch.setattr(lottery, "_now", lambda: NOW)
++    monkeypatch.setattr(lottery, "stamped", lambda d: {**d, "created_at": NOW.isoformat()})
++    monkeypatch.setattr(lottery, "_halted_symbols", lambda: asyncio.sleep(0, result=lottery.HaltSnapshot({tickers[-1]}, NOW.isoformat())))
++    monkeypatch.setattr(lottery, "_finviz_candidates", lambda: asyncio.sleep(.020, result=deepcopy(rows)))
++    for name in ("_short_interest_candidates", "_attention_candidates", "_pharma_catalyst_candidates"):
++        monkeypatch.setattr(lottery, name, lambda: asyncio.sleep(.005, result=[]))
++    monkeypatch.setattr(lottery, "_attach_live_price_meta", lambda rows: asyncio.sleep(.010, result=rows))
++    monkeypatch.setattr(discovery_evidence, "enrich", lambda rows, **kw: asyncio.sleep(.005))
++    monkeypatch.setattr(day2_setup, "enrich", lambda rows: asyncio.sleep(.005, result=rows))
++    monkeypatch.setattr(lottery, "_latest_regime", lambda: asyncio.sleep(.005, result={"status":"GREEN"}))
++    monkeypatch.setattr(lottery, "log_activity", lambda *a, **kw: asyncio.sleep(0))
++    return SimpleNamespace(reads=reads, writes=writes, events=events, active=active,
++                           peak=lambda:peak, wait_started=wait_started, tickers=tickers)
++
++
++def test_actual_scan_preserves_all_dilution_checks_and_order(monkeypatch):
++    state = fixture(monkeypatch)
++    result = asyncio.run(lottery.run_dedicated_lottery_scan("synthetic"))
++    assert result["count"] == 220 and state.peak() == 2 and not state.active
++    assert len(state.reads) == 220 and len(state.writes) == 2
++    assert len({q["ticker"] for q,p in state.reads}) == 220
++    assert sum(r["dilution"]["active"] for r in result["candidates"]) == 74
++    assert all(r["dilution"]["coverage_status"] == "UNVERIFIED_LOCAL_QUERY" for r in result["candidates"])
++    assert next(r for r in result["candidates"] if r["ticker"]==state.tickers[-1])["halt_status"] == "HALTED"
++    # The resulting score order is stable despite differing I/O completion.
++    assert result["candidates"] == state.writes[0][1]["candidates"] == state.writes[1][1]["$set"]["candidates"]
++
++
++def test_dilution_failure_aborts_no_snapshot_and_drains_pair(monkeypatch):
++    state = fixture(monkeypatch, n=4, fail=True)
++    with pytest.raises(RuntimeError, match="synthetic SEC read failure"):
++        asyncio.run(lottery.run_dedicated_lottery_scan("synthetic"))
++    assert not state.active and not state.writes and len(state.reads)==2
++
++
++def test_caller_cancellation_drains_both_reads(monkeypatch):
++    state = fixture(monkeypatch, n=4, hang=True)
++    async def run():
++        task = asyncio.create_task(lottery.run_dedicated_lottery_scan("synthetic"))
++        try:
++            await asyncio.wait_for(state.wait_started.wait(), .5)
++        finally:
++            task.cancel()
++            with pytest.raises(asyncio.CancelledError):
++                await task
++        assert not state.active and len(state.reads)==2 and not state.writes
++    asyncio.run(run())
++
++
++@pytest.mark.parametrize("n", [1, 3, 9])
++def test_odd_tail_and_small_docket(monkeypatch, n):
++    state=fixture(monkeypatch,n=n)
++    result=asyncio.run(lottery.run_dedicated_lottery_scan("synthetic"))
++    assert result["count"]==n and len(state.reads)==n
++    assert state.peak()==min(n,2) and not state.active
