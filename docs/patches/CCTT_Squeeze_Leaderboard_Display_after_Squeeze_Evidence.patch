@@ -1,0 +1,328 @@
+--- a/backend/services/squeeze.py
++++ b/backend/services/squeeze.py
+@@ -165,24 +165,51 @@
+     }
+ 
+ 
++def _saved_score(value: Any) -> int | float | None:
++    # Computed scores are JSON numbers, never boolean or coerced text.
++    if type(value) not in (int, float):
++        return None
++    v = finite_number(value)
++    return value if v is not None and 0 <= v <= 100 else None
++
++
++def _saved_scalar(value: Any) -> Any:
++    if isinstance(value, (str, bool)) or value is None:
++        return value
++    if type(value) in (int, float) and finite_number(value) is not None:
++        return value
++    return None
++
++
+ async def squeeze_leaderboard(limit: int = 10) -> list[dict[str, Any]]:
+-    """Top tickers by squeeze score from latest scan."""
++    """Rank valid stored scores without computing or fetching new evidence."""
+     db = get_db()
+     last = await db.scan_results.find_one({}, {"_id": 0, "results": 1}, sort=[("finished_at", -1)])
+-    if not last:
++    if not isinstance(last, dict) or not isinstance(last.get("results"), list):
+         return []
+     rows = []
+-    for r in last.get("results", []):
+-        sq = r.get("squeeze") or {}
+-        if sq.get("score") is not None and sq.get("evidence_status") != "UNAVAILABLE":
+-            rows.append({
+-                "ticker": r["ticker"],
+-                "score": sq["score"],
+-                "band": sq.get("band"),
+-                "evidence_status": sq.get("evidence_status"),
+-                "emoji": sq.get("emoji"),
+-                "components": sq.get("components"),
+-                "price": r.get("price"),
+-            })
++    for r in last["results"]:
++        if not isinstance(r, dict):
++            continue
++        ticker = r.get("ticker")
++        sq = r.get("squeeze")
++        if not isinstance(ticker, str) or not ticker.strip() or not isinstance(sq, dict):
++            continue
++        score = _saved_score(sq.get("score"))
++        evidence = sq.get("evidence_status")
++        if score is None or evidence not in (None, "LEGACY_UNVERIFIED", "PARTIAL_OBSERVED", "COMPLETE_OBSERVED"):
++            continue
++        if evidence is None and sq.get("band") == "unknown":
++            continue
++        components = sq.get("components")
++        rows.append({
++            "ticker": ticker,
++            "score": score,
++            "band": sq.get("band") if isinstance(sq.get("band"), str) else None,
++            "evidence_status": evidence if evidence is not None else "LEGACY_UNVERIFIED",
++            "emoji": sq.get("emoji") if isinstance(sq.get("emoji"), str) else None,
++            "components": {str(k): _saved_scalar(v) for k, v in components.items()} if isinstance(components, dict) else None,
++            "price": nonnegative(r.get("price")),
++        })
+     rows.sort(key=lambda x: x["score"], reverse=True)
+     return rows[:limit]
+--- a/backend/tests/test_squeeze_evidence.py
++++ b/backend/tests/test_squeeze_evidence.py
+@@ -143,3 +143,41 @@
+     rows=await squeeze.squeeze_leaderboard()
+     assert [r["ticker"] for r in rows]==["LEGACY","ZERO"]
+     assert rows[1]["evidence_status"]=="PARTIAL_OBSERVED"
++
++@pytest.mark.parametrize("bad",[None,{},[],True,"oops",{"score":True},{"score":"80"},{"score":float("nan")},{"score":float("inf")},{"score":-1},{"score":101},{"score":{}},{"score":99,"evidence_status":"UNAVAILABLE"},{"score":90,"evidence_status":"INVALID"}])
++async def test_leaderboard_ignores_malformed_saved_score(bad,monkeypatch):
++    get=AsyncMock(return_value={"results":[{"ticker":"BAD","squeeze":bad},{"ticker":"OK","squeeze":{"score":4,"evidence_status":"PARTIAL_OBSERVED"}}]})
++    monkeypatch.setattr(squeeze,"get_db",lambda:SimpleNamespace(scan_results=SimpleNamespace(find_one=get)))
++    rows=await squeeze.squeeze_leaderboard()
++    assert [(r["ticker"],r["score"]) for r in rows]==[("OK",4)]
++    get.assert_awaited_once()
++    json.dumps(rows,allow_nan=False)
++
++@pytest.mark.parametrize("bad",[None,[],True,"bad",{"results":None},{"results":{}},{"results":42},{"results":[None,False,[],{"squeeze":{"score":25}},{"ticker":{},"squeeze":{"score":25}},{"ticker":"","squeeze":{"score":25}}]}])
++async def test_leaderboard_malformed_receipt_not_ranked(bad,monkeypatch):
++    get=AsyncMock(return_value=bad)
++    monkeypatch.setattr(squeeze,"get_db",lambda:SimpleNamespace(scan_results=SimpleNamespace(find_one=get)))
++    assert await squeeze.squeeze_leaderboard()==[]
++
++async def test_saved_rank_order_legacy_partial_measured_zero_metadata(monkeypatch):
++    get=AsyncMock(return_value={"results":[
++        {"ticker":"ZERO","squeeze":{"score":0,"evidence_status":"COMPLETE_OBSERVED","band":"low"}},
++        {"ticker":"LEGACY","squeeze":{"score":40,"band":"low"}},
++        {"ticker":"PARTIAL","price":5,"squeeze":{"score":65,"evidence_status":"PARTIAL_OBSERVED","band":"medium","components":{"short_pct":150,"rate_of_change_30d":None}}},
++        {"ticker":"FULL","price":10,"squeeze":{"score":100,"evidence_status":"COMPLETE_OBSERVED","band":"extreme"}},
++    ]})
++    monkeypatch.setattr(squeeze,"get_db",lambda:SimpleNamespace(scan_results=SimpleNamespace(find_one=get)))
++    rows=await squeeze.squeeze_leaderboard()
++    assert [(r["ticker"],r["score"],r["evidence_status"]) for r in rows]==[("FULL",100,"COMPLETE_OBSERVED"),("PARTIAL",65,"PARTIAL_OBSERVED"),("LEGACY",40,"LEGACY_UNVERIFIED"),("ZERO",0,"COMPLETE_OBSERVED")]
++    assert rows[1]["components"]=={"short_pct":150,"rate_of_change_30d":None}
++    assert rows[1]["price"]==5
++    assert (await squeeze.squeeze_leaderboard(1))[0]["ticker"]=="FULL"
++    json.dumps(rows,allow_nan=False)
++
++async def test_legacy_metadata_cannot_break_serialization(monkeypatch):
++    get=AsyncMock(return_value={"results":[{"ticker":"LEGACY","price":float("nan"),"squeeze":{"score":50,"band":{},"emoji":[],"components":{"short_pct":float("inf"),"borrow_score":.3,"source":"FINVIZ"}}}]})
++    monkeypatch.setattr(squeeze,"get_db",lambda:SimpleNamespace(scan_results=SimpleNamespace(find_one=get)))
++    row=(await squeeze.squeeze_leaderboard())[0]
++    assert row["price"] is None and row["band"] is None and row["emoji"] is None
++    assert row["components"]=={"short_pct":None,"borrow_score":.3,"source":"FINVIZ"}
++    json.dumps(row,allow_nan=False)
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -1,3 +1,4 @@
++import { squeezeEvidence, rankSavedSqueezeRows } from "./SqueezeEvidence";
+ import { kronosBattleReceipt } from "./KronosBattleReceipt";
+ import { scannerBand, bandText, reportedPrice, reportedNumber, scannerScore, scannerTargetLabel } from "./ScannerEntryEvidence";
+ import { useEffect, useMemo, useState } from "react";
+@@ -166,7 +167,7 @@
+       ["/status", setStatus, 15000], ["/scan/latest", setScan, 15000],
+       ["/activity?limit=20", data => setActivity(Array.isArray(data) ? data : []), 15000],
+       ["/contracts?days=90&min_amount=1000000", data => setContracts(Array.isArray(data?.contracts) ? data.contracts : []), 300000],
+-      ["/congress/recent?days=30", data => setCongress(Array.isArray(data) ? data : []), 300000], ["/squeeze/leaderboard/top?limit=10", data => setSqueezeLb(Array.isArray(data) ? data : []), 60000],
++      ["/congress/recent?days=30", data => setCongress(Array.isArray(data) ? data : []), 300000], ["/squeeze/leaderboard/top?limit=10", data => setSqueezeLb(rankSavedSqueezeRows(data)), 60000],
+       ["/fy/status", setFyStatus, 300000], ["/scan/preview", setPreview, 60000], ["/scan/tabs", setScanTabs, 15000],
+       ["/scan/replay_calendar?days=90", setReplayCalendar, 60000],
+       ["/scheduler/overview", setScheduler, 15000],
+@@ -267,7 +268,8 @@
+   // Bottom callouts
+   const topPick = results[0];
+   const sqWatch = useMemo(() =>
+-    [...results].sort((a, b) => ((b.squeeze?.score || 0) - (a.squeeze?.score || 0)))[0],
++    results.filter(r => squeezeEvidence(r.squeeze).score !== null)
++      .sort((a, b) => squeezeEvidence(b.squeeze).score - squeezeEvidence(a.squeeze).score)[0],
+   [results]);
+   const govPlay = useMemo(() =>
+     [...results].filter(r => r.contracts?.length)
+@@ -489,7 +491,7 @@
+                   <div style={{ display: "flex", gap: 18, flexWrap: "wrap", fontSize: 10, color: dim, letterSpacing: "0.08em" }}>
+                     <span>SCANNER ENTRY BAND <span style={{ color: labelLight }}>{bandText(scannerBand(r))}</span></span>
+                     {tt.target_date && <span>HOLD <span style={{ color: labelLight }}>{tt.hold_period_low}–{tt.hold_period_high}d</span></span>}
+-                    {sq.score != null && <span>SQUEEZE <span style={{ color: labelLight }}>{sq.score}/100</span></span>}
++                    <span>SQUEEZE <span style={{ color: labelLight }}>{squeezeEvidence(sq).label}</span></span>
+                     {r.learning_score != null && <span>CASE SCORE <span style={{ color: accent, fontWeight: 700 }}>{r.learning_score}</span></span>}
+                     {r.trade_score != null && (() => {
+                       const ts = Number(r.trade_score), ls = r.learning_score != null ? Number(r.learning_score) : null;
+@@ -564,7 +566,7 @@
+                     color: (RISK_PILL[risk.level] || RISK_PILL.MEDIUM).color,
+                     borderRadius: 2, marginTop: 3, letterSpacing: "0.1em", fontWeight: 700,
+                   }}>{risk.level || "?"}</div>
+-                  {sq.score != null && <div style={{ fontSize: 10, color: labelLight, letterSpacing: "0.06em" }}>SQZ {sq.score}/100</div>}
++                  <div style={{ fontSize: 10, color: labelLight, letterSpacing: "0.06em" }}>SQZ {squeezeEvidence(sq).label}</div>
+                 </div>
+                 {isSel && (
+                   <div style={{ gridColumn: "1 / -1", borderTop: hairlineLight, background: "#08080d", padding: "14px 18px 18px" }}>
+@@ -608,13 +610,15 @@
+             isOpen={openPanel === "squeeze"}
+             onToggle={() => setOpenPanel(openPanel === "squeeze" ? null : "squeeze")}
+           >
++            {displayStates["/squeeze/leaderboard/top?limit=10"]?.error && <div role="status" style={{padding:"6px 20px",color:dim}}>SQUEEZE REFRESH FAILED · SAVED SCORES MAY BE OUTDATED</div>}
++            {!squeezeLb.length && <div style={{padding:"6px 20px",color:dim}}>NO RANKABLE SAVED SCORES</div>}
+             {squeezeLb.map((s, i) => (
+               <div key={s.ticker} data-testid={`squeeze-row-${s.ticker}`} style={{
+                 display: "flex", justifyContent: "space-between",
+                 padding: "6px 20px", borderBottom: hairlineLight, fontSize: 9,
+               }}>
+                 <span style={{ color: muted }}>#{i + 1} ${s.ticker}</span>
+-                <span style={{ color: s.score >= 66 ? "#fb923c" : s.score >= 41 ? accent : muted }}>{s.score}/100</span>
++                <span style={{ color: s.score >= 66 ? "#fb923c" : s.score >= 41 ? accent : muted }}>{squeezeEvidence(s).label}</span>
+               </div>
+             ))}
+           </CollapsiblePanel>
+@@ -669,7 +673,7 @@
+           }}>
+             {[
+               { idx: "01", label: "TOP PICK", t: topPick, detail: topPick ? `${topPick.signal_score}/10 · ${fmtPct(topPick.targets?.upside_blended)}` : "—" },
+-              { idx: "02", label: "SQUEEZE WATCH", t: sqWatch, detail: sqWatch ? `${(sqWatch.squeeze?.score || 0)}/100 · ${fmtPrice(sqWatch.targets?.target_blended)}` : "—" },
++              { idx: "02", label: "SQUEEZE WATCH", t: sqWatch, detail: sqWatch ? `${squeezeEvidence(sqWatch.squeeze).label} · ${fmtPrice(sqWatch.targets?.target_blended)}` : "UNKNOWN" },
+               { idx: "03", label: "GOV PLAY", t: govPlay, detail: govPlay ? `${fmtAmt(govPlay.contracts?.[0]?.amount)} · ${fmtPct(govPlay.targets?.upside_blended)}` : "—" },
+               { idx: "04", label: "CATALYST WATCH", t: catalystWatch, detail: catalystWatch ? `${catalystWatch.time_target?.target_date} · ${(catalystWatch.signals || [])[0] || "—"}` : "—" },
+             ].map((c, i) => (
+@@ -1096,7 +1100,7 @@
+         <div style={{ display: "flex", gap: 18, flexWrap: "wrap", fontSize: 10, color: dim, letterSpacing: "0.08em" }}>
+           <span>SCANNER ENTRY BAND <span style={{ color: labelLight }}>{bandText(m.entryBand)}</span></span>
+           {m.timeTarget.target_date && <span>HOLD <span style={{ color: labelLight }}>{m.timeTarget.hold_period_low}-{m.timeTarget.hold_period_high}d</span></span>}
+-          {m.squeeze.score != null && <span>SQUEEZE <span style={{ color: labelLight }}>{m.squeeze.score}/100</span></span>}
++          <span>SQUEEZE <span style={{ color: labelLight }}>{squeezeEvidence(m.squeeze).label}</span></span>
+           <span>{m.scoreLabel} <span style={{ color: accent, fontWeight: 700 }}>{m.score == null ? "UNKNOWN" : scannerDisplayScore(m.score)}</span></span>
+           {scannerDisplayConfidence(m.strategyCase.confidence) != null && <span>CONF <span style={{ color: "#5eead4", fontWeight: 700 }}>{scannerDisplayConfidence(m.strategyCase.confidence)}%</span></span>}
+           {m.blocked.length ? <span>BLOCKERS <span style={{ color: "#f87171", fontWeight: 700 }}>{m.blocked.length}</span></span> : null}
+@@ -1178,7 +1182,7 @@
+           color: (RISK_PILL[m.riskLevel] || RISK_PILL.MEDIUM).color,
+           borderRadius: 2, marginTop: 3, letterSpacing: "0.1em", fontWeight: 700,
+         }}>{m.riskLevel || "?"}</div>
+-        {m.squeeze.score != null && <div style={{ fontSize: 10, color: labelLight, letterSpacing: "0.06em" }}>SQZ {m.squeeze.score}/100</div>}
++        <div style={{ fontSize: 10, color: labelLight, letterSpacing: "0.06em" }}>SQZ {squeezeEvidence(m.squeeze).label}</div>
+       </div>
+ 
+       {isSel && (
+--- a/frontend/src/components/TickerPage.jsx
++++ b/frontend/src/components/TickerPage.jsx
+@@ -1,3 +1,4 @@
++import { squeezeEvidence } from "./SqueezeEvidence";
+ import { kronosBattleReceipt } from "./KronosBattleReceipt";
+ import { scannerBand, bandText, scannerTargetLabel } from "./ScannerEntryEvidence";
+ import { useEffect, useState } from "react";
+@@ -194,7 +195,7 @@
+         <Stat label="RISK" value={risk.level || "—"}
+               color={risk.level === "LOW" ? "#4ade80" : risk.level === "MEDIUM" ? accent
+                      : risk.level === "HIGH" ? "#fb923c" : "#f87171"} />
+-        <Stat label="SQUEEZE" value={sq.score != null ? `${sq.score}/100` : "—"} sub={sq.band} />
++        <Stat label="SQUEEZE" value={squeezeEvidence(sq).label} sub={squeezeEvidence(sq).score !== null && typeof sq.band === "string" ? sq.band : null} />
+         <Stat label="TIMES FOUND" value={data.times_found ?? "—"}
+               sub={data.first_found ? `FIRST ${data.first_found}` : "UNKNOWN"} />
+       </div>
+--- /dev/null
++++ b/frontend/src/components/SqueezeEvidence.js
+@@ -0,0 +1,17 @@
++// Display-only guard for stored squeeze scores; never recompute a signal.
++export function squeezeEvidence(value) {
++  const unknown = { score: null, label: "UNKNOWN" };
++  if (!value || typeof value !== "object" || Array.isArray(value)) return unknown;
++  const { score, evidence_status: status } = value;
++  if (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 100) return unknown;
++  if (status === "COMPLETE_OBSERVED") return {score, label: `${score}/100`};
++  if (status === "PARTIAL_OBSERVED") return {score, label: `${score}/100 · PARTIAL`};
++  if ((status == null || status === "LEGACY_UNVERIFIED") && value.band !== "unknown")
++    return {score, label: `${score}/100 · UNVERIFIED`};
++  return unknown;
++}
++export function rankSavedSqueezeRows(data) {
++  if (!Array.isArray(data)) return [];
++  return data.filter(row => typeof row?.ticker === "string" && row.ticker.trim() && squeezeEvidence(row).score !== null)
++    .sort((a,b) => b.score - a.score);
++}
+--- a/frontend/src/components/ScannerDisplay.test.jsx
++++ b/frontend/src/components/ScannerDisplay.test.jsx
+@@ -323,3 +323,61 @@
+   expect(container.textContent).not.toContain("STARTER");
+   expect(container.textContent).not.toContain("true%");
+ });
++
++test("scanner excludes unknown and malformed squeeze evidence from rankings without hiding candidate rows", async () => {
++  fixtures["/scan/latest"] = {results:[
++    {...row("UNKNOWN"),squeeze:{score:0,band:"unknown",evidence_status:"UNAVAILABLE"}},
++    {...row("INVALID"),squeeze:{score:101}},
++    {...row("BADTEXT"),squeeze:{score:"99"}},
++    {...row("ZERO"),squeeze:{score:0,evidence_status:"COMPLETE_OBSERVED"}},
++    {...row("PARTIAL"),squeeze:{score:65,evidence_status:"PARTIAL_OBSERVED"}},
++    {...row("LEGACY"),squeeze:{score:70}},
++  ]};
++  fixtures["/squeeze/leaderboard/top?limit=10"] = [
++    null,{ticker:"UNKNOWN",score:0,evidence_status:"UNAVAILABLE"},{ticker:"INVALID",score:101},
++    {ticker:"BADTEXT",score:"99"}, {ticker:"ZERO",score:0,evidence_status:"COMPLETE_OBSERVED"},
++    {ticker:"PARTIAL",score:65,evidence_status:"PARTIAL_OBSERVED"},{ticker:"LEGACY",score:70}];
++  await act(async()=>{root.render(<Dashboard/>);await flush()});
++  const textFor=t=>container.querySelector('[data-testid="result-row-'+t+'"]').textContent;
++  expect(textFor("UNKNOWN")).toContain("SQUEEZE UNKNOWN");
++  expect(textFor("UNKNOWN")).not.toContain("0/100");
++  expect(textFor("INVALID")).not.toContain("101/100");
++  expect(textFor("BADTEXT")).not.toContain("99/100");
++  expect(textFor("INVALID")).toContain("SQUEEZE UNKNOWN");
++  expect(textFor("BADTEXT")).toContain("SQUEEZE UNKNOWN");
++  expect(textFor("ZERO")).toContain("SQUEEZE 0/100");
++  expect(textFor("PARTIAL")).toContain("65/100 · PARTIAL");
++  expect(textFor("LEGACY")).toContain("70/100 · UNVERIFIED");
++  const callout=container.querySelector('[data-testid="callout-squeeze-watch"]');
++  expect(callout.textContent).toContain("$LEGACY");
++  expect(callout.textContent).toContain("70/100 · UNVERIFIED");
++  await click('[data-testid="squeeze-leaderboard-section"] > div');
++  const panel=container.querySelector('[data-testid="squeeze-leaderboard-section"]');
++  expect(panel.textContent).toContain("TOP 3");
++  expect(panel.textContent).toContain("#1 $LEGACY");
++  expect(panel.textContent).toContain("70/100 · UNVERIFIED");
++  expect(panel.textContent).toContain("65/100 · PARTIAL");
++  expect(panel.textContent).toContain("0/100");
++  expect(panel.textContent).not.toMatch(/UNKNOWN|INVALID|BADTEXT/);
++});
++
++test("all unknown squeeze evidence does not select a watch ticker", async () => {
++  fixtures["/scan/latest"]={results:[{...row("AAA"),squeeze:{score:0,evidence_status:"UNAVAILABLE"}},row("BBB")]};
++  await act(async()=>{root.render(<Dashboard/>);await flush()});
++  const callout=container.querySelector('[data-testid="callout-squeeze-watch"]');
++  expect(callout.textContent).toContain("UNKNOWN");
++  expect(callout.textContent).not.toContain("$AAA");
++  expect(callout.textContent).not.toContain("$BBB");
++  expect(callout.textContent).not.toContain("0/100");
++});
++
++test("specialist rows preserve partial and unknown squeeze display",async()=>{
++  await act(async()=>{root.render(<ScannerSubtabPanel view="lottery" rows={[
++    {...row("AAA"),squeeze:{score:0,evidence_status:"UNAVAILABLE"}},
++    {...row("BBB"),squeeze:{score:20,evidence_status:"PARTIAL_OBSERVED"}}
++  ]}/>);await flush()});
++  const a=container.querySelector('[data-testid="scanner-family-row-lottery-AAA"]').textContent;
++  const b=container.querySelector('[data-testid="scanner-family-row-lottery-BBB"]').textContent;
++  expect(a).toContain("SQUEEZE UNKNOWN");expect(a).not.toContain("0/100");
++  expect(b).toContain("20/100 · PARTIAL");
++});
+--- a/frontend/src/components/TickerDisplay.test.jsx
++++ b/frontend/src/components/TickerDisplay.test.jsx
+@@ -10,7 +10,7 @@
+ jest.mock("../config", () => ({ API: "/api" }));
+ jest.mock("axios", () => ({ get: jest.fn(), CanceledError: class extends Error { constructor(message) { super(message); this.name = "CanceledError"; } } }));
+ jest.mock("./TradingViewMiniChart", () => () => <div>Chart fixture</div>);
+-jest.mock("./CrtShell", () => ({ tokens: {}, CrtShell: ({ children, headerRight }) => <main>{headerRight}{children}</main>, Card: ({ children }) => <section>{children}</section>, Stat: ({ label, value }) => <div>{label}{value}</div> }));
++jest.mock("./CrtShell", () => ({ tokens: {}, CrtShell: ({ children, headerRight }) => <main>{headerRight}{children}</main>, Card: ({ children }) => <section>{children}</section>, Stat: ({ label, value, sub }) => <div>{label}{value}{sub}</div> }));
+ 
+ let root, container;
+ const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+@@ -205,3 +205,16 @@
+   expect(container.textContent).not.toContain("$918.00");
+   expect(container.textContent).toContain("HEURISTIC CONFIDENCE");
+ });
++
++test.each([
++  [{score:0,evidence_status:"UNAVAILABLE",band:"unknown"},"UNKNOWN"],
++  [{score:0,evidence_status:"COMPLETE_OBSERVED",band:"low"},"0/100"],
++  [{score:65,evidence_status:"PARTIAL_OBSERVED",band:"medium"},"65/100 · PARTIAL"],
++  [{score:70,band:"high"},"70/100 · UNVERIFIED"],
++  [{score:"90"},"UNKNOWN"],[{score:-1},"UNKNOWN"],[{score:101},"UNKNOWN"],
++  [{score:99,evidence_status:"INVALID"},"UNKNOWN"],[null,"UNKNOWN"]
++])("profile distinguishes saved squeeze evidence %j",async(sq,display)=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url==="/api/ticker/AAA"?{ticker:"AAA",price:12.5,squeeze:sq}: {}}));
++  await act(async()=>{root.render(<TickerPage/>);await flush()});
++  expect(container.textContent).toContain("SQUEEZE"+display);
++});
