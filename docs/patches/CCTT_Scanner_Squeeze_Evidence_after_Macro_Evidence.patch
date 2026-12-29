@@ -1,0 +1,376 @@
+--- a/backend/services/squeeze.py
++++ b/backend/services/squeeze.py
+@@ -13,12 +13,39 @@
+ """
+ from __future__ import annotations
+ from datetime import datetime, timedelta, timezone
++from math import isfinite
+ from typing import Any
+ 
+ from .db import get_db
+ 
+ 
++def finite_number(value: Any) -> float | None:
++    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
++        return None
++    try:
++        v = float(value)
++        return v if isfinite(v) else None
++    except (TypeError, ValueError, OverflowError):
++        return None
++
++
++def nonnegative(value: Any) -> float | None:
++    v = finite_number(value)
++    return v if v is not None and v >= 0 else None
++
++
++def observation_clock(value: Any) -> datetime | None:
++    if not isinstance(value, str):
++        return None
++    try:
++        ts = datetime.fromisoformat(value)
++        return ts.astimezone(timezone.utc) if ts.tzinfo is not None else None
++    except (TypeError, ValueError, OverflowError):
++        return None
++
++
+ def _normalize(v: float | None, lo: float, hi: float) -> float:
++    v = nonnegative(v)
+     if v is None:
+         return 0.0
+     v = max(lo, min(hi, v))
+@@ -27,34 +54,44 @@
+ 
+ async def record_short_observation(ticker: str, short_pct: float | None) -> None:
+     """Persist short_pct sample so we can compute 30d rate-of-change."""
++    short_pct = nonnegative(short_pct)
+     if short_pct is None:
+         return
+     db = get_db()
++    now = datetime.now(timezone.utc)
+     await db.short_history.insert_one({
+         "ticker": ticker.upper(),
+-        "short_pct": float(short_pct),
+-        "ts": datetime.now(timezone.utc).isoformat(),
++        "short_pct": short_pct,
++        "ts": now.isoformat(),
++        "timestamp_basis": "OBSERVED_LOCAL_RECEIPT_NOT_REPORT_DATE",
++        "report_date_status": "UNVERIFIED",
+     })
+     # Trim old samples beyond 60 days
+-    cutoff = (datetime.now(timezone.utc) - timedelta(days=60)).isoformat()
++    cutoff = (now - timedelta(days=60)).isoformat()
+     await db.short_history.delete_many({"ticker": ticker.upper(), "ts": {"$lt": cutoff}})
+ 
+ 
+ async def _short_30d_change(ticker: str, current_pct: float | None) -> float | None:
++    current_pct = nonnegative(current_pct)
+     if current_pct is None:
+         return None
+     db = get_db()
+-    cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
++    now = datetime.now(timezone.utc)
++    oldest, cutoff = now - timedelta(days=60), now - timedelta(days=30)
+     doc = await db.short_history.find_one(
+-        {"ticker": ticker.upper(), "ts": {"$lte": cutoff}},
++        {"ticker": ticker.upper(), "ts": {"$gte": oldest.isoformat(), "$lte": cutoff.isoformat()}},
+         sort=[("ts", -1)],
+     )
+-    if not doc:
++    if not isinstance(doc, dict) or doc.get("ticker") != ticker.upper():
+         return None
+-    old = float(doc.get("short_pct", 0))
+-    if old <= 0:
++    observed = observation_clock(doc.get("ts"))
++    old = nonnegative(doc.get("short_pct"))
++    if observed is None or not oldest <= observed <= cutoff or old is None or old <= 0:
+         return None
+-    return (current_pct - old) / old  # fraction
++    # Reject an unrepresentable observation/delta rather than letting NaN or
++    # infinity earn points. These are local observation dates, not reported SI dates.
++    roc = finite_number((current_pct - old) / old)
++    return roc if roc is not None and finite_number(roc * 100) is not None else None
+ 
+ 
+ def _band(score: int) -> tuple[str, str]:
+@@ -69,17 +106,24 @@
+ 
+ async def compute_squeeze(ticker: str, short_pct: float | None, fund: dict[str, Any]) -> dict[str, Any]:
+     """Returns {score:int, band:str, emoji:str, components:{...}}."""
+-    avg_vol = (fund or {}).get("avg_volume") or 0
+-    float_shares = (fund or {}).get("float_shares") or 0
++    fund = fund if isinstance(fund, dict) else {}
++    short_pct = nonnegative(short_pct)
++    avg_vol = nonnegative(fund.get("avg_volume"))
++    float_shares = nonnegative(fund.get("float_shares"))
+ 
+-    # Days-to-cover: compute from short_pct, float, and average volume when available.
+-    dtc = (fund or {}).get("short_ratio")
++    # Preserve a measured zero; derive only from valid positive denominators.
++    dtc = nonnegative(fund.get("short_ratio"))
++    dtc_basis = "REPORTED_RATIO" if dtc is not None else "UNAVAILABLE"
+     if dtc is None and short_pct and avg_vol and float_shares:
+-        short_shares = float_shares * (short_pct / 100.0)
+-        dtc = short_shares / max(1, avg_vol)
++        short_shares = finite_number(float_shares * (short_pct / 100.0))
++        dtc = nonnegative(short_shares / max(1, avg_vol)) if short_shares is not None else None
++        if dtc is not None:
++            dtc_basis = "DERIVED_SHORT_FLOAT_VOLUME"
+ 
+-    # Rate-of-change in short %
+-    roc = await _short_30d_change(ticker, short_pct)
++    # Rate-of-change in observed short %; no history read for missing current input.
++    roc = finite_number(await _short_30d_change(ticker, short_pct)) if short_pct is not None else None
++    if roc is not None and finite_number(roc * 100) is None:
++        roc = None
+ 
+     # Borrow-rate proxy (1.0 if short_pct grew >20% in 30d, else linear)
+     if roc is None:
+@@ -94,18 +138,28 @@
+     base = (si_norm * 0.35) + (dtc_norm * 0.30) + (borrow_score * 0.20) + (roc_norm * 0.15)
+     score = int(round(min(100, base * 100)))
+     band, emoji = _band(score)
++    evidence_status = ("UNAVAILABLE" if short_pct is None and dtc is None
++                       else "COMPLETE_OBSERVED" if short_pct is not None and dtc is not None and roc is not None
++                       else "PARTIAL_OBSERVED")
++    # Keep the existing numeric-zero no-credit contract for downstream scores.
++    # Unknown evidence must not be presented as a measured low squeeze score.
++    if evidence_status == "UNAVAILABLE":
++        band, emoji = "unknown", ""
+ 
+     return {
+         "score": score,
+         "band": band,
+         "emoji": emoji,
++        "evidence_status": evidence_status,
+         "components": {
+             "short_pct": short_pct,
+             "days_to_cover": round(dtc, 1) if dtc is not None else None,
++            "days_to_cover_basis": dtc_basis,
+             "source": (fund or {}).get('short_source'),
+             "source_fetched_at": (fund or {}).get('short_source_fetched_at'),
+             "report_date_status": 'UNVERIFIED',
+             "rate_of_change_30d": round(roc * 100, 1) if roc is not None else None,
++            "rate_of_change_basis": "OBSERVATION_CLOCK_NOT_REPORT_DATE" if roc is not None else "UNAVAILABLE",
+             "borrow_score": round(borrow_score, 2),
+         },
+     }
+@@ -120,11 +174,12 @@
+     rows = []
+     for r in last.get("results", []):
+         sq = r.get("squeeze") or {}
+-        if sq.get("score") is not None:
++        if sq.get("score") is not None and sq.get("evidence_status") != "UNAVAILABLE":
+             rows.append({
+                 "ticker": r["ticker"],
+                 "score": sq["score"],
+                 "band": sq.get("band"),
++                "evidence_status": sq.get("evidence_status"),
+                 "emoji": sq.get("emoji"),
+                 "components": sq.get("components"),
+                 "price": r.get("price"),
+--- a/backend/services/scanner.py
++++ b/backend/services/scanner.py
+@@ -80,10 +80,20 @@
+         x = by_ticker.setdefault(t, {"ticker": t, "signals": []})
+         if "high_short_interest" not in x["signals"]:
+             x["signals"].append("high_short_interest")
+-        x["short_summary"] = {key: s.get(key) for key in (
++        short_summary = {key: s.get(key) for key in (
+             'short_float_pct', 'short_ratio', 'float_shares', 'average_volume',
+             'source', 'discovery_fetched_at', 'short_float_membership_bound',
+         )}
++        invalid = []
++        for key in ('short_float_pct', 'short_ratio', 'float_shares', 'average_volume'):
++            value = short_summary[key]
++            if value is not None and (squeeze_mod.nonnegative(value) is None
++                    or (key == 'short_float_pct' and not isinstance(value, (int, float)))):
++                short_summary[key] = None
++                invalid.append(key)
++        if invalid:
++            short_summary["invalid_numeric_fields"] = invalid
++        x["short_summary"] = short_summary
+ 
+     for e in raw.get("upcoming_earnings", []):
+         t = e["ticker"]
+@@ -138,17 +148,25 @@
+ 
+ 
+ def _short_pct(x: dict) -> float | None:
+-    s = (x.get("short_summary") or {}).get("short_float_pct")
+-    if isinstance(s, (int, float)):
+-        return float(s)
+-    return None
++    summary = x.get("short_summary")
++    s = summary.get("short_float_pct") if isinstance(summary, dict) else None
++    # Keep the scanner's numeric-only source contract and allow real short
++    # interest above 100% of float. Invalid/nonfinite/negative is absent.
++    return squeeze_mod.nonnegative(s) if isinstance(s, (int, float)) else None
+ 
+ 
+ def _squeeze_inputs(fund: dict, short_summary: dict) -> dict:
+     """Carry observed short-source fields together without substituting SO for float."""
+-    inputs = dict(fund)
++    inputs = dict(fund) if isinstance(fund, dict) else {}
++    short_summary = short_summary if isinstance(short_summary, dict) else {}
++    rejected = short_summary.get("invalid_numeric_fields")
++    rejected = rejected if isinstance(rejected, list) else []
+     for source_key, target_key in (('short_ratio', 'short_ratio'), ('float_shares', 'float_shares'), ('average_volume', 'avg_volume')):
+-        if short_summary.get(source_key) is not None:
++        if source_key in rejected:
++            # A known-invalid measured field cannot silently inherit a more
++            # favorable direct value from the unrelated fundamentals provider.
++            inputs[target_key] = None
++        elif short_summary.get(source_key) is not None:
+             inputs[target_key] = short_summary[source_key]
+     inputs['short_source'] = short_summary.get('source')
+     inputs['short_source_fetched_at'] = short_summary.get('discovery_fetched_at')
+--- /dev/null
++++ b/backend/tests/test_squeeze_evidence.py
+@@ -0,0 +1,145 @@
++"""The scanner's short-interest scoring boundary, with no real DB/broker."""
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++import json
++import pytest
++from services import scanner, squeeze
++
++@pytest.fixture
++def short_db(monkeypatch):
++    history=SimpleNamespace(insert_one=AsyncMock(),delete_many=AsyncMock(),find_one=AsyncMock(return_value=None))
++    db=Mock(return_value=SimpleNamespace(short_history=history))
++    monkeypatch.setattr(squeeze,"get_db",db)
++    return history,db
++
++def historical(pct=10,days=31,**overrides):
++    doc={"ticker":"FIXTURE","short_pct":pct,"ts":(datetime.now(timezone.utc)-timedelta(days=days)).isoformat()}
++    doc.update(overrides)
++    return doc
++
++@pytest.mark.parametrize("value",[True,False,float("nan"),float("inf"),float("-inf"),-1,1<<1024,{},[],None,"30"])
++def test_scanner_short_percent_boundary(value):
++    assert scanner._short_pct({"short_summary":{"short_float_pct":value}}) is None
++
++@pytest.mark.parametrize("value",[0,1,25,150])
++def test_valid_short_pct_including_over_float(value):
++    assert scanner._short_pct({"short_summary":{"short_float_pct":value}})==value
++
++@pytest.mark.parametrize("summary",[True,["invalid"],42])
++def test_malformed_short_summary_does_not_crash(summary):
++    assert scanner._short_pct({"short_summary":summary}) is None
++
++@pytest.mark.parametrize("value",[True,False,float("nan"),float("inf"),float("-inf"),-1,"bad",{},[],None])
++async def test_invalid_short_observation_not_persisted(value,short_db):
++    history,db=short_db
++    await squeeze.record_short_observation("fixture",value)
++    db.assert_not_called()
++    history.insert_one.assert_not_awaited()
++    history.delete_many.assert_not_awaited()
++
++@pytest.mark.parametrize("value",[0,150])
++async def test_valid_observation_keeps_zero_and_no_invented_report_date(value,short_db):
++    history,_=short_db
++    await squeeze.record_short_observation("fixture",value)
++    doc=history.insert_one.await_args.args[0]
++    assert doc["ticker"]=="FIXTURE" and doc["short_pct"]==value
++    assert doc["report_date_status"]=="UNVERIFIED"
++    assert doc["timestamp_basis"]=="OBSERVED_LOCAL_RECEIPT_NOT_REPORT_DATE"
++    assert "report_date" not in doc
++    history.delete_many.assert_awaited_once()
++
++@pytest.mark.parametrize("v",[float("nan"),float("inf"),float("-inf"),True,False,-1,"bad",{},[]])
++async def test_bad_input_no_squeeze_credit_and_no_invalid_json(v,short_db):
++    history,_=short_db
++    r=await squeeze.compute_squeeze("fixture",v,{"short_ratio":v})
++    assert r["score"]==0
++    assert r["evidence_status"]=="UNAVAILABLE"
++    assert r["components"]["short_pct"] is None and r["components"]["days_to_cover"] is None
++    assert r["components"]["rate_of_change_30d"] is None
++    history.find_one.assert_not_awaited()
++    json.dumps(r,allow_nan=False)
++
++@pytest.mark.parametrize("doc",[
++    None,[],historical(pct=None),historical(pct="bad"),historical(pct=True),historical(pct=-1),
++    historical(pct=0),historical(pct=float("nan")),historical(pct=float("inf")),
++    historical(ticker="OTHER"),historical(ts="bad"),historical(ts="2025-01-01T00:00:00"),
++    historical(days=29),historical(days=61),historical(days=-1),historical(pct=1e-320),
++])
++async def test_invalid_history_does_not_create_roc_or_crash(doc,short_db):
++    history,_=short_db
++    history.find_one.return_value=doc
++    r=await squeeze.compute_squeeze("fixture",25,{"short_ratio":4.5})
++    assert r["components"]["rate_of_change_30d"] is None
++    assert r["components"]["rate_of_change_basis"]=="UNAVAILABLE"
++    # Score is exactly the old missing-ROC heuristic, not corrupted history.
++    assert r["score"]==int(round((20/45*.35+3.5/19*.30+.3*.20)*100))
++    json.dumps(r,allow_nan=False)
++
++async def test_valid_historical_formula_and_receipt_identity_preserved(short_db):
++    history,_=short_db
++    history.find_one.return_value=historical(20,31)
++    r=await squeeze.compute_squeeze("fixture",25,{"short_ratio":4.5})
++    assert r["components"]["rate_of_change_30d"]==25
++    assert r["components"]["rate_of_change_basis"]=="OBSERVATION_CLOCK_NOT_REPORT_DATE"
++    expected=round((20/45*.35+3.5/19*.30+.5*.20+.5*.15)*100)
++    assert r["score"]==expected and r["evidence_status"]=="COMPLETE_OBSERVED"
++    assert r["components"]["report_date_status"]=="UNVERIFIED"
++    assert r["components"]["days_to_cover_basis"]=="REPORTED_RATIO"
++    assert history.find_one.await_args.args[0]["ticker"]=="FIXTURE"
++    assert set(history.find_one.await_args.args[0]["ts"])=={"$gte","$lte"}
++
++async def test_rate_decrease_not_positive_credit(short_db):
++    history,_=short_db
++    history.find_one.return_value=historical(40,31)
++    r=await squeeze.compute_squeeze("fixture",20,{"short_ratio":4.5})
++    assert r["components"]["rate_of_change_30d"]==-50
++    assert r["components"]["borrow_score"]==0
++
++@pytest.mark.parametrize("vol,fl",[(0,4000000),(-1000,4000000),(True,4000000),(10000,False),(float("nan"),4000000),(10000,float("inf")),("bad",4000000),(10000,-1)])
++async def test_bad_denominator_no_invented_dtc(vol,fl,short_db):
++    r=await squeeze.compute_squeeze("fixture",25,{"avg_volume":vol,"float_shares":fl})
++    assert r["components"]["days_to_cover"] is None
++    assert r["components"]["days_to_cover_basis"]=="UNAVAILABLE"
++
++async def test_valid_derived_and_explicit_zero_dtc(short_db):
++    fund={"avg_volume":100000,"float_shares":4000000}
++    r=await squeeze.compute_squeeze("fixture",25,fund)
++    assert r["components"]["days_to_cover"]==10
++    assert r["components"]["days_to_cover_basis"]=="DERIVED_SHORT_FLOAT_VOLUME"
++    r=await squeeze.compute_squeeze("fixture",25,{**fund,"short_ratio":0})
++    assert r["components"]["days_to_cover"]==0
++    assert r["components"]["days_to_cover_basis"]=="REPORTED_RATIO"
++    assert r["evidence_status"]=="PARTIAL_OBSERVED"
++
++async def test_bad_fund_structure_no_crash(short_db):
++    r=await squeeze.compute_squeeze("fixture",None,[1,2])
++    assert r["score"]==0 and r["evidence_status"]=="UNAVAILABLE"
++
++def test_invalid_source_cells_not_sent_as_numeric_to_claude_or_persisted():
++    raw={"high_short_interest":[{"ticker":"FIXTURE","short_float_pct":float("nan"),"short_ratio":True,
++                                 "float_shares":-10,"average_volume":100000,"source":"FINVIZ_HIGH_SHORT"}]}
++    candidate=scanner._aggregate_market_signals(raw)["FIXTURE"]
++    summary=candidate["short_summary"]
++    assert set(summary["invalid_numeric_fields"])=={"short_float_pct","short_ratio","float_shares"}
++    assert all(summary[k] is None for k in summary["invalid_numeric_fields"])
++    assert summary["average_volume"]==100000
++    assert candidate["signals"]==["high_short_interest"]
++    assert scanner._short_pct(candidate) is None
++    inputs=scanner._squeeze_inputs({"short_ratio":80,"float_shares":4000000},summary)
++    assert inputs["short_ratio"] is None and inputs["float_shares"] is None
++    json.dumps(summary,allow_nan=False)
++
++def test_missing_source_cell_retains_legacy_fundamental_fallback():
++    inputs=scanner._squeeze_inputs({"short_ratio":4.5},{"short_ratio":None})
++    assert inputs["short_ratio"]==4.5
++
++async def test_leaderboard_excludes_explicit_unavailable_not_measured_zero(monkeypatch):
++    results=[{"ticker":"MISSING","squeeze":{"score":0,"evidence_status":"UNAVAILABLE"}},
++             {"ticker":"ZERO","squeeze":{"score":0,"evidence_status":"PARTIAL_OBSERVED"}},
++             {"ticker":"LEGACY","squeeze":{"score":14}}]
++    get=AsyncMock(return_value={"results":results})
++    monkeypatch.setattr(squeeze,"get_db",lambda:SimpleNamespace(scan_results=SimpleNamespace(find_one=get)))
++    rows=await squeeze.squeeze_leaderboard()
++    assert [r["ticker"] for r in rows]==["LEGACY","ZERO"]
++    assert rows[1]["evidence_status"]=="PARTIAL_OBSERVED"
