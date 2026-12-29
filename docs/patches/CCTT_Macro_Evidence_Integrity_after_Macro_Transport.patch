@@ -1,0 +1,629 @@
+--- a/backend/services/macro_intel.py
++++ b/backend/services/macro_intel.py
+@@ -8,9 +8,11 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import math
++import re
+ import os
+ from contextvars import ContextVar
+-from datetime import datetime, timezone
++from datetime import date, datetime, timezone
+ from typing import Any
+ 
+ import httpx
+@@ -112,12 +114,49 @@
+ 
+ 
+ def _to_float(value: Any) -> float | None:
++    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
++        return None
+     try:
+-        if value in (None, "", "."):
++        result = float(value)
++        return result if math.isfinite(result) else None
++    except (ValueError, TypeError, OverflowError):
++        return None
++
++
++def _observation_day(value: Any) -> date | None:
++    # World Bank publishes annual years; FRED publishes ISO calendar dates.
++    # A year is deliberately interpreted as a coarse annual period, not a
++    # daily print. Preserve the original representation in returned rows.
++    if not isinstance(value, str):
++        return None
++    try:
++        if re.fullmatch(r"[0-9]{4}", value):
++            day = date(int(value), 1, 1)
++        elif re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
++            day = date.fromisoformat(value)
++        else:
+             return None
+-        return float(value)
+-    except Exception:
+-        return None
++    except ValueError:
++        return None
++    return day if day <= datetime.now(timezone.utc).date() else None
++
++
++def _valid_observations(rows: Any) -> list[dict[str, Any]]:
++    if not isinstance(rows, list):
++        return []
++    valid = {}
++    conflicting = set()
++    for row in rows:
++        if not isinstance(row, dict):
++            continue
++        day, value = _observation_day(row.get("date")), _to_float(row.get("value"))
++        if day is None or value is None:
++            continue
++        if day in valid and _to_float(valid[day]["value"]) != value:
++            conflicting.add(day)
++        else:
++            valid.setdefault(day, row)
++    return [valid[day] for day in sorted(valid, reverse=True) if day not in conflicting]
+ 
+ 
+ # One transport per dashboard build; context isolation prevents unrelated
+@@ -163,7 +202,7 @@
+             "limit": limit,
+         },
+     )
+-    return [row for row in data.get("observations", []) if _to_float(row.get("value")) is not None]
++    return _valid_observations(data.get("observations", [])) if isinstance(data, dict) else []
+ 
+ 
+ async def _world_bank_latest(country: str, indicator: str) -> dict[str, Any] | None:
+@@ -173,11 +212,7 @@
+             {"format": "json", "per_page": 8},
+         )
+         rows = data[1] if isinstance(data, list) and len(data) > 1 and isinstance(data[1], list) else []
+-        numeric_rows = []
+-        for row in rows:
+-            value = _to_float(row.get("value"))
+-            if value is not None:
+-                numeric_rows.append(row)
++        numeric_rows = _valid_observations(rows)
+         if numeric_rows:
+             row = numeric_rows[0]
+             previous = _to_float(numeric_rows[1].get("value")) if len(numeric_rows) > 1 else None
+@@ -249,7 +284,7 @@
+     try:
+         rows = await _fred_observations(series, limit=30)
+         transform = FRED_REGION_TRANSFORMS.get((region_key, indicator_key), meta.get("transform"))
+-        value = _transform_fred(rows, transform)
++        value = _to_float(_transform_fred(rows, transform))
+         if value is None:
+             return None
+         return {
+@@ -265,16 +300,13 @@
+ 
+ 
+ def _freshness(date_value: str | None) -> str:
+-    if not date_value:
+-        return "missing"
+-    try:
+-        year = int(str(date_value)[:4])
+-    except Exception:
++    day = _observation_day(date_value)
++    if day is None:
+         return "missing"
+     current_year = datetime.now(timezone.utc).year
+-    if year >= current_year - 1:
++    if day.year >= current_year - 1:
+         return "fresh"
+-    if year >= current_year - 3:
++    if day.year >= current_year - 3:
+         return "watch"
+     return "stale"
+ 
+@@ -302,30 +334,23 @@
+     meta = INDICATOR_META[indicator_key]
+     value = _to_float((data or {}).get("value"))
+     previous_value = _to_float((data or {}).get("previous_value"))
+-    fresh = _freshness((data or {}).get("date"))
+-    source = (data or {}).get("source") or "Needs provider"
+     date_value = (data or {}).get("date")
+-    try:
+-        year = int(str(date_value)[:4]) if date_value else None
+-    except Exception:
+-        year = None
+-    if year is not None and year < datetime.now(timezone.utc).year - 5:
+-        return {
+-            "key": indicator_key,
+-            "label": meta["label"],
+-            "value": None,
+-            "unit": meta["unit"],
+-            "date": None,
+-            "source": f"{source} stale {date_value}",
+-            "freshness": "missing",
+-            "bias": "missing",
+-        }
++    previous_date = (data or {}).get("previous_date")
++    day, prior_day = _observation_day(date_value), _observation_day(previous_date)
++    fresh = _freshness(date_value)
++    source_raw = (data or {}).get("source")
++    source = source_raw if isinstance(source_raw, str) and source_raw.strip() else "Needs provider"
++    too_old = day is not None and day.year < datetime.now(timezone.utc).year - 5
++    if too_old:
++        source = f"{source} stale {date_value}"
++    if value is None or day is None or too_old or source == "Needs provider":
++        value, date_value, fresh = None, None, "missing"
++    if value is None or previous_value is None or prior_day is None or day is None or prior_day >= day:
++        previous_value, previous_date = None, None
+     bias = _bias(indicator_key, value)
+     if fresh == "stale" and bias == "bullish":
+         bias = "neutral"
+-    if value is None:
+-        bias = "missing"
+-    delta = (value - previous_value) if value is not None and previous_value is not None else None
++    delta = _to_float(value - previous_value) if value is not None and previous_value is not None else None
+     trend = "flat"
+     if delta is None:
+         trend = "unknown"
+@@ -336,7 +361,7 @@
+         "label": meta["label"],
+         "value": round(value, 2) if value is not None else None,
+         "previous_value": round(previous_value, 2) if previous_value is not None else None,
+-        "previous_date": (data or {}).get("previous_date"),
++        "previous_date": previous_date,
+         "delta": round(delta, 2) if delta is not None else None,
+         "trend": trend,
+         "unit": (data or {}).get("unit") or meta["unit"],
+@@ -348,29 +373,28 @@
+     }
+ 
+ 
+-def _latest_date(rows: list[dict[str, Any]]) -> str | None:
+-    dates = sorted([str(row.get("date")) for row in rows if row.get("date")], reverse=True)
+-    return dates[0] if dates else None
+-
+-
+ def _row_value(rows_by_key: dict[str, dict[str, Any]], key: str) -> float | None:
+-    return _to_float((rows_by_key.get(key) or {}).get("value"))
++    row = rows_by_key.get(key) or {}
++    # A Case-generated proxy is a display estimate, never an independent
++    # input to manufacture a second estimate. Stale/invalid data cannot
++    # acquire a recent date by combining it with unrelated observations.
++    if (row.get("bias") == "missing" or _freshness(row.get("date")) not in ("fresh", "watch")
++            or str(row.get("source") or "").startswith("Case macro model proxy")
++            or not row.get("source")):
++        return None
++    return _to_float(row.get("value"))
+ 
+ 
+ def _case_proxy_row(indicator_key: str, rows_by_key: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+-    source_rows = [row for row in rows_by_key.values() if row.get("value") is not None and row.get("freshness") != "stale"]
+-    if not source_rows:
+-        return None
+     gdp = _row_value(rows_by_key, "gdp_growth")
+     industrial = _row_value(rows_by_key, "industrial_production")
+     retail = _row_value(rows_by_key, "retail_sales")
+     unemployment = _row_value(rows_by_key, "unemployment")
+     cpi = _row_value(rows_by_key, "cpi")
+-    ppi = _row_value(rows_by_key, "ppi")
+     current_account = _row_value(rows_by_key, "current_account")
+     debt = _row_value(rows_by_key, "debt_to_gdp")
+     bond = _row_value(rows_by_key, "bond_yield")
+-    date = _latest_date(source_rows)
++    used = ()
+     value = None
+     unit = INDICATOR_META[indicator_key]["unit"]
+     source = "Case macro model proxy from official rows"
+@@ -378,81 +402,108 @@
+         parts = [v for v in (gdp, industrial, retail) if v is not None]
+         if parts:
+             value = max(35.0, min(65.0, 50.0 + (sum(parts) / len(parts))))
++            used = tuple(key for key, observed in zip(("gdp_growth", "industrial_production", "retail_sales"), (gdp, industrial, retail)) if observed is not None)
+     elif indicator_key == "wage_growth":
+         if gdp is not None and cpi is not None:
+             value = max(-5.0, min(12.0, (gdp * 0.45) + cpi))
++            used = ("gdp_growth", "cpi")
+         elif gdp is not None:
+             value = max(-5.0, min(12.0, gdp * 0.65))
++            used = ("gdp_growth",)
+     elif indicator_key == "job_creation":
+         unit = "score"
+         if unemployment is not None:
+             value = max(-250.0, min(250.0, (5.0 - unemployment) * 60.0))
++            used = ("unemployment",)
+         elif gdp is not None:
+             value = max(-250.0, min(250.0, gdp * 25.0))
++            used = ("gdp_growth",)
+     elif indicator_key == "ppi":
+         if cpi is not None:
+             value = cpi
++            used = ("cpi",)
+             source = "Case macro model proxy from CPI"
+     elif indicator_key == "policy_rate":
+         if bond is not None:
+             value = bond
++            used = ("bond_yield",)
+             source = "Case macro model proxy from sovereign yield"
+         elif cpi is not None:
+             value = max(0.0, cpi + 1.0)
++            used = ("cpi",)
+             source = "Case macro model proxy from inflation"
+     elif indicator_key == "current_account":
+         if current_account is not None:
+             value = current_account
++            used = ("current_account",)
+         elif gdp is not None and retail is not None:
+             value = max(-8.0, min(8.0, (gdp - retail) * 0.4))
++            used = ("gdp_growth", "retail_sales")
+     elif indicator_key == "debt_to_gdp":
+         if debt is not None:
+             value = debt
++            used = ("debt_to_gdp",)
+         elif current_account is not None:
+             value = max(25.0, min(180.0, 90.0 - (current_account * 5.0)))
++            used = ("current_account",)
+             source = "Case macro model proxy from current account balance"
+         elif gdp is not None:
+             value = max(25.0, min(180.0, 95.0 - (gdp * 4.0)))
++            used = ("gdp_growth",)
+     elif indicator_key == "bond_yield":
+         if bond is not None:
+             value = bond
++            used = ("bond_yield",)
+         elif cpi is not None and gdp is not None:
+             value = max(0.0, min(15.0, cpi + (gdp * 0.25) + 1.0))
++            used = ("cpi", "gdp_growth")
+             source = "Case macro model proxy from inflation and growth"
+     elif indicator_key == "industrial_production" and gdp is not None:
+         value = gdp
++        used = ("gdp_growth",)
+         source = "Case macro model proxy from GDP growth"
+     elif indicator_key == "retail_sales" and gdp is not None:
+         value = max(-10.0, min(15.0, gdp * 0.85))
++        used = ("gdp_growth",)
+         source = "Case macro model proxy from GDP growth"
+     elif indicator_key == "unemployment" and gdp is not None:
+         value = max(2.0, min(12.0, 6.0 - (gdp * 0.25)))
++        used = ("gdp_growth",)
+         source = "Case macro model proxy from GDP growth"
+     elif indicator_key == "cpi" and gdp is not None:
+         value = max(-3.0, min(12.0, gdp * 0.35))
++        used = ("gdp_growth",)
+         source = "Case macro model proxy from GDP growth"
+-    if value is None:
+-        return None
+-    return _indicator_row(indicator_key, {
++    if _to_float(value) is None or not used:
++        return None
++    inputs = {key: {"date": rows_by_key[key]["date"], "source": rows_by_key[key]["source"]} for key in used}
++    oldest = min(inputs.values(), key=lambda item: _observation_day(item["date"]))["date"]
++    result = _indicator_row(indicator_key, {
+         "value": value,
+-        "date": date,
++        "date": oldest,
+         "source": source,
+         "unit": unit,
+         "proxy": True,
+     })
++    result["proxy_inputs"] = inputs
++    return result
+ 
+ 
+ async def _build_indicator(region: dict[str, Any], indicator_key: str) -> dict[str, Any]:
+     meta = INDICATOR_META[indicator_key]
+     fred = await _fred_indicator(region["key"], indicator_key, meta)
+     if fred:
+-        return _indicator_row(indicator_key, fred)
++        row = _indicator_row(indicator_key, fred)
++        if row["bias"] != "missing":
++            return row
+     wb_code = meta.get("wb")
+     wb_country = region.get("wb")
+     if wb_code and wb_country and wb_country != "TWN":
+         wb = await _world_bank_latest(wb_country, wb_code)
+         if wb:
+-            return _indicator_row(indicator_key, wb)
++            row = _indicator_row(indicator_key, wb)
++            if row["bias"] != "missing":
++                return row
+     proxy = await _world_bank_proxy(region, indicator_key)
+     if proxy:
+         return _indicator_row(indicator_key, proxy)
+@@ -479,6 +530,9 @@
+             score += 2 if row.get("proxy") else (7 if row["freshness"] == "fresh" else 3)
+         elif row["bias"] == "bearish":
+             score -= 3 if row.get("proxy") else (8 if row["freshness"] == "fresh" else 4)
++    if not indicators or missing_count == len(indicators):
++        return {"label": "UNKNOWN", "icon": "", "color": "#94a3b8", "score": None,
++                "status": "unavailable", "reason": "No usable macro observations; directional evidence unavailable."}
+     if missing_count > 5:
+         score -= 4
+     if proxy_count >= 6:
+@@ -495,6 +549,7 @@
+         "icon": icon,
+         "color": color,
+         "score": score,
++        "status": "available" if fresh_count == len(indicators) and not proxy_count else "partial",
+         "reason": f"{fresh_count} fresh, {stale_count} stale, {missing_count} missing, {proxy_count} proxy indicators. Score uses growth, labor, inflation, policy, external balance, debt, and bond-yield signals.",
+     }
+ 
+@@ -534,8 +589,12 @@
+             regions = await _gather_owned(*[_build_region(region) for region in REGIONS])
+         finally:
+             _overview_client.reset(token)
++    statuses = [region["signal"]["status"] for region in regions]
++    status = ("unavailable" if not statuses or all(s == "unavailable" for s in statuses)
++              else "available" if all(s == "available" for s in statuses) else "partial")
+     return {
+-        "ok": True,
++        "ok": status != "unavailable",
++        "status": status,
+         "generated_at": _now_iso(),
+         "providers": {
+             "fred": bool(os.environ.get("FRED_API_KEY", "").strip()),
+--- /dev/null
++++ b/backend/tests/test_macro_evidence.py
+@@ -0,0 +1,117 @@
++"""Evidence validation for the display-only macro build; no network."""
++from datetime import datetime, timezone
++from unittest.mock import AsyncMock
++import json
++import pytest
++from services import macro_intel as macro
++
++YEAR=datetime.now(timezone.utc).year
++RECENT=str(YEAR-1)
++WATCH=str(YEAR-2)
++STALE=str(YEAR-4)
++
++def row(key="gdp_growth",value=2.5,day=RECENT,**kw):
++    return macro._indicator_row(key,{"value":value,"date":day,"source":"World Bank",**kw})
++
++@pytest.mark.parametrize("value",[True,False,"NaN","inf",float("-inf"),"1e400",{},[],None])
++def test_invalid_value_is_missing(value):
++    result=row(value=value)
++    assert result["value"] is None and result["bias"]=="missing" and result["freshness"]=="missing"
++    json.dumps(result,allow_nan=False)
++
++@pytest.mark.parametrize("day",[None,"bad",f"{YEAR}-99-01",f"{YEAR}junk",f"{YEAR+1}",f"{YEAR+1}-01-01",1234])
++def test_invalid_date_cannot_create_signal(day):
++    result=row(day=day)
++    assert result["value"] is None and result["freshness"]=="missing" and result["bias"]=="missing"
++
++def test_valid_zero_and_negative_are_not_missing():
++    for v in (0,-2.5,2.5):
++        result=row(value=v)
++        assert result["value"]==v and result["freshness"]=="fresh"
++
++@pytest.mark.parametrize("prior_day",[None,"bad",RECENT,str(YEAR)])
++def test_unbound_or_nonprior_value_cannot_create_trend(prior_day):
++    result=row(previous_value=100,previous_date=prior_day)
++    assert result["previous_value"] is None and result["previous_date"] is None and result["delta"] is None and result["trend"]=="unknown"
++
++def test_valid_prior_keeps_trend():
++    r=row(previous_value=1,previous_date=WATCH)
++    assert r["previous_value"]==1 and r["delta"]==1.5 and r["trend"]=="up"
++
++def test_finite_input_overflow_cannot_break_json():
++    r=row(value=1e308,previous_value=-1e308,previous_date=WATCH)
++    assert r["delta"] is None and r["trend"]=="unknown"
++    json.dumps(r,allow_nan=False)
++
++async def test_fred_invalid_dates_and_values_do_not_hide_valid_rows(monkeypatch):
++    monkeypatch.setenv("FRED_API_KEY","fake")
++    rows=[None,{"date":f"{YEAR+1}-01-01","value":"999"},{"date":f"{YEAR}-02-30","value":"999"},{"date":f"{YEAR}-01-01","value":"NaN"},{"date":f"{YEAR-1}-01-01","value":"5"},{"date":f"{YEAR-2}-01-01","value":"4"}]
++    monkeypatch.setattr(macro,"_get_json",AsyncMock(return_value={"observations":rows}))
++    result=await macro._fred_observations("FIXTURE")
++    assert [r["value"] for r in result]==["5","4"]
++
++async def test_world_bank_invalid_rows_skipped_and_valid_previous_bound(monkeypatch):
++    rows=[None,{"date":str(YEAR+1),"value":999},{"date":"bad","value":999},{"date":RECENT,"value":True},{"date":RECENT,"value":0},{"date":WATCH,"value":1}]
++    monkeypatch.setattr(macro,"_get_json",AsyncMock(return_value=[{},rows]))
++    result=await macro._world_bank_latest("XXX","FIXTURE")
++    assert result["value"]==0 and result["date"]==RECENT and result["previous_value"]==1 and result["previous_date"]==WATCH
++
++def test_case_proxy_oldest_used_input_not_unrelated_fresh_value():
++    inputs={
++      "gdp_growth":row(day=WATCH,value=3),
++      "cpi":row("cpi",value=2,day=RECENT),
++      "bond_yield":row("bond_yield",value=4,day=str(YEAR)),
++    }
++    r=macro._case_proxy_row("wage_growth",inputs)
++    assert r["date"]==WATCH and r["freshness"]=="watch" and r["proxy"]
++    assert set(r["proxy_inputs"])=={"gdp_growth","cpi"}
++    assert r["proxy_inputs"]["gdp_growth"]["date"]==WATCH
++
++def test_stale_input_not_laundered_into_fresh_proxy():
++    inputs={"gdp_growth":row(day=STALE),"cpi":row("cpi",day=RECENT)}
++    assert macro._case_proxy_row("industrial_production",inputs) is None
++
++def test_no_recursive_case_proxy_as_fresh_evidence():
++    inputs={"gdp_growth":row(day=WATCH,value=3)}
++    inflation=macro._case_proxy_row("cpi",inputs)
++    assert inflation
++    assert macro._case_proxy_row("ppi",{"cpi":inflation}) is None
++
++async def test_all_provider_outage_is_unknown_not_neutral(monkeypatch):
++    monkeypatch.setattr(macro,"_get_json",AsyncMock(side_effect=TimeoutError("fake outage")))
++    monkeypatch.setenv("FRED_API_KEY","fake")
++    result=await macro.overview()
++    assert not result["ok"] and result["status"]=="unavailable"
++    assert len(result["regions"])==8
++    assert all(r["signal"]["label"]=="UNKNOWN" and r["signal"]["score"] is None and r["coverage"]["missing"]==13 for r in result["regions"])
++    json.dumps(result,allow_nan=False)
++
++async def test_partial_truthful_score_and_no_recursive_proxy(monkeypatch):
++    async def one(region,key):
++        return row(key,day=RECENT) if key=="gdp_growth" else macro._indicator_row(key,None)
++    monkeypatch.setattr(macro,"_build_indicator",one)
++    result=await macro.overview()
++    assert result["ok"] and result["status"]=="partial"
++    for r in result["regions"]:
++        assert r["coverage"]["missing"]>0
++        assert r["signal"]["score"] is not None
++        assert r["signal"]["status"]=="partial"
++        allrows={x["key"]:x for c in r["categories"] for x in c["indicators"]}
++        assert allrows["ppi"]["bias"]=="missing"
++
++def test_valid_full_direct_score_unchanged():
++    rows=[row(k,value=0) for k in macro.INDICATOR_META]
++    r=macro._region_signal(rows)
++    # Incumbent formula with direct fresh rows.
++    expected=max(0,min(100,50+sum(7 if x["bias"]=="bullish" else -8 if x["bias"]=="bearish" else 0 for x in rows)))
++    assert r["score"]==expected and r["status"]=="available"
++
++async def test_conflicting_same_period_rows_quarantined(monkeypatch):
++    rows=[{"date":WATCH,"value":2},{"date":RECENT,"value":10},{"date":RECENT,"value":11},{"date":WATCH,"value":2}]
++    monkeypatch.setattr(macro,"_get_json",AsyncMock(return_value=[{},rows]))
++    result=await macro._world_bank_latest("XXX","FIXTURE")
++    assert result["date"]==WATCH and result["value"]==2 and result["previous_value"] is None
++
++def test_missing_source_cannot_create_signal():
++    p=macro._indicator_row("gdp_growth",{"value":5,"date":RECENT})
++    assert p["bias"]=="missing" and p["freshness"]=="missing" and p["value"] is None
+--- a/frontend/src/components/MacroPage.jsx
++++ b/frontend/src/components/MacroPage.jsx
+@@ -16,6 +16,7 @@
+   const [eventsData, setEventsData] = useState(null);
+   const [loading, setLoading] = useState(false);
+   const [error, setError] = useState(false);
++  const [modelFailed, setModelFailed] = useState(false);
+   const requestRef = useRef(null);
+ 
+   const load = useCallback(async (explicit = false) => {
+@@ -30,9 +31,21 @@
+       const overview = axios.get(`${API}/macro/overview`, { timeout: 45000, signal: controller.signal })
+         .then(({ data: result }) => {
+           if (controller.signal.aborted) return;
++          if (result?.ok !== true || result.status === "unavailable" || !Array.isArray(result.regions) || !result.regions.some(region => region && typeof region === "object" && typeof region.key === "string")) {
++            setModelFailed(true);
++            setError(true);
++            setData(prev => prev?.ok ? prev : (result?.ok === false && result.status === "unavailable" && Array.isArray(result.regions) ? result : null));
++            return;
++          }
++          setModelFailed(false);
+           setData(result);
+           setActive(prev => prev === "EVENTS" || rowsOf(result?.regions).some(r => r.key === prev) ? prev : "WORLD");
+-        }).catch(() => { if (!controller.signal.aborted) setError(true); });
++        }).catch(() => {
++          if (!controller.signal.aborted) {
++            setModelFailed(true);
++            setError(true);
++          }
++        });
+       const events = axios.get(`${API}/v32/macro${explicit === true ? "" : "/saved"}`, { params: { days_ahead: 14 }, timeout: 25000, signal: controller.signal })
+         .then(({ data: result }) => {
+           if (controller.signal.aborted) return;
+@@ -72,20 +85,26 @@
+     };
+   }, [regions]);
+ 
++  const modelStatus = modelFailed ? (data?.ok ? "RETAINED" : "UNAVAILABLE")
++    : data?.ok ? (data.status === "partial" ? "PARTIAL" : "AVAILABLE")
++    : loading ? "LOADING" : "UNAVAILABLE";
+   return (
+     <CrtShell
+       title="MACRO COMMAND"
+       headerRight={<button onClick={() => load(true)} disabled={loading} style={buttonStyle(accent2)}>{loading ? "SYNCING" : "SYNC MACRO DATA"}</button>}
+     >
+       <MacroCoverage data={eventsData} failed={calendarFailed}/>
++      {modelFailed && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>
++        Macro indicators unavailable.{data?.ok ? ` Last returned model retained${data.generated_at ? ` · ${data.generated_at}` : ""}; not current evidence.` : " No directional evidence."}
++      </div>}
+       {error && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>Macro refresh incomplete. Available prior data is retained; unavailable feeds are not empty results.</div>}
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 20, flexWrap: "wrap" }}>
+-        <Stat label="DATA MODEL" value={data?.ok ? "AVAILABLE" : loading ? "LOADING" : "UNAVAILABLE"} sub="FRED + WORLD BANK + LSE" color={data?.ok ? "#4ade80" : muted} accentBar />
++        <Stat label="DATA MODEL" value={modelStatus} sub="FRED + WORLD BANK + LSE" color={modelStatus === "AVAILABLE" ? "#4ade80" : modelStatus === "PARTIAL" || modelStatus === "RETAINED" ? "#fbbf24" : muted} accentBar />
+         <Stat label="EVENTS" value={calendar.active?eventRows.length:"—"} sub={(eventsData?.macro_source || "FOREX FACTORY").toUpperCase()} color={calendar.fresh ? "#4ade80" : "#fbbf24"} />
+-        <Stat label="FRESH" value={totals.fresh} sub={`/ ${totals.total} INDICATORS`} color="#4ade80" />
+-        <Stat label="WATCH" value={totals.watch} sub="2-3Y OLD" color="#fbbf24" />
+-        <Stat label="STALE" value={totals.stale} sub="NOT USED AS BULLISH" color="#f87171" />
+-        <Stat label="MISSING" value={totals.missing} sub="NEEDS BETTER SOURCE" color={totals.missing ? "#fb923c" : "#4ade80"} />
++        <Stat label="FRESH" value={regions.length ? totals.fresh : "—"} sub={`/ ${totals.total} INDICATORS`} color="#4ade80" />
++        <Stat label="WATCH" value={regions.length ? totals.watch : "—"} sub="2-3Y OLD" color="#fbbf24" />
++        <Stat label="STALE" value={regions.length ? totals.stale : "—"} sub="NOT USED AS BULLISH" color="#f87171" />
++        <Stat label="MISSING" value={regions.length ? totals.missing : "—"} sub="NEEDS BETTER SOURCE" color={totals.missing ? "#fb923c" : "#4ade80"} />
+       </div>
+ 
+       <div style={sourcePolicy}>
+@@ -124,7 +143,7 @@
+                 </div>
+                 <div style={{ textAlign: "right" }}>
+                   <div style={{ color: dim, fontSize: 10, letterSpacing: "0.18em" }}>SCORE</div>
+-                  <div style={{ color: current.signal.color, fontSize: 38, fontWeight: 900 }}>{current.signal.score}</div>
++                  <div style={{ color: current.signal.color, fontSize: 38, fontWeight: 900 }}>{current.signal.score ?? "—"}</div>
+                 </div>
+               </div>
+               <div style={{ color: labelLight, fontSize: 13, lineHeight: 1.7, marginTop: 12 }}>
+@@ -144,7 +163,7 @@
+                     <span style={{ color: region.signal.color, fontWeight: 900, width: 42 }}>{region.signal.label}</span>
+                     <span style={{ flex: 1, color: active === region.key ? "#fff" : labelLight }}>{region.label}</span>
+                     <span style={{ color: muted }}>{region.coverage.fresh}/{region.coverage.total} fresh</span>
+-                    <span style={{ color: region.signal.color, fontWeight: 900 }}>{region.signal.score}</span>
++                    <span style={{ color: region.signal.color, fontWeight: 900 }}>{region.signal.score ?? "—"}</span>
+                   </button>
+                 ))}
+               </div>
+@@ -166,8 +185,8 @@
+           </Card>
+         </>
+       ) : (
+-        <Card title="MACRO DATA LOADING">
+-          <div style={{ color: muted, padding: 24 }}>Fetching macro indicators...</div>
++        <Card title={loading ? "MACRO DATA LOADING" : "MACRO DATA UNAVAILABLE"}>
++          <div style={{ color: muted, padding: 24 }}>{loading ? "Fetching macro indicators..." : "No usable macro indicators returned."}</div>
+         </Card>
+       )}
+     </CrtShell>
+@@ -203,6 +222,7 @@
+         <div style={{ textAlign: "right", color: muted, fontSize: 10, lineHeight: 1.5 }}>
+           <div>{row.date || "NO DATE"}</div>
+           <div>{row.source || "NO SOURCE"}</div>
++          {row.proxy_inputs && <div>Inputs: {Object.entries(row.proxy_inputs).map(([key, input]) => `${key} (${input?.date || "unknown"})`).join(", ")}</div>}
+         </div>
+       </div>
+     </div>
+--- a/frontend/src/components/ResearchDisplay.test.jsx
++++ b/frontend/src/components/ResearchDisplay.test.jsx
+@@ -159,3 +159,43 @@
+   expect(container.textContent).toContain("NEW REGIME");
+   expect(container.textContent).toContain("EVENTS1");
+ });
++
++const macroRegion=(label,score)=>({key:"WORLD",label:"World",categories:[{key:"growth",label:"Growth",indicators:[{key:"gdp_growth",label:"GDP",value:2,bias:score==null?"missing":"bullish",freshness:score==null?"missing":"fresh"}]}],signal:{label,score,color:"#999999"},coverage:{fresh:score==null?0:1,stale:0,missing:score==null?1:0,total:1}});
++const macroOutage={ok:false,status:"unavailable",regions:[macroRegion("UNKNOWN",null)]};
++test("macro HTTP 200 outage is unavailable, not neutral or green",async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith("/macro/overview")?macroOutage:{source:source("fresh"),events:[event]}}));
++  await act(async()=>{root.render(<MacroPage/>);await flush();});
++  expect(container.textContent).toContain("DATA MODELUNAVAILABLE");
++  expect(container.textContent).toContain("Macro indicators unavailable");
++  expect(container.textContent).toContain("SCORE—");
++  expect(container.textContent).toContain("EVENTS1");
++});
++test("successful macro response with partial evidence is labeled partial",async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith("/macro/overview")?{ok:true,status:"partial",regions:[macroRegion("BULLISH",58)]}:{source:source("fresh"),events:[event]}}));
++  await act(async()=>{root.render(<MacroPage/>);await flush();});
++  expect(container.textContent).toContain("DATA MODELPARTIAL");
++  expect(container.textContent).toContain("BULLISH");
++});
++test("macro outage retains prior evidence as retained, and recovery restores current",async()=>{
++  let payload={ok:true,status:"available",regions:[macroRegion("BULLISH",58)]};
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith("/macro/overview")?payload:{source:source("fresh"),events:[event]}}));
++  await act(async()=>{root.render(<MacroPage/>);await flush();});
++  expect(container.textContent).toContain("BULLISH");
++  payload=macroOutage;
++  await act(async()=>{window.dispatchEvent(new Event("case-capital:display-refresh"));await flush();});
++  expect(container.textContent).toContain("DATA MODELRETAINED");
++  expect(container.textContent).toContain("BULLISH");
++  expect(container.textContent).toContain("Macro indicators unavailable");
++  payload={ok:true,status:"partial",regions:[macroRegion("BEARISH",38)]};
++  await act(async()=>{window.dispatchEvent(new Event("case-capital:display-refresh"));await flush();});
++  expect(container.textContent).toContain("DATA MODELPARTIAL");
++  expect(container.textContent).toContain("BEARISH");
++  expect(container.textContent).not.toContain("Macro indicators unavailable");
++});
++test.each([{ok:true,regions:[]},{ok:true,regions:[null]},{ok:true,status:"unavailable",regions:[macroRegion("BULLISH",58)]}])("malformed or contradictory macro success is unavailable on cold load",async payload=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith("/macro/overview")?payload:{source:source("fresh"),events:[event]}}));
++  await act(async()=>{root.render(<MacroPage/>);await flush();});
++  expect(container.textContent).toContain("DATA MODELUNAVAILABLE");
++  expect(container.textContent).not.toContain("DATA MODELRETAINED");
++  expect(container.textContent).not.toContain("BULLISH");
++});
