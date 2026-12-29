@@ -1,0 +1,226 @@
+diff --git a/backend/services/pm_brain.py b/backend/services/pm_brain.py
+index 73b0417..742c927 100644
+--- a/backend/services/pm_brain.py
++++ b/backend/services/pm_brain.py
+@@ -6,6 +6,7 @@ summary is rendered exclusively from fields present in that packet.
+ """
+ from __future__ import annotations
+ 
++from collections import Counter
+ from datetime import datetime, timezone
+ from typing import Any
+ 
+@@ -149,17 +150,61 @@ def render_synopsis(observation: dict[str, Any]) -> str:
+     return " ".join(parts)
+ 
+ 
++_PRIOR_PROFILE_BATCH_SIZE = 24
++
++
++async def _recommendations_with_prior(db, recommendations):
++    """Bounded prior-memory reads for distinct ticker observations.
++
++    Only this fenced PM-cycle writer updates the prior action/score fields;
++    the portfolio monitor writes separate portfolio telemetry. Repeated PM
++    tickers still read one at a time so they see each preceding write. If
++    legacy profile identity is noncanonical or duplicated, retain the
++    incumbent individual lookup; never turn a failed read into no history.
++    """
++    rows = [(ticker, row) for row in recommendations
++            if isinstance(row, dict) and (ticker := _ticker(row))]
++    counts = Counter(ticker for ticker, _ in rows)
++    profiles = db.pm_company_profiles
++    for start in range(0, len(rows), _PRIOR_PROFILE_BATCH_SIZE):
++        chunk = rows[start:start + _PRIOR_PROFILE_BATCH_SIZE]
++        unique = [ticker for ticker, _ in chunk if counts[ticker] == 1]
++        priors = {}
++        if len(unique) > 1:
++            loaded = await profiles.find(
++                {"ticker": {"$in": unique}},
++                {"_id": 0, "ticker": 1, "latest_action": 1, "latest_pm_score": 1},
++            ).to_list(None)
++            if not isinstance(loaded, list):
++                raise ValueError("Invalid PM prior profile batch")
++            priors = dict.fromkeys(unique)
++            seen = set()
++            for profile in loaded:
++                ticker = profile.get("ticker") if isinstance(profile, dict) else None
++                if not isinstance(ticker, str) or ticker not in unique:
++                    # The compatibility matcher permits legacy array-valued
++                    # tickers. Preserve its original individual lookups.
++                    priors.clear()
++                    break
++                if ticker in seen:
++                    priors.pop(ticker, None)
++                else:
++                    priors[ticker] = profile
++                    seen.add(ticker)
++        for ticker, row in chunk:
++            prior = priors[ticker] if ticker in priors else await profiles.find_one(
++                {"ticker": ticker}, {"_id": 0}
++            )
++            yield ticker, row, prior
++
++
+ async def record_pm_cycle(pm_payload: dict[str, Any], *, cycle_id: str, observed_at: str | None = None) -> dict[str, Any]:
+     """Persist one decision/evidence observation per ticker in a PM cycle."""
+     db = get_db()
+     observed_at = observed_at or _now()
+     written = 0
+     action_counts: dict[str, int] = {}
+-    for row in pm_payload.get("recommendations") or []:
+-        if not isinstance(row, dict) or not _ticker(row):
+-            continue
+-        ticker = _ticker(row)
+-        prior = await db.pm_company_profiles.find_one({"ticker": ticker}, {"_id": 0})
++    async for ticker, row, prior in _recommendations_with_prior(db, pm_payload.get("recommendations") or []):
+         observation = build_observation(row, cycle_id=cycle_id, observed_at=observed_at, prior=prior)
+         observation["mode"] = pm_payload.get("mode") or "UNKNOWN"
+         observation_id = f"pm-observation:{cycle_id}:{ticker}"
+diff --git a/backend/tests/test_pm_memory_prior_batch.py b/backend/tests/test_pm_memory_prior_batch.py
+new file mode 100644
+index 0000000..5500e76
+--- /dev/null
++++ b/backend/tests/test_pm_memory_prior_batch.py
+@@ -0,0 +1,141 @@
++"""Mock database delays; keep every decision and profile write unchanged."""
++import asyncio
++import copy
++import hashlib
++import json
++import time
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++
++from services import pm_brain, postgres_store as pg, portfolio_manager, terminal_cycle
++from test_claude_audit_lock_reporting import cycle_case
++from test_equity_handoff_quote_receipts import setup as setup_cycle
++
++REAL_RECORD = pm_brain.record_pm_cycle
++OBSERVED = "2026-12-29T15:00:00+00:00"
++
++
++class Collection:
++    def __init__(self, name, docs, calls, writes, delay, fail_bulk=False):
++        self.name=name
++        self.docs=copy.deepcopy(docs)
++        self.calls=calls
++        self.writes=writes
++        self.delay=delay
++        self.fail_bulk=fail_bulk
++    async def find_one(self, query, projection):
++        self.calls.append((self.name,"one",copy.deepcopy(query)))
++        await asyncio.sleep(self.delay)
++        return next((pg._project(copy.deepcopy(d),projection) for d in self.docs if pg._matches(d,query)),None)
++    def find(self, query, projection):
++        async def to_list(length):
++            self.calls.append((self.name,"batch",copy.deepcopy(query)))
++            await asyncio.sleep(self.delay)
++            if self.fail_bulk: raise TimeoutError("fixture profile storage unavailable")
++            docs=[pg._project(copy.deepcopy(d),projection) for d in self.docs if pg._matches(d,query)]
++            return docs if length is None else docs[:length]
++        return SimpleNamespace(to_list=to_list)
++    async def update_one(self, query, update, upsert=False):
++        self.writes.append((self.name,copy.deepcopy(query),copy.deepcopy(update),upsert))
++        await asyncio.sleep(self.delay)
++        current=next((d for d in self.docs if pg._matches(d,query)),None)
++        if current is None:
++            if not upsert:return SimpleNamespace(matched_count=0)
++            current=dict(query)
++            pg.PostgresCollection._apply_update(current,update,inserted=True)
++            self.docs.append(current)
++            return SimpleNamespace(matched_count=0,upserted_id="synthetic")
++        pg.PostgresCollection._apply_update(current,update,inserted=False)
++        return SimpleNamespace(matched_count=1)
++
++
++def memory(monkeypatch,profiles,delay=.002,fail_bulk=False):
++    calls,writes=[],[]
++    db=SimpleNamespace(**{name:Collection(name,profiles if name=="pm_company_profiles" else [],calls,writes,delay,fail_bulk)
++        for name in ("pm_company_profiles","pm_company_observations","pm_decision_ledger")})
++    monkeypatch.setattr(pm_brain,"get_db",lambda:db)
++    monkeypatch.setattr(pm_brain,"stamped",lambda doc:{**doc,"created_at":OBSERVED,"feature_version":"fixture"})
++    return db,calls,writes
++
++
++def row(ticker,action="WATCH",score=70,**extra):
++    return {"ticker":ticker,"action":action,"pm_score":score,"price":10,
++            "stop":9,"target":18,"allocation_usd":6 if action=="STARTER" else 0,
++            "source_scan":"CORE","scanner_family":"CORE",**extra}
++
++
++def prior(ticker,score=65,action="WATCH"):
++    return {"ticker":ticker,"latest_pm_score":score,"latest_action":action,"unused":"wide payload"}
++
++
++def digest(writes):
++    return hashlib.sha256(json.dumps(writes,sort_keys=True,separators=(",",":")).encode()).hexdigest()
++
++
++async def test_full_cycle_84_tickers_batched_prior_reads_and_unchanged_writes(monkeypatch,cycle_case):
++    broker,trades,other_db,pm_clock=setup_cycle(monkeypatch,cycle_case,delay=.02)
++    # PM freeze includes 2 discretionary-approved, 82 WATCH names.
++    rows=[row("SYN","STARTER",80),row("TST","STARTER",82)]+[row(f"W{i:03}",score=70+i%10) for i in range(82)]
++    profiles=[prior(r["ticker"],50+i%13) for i,r in enumerate(rows) if i%5!=0]
++    db,calls,writes=memory(monkeypatch,profiles)
++    monkeypatch.setattr(pm_brain,"record_pm_cycle",REAL_RECORD)
++    pm=portfolio_manager.latest_portfolio_plan
++    pm.return_value["recommendations"]=rows
++    pm.return_value["generated_at"]=OBSERVED
++    start=time.monotonic()
++    result=await terminal_cycle._run_full_terminal_scan("offline-memory-batch",cycle_lease=SimpleNamespace(healthy=AsyncMock(return_value=True)))
++    elapsed=(time.monotonic()-start)*1000
++    first=(broker.submit_times[0]-pm_clock[-1])*1000
++    last=(broker.submit_times[-1]-pm_clock[-1])*1000
++    print(f"memory_calls={len(calls)} memory_writes={len(writes)} pm_memory_stage_sec={result['stage_times']['pm_brain_memory']} first_mock_submit_ms={first:.3f} last_mock_submit_ms={last:.3f} cycle_ms={elapsed:.3f} write_digest={digest(writes)}")
++    assert len(writes)==252
++    assert [x["ticker"] for x in result["equity_execution"]["executed"]]==["SYN","TST"]
++    assert len(trades)==2 and all(t["fill_status"]=="PENDING" for t in trades)
++    assert len(db.pm_company_observations.docs)==len(db.pm_decision_ledger.docs)==84
++    assert len(db.pm_company_profiles.docs)==84
++    assert result["ok"]
++    # Read <=24 tickers per bounded batch, never build a huge OR query.
++    assert len(calls)==4 and all(kind=="batch" and len(query["ticker"]["$in"])<=24 for _,kind,query in calls)
++
++
++async def test_repeated_ticker_reads_current_previous_write_and_legacy_duplicate_falls_back(monkeypatch):
++    db,calls,writes=memory(monkeypatch,[prior("A",55),prior("B",61),prior("D",72),prior("D",99),prior("E",44)],delay=0)
++    rows=[row("A","WATCH",60),row("B","STARTER",70),row("A","STARTER",67),row("D","WATCH",71),row("E","STARTER",85)]
++    result=await REAL_RECORD({"recommendations":rows},cycle_id="repeat",observed_at=OBSERVED)
++    assert result["written"]==5
++    print(f"duplicate_write_digest={digest(writes)}")
++    a=next(d for d in db.pm_company_profiles.docs if d["ticker"]=="A")
++    assert "PM action changed from WATCH to STARTER" in a["latest_change_reasons"]
++    assert "PM score rose 7.0 points" in a["latest_change_reasons"]
++    d=next(d for d in db.pm_company_profiles.docs if d["ticker"]=="D")
++    assert "PM score fell 1.0 points" in d["latest_change_reasons"]
++    assert sum(x[1]=="one" and x[2]=={"ticker":"A"} for x in calls)==2
++    assert sum(x[1]=="one" and x[2]=={"ticker":"D"} for x in calls)==1
++    assert len([x for x in calls if x[1]=="batch"])==1
++
++
++async def test_legacy_array_ticker_preserves_old_individual_match(monkeypatch):
++    db,calls,writes=memory(monkeypatch,[prior(["A","B"],50),"ignored"][:-1],delay=0)
++    result=await REAL_RECORD({"recommendations":[row("A",score=60),row("B",score=66)]},cycle_id="arrays",observed_at=OBSERVED)
++    assert result["written"]==2 and len(writes)==6
++    print(f"legacy_array_write_digest={digest(writes)}")
++    assert [x[2] for x in calls if x[1]=="one"]==[{"ticker":"A"},{"ticker":"B"}]
++    assert any(x[1]=="batch" for x in calls)
++
++
++async def test_unavailable_bulk_read_never_invents_empty_prior(monkeypatch):
++    db,calls,writes=memory(monkeypatch,[],delay=0,fail_bulk=True)
++    with pytest.raises(TimeoutError):
++        await REAL_RECORD({"recommendations":[row("A"),row("B")]},cycle_id="failed",observed_at=OBSERVED)
++    assert not writes and len(calls)==1
++
++
++@pytest.mark.parametrize("rows,expected", [([None,{},{"ticker":""}],0),([row("A"),None],1)])
++async def test_zero_or_single_read_unchanged(monkeypatch,rows,expected):
++    db,calls,writes=memory(monkeypatch,[],delay=0)
++    result=await REAL_RECORD({"recommendations":rows},cycle_id="small",observed_at=OBSERVED)
++    assert result["written"]==expected
++    assert len(calls)==expected and all(c[1]=="one" for c in calls)
++    assert len(writes)==3*expected
