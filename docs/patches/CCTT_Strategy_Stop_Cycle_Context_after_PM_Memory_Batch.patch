@@ -1,0 +1,228 @@
+diff --git a/backend/services/stop_engine.py b/backend/services/stop_engine.py
+index 829f784..94f02b2 100644
+--- a/backend/services/stop_engine.py
++++ b/backend/services/stop_engine.py
+@@ -20,6 +20,8 @@ coefficients stored in `tf_stop_engine` based on (calculated_stop_pct vs
+ lowest_price_reached vs realized_pct) per signal-type/sector/score-tier.
+ """
+ from __future__ import annotations
++import asyncio
++import copy
+ import logging
+ import os
+ import statistics
+@@ -121,6 +123,52 @@ async def alpaca_realized_volatility(ticker: str, days: int = 30) -> float | Non
+         return None
+ 
+ 
++class StopEvidenceContext:
++    """One frozen strategy pass; never a persistent price/volatility cache.
++
++    Share only the exact coefficient snapshot and identical historical-bar
++    work. Distinct strategy rows still calculate their own stops. Locks,
++    rather than background tasks, allow cancellation to unwind normally.
++    Missing volatility is retained for this cycle, not promoted to evidence.
++    """
++    def __init__(self):
++        self._coef_lock = asyncio.Lock()
++        self._coef = None
++        self._coef_error = None
++        self._vol_locks = {}
++        self._vol_values = {}
++        self._vol_errors = {}
++
++    async def coefficients(self):
++        async with self._coef_lock:
++            if self._coef_error is not None:
++                raise self._coef_error
++            if self._coef is None:
++                try:
++                    self._coef = copy.deepcopy(await _ensure_coefficients())
++                except Exception as exc:
++                    self._coef_error = exc
++                    raise
++            return self._coef
++
++    async def realized_volatility(self, ticker: str, days: int):
++        # Exact existing Alpaca 1Day/IEX/raw request; no execution quote,
++        # provider substitution or cross-cycle reuse.
++        symbol = ticker.upper()
++        key = (symbol, days, "Alpaca", "1Day", "iex", "raw")
++        lock = self._vol_locks.setdefault(key, asyncio.Lock())
++        async with lock:
++            if key in self._vol_errors:
++                raise self._vol_errors[key]
++            if key not in self._vol_values:
++                try:
++                    self._vol_values[key] = await alpaca_realized_volatility(symbol, days=days)
++                except Exception as exc:
++                    self._vol_errors[key] = exc
++                    raise
++            return self._vol_values[key]
++
++
+ def _score_tier(score: float) -> str:
+     if score >= 50:
+         return "50+"
+@@ -156,6 +204,7 @@ async def compute_stop(
+     hold_window_days: int | None,
+     sector: str | None,
+     instrument: str = "fractional",
++    context: StopEvidenceContext | None = None,
+ ) -> dict[str, Any]:
+     """Return {'stop_price', 'stop_pct', 'breakdown'} for the given trade.
+ 
+@@ -163,7 +212,7 @@ async def compute_stop(
+     for the Trade Floor Engine's recalibrator (the recalibrator reads
+     realized outcomes per breakdown.signal_tier/sector/etc and adjusts
+     the coefficient table)."""
+-    coef = await _ensure_coefficients()
++    coef = await context.coefficients() if context is not None else await _ensure_coefficients()
+     breakdown: dict[str, Any] = {"base_pct": coef["base_pct"]}
+     stop_pct = float(coef["base_pct"])
+ 
+@@ -214,7 +263,7 @@ async def compute_stop(
+     breakdown["combo_delta"] = combo_delta
+ 
+     # Alpaca 30d realized vol
+-    vol = await alpaca_realized_volatility(ticker, days=30)
++    vol = await context.realized_volatility(ticker, 30) if context is not None else await alpaca_realized_volatility(ticker, days=30)
+     vol_delta = 0.0
+     if vol is not None:
+         for b in coef["vol_brackets"]:
+diff --git a/backend/services/strategy_screeners.py b/backend/services/strategy_screeners.py
+index fcb39bf..14ecb74 100644
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -785,6 +785,7 @@ async def run_all(
+     rows = _dedupe(rows)
+     from . import stop_engine
+     semaphore = asyncio.Semaphore(12)
++    stop_context = stop_engine.StopEvidenceContext()
+ 
+     async def enrich_stop(row: dict[str, Any]) -> dict[str, Any]:
+         scanner = row.get("strategy_scanner") or {}
+@@ -808,6 +809,7 @@ async def run_all(
+                     hold_window_days=30,
+                     sector=row.get("sector"),
+                     instrument="options" if scanner.get("family") == "OPTIONS" else "fractional",
++                    context=stop_context,
+                 )
+             except Exception as exc:
+                 row["pm_routable"] = False
+diff --git a/backend/tests/test_strategy_stop_cycle_context.py b/backend/tests/test_strategy_stop_cycle_context.py
+new file mode 100644
+index 0000000..391d5d9
+--- /dev/null
++++ b/backend/tests/test_strategy_stop_cycle_context.py
+@@ -0,0 +1,110 @@
++"""Frozen coefficient and identical provider lookup only; no live pricing."""
++import asyncio
++import copy
++import hashlib
++import json
++import time
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++
++from services import stop_engine as stop, strategy_screeners as screen
++
++
++def rows():
++    result=[]
++    for i in range(24):
++        for lane,family in (("core_lane","CORE"),("option_lane","OPTIONS")):
++            result.append({"ticker":f"S{i:02d}","source_scan":lane,"price":5.0+i/10,
++                "pm_routable":True,"targets":{"target_blended":15.0},"sector":"technology" if i%2 else "healthcare",
++                "signals":["high_short_interest","UNUSUAL_FLOW"] if i%2==0 else ["CONGRESSIONAL_BUY","government_contract_award"],
++                "strategy_scanner":{"screener_id":lane,"family":family,"lane":lane,"native_score":28+i,"pm_routable":True}})
++    # Research/missing-price rows remain visible and must not query vol.
++    result += [{"ticker":"WATCH","source_scan":"watch","price":8,"pm_routable":False,"read_only":True,
++                "strategy_scanner":{"screener_id":"watch","family":"SEC","lane":"RESEARCH","native_score":10,"pm_routable":False}},
++               {"ticker":"NOPRICE","source_scan":"noprice","price":None,"pm_routable":True,
++                "strategy_scanner":{"screener_id":"noprice","family":"LOTTERY","lane":"REVIEW","native_score":66,"pm_routable":True}}]
++    return result
++
++
++def install(monkeypatch,coeff=None,vol=None):
++    monkeypatch.setattr(screen,"get_db",lambda:SimpleNamespace())
++    monkeypatch.setattr(screen,"_lottery_learned_config",AsyncMock(return_value=None))
++    monkeypatch.setattr(screen,"_lottery_family_rows",lambda *a,**kw:rows())
++    for name in ("_independent_options_rows","_pharma_rows","_earnings_rows","_sec_rows"):
++        monkeypatch.setattr(screen,name,AsyncMock(return_value=[]))
++    counts={"coeff":0,"vol":0}
++    async def get_coef():
++        counts["coeff"]+=1
++        await asyncio.sleep(.01)
++        return copy.deepcopy(stop.DEFAULT_COEFFICIENTS if coeff is None else coeff)
++    async def get_vol(ticker,days=30):
++        counts["vol"]+=1
++        await asyncio.sleep(.05)
++        if vol is not None:return vol(ticker)
++        return None if ticker.endswith(("0","5")) else .045
++    monkeypatch.setattr(stop,"_ensure_coefficients",get_coef)
++    monkeypatch.setattr(stop,"alpaca_realized_volatility",get_vol)
++    return counts
++
++
++async def run():
++    return await screen.run_all(scan={"finished_at":"2026-12-29T15:00:00+00:00","results":[]},
++                                lottery_result={"candidates":[]},persist=False)
++
++
++async def test_shared_context_keeps_every_lane_and_risk_plan(monkeypatch):
++    counts=install(monkeypatch)
++    start=time.monotonic()
++    result=await run()
++    ms=(time.monotonic()-start)*1000
++    payload={"candidates":result["candidates"],"summary":result["summary"]}
++    digest=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
++    print(f"coeff_reads={counts['coeff']} vol_reads={counts['vol']} qualification_ms={ms:.3f} risk_payload_digest={digest}")
++    assert len(result["candidates"])==50 and result["summary"]["pm_routable"]==48
++    assert next(r for r in result["candidates"] if r["ticker"]=="NOPRICE")["pm_routable"] is False
++    assert all(r["stop_breakdown"]["realized_vol_30d"] is None for r in result["candidates"] if r["ticker"]=="S00")
++    assert counts=={"coeff":1,"vol":24}
++
++
++async def test_context_is_fresh_each_cycle_and_standalone_calls_unchanged(monkeypatch):
++    counts=install(monkeypatch)
++    await run(); await run()
++    assert counts=={"coeff":2,"vol":48}
++    kw=dict(ticker="S10",entry_price=10,signal_combo=[],score=55,hold_window_days=30,sector="technology")
++    await stop.compute_stop(**kw);await stop.compute_stop(**kw)
++    assert counts=={"coeff":4,"vol":50}
++
++
++async def test_failed_coeff_snapshot_does_not_invent_default_or_retry_per_row(monkeypatch):
++    counts=install(monkeypatch)
++    async def unavailable():
++        counts["coeff"]+=1
++        raise TimeoutError("synthetic coefficient database unavailable")
++    monkeypatch.setattr(stop,"_ensure_coefficients",unavailable)
++    result=await run()
++    assert result["summary"]["pm_routable"]==0
++    assert len(result["candidates"])==50
++    assert counts=={"coeff":1,"vol":0}
++    assert all(any("Stop computation unavailable" in n for n in r["strategy_scanner"]["notes"]) for r in result["candidates"] if r["ticker"].startswith("S"))
++
++
++async def test_cancelled_shared_lookup_no_leaked_task_or_success_cache(monkeypatch):
++    entered=asyncio.Event()
++    calls=[]
++    async def volatile(ticker,days):
++        calls.append((ticker,days))
++        if len(calls)==1:
++            entered.set()
++            await asyncio.Event().wait()
++        return .03
++    monkeypatch.setattr(stop,"alpaca_realized_volatility",volatile)
++    context=stop.StopEvidenceContext()
++    waiter=asyncio.create_task(context.realized_volatility("SYN",30))
++    await entered.wait()
++    waiter.cancel()
++    with pytest.raises(asyncio.CancelledError):await waiter
++    assert await context.realized_volatility("SYN",30)==.03
++    assert await context.realized_volatility("syn",30)==.03
++    assert calls==[("SYN",30),("SYN",30)]
