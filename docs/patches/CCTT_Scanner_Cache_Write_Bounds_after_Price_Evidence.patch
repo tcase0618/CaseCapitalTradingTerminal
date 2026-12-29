@@ -1,0 +1,116 @@
+--- a/backend/services/pricer.py
++++ b/backend/services/pricer.py
+@@ -439,27 +439,37 @@
+     pairs = await asyncio.gather(*[_one(t) for t in clean])
+     db = get_db()
+     now_iso = _now().isoformat()
+-    for t, meta in pairs:
++    # The quote list is deduplicated above, so these are independent cache keys.
++    # Respect the existing two-connection PostgreSQL pool ceiling, and preserve
++    # sequential behavior when the caller explicitly requests one worker.
++    cache_sem = asyncio.Semaphore(max(1, min(2, concurrency)))
++
++    async def _cache_one(t, meta):
+         if meta.get("price") is None:
+-            continue
+-        try:
+-            await db.price_cache.update_one(
+-                {"ticker": t},
+-                {"$set": {
+-                    "ticker": t,
+-                    "price": float(meta["price"]),
+-                    "fetched_at": now_iso,
+-                    "source": meta.get("source"),
+-                    "provider_ts": meta.get("provider_ts"),
+-                    "age_seconds": meta.get("age_seconds"),
+-                    "fresh": meta.get("fresh"),
+-                    "premarket_confirmed": meta.get("premarket_confirmed"),
+-                    "warning": meta.get("warning"),
+-                }},
+-                upsert=True,
+-            )
+-        except Exception:
+-            pass
++            return
++        async with cache_sem:
++            try:
++                await db.price_cache.update_one(
++                    {"ticker": t},
++                    {"$set": {
++                        "ticker": t,
++                        "price": float(meta["price"]),
++                        "fetched_at": now_iso,
++                        "source": meta.get("source"),
++                        "provider_ts": meta.get("provider_ts"),
++                        "age_seconds": meta.get("age_seconds"),
++                        "fresh": meta.get("fresh"),
++                        "premarket_confirmed": meta.get("premarket_confirmed"),
++                        "warning": meta.get("warning"),
++                    }},
++                    upsert=True,
++                )
++            except Exception:
++                # A best-effort cache failure never erases the returned quote.
++                pass
++
++    # Await the whole cache stage: no detached writes racing the next scan.
++    await asyncio.gather(*[_cache_one(t, meta) for t, meta in pairs])
+     return {t: meta for t, meta in pairs}
+ 
+ # Shared HTTP client (created lazily)
+--- a/backend/tests/test_scanner_grouped_quotes.py
++++ b/backend/tests/test_scanner_grouped_quotes.py
+@@ -52,3 +52,53 @@
+ ])
+ def test_ambiguous_research_quotes_cannot_supply_a_price(payload):
+     assert not pricer._equity_quote_index(pricer._quotes(payload), {"ABC"})
++
++
++@pytest.mark.parametrize("concurrency,expected_peak",[(1,1),(2,2),(8,2),(16,2)])
++async def test_valid_price_cache_writes_bounded_and_complete(monkeypatch,concurrency,expected_peak):
++    import asyncio
++    now=datetime(2026,12,28,13,tzinfo=timezone.utc)
++    tickers=[f"TEST{i:03}" for i in range(14)]
++    requested=tickers+[" test001 "," ","NOPE","WRONG"]
++    provider_calls=[]
++    async def quote(t, **kwargs):
++        provider_calls.append(t)
++        if t=="NOPE":
++            return {"ticker":t,"price":None,"fresh":False,"source":"unavailable","execution_eligible":False}
++        if t=="WRONG":
++            return {"ticker":"OTHER","price":1,"fresh":True,"source":"test"}
++        return {"ticker":t,"price":10+int(t[-3:]),"source":"public_quote",
++                "provider_ts":now.isoformat(),"age_seconds":0,"fresh":True,
++                "premarket_confirmed":True,"warning":None,"execution_eligible":True}
++    active=peak=0
++    started=[]; finished=[]
++    async def update(query,patch,*,upsert):
++        nonlocal active,peak
++        assert upsert
++        active+=1;peak=max(peak,active)
++        started.append((query,patch))
++        try:
++            await asyncio.sleep(.003)
++            if query["ticker"]=="TEST005":
++                raise RuntimeError("cache write rejected")
++        finally:
++            active-=1
++            finished.append(query["ticker"])
++    monkeypatch.setattr(pricer,"_public_configured",lambda:False)
++    monkeypatch.setattr(pricer,"_now",lambda:now)
++    monkeypatch.setattr(pricer,"live_price_meta",quote)
++    monkeypatch.setattr(pricer,"get_db",lambda:Obj(price_cache=Obj(update_one=update)))
++    result=await pricer.batch_live_price_meta(requested,concurrency=concurrency)
++    assert set(provider_calls)==set(tickers+["NOPE","WRONG"])
++    assert len(provider_calls)==len(tickers)+2
++    assert list(result)==tickers+["NOPE","WRONG"]
++    assert result["TEST005"]["price"]==15    # cache failure is not quote failure
++    assert result["NOPE"]["price"] is None and result["WRONG"]["price"] is None
++    assert len(started)==len(finished)==len(tickers)
++    assert set(finished)==set(tickers)
++    assert active==0 and peak==expected_peak
++    for query,patch in started:
++        t=query["ticker"]
++        assert patch=={"$set":{"ticker":t,"price":float(10+int(t[-3:])),"fetched_at":now.isoformat(),
++            "source":"public_quote","provider_ts":now.isoformat(),"age_seconds":0,"fresh":True,
++            "premarket_confirmed":True,"warning":None}}
