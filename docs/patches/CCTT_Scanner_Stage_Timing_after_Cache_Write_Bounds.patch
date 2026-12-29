@@ -1,0 +1,276 @@
+--- a/backend/services/scanner.py
++++ b/backend/services/scanner.py
+@@ -225,11 +225,13 @@
+ 
+     await log_activity(f"Scan started ({triggered_by})", "info")
+ 
+-    raw, gov, cong = await asyncio.gather(
++    raw, gov, cong = await timed("signal_collection", asyncio.gather(
+         collect_all_signals(),
+         usaspending.detect_gov_signals(),
+         congress.detect_congress_signals(),
+-    )
++    ))
++
++    section_started = time.monotonic()
+ 
+     by_ticker = _aggregate_market_signals(raw)
+     by_ticker = _merge_gov_signals(by_ticker, gov)
+@@ -249,6 +251,8 @@
+         elif v.get("concentration_provisional"):
+             needs_fund.add(v["ticker"])
+ 
++    stage_times["signal_aggregation"] = round(time.monotonic() - section_started, 3)
++
+     # Provider requests are rate-sensitive under high concurrency — limit to 2 at a time
+     sem = asyncio.Semaphore(2)
+     async def _bounded(tk):
+@@ -257,20 +261,24 @@
+     fundamentals: dict[str, dict] = {}
+     keys = sorted(needs_fund)
+     if keys:
++        t0 = time.monotonic()
+         vals = await asyncio.gather(*[_bounded(k) for k in keys], return_exceptions=True)
+         for k, v in zip(keys, vals):
+             if isinstance(v, Exception):
+                 fundamentals[k] = {}
+             else:
+                 fundamentals[k] = v or {}
+-
++        stage_times["fundamentals"] = round(time.monotonic() - t0, 3)
++
++    section_started = time.monotonic()
+     # Apply 2+ signal pre-filter (after CONCENTRATION_WIN finalization)
+     candidates = _finalize_signals_and_filter(by_ticker, fundamentals)
+     pre_filter_count = len(candidates)
++    stage_times["candidate_filter"] = round(time.monotonic() - section_started, 3)
+     live_price_meta: dict[str, dict[str, Any]] = {}
+     if candidates:
+         try:
+-            live_price_meta = await pricer.batch_live_price_meta([c["ticker"] for c in candidates])
++            live_price_meta = await timed("quote_overlay", pricer.batch_live_price_meta([c["ticker"] for c in candidates]))
+         except Exception as e:
+             logger.warning("scanner live price overlay failed: %s", e)
+             live_price_meta = {}
+@@ -285,6 +293,7 @@
+ 
+     # Compute risk + targets + squeeze + time_target in pure Python (zero Claude tokens)
+     enriched: list[dict[str, Any]] = []
++    section_started = time.monotonic()
+     for c in candidates:
+         ticker = c["ticker"]
+         fund = dict(fundamentals.get(ticker, {}) or {})
+@@ -341,6 +350,8 @@
+             for ct in (c.get("contracts") or [])[:2]
+         ]
+         enriched.append(c)
++    if candidates:
++        stage_times["risk_target_squeeze"] = round(time.monotonic() - section_started, 3)
+ 
+     # Options intelligence — bounded provider concurrency
+     opt_sem = asyncio.Semaphore(2)
+@@ -353,6 +364,7 @@
+                 return None
+ 
+     if enriched:
++        section_started = time.monotonic()
+         opts_results = await asyncio.gather(*[_bounded_opts(s) for s in enriched])
+         for stock, opts in zip(enriched, opts_results):
+             stock["options"] = opts
+@@ -363,9 +375,10 @@
+                     stock["signals"].append("UNUSUAL_FLOW")
+                 if f.get("call_sweep") and "CALL_SWEEP" not in stock["signals"]:
+                     stock["signals"].append("CALL_SWEEP")
++        stage_times["options"] = round(time.monotonic() - section_started, 3)
+ 
+     # Single batched Claude call (only thesis/conviction/horizon/stop_loss/entry/score)
+-    analyses = await claude_service.analyze_batch(enriched)
++    analyses = await timed("analyst_batch", claude_service.analyze_batch(enriched))
+     cache_hits = sum(1 for a in analyses if a.get("cached"))
+     claude_disabled = os.environ.get("DISABLE_CLAUDE_ANALYSIS", "").strip().lower() in {"1", "true", "yes", "on"}
+     fresh_calls = 0 if claude_disabled else (1 if (len(analyses) - cache_hits) > 0 else 0)  # 1 batched call total
+@@ -376,7 +389,8 @@
+     fy_active = time_target.fiscal_year_multiplier_active()
+     _ = fy_active  # used for scan_doc below
+     # Load live learning weights for this scan
+-    live_weights = await learning_engine.get_weights()
++    live_weights = await timed("learning_weights", learning_engine.get_weights())
++    section_started = time.monotonic()
+ 
+     for c in enriched:
+         a = by_t.get(c["ticker"])
+@@ -455,6 +469,7 @@
+     await ticker_hygiene.record_rejections("scanner_final", hygiene["rejected"])
+     final.sort(key=lambda x: (x.get("signal_score", 0), x.get("targets", {}).get("upside_blended") or 0), reverse=True)
+ 
++    stage_times["analysis_merge_and_hygiene"] = round(time.monotonic() - section_started, 3)
+     finished = datetime.now(timezone.utc)
+     db = get_db()
+     scan_doc = stamped({
+@@ -485,7 +500,7 @@
+     v32 = await timed("v32_enrichment", _run_v32_pipeline(final))
+     try:
+         from . import trade_floor as _tf_regime
+-        regime_snapshot = await asyncio.wait_for(_tf_regime.regime_status(), timeout=8.0)
++        regime_snapshot = await timed("regime_snapshot", asyncio.wait_for(_tf_regime.regime_status(), timeout=8.0))
+     except Exception:
+         regime_snapshot = {"status": "unknown", "reason": "regime_unavailable"}
+     for r in final:
+@@ -507,6 +522,7 @@
+     # MUST happen BEFORE inserting scan_doc so DB rows carry trade_score.
+     await timed("trade_score_attachment", _attach_trade_scores(final))
+ 
++    section_started = time.monotonic()
+     signature = _scan_signature(final)
+     previous = await db.scan_results.find_one(
+         {},
+@@ -536,9 +552,10 @@
+             "Fresh scan completed with a new evidence fingerprint."
+         ),
+     }
++    stage_times["signature_and_freshness"] = round(time.monotonic() - section_started, 3)
+     try:
+         from . import candidate_ledger
+-        ledger = await candidate_ledger.build_from_scan(scan_doc, include_external=False, persist=False)
++        ledger = await timed("candidate_ledger", candidate_ledger.build_from_scan(scan_doc, include_external=False, persist=False))
+         scan_doc["candidate_ledger"] = {
+             "cycle_id": ledger.get("cycle_id"),
+             "summary": ledger.get("summary") or {},
+@@ -551,10 +568,23 @@
+             "summary": {"total": len(final), "error": str(e)},
+             "candidates": [],
+         }
++    # Snapshot only completed observations. The existing candidate-ready
++    # timestamp remains the scan identity; the full elapsed time and insert
++    # duration cannot be known until after this write. The aggregate overlaps
++    # the discovery substages and must not be summed with them.
++    scan_doc["core_stage_timing_receipt"] = {
++        "scope": "PRE_SNAPSHOT_INSERT",
++        "as_of": datetime.now(timezone.utc).isoformat(),
++        "candidate_ready_at": finished.isoformat(),
++        "elapsed_sec": round(time.monotonic() - stage_started, 3),
++        "stage_times_sec": dict(stage_times),
++        "aggregate_includes_substages": ["discovery_and_analysis"],
++        "interpretation": "Elapsed wall time, not provider success or execution latency; absent unattempted stages are not zero.",
++    }
+     await timed("core_snapshot_insert", db.scan_results.insert_one(dict(scan_doc)))
+     try:
+         from . import postgres_store
+-        await postgres_store.mirror_document("scan_results", scan_doc)
++        await timed("core_postgres_mirror", postgres_store.mirror_document("scan_results", scan_doc))
+     except Exception:
+         pass
+     # Record P&L tracking rows (one per ticker, signal & options)
+@@ -618,7 +648,7 @@
+             await log_activity("Options Desk auto-execute skipped; ENABLE_OPTIONS_EXECUTION is off", "info")
+     except Exception as e:
+         logger.warning("Options Desk auto-execute status log failed: %s", e)
+-    await db.bot_state.update_one(
++    await timed("core_bot_state", db.bot_state.update_one(
+         {"_id": "state"},
+         {"$set": {
+             "last_scan_at": finished.isoformat(),
+@@ -630,10 +660,10 @@
+             },
+         }},
+         upsert=True,
+-    )
++    ))
+     try:
+         from . import postgres_store
+-        await postgres_store.upsert_snapshot("bot_state", "state", {
++        await timed("core_bot_state_mirror", postgres_store.upsert_snapshot("bot_state", "state", {
+             "_id": "state",
+             "last_scan_at": finished.isoformat(),
+             "last_scan_summary": {
+@@ -642,7 +672,7 @@
+                 "claude_calls_made": fresh_calls,
+                 "claude_cache_hits": cache_hits,
+             },
+-        }, source="scanner")
++        }, source="scanner"))
+     except Exception:
+         pass
+     await log_activity(
+--- a/backend/tests/test_catalyst_timing_receipt.py
++++ b/backend/tests/test_catalyst_timing_receipt.py
+@@ -63,10 +63,13 @@
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize("count",[2,84])
+-async def test_bad_analyst_date_cannot_abort_whole_core_scan(monkeypatch,count):
++@pytest.mark.parametrize("count,overlay_error",[(0,False),(2,False),(84,False),(2,True)])
++async def test_bad_analyst_date_cannot_abort_whole_core_scan(monkeypatch,count,overlay_error):
+     from services import scanner, trade_floor, trade_floor_learning, postgres_store, candidate_ledger
+-    symbols = ["BADDATE", "VALID"] + [f"TEST{i:02d}" for i in range(count-2)]
++    symbols = (["BADDATE", "VALID"] + [f"TEST{i:02d}" for i in range(count-2)]) if count else []
++    # A private monotonic clock avoids altering async scheduling/timestamps.
++    from itertools import count as ticks
++    monkeypatch.setattr(scanner, "time", Obj(monotonic=lambda c=ticks(): next(c) / 10))
+     raw = {"insider_clusters": [], "high_short_interest": [
+         {"ticker": s} for s in symbols], "upcoming_earnings": [
+         {"ticker": s} for s in symbols]}
+@@ -78,6 +81,8 @@
+     mock(scanner.congress, "detect_congress_signals", {})
+     mock(scanner.risk_target, "fetch_fundamentals", {"price": 10, "name": "Synthetic"})
+     mock(scanner.pricer, "batch_live_price_meta", {})
++    if overlay_error:
++        scanner.pricer.batch_live_price_meta.side_effect = RuntimeError("synthetic quote failure")
+     mock(scanner.squeeze_mod, "record_short_observation", None)
+     mock(scanner.squeeze_mod, "compute_squeeze", {"score": 0})
+     monkeypatch.setattr(scanner.risk_target, "compute_risk", Mock(return_value={"score": 4}))
+@@ -106,15 +111,49 @@
+     scan = await scanner.run_scan(auto_execute=False, run_sidecars=False)
+     rows = {r["ticker"]: r for r in scan["results"]}
+     assert set(rows) == set(symbols)
+-    assert rows["BADDATE"]["time_target"]["catalyst_status"] == "UNREPRESENTABLE"
+-    assert rows["VALID"]["time_target"]["catalyst_status"] == "ESTIMATED"
+-    assert rows["VALID"]["signal_score"] == rows["BADDATE"]["signal_score"] == 7
++    if count:
++        assert rows["BADDATE"]["time_target"]["catalyst_status"] == "UNREPRESENTABLE"
++        assert rows["VALID"]["time_target"]["catalyst_status"] == "ESTIMATED"
++        assert rows["VALID"]["signal_score"] == rows["BADDATE"]["signal_score"] == 7
+     db.scan_results.insert_one.assert_awaited_once()
+     persisted = db.scan_results.insert_one.await_args.args[0]["results"]
+     assert len(persisted) == count
+     assert all(r["trade_score"] == 1 for r in persisted)
+-    weight_read.assert_awaited_once_with({"_id":"current"})
++    if count:
++        weight_read.assert_awaited_once_with({"_id":"current"})
++    else:
++        weight_read.assert_not_awaited()
+     scanner.pnl_tracker.record_scan_picks.assert_awaited_once()
++    original = db.scan_results.insert_one.await_args.args[0]
++    receipt = original["core_stage_timing_receipt"]
++    assert receipt["scope"] == "PRE_SNAPSHOT_INSERT"
++    assert receipt["candidate_ready_at"] == original["finished_at"] == scan["finished_at"]
++    assert receipt["as_of"] >= receipt["candidate_ready_at"]
++    assert "core_total_duration_sec" not in original
++    stages = receipt["stage_times_sec"]
++    common = {"signal_collection", "signal_aggregation", "candidate_filter",
++              "analyst_batch", "learning_weights", "analysis_merge_and_hygiene",
++              "discovery_and_analysis", "v32_enrichment", "regime_snapshot",
++              "trade_score_attachment", "signature_and_freshness", "candidate_ledger"}
++    assert common <= stages.keys()
++    conditional = {"fundamentals", "quote_overlay", "risk_target_squeeze", "options"}
++    assert conditional <= stages.keys() if count else not (conditional & stages.keys())
++    assert "core_snapshot_insert" not in stages
++    assert "core_performance_ledger" not in stages
++    assert "learning_display_refresh" not in stages
++    assert all(isinstance(v, (int, float)) and v >= 0 for v in stages.values())
++    assert receipt["elapsed_sec"] >= stages["discovery_and_analysis"]
++    assert scan["core_stage_timing_receipt"] == receipt
++    assert scan["core_stage_times"] == {**stages, **{k:scan["core_stage_times"][k] for k in ("core_snapshot_insert","core_postgres_mirror","core_performance_ledger","core_bot_state","core_bot_state_mirror")}}
++    assert scan["core_total_duration_sec"] >= receipt["elapsed_sec"]
++    db.scan_results.find_one.assert_awaited_once()
++    db.bot_state.update_one.assert_awaited_once()
++    postgres_store.mirror_document.assert_awaited_once()
++    postgres_store.upsert_snapshot.assert_awaited_once()
++    assert scanner.risk_target.fetch_fundamentals.await_count == count
++    assert scanner.pricer.batch_live_price_meta.await_count == bool(count)
++    assert scanner.options_engine.analyze_ticker.await_count == count
++    scanner.claude_service.analyze_batch.assert_awaited_once()
+ 
+ 
+ def test_relative_and_combined_timing_remain_estimates():
