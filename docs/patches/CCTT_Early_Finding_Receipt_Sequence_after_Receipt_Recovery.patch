@@ -1,0 +1,179 @@
+--- a/frontend/src/hooks/useDisplayResource.js
++++ b/frontend/src/hooks/useDisplayResource.js
+@@ -155,7 +155,7 @@
+         syncSession();
+         if (disposed || requestController.signal.aborted || identity !== resourceIdentity) return;
+         if (response.data == null || response.data?.error) throw new Error("Display source returned an unavailable payload");
+-        if (url === API + "/scan/early_finding") verifyEarlyFindingReceipt(response.data);
++        if (url === API + "/scan/early_finding") verifyEarlyFindingReceipt(response.data, snapshot.data);
+         if (response.data?.ok === false) {
+           // A diagnostic can truthfully contain failed checks. Preserve those
+           // details for inspection, but don't record an unsuccessful receipt as
+--- a/frontend/src/hooks/earlyFindingReceipt.js
++++ b/frontend/src/hooks/earlyFindingReceipt.js
+@@ -8,7 +8,19 @@
+ const screen = new Set(["Pass", "Fail", "Unknown"]);
+ const period = new Set(["Current session", "Earlier", "Off session", "Unknown"]);
+ 
+-export function verifyEarlyFindingReceipt(data) {
++// Date.parse truncates fractional seconds to milliseconds. The server emits
++// microseconds; compare the remaining precision when the instants fall in
++// the same millisecond, regardless of offset spelling.
++function isLaterSourceClock(next, previous) {
++  const delta = time(next) - time(previous);
++  if (delta !== 0) return delta > 0;
++  const fraction = value => (value.match(/\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/)?.[1] || "");
++  const a = fraction(next), b = fraction(previous);
++  const width = Math.max(a.length, b.length);
++  return a.padEnd(width, "0") > b.padEnd(width, "0");
++}
++
++export function verifyEarlyFindingReceipt(data, priorReceipt = null) {
+   const reject = () => { throw new Error("Saved scanner receipt is missing or inconsistent"); };
+   if (!data || typeof data !== "object" || data.ok === false || data.error) reject();
+   const asOf = time(data.as_of), latest = time(data.latest);
+@@ -52,4 +64,12 @@
+     if (at >= previous) reject();
+     previous = at;
+   }
++  // An HTTP 200 replay must not replace retained evidence or restart its age.
++  // Reject even an identical receipt: the source has not proved a newer read.
++  // This uses the existing error/backoff path and never triggers another GET.
++  if (priorReceipt && !isLaterSourceClock(data.as_of, priorReceipt.as_of)) {
++    const error = new Error("Saved scanner receipt did not advance");
++    error.code = "EARLY_FINDING_RECEIPT_NOT_NEWER";
++    throw error;
++  }
+ }
+--- a/frontend/src/hooks/earlyFindingReceipt.test.js
++++ b/frontend/src/hooks/earlyFindingReceipt.test.js
+@@ -53,7 +53,7 @@
+   expect(failed.updatedAt).toBe(stamp);
+   expect(failed.error).toBeInstanceOf(Error);
+   expect(failed.refreshing).toBe(false);
+-  const recovered={...receipt(),latest_count:0,rows:[],invalid:0};
++  const recovered={...receipt(),as_of:new Date(Date.now()).toISOString(),latest_count:0,rows:[],invalid:0};
+   axios.get.mockResolvedValueOnce({data:recovered});
+   await r.refresh(true);
+   expect(r.getSnapshot().data).toEqual(recovered);
+--- a/frontend/src/components/EarlyFindingPage.jsx
++++ b/frontend/src/components/EarlyFindingPage.jsx
+@@ -132,7 +132,7 @@
+       <Card title="SCAN EVIDENCE" action={<button style={control} disabled={refreshing} aria-busy={!!refreshing} onClick={() => refresh()}>{refreshing ? "Reading…" : "Refresh"}</button>}>
+         <div role="status" style={{ color: accent }}>
+           {loading ? "Loading saved scans…" : !valid ? "Scan unavailable · status unknown" : !available ? "No usable snapshot · coverage unknown" :
+-            <>{error ? "Latest read failed · retained research · " : ""}Saved scanner · {clock(data.latest)} · {age(data.latest, ageClock, 60)} · {data.snapshots} snapshots
++            <>{error ? (error.code === "EARLY_FINDING_RECEIPT_NOT_NEWER" ? "No newer saved receipt · retained research · " : "Latest read failed · retained research · ") : ""}Saved scanner · {clock(data.latest)} · {age(data.latest, ageClock, 60)} · {data.snapshots} snapshots
+               {!error && data.latest_count === 0 && !data.invalid && " · No hits in latest saved scan"}</>}
+           {refreshing && " · Read pending"}
+           {!!data?.invalid && <> · Partial coverage · {data.invalid} invalid records skipped</>}
+--- a/frontend/src/components/EarlyFindingRecovery.test.js
++++ b/frontend/src/components/EarlyFindingRecovery.test.js
+@@ -25,10 +25,38 @@
+     expect(el.textContent).toContain("Latest read failed · retained research");
+     expect(el.textContent).toContain("DEMO");expect(el.textContent).toContain("LATEST HITS —");
+     expect(resource.getSnapshot().updatedAt).toBe(stamp);expect(button().disabled).toBe(false);
+-    axios.get.mockResolvedValueOnce({data:{...good,rows:[],latest_count:0}});
++    axios.get.mockResolvedValueOnce({data:{...good,as_of:"2026-12-29T03:57:00.000001Z",rows:[],latest_count:0}});
+     await act(async()=>button().click());
+     expect(el.textContent).toContain("No hits in latest saved scan");
+     expect(el.textContent).not.toContain("DEMO");expect(el.textContent).toContain("LATEST HITS 0");
+     expect(axios.get).toHaveBeenCalledTimes(3);expect(button().disabled).toBe(false);
+   }finally{await act(async()=>root.unmount());resource.dispose();el.remove();jest.useRealTimers();}
+ });
++
++test("replayed saved receipt cannot roll back the visible scan age; later receipt restores current evidence",async()=>{
++  jest.useFakeTimers();jest.setSystemTime(new Date(as_of));global.IS_REACT_ACT_ENVIRONMENT=true;
++  sessionStorage.clear();localStorage.clear();axios.get.mockReset();
++  const resource=displayResource(API+"/scan/early_finding",60000);
++  const el=document.createElement("div");document.body.append(el);
++  const root=createRoot(el);
++  try{
++    axios.get.mockResolvedValueOnce({data:good});
++    await act(async()=>root.render(<Page/>));
++    expect(el.textContent).toContain("Stale · 266m");
++    const stamp=resource.getSnapshot().updatedAt;
++    axios.get.mockResolvedValueOnce({data:JSON.parse(JSON.stringify(good))});
++    await act(async()=>jest.advanceTimersByTime(60000));
++    expect(el.textContent).toContain("No newer saved receipt · retained research");
++    expect(el.textContent).toContain("Stale · 267m");
++    expect(el.textContent).toContain("DEMO");expect(el.textContent).toContain("LATEST HITS —");
++    expect(resource.getSnapshot().updatedAt).toBe(stamp);
++    const button=[...el.querySelectorAll("button")].find(b=>b.textContent==="Refresh");
++    expect(button.disabled).toBe(false);
++    axios.get.mockResolvedValueOnce({data:{...good,as_of:"2026-12-29T03:58:00Z"}});
++    await act(async()=>button.click());
++    expect(el.textContent).toContain("Stale · 267m");
++    expect(el.textContent).toContain("LATEST HITS 1");
++    expect(el.textContent).not.toContain("No newer saved receipt");
++    expect(axios.get).toHaveBeenCalledTimes(3);
++  }finally{await act(async()=>root.unmount());resource.dispose();el.remove();jest.useRealTimers();}
++});
+--- /dev/null
++++ b/frontend/src/hooks/earlyFindingSequence.test.js
+@@ -0,0 +1,65 @@
++import axios from "axios";
++import {API} from "../config";
++import {displayResource} from "./useDisplayResource";
++
++jest.mock("axios",()=>({get:jest.fn(),defaults:{headers:{common:{}}}}));
++const baseTime="2026-12-29T03:57:00.123456Z", latest="2026-12-29T03:50:00Z";
++const url=API+"/scan/early_finding";
++const receipt=(as_of=baseTime,ticker="DEMO",scan=latest)=>({as_of,latest:scan,latest_count:1,snapshots:24,rows:[{ticker,events:[{at:scan,index:0,signals:["one","two"],period:"Current session",screen:"Pass"}]}]});
++let r;
++const request=async d=>{axios.get.mockResolvedValueOnce({data:d});await r.refresh(true);return r.getSnapshot();};
++beforeEach(()=>{jest.useFakeTimers();jest.setSystemTime(new Date(baseTime));axios.get.mockReset();sessionStorage.clear();r=displayResource(url,60000);});
++afterEach(()=>{r.dispose();jest.useRealTimers();});
++test.each([
++  ["exact replay",receipt()],
++  ["same instant expressed with a different offset",receipt("2026-12-28T22:57:00.123456-05:00")],
++  ["same clock with different rows",receipt(baseTime,"OTHER")],
++  ["older as_of",receipt("2026-12-29T03:56:00Z","OLDER")],
++  ["microsecond regression",receipt("2026-12-29T03:57:00.123455Z","OLDER")],
++])("%s does not overwrite the last receipt or reset its age",async(_,d)=>{
++  const before=await request(receipt());jest.advanceTimersByTime(60000);
++  const rejected=await request(d);
++  expect(rejected.data).toBe(before.data);
++  expect(rejected.updatedAt).toBe(before.updatedAt);
++  expect(rejected.error).toMatchObject({code:"EARLY_FINDING_RECEIPT_NOT_NEWER"});
++  expect(rejected.refreshing).toBe(false);
++  const next=receipt("2026-12-29T03:58:00Z","NEW");
++  const recovered=await request(next);
++  expect(recovered.data).toEqual(next);
++  expect(recovered.error).toBeNull();
++  expect(recovered.updatedAt).toBeGreaterThan(before.updatedAt);
++  expect(axios.get).toHaveBeenCalledTimes(3);
++});
++test("valid newer source clock in the same millisecond is accepted",async()=>{
++  await request(receipt());
++  const d=receipt("2026-12-29T03:57:00.123457Z");
++  expect((await request(d)).data).toEqual(d);
++  expect(r.getSnapshot().error).toBeNull();
++});
++test("new receipt with same saved scan is a valid read, not a new scan",async()=>{
++  await request(receipt());
++  jest.advanceTimersByTime(60000);
++  const d=receipt("2026-12-29T03:58:00Z");
++  expect((await request(d)).data).toEqual(d);
++  expect(r.getSnapshot().error).toBeNull();
++  expect(r.getSnapshot().data.latest).toBe(latest);
++});
++test("repeated receipt does not bypass backoff on focus or reconnect",async()=>{
++  await request(receipt());jest.advanceTimersByTime(60000);
++  await request(receipt());
++  await r.refresh(false);await r.refresh(false);
++  expect(axios.get).toHaveBeenCalledTimes(2);expect(r.getSnapshot().refreshing).toBe(false);
++  jest.advanceTimersByTime(30000);
++  axios.get.mockResolvedValueOnce({data:receipt("2026-12-29T03:58:30Z")});
++  await r.refresh(false);
++  expect(axios.get).toHaveBeenCalledTimes(3);expect(r.getSnapshot().error).toBeNull();
++});
++test("unrelated display resource may legitimately return the same source timestamp",async()=>{
++  const other=displayResource(API+"/other",60000);
++  try{
++    axios.get.mockResolvedValue({data:receipt()});await other.refresh(true);
++    const before=other.getSnapshot().updatedAt;jest.advanceTimersByTime(60000);
++    await other.refresh(true);
++    expect(other.getSnapshot().updatedAt).toBeGreaterThan(before);expect(other.getSnapshot().error).toBeNull();
++  }finally{other.dispose();}
++});
