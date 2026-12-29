@@ -1,0 +1,149 @@
+diff --git a/backend/services/public_execution.py b/backend/services/public_execution.py
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -3611,15 +3611,54 @@
+             and str(row.get("status") or row.get("orderStatus") or "").upper()
+             not in {"FILLED", "CANCELED", "CANCELLED", "REJECTED", "EXPIRED", "REPLACED"}
+         }
++        # Only gates that already outrank quote rejection belong here. Do
++        # not prefilter held positions, buying power, or dynamic risk: those
++        # depend on ordered execution and the existing quote/stop checks.
++        prequote_rejections: list[dict[str, Any] | None] = []
++        quote_symbols: list[str] = []
++        for row in approved:
++            ticker = _symbol(row)
++            day2_allowed, day2_reason = _day2_entry_gate(row)
++            intended_route = str(row.get("route") or "").upper()
++            preferred_route = str(row.get("preferred_route") or "").upper()
++            if not day2_allowed:
++                denied = {"ticker": ticker, "reason": day2_reason}
++            elif intended_route == "OPTION" or preferred_route == "OPTION":
++                denied = {"ticker": ticker, "reason": "public_equity_route_not_authorized", "intended_route": intended_route or preferred_route}
++            elif ticker in active_halts:
++                denied = {"ticker": ticker, "reason": "public_symbol_actively_halted"}
++            elif ticker in unknown_halts:
++                denied = {"ticker": ticker, "reason": "public_symbol_halt_status_unverified"}
++            else:
++                denied = None
++                if ticker:
++                    quote_symbols.append(ticker)
++            prequote_rejections.append(denied)
+         from . import public_quote_refresh
+-        quote_refresh = await public_quote_refresh.fetch(client, [_symbol(row) for row in approved], recover_spread=True)
++        if quote_symbols:
++            quote_refresh = await public_quote_refresh.fetch(client, quote_symbols, recover_spread=True)
++        else:
++            quote_refresh = {"skipped": True,
++                             "reason": "all_rows_static_rejected" if all(prequote_rejections) else "no_valid_quote_symbols",
++                             "quotes": [], "rows": [], "attempts": 0,
++                             "fresh": None, "stale": None, "errors": [], "checked_at": None}
++        quote_refresh.update(
++            approved_row_count=len(approved),
++            queried_symbol_count=len(set(quote_symbols)),
++            excluded_rows=[{"row_index": i, **denied} for i, denied in enumerate(prequote_rejections) if denied is not None],
++        )
+         quote_rows = quote_refresh["quotes"]
+         quote_diagnostics = {item["ticker"]: item for item in quote_refresh["rows"]}
+         from .public_quote_identity import quote_index
+-        quote_by_symbol, initial_invalid = quote_index({"quotes": quote_rows}, [_symbol(row) for row in approved])
+-        for row in approved:
++        quote_by_symbol, initial_invalid = quote_index({"quotes": quote_rows}, quote_symbols)
++        for row, denied in zip(approved, prequote_rejections):
++            if denied is not None:
++                rejected.append(denied)
++                continue
+             ticker = _symbol(row)
+             amount = _allocation(row)
++            # Still recheck authority at its original point for every
++            # initially eligible row. A mid-cycle disable cannot be bypassed.
+             day2_allowed, day2_reason = _day2_entry_gate(row)
+             if not day2_allowed:
+                 rejected.append({"ticker": ticker, "reason": day2_reason})
+diff --git a/backend/tests/test_public_prequote_exclusions.py b/backend/tests/test_public_prequote_exclusions.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_public_prequote_exclusions.py
+@@ -0,0 +1,83 @@
++"""Only fixed early rejections may be excluded from quote recovery."""
++import asyncio
++import time
++from copy import deepcopy
++from datetime import datetime, timezone, timedelta
++from unittest.mock import AsyncMock
++import pytest
++from services import public_execution as ex, trading_halts as th
++from test_public_halt_receipt import mock_dispatch
++
++def setup(monkeypatch):
++    client, rows, claim, stored=mock_dispatch(monkeypatch)
++    row=rows[0]
++    def named(t, **kw):
++        return {**deepcopy(row),"ticker":t,"symbol":t,**kw}
++    sample=[named("DAY",route="OPTION"),named("GOOD"),named("OPT",preferred_route="OPTION",route="EQUITY"),
++            named("DUP",route="OPTION"),named("HALT"),named("DUP"),named("UNKNOWN"),named("HELD")]
++    day2=ex._day2_entry_gate
++    monkeypatch.setattr(ex,"_day2_entry_gate",lambda r:(False,"lottery_day2_shadow_until_edge_proven") if r["ticker"]=="DAY" else day2(r))
++    monkeypatch.setattr(th,"fetch_halts",AsyncMock(return_value={"ok":True,"halts":[{"symbol":"DAY","active":True},{"symbol":"OPT","active":True},{"symbol":"HALT","active":True},{"symbol":"UNKNOWN","active":None}]}))
++    async def portfolio():return {"positions":[{"symbol":"HELD","quantity":1}],"buyingPower":{"cashOnlyBuyingPower":"100"}}
++    monkeypatch.setattr(client,"portfolio",portfolio)
++    calls=[]
++    async def quotes(symbols):
++        calls.append(list(symbols));await asyncio.sleep(.02)
++        return {"quotes":[{"symbol":s,"bid":9.99 if s not in {"DAY","OPT","HALT","UNKNOWN"} else 6,
++                          "ask":10.01 if s not in {"DAY","OPT","HALT","UNKNOWN"} else 14,
++                          "quoteTime":datetime.now(timezone.utc).isoformat()} for s in symbols]}
++    monkeypatch.setattr(client,"quotes",quotes)
++    monkeypatch.setenv("EXECUTION_FRESHNESS_RETRY_SECONDS",".05")
++    return client,sample,claim,stored,calls
++
++async def test_mixed_candidate_quote_exclusions_keep_order_reasons_and_claims(monkeypatch):
++    client,rows,claim,stored,calls=setup(monkeypatch)
++    start=time.monotonic()
++    out=await ex.execute_pm_equity(rows,cycle_id="static-exclusion-test")
++    elapsed=time.monotonic()-start
++    print(f"STATIC_FILTER_MS={elapsed*1000:.3f} CALLS={len(calls)} SYMBOLS={sum(map(len,calls))} SUBMISSIONS={len(client.submitted)}")
++    assert [(r["ticker"],r["reason"]) for r in out["rejected"]]==[
++        ("DAY","lottery_day2_shadow_until_edge_proven"),("OPT","public_equity_route_not_authorized"),
++        ("DUP","public_equity_route_not_authorized"),("HALT","public_symbol_actively_halted"),
++        ("UNKNOWN","public_symbol_halt_status_unverified"),("HELD","public_position_exists")]
++    assert [p["symbol"] for p in client.submitted]==["GOOD","DUP"]
++    assert claim.await_count==stored.await_count==2
++    assert calls==[["DUP","GOOD","HELD"],["GOOD"],["DUP"]]
++    receipt=out["quote_refresh"]
++    assert receipt["fresh"]==3 and receipt["stale"]==0
++    assert receipt["approved_row_count"]==8 and receipt["queried_symbol_count"]==3
++    assert [r["row_index"] for r in receipt["excluded_rows"]]==[0,2,3,4,6]
++
++async def test_all_static_rejections_do_not_manufacture_quote_freshness(monkeypatch):
++    client,rows,claim,stored,calls=setup(monkeypatch)
++    out=await ex.execute_pm_equity([rows[i] for i in [0,2,3,4,6]],cycle_id="all-blocked")
++    assert len(out["rejected"])==5 and not out["executed"]
++    assert not calls and claim.await_count==stored.await_count==0
++    receipt=out["quote_refresh"]
++    assert receipt["skipped"] is True and receipt["reason"]=="all_rows_static_rejected"
++    assert receipt["rows"]==[] and receipt["queried_symbol_count"]==0
++    assert receipt["fresh"] is None and receipt["stale"] is None
++
++async def test_held_stale_reason_not_replaced_by_position_exists(monkeypatch):
++    client,rows,claim,stored,calls=setup(monkeypatch)
++    async def quotes(symbols):
++        calls.append(list(symbols))
++        return {"quotes":[{"symbol":s,"bid":9.99,"ask":10.01,
++                 "quoteTime":(datetime.now(timezone.utc)-timedelta(hours=2)).isoformat()} for s in symbols]}
++    monkeypatch.setattr(client,"quotes",quotes)
++    out=await ex.execute_pm_equity([rows[-1]],cycle_id="held-stale")
++    assert calls and not client.submitted and not claim.await_count
++    assert out["rejected"][0]["reason"]!="public_position_exists"
++    assert "stale" in out["rejected"][0]["reason"]
++
++async def test_day2_guard_rechecked_if_initially_allowed(monkeypatch):
++    client,rows,claim,stored,calls=setup(monkeypatch)
++    count=0
++    def gate(row):
++        nonlocal count
++        count+=1
++        return (True,None) if count==1 else (False,"lottery_day2_shadow_until_edge_proven")
++    monkeypatch.setattr(ex,"_day2_entry_gate",gate)
++    out=await ex.execute_pm_equity([rows[1]],cycle_id="authority-recheck")
++    assert out["rejected"][0]["reason"]=="lottery_day2_shadow_until_edge_proven" and not client.submitted
++    assert count==2 and not claim.await_count
