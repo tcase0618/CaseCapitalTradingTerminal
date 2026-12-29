@@ -1,0 +1,684 @@
+--- a/backend/services/dark_horse.py
++++ b/backend/services/dark_horse.py
+@@ -27,6 +27,7 @@
+ import io
+ import logging
+ import math
++import re
+ from datetime import datetime, timedelta, timezone
+ from typing import Any
+ 
+@@ -244,3 +245,105 @@
+         {"date": {"$gte": cutoff}}, {"_id": 0},
+     ).sort("date", -1).to_list(200)
+     return rows
++
++
++_DISPLAY_LIMIT = 200
++
++
++def _display_clock(value: Any) -> datetime | None:
++    if not isinstance(value, str):
++        return None
++    try:
++        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return at.astimezone(timezone.utc) if at.tzinfo is not None else None
++    except (ValueError, OverflowError):
++        return None
++
++
++def _saved_proxy_row(row: Any, cutoff, now: datetime) -> bool:
++    if not isinstance(row, dict) or not isinstance(row.get("ticker"), str):
++        return False
++    if not re.fullmatch(r"[A-Z0-9][A-Z0-9.\-]{0,10}", row["ticker"]):
++        return False
++    date = row.get("date")
++    if not isinstance(date, str) or not re.fullmatch(r"[0-9]{8}", date):
++        return False
++    try:
++        reporting = datetime.strptime(date, "%Y%m%d").date()
++    except ValueError:
++        return False
++    fired = _display_clock(row.get("fired_at"))
++    if not fired or not cutoff <= reporting <= fired.date() <= now.date() or fired > now:
++        return False
++    fields = ("off_exchange_ratio", "off_exchange_pct", "block_pct_of_adv",
++              "block_volume", "premium_pct", "close", "prev_close")
++    if not all(_positive_finite(row.get(k)) for k in fields):
++        return False
++    ratio, pct, adv = (row[k] for k in fields[:3])
++    if type(row["block_volume"]) is not int or pct < 45 or row["premium_pct"] < .5:
++        return False
++    # Stored evaluator writes these as the SAME FINRA-total / ADV proxy.
++    # Reject inconsistent legacy figures; never infer off-exchange market share.
++    return abs(ratio * 100 - pct) <= .051 and abs(pct - adv) < .00001
++
++
++def _saved_coverage(scan: Any, now: datetime) -> dict[str, Any]:
++    unknown = {"status": "UNKNOWN", "reason": "NO_VERIFIED_SCAN_COVERAGE",
++               "scan_at": None, "requested": None, "evaluated": None}
++    if not isinstance(scan, dict):
++        return unknown
++    at = _display_clock(scan.get("finished_at"))
++    v32 = scan.get("v32")
++    cov = v32.get("dark_horse_coverage") if isinstance(v32, dict) else None
++    if at is None or at > now or not isinstance(cov, dict):
++        return unknown
++    requested, evaluated = cov.get("requested"), cov.get("evaluated")
++    if (cov.get("status") != "UNAVAILABLE" or cov.get("reason") != "MISSING_DATED_AVG_VOLUME_30D"
++            or type(requested) is not int or requested < 1
++            or type(evaluated) is not int or evaluated != 0):
++        return unknown
++    return {"status": "STALE" if now - at > timedelta(minutes=60) else "UNAVAILABLE",
++            "reason": cov["reason"], "scan_at": at.isoformat(),
++            "requested": requested, "evaluated": evaluated}
++
++
++async def recent_alerts_receipt(days: int = 7, *, db=None) -> dict[str, Any]:
++    """Retained historical proxy records, not live coverage or trade prints."""
++    if type(days) is not int or not 1 <= days <= 30:
++        raise ValueError("display window must be between 1 and 30 days")
++    db = db if db is not None else get_db()
++    now = _now()
++    cutoff = (now - timedelta(days=days)).date()
++    rows = await db.dark_horse_alerts.find(
++        {"date": {"$gte": cutoff.strftime("%Y%m%d"), "$lte": now.strftime("%Y%m%d")}},
++        {"_id": 0},
++    ).sort("date", -1).to_list(_DISPLAY_LIMIT + 1)
++    if not isinstance(rows, list):
++        raise ValueError("unverified alert sample")
++    truncated = len(rows) > _DISPLAY_LIMIT
++    rows = rows[:_DISPLAY_LIMIT]
++    groups = {}
++    conflicts = set()
++    for row in rows:
++        # Group by saved ticker/reporting date; even a malformed conflicting
++        # revision prevents the other version from becoming verified history.
++        if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("ticker", "date")):
++            continue
++        key = (row["ticker"], row["date"])
++        if key in groups and groups[key] != row:
++            conflicts.add(key)
++        else:
++            groups[key] = row
++    alerts = [r for k, r in groups.items() if k not in conflicts and _saved_proxy_row(r, cutoff, now)]
++    # Latest scan only: a broken/legacy newest receipt cannot be replaced by
++    # an older convenient one. This second read never refreshes the scanner.
++    try:
++        latest = await db.scan_results.find_one({}, {"_id": 0, "finished_at": 1, "v32.dark_horse_coverage": 1},
++                                                sort=[("finished_at", -1)])
++    except Exception:
++        latest = None
++    return {"scope": "RETAINED_DARK_HORSE_PROXY_ALERTS", "days": days,
++            "as_of": now.isoformat(), "sample_limit": _DISPLAY_LIMIT,
++            "scanned_count": len(rows), "truncated": truncated,
++            "history_count": len(alerts), "excluded_count": len(rows) - len(alerts),
++            "coverage": _saved_coverage(latest, now), "alerts": alerts}
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -740,6 +740,7 @@
+     }
+     xfactor_count = None
+     xfactor_sample = None
++    dark_horse_sample = None
+     earnings_cache = None
+     earnings_read = False
+     if health_svc.display_database_initialized() and health.get("database", {}).get("ok") is True:
+@@ -747,12 +748,18 @@
+             from services import x_factor
+             return await asyncio.wait_for(x_factor.recent_alerts_receipt(days=2, db=get_db()), timeout=0.6)
+ 
++        async def _dark_horse():
++            from services import dark_horse
++            return await asyncio.wait_for(dark_horse.recent_alerts_receipt(days=2, db=get_db()), timeout=0.6)
++
+         async def _earnings():
+             return await asyncio.wait_for(get_db().earnings_snapshots.find_one(
+                 {}, {"_id": 0, "week_of": 1, "created_at": 1, "feature_version": 1, "total": 1},
+                 sort=[("created_at", -1)]), timeout=0.6)
+ 
+-        n, earnings = await asyncio.gather(_xfactor(), _earnings(), return_exceptions=True)
++        n, earnings, dh = await asyncio.gather(_xfactor(), _earnings(), _dark_horse(), return_exceptions=True)
++        if isinstance(dh, dict) and dh.get("scope") == "RETAINED_DARK_HORSE_PROXY_ALERTS":
++            dark_horse_sample = dh
+         if isinstance(n, dict) and n.get("scope") == "RETAINED_X_FACTOR_ALERTS":
+             xfactor_count = n["active_count"]
+             xfactor_sample = n
+@@ -807,6 +814,12 @@
+         "status": status_payload,
+         "health": health,
+         "signals": {
++            "dark_horse_2d": dark_horse_sample["history_count"] if dark_horse_sample else None,
++            "dark_horse_2d_scope": dark_horse_sample["scope"] if dark_horse_sample else None,
++            "dark_horse_2d_as_of": dark_horse_sample["as_of"] if dark_horse_sample else None,
++            "dark_horse_2d_truncated": dark_horse_sample["truncated"] if dark_horse_sample else None,
++            "dark_horse_2d_excluded": dark_horse_sample["excluded_count"] if dark_horse_sample else None,
++            "dark_horse_coverage": dark_horse_sample["coverage"] if dark_horse_sample else None,
+             "xfactor_2d": xfactor_count,
+             "xfactor_2d_scope": xfactor_sample["scope"] if xfactor_sample is not None else None,
+             "xfactor_2d_truncated": xfactor_sample["truncated"] if xfactor_sample is not None else None,
+@@ -1375,8 +1388,10 @@
+ 
+ 
+ @api.get("/v32/dark_horse")
+-async def v32_dark_horse(days: int = 7):
++async def v32_dark_horse(days: int = 7, receipt: bool = False):
+     from services import dark_horse
++    if receipt:
++        return await dark_horse.recent_alerts_receipt(days=days)
+     return await dark_horse.recent_alerts(days=days)
+ 
+ 
+--- /dev/null
++++ b/backend/tests/test_dark_horse_display_receipt.py
+@@ -0,0 +1,101 @@
++from datetime import datetime,timedelta,timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock,Mock
++import pytest
++import server
++from services import dark_horse as dh
++from test_diagnostics_display_receipts import fixtures
++
++NOW=datetime(2026,12,29,12,tzinfo=timezone.utc)
++def row(ticker="ABC",date="20261228",**kw):
++    return dict({"ticker":ticker,"date":date,"fired_at":NOW.isoformat(),"off_exchange_ratio":.6,
++                 "off_exchange_pct":60.0,"block_pct_of_adv":60.0,"block_volume":600,
++                 "premium_pct":2.0,"close":102,"prev_close":100},**kw)
++def scan(at=NOW,coverage=None):
++    return {"finished_at":at.isoformat() if isinstance(at,datetime) else at,
++            "v32":{"dark_horse_coverage":coverage if coverage is not None else
++                   {"status":"UNAVAILABLE","reason":"MISSING_DATED_AVG_VOLUME_30D","requested":84,"evaluated":0}}}
++def mockdb(monkeypatch,rows,latest=None):
++    monkeypatch.setattr(dh,"_now",lambda:NOW)
++    read=AsyncMock(return_value=rows)
++    find=Mock(return_value=SimpleNamespace(sort=Mock(return_value=SimpleNamespace(to_list=read))))
++    db=SimpleNamespace(dark_horse_alerts=SimpleNamespace(find=find),scan_results=SimpleNamespace(find_one=AsyncMock(return_value=latest)))
++    monkeypatch.setattr(dh,"get_db",lambda:db)
++    monkeypatch.setattr(dh,"get_latest_finra",AsyncMock(side_effect=AssertionError("provider call")))
++    return db,find,read
++
++@pytest.mark.asyncio
++async def test_history_and_unavailable_context_separate(monkeypatch):
++    db,find,read=mockdb(monkeypatch,[row()],scan())
++    r=await server.v32_dark_horse(days=2,receipt=True)
++    assert r["scope"]=="RETAINED_DARK_HORSE_PROXY_ALERTS" and r["days"]==2
++    assert r["as_of"]==NOW.isoformat()
++    assert r["history_count"]==1 and r["excluded_count"]==0 and r["scanned_count"]==1
++    assert r["coverage"]["status"]=="UNAVAILABLE" and r["coverage"]["evaluated"]==0
++    assert r["alerts"]==[row()]
++    assert r["sample_limit"]==200 and not r["truncated"]
++    read.assert_awaited_once_with(201)
++    assert find.call_args.args[0]["date"]["$lte"]=="20261229"
++    db.scan_results.find_one.assert_awaited_once()
++    dh.get_latest_finra.assert_not_awaited()
++    assert await server.v32_dark_horse(days=2)==[row()]
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("latest,expected",[(None,"UNKNOWN"),(scan(coverage={}),"UNKNOWN"),
++    (scan(at=NOW-timedelta(seconds=3601)),"STALE"),(scan(at=NOW+timedelta(seconds=1)),"UNKNOWN"),
++    (scan(at="2026-12-29T12:00:00"),"UNKNOWN"),(scan(coverage={"status":"UNAVAILABLE","reason":"MISSING_DATED_AVG_VOLUME_30D","requested":84,"evaluated":1}),"UNKNOWN")])
++async def test_coverage_not_inferred_from_empty_history(monkeypatch,latest,expected):
++    mockdb(monkeypatch,[],latest)
++    r=await server.v32_dark_horse(days=2,receipt=True)
++    assert r["coverage"]["status"]==expected
++    assert r["history_count"]==0
++
++@pytest.mark.asyncio
++async def test_duplicate_conflict_bad_rows_and_bounds(monkeypatch):
++    rows=[row(),row(),row("CON"),row("CON",block_volume=601),row("FUT","20261230"),
++          row("OLD","20261225"),row("DATE","20261232"),row("TIME",fired_at="2026-12-29T12:00:00"),
++          row("LATE",fired_at=(NOW+timedelta(seconds=2)).isoformat()),row("NEG",block_volume=-1),
++          row("NAN",off_exchange_pct=float("nan")),row("MIX",block_pct_of_adv=10),row("BAD",close=True),None]
++    mockdb(monkeypatch,rows,scan())
++    r=await server.v32_dark_horse(days=2,receipt=True)
++    assert r["history_count"]==1 and r["excluded_count"]==13
++    assert r["alerts"]==[row()]
++
++@pytest.mark.asyncio
++async def test_cap_and_provider_failure_not_mislabeled(monkeypatch):
++    _,_,read=mockdb(monkeypatch,[row(f"T{i}") for i in range(201)],scan())
++    r=await server.v32_dark_horse(days=2,receipt=True)
++    assert r["truncated"] and r["history_count"]==200
++    read.side_effect=TimeoutError("fixture")
++    with pytest.raises(TimeoutError):
++        await server.v32_dark_horse(days=2,receipt=True)
++
++@pytest.mark.asyncio
++async def test_desktop_same_history_scope(monkeypatch):
++    db=fixtures(monkeypatch)
++    fake,_,_=mockdb(monkeypatch,[row()],scan())
++    db.dark_horse_alerts=fake.dark_horse_alerts
++    db.scan_results=fake.scan_results
++    r=await server.desktop_diagnostics()
++    assert r["signals"]["dark_horse_2d"]==1
++    assert r["signals"]["dark_horse_2d_scope"]=="RETAINED_DARK_HORSE_PROXY_ALERTS"
++    assert r["signals"]["dark_horse_coverage"]["status"]=="UNAVAILABLE"
++
++@pytest.mark.asyncio
++async def test_latest_projection_and_coverage_failure(monkeypatch):
++    from services.postgres_store import _project
++    db,_,_=mockdb(monkeypatch,[row()],scan())
++    r=await server.v32_dark_horse(days=2,receipt=True)
++    projection=db.scan_results.find_one.call_args.args[1]
++    assert _project(scan(),projection)==scan()
++    assert db.scan_results.find_one.call_args.kwargs["sort"]==[("finished_at",-1)]
++    db.scan_results.find_one.side_effect=TimeoutError("fixture")
++    r=await server.v32_dark_horse(days=2,receipt=True)
++    assert r["history_count"]==1 and r["coverage"]["status"]=="UNKNOWN"
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("rows",[None,True,{"alerts":[]}])
++async def test_malformed_storage_result_not_a_zero(monkeypatch,rows):
++    mockdb(monkeypatch,rows,scan())
++    with pytest.raises(ValueError):
++        await server.v32_dark_horse(days=2,receipt=True)
+--- /dev/null
++++ b/frontend/src/components/DarkHorseDisplay.js
+@@ -0,0 +1,61 @@
++// Dark Horse records are daily FINRA/ADV proxies, never prints or live orders.
++import { measuredNumber } from "./XFactorDisplay";
++const object = v => v && typeof v==="object" && !Array.isArray(v);
++const clock = v => typeof v==="string" && /(?:Z|[+-]\d\d:\d\d)$/.test(v) ? Date.parse(v) : NaN;
++const count = n => measuredNumber(n,{max:200,integer:true});
++const dateKey = ms => new Date(ms).toISOString().slice(0,10).replace(/-/g,"");
++const day = s => {
++  if(typeof s!=="string"||!/^\d{8}$/.test(s)) return NaN;
++  const ms=Date.parse(s.slice(0,4)+"-"+s.slice(4,6)+"-"+s.slice(6,8)+"T00:00:00Z");
++  return Number.isFinite(ms)&&dateKey(ms)===s?ms:NaN;
++};
++const scope="RETAINED_DARK_HORSE_PROXY_ALERTS";
++const unavailable={status:"UNKNOWN",label:"CURRENT EVALUATION UNKNOWN"};
++export function darkHorseCoverage(cov,asOf,now=Date.now(),failed=false){
++  if(!object(cov)||!Number.isFinite(asOf)||!["UNAVAILABLE","STALE"].includes(cov.status)||
++      cov.reason!=="MISSING_DATED_AVG_VOLUME_30D"||!Number.isInteger(cov.requested)||cov.requested<1||cov.evaluated!==0) return unavailable;
++  const at=clock(cov.scan_at);
++  if(!Number.isFinite(at)||at>asOf) return unavailable;
++  const stale=failed||now-asOf>120000||now-at>3600000||cov.status==="STALE";
++  return {status:stale?"STALE":"UNAVAILABLE",label:stale?"CURRENT EVALUATION STALE":"CURRENT EVALUATION UNAVAILABLE",
++    requested:cov.requested,evaluated:0,scanAt:cov.scan_at};
++}
++function historyCount(n,excluded,truncated,stale){
++  if(stale||n===0&&(truncated||excluded>0))return null;
++  return truncated||excluded>0?n+"+":n;
++}
++export function darkHorseView(payload,days,failed=false,now=Date.now()){
++  const unknown={known:false,stale:false,rows:[],historyCount:null,displayCount:null,coverage:unavailable,truncated:false,excluded:null};
++  if(!object(payload)||payload.scope!==scope||payload.days!==days||payload.sample_limit!==200||
++      typeof payload.truncated!=="boolean"||!Array.isArray(payload.alerts))return unknown;
++  const at=clock(payload.as_of);
++  if(!Number.isFinite(at)||at>now+2000)return unknown;
++  const {history_count:n,excluded_count:excluded,scanned_count:scanned}=payload;
++  if([n,excluded,scanned].some(v=>count(v)===null)||n+excluded!==scanned||
++      payload.alerts.length!==n||payload.truncated&&scanned!==200)return unknown;
++  const identities=new Set();
++  for(const r of payload.alerts){
++    if(!object(r)||typeof r.ticker!=="string"||! /^[A-Z0-9][A-Z0-9.\-]{0,10}$/.test(r.ticker))return unknown;
++    const report=day(r.date),fired=clock(r.fired_at);
++    if(!Number.isFinite(report)||!Number.isFinite(fired)||r.date<dateKey(at-days*86400000)||
++        r.date>dateKey(fired)||fired>at)return unknown;
++    const key=r.ticker+":"+r.date;
++    if(identities.has(key))return unknown;
++    identities.add(key);
++    if(["off_exchange_ratio","off_exchange_pct","block_pct_of_adv","block_volume","premium_pct","close","prev_close"].some(k=>measuredNumber(r[k])===null||r[k]<=0)||
++        !Number.isInteger(r.block_volume)||r.off_exchange_pct<45||r.premium_pct<.5||
++        Math.abs(r.off_exchange_ratio*100-r.off_exchange_pct)>.051||Math.abs(r.off_exchange_pct-r.block_pct_of_adv)>=.00001)return unknown;
++  }
++  const stale=failed||now-at>120000;
++  const history=historyCount(n,excluded,payload.truncated,stale);
++  return {known:true,stale,rows:payload.alerts,historyCount:history,displayCount:history===0?null:history,
++    coverage:darkHorseCoverage(payload.coverage,at,now,failed),truncated:payload.truncated,excluded};
++}
++export function diagnosticDarkHorse(signals,failed=false,now=Date.now()){
++  const at=clock(signals?.dark_horse_2d_as_of),n=count(signals?.dark_horse_2d),excluded=count(signals?.dark_horse_2d_excluded);
++  if(failed||signals?.dark_horse_2d_scope!==scope||!Number.isFinite(at)||at>now+2000||
++      now-at>120000||n===null||excluded===null||n+excluded>200||typeof signals.dark_horse_2d_truncated!=="boolean")
++    return {displayCount:null,coverage:unavailable};
++  const history=historyCount(n,excluded,signals.dark_horse_2d_truncated,false);
++  return {displayCount:history===0?null:history,coverage:darkHorseCoverage(signals.dark_horse_coverage,at,now)};
++}
+--- /dev/null
++++ b/frontend/src/components/DarkHorseDisplay.test.js
+@@ -0,0 +1,32 @@
++import { darkHorseView,diagnosticDarkHorse } from "./DarkHorseDisplay";
++const now=Date.parse("2026-12-29T12:00:00Z"), stamp=new Date(now).toISOString();
++const cov={status:"UNAVAILABLE",reason:"MISSING_DATED_AVG_VOLUME_30D",scan_at:stamp,requested:84,evaluated:0};
++const row={ticker:"ABC",date:"20261228",fired_at:stamp,off_exchange_ratio:.6,off_exchange_pct:60,block_pct_of_adv:60,block_volume:600,premium_pct:2,close:102,prev_close:100};
++const receipt=(overrides={})=>({scope:"RETAINED_DARK_HORSE_PROXY_ALERTS",days:2,as_of:stamp,sample_limit:200,scanned_count:1,truncated:false,history_count:1,excluded_count:0,coverage:cov,alerts:[row],...overrides});
++const view=(payload=receipt(),failed=false,at=now)=>darkHorseView(payload,2,failed,at);
++test("historical saved count separated from unavailable current scan",()=>{
++  expect(view()).toMatchObject({known:true,historyCount:1,displayCount:1,coverage:{status:"UNAVAILABLE",evaluated:0,requested:84},rows:[row]});
++  expect(view(receipt({scanned_count:0,history_count:0,alerts:[]}))).toMatchObject({historyCount:0,displayCount:null,coverage:{status:"UNAVAILABLE"}});
++});
++test("zero or partial result is not a current count",()=>{
++  expect(view(receipt({scanned_count:200,history_count:0,excluded_count:200,truncated:true,alerts:[]})).displayCount).toBeNull();
++  expect(view(receipt({scanned_count:2,excluded_count:1})).displayCount).toBe("1+");
++});
++test("retained rows age and failed refresh cannot confer current coverage",()=>{
++  expect(view(receipt(),true)).toMatchObject({known:true,stale:true,displayCount:null,rows:[row],coverage:{status:"STALE"}});
++  expect(view(receipt(),false,now+120001)).toMatchObject({stale:true,coverage:{status:"STALE"}});
++  expect(view(receipt({coverage:{...cov,scan_at:"2026-12-29T10:00:00Z"}})).coverage.status).toBe("STALE");
++});
++test.each([[],null,{},receipt({days:14}),receipt({scanned_count:2}),receipt({as_of:"2026-12-29T12:00:00"}),receipt({as_of:"2026-12-29T12:00:03Z"}),receipt({alerts:[{...row,date:"20261232"}]}),receipt({alerts:[{...row,date:"20261225"}]}),receipt({alerts:[{...row,fired_at:"2026-12-29T12:00:01Z"}]}),receipt({alerts:[{...row,block_volume:-1}]}),receipt({alerts:[{...row,off_exchange_pct:NaN}]}),receipt({alerts:[{...row,block_pct_of_adv:10}]}),receipt({alerts:[row,row],scanned_count:2,history_count:2})])("unverified payload %p cannot become history",payload=>{
++  expect(view(payload)).toMatchObject({known:false,displayCount:null,rows:[]});
++});
++test.each([null,{}, {...cov,evaluated:1},{...cov,requested:0},{...cov,scan_at:"2026-12-29T12:01:00Z"}])("bad scan coverage %p does not infer availability",coverage=>{
++  expect(view(receipt({coverage})).coverage.status).toBe("UNKNOWN");
++});
++test("desktop and sidebar use the same sample meaning",()=>{
++  const signals={dark_horse_2d:1,dark_horse_2d_scope:receipt().scope,dark_horse_2d_as_of:stamp,dark_horse_2d_excluded:0,dark_horse_2d_truncated:false,dark_horse_coverage:cov};
++  expect(diagnosticDarkHorse(signals,false,now).displayCount).toBe(view().displayCount);
++  expect(diagnosticDarkHorse(signals,false,now).coverage.status).toBe("UNAVAILABLE");
++  expect(diagnosticDarkHorse({...signals,dark_horse_2d:0},false,now).displayCount).toBeNull();
++  expect(diagnosticDarkHorse(signals,false,now+120001).displayCount).toBeNull();
++});
+--- a/frontend/src/components/IntelPage.jsx
++++ b/frontend/src/components/IntelPage.jsx
+@@ -1,3 +1,4 @@
++import { darkHorseView } from "./DarkHorseDisplay";
+ import { xFactorView, xFactorMetrics } from "./XFactorDisplay";
+ import { geoDisplay } from "./geoDisplay";
+ import { useCalendarClock, macroView, MacroCoverage, timed } from "./CalendarEvidence";
+@@ -184,7 +185,7 @@
+     setLastError("");
+     const endpoints = {
+       conviction: "/v32/conviction",
+-      darkHorse: "/v32/dark_horse?days=14",
++      darkHorse: "/v32/dark_horse?days=14&receipt=true",
+       xFactor: "/v32/x_factor?days=14&receipt=true",
+       discoveries: "/v32/x_factor/discoveries?days=7",
+       macro: "/v32/macro/saved",
+@@ -268,6 +269,7 @@
+     }
+   };
+ 
++  const darkHorse = darkHorseView(payloads?.darkHorse,14,failedFeeds.includes("darkHorse"));
+   const xFactor = xFactorView(payloads?.xFactor,14,failedFeeds.includes("xFactor"));
+   const intel = useMemo(() => {
+     const data = payloads || {};
+@@ -307,15 +309,7 @@
+       row.thesis = item.thesis || row.thesis;
+     });
+ 
+-    asArray(data.darkHorse, "alerts").forEach(item => {
+-      const row = ensure(map, item.ticker);
+-      if (!row) return;
+-      addSource(row, "DARK_HORSE", `${percent(item.off_exchange_pct)} off-exchange`);
+-      row.price = item.close ?? row.price;
+-      addUnique(row.catalysts, `${percent(item.block_pct_of_adv)} ADV block tape`);
+-      addUnique(row.reasons, `${percent(item.premium_pct)} price premium`);
+-      row.updatedAt = item.fired_at || item.created_at || row.updatedAt;
+-    });
++    // Historical FINRA/ADV proxy rows are displayed separately, not fused as current catalysts.
+ 
+     xFactorView(data.xFactor,14,xFactor.stale).active.forEach(item => {
+       const row = ensure(map, item.ticker);
+@@ -406,7 +400,7 @@
+   }, [intel, lane]);
+ 
+   const top = intel[0] || null;
+-  const fusionLoaded = xFactor.known&&!xFactor.stale || [[payloads?.scan, "results"], [payloads?.pm, "recommendations"], [payloads?.tradeFloor, "db_positions"], [payloads?.conviction, "top3"], [payloads?.darkHorse, "alerts"], [payloads?.discoveries, "discoveries"], [payloads?.sec, "filings"], [payloads?.contracts, "contracts"]].some(([payload, key]) => feedCount(payload, key) != null);
++  const fusionLoaded = xFactor.known&&!xFactor.stale || [[payloads?.scan, "results"], [payloads?.pm, "recommendations"], [payloads?.tradeFloor, "db_positions"], [payloads?.conviction, "top3"], [payloads?.discoveries, "discoveries"], [payloads?.sec, "filings"], [payloads?.contracts, "contracts"]].some(([payload, key]) => feedCount(payload, key) != null);
+   const macro=macroView(payloads?.macro,failedFeeds.includes("macro"));
+   const macroEvents=macro.events;
+   const pmSummary = payloads?.pm?.summary || {};
+@@ -414,28 +408,9 @@
+   const activePositions = asArray(payloads?.tradeFloor, "db_positions");
+   const xFactorTape = xFactor.rows;
+   const xDiscoveries = asArray(payloads?.discoveries, "discoveries");
+-  const { darkPoolTape, darkPoolSummary } = useMemo(() => {
+-    const tape = asArray(payloads?.darkHorse, "alerts")
+-    .map(item => ({
+-      ...item,
+-      ticker: cleanTicker(item.ticker),
+-      notional_proxy: finite(item.block_volume) != null && finite(item.close ?? item.price) != null ? finite(item.block_volume) * finite(item.close ?? item.price) : null,
+-    }))
+-    .filter(item => item.ticker)
+-    .sort((a, b) =>
+-      Number(b.block_pct_of_adv || 0) - Number(a.block_pct_of_adv || 0)
+-      || Number(b.off_exchange_pct || 0) - Number(a.off_exchange_pct || 0)
+-      || Number(b.notional_proxy || 0) - Number(a.notional_proxy || 0)
+-    );
+-    const total = key => feedCount(payloads?.darkHorse, "alerts") == null || tape.some(item => finite(item[key]) == null) ? null : tape.reduce((sum, item) => sum + finite(item[key]), 0);
+-    return { darkPoolTape: tape, darkPoolSummary: {
+-      prints: feedCount(payloads?.darkHorse, "alerts") == null ? null : tape.length,
+-      totalVolume: total("block_volume"),
+-      totalNotional: total("notional_proxy"),
+-      maxAdv: !tape.length || tape.some(item => finite(item.block_pct_of_adv) == null) ? null : Math.max(...tape.map(item => finite(item.block_pct_of_adv))),
+-      avgOffExchange: tape.length && total("off_exchange_pct") != null ? total("off_exchange_pct") / tape.length : null,
+-    } };
+-  }, [payloads?.darkHorse]);
++  const darkPoolTape = [...darkHorse.rows].sort((a,b) => b.date.localeCompare(a.date) || b.block_pct_of_adv-a.block_pct_of_adv);
++  const darkPoolHistoryLabel = darkHorse.historyCount==null ? "SAVED HISTORY UNKNOWN" :
++    `${darkHorse.historyCount} SAVED PROXY RECORD${darkHorse.historyCount===1?"":"S"}`;
+   const newsIntel = payloads?.newsIntel || {};
+   const newsTape = useMemo(() => asArray(payloads?.newsIntel, "articles").sort((a, b) => (finite(b.score) ?? -Infinity) - (finite(a.score) ?? -Infinity)), [payloads?.newsIntel]);
+   const geo = geoDisplay(payloads?.georisk);
+@@ -507,7 +482,7 @@
+         <Stat label="PM ALIGNED" value={feedCount(payloads?.pm, "recommendations") == null ? "-" : intel.filter(row => row.sourceSet.has("PM")).length} sub={pmSummary.mode || "UNKNOWN"} color={accent2} />
+         <Stat label="TRADE FLOOR" value={feedCount(payloads?.tradeFloor, "db_positions") ?? "-"} sub="ACTIVE POSITIONS" color="#a78bfa" />
+         <Stat label="CATALYSTS" value={fusionLoaded ? catalystTape.length : "-"} sub="SEC / CONTRACT / TAPE" color="#fb923c" />
+-        <Stat label="DARK POOL" value={darkPoolSummary.prints ?? "-"} sub="FINRA PROXY PRINTS" color={darkPoolSummary.prints ? "#f59e0b" : muted} />
++        <Stat label="DARK HORSE SAVED" value={darkHorse.displayCount ?? "-"} sub="14D FINRA/ADV PROXY" color={darkHorse.displayCount ? "#f59e0b" : muted} />
+         <Stat label="MACRO WARNINGS" value={macro.warningCount ?? "—"} sub="<48H" color={macro.warningCount > 0 ? "#f87171" : muted} />
+       </div>
+ 
+@@ -723,45 +698,35 @@
+ 
+         <div style={mosaicStack}>
+       <Card
+-        title="DARK POOL TAPE - FINRA OFF-EXCHANGE PROXY"
++        title="DARK HORSE - SAVED FINRA/ADV PROXY"
+         accentColor="#f59e0b"
+-        action={<span style={{ color: muted, fontSize: 10, letterSpacing: "0.12em" }}>{darkPoolSummary.prints ?? "-"} QUALIFIED PRINTS / 14D</span>}
++        action={<span style={{ color: muted, fontSize: 10, letterSpacing: "0.12em" }}>14D SAVED HISTORY</span>}
+       >
+         <div style={darkPoolGrid}>
+           <div style={darkPoolCommand}>
+-            <div style={eyebrow}>INSTITUTIONAL BLOCK WATCH</div>
+-            <div style={{ color: darkPoolSummary.prints ? "#f59e0b" : muted, fontSize: 34, letterSpacing: "0.08em", fontWeight: 900 }}>
+-              {darkPoolSummary.prints ? `${darkPoolSummary.prints} PRINTS` : "NO PRINTS"}
+-            </div>
++            <div style={eyebrow}>{darkHorse.coverage.label}</div>
++            <div style={{ color: darkHorse.displayCount ? "#f59e0b" : muted, fontSize: 28, letterSpacing: "0.08em", fontWeight: 900 }}>{darkPoolHistoryLabel}</div>
+             <p style={{ color: labelLight, lineHeight: 1.55, margin: "10px 0 0", fontSize: 12 }}>
+-              Uses the terminal Dark Horse feed as a dark-pool proxy: FINRA off-exchange volume, block size versus ADV, and price-premium confirmation. This is institutional tape context, not an execution signal by itself.
++              FINRA daily reported volume divided by average daily volume (ADV). Not individual trades, institutional purchases, measured market share or execution evidence.
+             </p>
+-            <div style={darkPoolMetrics}>
+-              <MiniMetric label="SHARES" value={num(darkPoolSummary.totalVolume)} color={accent} />
+-              <MiniMetric label="NOTIONAL" value={money(darkPoolSummary.totalNotional)} color="#f59e0b" />
+-              <MiniMetric label="MAX ADV" value={percent(darkPoolSummary.maxAdv)} color={darkPoolSummary.maxAdv >= 10 ? "#4ade80" : labelLight} />
+-              <MiniMetric label="AVG OFF-EX" value={percent(darkPoolSummary.avgOffExchange)} color={darkPoolSummary.avgOffExchange >= 45 ? "#4ade80" : labelLight} />
+-            </div>
++            <p style={{color:muted,fontSize:11}}>{darkHorse.coverage.requested != null ? `Latest saved scan: ${darkHorse.coverage.evaluated}/${darkHorse.coverage.requested} evaluated; dated ADV unavailable.` : "Current scan coverage not verified."}</p>
++            {darkHorse.stale && <p style={{color:"#f59e0b"}}>Retained history may be stale.</p>}
++            {(darkHorse.truncated||darkHorse.excluded>0) && <p style={{color:"#f59e0b"}}>Limited validated history; excluded or capped records are not counted as zero.</p>}
+           </div>
+           <div style={darkPoolTableWrap}>
+             {darkPoolTape.length === 0 ? (
+-              <EmptyState text="No qualified off-exchange block tape in the current window." />
++              <EmptyState text="No validated saved proxy records available to display." />
+             ) : (
+               <table style={table}>
+-                <thead>
+-                  <tr>
+-                    <Th>TICKER</Th><Th>OFF-EX</Th><Th>ADV BLOCK</Th><Th>SHARES</Th><Th>PREMIUM</Th><Th>STAMP</Th>
+-                  </tr>
+-                </thead>
++                <thead><tr><Th>TICKER</Th><Th>FINRA/ADV</Th><Th>DAILY VOLUME</Th><Th>CLOSE PREMIUM</Th><Th>REPORT DATE</Th></tr></thead>
+                 <tbody>
+-                  {darkPoolTape.slice(0, 12).map(item => (
+-                    <tr key={`${item.ticker}-${item.fired_at || item.created_at || item.block_volume}`} style={{ borderTop: hairline }}>
++                  {darkPoolTape.slice(0,12).map(item => (
++                    <tr key={`${item.ticker}-${item.date}`} style={{ borderTop: hairline }}>
+                       <Td strong><Link to={`/ticker/${item.ticker}`} style={tickerLink(14)}>${item.ticker}</Link></Td>
+-                      <Td color={Number(item.off_exchange_pct || 0) >= 45 ? "#4ade80" : labelLight}>{percent(item.off_exchange_pct)}</Td>
+-                      <Td color={Number(item.block_pct_of_adv || 0) >= 10 ? "#f59e0b" : labelLight}>{percent(item.block_pct_of_adv)}</Td>
++                      <Td>{percent(item.block_pct_of_adv)}</Td>
+                       <Td>{num(item.block_volume)}</Td>
+-                      <Td color={Number(item.premium_pct || 0) > 0 ? "#4ade80" : "#f87171"}>{percent(item.premium_pct)}</Td>
+-                      <Td muted>{shortDate(item.fired_at || item.created_at || item.trade_date)}</Td>
++                      <Td>{percent(item.premium_pct)}</Td>
++                      <Td muted>{item.date.slice(0,4)}-{item.date.slice(4,6)}-{item.date.slice(6,8)}</Td>
+                     </tr>
+                   ))}
+                 </tbody>
+@@ -1212,13 +1177,6 @@
+   alignSelf: "start",
+ };
+ 
+-const darkPoolMetrics = {
+-  display: "grid",
+-  gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+-  gap: 8,
+-  marginTop: 14,
+-};
+-
+ const darkPoolTableWrap = {
+   border: hairline,
+   background: "rgba(255,255,255,0.012)",
+--- a/frontend/src/components/CrtShell.jsx
++++ b/frontend/src/components/CrtShell.jsx
+@@ -1,3 +1,4 @@
++import { darkHorseView } from "./DarkHorseDisplay";
+ import { xFactorView } from "./XFactorDisplay";
+ import { macroView, useCalendarClock } from "./CalendarEvidence";
+ // Shared CRT shell — sidebar nav + page wrapper. Used by all sub-pages.
+@@ -249,12 +250,12 @@
+ }
+ 
+ function useLiveAlertCounts() {
+-  const dh = useDisplayResource(`${API}/v32/dark_horse?days=2`, 60000, -1);
++  const dh = useDisplayResource(`${API}/v32/dark_horse?days=2&receipt=true`, 60000, -1);
+   const xf = useDisplayResource(`${API}/v32/x_factor?days=2&receipt=true`, 60000, -1);
+   const conv = useDisplayResource(`${API}/v32/conviction`, 60000, -1);
+   const lot = useDisplayResource(`${API}/v32/lottery/current`, 60000, -1);
+   return {
+-    dh: dh.error || !Array.isArray(dh.data) ? null : dh.data.length,
++    dh: darkHorseView(dh.data,2,Boolean(dh.error)).displayCount,
+     xf: xFactorView(xf.data,2,Boolean(xf.error)).displayCount,
+     locks: conv.error || !Array.isArray(conv.data?.narrative_locks_14d) ? null : conv.data.narrative_locks_14d.length,
+     lottery_hot: lot.error || !Array.isArray(lot.data?.picks) ? null : lot.data.picks.filter(p => p.tier === "JACKPOT" || p.tier === "HOT").length,
+@@ -614,7 +615,7 @@
+               {"// DISCOVERY ALERTS"}
+             </div>
+             <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+-              <AlertChip icon="DH" label="DARK HORSE" count={alerts.dh} color="#fb923c" to="/intel" />
++              <AlertChip icon="DH" label="DARK HORSE SAVED" count={alerts.dh} color="#fb923c" to="/intel" />
+               <AlertChip icon="XF" label="X FACTOR" count={alerts.xf} color={accent2} to="/intel" />
+               <AlertChip icon="NL" label="N. LOCK" count={alerts.locks} color="#a78bfa" to="/intel" />
+               <AlertChip icon="LT" label="LOTTERY HOT" count={alerts.lottery_hot} color={accent} to="/lottery" />
+--- a/frontend/src/components/SettingsPage.jsx
++++ b/frontend/src/components/SettingsPage.jsx
+@@ -1,3 +1,4 @@
++import { diagnosticDarkHorse } from "./DarkHorseDisplay";
+ import { diagnosticXFactorCount } from "./XFactorDisplay";
+ import { terminalDataLoaded } from "./SystemDiagnosticReceipt";
+ import { useEffect, useState } from "react";
+@@ -248,6 +249,8 @@
+           <Row k="BACKEND PID" v={diagnostics?.backend?.pid || "--"} c={accent2} />
+           <Row k="BACKEND URL" v={diagnostics?.backend?.url || BACKEND_BASE_URL || "Same-origin /api"} />
+           <Row k="LATEST SCAN" v={!diagnosticsDisplay.error && terminalDataLoaded(diagnostics) ? diagnostics?.signals?.latest_scan_at || "UNKNOWN" : "UNKNOWN"} />
++          <Row k="DARK HORSE 2D SAVED" v={diagnosticDarkHorse(diagnostics?.signals,Boolean(diagnosticsDisplay.error)).displayCount ?? "--"} c={accent2} />
++          <Row k="DARK HORSE COVERAGE" v={diagnosticDarkHorse(diagnostics?.signals,Boolean(diagnosticsDisplay.error)).coverage.label} c={muted} />
+           <Row k="X FACTOR 2D SAVED" v={diagnosticXFactorCount(diagnostics?.signals,Boolean(diagnosticsDisplay.error)) ?? "--"} c={accent2} />
+           <Row k="EARNINGS CACHE" v={diagnostics?.earnings_cache?.created_at || "--"} />
+           <Row k="PRICE SOURCE" v={diagnostics?.backend?.price_source || "--"} c={accent2} />
+--- a/frontend/src/components/FrontendAuditOct12.test.jsx
++++ b/frontend/src/components/FrontendAuditOct12.test.jsx
+@@ -297,16 +297,16 @@
+   expect(container.querySelector('[role="dialog"][aria-label="Find workspace or company"]')).not.toBeNull();
+ });
+ 
+-test("unavailable discovery counters remain unknown while verified empty counters display zero", async () => {
++test("legacy Dark Horse remains unknown while other verified empty counters display zero", async () => {
+   await mount(shell());
+   const alerts = () => [...container.querySelectorAll(".sidebar-alerts a")].map(link => link.lastElementChild.textContent);
+   expect(alerts()).toEqual(["--", "--", "--", "--"]);
+-  fixtures.set("/v32/dark_horse?days=2", loaded([]));
++  fixtures.set("/v32/dark_horse?days=2&receipt=true", loaded([]));
+   fixtures.set("/v32/x_factor?days=2&receipt=true", loaded({scope:"RETAINED_X_FACTOR_ALERTS",days:2,as_of:new Date().toISOString(),sample_limit:200,scanned_count:0,active_count:0,legacy_count:0,excluded_count:0,truncated:false,alerts:[]}));
+   fixtures.set("/v32/conviction", loaded({ narrative_locks_14d: [] }));
+   fixtures.set("/v32/lottery/current", loaded({ picks: [] }));
+   await mount(shell());
+-  expect(alerts()).toEqual(["0", "0", "0", "0"]);
++  expect(alerts()).toEqual(["--", "0", "0", "0"]);
+ });
+ 
+ test("unavailable safety never reports enabled execution or loaded health", async () => {
+--- a/frontend/src/components/IntelTabDisplayAudit.test.jsx
++++ b/frontend/src/components/IntelTabDisplayAudit.test.jsx
+@@ -49,7 +49,7 @@
+   expect(macro.textContent).toContain("FREDUNKNOWN");
+   expect(macro.textContent).toContain("PM RISK-");
+   expect(macro.textContent).toContain("SCAN ROWS-");
+-  expect(container.querySelector('[data-stat="DARK POOL"]').textContent).toMatch(/^-/);
++  expect(container.querySelector('[data-stat="DARK HORSE SAVED"]').textContent).toMatch(/^-/);
+   expect(container.querySelector('[aria-label="INSTITUTIONAL NEWSWIRE - FREE RSS EVENT TAPE"]').textContent).toContain("URGENT-");
+   expect(container.querySelector('[aria-label="SOURCE FUSION MATRIX"]').textContent).toContain("ScannerUNKNOWN-");
+   expect(container.textContent).not.toMatch(/NaN|undefined/);
+@@ -78,17 +78,16 @@
+   expect(axios.post).not.toHaveBeenCalled();
+ });
+ 
+-test("dark-pool partial marks do not produce fabricated full-tape notional or averages", async () => {
+-  fixtures["/v32/dark_horse?days=14"] = [
+-    { ticker: "A", block_volume: 100, close: 2, off_exchange_pct: 50, block_pct_of_adv: 10 },
+-    { ticker: "B", block_volume: null, close: null, off_exchange_pct: null },
+-  ];
+-  await act(async () => root.render(<IntelPage />));
+-  const dark = container.querySelector('[aria-label="DARK POOL TAPE - FINRA OFF-EXCHANGE PROXY"]');
+-  expect(dark.textContent).toContain("SHARES-");
+-  expect(dark.textContent).toContain("NOTIONAL-");
+-  expect(dark.textContent).toContain("AVG OFF-EX-");
+-  expect(dark.querySelector("table").parentElement.style.overflowX).toBe("auto");
++test("legacy dark horse array has no verified scope and no fabricated aggregates", async () => {
++  fixtures["/v32/dark_horse?days=14&receipt=true"]=[
++    {ticker:"A",block_volume:100,close:2,off_exchange_pct:50,block_pct_of_adv:10},
++    {ticker:"B",block_volume:null,close:null,off_exchange_pct:null}];
++  await act(async()=>root.render(<IntelPage/>));
++  const dark=container.querySelector('[aria-label="DARK HORSE - SAVED FINRA/ADV PROXY"]');
++  expect(dark.textContent).toContain("SAVED HISTORY UNKNOWN");
++  expect(dark.textContent).toContain("CURRENT EVALUATION UNKNOWN");
++  expect(dark.textContent).not.toContain("NOTIONAL");
++  expect(dark.querySelector("table")).toBeNull();
+ });
+ 
+ test("failed refresh retains good evidence with stale label; no timer triggers backend reads", async () => {
+@@ -263,3 +262,35 @@
+   await clickText("REFRESH");
+   expect(xfCard().textContent).toContain("ALERT COUNT UNVERIFIED");
+ });
++
++const dhReceipt = (overrides={}) => {
++  const now=new Date(), report=new Date(now.getTime()-86400000).toISOString().slice(0,10).replace(/-/g,"");
++  const alert={ticker:"DHIST",date:report,fired_at:now.toISOString(),off_exchange_ratio:.6,off_exchange_pct:60,block_pct_of_adv:60,block_volume:600,premium_pct:2,close:102,prev_close:100};
++  return {scope:"RETAINED_DARK_HORSE_PROXY_ALERTS",days:14,as_of:now.toISOString(),sample_limit:200,scanned_count:1,truncated:false,history_count:1,excluded_count:0,coverage:{status:"UNAVAILABLE",reason:"MISSING_DATED_AVG_VOLUME_30D",scan_at:now.toISOString(),requested:84,evaluated:0},alerts:[alert],...overrides};
++};
++
++test("saved Dark Horse history is not current prints or a fusion catalyst",async()=>{
++  fixtures["/v32/dark_horse?days=14&receipt=true"]=dhReceipt();
++  fixtures["/scan/latest"]={results:[{ticker:"OTHER"}]};
++  await act(async()=>root.render(<IntelPage/>));
++  const dark=container.querySelector('[aria-label="DARK HORSE - SAVED FINRA/ADV PROXY"]');
++  expect(dark.textContent).toContain("1 SAVED PROXY RECORD");
++  expect(dark.textContent).toContain("CURRENT EVALUATION UNAVAILABLE");
++  expect(dark.textContent).toContain("FINRA/ADV");
++  expect(dark.textContent).toContain("$DHIST");
++  expect(dark.textContent).not.toContain("QUALIFIED PRINTS");
++  await clickText("EXPAND");
++  expect(container.querySelector("#intel-action-lanes").textContent).toContain("OTHER");
++  expect(container.querySelector("#intel-action-lanes").textContent).not.toContain("DHIST");
++  expect(dark.querySelector("table").parentElement.style.overflowX).toBe("auto");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("zero saved records with missing context does not assert a zero current signal",async()=>{
++  fixtures["/v32/dark_horse?days=14&receipt=true"]=dhReceipt({scanned_count:0,history_count:0,alerts:[]});
++  await act(async()=>root.render(<IntelPage/>));
++  const dark=container.querySelector('[aria-label="DARK HORSE - SAVED FINRA/ADV PROXY"]');
++  expect(dark.textContent).toContain("0 SAVED PROXY RECORDS");
++  expect(dark.textContent).toContain("CURRENT EVALUATION UNAVAILABLE");
++  expect(dark.textContent).not.toContain("NO PRINTS");
++});
