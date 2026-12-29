@@ -1,0 +1,257 @@
+--- a/backend/services/system_health.py
++++ b/backend/services/system_health.py
+@@ -73,22 +73,30 @@
+         return out
+ 
+ 
++_HEALTH_COLLECTIONS = (
++    "scan_results",
++    "signal_performance",
++    "tf_trades",
++    "tf_phase_outcomes",
++    "pm_ratchet_events",
++    "pm_rulesets",
++    "tf_journal",
++    "tf_execution_tests",
++)
++
++
+ async def _db_counts() -> dict[str, Any]:
+     db = get_db()
+     counts = {}
+-    for name in [
+-        "scan_results",
+-        "signal_performance",
+-        "tf_trades",
+-        "tf_phase_outcomes",
+-        "pm_ratchet_events",
+-        "pm_rulesets",
+-        "tf_journal",
+-        "tf_execution_tests",
+-    ]:
++    for name in _HEALTH_COLLECTIONS:
+         counts[name] = await db[name].count_documents({})
+     latest_scan = await db.scan_results.find_one({}, {"_id": 0, "finished_at": 1}, sort=[("finished_at", -1)])
+     return {"ok": True, "counts": counts, "latest_scan_at": (latest_scan or {}).get("finished_at")}
++
++
++async def _display_db_counts() -> dict[str, Any]:
++    from . import postgres_store
++    return await postgres_store.read_initialized_health_counts(_HEALTH_COLLECTIONS)
+ 
+ 
+ async def overview() -> dict[str, Any]:
+@@ -175,7 +183,7 @@
+             "basis": "SAVED_PUBLIC_RECEIVED_EQUITY_LIST_ONLY"}
+     if display_database_initialized():
+         try:
+-            received = await _db_counts()
++            received = await _display_db_counts()
+             counts = received.get("counts")
+             if (received.get("ok") is True and isinstance(counts, dict)
+                 and all(type(v) is int and v >= 0 for v in counts.values())
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -1140,6 +1140,44 @@
+     return len(rows)
+ 
+ 
++async def read_initialized_health_counts(collections: tuple[str, ...]) -> dict[str, Any]:
++    """Passive, bounded health receipt: one grouped count, one latest scan read.
++
++    Do not initialize a pool/schema or use the global status count over all
++    collections. Only a successfully returned group result can establish zero
++    rows for an absent collection. Any invalid receipt raises to the caller.
++    """
++    pool = _pool
++    if not _schema_ready or pool is None:
++        raise RuntimeError("Database display not initialized")
++    counts = dict.fromkeys(collections, 0)
++    seen = set()
++    async with pool.acquire() as conn:
++        rows = await conn.fetch(
++            "select collection, count(*) as count from cc_collection_snapshots "
++            "where collection = any($1::text[]) group by collection",
++            list(collections),
++        )
++        for row in rows:
++            name, count = row["collection"], row["count"]
++            if name not in counts or name in seen or type(count) is not int or count < 0:
++                raise ValueError("Invalid grouped collection count receipt")
++            counts[name] = count
++            seen.add(name)
++        # Match PostgresCollection.find_one's temporal ordering and JSON decode.
++        # The latest scan query retains its existing non-transactional semantics.
++        _read_stats["reads"] += 1
++        scans = await conn.fetch(
++            "select payload from cc_collection_snapshots where collection=$1 "
++            "order by payload #>> string_to_array($2, '.') DESC nulls last "
++            "offset $3 limit $4",
++            "scan_results", "finished_at", 0, 1,
++        )
++    payload = _decode_payload(scans[0]) if scans else None
++    latest = payload.get("finished_at") if isinstance(payload, dict) else None
++    return {"ok": True, "counts": counts, "latest_scan_at": latest}
++
++
+ async def status() -> dict[str, Any]:
+     ready = await init_schema() if enabled() else False
+     counts: dict[str, int] = {}
+--- a/backend/tests/test_diagnostics_display_receipts.py
++++ b/backend/tests/test_diagnostics_display_receipts.py
+@@ -13,6 +13,7 @@
+     monkeypatch.setattr(pg,"init_schema",AsyncMock(return_value=True))
+     monkeypatch.setattr(h,"_alpaca_probe",AsyncMock(return_value={"ok":True,"account":{"buying_power":"99999"}}))
+     monkeypatch.setattr(h,"_db_counts",AsyncMock(return_value={"ok":True,"counts":{"scan_results":3,"tf_trades":1},"latest_scan_at":NOW.isoformat()}))
++    monkeypatch.setattr(h,"_display_db_counts",AsyncMock(return_value={"ok":True,"counts":{"scan_results":3,"tf_trades":1},"latest_scan_at":NOW.isoformat()}))
+     monkeypatch.setattr(h,"_now",lambda:NOW.isoformat())
+     monkeypatch.setattr(georisk,"_public_overlay",AsyncMock(return_value={"status":"SAVED_RECENT","snapshot_at":NOW.isoformat(),"positions":[]}))
+     monkeypatch.setattr(h,"get_db",Mock(return_value=object()))
+@@ -37,7 +38,7 @@
+     fixtures(monkeypatch,False)
+     r=await server.system_health()
+     assert r["database"]["ok"] is None
+-    h._db_counts.assert_not_awaited()
++    h._db_counts.assert_not_awaited(); h._display_db_counts.assert_not_awaited()
+     pg.init_schema.assert_not_awaited();h._alpaca_probe.assert_not_awaited()
+ 
+ @pytest.mark.asyncio
+--- /dev/null
++++ b/backend/tests/test_passive_health_count_batch.py
+@@ -0,0 +1,136 @@
++"""Read-only health route through the real service and mocked PostgreSQL transport."""
++from contextlib import asynccontextmanager
++from datetime import datetime, timezone
++from unittest.mock import AsyncMock
++import asyncio
++import json
++import pytest
++from services import system_health as health, postgres_store as pg, georisk, backup_health
++
++NAMES = ("scan_results", "signal_performance", "tf_trades", "tf_phase_outcomes",
++         "pm_ratchet_events", "pm_rulesets", "tf_journal", "tf_execution_tests")
++NOW = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
++STAMP = "2026-12-29T11:00:00+00:00"
++
++class Connection:
++    def __init__(self):
++        self.counts = {"scan_results": 3, "tf_trades": 2, "tf_journal": 1,
++                       "unrelated_large_collection": 1000000}
++        self.latest = {"finished_at": STAMP}
++        self.group_rows = None
++        self.failure = None
++        self.calls = []
++        self.acquisitions = 0
++        self.delay = 0
++
++    @asynccontextmanager
++    async def acquire(self):
++        self.acquisitions += 1
++        yield self
++
++    async def fetchval(self, sql, *args):
++        self.calls.append(("individual", sql, args))
++        await asyncio.sleep(self.delay)
++        if self.failure == "group":
++            raise TimeoutError("fixture-secret")
++        return self.counts.get(args[0], 0)
++
++    async def fetch(self, sql, *args):
++        if "group by collection" in sql.lower():
++            self.calls.append(("group", sql, args))
++            await asyncio.sleep(self.delay)
++            if self.failure == "group":
++                raise TimeoutError("fixture-secret")
++            assert "where collection = any(" in sql.lower()
++            assert tuple(args[0]) == NAMES
++            return self.group_rows if self.group_rows is not None else [
++                {"collection": n, "count": self.counts[n]}
++                for n in args[0] if n in self.counts
++            ]
++        self.calls.append(("latest", sql, args))
++        await asyncio.sleep(self.delay)
++        if self.failure == "latest":
++            raise TimeoutError("fixture-secret")
++        assert args[0] == "scan_results"
++        assert "desc nulls last" in sql.lower()
++        return [] if self.latest is None else [{"payload": json.dumps(self.latest)}]
++
++@pytest.fixture
++def conn(monkeypatch):
++    c = Connection()
++    monkeypatch.setattr(pg, "_pool", c)
++    monkeypatch.setattr(pg, "_schema_ready", True)
++    monkeypatch.setattr(pg, "init_schema", AsyncMock(return_value=True))
++    monkeypatch.setattr(pg, "status", AsyncMock(side_effect=AssertionError("active status")))
++    monkeypatch.setattr(health, "_alpaca_probe", AsyncMock(side_effect=AssertionError("active probe")))
++    monkeypatch.setattr(health, "_now", lambda: NOW.isoformat())
++    monkeypatch.setattr(georisk, "_public_overlay", AsyncMock(return_value={"status": "UNAVAILABLE"}))
++    monkeypatch.setattr(backup_health, "status", lambda: {"ok": True, "status": "RECENT"})
++    return c
++
++async def test_passive_route_batches_exact_eight_counts(conn):
++    result = await health.display_overview()
++    assert result["database"] == {"ok": True, "counts": {n: conn.counts.get(n, 0) for n in NAMES},
++                                  "latest_scan_at": STAMP, "reason": None}
++    assert [x[0] for x in conn.calls] == ["group", "latest"]
++    assert conn.acquisitions == 1
++    assert result["ready_for_pm"] is None and result["ready_for_trade_floor"] is None
++    assert result["display_receipt"]["execution_authority"] is False
++    pg.init_schema.assert_not_awaited()
++    pg.status.assert_not_awaited()
++    health._alpaca_probe.assert_not_awaited()
++
++async def test_verified_empty_stays_zero(conn):
++    conn.counts = {}
++    conn.latest = None
++    result = await health.display_overview()
++    assert result["database"]["ok"] is True
++    assert result["database"]["counts"] == dict.fromkeys(NAMES, 0)
++    assert result["database"]["latest_scan_at"] is None
++
++@pytest.mark.parametrize("failure", ["group", "latest"])
++async def test_failed_queries_never_report_empty_as_verified(conn, failure):
++    conn.failure = failure
++    result = await health.display_overview()
++    assert result["database"]["ok"] is False
++    assert result["database"]["counts"] == {}
++    assert result["database"]["reason"] == "database_timeout"
++    assert result["protection_status"] == "UNVERIFIED"
++    assert "fixture-secret" not in str(result)
++    georisk._public_overlay.assert_not_awaited()
++
++@pytest.mark.parametrize("rows", [
++    [{"collection": "scan_results", "count": -1}],
++    [{"collection": "scan_results", "count": True}],
++    [{"collection": "scan_results", "count": 1.0}],
++    [{"collection": "scan_results", "count": 2}, {"collection": "scan_results", "count": 3}],
++    [{"collection": "unexpected", "count": 1}],
++    [{"collection": "tf_trades"}],
++])
++async def test_invalid_group_receipt_is_not_verified(conn, rows):
++    conn.group_rows = rows
++    result = await health.display_overview()
++    assert result["database"]["ok"] is False
++    assert result["database"]["counts"] == {}
++    assert result["protection_status"] == "UNVERIFIED"
++    georisk._public_overlay.assert_not_awaited()
++
++async def test_uninitialized_display_never_acquires(conn, monkeypatch):
++    monkeypatch.setattr(pg, "_schema_ready", False)
++    result = await health.display_overview()
++    assert result["database"]["ok"] is None
++    assert conn.acquisitions == 0
++    pg.init_schema.assert_not_awaited()
++
++async def test_active_count_reader_unchanged(conn):
++    received = await health._db_counts()
++    assert received == {"ok": True, "counts": {n: conn.counts.get(n, 0) for n in NAMES},
++                        "latest_scan_at": STAMP}
++    assert [x[0] for x in conn.calls] == ["individual"] * 8 + ["latest"]
++
++@pytest.mark.parametrize("invalid", ["2026-12-30T00:00:00+00:00", "2026-12-29T11:00:00", "bad", None])
++async def test_invalid_latest_stamp_remains_unknown(conn, invalid):
++    conn.latest = {"finished_at": invalid}
++    result = await health.display_overview()
++    assert result["database"]["ok"] is True
++    assert result["database"]["latest_scan_at"] is None
