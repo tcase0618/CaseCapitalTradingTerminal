@@ -1,0 +1,237 @@
+diff --git a/backend/services/public_api.py b/backend/services/public_api.py
+index 8c8e353..0d05472 100644
+--- a/backend/services/public_api.py
++++ b/backend/services/public_api.py
+@@ -13,6 +13,7 @@ import os
+ import random
+ import time
+ import uuid
++from collections import deque
+ from dataclasses import dataclass, replace
+ from datetime import datetime, timezone
+ from decimal import Decimal, InvalidOperation
+@@ -34,6 +35,7 @@ _RUNTIME_ACCESS_TOKEN = ""
+ _TOKEN_REFRESH_LOCK = asyncio.Lock()
+ _REQUEST_BACKOFF_LOCK = asyncio.Lock()
+ _NEXT_REQUEST_AT = 0.0
++_REQUEST_WAITERS: deque[asyncio.Event] = deque()
+ 
+ 
+ def _request_interval_seconds() -> float:
+@@ -45,7 +47,7 @@ def _request_interval_seconds() -> float:
+     this applies to REST request bursts only.
+     """
+     try:
+-        return max(0.05, min(1.0, float(os.getenv("PUBLIC_API_MIN_REQUEST_INTERVAL_SECONDS", "0.12"))))
++        return max(0.10, min(1.0, float(os.getenv("PUBLIC_API_MIN_REQUEST_INTERVAL_SECONDS", "0.12"))))
+     except (TypeError, ValueError):
+         return 0.12
+ 
+@@ -123,18 +125,46 @@ def _check_queued_placement(payload, quote_time=None, *, require_exit_quote=Fals
+ 
+ 
+ async def _wait_for_request_slot() -> None:
+-    """Reserve a shared REST slot and honor any broker-imposed cooldown."""
+-    global _NEXT_REQUEST_AT
+-    async with _REQUEST_BACKOFF_LOCK:
+-        now = time.monotonic()
+-        scheduled = max(now, _NEXT_REQUEST_AT)
+-        _NEXT_REQUEST_AT = scheduled + _request_interval_seconds()
+-        delay = scheduled - now
+-    if delay > 0:
+-        await asyncio.sleep(delay)
++    """Grant actual REST dispatch slots in FIFO order, not future reservations.
+ 
+-
+-async def _apply_rate_limit_backoff(response: httpx.Response, attempt: int) -> None:
++    Only the queue head sleeps for the current dispatch deadline. Recheck it
++    after waking so an in-flight 429/read backoff or event-loop stall cannot
++    cause a burst. Cancelling waiters does not book phantom future slots.
++    """
++    global _NEXT_REQUEST_AT
++    waiter = asyncio.Event()
++    queued = False
++    try:
++        async with _REQUEST_BACKOFF_LOCK:
++            _REQUEST_WAITERS.append(waiter)
++            queued = True
++            if len(_REQUEST_WAITERS) == 1:
++                waiter.set()
++        await waiter.wait()
++        while True:
++            async with _REQUEST_BACKOFF_LOCK:
++                now = time.monotonic()
++                delay = _NEXT_REQUEST_AT - now
++                if delay <= 0:
++                    _NEXT_REQUEST_AT = now + _request_interval_seconds()
++                    assert _REQUEST_WAITERS[0] is waiter
++                    _REQUEST_WAITERS.popleft()
++                    queued = False
++                    if _REQUEST_WAITERS:
++                        _REQUEST_WAITERS[0].set()
++                    return
++            await asyncio.sleep(delay)
++    finally:
++        if queued:
++            async with _REQUEST_BACKOFF_LOCK:
++                if waiter in _REQUEST_WAITERS:
++                    was_head = _REQUEST_WAITERS[0] is waiter
++                    _REQUEST_WAITERS.remove(waiter)
++                    if was_head and _REQUEST_WAITERS:
++                        _REQUEST_WAITERS[0].set()
++
++
++async def _apply_rate_limit_backoff(response: httpx.Response, attempt: int, *, wait: bool = True) -> None:
+     """Honor Public's retry hint and share the resulting cooldown process-wide."""
+     global _NEXT_REQUEST_AT
+     try:
+@@ -144,7 +174,8 @@ async def _apply_rate_limit_backoff(response: httpx.Response, attempt: int) -> N
+     delay = max(0.5, min(15.0, retry_after or (0.75 * (2 ** attempt))))
+     async with _REQUEST_BACKOFF_LOCK:
+         _NEXT_REQUEST_AT = max(_NEXT_REQUEST_AT, time.monotonic() + delay)
+-    await asyncio.sleep(delay)
++    if wait:
++        await asyncio.sleep(delay)
+ 
+ 
+ def _retryable_read_response(response: httpx.Response) -> bool:
+@@ -525,9 +556,13 @@ class PublicAPIClient:
+                 refreshed = True
+                 await self._refresh_access_token()
+                 continue
+-            if response.status_code == 429 and attempt < 2:
+-                await _apply_rate_limit_backoff(response, attempt)
+-                continue
++            if response.status_code == 429:
++                if attempt < 2:
++                    await _apply_rate_limit_backoff(response, attempt)
++                    continue
++                # Exhausted request still carries the broker's shared cooldown;
++                # report the error promptly, without granting another retry.
++                await _apply_rate_limit_backoff(response, attempt, wait=False)
+             if not mutation and _retryable_read_response(response) and attempt < 2:
+                 await _apply_transient_read_backoff(attempt)
+                 continue
+diff --git a/backend/tests/test_public_rest_dispatch_pacing.py b/backend/tests/test_public_rest_dispatch_pacing.py
+new file mode 100644
+index 0000000..49404df
+--- /dev/null
++++ b/backend/tests/test_public_rest_dispatch_pacing.py
+@@ -0,0 +1,117 @@
++"""Actual limiter and MockTransport; no broker connection or order."""
++import asyncio
++from collections import deque
++import time
++
++import httpx
++import pytest
++from services import public_api as api
++
++
++@pytest.fixture(autouse=True)
++def reset_pacer(monkeypatch):
++    monkeypatch.setattr(api, "_NEXT_REQUEST_AT", 0.0)
++    monkeypatch.setattr(api, "_REQUEST_BACKOFF_LOCK", asyncio.Lock())
++    if hasattr(api, "_REQUEST_WAITERS"):
++        monkeypatch.setattr(api, "_REQUEST_WAITERS", deque())
++    monkeypatch.setenv("PUBLIC_API_MIN_REQUEST_INTERVAL_SECONDS", ".12")
++
++
++async def start_waiters(n, grants):
++    async def run(i):
++        await api._wait_for_request_slot()
++        grants.append((i,time.monotonic()))
++    tasks=[asyncio.create_task(run(i)) for i in range(n)]
++    await asyncio.sleep(.03)
++    assert len(grants)==1
++    return tasks
++
++
++async def test_queued_callers_recheck_cooldown_and_preserve_order():
++    grants=[]
++    tasks=await start_waiters(6,grants)
++    cooldown=time.monotonic()
++    backoff=asyncio.create_task(api._apply_rate_limit_backoff(httpx.Response(429,headers={"Retry-After":"1"}),0))
++    await asyncio.gather(*tasks,backoff)
++    violations=sum(t<cooldown+.98 for _,t in grants[1:])
++    print(f"cooldown_violation_count={violations} first_after_ms={(grants[1][1]-cooldown)*1000:.3f}")
++    assert violations==0
++    assert [i for i,_ in grants]==list(range(6))
++
++
++async def test_cancelled_pending_requests_do_not_reserve_phantom_slots():
++    grants=[]
++    tasks=await start_waiters(7,grants)
++    initial=grants[0][1]
++    for task in tasks[1:]:task.cancel()
++    await asyncio.gather(*tasks,return_exceptions=True)
++    await api._wait_for_request_slot()
++    latency=(time.monotonic()-initial)*1000
++    print(f"cancel_to_next_grant_ms={latency:.3f}")
++    assert latency < 350
++
++
++async def test_event_loop_stall_does_not_release_burst():
++    grants=[]
++    tasks=await start_waiters(6,grants)
++    # Synthetic scheduler starvation, no external activity.
++    time.sleep(.7)
++    await asyncio.gather(*tasks)
++    min_gap=min((b[1]-a[1])*1000 for a,b in zip(grants,grants[1:]))
++    print(f"minimum_gap_ms={min_gap:.3f}")
++    assert min_gap >= 95
++    assert [i for i,_ in grants]==list(range(6))
++
++
++@pytest.mark.parametrize("value,expected",[(".05",.10),(".01",.10),(".12",.12),("2",1.0),("invalid",.12)])
++def test_pacing_never_configured_above_account_budget(monkeypatch,value,expected):
++    monkeypatch.setenv("PUBLIC_API_MIN_REQUEST_INTERVAL_SECONDS",value)
++    assert api._request_interval_seconds()==pytest.approx(expected)
++
++
++def config():
++    return api.PublicAPIConfig(enabled=True,api_base="https://mock.invalid",secret="fake",
++        access_token="fake",account_id="synthetic",research_only=False,live_equity_enabled=True,
++        max_account_usd=100,max_order_usd=10,timeout_seconds=2)
++
++
++async def test_final_read_429_publishes_cooldown_without_another_request():
++    seen=[]
++    async def transport(req):
++        seen.append(req.url.path)
++        return httpx.Response(429,headers={"Retry-After":"2" if len(seen)==3 else ".5"},json={"code":"mock"})
++    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
++        async with api.PublicAPIClient(config(),http,use_sdk=False) as client:
++            with pytest.raises(api.PublicHTTPError):
++                await client._request("GET","/mock/read")
++    remaining=api._NEXT_REQUEST_AT-time.monotonic()
++    print(f"terminal_429_remaining_ms={remaining*1000:.3f} read_calls={len(seen)}")
++    assert len(seen)==3
++    assert remaining>1.8
++
++
++async def test_cancelling_head_waiter_wakes_next_and_preserves_fifo():
++    grants=[]
++    tasks=await start_waiters(5,grants)
++    tasks[1].cancel()
++    await asyncio.gather(*tasks,return_exceptions=True)
++    assert [i for i,_ in grants]==[0,2,3,4]
++    assert (grants[1][1]-grants[0][1])<.22
++
++
++async def test_placement_429_never_retries_and_dispatch_guard_still_applies(monkeypatch):
++    seen=[]
++    async def transport(req):
++        seen.append(req.method)
++        return httpx.Response(429,headers={"Retry-After":".5"},json={"code":"mock"})
++    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as http:
++        async with api.PublicAPIClient(config(),http,use_sdk=False) as client:
++            with pytest.raises(api.PublicHTTPError):
++                await client._request("POST","/userapigateway/trading/synthetic/order",payload={"orderId":"mock"},mutation=True)
++            assert seen==["POST"]
++            def rejected():
++                raise api.PublicTradingBlocked("dispatch rejected")
++            with pytest.raises(api.PublicTradingBlocked) as exc:
++                await client._request("POST","/userapigateway/trading/synthetic/order",payload={"orderId":"mock"},mutation=True,dispatch_check=rejected)
++            assert exc.value.order_phase=="preflight"
++    assert seen==["POST"]
