@@ -1,0 +1,136 @@
+diff --git a/backend/services/pm_rules.py b/backend/services/pm_rules.py
+--- a/backend/services/pm_rules.py
++++ b/backend/services/pm_rules.py
+@@ -142,6 +142,10 @@
+     return {"ok": True, "active_ruleset_id": ruleset_id}
+ 
+ 
++def profile_override_from_ruleset(mode: str, doc: dict[str, Any]) -> dict[str, Any]:
++    """Resolve the profile from the same ruleset receipt as its identity."""
++    return ((doc.get("mode_overrides") or {}).get((mode or "BALANCED").upper()) or {})
++
++
+ async def profile_override_for(mode: str, ruleset_id: str | None = None) -> dict[str, Any]:
+-    doc = await get_ruleset(ruleset_id)
+-    return ((doc.get("mode_overrides") or {}).get((mode or "BALANCED").upper()) or {})
++    return profile_override_from_ruleset(mode, await get_ruleset(ruleset_id))
+diff --git a/backend/services/portfolio_manager.py b/backend/services/portfolio_manager.py
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -1273,7 +1273,8 @@
+     try:
+         from . import pm_rules
+         ruleset = await pm_rules.get_ruleset(ruleset_id)
+-        profile_override = await pm_rules.profile_override_for(active_mode, ruleset_id)
++        # Bind approval thresholds to the exact ruleset identity above.
++        profile_override = pm_rules.profile_override_from_ruleset(active_mode, ruleset)
+     except Exception:
+         ruleset = {"ruleset_id": "pm-default-v1", "name": "PM Default v1", "active": True}
+         profile_override = {}
+diff --git a/backend/tests/test_pm_ruleset_snapshot.py b/backend/tests/test_pm_ruleset_snapshot.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_pm_ruleset_snapshot.py
+@@ -0,0 +1,102 @@
++"""An approval must use the same ruleset document as its displayed identity."""
++import asyncio
++import hashlib
++import json
++import time
++from copy import deepcopy
++from types import SimpleNamespace
++
++import pytest
++
++from services import equity_sizing, pm_rules, portfolio_manager as pm, rebound_entry_policy
++from test_equity_sizing_policy import strong
++from test_pm_read_parallel import BOOK, REGIME, SCAN, STRATEGY
++
++MODES = {"BALANCED": {"starter_score": 99, "accumulate_score": 99, "watch_score": 35}}
++DOC = {"ruleset_id": "strict", "name": "Strict", "active": True, "mode_overrides": MODES}
++LOOSE = {"ruleset_id": "loose", "name": "Loose", "active": True, "mode_overrides": {}}
++
++def setup(monkeypatch, *, switch=False, fail=False, delay=0.002, malformed=False):
++    reads, writes = [], []
++    class Collection:
++        def __init__(self, name): self.name = name
++        async def find_one(self, query, projection=None):
++            reads.append((self.name, dict(query)))
++            await asyncio.sleep(delay)
++            if fail: raise TimeoutError("mock storage unavailable")
++            if self.name == "state":
++                rid = "loose" if switch and sum(n == "rules" and q == {"ruleset_id":"strict"} for n,q in reads) else "strict"
++                return {"_id":"active", "ruleset_id": rid}
++            rid = query["ruleset_id"]
++            if rid == "strict" and malformed:
++                return {**deepcopy(DOC), "mode_overrides": ["malformed"]}
++            return deepcopy({"strict":DOC,"loose":LOOSE,"pm-default-v1":pm_rules.default_ruleset()}.get(rid))
++        async def insert_one(self, doc): raise AssertionError("warm rules should not be inserted")
++    async def write(*a, **kw): writes.append(deepcopy((a,kw)))
++    db = SimpleNamespace(pm_rulesets=Collection("rules"), pm_rulesets_state=Collection("state"),
++        portfolio_manager_history=SimpleNamespace(update_one=write))
++    async def market(): return deepcopy(BOOK),deepcopy(REGIME)
++    async def rebound(*a, **kw): return {},{"enabled":False}
++    monkeypatch.setattr(pm_rules,"get_db",lambda:db)
++    monkeypatch.setattr(pm,"get_db",lambda:db)
++    monkeypatch.setattr(pm,"_read_pm_market_context",market)
++    monkeypatch.setattr(rebound_entry_policy,"candidates",rebound)
++    monkeypatch.setattr(equity_sizing,"live_policy",lambda:equity_sizing.FIXED)
++    return reads,writes
++
++def scenario(n=84):
++    return {**SCAN,"results":[strong(f"SYN{i:03}") for i in range(n)]}
++
++def norm(x):
++    if isinstance(x,dict): return {k:norm(v) for k,v in x.items() if k not in {"generated_at","frozen_at"}}
++    if isinstance(x,list): return [norm(v) for v in x]
++    return x
++
++async def plan(*, n=84, rid=None):
++    return await pm.latest_portfolio_plan(mode="BALANCED",ruleset_id=rid,scan=scenario(n),strategy_payload=deepcopy(STRATEGY),persist_history=True)
++
++async def test_stable_ruleset_snapshot_keeps_exact_recommendations(monkeypatch):
++    reads,writes=setup(monkeypatch)
++    start=time.perf_counter()
++    out=await plan()
++    elapsed=(time.perf_counter()-start)*1000
++    digest=hashlib.sha256(json.dumps(norm(out),sort_keys=True,default=str).encode()).hexdigest()
++    print(f"PM_STAGE_MS={elapsed:.3f} RULE_READS={len(reads)} HISTORY_WRITES={len(writes)} ROWS={len(out['recommendations'])} DIGEST={digest}")
++    assert len(out["recommendations"])==84 and len(writes)==1
++    assert not any(r["allocation_usd"] for r in out["recommendations"])
++    assert out["ruleset"]["ruleset_id"]=="strict"
++    assert len(reads)==5
++
++async def test_active_switch_never_labels_loose_recommendations_strict(monkeypatch):
++    reads,writes=setup(monkeypatch,switch=True)
++    out=await plan(n=3)
++    assert out["ruleset"]["ruleset_id"]=="strict"
++    assert "99" in out["rules"]["actions"]["STARTER"]
++    assert all(r["action"] not in {"STARTER","ACCUMULATE"} and r["allocation_usd"]==0 for r in out["recommendations"])
++    assert len(reads)==5 and len(writes)==1
++
++@pytest.mark.parametrize("rid,expected_reads",[("strict",4),("missing",4)])
++async def test_explicit_ruleset_and_not_found_default(monkeypatch,rid,expected_reads):
++    reads,writes=setup(monkeypatch)
++    out=await plan(n=3,rid=rid)
++    assert out["ruleset"]["ruleset_id"]==("strict" if rid=="strict" else "pm-default-v1")
++    assert len(reads)==expected_reads and len(writes)==1
++
++@pytest.mark.parametrize("failure",["storage","malformed"])
++async def test_existing_default_fallback_preserved(monkeypatch,failure):
++    reads,writes=setup(monkeypatch,fail=failure=="storage",malformed=failure=="malformed")
++    out=await plan(n=3)
++    assert out["ruleset"]["ruleset_id"]=="pm-default-v1"
++    assert len(writes)==1
++    assert len(out["recommendations"])==3
++
++async def test_stable_approved_plan_and_cash_constraints(monkeypatch):
++    reads,writes=setup(monkeypatch)
++    out=await plan(rid="loose")
++    digest=hashlib.sha256(json.dumps(norm(out),sort_keys=True,default=str).encode()).hexdigest()
++    approved=[r for r in out["recommendations"] if r["allocation_usd"]>0]
++    print(f"APPROVED={len(approved)} TOTAL_ALLOCATION={sum(r['allocation_usd'] for r in approved)} APPROVAL_DIGEST={digest}")
++    assert len(approved)==10
++    assert sum(r["allocation_usd"] for r in approved)==60
++    assert len(out["recommendations"])==84 and len(writes)==1
++    assert len(reads)==4
