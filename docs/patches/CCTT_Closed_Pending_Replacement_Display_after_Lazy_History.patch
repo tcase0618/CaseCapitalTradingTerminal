@@ -1,0 +1,296 @@
+--- a/backend/services/saved_protection.py
++++ b/backend/services/saved_protection.py
+@@ -226,6 +226,78 @@
+             "reason": "Saved observations only; not live confirmation or guaranteed execution."}
+ 
+ 
++def _closed_replacement_unknown():
++    return {"status": "UNVERIFIED", "authority": "NONE", "count": None,
++            "unbound_records": None, "rows": []}
++
++
++def closed_replacement_evidence(snapshot, trades, now):
++    """Saved historical ledger diagnostics, not protection or terminal-order evidence.
++
++    A CLOSED flag does not release an unresolved replacement. Even an absent
++    matching ID in a saved open-order list does not prove terminal disposition.
++    """
++    snap = snapshot if isinstance(snapshot, dict) else {}
++    try:
++        eq = snap["equities"]
++        account = eq["account"]
++        key = account["account_key"]
++        snapshot_age = age(snap.get("snapshot_at"), now)
++        receipt_age = age(account.get("account_received_at"), now)
++        if (snapshot_binding(snap) is None or snapshot_age is None or snapshot_age > 180
++                or receipt_age is None or not snapshot_age <= receipt_age <= 180
++                or not isinstance(trades, list) or len(trades) > 500):
++            return _closed_replacement_unknown()
++        seen = set()
++        out, unbound = [], 0
++        for row in trades:
++            if (not isinstance(row, dict) or row.get("broker_base") != "public"
++                    or row.get("status") != "CLOSED" or row.get("protective_replace_pending") is None):
++                return _closed_replacement_unknown()
++            row_key = row.get("accounting_account_key")
++            if isinstance(row_key, str) and re.fullmatch(r"[0-9a-f]{20}", row_key) and row_key != key:
++                continue
++            owner, ticker = row.get("client_order_id"), row.get("ticker")
++            if (row_key != key or row.get("accounting_entry_verified") is not True
++                    or not isinstance(row.get("broker_entry_transaction_ids"), list)
++                    or not row["broker_entry_transaction_ids"]
++                    or not all(isinstance(x, str) and x.strip() for x in row["broker_entry_transaction_ids"])
++                    or not isinstance(owner, str) or not owner.strip()
++                    or not isinstance(ticker, str) or not ticker.strip()):
++                unbound += 1
++                continue
++            if owner in seen:
++                return _closed_replacement_unknown()
++            seen.add(owner)
++            pending = row["protective_replace_pending"]
++            original = row.get("protective_order_id")
++            replacement = pending.get("request_id") if isinstance(pending, dict) else None
++            claimed = age(pending.get("claimed_at"), now) if isinstance(pending, dict) else None
++            closed = age(row.get("closed_at"), now)
++            disposition = "ORDER_ID_UNVERIFIED"
++            if (isinstance(pending, dict) and number(row.get("qty_remaining")) == 0
++                    and all(isinstance(x, str) and x.strip() == x and x for x in (original, replacement))
++                    and original != replacement
++                    and pending.get("original_order_id", original) == original
++                    and pending.get("owner", owner) == owner
++                    and pending.get("ticker", ticker) == ticker
++                    and claimed is not None and closed is not None and claimed >= closed >= receipt_age):
++                matches = [o for o in eq["open_orders"] if o.get("id") in (original, replacement)]
++                if not matches:
++                    disposition = "NO_ID_MATCH_IN_SAVED_LIST"
++                elif (len({o.get("id") for o in matches}) == len(matches)
++                      and all(str(o.get("symbol") or "").upper() == ticker.upper()
++                              and str(o.get("side") or "").upper() == "SELL"
++                              and str(o.get("type") or "").upper() in ("STOP", "STOP_LIMIT")
++                              for o in matches)):
++                    disposition = "SAVED_ORDER_ID_MATCH"
++            out.append({"ticker": ticker, "disposition": disposition})
++        return {"status": "SAVED_LEDGER_ONLY", "authority": "NONE", "count": len(out),
++                "unbound_records": unbound, "rows": out, "observed_at": snap["snapshot_at"]}
++    except (KeyError, TypeError, ValueError, AttributeError):
++        return _closed_replacement_unknown()
++
++
+ async def latest():
+     try:
+         db = get_db()
+@@ -233,9 +305,27 @@
+         trades = await db.tf_trades.find({"broker_base": "public", "status": "OPEN"}, {"_id": 0}).to_list(501)
+         if len(trades) > 500:
+             return _unverified(snap or {}, "Trade ledger limit exceeded")
++        # Historical reconciliation is separate: it cannot change or obscure
++        # current open-position coverage if its bounded lookup is unavailable.
++        historical = _closed_replacement_unknown()
++        if snapshot_binding(snap or {}) is not None:
++            try:
++                closed = await db.tf_trades.find(
++                    {"broker_base": "public", "status": "CLOSED",
++                     "protective_replace_pending": {"$exists": True, "$ne": None}},
++                    {"_id": 0, "ticker": 1, "broker_base": 1, "status": 1, "client_order_id": 1,
++                     "qty_remaining": 1, "closed_at": 1, "accounting_account_key": 1,
++                     "accounting_entry_verified": 1, "broker_entry_transaction_ids": 1,
++                     "protective_order_id": 1, "protective_replace_pending": 1},
++                ).to_list(501)
++                historical = closed_replacement_evidence(snap, closed, datetime.now(timezone.utc))
++            except Exception:
++                pass
+         after = await db.bot_state.find_one({"_id": "live_position_snapshot_latest"}, {"_id": 0})
+         if after != snap:
+             return _unverified(snap or {}, "Saved snapshot changed during ledger read")
+-        return build(snap, trades, datetime.now(timezone.utc))
++        result = build(snap, trades, datetime.now(timezone.utc))
++        result["closed_replacement_reconciliation"] = historical if result.get("ok") and result.get("account_status") == "MATCHED_RESPONSE" else _closed_replacement_unknown()
++        return result
+     except Exception:
+         return _unverified({}, "Saved protection source unavailable")
+--- /dev/null
++++ b/backend/tests/test_closed_replacement_display.py
+@@ -0,0 +1,104 @@
++from copy import deepcopy
++from datetime import datetime, timezone, timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import saved_protection as sp, public_membership
++from test_saved_protection_account_evidence import setup, native, build, NOW, STAMP, KEY
++
++def closed(**kw):
++    return dict(ticker="CLOSED",broker_base="public",status="CLOSED",client_order_id="lot-1",
++       qty_remaining=0,closed_at="2026-12-21T14:58:00Z",accounting_account_key=KEY,
++       accounting_entry_verified=True,broker_entry_transaction_ids=["entry-1"],
++       protective_order_id="original",protective_replace_pending={"request_id":"replacement","claimed_at":"2026-12-21T14:57:00Z"},**kw)
++
++def snapshot():
++    s,r=setup(); native(s,r);build(s,[r],NOW)
++    s["equities"]["open_orders"].append(dict(s["equities"]["open_orders"][0],id="replacement",symbol="CLOSED"))
++    s["equities"]["open_order_count"]=2
++    build(s,[r],NOW)
++    return s,r
++
++def read(s,rows):
++    # Diagnostic has its own contract, never changes the existing open coverage.
++    return sp.closed_replacement_evidence(s,rows,NOW)
++
++def test_retained_closed_replacement_seen_in_saved_response_not_counted_as_holding():
++    s,r=snapshot()
++    result=read(s,[closed()])
++    assert result["status"]=="SAVED_LEDGER_ONLY"
++    assert result["count"]==1 and result["unbound_records"]==0
++    assert result["rows"]==[{"ticker":"CLOSED","disposition":"SAVED_ORDER_ID_MATCH"}]
++    assert result["authority"]=="NONE"
++    assert build(s,[r,closed()],NOW)["count"]==1
++
++def test_absence_never_clears_or_marks_order_terminal():
++    s,r=setup();build(s,[r],NOW); row=closed(); before=deepcopy(row)
++    result=read(s,[row]);assert result["rows"][0]["disposition"]=="NO_ID_MATCH_IN_SAVED_LIST"
++    assert row==before and result["authority"]=="NONE"
++
++@pytest.mark.parametrize("change",[
++    {"accounting_account_key": "b"*20},
++    {"accounting_account_key": None},
++    {"accounting_entry_verified":False},
++    {"broker_entry_transaction_ids":[]}
++])
++def test_wrong_or_unbound_account_not_exposed(change):
++    s,_=snapshot();row=closed();row.update(change)
++    x=read(s,[row]);assert x["count"]==0 and x["rows"]==[]
++    assert x["unbound_records"]==(0 if change.get("accounting_account_key")=="b"*20 else 1)
++    assert "CLOSED" not in str(x["rows"])
++
++@pytest.mark.parametrize("change",[
++    {"qty_remaining":1},{"closed_at":"2026-12-21T15:00:00Z"},
++    {"protective_replace_pending":{"request_id":"replacement"}},
++    {"protective_replace_pending":{"request_id":"original","claimed_at":"2026-12-21T14:57:00Z"}},
++    {"protective_replace_pending":"unknown"},
++])
++def test_conflicting_or_unbound_order_identity_never_matches(change):
++    s,_=snapshot();row=closed();row.update(change)
++    assert read(s,[row])["rows"][0]["disposition"]=="ORDER_ID_UNVERIFIED"
++
++def test_other_symbol_with_same_id_does_not_match():
++    s,r=snapshot();s["equities"]["open_orders"][1]["symbol"]="WRONG";build(s,[r],NOW)
++    assert read(s,[closed()])["rows"][0]["disposition"]=="ORDER_ID_UNVERIFIED"
++
++def test_duplicate_lot_id_and_overflow_fail_diagnostic_not_open_counts():
++    s,r=snapshot()
++    for rows in ([closed(),closed()], [closed()]*501):
++        assert read(s,rows)["count"] is None
++    assert build(s,[r],NOW)["count"]==1
++
++def test_invalid_snapshot_never_reports_zero_closed_records():
++    s,_=snapshot();s["equities"]["account"]["account_identity_status"]="UNKNOWN"
++    assert read(s,[])["count"] is None
++
++@pytest.mark.asyncio
++async def test_latest_uses_bounded_separate_closed_query_and_no_mutations(monkeypatch):
++    now=datetime.now(timezone.utc);s,r=snapshot()
++    stamp=(now-timedelta(seconds=10)).isoformat()
++    s["snapshot_at"]=s["equities"]["account"]["account_received_at"]=stamp
++    r["protective_order_checked_at"]=stamp
++    queries=[]
++    def find(q,*args):
++        queries.append(q);return SimpleNamespace(to_list=AsyncMock(return_value=[r] if q["status"]=="OPEN" else [closed()]))
++    db=SimpleNamespace(bot_state=SimpleNamespace(find_one=AsyncMock(return_value=s)),tf_trades=SimpleNamespace(find=find))
++    monkeypatch.setattr(sp,"get_db",lambda:db)
++    result=await sp.latest()
++    assert result["count"]==1 and result["closed_replacement_reconciliation"]["count"]==1
++    assert len(queries)==2 and queries[1]["status"]=="CLOSED" and queries[1]["broker_base"]=="public"
++    assert queries[1]["protective_replace_pending"]=={"$exists":True,"$ne":None}
++
++@pytest.mark.asyncio
++async def test_unavailable_closed_query_keeps_open_evidence(monkeypatch):
++    now=datetime.now(timezone.utc); s,r=snapshot();stamp=(now-timedelta(seconds=10)).isoformat()
++    s["snapshot_at"]=s["equities"]["account"]["account_received_at"]=stamp
++    r["protective_order_checked_at"]=stamp
++    def find(q,*args):
++        if q["status"]=="CLOSED":raise RuntimeError("fixture unavailable")
++        return SimpleNamespace(to_list=AsyncMock(return_value=[r]))
++    db=SimpleNamespace(bot_state=SimpleNamespace(find_one=AsyncMock(return_value=s)),tf_trades=SimpleNamespace(find=find))
++    monkeypatch.setattr(sp,"get_db",lambda:db)
++    result=await sp.latest()
++    assert result["count"]==1 and result["closed_replacement_reconciliation"]["status"]=="UNVERIFIED"
++    assert result["closed_replacement_reconciliation"]["count"] is None
+--- a/frontend/src/components/PublicProtection.jsx
++++ b/frontend/src/components/PublicProtection.jsx
+@@ -5,6 +5,30 @@
+ 
+ const fmt=v => typeof v==="number" && Number.isFinite(v) ? v.toFixed(2) : "UNKNOWN";
+ const validStamp=(v, now=Date.now()) => typeof v==="string" && /(?:Z|[+-]\d\d:\d\d)$/.test(v) && !Number.isNaN(Date.parse(v)) && now-Date.parse(v)>=0 && now-Date.parse(v)<=180000;
++const historicalDispositions={
++  SAVED_ORDER_ID_MATCH:"Matching ID in saved open-order list",
++  NO_ID_MATCH_IN_SAVED_LIST:"No matching ID in saved open-order list",
++  ORDER_ID_UNVERIFIED:"Order identity or timing unverified"
++};
++function HistoricalReplacement({receipt,observation,accountMatched,now}) {
++  const valid=accountMatched && receipt?.status==="SAVED_LEDGER_ONLY" && receipt.authority==="NONE"
++    && receipt.observed_at===observation && validStamp(receipt.observed_at,now)
++    && Array.isArray(receipt.rows) && receipt.count===receipt.rows.length && receipt.rows.length<=500
++    && Number.isInteger(receipt.unbound_records) && receipt.unbound_records>=0
++    && receipt.count+receipt.unbound_records<=500
++    && receipt.rows.every(r=>r && typeof r.ticker==="string" && r.ticker.trim()
++      && Object.prototype.hasOwnProperty.call(historicalDispositions,r.disposition));
++  return <div style={{borderTop:tokens.hairline,marginTop:12,paddingTop:8}}>
++    <strong>HISTORICAL REPLACEMENT RECONCILIATION</strong>
++    {!valid ? <div role="status" style={{color:"#fbbf24"}}>Historical replacement reconciliation unverified; unknown is not zero.</div>
++      : <div role="status" style={{color:receipt.count || receipt.unbound_records?"#fbbf24":tokens.muted}}>
++        <div>{receipt.count} closed ledger record(s) with pending replacement · {receipt.observed_at}</div>
++        {!!receipt.unbound_records && <div>{receipt.unbound_records} record(s) with unverified account/lot binding; account association unknown.</div>}
++        {receipt.rows.map((r,i)=><div key={i}>{r.ticker} · {historicalDispositions[r.disposition]}</div>)}
++        <div>Separate from current holdings. Not proof of terminal disposition or live order status; no order action or release authority.</div>
++      </div>}
++  </div>;
++}
+ export function ProtectionEvidence({data,error,now=Date.now()}) {
+   const verified=!error && data?.ok===true && data?.status==="SAVED_EVIDENCE" && validStamp(data?.observed_at, now) && Array.isArray(data?.rows) && data.count===data.rows.length && ["MATCHED_RESPONSE","UNVERIFIED"].includes(data.account_status);
+   const rows=verified ? data.rows : [];
+@@ -20,6 +44,7 @@
+          <span style={{color:tokens.muted}}>Monitor {r.monitor_at||"UNKNOWN"} · Order check {r.order_checked_at||"UNKNOWN"}</span>
+       </div>)}
+     </div>}
++    <HistoricalReplacement receipt={data?.closed_replacement_reconciliation} observation={data?.observed_at} accountMatched={valid && data.account_status==="MATCHED_RESPONSE"} now={now}/>
+   </Card>;
+ }
+ export default function PublicProtection() {
+--- a/frontend/src/components/PublicProtection.test.jsx
++++ b/frontend/src/components/PublicProtection.test.jsx
+@@ -22,3 +22,35 @@
+  const h=renderToStaticMarkup(<ProtectionEvidence data={{...data,account_status:"UNVERIFIED"}} now={now}/>);
+  expect(h).toContain("UNVERIFIED");expect(h).not.toContain("MONITORED ONLY");
+ });
++
++const historical={status:"SAVED_LEDGER_ONLY",authority:"NONE",observed_at:data.observed_at,count:1,unbound_records:0,rows:[{ticker:"CLOSED",disposition:"SAVED_ORDER_ID_MATCH"}]};
++test("shows historical unresolved replacement separately from current positions",()=>{
++ const h=renderToStaticMarkup(<ProtectionEvidence data={{...data,closed_replacement_reconciliation:historical}} now={now}/>).replace(/<!-- -->/g,"");
++ expect(h).toContain("1 saved Public position observations");
++ expect(h).toContain("1 closed ledger record(s) with pending replacement");
++ expect(h).toContain("CLOSED");
++ expect(h).toContain("Matching ID in saved open-order list");
++ expect(h).toContain("Not proof of terminal disposition");
++});
++test.each([
++ [undefined], [{...historical, observed_at:"2026-12-20T14:58:00Z"}],
++ [{...historical,count:0}], [{...historical,authority:"TRADE"}],
++ [{...historical,rows:[{ticker:"CLOSED",disposition:"FILLED"}]}],
++])("unverified history never implies a reconciled zero or reveals rows (%j)",(receipt)=>{
++ const h=renderToStaticMarkup(<ProtectionEvidence data={{...data,closed_replacement_reconciliation:receipt}} now={now}/>);
++ expect(h).toContain("Historical replacement reconciliation unverified");
++ expect(h).not.toContain("1 closed ledger record(s)");
++ expect(h).not.toContain("Matching ID in saved open-order list");
++});
++test("no match in saved response is not terminal and unbound records are explicit",()=>{
++ const r={...historical,unbound_records:2,rows:[{ticker:"CLOSED",disposition:"NO_ID_MATCH_IN_SAVED_LIST"}]};
++ const h=renderToStaticMarkup(<ProtectionEvidence data={{...data,closed_replacement_reconciliation:r}} now={now}/>).replace(/<!-- -->/g,"");
++ expect(h).toContain("No matching ID in saved open-order list");
++ expect(h).toContain("2 record(s) with unverified account/lot binding");
++ expect(h).toContain("Not proof of terminal disposition");
++});
++test("matched empty diagnostic does not certify absence of unresolved broker orders",()=>{
++ const h=renderToStaticMarkup(<ProtectionEvidence data={{...data,closed_replacement_reconciliation:{...historical,count:0,rows:[]}}} now={now}/>).replace(/<!-- -->/g,"");
++ expect(h).toContain("0 closed ledger record(s) with pending replacement");
++ expect(h).toContain("Not proof of terminal disposition");
++});
