@@ -1,0 +1,393 @@
+--- a/backend/services/dark_horse.py
++++ b/backend/services/dark_horse.py
+@@ -23,10 +23,10 @@
+ `finra_cache`. Re-evaluated per ticker on every scan.
+ """
+ from __future__ import annotations
+-import asyncio
+ import csv
+ import io
+ import logging
++import math
+ from datetime import datetime, timedelta, timezone
+ from typing import Any
+ 
+@@ -117,56 +117,64 @@
+     return None
+ 
+ 
++def _finra_row(latest: tuple[str, dict] | None, ticker: str) -> dict[str, Any] | None:
++    if not latest:
++        return None
++    date_str, data = latest
++    if not isinstance(data, dict):
++        return None
++    row = data.get(ticker.upper())
++    if not isinstance(row, dict) or not row:
++        return None
++    return {**row, "date": date_str}
++
++
+ async def get_finra_for_ticker(ticker: str) -> dict[str, Any] | None:
+     """Return FINRA row for a single ticker (one-shot lookup)."""
+-    latest = await get_latest_finra()
+-    if not latest:
+-        return None
+-    date_str, data = latest
+-    row = data.get(ticker.upper())
+-    if not row:
+-        return None
+-    return {"date": date_str, **row}
+-
+-
+-async def evaluate_dark_horse(ticker: str, *,
+-                                close: float | None = None,
+-                                prev_close: float | None = None,
+-                                vwap_proxy: float | None = None,
+-                                avg_volume_30d: float | None = None) -> dict[str, Any] | None:
+-    """Evaluate Dark Horse conditions for ONE ticker. Returns alert dict if
+-    triggered, else None. Caller supplies the OHLC + ADV context (already
+-    fetched via the shared price provider — avoids redundant fetches)."""
+-    finra = await get_finra_for_ticker(ticker)
++    return _finra_row(await get_latest_finra(), ticker)
++
++
++def _positive_finite(value: Any) -> bool:
++    if isinstance(value, bool) or not isinstance(value, (int, float)):
++        return False
++    try:
++        return math.isfinite(value) and value > 0
++    except (OverflowError, ValueError):
++        return False
++
++
++def _context_premium(*, close: float | None = None,
++                     prev_close: float | None = None,
++                     vwap_proxy: float | None = None,
++                     avg_volume_30d: float | None = None) -> float | None:
++    # These inputs are necessary irrespective of FINRA's daily total.
++    # Do not query FINRA when they are missing or cannot pass the existing test.
++    if not all(_positive_finite(v) for v in (close, prev_close, avg_volume_30d)):
++        return None
++    if vwap_proxy is not None and (not _positive_finite(vwap_proxy) or close < vwap_proxy):
++        return None
++    premium = (close - prev_close) / prev_close
++    return premium if math.isfinite(premium * 100) and premium >= PREMIUM_MIN_PCT else None
++
++
++def _evaluate_row(ticker: str, finra: dict[str, Any] | None,
++                  premium_pct: float, close: float, prev_close: float,
++                  avg_volume_30d: float) -> dict[str, Any] | None:
+     if not finra:
+         return None
+-
+-    finra_total = finra.get("total", 0)
+-    if finra_total <= 0 or avg_volume_30d is None or avg_volume_30d <= 0:
+-        return None
+-
+-    # Total market volume on FINRA's reporting day. Primary market data gives
+-    # composite volume; FINRA total IS the off-exchange chunk.
+-    # Off-exchange ratio = FINRA / (FINRA + on-exchange).
+-    # We don't always have on-exchange split, so approximate by comparing to ADV.
+-    # If FINRA total alone is >45% of ADV that's a real off-exchange day.
++    finra_total = finra.get("total")
++    if not _positive_finite(finra_total):
++        return None
++
++    # Retain the existing FINRA-total / ADV proxy and thresholds. This is
++    # not a measured off-exchange share of trading volume or block execution.
+     off_ex_ratio = finra_total / max(avg_volume_30d, 1)
+-    block_size_pct = finra_total / max(avg_volume_30d, 1)
+-
+-    cond1 = off_ex_ratio >= OFF_EX_RATIO_MIN
+-    cond2 = block_size_pct >= BLOCK_SIZE_MIN_PCT
+-    premium_pct = 0.0
+-    cond3 = False
+-    if close and prev_close and prev_close > 0:
+-        premium_pct = (close - prev_close) / prev_close
+-        cond3 = premium_pct >= PREMIUM_MIN_PCT
+-        if vwap_proxy is not None and close < vwap_proxy:
+-            cond3 = False  # close below VWAP fails the "paid up" check
+-
+-    if not (cond1 and cond2 and cond3):
+-        return None
+-
+-    alert = {
++    block_size_pct = off_ex_ratio
++    if not (math.isfinite(off_ex_ratio * 100)
++            and off_ex_ratio >= OFF_EX_RATIO_MIN
++            and block_size_pct >= BLOCK_SIZE_MIN_PCT):
++        return None
++    return {
+         "ticker": ticker.upper(),
+         "date": finra["date"],
+         "off_exchange_ratio": round(off_ex_ratio, 3),
+@@ -178,22 +186,43 @@
+         "prev_close": prev_close,
+         "fired_at": _now().isoformat(),
+     }
+-    return alert
++
++
++async def evaluate_dark_horse(ticker: str, *,
++                                close: float | None = None,
++                                prev_close: float | None = None,
++                                vwap_proxy: float | None = None,
++                                avg_volume_30d: float | None = None) -> dict[str, Any] | None:
++    """Evaluate one ticker with caller-supplied OHLC + ADV context."""
++    premium = _context_premium(close=close, prev_close=prev_close,
++                               vwap_proxy=vwap_proxy, avg_volume_30d=avg_volume_30d)
++    if premium is None:
++        return None
++    finra = await get_finra_for_ticker(ticker)
++    return _evaluate_row(ticker, finra, premium, close, prev_close, avg_volume_30d)
+ 
+ 
+ async def batch_evaluate(tickers: list[str], context_by_ticker: dict[str, dict]) -> list[dict[str, Any]]:
+-    """Evaluate dark horse for many tickers at once.
+-    `context_by_ticker[ticker] = {close, prev_close, vwap_proxy, avg_volume_30d}`
+-    Returns list of fired alerts. Also persists each alert to `dark_horse_alerts`."""
+-    if not tickers:
+-        return []
+-    # Warm cache once
+-    await get_latest_finra()
+-
+-    alerts: list[dict[str, Any]] = []
++    """Evaluate qualifying contexts against one FINRA snapshot per batch.
++
++    Keep the existing alert order and persistence contract. A failed snapshot
++    is not retried once per candidate.
++    """
++    eligible = []
+     for t in tickers:
+         ctx = context_by_ticker.get(t.upper(), {})
+-        alert = await evaluate_dark_horse(t, **ctx)
++        premium = _context_premium(**ctx)
++        if premium is not None:
++            eligible.append((t, ctx, premium))
++    if not eligible:
++        return []
++    latest = await get_latest_finra()
++    if not latest:
++        return []
++    alerts: list[dict[str, Any]] = []
++    for t, ctx, premium in eligible:
++        alert = _evaluate_row(t, _finra_row(latest, t), premium,
++                              ctx["close"], ctx["prev_close"], ctx["avg_volume_30d"])
+         if alert:
+             alerts.append(alert)
+     if alerts:
+--- a/backend/services/scanner.py
++++ b/backend/services/scanner.py
+@@ -741,32 +741,20 @@
+     if not tickers:
+         return {}
+ 
+-    # 1) Dark Horse — needs OHLC + ADV context per ticker
+-    async def _build_dh_context():
+-        ctx: dict[str, dict] = {}
+-        # Pull recent history for ADV + last close/prev close
+-        hist = await pricer.batch_history(tickers, days=35)
+-        for t in tickers:
+-            series = hist.get(t) or {}
+-            if not series:
+-                continue
+-            dates = sorted(series.keys())
+-            if len(dates) < 5:
+-                continue
+-            closes = [series[d] for d in dates]
+-            close = closes[-1]
+-            prev_close = closes[-2] if len(closes) > 1 else None
+-            ctx[t] = {
+-                "close": close,
+-                "prev_close": prev_close,
+-                "vwap_proxy": close,  # fall back to close if no intraday
+-                "avg_volume_30d": None,  # filled below
+-            }
+-        return ctx
+-
+-    # 2) Run independent modules in parallel
++    # Dark Horse currently lacks date-matched OHLC and 30-day average volume.
++    # batch_history() returns closes only; the prior context always supplied
++    # avg_volume_30d=None, so no candidate could pass. Do not fetch useless
++    # history/FINRA data or manufacture ADV to activate an unvalidated signal.
++    dh_alerts: list[dict[str, Any]] = []
++    dh_coverage = {
++        "status": "UNAVAILABLE",
++        "reason": "MISSING_DATED_AVG_VOLUME_30D",
++        "requested": len(tickers),
++        "evaluated": 0,
++    }
++
++    # Run the independent modules in parallel.
+     # X-Factor learns from genuine observations during evaluation.
+-    dh_ctx_task = _build_dh_context()
+     # Company names already in this scan provide issuer attribution without
+     # any extra lookups. If duplicate rows disagree, rely on explicit symbols.
+     company_sets: dict[str, set[str]] = {}
+@@ -782,12 +770,10 @@
+     scan_set = set(tickers)
+     earnings_task = earnings_engine.current_week_with_probability(scan_tickers=scan_set)
+ 
+-    dh_ctx, xf_alerts, xf_discoveries, macro_events, earnings_week = await asyncio.gather(
+-        dh_ctx_task, xf_task, xf_discovery_task, macro_task, earnings_task,
++    xf_alerts, xf_discoveries, macro_events, earnings_week = await asyncio.gather(
++        xf_task, xf_discovery_task, macro_task, earnings_task,
+         return_exceptions=True,
+     )
+-    if isinstance(dh_ctx, Exception):
+-        dh_ctx = {}
+     if isinstance(xf_alerts, Exception):
+         xf_alerts = []
+     if isinstance(xf_discoveries, Exception):
+@@ -796,13 +782,6 @@
+         macro_events = []
+     if isinstance(earnings_week, Exception):
+         earnings_week = {"by_day": {}}
+-
+-    # Dark Horse needs context; eval now
+-    try:
+-        dh_alerts = await dark_horse.batch_evaluate(tickers, dh_ctx)
+-    except Exception as e:
+-        logger.warning("Dark Horse batch failed: %s", e)
+-        dh_alerts = []
+ 
+     # Build lookup maps
+     dh_by_ticker = {a["ticker"]: a for a in dh_alerts}
+@@ -872,6 +851,7 @@
+ 
+     return {
+         "dark_horse": dh_alerts,
++        "dark_horse_coverage": dh_coverage,
+         "x_factor": xf_alerts,
+         "x_factor_discoveries": xf_discoveries,
+         "lottery": lottery_picks,
+--- /dev/null
++++ b/backend/tests/test_dark_horse_batch_latency.py
+@@ -0,0 +1,126 @@
++"""Offline tests: one FINRA snapshot, no impossible-context I/O."""
++from datetime import datetime, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import dark_horse as dh, scanner, conviction
++
++NOW = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
++GOOD = dict(close=102, prev_close=100, vwap_proxy=101, avg_volume_30d=1000)
++
++@pytest.fixture
++def mock_dependencies(monkeypatch):
++    db = SimpleNamespace(
++        finra_cache=SimpleNamespace(find_one=AsyncMock(return_value=None), update_one=AsyncMock()),
++        dark_horse_alerts=SimpleNamespace(update_one=AsyncMock()),
++    )
++    monkeypatch.setattr(dh, "get_db", lambda: db)
++    monkeypatch.setattr(dh, "_now", lambda: NOW)
++    monkeypatch.setattr(dh, "log_activity", AsyncMock())
++    monkeypatch.setattr(dh, "stamped", lambda x: x)
++    fetch = AsyncMock(return_value=None)
++    monkeypatch.setattr(dh, "_fetch_finra_file", fetch)
++    return db, fetch
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("n", [0, 2, 84])
++async def test_impossible_context_never_loads_finra(mock_dependencies, n):
++    db, fetch = mock_dependencies
++    names = [f"T{i}" for i in range(n)]
++    ctx = {t: dict(GOOD, avg_volume_30d=None) for t in names}
++    assert await dh.batch_evaluate(names, ctx) == []
++    db.finra_cache.find_one.assert_not_awaited()
++    fetch.assert_not_awaited()
++    db.dark_horse_alerts.update_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("n", [2, 84])
++async def test_outage_only_one_attempt_sequence(mock_dependencies, n):
++    db, fetch = mock_dependencies
++    names = [f"T{i}" for i in range(n)]
++    assert await dh.batch_evaluate(names, {t: GOOD for t in names}) == []
++    assert db.finra_cache.find_one.await_count == 1
++    # Existing 6-day calendar retry policy: the same date cannot repeat.
++    dates = [c.args[0] for c in fetch.await_args_list]
++    assert len(dates) == len(set(dates)) == 4
++    db.dark_horse_alerts.update_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_fresh_snapshot_preserves_valid_alerts_and_writes(mock_dependencies):
++    db, fetch = mock_dependencies
++    db.finra_cache.find_one.return_value = dict(
++        date="20261228", fetched_at=NOW.isoformat(),
++        data={"A": {"total": 450}, "B": {"total": 449}, "C": {"total": 700}, "D": {"total": 900}},
++    )
++    ctx = {"A": GOOD, "B": GOOD, "C": dict(GOOD, close=100), "D": GOOD}
++    expected = [await dh.evaluate_dark_horse(t, **ctx[t]) for t in ["A","B","C","D"]]
++    expected = [a for a in expected if a]
++    assert [a["ticker"] for a in expected] == ["A","D"]
++    db.finra_cache.find_one.reset_mock()
++    result = await dh.batch_evaluate(["a","B","C","D"], ctx)
++    assert result == expected
++    assert db.finra_cache.find_one.await_count == 1
++    fetch.assert_not_awaited()
++    assert db.dark_horse_alerts.update_one.await_count == 2
++    for actual, alert in zip(db.dark_horse_alerts.update_one.await_args_list, expected):
++        assert actual.args[0] == {"ticker": alert["ticker"], "date": alert["date"]}
++        assert actual.args[1] == {"$set": alert}
++        assert actual.kwargs == {"upsert": True}
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("key,val", [
++    ("close", None), ("close", float("nan")), ("close", True),
++    ("prev_close", 0), ("prev_close", float("inf")),
++    ("avg_volume_30d", None), ("avg_volume_30d", 0), ("avg_volume_30d", float("nan")),
++    ("vwap_proxy", float("nan")), ("vwap_proxy", True), ("vwap_proxy", 103),
++    ("close", 100.1),
++])
++async def test_standalone_invalid_or_unqualified_context_skips_io(mock_dependencies, key, val):
++    db, fetch = mock_dependencies
++    assert await dh.evaluate_dark_horse("A", **dict(GOOD, **{key: val})) is None
++    db.finra_cache.find_one.assert_not_awaited()
++    fetch.assert_not_awaited()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("val", [True, float("inf"), float("nan"), -1, None, "600"])
++async def test_bad_finra_volume_cannot_fire(mock_dependencies, val):
++    db, _ = mock_dependencies
++    db.finra_cache.find_one.return_value = dict(date="20261228", fetched_at=NOW.isoformat(), data={"A":{"total":val}})
++    assert await dh.evaluate_dark_horse("A", **GOOD) is None
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("n", [2,84])
++async def test_scanner_skips_close_only_history_keeps_candidates(monkeypatch, mock_dependencies, n):
++    db, fetch = mock_dependencies
++    tickers = [f"T{i}" for i in range(n)]
++    history = AsyncMock(return_value={t: {str(k): 100+k for k in range(6)} for t in tickers})
++    monkeypatch.setattr(scanner.pricer, "batch_history", history)
++    for obj, method, value in [
++        (scanner.x_factor,"batch_evaluate",[]),(scanner.x_factor,"discovery_candidates",[]),
++        (scanner.macro_pulse,"upcoming_events",[]),(scanner.earnings_engine,"current_week_with_probability",{"by_day":{}}),
++        (scanner.lottery,"evaluate_for_scan",[]),(scanner.lottery,"log_picks",None),
++        (conviction,"compute_for_scan",{"top3":[],"narrative_locks":[]}),
++    ]:
++        monkeypatch.setattr(obj,method,AsyncMock(return_value=value))
++    rows=[{"ticker":t,"signal_score":70} for t in tickers]
++    before=[r.copy() for r in rows]
++    v=await scanner._run_v32_pipeline(rows)
++    assert rows == before
++    assert v["dark_horse"] == []
++    history.assert_not_awaited()
++    db.finra_cache.find_one.assert_not_awaited()
++    fetch.assert_not_awaited()
++    assert v["dark_horse_coverage"] == {"status":"UNAVAILABLE","reason":"MISSING_DATED_AVG_VOLUME_30D","requested":n,"evaluated":0}
++    scanner.x_factor.batch_evaluate.assert_awaited_once_with(tickers)
++
++@pytest.mark.asyncio
++async def test_valid_context_boundary_contract(mock_dependencies):
++    db, _ = mock_dependencies
++    db.finra_cache.find_one.return_value = dict(
++        date="20261228", fetched_at=NOW.isoformat(), data={"A":{"total":450}})
++    a = await dh.evaluate_dark_horse("a", **GOOD)
++    assert a == {"ticker":"A", "date":"20261228", "off_exchange_ratio":.45,
++                 "off_exchange_pct":45.0,"block_volume":450,"block_pct_of_adv":45.0,
++                 "premium_pct":2.0,"close":102,"prev_close":100,"fired_at":NOW.isoformat()}
++    # Optional VWAP is still optional under the legacy API.
++    assert await dh.evaluate_dark_horse("a", **dict(GOOD,vwap_proxy=None)) == a
