@@ -1,0 +1,12 @@
+# J67 - PM ruleset snapshot (Stage 4)
+Review only; no live activity. Apply after J66 exact strategy-stop-context patch. 
+## Defect and repair
+PM fetched the active ruleset twice. A switch during that interval could display the strict ruleset identity while applying the loose ruleset. The synthetic switch reproduced the inconsistency (strict ID, default 58 starter threshold rather than 99). Compute the profile from the first returned document, using the same existing override lookup; keep existing standalone API and exception/default behavior. This is a coherent single-document receipt, not a database transaction locking future changes. No weights, thresholds, sizing, risk or broker logic changed.
+## Offline paired benchmark
+84 frozen synthetic candidate rows, 2ms per mocked DB read, identical market/account fixtures and single history write. Five paired stage measurements (ms) before [84.439,64.200,65.682,56.584,103.086], after [57.993,48.970,52.661,54.968,44.753]. Median 65.682 -> 52.661ms (~19.8% lower); warm active ruleset reads 10 -> 5; explicit/missing ID 8 -> 4. Normalized stable packet SHA256 708c4379ba66ff02585fe6fcaf294baf1b8f25660016eabb643066de4bda62d3 both. Separate stable loose scenario retained ten approvals, $60 total synthetic allocation, same packet SHA256 c9e57df47a0d46da471b9f058fa0235518a338e45b2c6c80911d0c587e4f0ade. No mock broker invocation in this stage fixture; full scan/fill time unknown. Do not add these stage numbers to other workloads.
+## Tests
+Baseline 4 initial regressions failed, 2 fallback cases passed; added stable approved fixture baseline only failed expected duplicate count. Candidate 7 regression tests, 73 focused, exact independent replay 4240 passed, 15 skipped, 154 deselected, 126 subtests. Compiled touched Python. Unchanged previously tested frontend (755). Read-only database fixtures; actual PG latency not measured.
+Stage 6 concurrency deferred until failure semantics can be preserved: overlapping current ledger persistence and shadow delete/insert would modify shadow records even if ledger fails, a behavior the serial path prevents. Do not overlap blindly.
+## Identity
+Patch SHA256 f86c7513d8c7f9edcd6f1a4366b37e73b26433503a4b5b3617a943e72326242b blob bdf1a9fe8109500213445491061a3cbcd1f272bc commit 1dcb03f649fb6b200628f2ab1d3f83dce9613030.
+Cumulative 285 changed paths ledger SHA256 6b26e674e1d18627d608d89f70f4ad0f047a508d1580cde4ff1a7d00489f0736; 790 filtered sources SHA256 72c6029840536d06cefb164fdcc9aa1d405b229dc99635828c8e8d181e26a93b. Main/VPS unchanged.
