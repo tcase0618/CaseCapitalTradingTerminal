@@ -1,0 +1,211 @@
+--- a/frontend/src/hooks/useDisplayResource.js
++++ b/frontend/src/hooks/useDisplayResource.js
+@@ -1,6 +1,8 @@
+ import { useCallback, useSyncExternalStore } from "react";
+ import axios from "axios";
+ import { DISPLAY_REFRESH_EVENT } from "./useDisplayRefresh";
++import { API } from "../config";
++import { verifyEarlyFindingReceipt } from "./earlyFindingReceipt";
+ import { displaySessionIdentity } from "./displaySessionIdentity";
+ 
+ const resources = new Map();
+@@ -153,6 +155,7 @@
+         syncSession();
+         if (disposed || requestController.signal.aborted || identity !== resourceIdentity) return;
+         if (response.data == null || response.data?.error) throw new Error("Display source returned an unavailable payload");
++        if (url === API + "/scan/early_finding") verifyEarlyFindingReceipt(response.data);
+         if (response.data?.ok === false) {
+           // A diagnostic can truthfully contain failed checks. Preserve those
+           // details for inspection, but don't record an unsuccessful receipt as
+--- /dev/null
++++ b/frontend/src/hooks/earlyFindingReceipt.js
+@@ -0,0 +1,55 @@
++// Validate the saved scanner projection before it can replace a retained
++// receipt or advance the display freshness clock. No data fetch or trade logic.
++const zoned = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
++const time = value => typeof value === "string" && zoned.test(value) ? Date.parse(value) : NaN;
++const count = value => Number.isSafeInteger(value) && value >= 0;
++const optionalNumber = value => value == null || (typeof value === "number" && Number.isFinite(value));
++const optionalText = value => value == null || typeof value === "string";
++const screen = new Set(["Pass", "Fail", "Unknown"]);
++const period = new Set(["Current session", "Earlier", "Off session", "Unknown"]);
++
++export function verifyEarlyFindingReceipt(data) {
++  const reject = () => { throw new Error("Saved scanner receipt is missing or inconsistent"); };
++  if (!data || typeof data !== "object" || data.ok === false || data.error) reject();
++  const asOf = time(data.as_of), latest = time(data.latest);
++  if (!Number.isFinite(asOf) || !Number.isFinite(latest) || latest > asOf ||
++      asOf > Date.now() + 15 * 60 * 1000 ||
++      !count(data.snapshots) || data.snapshots < 1 || data.snapshots > 24 ||
++      !count(data.latest_count) || !Array.isArray(data.rows) ||
++      (data.invalid != null && !count(data.invalid)) ||
++      (data.duplicates != null && !count(data.duplicates))) reject();
++  const tickers = new Set(), timesByIndex = new Map([[0, latest]]);
++  let latestCount = 0;
++  for (const row of data.rows) {
++    if (!row || typeof row.ticker !== "string" || !/^[A-Z][A-Z0-9.-]{0,11}$/.test(row.ticker) ||
++        tickers.has(row.ticker) || !Array.isArray(row.events) || !row.events.length ||
++        row.events.length > data.snapshots) reject();
++    tickers.add(row.ticker);
++    let priorIndex = -1, priorTime = Infinity;
++    for (const e of row.events) {
++      if (!e) reject();
++      const at = time(e.at);
++      const quoted = e.quoted == null ? null : time(e.quoted);
++      if (!count(e.index) || e.index >= data.snapshots || e.index <= priorIndex ||
++          !Number.isFinite(at) || at > latest || at >= priorTime ||
++          (timesByIndex.has(e.index) && timesByIndex.get(e.index) !== at) ||
++          (e.index !== 0 && at >= latest) ||
++          !Array.isArray(e.signals) || e.signals.some(s => typeof s !== "string" || !s.trim()) ||
++          !screen.has(e.screen) || !period.has(e.period) ||
++          (quoted !== null && (!Number.isFinite(quoted) || quoted > at)) ||
++          !optionalNumber(e.score) || !optionalNumber(e.price) ||
++          !optionalNumber(e.average_volume) || !optionalNumber(e.short_float_pct) ||
++          !optionalText(e.warning) || !optionalText(e.source) || !optionalText(e.volume_source)) reject();
++      timesByIndex.set(e.index, at);
++      priorIndex = e.index; priorTime = at;
++      if (e.index === 0) latestCount += 1;
++    }
++  }
++  if (latestCount !== data.latest_count) reject();
++  // Two different indices must not disagree about the order of scan times.
++  let previous = Infinity;
++  for (const [, at] of [...timesByIndex].sort(([a], [b]) => a - b)) {
++    if (at >= previous) reject();
++    previous = at;
++  }
++}
+--- /dev/null
++++ b/frontend/src/hooks/earlyFindingReceipt.test.js
+@@ -0,0 +1,94 @@
++import axios from "axios";
++import { API } from "../config";
++import { displayResource } from "./useDisplayResource";
++
++jest.mock("axios", () => ({ get: jest.fn(), defaults: { headers: { common: {} } } }));
++const url = API + "/scan/early_finding";
++const asOf = "2026-12-29T03:57:00Z";
++const latest = "2026-12-28T23:31:00Z";
++function receipt() {
++  return { as_of: asOf, latest, latest_count: 1, snapshots: 24, invalid: 0, duplicates: 0,
++    rows: [{ ticker: "DEMO", events: [{ at: latest, index: 0, period: "Current session", screen: "Pass",
++      signals: ["one", "two"], price: 2, quoted: "2026-12-28T23:30:00Z", source: "saved", score: 80,
++      warning: "", average_volume: 10000, volume_source: "saved", short_float_pct: 0 }] }] };
++}
++let r;
++beforeEach(() => {
++  jest.useFakeTimers(); jest.setSystemTime(new Date(asOf));
++  axios.get.mockReset(); sessionStorage.clear();
++  r=displayResource(url,60000);
++});
++afterEach(() => {r.dispose();jest.useRealTimers();});
++const bad = [
++  ["bare success", () => ({ok:true})],
++  ["missing rows", d => ({...d, rows: undefined})],
++  ["unavailable empty window", d => ({...d, rows:[],latest:null,latest_count:null,snapshots:0})],
++  ["unverified empty latest", d => ({...d,rows:[],latest_count:1})],
++  ["missing source clock", d => ({...d,as_of:null})],
++  ["naive source clock", d => ({...d,as_of:"2026-12-29T03:57:00"})],
++  ["invalid latest", d => ({...d,latest:"bad"})],
++  ["latest after receipt", d => ({...d,latest:"2026-12-29T23:31:00Z"})],
++  ["invalid snapshot count", d => ({...d,snapshots:25})],
++  ["negative invalid count", d => ({...d,invalid:-1})],
++  ["duplicate ticker", d => ({...d,rows:[...d.rows,...d.rows]})],
++  ["malformed signal", d => {d.rows[0].events[0].signals=[42];return d;}],
++  ["missing row event", d => {d.rows[0].events=[];return d;}],
++  ["unbound latest event", d => {d.rows[0].events[0].at="2026-12-28T22:31:00Z";return d;}],
++  ["invalid index", d => {d.rows[0].events[0].index=-1;return d;}],
++  ["invalid price", d => {d.rows[0].events[0].price={value:2};return d;}],
++  ["invalid period", d => {d.rows[0].events[0].period={};return d;}],
++  ["invalid quote", d => {d.rows[0].events[0].quoted="2026-12-29T04:01:00Z";return d;}],
++  ["failed diagnostic", d => ({ok:false,checks:[],reason:"no receipt"})],
++];
++test.each(bad)("%s retains the last known receipt and permits recovery", async (label, modify) => {
++  const good=receipt();
++  axios.get.mockResolvedValueOnce({data:good});
++  await r.refresh(true);
++  const stamp=r.getSnapshot().updatedAt;
++  jest.advanceTimersByTime(60000);
++  axios.get.mockResolvedValueOnce({data:modify(receipt())});
++  await r.refresh(true);
++  const failed=r.getSnapshot();
++  expect(failed.data).toEqual(good);
++  expect(failed.updatedAt).toBe(stamp);
++  expect(failed.error).toBeInstanceOf(Error);
++  expect(failed.refreshing).toBe(false);
++  const recovered={...receipt(),latest_count:0,rows:[],invalid:0};
++  axios.get.mockResolvedValueOnce({data:recovered});
++  await r.refresh(true);
++  expect(r.getSnapshot().data).toEqual(recovered);
++  expect(r.getSnapshot().error).toBeNull();
++  expect(r.getSnapshot().updatedAt).toBeGreaterThan(stamp);
++  expect(axios.get).toHaveBeenCalledTimes(3);
++});
++test("first malformed response is an unavailable display, not a successful receipt", async () => {
++  axios.get.mockResolvedValueOnce({data:{rows:[],ok:true}});
++  await r.refresh(true);
++  expect(r.getSnapshot()).toMatchObject({data:null,updatedAt:null,refreshing:false,error:expect.any(Error)});
++});
++test("verified zero latest hits with valid earlier rows is not a transport failure", async () => {
++  const d=receipt();
++  d.latest_count=0;d.rows[0].events[0].index=1;d.rows[0].events[0].at="2026-12-28T22:31:00Z";
++  d.rows[0].events[0].quoted=null;
++  axios.get.mockResolvedValueOnce({data:d});
++  await r.refresh(true);
++  expect(r.getSnapshot()).toMatchObject({data:d,error:null,refreshing:false});
++});
++test("valid partial coverage remains visible but is not zero-filled",async()=>{
++  const d={...receipt(),latest_count:0,rows:[],invalid:2};
++  axios.get.mockResolvedValueOnce({data:d});await r.refresh(true);
++  expect(r.getSnapshot()).toMatchObject({data:d,error:null,refreshing:false});
++});
++test("receipt from far ahead of the client clock cannot reset the age clock", async()=>{
++  axios.get.mockResolvedValueOnce({data:{...receipt(),as_of:"2026-12-29T04:13:00Z"}});
++  await r.refresh(true);
++  expect(r.getSnapshot()).toMatchObject({data:null,updatedAt:null,error:expect.any(Error)});
++});
++test("wrong index order across separate tickers fails even when each row is internally ordered",async()=>{
++  const d=receipt();
++  for(const [ticker,index,at] of [["ONE",1,"2026-12-28T21:31:00Z"],["TWO",2,"2026-12-28T22:31:00Z"]]){
++    d.rows.push({ticker,events:[{...d.rows[0].events[0],index,at,quoted:null}]});
++  }
++  axios.get.mockResolvedValueOnce({data:d});await r.refresh(true);
++  expect(r.getSnapshot()).toMatchObject({data:null,updatedAt:null,error:expect.any(Error)});
++});
+--- /dev/null
++++ b/frontend/src/components/EarlyFindingRecovery.test.js
+@@ -0,0 +1,34 @@
++import {act} from "react";
++import {createRoot} from "react-dom/client";
++import axios from "axios";
++import {API} from "../config";
++import {displayResource} from "../hooks/useDisplayResource";
++import Page from "./EarlyFindingPage";
++jest.mock("axios", () => ({get:jest.fn(), defaults:{headers:{common:{}}}}));
++jest.mock("./CrtShell",()=>({tokens:{},CrtShell:({children})=>children,Card:({children,action})=><>{action}{children}</>,Stat:({label,value})=><span>{label} {value}</span>}));
++const as_of="2026-12-29T03:57:00Z", latest="2026-12-28T23:31:00Z";
++const good={as_of,latest,latest_count:1,snapshots:24,rows:[{ticker:"DEMO",events:[{at:latest,index:0,signals:["one","two"],screen:"Pass",period:"Earlier"}]}]};
++test("page preserves named history during malformed response and recovers on manual refresh",async()=>{
++  jest.useFakeTimers();jest.setSystemTime(new Date(as_of));global.IS_REACT_ACT_ENVIRONMENT=true;
++  sessionStorage.clear();localStorage.clear();axios.get.mockReset();
++  const resource=displayResource(API+"/scan/early_finding",60000);
++  const el=document.createElement("div");document.body.append(el);
++  const root=createRoot(el);
++  const button=()=>[...el.querySelectorAll("button")].find(b=>b.textContent==="Refresh");
++  try{
++    axios.get.mockResolvedValueOnce({data:good});
++    await act(async()=>root.render(<Page/>));
++    expect(el.textContent).toContain("DEMO");expect(el.textContent).toContain("LATEST HITS 1");
++    const stamp=resource.getSnapshot().updatedAt;
++    axios.get.mockResolvedValueOnce({data:{ok:true,as_of,rows:[]}});
++    await act(async()=>button().click());
++    expect(el.textContent).toContain("Latest read failed · retained research");
++    expect(el.textContent).toContain("DEMO");expect(el.textContent).toContain("LATEST HITS —");
++    expect(resource.getSnapshot().updatedAt).toBe(stamp);expect(button().disabled).toBe(false);
++    axios.get.mockResolvedValueOnce({data:{...good,rows:[],latest_count:0}});
++    await act(async()=>button().click());
++    expect(el.textContent).toContain("No hits in latest saved scan");
++    expect(el.textContent).not.toContain("DEMO");expect(el.textContent).toContain("LATEST HITS 0");
++    expect(axios.get).toHaveBeenCalledTimes(3);expect(button().disabled).toBe(false);
++  }finally{await act(async()=>root.unmount());resource.dispose();el.remove();jest.useRealTimers();}
++});
