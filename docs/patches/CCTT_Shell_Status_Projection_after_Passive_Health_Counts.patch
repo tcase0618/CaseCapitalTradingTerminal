@@ -1,0 +1,191 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -314,7 +314,15 @@
+         failed_read = "claude_cache"
+         cache_today = await db.claude_cache.count_documents({"date_key": today_iso_prefix})
+         failed_read = "scan_results"
+-        last_scan = await db.scan_results.find_one({}, {"_id": 0}, sort=[("finished_at", -1)])
++        from services.postgres_store import PostgresCollection
++        scan_collection = db.scan_results
++        if isinstance(scan_collection, PostgresCollection):
++            last_scan = await scan_collection.latest_scan_status_fields()
++        else:
++            last_scan = await scan_collection.find_one(
++                {}, {"_id": 0, "pre_filter_passed": 1, "claude_calls_made": 1, "claude_cache_hits": 1},
++                sort=[("finished_at", -1)],
++            )
+         failed_read = "watchlist"
+         watchlist_count = await db.watchlist.count_documents({})
+         failed_read = "alerts"
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -549,6 +549,41 @@
+             cursor.sort(sort)
+         rows = await cursor.to_list(1)
+         return rows[0] if rows else None
++
++    async def latest_scan_status_fields(self) -> dict[str, Any] | None:
++        """Read only the three counters consumed by the shell status route.
++
++        Preserve the ordinary latest scan window and JSON null values, while
++        supplying the shell's existing zero defaults for absent counters.
++        No change to generic document projection or full scan consumers.
++        """
++        if self.name != "scan_results":
++            raise ValueError("Scan status counters require scan_results")
++        if not await init_schema() or _pool is None:
++            raise RuntimeError(_last_error or "Postgres is unavailable")
++        _read_stats["reads"] += 1
++        async with _pool.acquire() as conn:
++            rows = await conn.fetch(
++                """
++                select case when jsonb_typeof(s.payload) = 'object' then
++                    jsonb_build_object(
++                        'pre_filter_passed', coalesce(s.payload -> 'pre_filter_passed', '0'::jsonb),
++                        'claude_calls_made', coalesce(s.payload -> 'claude_calls_made', '0'::jsonb),
++                        'claude_cache_hits', coalesce(s.payload -> 'claude_cache_hits', '0'::jsonb)
++                    ) else '{}'::jsonb end as payload
++                from cc_collection_snapshots as s
++                where s.collection=$1 and (true)
++                order by s.payload #>> string_to_array($2, '.') DESC nulls last
++                offset $3 limit $4
++                """,
++                self.name, "finished_at", 0, 1,
++            )
++        if not rows:
++            return None
++        payload = _decode_payload(rows[0])
++        if not isinstance(payload, dict):
++            raise ValueError("Invalid projected scan status receipt")
++        return payload
+ 
+     async def insert_one(self, doc: dict[str, Any]) -> PostgresResult:
+         global _last_error
+--- /dev/null
++++ b/backend/tests/test_scan_status_projection.py
+@@ -0,0 +1,125 @@
++"""Shell status should not transfer a whole stored scan to display three stats."""
++import json
++from contextlib import asynccontextmanager
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++import server
++from services import postgres_store as pg
++
++FIELDS = ("pre_filter_passed", "claude_calls_made", "claude_cache_hits")
++STAT_KEYS = ("tickers_in_last_scan", "claude_calls_in_last_scan", "claude_cache_hits_in_last_scan")
++
++
++class Pool:
++    def __init__(self, rows):
++        self.rows = rows
++        self.calls = []
++        self.transferred = 0
++        self.fail = False
++
++    @asynccontextmanager
++    async def acquire(self):
++        yield self
++
++    async def fetch(self, sql, *args):
++        self.calls.append((sql, args))
++        if self.fail:
++            raise TimeoutError("private-fixture")
++        assert args == ("scan_results", "finished_at", 0, 1)
++        assert "desc nulls last" in sql.lower() and "offset $3 limit $4" in sql.lower()
++        # Emulate server-side selection with one row only, before projection.
++        def key(row):
++            value = row.get("finished_at") if isinstance(row, dict) else None
++            return (value is not None, str(value or ""))
++        selected = sorted(self.rows, key=key, reverse=True)[:1]
++        if "jsonb_build_object" in sql.lower():
++            assert "jsonb_typeof" in sql.lower()
++            assert all(f"'{k}'" in sql and f"coalesce(s.payload -> '{k}'" in sql.lower() for k in FIELDS)
++            selected = [{k: row.get(k, 0) for k in FIELDS} if isinstance(row, dict) else {} for row in selected]
++        encoded = [json.dumps(row) for row in selected]
++        self.transferred += sum(len(x.encode()) for x in encoded)
++        return [{"payload": x} for x in encoded]
++
++
++def setup(monkeypatch, rows):
++    pool = Pool(rows)
++    monkeypatch.setattr(pg, "_pool", pool)
++    monkeypatch.setattr(pg, "init_schema", AsyncMock(return_value=True))
++    scan = pg.PostgresCollection("scan_results")
++    db = SimpleNamespace(
++        scan_results=scan,
++        bot_state=SimpleNamespace(find_one=AsyncMock(return_value={"last_scan_at": "retained"})),
++        claude_cache=SimpleNamespace(count_documents=AsyncMock(return_value=7)),
++        watchlist=SimpleNamespace(count_documents=AsyncMock(return_value=4)),
++        alerts=SimpleNamespace(count_documents=AsyncMock(return_value=2)),
++    )
++    monkeypatch.setattr(server, "get_db", lambda: db)
++    return pool, db
++
++
++async def test_status_uses_only_three_fields(monkeypatch):
++    pool, db = setup(monkeypatch, [
++        {"finished_at": "2026-12-28", "pre_filter_passed": 100},
++        {"finished_at": "2026-12-29", "pre_filter_passed": 32, "claude_calls_made": 11,
++         "claude_cache_hits": 9, "results": [{"ticker": f"S{i}", "analysis": "a"*4000} for i in range(260)]},
++        {"pre_filter_passed": 999},
++    ])
++    response = await server.status()
++    assert response["bot"]["db_available"]
++    assert [response["stats"][k] for k in STAT_KEYS] == [32, 11, 9]
++    assert response["last_scan_at"] == "retained"
++    assert response["stats"]["watchlist_count"] == 4
++    assert len(pool.calls) == 1
++    assert pool.transferred < 150
++    assert "jsonb_build_object" in pool.calls[0][0].lower()
++    assert pg.init_schema.await_count == 1
++
++
++@pytest.mark.parametrize("rows,expected", [
++    ([], [0, 0, 0]),
++    ([{}], [0, 0, 0]),
++    ([{"pre_filter_passed": None, "claude_cache_hits": False}], [None, 0, False]),
++    ([{"pre_filter_passed": "legacy", "claude_calls_made": [1], "claude_cache_hits": {"a": 2}}], ["legacy", [1], {"a": 2}]),
++    ([[1, 2]], [0, 0, 0]),
++    ([None], [0, 0, 0]),
++    (["legacy"], [0, 0, 0]),
++    ([{"finished_at": "old", "claude_calls_made": 11}, {"finished_at": "zz-new", "claude_calls_made": None}], [0, None, 0]),
++])
++async def test_projection_matches_legacy_status_values(monkeypatch, rows, expected):
++    pool, db = setup(monkeypatch, rows)
++    legacy = await db.scan_results.find_one({}, {"_id": 0}, sort=[("finished_at", -1)])
++    assert [(legacy or {}).get(k, 0) for k in FIELDS] == expected
++    result = await server.status()
++    assert result["bot"]["db_available"] is True
++    assert [result["stats"][k] for k in STAT_KEYS] == expected
++    assert "jsonb_build_object" in pool.calls[-1][0].lower()
++
++
++async def test_status_failure_preserves_scan_attribution(monkeypatch):
++    pool, db = setup(monkeypatch, [])
++    pool.fail = True
++    result = await server.status()
++    assert result["bot"]["db_failed_read"] == "scan_results"
++    assert result["bot"]["db_reason"] == "database_timeout"
++    assert result["bot"]["protection_status"] == "UNVERIFIED"
++    assert all(v is None for v in result["stats"].values())
++    db.watchlist.count_documents.assert_not_awaited()
++    assert "private-fixture" not in str(result)
++
++
++async def test_unavailable_schema_preserves_error(monkeypatch):
++    pool, db = setup(monkeypatch, [])
++    pg.init_schema.return_value = False
++    result = await server.status()
++    assert result["bot"]["db_failed_read"] == "scan_results"
++    assert result["bot"]["db_available"] is False
++    assert not pool.calls
++
++
++async def test_other_full_scan_reads_are_not_projected(monkeypatch):
++    pool, db = setup(monkeypatch, [{"results": [{"ticker": "SYN"}], "pre_filter_passed": 1}])
++    result = await db.scan_results.find_one({}, {"_id": 0}, sort=[("finished_at", -1)])
++    assert result["results"] == [{"ticker": "SYN"}]
++    assert "jsonb_build_object" not in pool.calls[0][0].lower()
