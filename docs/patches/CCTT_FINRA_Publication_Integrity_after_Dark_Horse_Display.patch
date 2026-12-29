@@ -1,0 +1,394 @@
+--- a/backend/services/dark_horse.py
++++ b/backend/services/dark_horse.py
+@@ -1,30 +1,13 @@
+-"""Dark Horse Alerts — institutional accumulation detector.
+-
+-Uses FINRA's free public CNMSshvol daily short-sale volume file
+-(https://cdn.finra.org/equity/regsho/daily/CNMSshvol{YYYYMMDD}.txt).
+-
+-This file reports per-ticker, per-day:
+-  • TotalVolume — total volume reported to FINRA via off-exchange / dark pool
+-  • ShortVolume — the short-sale slice of that total
+-
+-We compare FINRA's off-exchange volume to total market volume (primary providers) to
+-compute the off-exchange ratio. A Dark Horse alert fires when ALL three are
+-true on the most recent published date:
+-
+-  1. off-exchange ratio (FINRA / market) > 0.45
+-  2. FINRA TotalVolume > 0.10 × 30-day average daily total volume
+-     (proxy for "block size > 10% ADV")
+-  3. close > VWAP-proxy ((open + high + low + close) / 4) AND
+-     close > previous close by > 0.5%
+-     (proxy for "trade printed above market" — the bulk of the off-exchange
+-     prints landed at premium levels)
+-
+-Cache: the daily FINRA file is fetched once and cached for 24h in
+-`finra_cache`. Re-evaluated per ticker on every scan.
++"""Dark Horse historical FINRA volume proxy.
++
++FINRA CNMS daily aggregate reported volume is compared with caller-supplied
++30-day ADV; it is not institutional accumulation, individual trade prints,
++or the fraction of same-day total market volume. Eligibility thresholds
++remain unchanged. The daily file is cached for 12 hours, with a bounded
++six-calendar-day weekday lookup. The scanner does not activate this lane
++without the required dated price/volume evidence.
+ """
+ from __future__ import annotations
+-import csv
+-import io
+ import logging
+ import math
+ import re
+@@ -50,64 +33,126 @@
+     return datetime.now(timezone.utc)
+ 
+ 
+-async def _fetch_finra_file(date_str: str) -> dict[str, dict[str, float]] | None:
+-    """Returns {ticker: {short, exempt, total, market}}, or None if not yet published."""
++_FINRA_FORMAT_VERSION = 1
++_FINRA_HEADERS = {
++    "Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market",
++    "Date|Symbol|ShortVolume|Short Exempt Volume|TotalVolume|Market",
++}
++# In the consolidated NMS report, a symbol may span several facilities.
++_FINRA_MARKETS = frozenset("NQBD")
++_MAX_SAFE_VOLUME = 2**53 - 1
++
++
++def _valid_symbol(symbol: Any) -> bool:
++    # FINRA security identifiers can include share-class suffixes; avoid
++    # normalizing punctuation into a different instrument identifier.
++    return isinstance(symbol, str) and bool(re.fullmatch(
++        r"[A-Z0-9][A-Z0-9.\-/$^]{0,13}", symbol))
++
++
++def _valid_market(market: Any) -> bool:
++    if not isinstance(market, str):
++        return False
++    parts = market.split(",")
++    return all(p in _FINRA_MARKETS for p in parts) and len(parts) == len(set(parts))
++
++
++def _valid_volume(value: Any) -> bool:
++    # Legacy JSON may encode integer counts as floats. Never coerce strings,
++    # booleans, NaN, infinities, fractions or oversized integers to counts.
++    return (type(value) in (int, float) and 0 <= value <= _MAX_SAFE_VOLUME
++            and value == int(value))
++
++
++def _valid_finra_row(row: Any) -> bool:
++    if not isinstance(row, dict) or set(row) != {"short", "exempt", "total", "market"}:
++        return False
++    short, exempt, total = (row[k] for k in ("short", "exempt", "total"))
++    # FINRA's short count INCLUDES exempt trades, per its published layout.
++    return (all(_valid_volume(v) for v in (short, exempt, total))
++            and exempt <= short <= total and _valid_market(row["market"]))
++
++
++def _parse_finra_file(text: str, date_str: str) -> dict[str, dict[str, Any]] | None:
++    """Check publication framing and date before accepting any symbol."""
++    lines = text.lstrip("\ufeff").splitlines()
++    if len(lines) < 2 or lines[0] not in _FINRA_HEADERS:
++        return None
++    trailer = lines[-1]
++    if not re.fullmatch(r"[0-9]{1,12}", trailer) or int(trailer) != len(lines) - 2:
++        return None
++    out = {}
++    rejected = set()
++    for line in lines[1:-1]:
++        fields = line.split("|")
++        # Wrong date or unidentifiable row makes the whole publication suspect.
++        if len(fields) < 2 or fields[0] != date_str:
++            return None
++        symbol = fields[1].strip().upper()
++        if not _valid_symbol(symbol):
++            # A documented symbol outside the supported identifier alphabet
++            # is unavailable to the terminal, not a zero-volume observation.
++            continue
++        row = None
++        if len(fields) == 6 and all(re.fullmatch(r"[0-9]{1,16}", v) for v in fields[2:5]):
++            short, exempt, total = map(int, fields[2:5])
++            row = {"short": short, "exempt": exempt, "total": total, "market": fields[5]}
++        if not _valid_finra_row(row) or (symbol in out and out[symbol] != row):
++            rejected.add(symbol)
++        else:
++            out[symbol] = row
++    out = {symbol: row for symbol, row in out.items() if symbol not in rejected}
++    # Only a real zero-record trailer denotes an empty publication. A file
++    # of exclusively malformed/conflicting rows is unavailable instead.
++    return out if out or int(trailer) == 0 else None
++
++
++async def _fetch_finra_file(date_str: str) -> dict[str, dict[str, Any]] | None:
++    """Return a verified date-bound file, or None for an unavailable file."""
+     url = FINRA_URL.format(date=date_str)
+     try:
+         async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as c:
+             r = await c.get(url)
+-            if r.status_code != 200 or len(r.text) < 1000:
++            if r.status_code != 200:
+                 return None
+-            text = r.text
++            return _parse_finra_file(r.text, date_str)
+     except Exception as e:
+         logger.warning("FINRA fetch %s failed: %s", date_str, e)
+         return None
+-    out: dict[str, dict[str, float]] = {}
+-    reader = csv.DictReader(io.StringIO(text), delimiter="|")
+-    for row in reader:
+-        sym = (row.get("Symbol") or "").strip().upper()
+-        if not sym:
+-            continue
+-        try:
+-            out[sym] = {
+-                "short": float(row.get("ShortVolume") or 0),
+-                "exempt": float(row.get("ShortExemptVolume") or 0),
+-                "total": float(row.get("TotalVolume") or 0),
+-                "market": (row.get("Market") or "").strip(),
+-            }
+-        except ValueError:
+-            continue
+-    return out
++
++
++def _report_dates(now: datetime) -> list[str]:
++    days = [now.date() - timedelta(days=offset) for offset in range(1, 7)]
++    return [day.strftime("%Y%m%d") for day in days if day.weekday() < 5]
++
++
++def _valid_snapshot(data: Any) -> bool:
++    return isinstance(data, dict) and all(
++        _valid_symbol(symbol) and _valid_finra_row(row) for symbol, row in data.items())
+ 
+ 
+ async def get_latest_finra() -> tuple[str, dict] | None:
+-    """Return (date_str, {ticker: row}) for the most recent FINRA publication.
+-    Walks back up to 5 calendar days (handles weekends + holidays).
+-    Caches in PostgreSQL for `CACHE_TTL_HR` hours."""
++    """Most recent verified report within the existing bounded lookback."""
+     db = get_db()
++    now = _now()
++    dates = _report_dates(now)
+     cached = await db.finra_cache.find_one({"_id": "latest"}, {"_id": 0})
+-    if cached:
+-        try:
+-            ts = datetime.fromisoformat(cached["fetched_at"])
+-            if ts.tzinfo is None:
+-                ts = ts.replace(tzinfo=timezone.utc)
+-            if (_now() - ts) <= timedelta(hours=CACHE_TTL_HR):
+-                return cached["date"], cached["data"]
+-        except Exception:
+-            pass
+-
+-    today = _now().date()
+-    for offset in range(1, 7):
+-        d = today - timedelta(days=offset)
+-        if d.weekday() >= 5:
+-            continue
+-        date_str = d.strftime("%Y%m%d")
++    if (isinstance(cached, dict) and type(cached.get("format_version")) is int
++            and cached["format_version"] == _FINRA_FORMAT_VERSION):
++        ts = _display_clock(cached.get("fetched_at"))
++        if (ts is not None and timedelta(0) <= now - ts <= timedelta(hours=CACHE_TTL_HR)
++                and cached.get("date") in dates and _valid_snapshot(cached.get("data"))
++                and cached["date"] < ts.strftime("%Y%m%d")):
++            return cached["date"], cached["data"]
++
++    for date_str in dates:
+         data = await _fetch_finra_file(date_str)
+-        if data:
++        if _valid_snapshot(data):
+             await db.finra_cache.update_one(
+                 {"_id": "latest"},
+                 {"$set": {"date": date_str, "data": data,
+-                          "fetched_at": _now().isoformat()}},
++                          "fetched_at": _now().isoformat(),
++                          "format_version": _FINRA_FORMAT_VERSION}},
+                 upsert=True,
+             )
+             await log_activity(
+--- a/backend/tests/test_dark_horse_batch_latency.py
++++ b/backend/tests/test_dark_horse_batch_latency.py
+@@ -49,8 +49,8 @@
+ async def test_fresh_snapshot_preserves_valid_alerts_and_writes(mock_dependencies):
+     db, fetch = mock_dependencies
+     db.finra_cache.find_one.return_value = dict(
+-        date="20261228", fetched_at=NOW.isoformat(),
+-        data={"A": {"total": 450}, "B": {"total": 449}, "C": {"total": 700}, "D": {"total": 900}},
++        date="20261228", fetched_at=NOW.isoformat(), format_version=1,
++        data={"A": {"short": 0, "exempt": 0, "total": 450, "market": "Q"}, "B": {"short": 0, "exempt": 0, "total": 449, "market": "Q"}, "C": {"short": 0, "exempt": 0, "total": 700, "market": "Q"}, "D": {"short": 0, "exempt": 0, "total": 900, "market": "Q"}},
+     )
+     ctx = {"A": GOOD, "B": GOOD, "C": dict(GOOD, close=100), "D": GOOD}
+     expected = [await dh.evaluate_dark_horse(t, **ctx[t]) for t in ["A","B","C","D"]]
+@@ -85,7 +85,7 @@
+ @pytest.mark.parametrize("val", [True, float("inf"), float("nan"), -1, None, "600"])
+ async def test_bad_finra_volume_cannot_fire(mock_dependencies, val):
+     db, _ = mock_dependencies
+-    db.finra_cache.find_one.return_value = dict(date="20261228", fetched_at=NOW.isoformat(), data={"A":{"total":val}})
++    db.finra_cache.find_one.return_value = dict(date="20261228", fetched_at=NOW.isoformat(), format_version=1, data={"A":{"short": 0, "exempt": 0, "total": val, "market": "Q"}})
+     assert await dh.evaluate_dark_horse("A", **GOOD) is None
+ 
+ @pytest.mark.asyncio
+@@ -117,7 +117,7 @@
+ async def test_valid_context_boundary_contract(mock_dependencies):
+     db, _ = mock_dependencies
+     db.finra_cache.find_one.return_value = dict(
+-        date="20261228", fetched_at=NOW.isoformat(), data={"A":{"total":450}})
++        date="20261228", fetched_at=NOW.isoformat(), format_version=1, data={"A":{"short": 0, "exempt": 0, "total": 450, "market": "Q"}})
+     a = await dh.evaluate_dark_horse("a", **GOOD)
+     assert a == {"ticker":"A", "date":"20261228", "off_exchange_ratio":.45,
+                  "off_exchange_pct":45.0,"block_volume":450,"block_pct_of_adv":45.0,
+--- /dev/null
++++ b/backend/tests/test_finra_publication_integrity.py
+@@ -0,0 +1,151 @@
++"""Offline FINRA payload and cache fault injection; no provider requests."""
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, MagicMock
++import pytest
++from services import dark_horse as dh
++
++NOW = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
++DATE = "20261228"
++HEADER = "Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market"
++ROW = f"{DATE}|A|200|10|450|B,Q,N"
++GOOD = {"A": {"short": 200, "exempt": 10, "total": 450, "market": "B,Q,N"}}
++
++def body(*rows, header=HEADER, trailer=None):
++    return "\n".join([header, *rows, str(len(rows)) if trailer is None else trailer]) + "\n"
++
++@pytest.fixture
++def http(monkeypatch):
++    response = SimpleNamespace(status_code=200, text=body(ROW))
++    client = SimpleNamespace(get=AsyncMock(return_value=response))
++    cm = MagicMock()
++    cm.__aenter__.return_value = client
++    monkeypatch.setattr(dh.httpx, "AsyncClient",lambda **kwargs: cm)
++    return response, client
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("header", [HEADER, HEADER.replace("ShortExemptVolume","Short Exempt Volume")])
++async def test_small_complete_file_valid(http, header):
++    response, client = http
++    response.text = body(ROW,header=header)
++    assert await dh._fetch_finra_file(DATE) == GOOD
++    client.get.assert_awaited_once_with(dh.FINRA_URL.format(date=DATE))
++
++@pytest.mark.asyncio
++async def test_documented_empty_file(http):
++    response, _ = http
++    response.text = body()
++    assert await dh._fetch_finra_file(DATE) == {}
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("payload", [
++    body(ROW,header=HEADER.replace("TotalVolume","Other")),
++    body(ROW,trailer="2"), body(ROW,trailer="bad"), HEADER+"\n"+ROW,
++    body(ROW.replace(DATE,"20261225")),
++    body(ROW,"20261224|B|10|0|900|Q"),
++    "<html>unavailable</html>"*100,
++    body(ROW, "malformed"),
++])
++async def test_reject_corrupt_publication(http,payload):
++    response,_ = http
++    response.text=payload
++    assert await dh._fetch_finra_file(DATE) is None
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad", [
++    "200||900|Q","nan|0|900|Q","200|0|inf|Q","200|0|900.5|Q",
++    "-1|0|900|Q","200|201|900|Q","901|0|900|Q","200|0|900|",
++    "200|0|900|X","200|0|900|Q,Q","200|0|900|Q|unexpected",
++])
++async def test_quarantine_bad_symbol_without_erasing_valid_rows(http,bad):
++    response,_ = http
++    response.text=body(ROW,f"{DATE}|B|{bad}")
++    assert await dh._fetch_finra_file(DATE) == GOOD
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("other", [f"{DATE}|A|201|10|450|B,Q,N",f"{DATE}|a|200||450|B,Q,N"])
++async def test_conflicting_duplicate_cannot_survive(http,other):
++    response,_=http
++    response.text=body(ROW,other,f"{DATE}|B|1|0|99|Q",ROW)
++    assert await dh._fetch_finra_file(DATE)=={"B":{"short":1,"exempt":0,"total":99,"market":"Q"}}
++
++@pytest.mark.asyncio
++async def test_identical_duplicate_is_not_double_counted(http):
++    response,_=http
++    response.text=body(ROW,ROW)
++    assert await dh._fetch_finra_file(DATE)==GOOD
++
++@pytest.fixture
++def cache(monkeypatch):
++    db=SimpleNamespace(finra_cache=SimpleNamespace(find_one=AsyncMock(),update_one=AsyncMock()))
++    db.finra_cache.find_one.return_value={"date": DATE,"fetched_at":NOW.isoformat(),"data":GOOD,"format_version":1}
++    monkeypatch.setattr(dh,"_now",lambda:NOW)
++    monkeypatch.setattr(dh,"get_db",lambda:db)
++    monkeypatch.setattr(dh,"log_activity",AsyncMock())
++    fetch=AsyncMock(return_value=None)
++    monkeypatch.setattr(dh,"_fetch_finra_file",fetch)
++    return db,fetch
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("override", [
++    {"fetched_at":(NOW+timedelta(seconds=1)).isoformat()},
++    {"fetched_at":NOW.replace(tzinfo=None).isoformat()},
++    {"fetched_at":(NOW-timedelta(hours=12,seconds=1)).isoformat()},
++    {"date":"20261229"},{"date":"20261227"},{"date":"20261221"},
++    {"date":"2026122"},{"format_version":None},{"format_version":True},
++    {"data":{"A":{"total":450}}},{"data":{"A":dict(GOOD["A"],total=450.5)}},
++    {"data":{"A":dict(GOOD["A"],short=451)}},{"data":[]},
++    {"date":"20261228","fetched_at":(NOW-timedelta(days=2)).isoformat()},
++])
++async def test_invalid_cache_retries_without_overwriting_on_outage(cache,override):
++    db,fetch=cache
++    db.finra_cache.find_one.return_value.update(override)
++    assert await dh.get_latest_finra() is None
++    assert [c.args[0] for c in fetch.await_args_list]==["20261228","20261225","20261224","20261223"]
++    db.finra_cache.update_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("age", [timedelta(0),timedelta(hours=12)])
++async def test_valid_cache_inclusive_age_boundary(cache,age):
++    db,fetch=cache
++    db.finra_cache.find_one.return_value["fetched_at"]=(NOW-age).isoformat()
++    assert await dh.get_latest_finra()==(DATE,GOOD)
++    fetch.assert_not_awaited()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("data", [GOOD,{}])
++async def test_verified_publication_saved_and_reused(cache,data):
++    db,fetch=cache
++    db.finra_cache.find_one.return_value=None
++    fetch.return_value=data
++    assert await dh.get_latest_finra()==(DATE,data)
++    fetch.assert_awaited_once_with(DATE)
++    saved=db.finra_cache.update_one.await_args.args[1]["$set"]
++    assert saved=={"date":DATE,"data":data,"fetched_at":NOW.isoformat(),"format_version":1}
++    db.finra_cache.find_one.return_value=saved
++    fetch.reset_mock()
++    assert await dh.get_latest_finra()==(DATE,data)
++    fetch.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_large_wrong_date_cannot_be_accepted(http):
++    response,_=http
++    response.text=body(*(f"20261224|T{i}|10|0|900|Q" for i in range(250)))
++    assert len(response.text)>1000
++    assert await dh._fetch_finra_file(DATE) is None
++
++@pytest.mark.asyncio
++async def test_large_valid_file_and_quarantined_duplicate(http):
++    response,_=http
++    rows=[f"{DATE}|T{i}|10|0|900|Q" for i in range(250)]
++    response.text=body(*rows, f"{DATE}|T0|11|0|900|Q", f"{DATE}|T1|10||900|Q")
++    result=await dh._fetch_finra_file(DATE)
++    assert len(result)==248
++    assert "T0" not in result and "T1" not in result
++    assert result["T2"]=={"short":10,"exempt":0,"total":900,"market":"Q"}
++
++@pytest.mark.asyncio
++async def test_all_corrupt_rows_not_verified_empty(http):
++    response,_=http
++    response.text=body(f"{DATE}|A|nan|0|900|Q")
++    assert await dh._fetch_finra_file(DATE) is None
