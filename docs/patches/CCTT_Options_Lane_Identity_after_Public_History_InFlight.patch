@@ -1,0 +1,192 @@
+diff --git a/backend/services/strategy_screeners.py b/backend/services/strategy_screeners.py
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -69,10 +69,8 @@
+ 
+ 
+ def _quote_is_fresh(age: Any) -> bool:
+-    try:
+-        return age is not None and float(age) <= _quote_age_limit_seconds()
+-    except (TypeError, ValueError):
+-        return False
++    value = pne.number(age)
++    return value is not None and 0 <= value <= _quote_age_limit_seconds()
+ 
+ 
+ def _signals(row: dict[str, Any]) -> list[str]:
+@@ -344,6 +342,7 @@
+     its own, but the Options scanner has to discover its own names.
+     """
+     by_ticker: dict[str, dict[str, Any]] = {}
++    lane_rows: dict[str, dict[str, dict[str, Any]]] = {}
+ 
+     def add(
+         ticker: Any,
+@@ -358,19 +357,29 @@
+         t = _ticker(ticker)
+         if not t:
+             return
+-        existing = by_ticker.get(t) or {"ticker": t, "signals": [], "evidence_signals": [], "sources": [], "option_lanes": [], "option_screeners": []}
++        # Ticker rank remains the original discovery cap policy; it is not
++        # the selected lane's native score. Keep setup evidence scoped to the
++        # exact lane that supplied it before choosing the research contract.
++        identity = screener_id or f"options_{lane.lower()}"
++        all_rows = lane_rows.setdefault(t, {})
++        existing = all_rows.get(identity) or {"ticker": t, "signals": [], "evidence_signals": [], "sources": []}
+         merged_signals = list(dict.fromkeys([*signal_labels.labels(existing.get("evidence_signals")), *signal_labels.labels(signals)]))
+-        by_ticker[t] = {
++        all_rows[identity] = {
+             **merge_observations(existing, row or {}),
+             "ticker": t,
+             "source": source,
+             "sources": list(dict.fromkeys([*(existing.get("sources") or []), source])),
+             "signals": merged_signals,
+             "evidence_signals": merged_signals,
+-            "option_lanes": list(dict.fromkeys([*(existing.get("option_lanes") or []), lane])),
+-            "option_screeners": list(dict.fromkeys([*(existing.get("option_screeners") or []), screener_id or f"options_{lane.lower()}"])),
++            "selected_option_lane": lane,
++            "selected_option_screener": identity,
+             "score": max(_num(existing.get("score"), 0), float(score or 0)),
+         }
++        discovery = by_ticker.setdefault(t, {"ticker": t, "score": 0.0, "option_lanes": [], "option_screeners": [], "sources": []})
++        discovery["score"] = max(discovery["score"], float(score or 0))
++        discovery["option_lanes"] = list(dict.fromkeys([*discovery["option_lanes"], lane]))
++        discovery["option_screeners"] = list(dict.fromkeys([*discovery["option_screeners"], identity]))
++        discovery["sources"] = list(dict.fromkeys([*discovery["sources"], source]))
+ 
+     try:
+         from . import lottery
+@@ -453,7 +462,26 @@
+     except Exception:
+         pass
+ 
+-    rows = sorted(by_ticker.values(), key=lambda row: (-_num(row.get("score")), str(row["ticker"])))[:limit]
++    ranked = sorted(by_ticker.values(), key=lambda row: (-_num(row.get("score")), str(row["ticker"])))[:limit]
++    rows = []
++    for discovery in ranked:
++        views = lane_rows[discovery["ticker"]]
++        # Preserve incumbent event-first, otherwise first-discovered priority
++        # and one contract analysis per ticker. Do not import evidence from
++        # a different lane to make that selected lane look stronger.
++        selected = next((value for value in views.values() if value["selected_option_lane"] == "EVENT_DEFINED_RISK"), next(iter(views.values())))
++        rows.append({
++            **selected,
++            "option_lanes": discovery["option_lanes"],
++            "option_screeners": discovery["option_screeners"],
++            "option_discovery_sources": discovery["sources"],
++            "option_lane_observations": [
++                {"screener_id": key, "lane": value["selected_option_lane"], "native_score": value["score"],
++                 "signals": list(value["signals"]), "sources": list(value["sources"])}
++                for key, value in views.items()
++            ],
++            "option_discovery_rank_score": discovery["score"],
++        })
+     try:
+         from . import pricer
+ 
+@@ -487,7 +515,7 @@
+ 
+             async with contract_semaphore:
+                 analysis = await options_engine.analyze_ticker(
+-                    {**row, "strategy_lane": (row.get("option_lanes") or ["TACTICAL_MOMENTUM_CALL"])[0]},
++                    {**row, "strategy_lane": row["selected_option_lane"]},
+                     budget=100.0,
+                     execution_preferred=False,
+                 )
+@@ -511,18 +539,10 @@
+         ticker = _ticker(row.get("ticker"))
+         if not ticker:
+             continue
+-        lanes = row.get("option_lanes") or ["TACTICAL_MOMENTUM_CALL"]
+-        lane = "EVENT_DEFINED_RISK" if "EVENT_DEFINED_RISK" in lanes else str(lanes[0])
++        lanes = row["option_lanes"]
++        lane = row["selected_option_lane"]
+         score = _num(row.get("score"), 0)
+-        screeners = row.get("option_screeners") or [f"options_{lane.lower()}"]
+-        preferred = (
+-            "options_event_defined_risk" if lane == "EVENT_DEFINED_RISK" else
+-            "options_leaps_trend" if lane == "LEAPS_TREND" else
+-            "options_breakout_call" if lane == "BREAKOUT_CALL" else
+-            "options_squeeze_call" if lane == "SQUEEZE_CALL" else
+-            "options_tactical_momentum_call"
+-        )
+-        screener_id = preferred if preferred in screeners else str(screeners[0])
++        screener_id = row["selected_option_screener"]
+         strategy = (
+             "LONG_CALL_EVENT_SCOUT" if lane == "EVENT_DEFINED_RISK" else
+             "ITM_LEAPS_SCOUT" if lane == "LEAPS_TREND" else
+@@ -539,7 +559,11 @@
+             "iv_rank": row.get("iv_rank", 50),
+             "iv_label": row.get("iv_label", "UNKNOWN"),
+             "screener_lanes": lanes,
+-            "screener_sources": row.get("sources") or [],
++            "screener_sources": row.get("option_discovery_sources") or [],
++            "selected_lane_sources": row.get("sources") or [],
++            "discovery_lane_observations": row["option_lane_observations"],
++            "discovery_rank_score": row["option_discovery_rank_score"],
++            "contract_analysis_lane": lane,
+             "data_provider": row.get("data_provider") or "SCREENER_ONLY",
+             "data_quality": row.get("data_quality") or "NEEDS_CHAIN_REFRESH",
+             "contract": row.get("contract"),
+diff --git a/backend/tests/test_options_lane_identity.py b/backend/tests/test_options_lane_identity.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_options_lane_identity.py
+@@ -0,0 +1,57 @@
++"""Research lane evidence and contract selection must refer to the same setup."""
++import asyncio
++from unittest.mock import AsyncMock
++import pytest
++from services import strategy_screeners as ss, lottery, scrapers, x_factor, pharma, pricer, options_engine
++
++@pytest.mark.asyncio
++async def test_options_overlap_preserves_discovery_and_uses_only_selected_lane(monkeypatch):
++    async def fetch(url,source,limit):
++        if "momentum" in source:
++            return [{"ticker":"OVERLAP","price":10,"change_pct":-40,"relative_volume":5,"volume":2_000_000,
++                     "target_blended":20,"stop_loss":8},
++                    {"ticker":"SOLO","price":10,"change_pct":8,"relative_volume":3}]
++        if "breakout" in source:
++            return [{"ticker":"OVERLAP","price":10,"change_pct":10,"relative_volume":2,"volume":2_000_000,
++                     "target_blended":30,"stop_loss":7}]
++        return []
++    monkeypatch.setattr(lottery,"_fetch_finviz_url",fetch)
++    monkeypatch.setattr(scrapers,"fetch_finviz_high_short_interest",AsyncMock(return_value=[]))
++    monkeypatch.setattr(x_factor,"yahoo_trending_set",AsyncMock(return_value=set()))
++    monkeypatch.setattr(pharma,"get_pdufa_within_days",AsyncMock(return_value=[
++        {"ticker":"OVERLAP","binary_event_score":61,"event_type":"PDUFA","catalyst_date":"2027-01-15"}]))
++    marks=AsyncMock(side_effect=lambda tickers,**kw:{t:{"price":10,"age_seconds":1,"source":"synthetic","provider_ts":"2026-12-29T15:00:00Z"} for t in tickers})
++    monkeypatch.setattr(pricer,"batch_live_price_meta",marks)
++    analysis=AsyncMock(return_value={"contract":{"symbol":"SYNTH"},"data_provider":"SYNTHETIC"})
++    monkeypatch.setattr(options_engine,"analyze_ticker",analysis)
++    rows=await ss._independent_options_rows()
++    assert {r["ticker"] for r in rows}=={"OVERLAP","SOLO"}
++    assert marks.await_count==1 and analysis.await_count==2
++    mixed=next(r for r in rows if r["ticker"]=="OVERLAP")
++    single=next(r for r in rows if r["ticker"]=="SOLO")
++    inputs={c.args[0]["ticker"]:c.args[0] for c in analysis.await_args_list}
++    assert mixed["source_scan"]=="options_event_defined_risk"
++    assert mixed["strategy_scanner"]["native_score"]==61
++    assert inputs["OVERLAP"]["strategy_lane"]=="EVENT_DEFINED_RISK"
++    assert inputs["OVERLAP"]["score"]==61 and inputs["OVERLAP"]["catalyst_date"]=="2027-01-15"
++    assert set(mixed["signals"])=={"PHARMA","FDA_CALENDAR","EVENT_DEFINED_RISK"}
++    assert set(inputs["OVERLAP"]["signals"])==set(mixed["signals"])
++    assert mixed["targets"]["target_blended"]==12 and mixed["target_is_proxy"]
++    assert mixed["stop_loss"] is None
++    assert mixed["options"]["discovery_rank_score"]==78
++    assert len(mixed["options"]["discovery_lane_observations"])==3
++    assert mixed["options"]["contract_analysis_lane"]=="EVENT_DEFINED_RISK"
++    assert single["source_scan"]=="options_tactical_momentum_call"
++    assert set(single["signals"])=={"OPTION_MOMENTUM","RVOL_CONFIRM"}
++    assert inputs["SOLO"]["strategy_lane"]=="TACTICAL_MOMENTUM_CALL"
++    assert single["options"]["discovery_rank_score"]==single["strategy_scanner"]["native_score"]
++
++@pytest.mark.parametrize("age",[None,True,False,-1,float("nan"),float("inf"),91,"bad"])
++def test_invalid_option_age_never_qualifies(age,monkeypatch):
++    monkeypatch.setenv("OPTIONS_PM_MAX_UNDERLYING_AGE_SECONDS","90")
++    assert not ss._quote_is_fresh(age)
++
++@pytest.mark.parametrize("age",[0,1,90,"0","90"])
++def test_valid_option_age_unchanged(age,monkeypatch):
++    monkeypatch.setenv("OPTIONS_PM_MAX_UNDERLYING_AGE_SECONDS","90")
++    assert ss._quote_is_fresh(age)
