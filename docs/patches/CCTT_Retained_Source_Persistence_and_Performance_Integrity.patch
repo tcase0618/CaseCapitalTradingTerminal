@@ -1,0 +1,1985 @@
+diff --git a/backend/services/execution_funnel.py b/backend/services/execution_funnel.py
+--- a/backend/services/execution_funnel.py
++++ b/backend/services/execution_funnel.py
+@@ -246,6 +246,7 @@
+     discovery_rows: list[dict[str, Any]] | None = None,
+ ) -> dict[str, Any]:
+     """Create a terminal state for every PM decision in a frozen cycle."""
++    observed_at = observed_at or _now()
+     equity_execution = _mapping(equity_execution)
+     options_execution = _mapping(options_execution)
+     options_payload = _mapping(options_payload)
+@@ -309,7 +310,7 @@
+         event = stamped({
+             "event_id": _event_id(cycle_id, ticker, strategy_id, occurrence),
+             "cycle_id": cycle_id,
+-            "observed_at": observed_at or _now(),
++            "observed_at": observed_at,
+             "version": FUNNEL_VERSION,
+             "ticker": ticker,
+             "strategy_id": strategy_id,
+@@ -386,7 +387,7 @@
+     return {
+         "version": FUNNEL_VERSION,
+         "cycle_id": cycle_id,
+-        "observed_at": observed_at or _now(),
++        "observed_at": observed_at,
+         "summary": {
+             "pm_docket": len(events),
+             "pm_approved": sum(1 for event in events if event["pm_action"] in _APPROVED),
+@@ -403,22 +404,14 @@
+     }
+ 
+ 
+-async def persist(payload: dict[str, Any]) -> None:
+-    db = get_db()
+-    events = payload.get("events") or []
+-    for event in events:
+-        await db.execution_funnel_events.update_one(
+-            {"event_id": event["event_id"]}, {"$setOnInsert": event}, upsert=True,
+-        )
++async def persist(payload: dict[str, Any]) -> dict[str, Any]:
+     cycle_doc = stamped({
+         "cycle_id": payload.get("cycle_id"),
+         "observed_at": payload.get("observed_at"),
+         "version": payload.get("version"),
+-        "summary": payload.get("summary") or {},
++        "summary": payload.get("summary"),
+     })
+-    await db.execution_funnel_cycles.update_one(
+-        {"cycle_id": cycle_doc["cycle_id"]}, {"$set": cycle_doc}, upsert=True,
+-    )
++    return await get_db().persist_execution_funnel_cycle(cycle_doc, payload.get("events"))
+ 
+ 
+ async def latest(limit: int = 200) -> dict[str, Any]:
+diff --git a/backend/services/lottery.py b/backend/services/lottery.py
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -353,22 +353,16 @@
+     }
+ 
+ 
+-async def _dilution_flag(ticker: str) -> dict[str, Any]:
+-    db = get_db()
+-    checked_at = _now()
+-    cutoff = (checked_at - timedelta(days=90)).isoformat()
+-    forms = ["S-1", "S-3", "424B1", "424B2", "424B3", "424B4", "424B5", "424B7", "424B8", "FWP"]
+-    rows = await db.sec_filings.find(
+-        {
+-            "ticker": ticker,
+-            "$or": [{"form": {"$in": forms}}, {"title": {"$regex": "ATM|offering|prospectus", "$options": "i"}}],
+-            "created_at": {"$gte": cutoff},
+-        },
+-        {"_id": 0, "form": 1, "filing_date": 1, "created_at": 1, "title": 1, "url": 1,
+-         "ticker": 1, "link": 1, "accession": 1, "cik": 1, "issuer_cik": 1,
+-         "issuer_status": 1, "ticker_basis": 1, "filing_context_role": 1,
+-         "form_status": 1, "feed_updated_at": 1, "accepted_at": 1, "acceptance_status": 1},
+-    ).sort("created_at", -1).to_list(5)
++_DILUTION_FORMS = ["S-1", "S-3", "424B1", "424B2", "424B3", "424B4", "424B5", "424B7", "424B8", "FWP"]
++_DILUTION_PROJECTION = {
++    "_id": 0, "form": 1, "filing_date": 1, "created_at": 1, "title": 1, "url": 1,
++    "ticker": 1, "link": 1, "accession": 1, "cik": 1, "issuer_cik": 1,
++    "issuer_status": 1, "ticker_basis": 1, "filing_context_role": 1,
++    "form_status": 1, "feed_updated_at": 1, "accepted_at": 1, "acceptance_status": 1,
++}
++
++
++def _dilution_result(ticker: str, checked_at: datetime, rows: list[dict[str, Any]]) -> dict[str, Any]:
+     return {
+         "active": bool(rows),
+         "penalty": 25 if rows else 0,
+@@ -382,6 +376,21 @@
+         "lookup_at": checked_at.isoformat(),
+         "coverage_note": "Retained document matches are precautionary, not proof of issuance. No match is not a complete filing census.",
+     }
++
++
++async def _dilution_flag(ticker: str) -> dict[str, Any]:
++    db = get_db()
++    checked_at = _now()
++    cutoff = (checked_at - timedelta(days=90)).isoformat()
++    rows = await db.sec_filings.find(
++        {
++            "ticker": ticker,
++            "$or": [{"form": {"$in": _DILUTION_FORMS}}, {"title": {"$regex": "ATM|offering|prospectus", "$options": "i"}}],
++            "created_at": {"$gte": cutoff},
++        },
++        _DILUTION_PROJECTION,
++    ).sort("created_at", -1).to_list(5)
++    return _dilution_result(ticker, checked_at, rows)
+ 
+ 
+ def _catalyst_score(row: dict[str, Any]) -> tuple[float, list[str]]:
+@@ -875,9 +884,7 @@
+     return rows
+ 
+ 
+-async def _enrich_candidate(candidate: dict[str, Any], halted: set[str] | None) -> dict[str, Any]:
+-    scored = _score_candidate(candidate, halted)
+-    dilution = await _dilution_flag(scored["ticker"])
++def _apply_dilution(scored: dict[str, Any], dilution: dict[str, Any], halted: set[str] | None) -> dict[str, Any]:
+     scored["dilution"] = dilution
+     if dilution.get("active"):
+         scored["penalties"].append({"key": "dilution", "label": "Financing-document precaution (issuance unverified)", "points": 25})
+@@ -888,14 +895,39 @@
+     return annotate_lottery_candidate(scored)
+ 
+ 
++async def _enrich_candidate(candidate: dict[str, Any], halted: set[str] | None) -> dict[str, Any]:
++    scored = _score_candidate(candidate, halted)
++    dilution = await _dilution_flag(scored["ticker"])
++    return _apply_dilution(scored, dilution, halted)
++
++
+ async def _enrich_docket(rows: list[dict[str, Any]], halted: set[str] | None) -> list[dict[str, Any]]:
+-    """Overlap two independent local filing reads, preserving docket order.
+-
+-    No external calls, shared candidate mutation, or persistence occurs in
+-    these workers. The Postgres adapter is capped at two pool connections.
+-    Keep a bounded pair rather than enqueueing the entire 220-row docket.
+-    Any error/cancellation drains the pair and aborts before scan publication.
++    """Read bounded retained filing windows, preserving docket order.
++
++    The actual PostgreSQL adapter batches the same independent per-ticker
++    queries. Other collection implementations retain the scalar-pair path.
++    No external calls, shared candidate mutation, or persistence occurs.
++    Any error or cancellation aborts before scan publication, never clearance.
+     """
++    if not rows:
++        return []
++    from .postgres_store import PostgresCollection
++
++    collection = getattr(get_db(), "sec_filings", None)
++    if type(collection) is PostgresCollection:
++        candidates = []
++        for offset in range(0, len(rows), 32):
++            scored_at = [(_score_candidate(row, halted), _now()) for row in rows[offset:offset + 32]]
++            requests = [(scored["ticker"], (checked_at - timedelta(days=90)).isoformat())
++                        for scored, checked_at in scored_at]
++            windows = await collection.lottery_dilution_windows(requests, _DILUTION_FORMS, _DILUTION_PROJECTION)
++            if len(windows) != len(scored_at):
++                raise RuntimeError("Incomplete Lottery dilution window")
++            for (scored, checked_at), filings in zip(scored_at, windows, strict=True):
++                dilution = _dilution_result(scored["ticker"], checked_at, filings)
++                candidates.append(_apply_dilution(scored, dilution, halted))
++        return candidates
++
+     candidates = []
+     for offset in range(0, len(rows), 2):
+         tasks = [asyncio.create_task(_enrich_candidate(row, halted)) for row in rows[offset:offset + 2]]
+diff --git a/backend/services/performance_audit.py b/backend/services/performance_audit.py
+--- a/backend/services/performance_audit.py
++++ b/backend/services/performance_audit.py
+@@ -126,9 +126,9 @@
+     ]
+     filled_equity = [row for row in tf_trades if _status(row) in {"FILLED", "CLOSED", "EXITED", "FILLED_CLOSED"}]
+     filled_options = [row for row in option_trades if _status(row) in {"FILLED", "OPEN", "CLOSED"}]
+-    from .retained_performance import posted_trade_evidence
++    from .retained_performance import posted_trade_evidence_from_db
+     now = datetime.now(timezone.utc)
+-    equity = posted_trade_evidence(tf_trades, truncated=tf_truncated)
++    equity = await posted_trade_evidence_from_db(db, tf_trades, truncated=tf_truncated, now=now)
+     options = _option_gross_evidence(option_trades, now)
+ 
+     return {
+@@ -167,6 +167,10 @@
+             "equity_basis": equity["basis"],
+             "equity_multiple_account_basis": equity["multiple_account_basis"],
+             "equity_truncated": tf_truncated,
++            "equity_shared_sell_claim_rows": equity["shared_sell_claim_rows"],
++            "equity_shared_sell_verified_rows": equity["shared_sell_verified_rows"],
++            "equity_shared_sell_excluded_rows": equity["shared_sell_excluded_rows"],
++            "equity_shared_sell_receipt_status": equity["shared_sell_receipt_status"],
+             "options_records_with_realized_dollars": options["gross_paired_count"],
+             "options_sum_realized_dollars": options["gross_paired_dollars"],
+             "options_reported_realized_fields": options["reported_fields"],
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -8,6 +8,7 @@
+ import hashlib
+ import asyncio
+ import copy
++from collections import Counter
+ import json
+ import math
+ import os
+@@ -581,6 +582,61 @@
+             cursor.sort(sort)
+         rows = await cursor.to_list(1)
+         return rows[0] if rows else None
++
++    async def lottery_dilution_windows(
++        self, requests: list[tuple[str, str]], forms: list[str], projection: dict[str, Any],
++    ) -> list[list[dict[str, Any]]]:
++        """Bounded per-request SEC document windows via the existing matcher.
++
++        The legacy title regex/options is not an exact SQL predicate. Stream
++        the same union of scoped candidates and keep the Python final matcher,
++        descending created_at order, doc_key tie order and five-row limit for
++        each independent lookup. Never impose a global result cap.
++        """
++        if (self.name != "sec_filings" or not 0 < len(requests) <= 32
++                or any(not isinstance(symbol, str) or not isinstance(cutoff, str)
++                       for symbol, cutoff in requests)):
++            raise ValueError("Invalid Lottery dilution read window")
++        match = {"$or": [{"form": {"$in": forms}},
++                         {"title": {"$regex": "ATM|offering|prospectus", "$options": "i"}}]}
++        scopes = [{"ticker": symbol, "created_at": {"$gte": cutoff}}
++                  for symbol, cutoff in requests]
++        # Keep the precise per-request cutoff in the union predicate rather than
++        # fetching a globally oldest window or allowing an older row to replace
++        # a malformed latest observation.
++        combined = {"$and": [{"$or": scopes}, match]}
++        queries = [{"ticker": symbol, **match, "created_at": {"$gte": cutoff}}
++                   for symbol, cutoff in requests]
++        by_symbol: dict[str, list[int]] = {}
++        for i, (symbol, _) in enumerate(requests):
++            by_symbol.setdefault(symbol, []).append(i)
++        windows: list[list[dict[str, Any]]] = [[] for _ in requests]
++        _read_stats["reads"] += 1
++        stream = self._iter_read(combined)
++        try:
++            async for payload in stream:
++                tickers = payload.get("ticker")
++                # Scalar equality in the deployed adapter also matches direct
++                # list membership. A malformed list can match multiple queries;
++                # keep each lookup independent without double-counting repeats.
++                symbols = tickers if isinstance(tickers, list) else [tickers]
++                indexes = {i for symbol in symbols if isinstance(symbol, str)
++                           for i in by_symbol.get(symbol, ())}
++                for i in indexes:
++                    if not _matches(payload, queries[i]):
++                        continue
++                    rows = windows[i]
++                    rows.append(payload)
++                    if len(rows) > 5:
++                        rows.sort(key=lambda row: (_path_get(row, "created_at") is None,
++                                                   _path_get(row, "created_at")), reverse=True)
++                        del rows[5:]
++        finally:
++            await stream.aclose()
++        for rows in windows:
++            rows.sort(key=lambda row: (_path_get(row, "created_at") is None,
++                                        _path_get(row, "created_at")), reverse=True)
++        return [[copy.deepcopy(_project(row, projection)) for row in rows] for rows in windows]
+ 
+     async def latest_short_window(self, symbols: list[str], oldest: str, cutoff: str) -> dict[str, dict]:
+         """One bounded SQL roundtrip; identical independent per-symbol latest
+@@ -1071,7 +1127,248 @@
+         return PostgresAggregateCursor(self, pipeline)
+ 
+ 
++_FUNNEL_EVENT_COLLECTION = "execution_funnel_events"
++_FUNNEL_CYCLE_COLLECTION = "execution_funnel_cycles"
++_FUNNEL_WRITE_BATCH = 100
++_FUNNEL_MANIFEST_FIELDS = ("event_ids", "event_count", "evidence_sha256")
++
++
++def _funnel_canonical(record):
++    return json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
++
++
++def _funnel_logical(record):
++    # Only the top-level storage creation stamp is retry metadata. All source
++    # timestamps and nested creation fields remain part of immutable evidence.
++    return {key: value for key, value in record.items() if key != "created_at"}
++
++
++def _funnel_packet(cycle_doc, events):
++    """Validate the exact cycle/event identities before opening a transaction."""
++    if not isinstance(cycle_doc, dict) or not isinstance(events, list):
++        raise ValueError("execution_funnel_packet_invalid")
++    cycle = normalize_json(cycle_doc)
++    cycle_id = cycle.get("cycle_id")
++    version = cycle.get("version")
++    observed_at = cycle.get("observed_at")
++    summary = cycle.get("summary")
++    if (not isinstance(cycle_id, str) or not cycle_id.strip()
++            or version not in ("execution-funnel-v1", "execution-funnel-v2")
++            or not isinstance(observed_at, str) or not observed_at.strip()
++            or not isinstance(summary, dict)
++            or type(summary.get("pm_docket")) is not int or summary["pm_docket"] != len(events)
++            or any(field in cycle for field in _FUNNEL_MANIFEST_FIELDS)):
++        raise ValueError("execution_funnel_packet_invalid")
++    try:
++        if datetime.fromisoformat(observed_at.replace("Z", "+00:00")).tzinfo is None:
++            raise ValueError
++    except (ValueError, TypeError, OverflowError):
++        raise ValueError("execution_funnel_clock_invalid") from None
++    clean_events = []
++    seen = set()
++    approved = ("STARTER", "ACCUMULATE")
++    for raw in events:
++        if not isinstance(raw, dict):
++            raise ValueError("execution_funnel_event_invalid")
++        event = normalize_json(raw)
++        event_id = event.get("event_id")
++        if (not isinstance(event_id, str) or not event_id.strip() or event_id in seen
++                or event.get("cycle_id") != cycle_id or event.get("version") != version
++                or event.get("observed_at") != observed_at
++                or not isinstance(event.get("terminal_state"), str)
++                or not isinstance(event.get("strategy_id"), str)
++                or not isinstance(event.get("pm_action"), str)):
++            raise ValueError("execution_funnel_event_invalid")
++        seen.add(event_id)
++        clean_events.append(event)
++    scalar_counts = {
++        "pm_approved": sum(e["pm_action"] in approved for e in clean_events),
++        "state_counts": dict(Counter(e["terminal_state"] for e in clean_events)),
++        "reason_counts": dict(Counter(str(e["terminal_reason"]) for e in clean_events if e.get("terminal_reason"))),
++    }
++    if version == "execution-funnel-v2":
++        routes = ("EQUITY", "OPTION")
++        for event in clean_events:
++            outcomes = event.get("route_outcomes")
++            if (not isinstance(outcomes, dict) or set(outcomes) != set(routes)
++                    or any(not isinstance(outcomes[desk], dict)
++                           or type(outcomes[desk].get("intended")) is not bool
++                           or type(outcomes[desk].get("submission_receipt_observed")) is not bool
++                           or not isinstance(outcomes[desk].get("terminal_state"), str)
++                           for desk in routes)):
++                raise ValueError("execution_funnel_route_evidence_invalid")
++            observed = any(outcomes[desk]["submission_receipt_observed"] for desk in routes)
++            if observed != (event.get("broker_state") == "SUBMITTED") or any(
++                outcomes[desk]["submission_receipt_observed"] and
++                (event["pm_action"] not in approved or not outcomes[desk]["intended"])
++                for desk in routes
++            ):
++                raise ValueError("execution_funnel_route_evidence_invalid")
++        scalar_counts.update(
++            submitted_pm_decisions=sum(e.get("broker_state") == "SUBMITTED" for e in clean_events),
++            route_submission_counts={desk: sum(e["route_outcomes"][desk]["submission_receipt_observed"]
++                                               for e in clean_events) for desk in routes},
++            route_state_counts={desk: dict(Counter(e["route_outcomes"][desk]["terminal_state"]
++                                                   for e in clean_events if e["pm_action"] in approved
++                                                   and e["route_outcomes"][desk]["intended"]))
++                                for desk in routes},
++        )
++    if any(_funnel_canonical(summary.get(key)) != _funnel_canonical(value)
++           for key, value in scalar_counts.items()):
++        raise ValueError("execution_funnel_summary_mismatch")
++    by_strategy = summary.get("by_strategy")
++    if not isinstance(by_strategy, dict):
++        raise ValueError("execution_funnel_summary_mismatch")
++    expected = {}
++    for event in clean_events:
++        stats = expected.setdefault(event["strategy_id"], dict(pm_decisions=0, pm_approved=0, submitted=0, blockers={}))
++        stats["pm_decisions"] += 1
++        if event["pm_action"] in approved:
++            stats["pm_approved"] += 1
++            stats["submitted"] += event.get("broker_state") == "SUBMITTED"
++            if event.get("terminal_reason"):
++                reason = event["terminal_reason"]
++                stats["blockers"][reason] = stats["blockers"].get(reason, 0) + 1
++    if not expected.keys() <= by_strategy.keys():
++        raise ValueError("execution_funnel_summary_mismatch")
++    for strategy, stats in by_strategy.items():
++        required = expected.get(strategy, dict(pm_decisions=0, pm_approved=0, submitted=0, blockers={}))
++        if not isinstance(stats, dict) or any(_funnel_canonical(stats.get(key)) != _funnel_canonical(value)
++                                               for key, value in required.items()):
++            raise ValueError("execution_funnel_summary_mismatch")
++    digest = hashlib.sha256()
++    digest.update(_funnel_canonical(_funnel_logical(cycle)).encode("utf-8"))
++    for event in clean_events:
++        digest.update(b"\n")
++        digest.update(_funnel_canonical(_funnel_logical(event)).encode("utf-8"))
++    cycle.update(event_ids=[event["event_id"] for event in clean_events],
++                 event_count=len(events), evidence_sha256=digest.hexdigest())
++    return cycle, clean_events
++
++
++def _funnel_replay_matches(current, cycle, events):
++    """Existing first-write packets must be fully equal or remain untouched."""
++    event_map = {(_FUNNEL_EVENT_COLLECTION, e["event_id"]): e for e in events}
++    cycle_key = (_FUNNEL_CYCLE_COLLECTION, cycle["cycle_id"])
++    expected_keys = set(event_map) | {cycle_key}
++    if set(current) != expected_keys:
++        return False
++    existing_cycle = current[cycle_key]
++    if any(field in existing_cycle for field in _FUNNEL_MANIFEST_FIELDS):
++        expected_cycle = cycle
++    else:
++        # Older complete cycles had no manifest. Compare all their fields
++        # and all known event identities exactly, without upgrading history.
++        expected_cycle = {k: v for k, v in cycle.items() if k not in _FUNNEL_MANIFEST_FIELDS}
++    if _funnel_canonical(_funnel_logical(existing_cycle)) != _funnel_canonical(_funnel_logical(expected_cycle)):
++        return False
++    return all(_funnel_canonical(_funnel_logical(current[key])) == _funnel_canonical(_funnel_logical(event))
++               for key, event in event_map.items())
++
++
+ class PostgresDatabase:
++    async def persist_execution_funnel_cycle(self, cycle_doc, events):
++        """One atomic first-write cycle and append-only event journal.
++
++        No collection-style read-before-upsert race, no overwritten cycle
++        summary, no snapshot commit before its corresponding audit event.
++        A conflicting or partially retained legacy packet requires independent
++        reconciliation; do not invent a missing historical outcome.
++        """
++        cycle, clean_events = _funnel_packet(cycle_doc, events)
++        cycle_id = cycle["cycle_id"]
++        if not await init_schema() or _pool is None:
++            raise RuntimeError("execution_funnel_storage_unavailable")
++        lock_key = int.from_bytes(hashlib.sha256(("execution-funnel:" + cycle_id).encode()).digest()[:8],
++                                  "big", signed=True)
++        async with _pool.acquire() as conn, conn.transaction():
++            # Same logical cycle is serialized even before a row exists.
++            await conn.execute("select pg_advisory_xact_lock($1::bigint)", lock_key)
++            retained = await conn.fetch("""
++                select collection, doc_key, payload
++                from cc_collection_snapshots
++                where (collection='execution_funnel_cycles' and doc_key=$1)
++                   or (collection='execution_funnel_events'
++                       and (doc_key=any($2::text[]) or payload @> $3::jsonb))
++                order by collection, doc_key
++                limit $4 for update
++                """, cycle_id, cycle["event_ids"], json.dumps({"cycle_id": cycle_id}), len(events) + 2)
++            current = {}
++            for row in retained:
++                key = (row["collection"], row["doc_key"])
++                value = _decode_payload(row)
++                if key in current or not isinstance(value, dict):
++                    raise RuntimeError("execution_funnel_cycle_conflict")
++                current[key] = value
++            if current and not _funnel_replay_matches(current, cycle, clean_events):
++                raise RuntimeError("execution_funnel_cycle_conflict")
++            cycle_key = (_FUNNEL_CYCLE_COLLECTION, cycle_id)
++            manifested = bool(current and all(field in current[cycle_key] for field in _FUNNEL_MANIFEST_FIELDS))
++            # The audit table is indexed by collection/natural_key. An
++            # orphaned journal row cannot be silently re-created from a
++            # different packet; exact manifested replays also verify audit
++            # coverage. Pre-manifest complete legacy snapshots are retained
++            # as-is, without claiming that their old split writes were atomic.
++            if not current or manifested:
++                journal = await conn.fetch("""
++                    select collection, natural_key, event_type, source, payload
++                    from cc_events
++                    where (collection='execution_funnel_cycles' and natural_key=$1)
++                       or (collection='execution_funnel_events' and natural_key=any($2::text[]))
++                    limit $3
++                    """, cycle_id, cycle["event_ids"], len(events) + 2)
++                if not current and journal:
++                    raise RuntimeError("execution_funnel_cycle_conflict")
++                if manifested:
++                    audit = {}
++                    for row in journal:
++                        key = (row["collection"], row["natural_key"])
++                        if (key in audit or row["event_type"] != "upsert" or row["source"] != "case-capital"
++                                or not isinstance(value := _decode_payload(row), dict)):
++                            raise RuntimeError("execution_funnel_cycle_conflict")
++                        audit[key] = value
++                    if (audit.keys() != current.keys() or any(
++                        _funnel_canonical(audit[key]) != _funnel_canonical(current[key]) for key in current
++                    )):
++                        raise RuntimeError("execution_funnel_cycle_conflict")
++            if current:
++                return {"status": "REPLAY_MATCHED", "cycle_id": cycle_id, "event_count": len(events), "writes": 0,
++                        "basis": "retained_snapshot_and_audit_match" if manifested else "retained_snapshot_match"}
++            if cycle["version"] != "execution-funnel-v2":
++                raise RuntimeError("execution_funnel_cycle_version_unsupported")
++            records = [(_FUNNEL_EVENT_COLLECTION, event["event_id"], event) for event in clean_events]
++            records.append((_FUNNEL_CYCLE_COLLECTION, cycle_id, cycle))
++            # Order keys across every chunk, not just inside each statement,
++            # to avoid opposite acquisition order under cross-cycle conflicts.
++            records.sort(key=lambda record: (record[0], record[1]))
++            for start in range(0, len(records), _FUNNEL_WRITE_BATCH):
++                batch = records[start:start + _FUNNEL_WRITE_BATCH]
++                expected = {(collection, key) for collection, key, _ in batch}
++                inserted = await conn.fetch("""
++                    with incoming as (
++                        select * from unnest($1::text[], $2::text[], $3::text[], $4::timestamptz[])
++                        as item(collection, doc_key, raw, occurred_at)
++                    ), snapshots as (
++                        insert into cc_collection_snapshots(collection, doc_key, payload, updated_at)
++                        select collection, doc_key, raw::jsonb, now() from incoming
++                        order by collection, doc_key
++                        on conflict(collection, doc_key) do nothing
++                        returning collection, doc_key, payload
++                    )
++                    insert into cc_events(collection, natural_key, event_type, source, occurred_at, payload)
++                    select s.collection, s.doc_key, 'upsert', 'case-capital', i.occurred_at, s.payload
++                    from snapshots s join incoming i using(collection, doc_key)
++                    returning collection, natural_key
++                    """, [r[0] for r in batch], [r[1] for r in batch],
++                    [json.dumps(r[2], default=_json_default) for r in batch],
++                    [occurred_at(r[2]) for r in batch])
++                acknowledged = {(row["collection"], row["natural_key"]) for row in inserted}
++                if len(inserted) != len(batch) or acknowledged != expected:
++                    raise RuntimeError("execution_funnel_cycle_write_conflict")
++        return {"status": "COMMITTED", "cycle_id": cycle_id, "event_count": len(events),
++                "writes": len(records), "basis": "atomic_snapshot_and_audit_event"}
++
++
+     def __getitem__(self, name: str) -> PostgresCollection:
+         return PostgresCollection(name)
+ 
+diff --git a/backend/services/retained_performance.py b/backend/services/retained_performance.py
+--- a/backend/services/retained_performance.py
++++ b/backend/services/retained_performance.py
+@@ -1,6 +1,7 @@
+ """Passive HTTP performance evidence; no provider, learning, or order writes."""
+ from collections import Counter, defaultdict
+ from datetime import timedelta
++from decimal import Decimal
+ from zoneinfo import ZoneInfo
+ import re
+ from . import pnl_tracker as p
+@@ -143,54 +144,188 @@
+                             "avg_return_proxy":None,"avg_return_actual":None,"avg_iv_at_entry":None,"win_rate_actual":None}
+                            for k,v in sorted(groups.items())],"by_crush_risk":[]}
+ 
+-def posted_trade_evidence(rows, *, truncated=False):
+-    """Validate saved Public cash records over the supplied bounded sample."""
++def _trade_key(row):
++    if not isinstance(row,dict) or row.get("broker_base")!="public": return None
++    a,b=row.get("accounting_account_key"),row.get("client_order_id")
++    return (a,b) if isinstance(a,str) and a and isinstance(b,str) and b else None
++
++
++def _transaction_ids(row,field):
++    values=row.get(field)
++    if not isinstance(values,list) or not values or not all(isinstance(x,str) and x for x in values) or len(set(values))!=len(values):
++        return []
++    return values
++
++
++def _posted_candidates(rows):
+     from . import public_accounting
+-    def key(r):
+-        if not isinstance(r,dict) or r.get("broker_base")!="public": return None
+-        a,b=r.get("accounting_account_key"),r.get("client_order_id")
+-        return (a,b) if isinstance(a,str) and a and isinstance(b,str) and b else None
+-    counts=Counter(key(r) for r in rows)
+-    def ids(r,field):
+-        v=r.get(field)
+-        if not isinstance(v,list) or not v or not all(isinstance(x,str) and x for x in v) or len(set(v))!=len(v):
+-            return []
+-        return v
+-    buy_counts=Counter((key(r)[0],i) for r in rows if key(r) for i in ids(r,"broker_entry_transaction_ids"))
+-    sell_keys={(key(r)[0],i) for r in rows if key(r) for i in ids(r,"broker_exit_transaction_ids")}
+-    vals=[]
+-    dollars=[]
++    counts=Counter(_trade_key(r) for r in rows)
++    buys=Counter((k[0],i) for r in rows if (k:=_trade_key(r)) for i in _transaction_ids(r,"broker_entry_transaction_ids"))
++    sells=Counter((k[0],i) for r in rows if (k:=_trade_key(r)) for i in _transaction_ids(r,"broker_exit_transaction_ids"))
+     closed=0
+-    accounts=set()
++    shared_claim_rows=0
++    eligible=[]
+     for r in rows:
+         if not isinstance(r,dict) or str(r.get("status") or "").upper() not in {"CLOSED","FILLED_CLOSED","EXITED"}: continue
+         closed+=1
+-        k=key(r)
++        k=_trade_key(r)
++        sale_ids=_transaction_ids(r,"broker_exit_transaction_ids")
++        shared=bool(k and any(sells[(k[0],i)]>1 for i in sale_ids))
++        shared_claim_rows+=shared
+         if (not k or counts[k]!=1 or r.get("accounting_match_status")!="MATCHED"
+                 or r.get("accounting_entry_verified") is not True
+                 or r.get("accounting_version")!=public_accounting.VERSION
+                 or r.get("realized_pnl_source")!=public_accounting.VERSION): continue
+-        buys=ids(r,"broker_entry_transaction_ids");sells=ids(r,"broker_exit_transaction_ids")
+-        if not buys or not sells or set(buys)&set(sells) or any(buy_counts[(k[0],i)]!=1 or (k[0],i) in sell_keys for i in buys) or any((k[0],i) in buy_counts for i in sells): continue
++        buy_ids=_transaction_ids(r,"broker_entry_transaction_ids")
++        if not buy_ids or not sale_ids or set(buy_ids)&set(sale_ids) or any(buys[(k[0],i)]!=1 or (k[0],i) in sells for i in buy_ids) or any((k[0],i) in buys for i in sale_ids): continue
+         if (str(r.get("status") or "").upper()!="CLOSED" or r.get("broker_exit_verified") is not True
+                 or r.get("accounting_verified") is not True
+                 or r.get("broker_exit_unconfirmed") is not None and r.get("broker_exit_unconfirmed") is not False): continue
+-        pnl=p._display_number(r.get("realized_pnl"))
+-        pct=p._display_number(r.get("realized_pl_pct"))
+-        cost=p._display_number(r.get("filled_entry_cash_cost"))
+-        proceeds=p._display_number(r.get("broker_exit_proceeds"))
++        pnl=p._display_number(r.get("realized_pnl"));pct=p._display_number(r.get("realized_pl_pct"))
++        cost=p._display_number(r.get("filled_entry_cash_cost"));proceeds=p._display_number(r.get("broker_exit_proceeds"))
+         if pnl is None or pct is None or cost is None or cost<=0 or proceeds is None or proceeds<0: continue
+         if abs((proceeds-cost)-pnl)>.011 or abs((proceeds-cost)/cost*100-pct)>.011: continue
++        eligible.append((r,k,buy_ids,sale_ids,pct,pnl,shared))
++    return closed,shared_claim_rows,sells,eligible
++
++
++# Retained FIFO amounts already passed Decimal accounting. A small allowance
++# covers the producer's stored float conversion, not a new trade threshold.
++_CASH_RECEIPT_EPS=Decimal("0.000001")
++
++
++def _receipt_index(rows,field,keys):
++    index={};counts=Counter()
++    for row in rows:
++        if not isinstance(row,dict): continue
++        a,b=row.get("account_key"),row.get(field)
++        if not isinstance(a,str) or not isinstance(b,str) or (a,b) not in keys: continue
++        key=(a,b);counts[key]+=1;index[key]=row
++    return {k:r for k,r in index.items() if counts[k]==1}
++
++
++def _shared_allocation_proof(eligible,sells,lots,postings,now):
++    """Prove a split against retained per-buy allocations and the actual sale.
++
++    This is a bounded saved receipt, not a reconstructed FIFO allocation.
++    Incomplete samples may prove a subset, but never exceed the posted cash
++    or quantity. A conflicting shared sale invalidates every claimant of it.
++    """
++    from . import public_accounting as cash
++    zero=Decimal(0)
++    def stamp(v):
++        try: return cash.stamp(v)
++        except (TypeError,ValueError,OverflowError): return None
++    def money_match(a,b): return a is not None and b is not None and abs(a-b)<=_CASH_RECEIPT_EPS
++    def valid_sale(key,symbol):
++        event=postings.get(key) or {}
++        qty,net=cash.dec(event.get("quantity")),cash.dec(event.get("netAmount"));at=stamp(event.get("timestamp"))
++        if (event.get("type")!="TRADE" or event.get("side")!="SELL" or event.get("securityType","EQUITY")!="EQUITY"
++                or event.get("symbol")!=symbol or not qty or net is None or net<zero or at is None or at>now): return None
++        return abs(qty),net,at
++    candidates={};totals=defaultdict(lambda:[zero,zero]);receipts={};invalid=set()
++    for row,k,buy_ids,sale_ids,_,_,shared in eligible:
++        if not shared: continue
++        ticker_id=ticker(row.get("ticker"))
++        if not ticker_id: continue
++        cost=proceeds=zero;all_sells=set();allocations=defaultdict(lambda:[zero,zero]);sale_receipts={};valid=True
++        for bid in buy_ids:
++            lot=lots.get((k[0],bid)) or {}
++            q,remaining,lot_cost,lot_net,realized_cost=(cash.dec(lot.get(f)) for f in ("quantity","remaining_quantity","cash_cost","net_proceeds","realized_cost"))
++            entry=stamp(lot.get("entry_at"));parts=lot.get("exit_allocations")
++            if (lot.get("version")!=cash.VERSION or lot.get("terminal_order_id")!=k[1] or lot.get("ticker")!=ticker_id
++                    or lot.get("status")!="CLOSED" or q is None or q<=zero or remaining!=zero or lot_cost is None or lot_cost<=zero
++                    or lot_net is None or lot_net<zero or realized_cost is None or not money_match(realized_cost,lot_cost)
++                    or entry is None or entry>now or not isinstance(parts,list) or not parts): valid=False;break
++            qty_total=net_total=cost_total=zero;part_ids=set()
++            for part in parts:
++                if not isinstance(part,dict): valid=False;break
++                sid=part.get("sell_id");at=stamp(part.get("at"))
++                size,net,allocated_cost=(cash.dec(part.get(f)) for f in ("quantity","net_proceeds","cash_cost"))
++                if (not isinstance(sid,str) or not sid or sid in part_ids or sid not in sale_ids or at is None or not entry<=at<=now
++                        or size is None or size<=zero or net is None or net<zero or allocated_cost is None or allocated_cost<zero): valid=False;break
++                part_ids.add(sid);all_sells.add(sid);qty_total+=size;net_total+=net;cost_total+=allocated_cost
++                sale_key=(k[0],sid)
++                if sells[sale_key]>1:
++                    sale=valid_sale(sale_key,ticker_id)
++                    if sale is None or at!=sale[2]: valid=False;break
++                    posted_qty,posted_net,_=sale
++                    # Original FIFO's final piece can consume a tiny residual
++                    # within its existing share EPS, including proportional cash.
++                    allowance=_CASH_RECEIPT_EPS+posted_net*cash.EPS/posted_qty
++                    if size>posted_qty+cash.EPS or abs(net-posted_net*size/posted_qty)>allowance: valid=False;break
++                    allocations[sale_key][0]+=size;allocations[sale_key][1]+=net;sale_receipts[sale_key]=sale
++            if (not valid or abs(qty_total-q)>cash.EPS or not money_match(net_total,lot_net)
++                    or not money_match(cost_total,realized_cost)): valid=False;break
++            cost+=lot_cost;proceeds+=lot_net
++        shared_keys={(k[0],sid) for sid in sale_ids if sells[(k[0],sid)]>1}
++        if (not valid or all_sells!=set(sale_ids) or set(allocations)!=shared_keys
++                or not money_match(cost,cash.dec(row.get("filled_entry_cash_cost")))
++                or not money_match(proceeds,cash.dec(row.get("broker_exit_proceeds")))): continue
++        candidates[k]=set(allocations)
++        for sale_key,(qty,net) in allocations.items():
++            totals[sale_key][0]+=qty;totals[sale_key][1]+=net
++            receipts[sale_key]=sale_receipts[sale_key]
++    for sale_key,(total_qty,total_net) in totals.items():
++        posted_qty,posted_net,_=receipts[sale_key]
++        if total_qty>posted_qty+cash.EPS or total_net>posted_net+_CASH_RECEIPT_EPS:
++            invalid.add(sale_key)
++        elif abs(total_qty-posted_qty)<=cash.EPS and abs(total_net-posted_net)>_CASH_RECEIPT_EPS+posted_net*cash.EPS/posted_qty:
++            invalid.add(sale_key)
++    return {k for k,claims in candidates.items() if not claims&invalid}
++
++
++def _summarize_posted(rows, prepared, *, truncated=False, shared_verified=frozenset(), receipt_status="NOT_REQUIRED"):
++    closed,shared_claim_rows,_,eligible=prepared
++    vals=[];dollars=[];accounts=set();verified_rows=0
++    for _,k,_,_,pct,pnl,shared in eligible:
++        if shared and k not in shared_verified: continue
++        verified_rows+=shared
+         accounts.add(k[0]);vals.append(pct);dollars.append(pnl)
+     return {"basis":"SAVED_PUBLIC_POSTED_CLOSED_ROWS_NOT_CURRENT_ACCOUNT_RETURN","total_records":len(rows),
+             "closed_records":closed,"closed_with_pct":len(vals) if len(accounts)<=1 else None,"truncated":truncated,
+             "distribution":distribution(vals) if len(accounts)<=1 else None,"by_regime":[],"multiple_account_basis":len(accounts)>1,
++            "shared_sell_claim_rows":shared_claim_rows,"shared_sell_verified_rows":verified_rows,"shared_sell_excluded_rows":shared_claim_rows-verified_rows,
++            "shared_sell_receipt_status":receipt_status,
+             "sample_sum_pct":round(sum(vals),4) if vals and len(accounts)==1 else None,
+             "sample_net_cash_pnl":round(sum(dollars),2) if dollars and len(accounts)==1 else None}
+ 
+-async def _posted_trades(db):
++
++def posted_trade_evidence(rows, *, truncated=False):
++    """Saved row evidence alone cannot certify claims on the same sale."""
++    prepared=_posted_candidates(rows)
++    return _summarize_posted(rows,prepared,truncated=truncated,receipt_status="RECEIPTS_NOT_PROVIDED" if prepared[1] else "NOT_REQUIRED")
++
++
++async def posted_trade_evidence_from_db(db, rows, *, truncated=False, now=None):
++    prepared=_posted_candidates(rows)
++    _,shared_claim_rows,sells,eligible=prepared
++    shared=[(k,buy_ids,sale_ids) for _,k,buy_ids,sale_ids,_,_,is_shared in eligible if is_shared]
++    verified=set();status="NOT_REQUIRED" if not shared_claim_rows else "NO_ELIGIBLE_CLAIMS"
++    if shared:
++        buy_keys={(k[0],i) for k,buy_ids,_ in shared for i in buy_ids}
++        sale_keys={(k[0],i) for k,_,sale_ids in shared for i in sale_ids if sells[(k[0],i)]>1}
++        def query(keys,field):
++            groups=defaultdict(list)
++            for a,b in sorted(keys): groups[a].append(b)
++            return {"$or":[{"account_key":a,field:{"$in":ids}} for a,ids in groups.items()]}
++        status="UNAVAILABLE_OR_CAPPED"
++        if len(buy_keys)<=2*LIMIT and len(sale_keys)<=2*LIMIT:
++            try:
++                lot_rows=await db.public_accounting_lots.find(query(buy_keys,"buy_id"),{"_id":0,"account_key":1,"buy_id":1,"version":1,"terminal_order_id":1,"ticker":1,"status":1,"quantity":1,"remaining_quantity":1,"cash_cost":1,"net_proceeds":1,"realized_cost":1,"entry_at":1,"exit_allocations":1}).to_list(2*len(buy_keys)+1)
++                sale_rows=await db.public_accounting_transactions.find(query(sale_keys,"id"),{"_id":0,"account_key":1,"id":1,"symbol":1,"type":1,"securityType":1,"side":1,"netAmount":1,"quantity":1,"timestamp":1}).to_list(2*len(sale_keys)+1)
++                if not isinstance(lot_rows,list) or not isinstance(sale_rows,list) or len(lot_rows)>2*len(buy_keys) or len(sale_rows)>2*len(sale_keys): raise ValueError("receipt read capped")
++                verified=_shared_allocation_proof(eligible,sells,_receipt_index(lot_rows,"buy_id",buy_keys),_receipt_index(sale_rows,"id",sale_keys),now or p._now())
++                status="RETAINED_RECEIPTS_CHECKED"
++            except Exception:
++                pass
++    return _summarize_posted(rows,prepared,truncated=truncated,shared_verified=verified,receipt_status=status)
++
++
++async def _posted_trades(db, now=None):
+     rows,truncated=await _rows(db.tf_trades,[("submitted_at",-1),("client_order_id",1)])
+-    return posted_trade_evidence(rows,truncated=truncated)
++    return await posted_trade_evidence_from_db(db,rows,truncated=truncated,now=now)
++
+ 
+ def _receipt(now):
+     return {"basis":BASIS,"display_only":True,"observed_at":now.isoformat(),"status":"UNAVAILABLE","sample_limit":LIMIT}
+@@ -211,7 +346,7 @@
+         pass
+     try: result["options"]=await _options(db)
+     except Exception: pass
+-    try: proof["trades"]=await _posted_trades(db)
++    try: proof["trades"]=await _posted_trades(db,now)
+     except Exception: pass
+     return result
+ 
+diff --git a/backend/services/sec_filings.py b/backend/services/sec_filings.py
+--- a/backend/services/sec_filings.py
++++ b/backend/services/sec_filings.py
+@@ -357,12 +357,16 @@
+ 
+ async def recent_filings(days: int = 7, form: str | None = None,
+                            min_cap: float | None = None, *,
+-                           scan_snapshot: dict[str, Any] | None = None) -> list[dict[str, Any]]:
++                           scan_snapshot: dict[str, Any] | None = None,
++                           qualification_context: bool = False) -> list[dict[str, Any]]:
+     """Read surfaced filings with Narrative Lock evidence.
+ 
+     Standalone readers keep the latest-scan lookup. The strategy qualifier
+     can use its own completed Core packet; neither a concurrent newer scan
+-    nor a second read can silently change that cycle's reference.
++    nor a second read can silently change that cycle's reference. With an
++    unavailable qualification packet, omit Core context entirely instead of
++    silently falling back to another cycle. Standalone callers retain the
++    established latest-scan fallback.
+     """
+     scan_snapshot = narrative_scan_snapshot(scan_snapshot)
+     db = get_db()
+@@ -376,6 +380,8 @@
+     pinned = scan_snapshot is not None
+     if pinned:
+         last_scan = scan_snapshot
++    elif qualification_context:
++        last_scan = None
+     else:
+         last_scan = await db.scan_results.find_one(
+             {}, {"_id": 0, "results": 1}, sort=[("started_at", -1)],
+@@ -408,6 +414,9 @@
+         if pinned:
+             f["narrative_lock_scan_basis"] = "QUALIFICATION_CORE_SNAPSHOT"
+             f["narrative_lock_scan_finished_at"] = scan_snapshot["finished_at"]
++        elif qualification_context:
++            f["narrative_lock_scan_basis"] = "QUALIFICATION_CORE_UNAVAILABLE"
++            f["narrative_lock_scan_finished_at"] = None
+     rows.sort(key=lambda r: -r.get("significance", 0))
+     return rows
+ 
+diff --git a/backend/services/strategy_screeners.py b/backend/services/strategy_screeners.py
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -955,10 +955,19 @@
+         from . import sec_filings
+ 
+         rows = await sec_filings.recent_filings(
+-            days=7, **({"scan_snapshot": scan_snapshot} if scan_snapshot is not None else {}))
++            days=7, scan_snapshot=scan_snapshot, qualification_context=True)
+         status, receipt, scopes = sec_filings.retained_scope_receipt(
+             rows, days=7, observed_at=_now())
+-        source_health.observe("sec_filings", status, basis="LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS", **receipt)
++        # Only actual returned rows can report which Core context was used.
++        # Empty/malformed results cannot independently prove a binding.
++        bases = {r.get("narrative_lock_scan_basis") for r in rows if isinstance(r, dict)
++                 and isinstance(r.get("narrative_lock_scan_basis"), str)} if isinstance(rows, list) else set()
++        context = next(iter(bases)) if (len(bases) == 1 and bases <= {
++            "QUALIFICATION_CORE_SNAPSHOT", "QUALIFICATION_CORE_UNAVAILABLE"} and
++            all(isinstance(r, dict) and isinstance(r.get("narrative_lock_scan_basis"), str)
++                and r["narrative_lock_scan_basis"] in bases for r in rows)) else "UNKNOWN_OR_EMPTY"
++        source_health.observe("sec_filings", status, basis="LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS",
++                              narrative_core_context=context, **receipt)
+         if status == "MALFORMED":
+             rows = []
+     except Exception:
+@@ -1276,7 +1285,8 @@
+     measured("earnings_research", len(rows) - before)
+     before = len(rows)
+     # SEC narrative locks are evidence-only. Reference this completed Core
+-    # packet rather than re-reading the latest mutable scan mid-cycle.
++    # packet, or report no Core context, rather than re-reading a different
++    # latest scan mid-cycle when the selected packet is incomplete.
+     if frozen_sec_scan is not None:
+         rows.extend(await _sec_rows(frozen_sec_scan))
+     else:
+diff --git a/backend/services/terminal_cycle.py b/backend/services/terminal_cycle.py
+--- a/backend/services/terminal_cycle.py
++++ b/backend/services/terminal_cycle.py
+@@ -301,8 +301,8 @@
+         observed_at=observed_at,
+         discovery_rows=discovery_rows,
+     )
+-    await funnel.persist(payload)
+-    return payload
++    persistence_receipt = await funnel.persist(payload)
++    return {**payload, "persistence_receipt": persistence_receipt}
+ 
+ 
+ async def _run_full_terminal_scan(triggered_by: str = "full_terminal", *, cycle_lease=None) -> dict[str, Any]:
+diff --git a/backend/tests/test_execution_funnel_j101.py b/backend/tests/test_execution_funnel_j101.py
+--- a/backend/tests/test_execution_funnel_j101.py
++++ b/backend/tests/test_execution_funnel_j101.py
+@@ -171,12 +171,19 @@
+     legacy = {"event_id": "legacy", "version": "execution-funnel-v1",
+               "terminal_state": "ORDER_SUBMITTED", "broker_state": "SUBMITTED"}
+     db = SimpleNamespace(execution_funnel_events=MemoryCollection([legacy]), execution_funnel_cycles=MemoryCollection())
++    async def commit(cycle_doc, events):
++        for event in events:
++            await db.execution_funnel_events.update_one({"event_id": event["event_id"]}, {"$setOnInsert": event}, upsert=True)
++        await db.execution_funnel_cycles.update_one({"cycle_id": cycle_doc["cycle_id"]}, {"$setOnInsert": cycle_doc}, upsert=True)
++        return {"status": "COMMITTED", "cycle_id": cycle_doc["cycle_id"], "event_count": len(events)}
++    db.persist_execution_funnel_cycle = commit
+     monkeypatch.setattr(f, "get_db", lambda: db)
+     payload = await terminal_cycle._persist_execution_funnel(
+         f, cycle_id=CYCLE, pm_recommendations=[pm("AAA"), pm("BBB", "EQUITY"), pm("BBB", "EQUITY")],
+         equity_execution={"executed": [{"ticker": "AAA", "order_id": "public-1"}, {"ticker": "BBB", "order_id": "public-2"}]},
+         options_payload={"cycle_id": CYCLE, "candidates": [ticket("AAA")]},
+         options_execution={"submitted": [opt_submit("AAA")]}, observed_at=AT, discovery_rows=[])
++    assert payload["persistence_receipt"]["status"] == "COMMITTED"
+     assert payload["summary"]["route_submission_counts"] == {"EQUITY": 1, "OPTION": 1}
+     assert payload["summary"]["pm_docket"] == 3
+     assert len(db.execution_funnel_events.rows) == 4
+diff --git a/backend/tests/test_execution_funnel_persistence_j102.py b/backend/tests/test_execution_funnel_persistence_j102.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_execution_funnel_persistence_j102.py
+@@ -0,0 +1,306 @@
++"""Offline transactional adapter and actual terminal-cycle persistence tests."""
++import asyncio
++from contextlib import asynccontextmanager
++from copy import deepcopy
++import json
++
++import pytest
++
++from services import execution_funnel as funnel, postgres_store as pg, terminal_cycle
++
++AT = "2026-12-21T15:00:00+00:00"
++
++
++class Storage:
++    """Simulate exact snapshot/audit writes and transactional rollback.
++
++    No SQL connection; assert the actual service SQL receipt shapes and
++    parameterization. The fake transaction lock serializes the fixture;
++    production same-cycle advisory xact lock is explicitly asserted.
++    """
++    def __init__(self):
++        self.docs = {}
++        self.audit = []
++        self.lock = asyncio.Lock()
++        self.ops = []
++        self.lock_keys = []
++        self.acquires = 0
++        self.transactions = 0
++        self.batch_calls = 0
++        self.fail_batch = None
++        self.partial_ack_batch = None
++        self.pause_batch = None
++        self.paused = asyncio.Event()
++        self.in_transaction = False
++
++    @asynccontextmanager
++    async def acquire(self):
++        self.acquires += 1
++        yield self
++
++    @asynccontextmanager
++    async def transaction(self):
++        async with self.lock:
++            saved_docs, saved_audit = deepcopy(self.docs), deepcopy(self.audit)
++            self.transactions += 1
++            self.in_transaction = True
++            try:
++                yield
++            except BaseException:
++                self.docs, self.audit = saved_docs, saved_audit
++                raise
++            finally:
++                self.in_transaction = False
++
++    async def execute(self, sql, key):
++        assert self.in_transaction
++        assert "pg_advisory_xact_lock($1::bigint)" in sql
++        assert type(key) is int
++        self.lock_keys.append(key)
++        self.ops.append("lock")
++        return "SELECT 1"
++
++    async def fetch(self, sql, *args):
++        assert self.in_transaction
++        if "select collection, doc_key, payload" in sql:
++            assert "payload @> $3::jsonb" in sql
++            assert "limit $4 for update" in sql
++            cycle_id, ids, scope, limit = args
++            assert json.loads(scope) == {"cycle_id": cycle_id}
++            assert limit == len(ids) + 2
++            self.ops.append("retained")
++            rows = [{"collection": collection, "doc_key": key, "payload": deepcopy(value)}
++                    for (collection, key), value in sorted(self.docs.items())
++                    if ((collection == "execution_funnel_cycles" and key == cycle_id)
++                        or (collection == "execution_funnel_events"
++                            and (key in ids or value.get("cycle_id") == cycle_id)))]
++            return rows[:limit]
++        if "from cc_events" in sql:
++            assert "natural_key=any($2::text[])" in sql and "limit $3" in sql
++            cycle_id, ids, limit = args
++            assert limit == len(ids) + 2
++            self.ops.append("audit-read")
++            return [deepcopy(row) for row in self.audit
++                    if ((row["collection"] == "execution_funnel_cycles" and row["natural_key"] == cycle_id)
++                        or (row["collection"] == "execution_funnel_events" and row["natural_key"] in ids))][:limit]
++        assert "on conflict(collection, doc_key) do nothing" in sql
++        assert "insert into cc_events" in sql
++        assert "returning collection, natural_key" in sql
++        assert "unnest($1::text[], $2::text[], $3::text[], $4::timestamptz[])" in sql
++        collections, keys, raws, clocks = args
++        assert len(collections) == len(keys) == len(raws) == len(clocks)
++        assert len(keys) <= pg._FUNNEL_WRITE_BATCH
++        self.ops.append("batch")
++        self.batch_calls += 1
++        out = []
++        for collection, key, raw, clock in zip(collections, keys, raws, clocks, strict=True):
++            identity = (collection, key)
++            if identity in self.docs:
++                continue
++            doc = json.loads(raw)
++            assert pg.doc_key(collection, doc) == key
++            assert clock == pg.occurred_at(doc)
++            self.docs[identity] = doc
++            self.audit.append({"collection": collection, "natural_key": key, "event_type": "upsert",
++                               "source": "case-capital", "occurred_at": clock, "payload": deepcopy(doc)})
++            out.append({"collection": collection, "natural_key": key})
++        if self.fail_batch == self.batch_calls:
++            raise RuntimeError("synthetic audit write failure")
++        if self.partial_ack_batch == self.batch_calls:
++            return out[:-1]
++        if self.pause_batch == self.batch_calls:
++            self.paused.set()
++            await asyncio.Event().wait()
++        return out
++
++
++@pytest.fixture
++def storage(monkeypatch):
++    store = Storage()
++    async def ready():
++        return True
++    monkeypatch.setattr(pg, "init_schema", ready)
++    monkeypatch.setattr(pg, "_pool", store)
++    return store
++
++
++def payload(n=4, cycle="cycle", *, change=False, at=AT):
++    pm = [{"ticker": f"T{i}", "route": "EQUITY", "action": "STARTER", "source_scan": "CORE"}
++          for i in range(n)]
++    equity = {"executed": [{"ticker": f"T{i}", "order_id": f"order-{i}"} for i in range(n)]}
++    if change and n:
++        equity["executed"][0]["order_id"] = "different-order"
++    return funnel.build_cycle(cycle_id=cycle, pm_recommendations=pm, equity_execution=equity,
++                              options_payload={}, options_execution={}, observed_at=at)
++
++
++@pytest.mark.asyncio
++async def test_real_terminal_caller_atomic_batch_and_exact_replay(storage):
++    rows = [{"ticker": f"T{i}", "route": "EQUITY", "action": "STARTER", "source_scan": "CORE"}
++            for i in range(256)]
++    equity = {"executed": [{"ticker": f"T{i}", "order_id": f"order-{i}"} for i in range(256)]}
++    args = dict(cycle_id="large", pm_recommendations=rows, equity_execution=equity,
++                options_payload={}, options_execution={}, observed_at=AT, discovery_rows=[])
++    result = await terminal_cycle._persist_execution_funnel(funnel, **args)
++    assert result["persistence_receipt"] == {"status": "COMMITTED", "cycle_id": "large", "event_count": 256,
++                                               "writes": 257, "basis": "atomic_snapshot_and_audit_event"}
++    assert storage.acquires == storage.transactions == 1
++    assert storage.ops == ["lock", "retained", "audit-read", "batch", "batch", "batch"]
++    assert len(storage.docs) == len(storage.audit) == 257
++    cycle = storage.docs["execution_funnel_cycles", "large"]
++    assert cycle["summary"] == result["summary"]
++    assert cycle["event_count"] == 256
++    assert cycle["event_ids"] == [event["event_id"] for event in result["events"]]
++    assert len(cycle["evidence_sha256"]) == 64
++    assert all(storage.docs[(a["collection"], a["natural_key"])] == a["payload"] for a in storage.audit)
++    first = deepcopy(storage.docs)
++    again = await terminal_cycle._persist_execution_funnel(funnel, **args)
++    assert again["persistence_receipt"]["status"] == "REPLAY_MATCHED"
++    assert again["persistence_receipt"]["writes"] == 0
++    assert again["persistence_receipt"]["basis"] == "retained_snapshot_and_audit_match"
++    assert storage.docs == first and len(storage.audit) == 257
++    assert storage.ops[-3:] == ["lock", "retained", "audit-read"] and storage.lock_keys[0] == storage.lock_keys[1]
++
++
++@pytest.mark.asyncio
++async def test_conflicting_replay_same_summary_and_first_receipt_unchanged(storage):
++    first = payload()
++    await funnel.persist(first)
++    saved_docs, saved_audit = deepcopy(storage.docs), deepcopy(storage.audit)
++    altered = payload(change=True)  # same counts, different broker receipt identity
++    assert altered["summary"] == first["summary"]
++    with pytest.raises(RuntimeError, match="execution_funnel_cycle_conflict"):
++        await funnel.persist(altered)
++    assert storage.docs == saved_docs and storage.audit == saved_audit
++    assert storage.ops[-2:] == ["lock", "retained"]
++
++
++@pytest.mark.asyncio
++async def test_concurrent_conflicting_first_writers_no_overwrite(storage):
++    first, second = payload(), payload(change=True)
++    outcome = await asyncio.gather(funnel.persist(first), funnel.persist(second), return_exceptions=True)
++    assert outcome[0]["status"] == "COMMITTED"
++    assert isinstance(outcome[1], RuntimeError)
++    assert str(outcome[1]) == "execution_funnel_cycle_conflict"
++    assert storage.lock_keys[0] == storage.lock_keys[1]
++    assert len(storage.docs) == len(storage.audit) == 5
++    assert storage.docs["execution_funnel_events", first["events"][0]["event_id"]]["equity_result"]["order_id"] == "order-0"
++
++
++@pytest.mark.asyncio
++async def test_old_matching_cycle_no_manifest_not_rewritten(storage):
++    p = payload()
++    for event in p["events"]:
++        storage.docs["execution_funnel_events", event["event_id"]] = deepcopy(event)
++    storage.docs["execution_funnel_cycles", p["cycle_id"]] = funnel.stamped({
++        "cycle_id": p["cycle_id"], "observed_at": p["observed_at"], "version": p["version"], "summary": p["summary"]
++    })
++    saved = deepcopy(storage.docs)
++    receipt = await funnel.persist(p)
++    assert receipt["status"] == "REPLAY_MATCHED" and receipt["basis"] == "retained_snapshot_match"
++    assert storage.docs == saved and not storage.audit
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("which", ["partial_events", "cycle_missing_events", "extra_event", "cross_cycle_id"])
++async def test_partial_legacy_or_conflicting_identity_fails_closed(storage, which):
++    p = payload()
++    event = deepcopy(p["events"][0])
++    if which == "partial_events":
++        storage.docs["execution_funnel_events", event["event_id"]] = event
++    elif which == "cycle_missing_events":
++        storage.docs["execution_funnel_cycles", p["cycle_id"]] = funnel.stamped({
++            "cycle_id": p["cycle_id"], "observed_at": p["observed_at"], "version": p["version"], "summary": p["summary"]
++        })
++    elif which == "extra_event":
++        storage.docs["execution_funnel_events", "unlisted"] = {**event, "event_id": "unlisted"}
++    else:
++        event["cycle_id"] = "another_cycle"
++        storage.docs["execution_funnel_events", event["event_id"]] = event
++    before = deepcopy(storage.docs)
++    with pytest.raises(RuntimeError, match="execution_funnel_cycle_conflict"):
++        await funnel.persist(p)
++    assert storage.docs == before and not storage.audit and storage.batch_calls == 0
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("mode", ["audit_fail", "partial_ack", "cancel"])
++async def test_later_batch_failure_or_cancellation_rolls_back_entire_cycle(storage, mode):
++    p = payload(120)
++    if mode == "audit_fail":
++        storage.fail_batch = 2
++        with pytest.raises(RuntimeError, match="synthetic audit write failure"):
++            await funnel.persist(p)
++    elif mode == "partial_ack":
++        storage.partial_ack_batch = 2
++        with pytest.raises(RuntimeError, match="execution_funnel_cycle_write_conflict"):
++            await funnel.persist(p)
++    else:
++        storage.pause_batch = 2
++        task = asyncio.create_task(funnel.persist(p))
++        await asyncio.wait_for(storage.paused.wait(), timeout=2)
++        task.cancel()
++        with pytest.raises(asyncio.CancelledError):
++            await task
++    assert not storage.docs and not storage.audit
++    assert storage.batch_calls == 2
++    assert not storage.in_transaction
++    storage.fail_batch = storage.partial_ack_batch = storage.pause_batch = None
++    receipt = await funnel.persist(p)
++    assert receipt["status"] == "COMMITTED"
++    assert len(storage.docs) == len(storage.audit) == 121
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("mutation", ["summary_count", "route_count", "duplicate_id", "wrong_cycle", "wrong_clock", "wrong_version"])
++async def test_invalid_packet_rejected_before_database_acquire(storage, mutation):
++    p = payload()
++    if mutation == "summary_count":
++        p["summary"]["pm_docket"] += 1
++    elif mutation == "route_count":
++        p["summary"]["route_submission_counts"]["EQUITY"] += 1
++    elif mutation == "duplicate_id":
++        p["events"][1]["event_id"] = p["events"][0]["event_id"]
++    elif mutation == "wrong_cycle":
++        p["events"][0]["cycle_id"] = "other"
++    elif mutation == "wrong_clock":
++        p["events"][0]["observed_at"] = "2026-12-21T15:00:01+00:00"
++    else:
++        p["events"][0]["version"] = "wrong"
++    with pytest.raises(ValueError):
++        await funnel.persist(p)
++    assert storage.acquires == 0 and not storage.docs
++
++
++@pytest.mark.asyncio
++async def test_empty_cycle_and_generated_clock_coherent(storage):
++    empty = payload(0)
++    result = await funnel.persist(empty)
++    assert result["writes"] == 1 and result["event_count"] == 0
++    assert len(storage.docs) == len(storage.audit) == 1
++    nonempty = payload(3, "auto-clock", at=None)
++    assert {event["observed_at"] for event in nonempty["events"]} == {nonempty["observed_at"]}
++    assert (await funnel.persist(nonempty))["status"] == "COMMITTED"
++
++
++@pytest.mark.asyncio
++async def test_orphan_audit_and_missing_or_duplicate_manifest_audit_conflicts(storage):
++    p = payload()
++    event = p["events"][0]
++    storage.audit.append({"collection": "execution_funnel_events", "natural_key": event["event_id"],
++                          "event_type": "upsert", "source": "case-capital", "payload": deepcopy(event)})
++    with pytest.raises(RuntimeError, match="execution_funnel_cycle_conflict"):
++        await funnel.persist(p)
++    assert not storage.docs and len(storage.audit) == 1
++    storage.audit.clear()
++    await funnel.persist(p)
++    first = deepcopy(storage.docs)
++    audit = deepcopy(storage.audit)
++    storage.audit.pop()
++    with pytest.raises(RuntimeError, match="execution_funnel_cycle_conflict"):
++        await funnel.persist(p)
++    assert storage.docs == first and len(storage.audit) == len(audit) - 1
++    storage.audit = audit + [deepcopy(audit[0])]
++    with pytest.raises(RuntimeError, match="execution_funnel_cycle_conflict"):
++        await funnel.persist(p)
++    assert storage.docs == first and len(storage.audit) == len(audit) + 1
+diff --git a/backend/tests/test_lottery_dilution_batch_j102.py b/backend/tests/test_lottery_dilution_batch_j102.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_lottery_dilution_batch_j102.py
+@@ -0,0 +1,198 @@
++"""Bounded retained SEC batch uses the real Postgres adapter and Python matcher."""
++import asyncio
++from contextlib import asynccontextmanager
++from contextvars import ContextVar
++from copy import deepcopy
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++
++from services import lottery, postgres_store as store
++
++
++NOW = datetime(2026, 12, 30, 15, 0, tzinfo=timezone.utc)
++CUTOFF = (NOW - timedelta(days=90)).isoformat()
++NEXT_CUTOFF = (NOW - timedelta(days=90) + timedelta(microseconds=1)).isoformat()
++
++
++def doc(key, ticker, stamp, form="S-3", **extra):
++    return (key, {"ticker": ticker, "created_at": stamp, "form": form,
++                  "url": f"synthetic/{key}", "title": "S-3 - synthetic", "outside_projection": key, **extra})
++
++
++def docs():
++    rows = [
++        doc("001", "AAA", CUTOFF),
++        doc("002", "AAA", CUTOFF),
++        doc("003", ["AAA", "CCC", "AAA"], NOW.isoformat(), form=["S-3"], title={"raw": "malformed"}),
++        doc("004", ["AAA", "CCC"], NOW.isoformat(), title="S-3 - tie second"),
++        doc("005", [["AAA"]], NOW.isoformat()),
++        doc("006", "AAA", "z", link=["malformed"]),
++        doc("007", "AAA", None),
++        doc("008", "AAA", 100),
++        doc("009", "BBB", NOW.isoformat(), form="8-K", title="ATM offering prospectus"),
++        doc("010", "CCC", (NOW - timedelta(days=91)).isoformat()),
++        doc("011", "BND", CUTOFF),
++        doc("012", "BND", NEXT_CUTOFF),
++    ]
++    # More than one page, repeated ties and an overfull per-symbol limit.
++    return rows + [doc(f"tick-{i:04}", "AAA", NOW.isoformat(), title=f"S-3 - retained {i}") for i in range(75)]
++
++
++class Wire:
++    """Simulated SQL prefilter/page transport; real adapter builds SQL,
++    keyset, matcher, projection and independent top-five windows.
++    """
++    def __init__(self, monkeypatch, rows, fail_call=None, cancel_call=None):
++        self.rows = sorted(deepcopy(rows))
++        self.query = ContextVar("query")
++        self.calls = 0
++        self.held = 0
++        self.fail_call = fail_call
++        self.cancel_call = cancel_call
++        self.seen_queries = []
++        self.examined = 0
++        compile_query = store._sql_filter
++
++        def compile_and_record(query, params):
++            self.query.set(query)
++            sql, exact = compile_query(query, params)
++            assert not exact, "the legacy regex/options predicate is not exact SQL"
++            self.seen_queries.append(deepcopy(query))
++            return sql, exact
++
++        monkeypatch.setattr(store, "_sql_filter", compile_and_record)
++        monkeypatch.setattr(store, "_pool", self)
++        monkeypatch.setattr(store, "init_schema", AsyncMock(return_value=True))
++
++    @asynccontextmanager
++    async def acquire(self):
++        self.held += 1
++        try:
++            yield self
++        finally:
++            self.held -= 1
++
++    async def fetch(self, sql, *params):
++        assert params[0] == "sec_filings"
++        assert sql.startswith("select doc_key, payload")
++        assert sql.endswith(f"order by doc_key limit {store.READ_BATCH_SIZE}")
++        assert "collate \"C\"" in sql and "payload @>" in sql
++        self.calls += 1
++        if self.calls == self.fail_call:
++            raise RuntimeError("synthetic retained DB failure")
++        if self.calls == self.cancel_call:
++            raise asyncio.CancelledError
++        query = self.query.get()
++        if "$and" in query:
++            scopes = query["$and"][0]["$or"]
++            assert len(scopes) <= 32
++        else:
++            scopes = [{"ticker": query["ticker"], "created_at": query["created_at"]}]
++        # SQL necessary scope, with title/form left to the real Python matcher.
++        # Add nested ticker arrays to exercise SQL-superset rejection.
++        candidates = [(key, row) for key, row in self.rows
++                      if any(store._matches(row, scope) for scope in scopes)
++                      or row.get("ticker") == [["AAA"]]]
++        last = params[-1] if "doc_key >" in sql else None
++        page = [(key, row) for key, row in candidates if last is None or key > last][:store.READ_BATCH_SIZE]
++        self.examined += len(page)
++        return [{"doc_key": key, "payload": deepcopy(row)} for key, row in page]
++
++
++def scalar_query(ticker, cutoff):
++    return {"ticker": ticker,
++            "$or": [{"form": {"$in": lottery._DILUTION_FORMS}},
++                    {"title": {"$regex": "ATM|offering|prospectus", "$options": "i"}}],
++            "created_at": {"$gte": cutoff}}
++
++
++async def scalar(collection, requests):
++    return [
++        await collection.find(scalar_query(ticker, cutoff), lottery._DILUTION_PROJECTION)
++        .sort("created_at", -1).to_list(5)
++        for ticker, cutoff in requests
++    ]
++
++
++@pytest.mark.asyncio
++async def test_real_adapter_per_ticker_top_five_cutoffs_ties_and_malformed(monkeypatch):
++    wire = Wire(monkeypatch, docs())
++    c = store.PostgresCollection("sec_filings")
++    requests = [("AAA", CUTOFF), ("BBB", CUTOFF), ("CCC", CUTOFF),
++                ("BND", CUTOFF), ("BND", NEXT_CUTOFF), ("ZZZ", CUTOFF)]
++    expected = await scalar(c, requests)
++    previous_calls = wire.calls
++    actual = await c.lottery_dilution_windows(requests, lottery._DILUTION_FORMS, lottery._DILUTION_PROJECTION)
++    assert actual == expected
++    assert len(actual[0]) == 5 and actual[0][0]["created_at"] == "z"
++    assert actual[1] == []  # Preserve deployed matcher; title-only is not inferred as a match.
++    assert len(actual[2]) == 2 and len(actual[3]) == 2 and len(actual[4]) == 1 and actual[5] == []
++    assert actual[0][1]["title"] == {"raw": "malformed"}
++    assert all("outside_projection" not in row for window in actual for row in window)
++    # Multi-ticker malformed row must not share mutable nested observation with another result.
++    actual[0][1]["title"]["raw"] = "changed"
++    assert actual[2][0]["title"]["raw"] == "malformed"
++    assert wire.calls - previous_calls < previous_calls
++    assert wire.held == 0
++    assert wire.seen_queries[-1]["$and"][0]["$or"] == [{"ticker":t,"created_at":{"$gte":cut}} for t,cut in requests]
++
++
++@pytest.mark.asyncio
++async def test_actual_enrichment_path_exact_candidate_scores_receipts_and_order(monkeypatch):
++    wire = Wire(monkeypatch, docs())
++    collection = store.PostgresCollection("sec_filings")
++    monkeypatch.setattr(lottery, "get_db", lambda: SimpleNamespace(sec_filings=collection))
++    monkeypatch.setattr(lottery, "_now", lambda:NOW)
++    rows = [{"ticker":t,"price":5.,"change_pct":32.,"relative_volume":5.,"volume":5000000,
++             "float_proxy":1e7,"sources":["FINVIZ_LOTTERY_RELVOL"],"signals":["ATTENTION"]}
++            for t in ["AAA","BBB","CCC","BND","ZZZ"]]
++    halted = lottery.HaltSnapshot({"CCC"}, NOW.isoformat())
++    originals = deepcopy(rows)
++    expected = [await lottery._enrich_candidate(row, halted) for row in rows]
++    calls = wire.calls
++    actual = await lottery._enrich_docket(rows, halted)
++    assert actual == expected
++    assert [r["ticker"] for r in actual] == [r["ticker"] for r in rows]
++    assert rows == originals
++    assert wire.calls - calls < calls
++    assert all(r["dilution"]["coverage_status"] == "UNVERIFIED_LOCAL_QUERY" for r in actual)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cancel", [False, True])
++async def test_database_failure_or_cancellation_does_not_publish_scan(monkeypatch, cancel):
++    wire = Wire(monkeypatch, docs(), cancel_call=2 if cancel else None, fail_call=None if cancel else 2)
++    collection = store.PostgresCollection("sec_filings")
++    insert = AsyncMock()
++    update = AsyncMock()
++    log = AsyncMock()
++    rows = [{"ticker": "AAA", "price": 5., "relative_volume": 5., "change_pct": 30.},
++            {"ticker": "BBB", "price": 5., "relative_volume": 6., "change_pct": 35.}]
++    monkeypatch.setattr(lottery, "get_db", lambda:SimpleNamespace(sec_filings=collection,
++                             ll_scans=SimpleNamespace(insert_one=insert,update_one=update)))
++    monkeypatch.setattr(lottery, "_now", lambda:NOW)
++    monkeypatch.setattr(lottery, "_halted_symbols", AsyncMock(return_value=set()))
++    monkeypatch.setattr(lottery, "_finviz_candidates", AsyncMock(return_value=rows))
++    for name in ("_short_interest_candidates","_attention_candidates","_pharma_catalyst_candidates"):
++        monkeypatch.setattr(lottery,name,AsyncMock(return_value=[]))
++    monkeypatch.setattr(lottery,"_attach_live_price_meta",AsyncMock(side_effect=lambda rows:rows))
++    monkeypatch.setattr(lottery,"log_activity",log)
++    from services import discovery_evidence
++    monkeypatch.setattr(discovery_evidence,"enrich",AsyncMock())
++    with pytest.raises(asyncio.CancelledError if cancel else RuntimeError):
++        await lottery.run_dedicated_lottery_scan("synthetic")
++    insert.assert_not_awaited();update.assert_not_awaited();log.assert_not_awaited()
++    assert wire.calls == 2 and wire.held == 0
++
++
++@pytest.mark.asyncio
++async def test_unsupported_collection_uses_existing_pair_worker(monkeypatch):
++    monkeypatch.setattr(lottery, "get_db", lambda:SimpleNamespace(sec_filings=object()))
++    worker = AsyncMock(side_effect=lambda row, halted:row)
++    monkeypatch.setattr(lottery,"_enrich_candidate",worker)
++    rows = [{"ticker":"AAA"},{"ticker":"BBB"},{"ticker":"CCC"}]
++    assert await lottery._enrich_docket(rows,None) == rows
++    assert worker.await_count == 3
+diff --git a/backend/tests/test_performance_audit_cash_scope.py b/backend/tests/test_performance_audit_cash_scope.py
+--- a/backend/tests/test_performance_audit_cash_scope.py
++++ b/backend/tests/test_performance_audit_cash_scope.py
+@@ -64,7 +64,9 @@
+     assert e["equity_truncated"] and e["options_truncated"]
+     assert e["equity_records_with_realized_pct"]==1 and e["options_records_with_realized_dollars"]==1
+ 
+-def test_shared_sell_receipt_can_be_legitimate_fifo_allocation():
++def test_shared_sell_without_retained_allocation_cannot_certify_fifo_split():
+     rows=[equity(i,broker_exit_transaction_ids=["shared"]) for i in range(2)]
+     result=rp.posted_trade_evidence(rows)
+-    assert result["closed_with_pct"]==2 and result["sample_net_cash_pnl"]==2
++    assert result["closed_with_pct"]==0 and result["sample_net_cash_pnl"] is None
++    assert result["shared_sell_excluded_rows"]==2
++    assert result["shared_sell_receipt_status"]=="RECEIPTS_NOT_PROVIDED"
+diff --git a/backend/tests/test_sec_qualification_cycle_snapshot.py b/backend/tests/test_sec_qualification_cycle_snapshot.py
+--- a/backend/tests/test_sec_qualification_cycle_snapshot.py
++++ b/backend/tests/test_sec_qualification_cycle_snapshot.py
+@@ -109,3 +109,52 @@
+     db=DB(scan(),fail=True);mock_qualification(monkeypatch,db)
+     r=await sc.run_all(scan=scan(),lottery_result={"candidates":[]})
+     assert r["candidates"]==[] and db.calls==[("sec_list",500)]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad_scan", [
++    {}, {"finished_at":"2026-12-29T12:00:00Z","results":[]},
++    scan([],ok=False), scan([],error="partial_core_failure"),
++])
++async def test_qualification_without_valid_core_never_substitutes_latest_j102(monkeypatch,bad_scan):
++    latest=scan([{"ticker":"TEST","signals":["UNRELATED","SECOND","THIRD"]}])
++    db=DB(latest)
++    mock_qualification(monkeypatch,db)
++    result=await sc.run_all(scan=bad_scan,lottery_result={"candidates":[]})
++    assert db.calls==[("sec_list",500)]
++    assert len(result["candidates"])==1
++    candidate=result["candidates"][0]
++    raw=candidate["raw_source"]
++    assert raw["narrative_lock_scan_basis"]=="QUALIFICATION_CORE_UNAVAILABLE"
++    assert raw["narrative_lock_scan_finished_at"] is None
++    assert raw["concurrent_signals"]==[] and raw["narrative_lock_score"]==32
++    assert candidate["read_only"] is True and candidate["pm_routable"] is False
++    rec=result["qualification_timing"]["source_health"]["sources"]["sec_filings"]
++    assert rec["narrative_core_context"]=="QUALIFICATION_CORE_UNAVAILABLE"
++    assert rec["rows"]==1
++
++
++@pytest.mark.asyncio
++async def test_qualification_invalid_core_and_sec_outage_no_fallback_j102(monkeypatch):
++    db=DB(scan(),fail=True)
++    mock_qualification(monkeypatch,db)
++    result=await sc.run_all(scan={"results":[]},lottery_result={"candidates":[]})
++    assert result["candidates"]==[] and db.calls==[("sec_list",500)]
++    assert result["qualification_timing"]["source_health"]["sources"]["sec_filings"]["status"]=="FAILED"
++
++
++@pytest.mark.asyncio
++async def test_qualification_valid_and_standalone_latest_stay_distinct_j102(monkeypatch):
++    selected=scan();latest=scan([{"ticker":"TEST","signals":["LATEST"]}])
++    db=DB(latest)
++    mock_qualification(monkeypatch,db)
++    result=await sc.run_all(scan=selected,lottery_result={"candidates":[]})
++    raw=result["candidates"][0]["raw_source"]
++    assert raw["concurrent_signals"]==["A","B"] and raw["narrative_lock_score"]==62
++    assert raw["narrative_lock_scan_basis"]=="QUALIFICATION_CORE_SNAPSHOT"
++    assert result["qualification_timing"]["source_health"]["sources"]["sec_filings"]["narrative_core_context"]=="QUALIFICATION_CORE_SNAPSHOT"
++    assert db.calls==[("sec_list",500)]
++    db.calls.clear()
++    standalone=await sec.recent_filings()
++    assert standalone[0]["concurrent_signals"]==["LATEST"]
++    assert db.calls==[("sec_list",500),("latest_scan",[("started_at",-1)])]
+diff --git a/backend/tests/test_sec_retained_scope_j89.py b/backend/tests/test_sec_retained_scope_j89.py
+--- a/backend/tests/test_sec_retained_scope_j89.py
++++ b/backend/tests/test_sec_retained_scope_j89.py
+@@ -59,7 +59,7 @@
+     assert len({r["strategy_scanner"]["native_score"] for r in candidates})==1
+     assert receipt["feed_stale_rows"]==1 and receipt["feed_unknown_rows"]==1
+     assert receipt["rows"]==130 and receipt["qualifier_limit_reached"] is True
+-    fake.assert_awaited_once_with(days=7)
++    fake.assert_awaited_once_with(days=7, scan_snapshot=None, qualification_context=True)
+ 
+ @pytest.mark.asyncio
+ async def test_malformed_mixed_rows_preserve_valid_original_window(monkeypatch):
+@@ -74,3 +74,18 @@
+     assert len(candidates)==119 and candidates[-1]["ticker"]=="T118"
+     assert receipt["malformed_rows"]==1 and receipt["rows"]==120
+     assert receipt["status"]=="PARTIAL" and receipt["returned_rows"]==121
++
++
++@pytest.mark.asyncio
++async def test_mixed_context_receipts_not_promoted_to_bound_j102(monkeypatch):
++    rows=[row(0,narrative_lock_scan_basis="QUALIFICATION_CORE_SNAPSHOT"),
++          row(1,narrative_lock_scan_basis=["malformed"])]
++    monkeypatch.setattr(sec,"recent_filings",AsyncMock(return_value=rows))
++    monkeypatch.setattr(sc,"_now",lambda:NOW)
++    @h.scoped
++    async def run():
++        candidates=await sc._sec_rows()
++        return candidates,h.snapshot([],False)["sources"]["sec_filings"]
++    candidates,receipt=await run()
++    assert len(candidates)==2 and all(r["read_only"] and not r["pm_routable"] for r in candidates)
++    assert receipt["narrative_core_context"]=="UNKNOWN_OR_EMPTY"
+diff --git a/backend/tests/test_shared_sell_performance_truth_j102.py b/backend/tests/test_shared_sell_performance_truth_j102.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_shared_sell_performance_truth_j102.py
+@@ -0,0 +1,152 @@
++"""Actual passive performance endpoints with synthetic retained FIFO receipts only."""
++from copy import deepcopy
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++import server
++from services import performance_audit as audit, pnl_tracker as tracker, retained_performance as rp, public_accounting as accounting, postgres_store as ps
++from test_performance_audit_cash_scope import equity
++from test_retained_performance import NOW
++
++ACCOUNT='fixture-account';SALE='shared-sell'
++
++class Collection:
++    def __init__(self,rows=()):self.rows=list(rows);self.calls=[];self.update_one=AsyncMock()
++    def find(self,q,p):
++        self.calls.append((q,p))
++        class Cursor:
++            def __init__(self,rows):self.rows=rows
++            def sort(self,*a):return self
++            async def to_list(self,n):return deepcopy(self.rows[:n])
++        return Cursor([ps._project(r,p) for r in self.rows if ps._matches(r,q)])
++    async def find_one(self,q,p):return next(iter(await self.find(q,p).to_list(1)),None)
++
++
++def fixture():
++    events=[{'id':'deposit','type':'MONEY_MOVEMENT','timestamp':'2026-12-01T09:00:00Z','netAmount':'40'},
++            {'id':'buy0','type':'TRADE','side':'BUY','symbol':'TEST','timestamp':'2026-12-01T10:00:00Z','quantity':'1','netAmount':'-10','principalAmount':'-10','fees':'0'},
++            {'id':'buy1','type':'TRADE','side':'BUY','symbol':'TEST','timestamp':'2026-12-01T11:00:00Z','quantity':'2','netAmount':'-20','principalAmount':'-20','fees':'0'},
++            {'id':SALE,'type':'TRADE','side':'SELL','symbol':'TEST','timestamp':'2026-12-01T12:00:00Z','quantity':'3','netAmount':'33','principalAmount':'33','fees':'0'}]
++    book=accounting.build_book(events,{'totalAccountValue':'43','positions':[]});assert book['summary']['verified']
++    lots=[accounting.plain({**lot,'account_key':ACCOUNT,'version':accounting.VERSION,'terminal_order_id':f'entry{i}'}) for i,lot in enumerate(book['lots'])]
++    trades=[equity(i,ticker='TEST',accounting_account_key=ACCOUNT,broker_exit_transaction_ids=[SALE],filled_entry_cash_cost=10*(i+1),broker_exit_proceeds=11*(i+1),realized_pnl=i+1,realized_pl_pct=10) for i in range(2)]
++    cash=[{**event,'account_key':ACCOUNT} for event in events]
++    return trades,lots,cash
++
++
++def setup(monkeypatch,trades,lots=(),cash=()):
++    db=SimpleNamespace(**{k:Collection() for k in ('signal_performance','strategy_observations','options_performance','bot_state','scan_results','options_desk_orders','options_desk_trades')},tf_trades=Collection(trades),public_accounting_lots=Collection(lots),public_accounting_transactions=Collection(cash))
++    monkeypatch.setattr(audit,'get_db',lambda:db);monkeypatch.setattr(tracker,'get_db',lambda:db);monkeypatch.setattr(tracker,'_now',lambda:NOW)
++    return db
++
++async def both():
++    a=await server.performance_audit();s=await server.performance_summary()
++    return a['realized_evidence'],s['proof']['trades']
++
++@pytest.mark.asyncio
++async def test_shared_sell_without_lot_evidence_not_counted_as_actual(monkeypatch):
++    trades,_,_=fixture();control=equity(9,ticker='OTHER',accounting_account_key=ACCOUNT)
++    db=setup(monkeypatch,trades+[control]);a,s=await both()
++    assert a['equity_records_with_realized_pct']==s['closed_with_pct']==1
++    assert a['equity_posted_cash_pnl']==s['sample_net_cash_pnl']==1
++    assert s['closed_records']==3 and s['shared_sell_excluded_rows']==2
++    assert a['equity_shared_sell_excluded_rows']==2
++    for c in vars(db).values():c.update_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_supported_fifo_split_reconciles_to_actual_saved_sale(monkeypatch):
++    trades,lots,cash=fixture();db=setup(monkeypatch,trades,lots,cash);a,s=await both()
++    assert a['equity_records_with_realized_pct']==s['closed_with_pct']==2
++    assert a['equity_posted_cash_pnl']==s['sample_net_cash_pnl']==3
++    assert s['shared_sell_verified_rows']==2 and s['shared_sell_excluded_rows']==0
++    assert len(db.public_accounting_lots.calls)==len(db.public_accounting_transactions.calls)==2 # one bounded read per endpoint
++    assert 'fixture-account' not in str(a) and SALE not in str(s)
++
++@pytest.mark.asyncio
++async def test_duplicate_full_sale_claims_cannot_inflate_realized_pnl(monkeypatch):
++    trades,lots,cash=fixture()
++    for row in trades:
++        row['broker_exit_proceeds']=33;row['realized_pnl']=33-row['filled_entry_cash_cost'];row['realized_pl_pct']=row['realized_pnl']/row['filled_entry_cash_cost']*100
++    setup(monkeypatch,trades,lots,cash);a,s=await both()
++    assert a['equity_records_with_realized_pct']==s['closed_with_pct']==0
++    assert a['equity_posted_cash_pnl'] is None and s['sample_net_cash_pnl'] is None
++
++@pytest.mark.asyncio
++async def test_synthetic_overallocated_lot_receipts_not_trusted_even_if_raw_rows_match(monkeypatch):
++    trades,lots,cash=fixture()
++    for row,lot in zip(trades,lots):
++        lot['net_proceeds']=33;lot['exit_allocations'][0]['net_proceeds']=33
++        row['broker_exit_proceeds']=33;row['realized_pnl']=33-row['filled_entry_cash_cost'];row['realized_pl_pct']=row['realized_pnl']/row['filled_entry_cash_cost']*100
++    setup(monkeypatch,trades,lots,cash);a,s=await both()
++    assert a['equity_records_with_realized_pct']==s['closed_with_pct']==0
++    assert s['sample_net_cash_pnl'] is None
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('bad',['foreign_lot','wrong_ticker','wrong_owner','missing_clock','duplicate_lot'])
++async def test_wrong_scope_or_missing_receipt_does_not_poison_independent_valid_allocation(monkeypatch,bad):
++    trades,lots,cash=fixture()
++    if bad=='foreign_lot':lots[0]['account_key']='foreign'
++    if bad=='wrong_ticker':lots[0]['ticker']='OTHER'
++    if bad=='wrong_owner':lots[0]['terminal_order_id']='other-row'
++    if bad=='missing_clock':lots[0]['exit_allocations'][0]['at']=None
++    if bad=='duplicate_lot':lots.append(deepcopy(lots[0]))
++    setup(monkeypatch,trades,lots,cash);a,s=await both()
++    assert a['equity_records_with_realized_pct']==s['closed_with_pct']==1
++    assert a['equity_posted_cash_pnl']==s['sample_net_cash_pnl']==2
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('bad',['wrong_symbol','wrong_side','foreign_sale','missing_timestamp','duplicate_sale'])
++async def test_invalid_shared_cash_posting_excludes_all_claims(monkeypatch,bad):
++    trades,lots,cash=fixture();sale=cash[-1]
++    if bad=='wrong_symbol':sale['symbol']='OTHER'
++    if bad=='wrong_side':sale['side']='BUY'
++    if bad=='foreign_sale':sale['account_key']='foreign'
++    if bad=='missing_timestamp':sale['timestamp']=None
++    if bad=='duplicate_sale':cash.append(deepcopy(sale))
++    setup(monkeypatch,trades,lots,cash);a,s=await both()
++    assert a['equity_records_with_realized_pct']==s['closed_with_pct']==0
++    assert s['sample_net_cash_pnl'] is None
++
++@pytest.mark.asyncio
++async def test_unique_existing_rows_do_not_need_new_receipt_reads(monkeypatch):
++    db=setup(monkeypatch,[equity(9,ticker='OTHER',accounting_account_key=ACCOUNT)])
++    a,s=await both()
++    assert a['equity_records_with_realized_pct']==s['closed_with_pct']==1
++    assert a['equity_posted_cash_pnl']==s['sample_net_cash_pnl']==1
++    assert db.public_accounting_lots.calls==db.public_accounting_transactions.calls==[]
++
++
++@pytest.mark.asyncio
++async def test_individually_coherent_duplicate_full_sale_quantity_rejected_in_aggregate(monkeypatch):
++    trades,lots,cash=fixture()
++    for row,lot in zip(trades,lots):
++        lot['quantity']=3;lot['net_proceeds']=33;lot['exit_allocations'][0]['quantity']=3;lot['exit_allocations'][0]['net_proceeds']=33
++        row['broker_exit_proceeds']=33;row['realized_pnl']=33-row['filled_entry_cash_cost'];row['realized_pl_pct']=row['realized_pnl']/row['filled_entry_cash_cost']*100
++    setup(monkeypatch,trades,lots,cash);a,s=await both()
++    assert a['equity_records_with_realized_pct']==s['closed_with_pct']==0
++    assert s['sample_net_cash_pnl'] is None
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('capped',[False,True])
++async def test_shared_receipt_outage_or_bounded_read_cap_keeps_unique_evidence(monkeypatch,capped):
++    trades,lots,cash=fixture();db=setup(monkeypatch,trades+[equity(9,ticker='OTHER',accounting_account_key=ACCOUNT)],lots,cash)
++    if capped:
++        db.public_accounting_lots.rows=lots*3
++    else:
++        from unittest.mock import Mock
++        db.public_accounting_lots.find=Mock(side_effect=RuntimeError('private fixture failure'))
++    a,s=await both()
++    assert a['equity_records_with_realized_pct']==s['closed_with_pct']==1
++    assert a['equity_posted_cash_pnl']==s['sample_net_cash_pnl']==1
++    assert s['shared_sell_receipt_status']=='UNAVAILABLE_OR_CAPPED'
++    assert a['equity_shared_sell_receipt_status']=='UNAVAILABLE_OR_CAPPED'
++    assert 'private fixture failure' not in str(s)
++
++@pytest.mark.asyncio
++async def test_equal_sell_id_across_different_accounts_not_same_receipt(monkeypatch):
++    trades,_,_=fixture();trades[1]['accounting_account_key']='other'
++    db=setup(monkeypatch,trades);a,s=await both()
++    assert s['shared_sell_claim_rows']==0
++    assert s['multiple_account_basis'] and s['closed_with_pct'] is None and s['sample_net_cash_pnl'] is None
++    assert a['equity_multiple_account_basis'] and a['equity_posted_cash_pnl'] is None
++    assert db.public_accounting_lots.calls==db.public_accounting_transactions.calls==[]
+diff --git a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+--- a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
++++ b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+@@ -13,7 +13,7 @@
+   Stat: ({ label, value }) => <div>{label}: {value}</div>,
+ }));
+ jest.mock("./Institutional", () => ({ DataConfidenceStrip: () => null }));
+-jest.mock("./TradingViewMiniChart", () => () => <div>CHART</div>);
++jest.mock("./TradingViewMiniChart", () => ({ticker}) => <div data-chart-ticker={ticker}>CHART</div>);
+ let container, root, visibility;
+ let serial = 0;
+ const flush = async () => { for (let i = 0; i < 100; i += 1) await Promise.resolve(); };
+@@ -491,3 +491,101 @@
+   expect(panel).not.toContain("999");
+   expect(panel).toContain("PAIRING_UNVERIFIED");
+ });
++
++test("risk lookup cannot inherit a different position's hard-stop row",async()=>{
++  const spoof={...checkRow,symbol:"__proto__",hard_stop_triggered:false,
++    [posSymbol]:{hard_stop_triggered:true}};
++  deskData({positions:posReceipt([posRow,{...posRow,symbol:"__proto__"}]),risk:riskReceipt([spoof])});
++  await mount();
++  const table=[...container.querySelectorAll("section")].find(el=>el.querySelector("h2")?.textContent==="OPEN OPTION POSITIONS");
++  const row=[...table.querySelectorAll("tbody tr")].find(el=>el.textContent.includes(posSymbol));
++  expect(row.textContent).toContain("RISK MATCH UNKNOWN");
++  expect(row.textContent).not.toContain("LAST RECORDED HARD STOP");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("malformed retained trade identity and status remain unknown without crashing Options Desk",async()=>{
++  deskData({positions:posReceipt([posRow]),risk:riskReceipt([checkRow]),"trades?sync_live=false":{
++    trades:[{symbol:{toString:null,valueOf:null},status:{}},{symbol:posSymbol,status:"OPEN",entry_premium:"1.00"}]}});
++  await mount();
++  expect(sectionText("FILL SYNC")).toContain(posSymbol);
++  expect(sectionText("FILL SYNC")).toContain("OPEN");
++  expect(sectionText("OPEN OPTION POSITIONS")).toContain(posSymbol);
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("malformed retained theta cannot crash or display NaN as evidence",async()=>{
++  deskData({positions:posReceipt([posRow]),risk:riskReceipt([{...checkRow,theta:{toString:null,valueOf:null}}])});
++  await mount();
++  expect(sectionText("OPTIONS RISK MONITOR")).toContain(posSymbol);
++  expect(sectionText("OPTIONS RISK MONITOR")).not.toContain("NaN");
++  expect(sectionText("OPTIONS RISK MONITOR")).not.toContain("RECORDED THETA WATCH");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("risk join rechecks exact freshness on unrelated position selection",async()=>{
++  const another={...posRow,symbol:"BBB261218C00100000"};
++  const positions=posReceipt([posRow,another]);
++  positions.position_fetch_receipt.observed_at="2026-10-08T14:59:30Z";
++  const checked="2026-10-08T14:58:00Z";
++  const risk=riskReceipt([{...checkRow,checked_at:checked}],{
++    checked_at:checked,position_fetch_receipt:{status:"VERIFIED",http_status:200,returned_rows:1,observed_at:checked}});
++  deskData({positions,risk});
++  await mount();
++  const table=[...container.querySelectorAll("section")].find(el=>el.querySelector("h2")?.textContent==="OPEN OPTION POSITIONS");
++  const row=()=>[...table.querySelectorAll("tbody tr")].find(el=>el.textContent.includes(posSymbol));
++  expect(row().textContent).toContain("LAST RECORDED HARD STOP");
++  axios.get.mockClear();
++  await act(async()=>{jest.advanceTimersByTime(1);[...table.querySelectorAll("tbody tr")][1].click();await flush();});
++  expect(row().textContent).toContain("RISK MATCH UNKNOWN");
++  expect(axios.get).not.toHaveBeenCalled();
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("large recorded scope binds only the matching contract and quantity",async()=>{
++  const positions=Array.from({length:84},(_,i)=>({...posRow,symbol:"ABC261218C"+String(10000000+i).padStart(8,"0")}));
++  const checks=positions.map((p,i)=>({...checkRow,symbol:p.symbol,qty:i===12?1:2,hard_stop_triggered:i%3===0}));
++  deskData({positions:posReceipt(positions),risk:riskReceipt(checks)});
++  await mount();
++  const table=[...container.querySelectorAll("section")].find(el=>el.querySelector("h2")?.textContent==="OPEN OPTION POSITIONS");
++  const rows=[...table.querySelectorAll("tbody tr")];
++  expect(rows).toHaveLength(84);
++  for(let i=0;i<rows.length;i++){
++    expect(rows[i].textContent).toContain(positions[i].symbol);
++    expect(rows[i].textContent).toContain(i===12?"RISK MATCH UNKNOWN":i%3===0?"LAST RECORDED HARD STOP":"LAST RECORDED THETA WATCH");
++  }
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test.each([["BBB","AAA"],["AAA","BBB"]])("duplicate saved trade donors %s/%s never select an arbitrary chart identity",async(first,last)=>{
++  deskData({positions:posReceipt([posRow]),risk:riskReceipt([checkRow]),"trades?sync_live=false":{
++    trades:[{symbol:posSymbol,ticker:first,status:"OPEN",entry_premium:9},{symbol:posSymbol,ticker:last,status:"OPEN",entry_premium:8}]}});
++  await mount();
++  const profile=[...container.querySelectorAll("section")].find(el=>el.querySelector("h2")?.textContent==="POSITION PROFILE");
++  expect(profile.querySelector("[data-chart-ticker]").getAttribute("data-chart-ticker")).toBe("");
++  expect(profile.textContent).toContain("multiple saved trade rows");
++  expect(profile.textContent).toContain("ENTRY$1.00");
++  expect(profile.textContent).toContain("CURRENT$1.50");
++  expect(profile.textContent).toContain("P/L50.00%");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("one exact saved donor still permits the OCC-derived underlying chart",async()=>{
++  deskData({positions:posReceipt([posRow]),risk:riskReceipt([checkRow]),"trades?sync_live=false":{
++    trades:[{symbol:posSymbol,ticker:"AAA",status:"OPEN",entry_premium:9}]}});
++  await mount();
++  const profile=[...container.querySelectorAll("section")].find(el=>el.querySelector("h2")?.textContent==="POSITION PROFILE");
++  expect(profile.querySelector("[data-chart-ticker]").getAttribute("data-chart-ticker")).toBe("AAA");
++  expect(profile.textContent).toContain("ENTRY$1.00");
++  expect(profile.textContent).toContain("CURRENT$1.50");
++});
++
++test("multiple same-contract fills with a consensus donor retain the valid underlying chart",async()=>{
++  deskData({positions:posReceipt([posRow]),risk:riskReceipt([checkRow]),"trades?sync_live=false":{
++    trades:[{symbol:posSymbol,ticker:" aaa ",status:"OPEN"},{symbol:posSymbol,ticker:"AAA",status:"OPEN"}]}});
++  await mount();
++  const profile=[...container.querySelectorAll("section")].find(el=>el.querySelector("h2")?.textContent==="POSITION PROFILE");
++  expect(profile.querySelector("[data-chart-ticker]").getAttribute("data-chart-ticker")).toBe("AAA");
++  expect(profile.textContent).not.toContain("multiple saved trade rows disagree");
++  expect(profile.textContent).toContain("ENTRY$1.00");
++});
+diff --git a/frontend/src/components/OptionsDeskPage.jsx b/frontend/src/components/OptionsDeskPage.jsx
+--- a/frontend/src/components/OptionsDeskPage.jsx
++++ b/frontend/src/components/OptionsDeskPage.jsx
+@@ -8,6 +8,7 @@
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ import TradingViewMiniChart from "./TradingViewMiniChart";
+ import { DataConfidenceStrip } from "./Institutional";
++import { finiteNumber, validObservedAt, isDeskRecord, validCount, sameRoute, riskHistory, matchRiskRows, indexRetainedTrades, AMBIGUOUS_TRADE_DONOR } from "./OptionsDeskRiskProjection";
+ 
+ const { accent, accent2, dim, muted, labelLight, hairline, cardBg } = tokens;
+ 
+@@ -92,27 +93,10 @@
+   const tailRows = savedTailRows(tail).map(row=>({...row, manual_fire_ready: tailManualConfirmed && row.saved_manual_fire_ready===true && manualTail.candidates.some(c=>c.candidate_id===row.candidate_id && c.instrument?.symbol===row.instrument?.symbol && c.manual_fire_ready===true)}));
+   const tailReady = tailRows.filter(r => r.manual_fire_ready);
+   const selectedOpenPosition = openPositions.find(row => selectedPosition && row.symbol === selectedPosition.symbol) || openPositions[0] || null;
+-  const tradeBySymbol = useMemo(() => {
+-    const map = {};
+-    deskRowsOnly(trades?.trades).forEach(t => { if (t.symbol) map[t.symbol] = t; });
+-    return map;
+-  }, [trades]);
+-  const riskBySymbol = useMemo(() => {
+-    const map = {};
+-    if (positionsView.state !== "CURRENT" || !riskView.coverage || riskRead.error || !sameRoute(risk?.position_route,positionsView.route)) return map;
+-    const parentTime=Date.parse(risk.checked_at);
+-    const observed=Date.parse(positionsView.receipt?.observed_at);
+-    for (const position of openPositions) {
+-      const matches=riskView.rows.filter(row=>row.symbol===position.symbol);
+-      if (matches.length!==1 || openPositions.filter(row=>row.symbol===position.symbol).length!==1) continue;
+-      const check=matches[0], qty=finiteNumber(position.qty), checked=Date.parse(check.checked_at);
+-      if (qty==null || qty<=0 || finiteNumber(check.qty)!==qty || !validObservedAt(check.checked_at) ||
+-          checked<Date.parse(risk.position_fetch_receipt.observed_at) || checked>parentTime ||
+-          checked>observed || Date.now()-checked>120000) continue;
+-      map[position.symbol]=check;
+-    }
+-    return map;
+-  }, [risk,riskView,openPositions,positionsView,riskRead.error]);
++  const tradeBySymbol = useMemo(() => indexRetainedTrades(deskRowsOnly(trades?.trades)), [trades]);
++  // Retained risk freshness remains evaluated on every render, not cached
++  // across an unchanged data receipt.
++  const riskBySymbol = matchRiskRows(risk,riskView,positionsView,riskRead.error);
+ 
+   useEffect(() => {
+     const controller = new AbortController();
+@@ -392,8 +376,8 @@
+             empty={Array.isArray(trades?.trades) ? "No synced option fills yet." : "Option fills unavailable."}
+             head={["SYMBOL", "STATUS", "ENTRY", "CURRENT", "P/L", "RATCHET REVIEW"]}
+             rows={deskRowsOnly(trades?.trades).slice(0, 10).map(t => [
+-              t.symbol,
+-              t.status,
++              typeof t.symbol==="string" && t.symbol.trim()?t.symbol:"UNKNOWN",
++              typeof t.status==="string" && t.status.trim()?t.status:"UNKNOWN",
+               money(t.entry_premium),
+               money(t.current_premium),
+               t.unrealized_pct != null ? `${num(t.unrealized_pct, 2)}%` : t.realized_pct != null ? `${num(t.realized_pct, 2)}%` : "-",
+@@ -416,7 +400,7 @@
+             money(c.entry_premium),
+             money(c.current_premium),
+             finiteNumber(c.pnl_pct)==null ? "-" : num(c.pnl_pct,2)+"%",
+-            c.theta == null ? "-" : Number(c.theta).toFixed(4),
++            num(c.theta,4),
+             finiteNumber(c.ratchet?.locked_floor_pct)==null ? "-" : num(c.ratchet.locked_floor_pct,1)+"%",
+             c.hard_stop_triggered === true ? "RECORDED HARD STOP" : finiteNumber(c.theta)!=null && c.theta_status === "WATCH" ? "RECORDED THETA WATCH" : "NO CURRENT CLEARANCE",
+           ])}
+@@ -901,10 +885,6 @@
+   return f.ok&&f.value!==null&&f.value>=min&&f.value<=max?f.value:null;
+ }
+ 
+-const validObservedAt = value => typeof value === "string" && /T.*(?:Z|[+-]\d{2}:\d{2})$/.test(value) &&
+-  Number.isFinite(Date.parse(value)) && Date.parse(value)<=Date.now();
+-const isDeskRecord = value => value && typeof value==="object" && !Array.isArray(value);
+-const validCount = value => Number.isInteger(value) && value>=0;
+ function brokerList(payload,kind) {
+   const rows=payload?.[kind], receipt=payload?.[kind==="positions"?"position_fetch_receipt":"order_fetch_receipt"];
+   const valid=payload?.configured===true && payload?.route?.ok===true && payload.ok!==false && !payload.error &&
+@@ -916,9 +896,6 @@
+     (kind==="positions" || receipt.status_filter==="all" && validCount(receipt.requested_limit) && receipt.requested_limit>0 && rows.length<=receipt.requested_limit);
+   return valid ? {rows,receipt,route:payload.route} : null;
+ }
+-const sameRoute=(a,b)=>a?.ok===true && b?.ok===true && typeof a.options_key_id==="string" && a.options_key_id.trim() &&
+-  typeof a.base_url==="string" && a.base_url.trim() && typeof a.paper_only==="boolean" &&
+-  ["options_key_id","equity_key_id","base_url","paper_only"].every(key=>a[key]===b[key]);
+ function useBrokerListReceipt(payload,failed,kind) {
+   const validated=useMemo(()=>brokerList(payload,kind),[payload,kind]);
+   const [lastGood,setLastGood]=useState(null);
+@@ -932,22 +909,6 @@
+     (kind==="positions"?"Position receipt unavailable.":"Order receipt unavailable.");
+   return {rows:visible?.rows||[],receipt:visible?.receipt,route:visible?.route,state,label};
+ }
+-function riskHistory(risk,failed) {
+-  const recorded=isDeskRecord(risk) && typeof risk.ok==="boolean" && !risk.error && validObservedAt(risk.checked_at) &&
+-    Array.isArray(risk.checks) && validCount(risk.positions_checked) && risk.positions_checked===risk.checks.length &&
+-    risk.checks.every(row=>isDeskRecord(row) && typeof row.symbol==="string" && row.symbol.trim());
+-  const rows=recorded?risk.checks:[];
+-  const receipt=risk?.position_fetch_receipt;
+-  const coverage=recorded&&risk.ok===true&&!failed && risk.position_coverage!=="UNVERIFIED" && receipt?.status==="VERIFIED" && receipt.http_status===200 &&
+-    validObservedAt(receipt.observed_at) && Date.parse(receipt.observed_at)<=Date.parse(risk.checked_at) &&
+-    validCount(receipt.returned_rows) && receipt.returned_rows===rows.length && Array.isArray(risk.errors) && !risk.errors.length &&
+-    new Set(rows.map(row=>row.symbol)).size===rows.length &&
+-    rows.every(row=>validObservedAt(row.checked_at) && Date.parse(row.checked_at)<=Date.parse(risk.checked_at) &&
+-      Date.parse(row.checked_at)>=Date.parse(receipt.observed_at) && finiteNumber(row.qty)>0);
+-  const label=!recorded?"Risk history unavailable.":(failed||risk.ok===false?"LAST LOADED / DEGRADED":"LAST RECORDED")+" · "+risk.checked_at+" · "+(coverage?rows.length+" recorded checks":"position coverage unknown")+" · not current protection";
+-  return {recorded,coverage,rows,label};
+-}
+-
+ function OpenPositionsTable({ positions, selected, riskBySymbol, onSelect, view }) {
+   if (!positions.length) return <div style={{ color: muted, padding: 20 }}>{view?.state==="CURRENT" ? "Verified empty position receipt." : "Position receipt unavailable."} {view?.label}</div>;
+   return (
+@@ -982,7 +943,7 @@
+   const symbol = position.symbol || trade?.symbol || "";
+   const root = parseOptionRoot(symbol);
+   const donor = typeof trade?.ticker === "string" ? trade.ticker.trim().toUpperCase() : "";
+-  const ticker = root && (!donor || donor === root) ? root : "";
++  const ticker = root && trade!==AMBIGUOUS_TRADE_DONOR && (!donor || donor === root) ? root : "";
+   const matchedRisk = positionState==="CURRENT" && risk?.symbol===position.symbol && finiteNumber(risk.qty)===finiteNumber(position.qty) &&
+     validObservedAt(risk.checked_at) ? risk : null;
+   const exit=isDeskRecord(matchedRisk?.ratchet) ? {...matchedRisk.ratchet,tiers:deskRowsOnly(matchedRisk.ratchet.tiers).filter(t=>finiteNumber(t.trigger_gain_pct)!=null&&finiteNumber(t.locked_gain_pct)!=null)} : {};
+@@ -993,6 +954,7 @@
+     <div>
+       <div style={{ marginBottom: 12 }}>
+         <TradingViewMiniChart ticker={ticker} companyName={ticker ? `$${ticker} · underlying for ${symbol}` : ""} height={260} underlying />
++        {trade===AMBIGUOUS_TRADE_DONOR && <div role="status" style={{color:muted,fontSize:11}}>Underlying chart identity unknown: multiple saved trade rows disagree.</div>}
+       </div>
+       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 12 }}>
+         <MiniStat label="CONTRACT" value={symbol} color={accent} />
+@@ -1093,12 +1055,6 @@
+ function money(v) {
+   const n = finiteNumber(v);
+   return Number.isFinite(n) ? `$${n.toFixed(2)}` : "-";
+-}
+-
+-function finiteNumber(value) {
+-  if ((typeof value !== "number" && typeof value !== "string") || String(value).trim() === "") return null;
+-  const n = Number(value);
+-  return Number.isFinite(n) ? n : null;
+ }
+ 
+ function fmtExpectancy(row) {
+diff --git a/frontend/src/components/OptionsDeskRiskProjection.js b/frontend/src/components/OptionsDeskRiskProjection.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/OptionsDeskRiskProjection.js
+@@ -0,0 +1,90 @@
++// Display-only projection of retained broker and risk receipts. Keep the
++// original route, identity, quantity and time checks; never infer protection.
++export function finiteNumber(value) {
++  if ((typeof value !== "number" && typeof value !== "string") || String(value).trim() === "") return null;
++  const n = Number(value);
++  return Number.isFinite(n) ? n : null;
++}
++
++function observedTimestamp(value) {
++  if (typeof value !== "string" || !/T.*(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
++  const at=Date.parse(value);
++  return Number.isFinite(at) && at<=Date.now()?at:null;
++}
++export const validObservedAt = value => observedTimestamp(value)!==null;
++export const isDeskRecord = value => value && typeof value==="object" && !Array.isArray(value);
++export const validCount = value => Number.isInteger(value) && value>=0;
++export const sameRoute=(a,b)=>a?.ok===true && b?.ok===true && typeof a.options_key_id==="string" && a.options_key_id.trim() &&
++  typeof a.base_url==="string" && a.base_url.trim() && typeof a.paper_only==="boolean" &&
++  ["options_key_id","equity_key_id","base_url","paper_only"].every(key=>a[key]===b[key]);
++
++export function riskHistory(risk,failed) {
++  const parentAt=observedTimestamp(risk?.checked_at);
++  const recorded=isDeskRecord(risk) && typeof risk.ok==="boolean" && !risk.error && parentAt!==null &&
++    Array.isArray(risk.checks) && validCount(risk.positions_checked) && risk.positions_checked===risk.checks.length &&
++    risk.checks.every(row=>isDeskRecord(row) && typeof row.symbol==="string" && row.symbol.trim());
++  const rows=recorded?risk.checks:[];
++  const receipt=risk?.position_fetch_receipt;
++  const receiptAt=recorded?observedTimestamp(receipt?.observed_at):null;
++  const coverage=recorded&&risk.ok===true&&!failed && risk.position_coverage!=="UNVERIFIED" && receipt?.status==="VERIFIED" && receipt.http_status===200 &&
++    receiptAt!==null && receiptAt<=parentAt &&
++    validCount(receipt.returned_rows) && receipt.returned_rows===rows.length && Array.isArray(risk.errors) && !risk.errors.length &&
++    new Set(rows.map(row=>row.symbol)).size===rows.length &&
++    rows.every(row=>{
++      const checked=observedTimestamp(row.checked_at);
++      return checked!==null && checked<=parentAt && checked>=receiptAt && finiteNumber(row.qty)>0;
++    });
++  const label=!recorded?"Risk history unavailable.":(failed||risk.ok===false?"LAST LOADED / DEGRADED":"LAST RECORDED")+" · "+risk.checked_at+" · "+(coverage?rows.length+" recorded checks":"position coverage unknown")+" · not current protection";
++  return {recorded,coverage,rows,label};
++}
++
++// Exact string keys, preserving duplicate rejection. Use Maps for the join,
++// and a null-prototype lookup so a retained symbol cannot become an inherited
++// risk row for a different position.
++function uniqueBySymbol(rows) {
++  const map=new Map();
++  for (const row of rows) map.set(row.symbol,map.has(row.symbol)?null:row);
++  return map;
++}
++
++export function matchRiskRows(risk,riskView,positionsView,failed) {
++  const map=Object.create(null);
++  if (positionsView.state !== "CURRENT" || !riskView.coverage || failed || !sameRoute(risk?.position_route,positionsView.route)) return map;
++  const parentTime=Date.parse(risk.checked_at);
++  const observed=Date.parse(positionsView.receipt?.observed_at);
++  const receiptTime=Date.parse(risk.position_fetch_receipt.observed_at);
++  const openPositions=positionsView.rows;
++  const positionsBySymbol=uniqueBySymbol(openPositions);
++  const checksBySymbol=uniqueBySymbol(riskView.rows);
++  for (const position of openPositions) {
++    const check=checksBySymbol.get(position.symbol);
++    if (!check || positionsBySymbol.get(position.symbol)!==position) continue;
++    const qty=finiteNumber(position.qty), checked=observedTimestamp(check.checked_at);
++    if (qty==null || qty<=0 || finiteNumber(check.qty)!==qty || checked===null ||
++        checked<receiptTime || checked>parentTime || checked>observed || Date.now()-checked>120000) continue;
++    map[position.symbol]=check;
++  }
++  return map;
++}
++
++export const AMBIGUOUS_TRADE_DONOR=Symbol("ambiguous saved trade donor");
++const donor=t=>typeof t?.ticker==="string"?t.ticker.trim().toUpperCase():"";
++
++export function indexRetainedTrades(rows) {
++  const map=Object.create(null);
++  for (const t of rows) {
++    if (typeof t.symbol!=="string" || !t.symbol.trim()) continue;
++    if (!Object.prototype.hasOwnProperty.call(map,t.symbol)) {
++      map[t.symbol]=t;
++      continue;
++    }
++    // This index serves only optional chart-underlying evidence, not fill
++    // identity. Same-contract fills can be multiple; keep consensus donor
++    // evidence, never choose one arbitrary row or contradictory donor.
++    const prior=map[t.symbol];
++    if (prior===AMBIGUOUS_TRADE_DONOR) continue;
++    const a=donor(prior), b=donor(t);
++    map[t.symbol]=a&&b&&a!==b?AMBIGUOUS_TRADE_DONOR:{symbol:t.symbol,ticker:a||b};
++  }
++  return map;
++}
