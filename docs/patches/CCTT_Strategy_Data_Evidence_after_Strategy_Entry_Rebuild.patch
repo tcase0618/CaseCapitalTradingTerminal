@@ -1,0 +1,2556 @@
+diff --git a/backend/services/earnings_engine.py b/backend/services/earnings_engine.py
+--- a/backend/services/earnings_engine.py
++++ b/backend/services/earnings_engine.py
+@@ -33,7 +33,7 @@
+ from . import options_engine, scrapers
+ 
+ logger = logging.getLogger(__name__)
+-EARNINGS_FEATURE_VERSION = "3.2"
++EARNINGS_FEATURE_VERSION = "3.3"
+ _BACKGROUND_REFRESH_KEYS: set[str] = set()
+ 
+ 
+@@ -126,40 +126,72 @@
+     }
+ 
+ 
++def _reaction_window(ticker: str, earnings_date: str, am_pm: str, evidence: dict[str, Any]):
++    """A scheduled calendar entry is not evidence of an actual release."""
++    from .discovery_evidence import NY, sessions_for, timestamp
++    if (evidence.get("date_status") != "confirmed" or evidence.get("time_status") != "confirmed"
++            or evidence.get("identity_conflict") or evidence.get("conflicting_dates")
++            or not evidence.get("fiscal_date_ending")):
++        return None
++    sessions = list(sessions_for(earnings_date))
++    idx = next((i for i, session in enumerate(sessions) if session["day"] == earnings_date), None)
++    if idx is None or idx < 1 or idx + 1 >= len(sessions):
++        return None
++    report = sessions[idx]
++    previous, following = sessions[idx - 1], sessions[idx + 1]
++    receipts = []
++    for receipt in evidence.get("release_evidence") or []:
++        stamp = timestamp(receipt.get("published_at"))
++        if (not stamp or stamp > _now() or stamp.astimezone(NY).date().isoformat() != earnings_date
++                or receipt.get("ticker") != ticker or receipt.get("earnings_date") != earnings_date
++                or receipt.get("fiscal_date_ending") != evidence["fiscal_date_ending"]
++                or receipt.get("authority") not in ("issuer", "SEC") or not receipt.get("url")):
++            continue
++        observed_slot = "AM" if stamp < report["open"] else "PM" if stamp >= report["close"] else None
++        if observed_slot != am_pm:
++            continue
++        receipts.append(receipt)
++    if not receipts:
++        return None
++    return (previous, report, receipts) if am_pm == "AM" else (report, following, receipts)
++
++
+ async def _primary_post_earnings_reaction(ticker: str, earnings_date: str | None,
+-                                          am_pm: str | None = None) -> dict[str, Any]:
+-    """Regular-session reaction after an earnings print.
+-
+-    AM reports compare report-day close to prior close. PM reports compare the
+-    next trading-day close to report-day close.
+-    """
++                                          am_pm: str | None = None, *, evidence=None) -> dict[str, Any]:
++    """Only exact completed exchange sessions after a reviewed actual release."""
++    unknown = {"status": "unknown", "reaction_pct": None, "reaction_label": "UNKNOWN",
++               "reason": "release_unverified_or_ambiguous"}
+     if not earnings_date or am_pm not in ("AM", "PM"):
+-        return {"status": "unknown", "reaction_pct": None, "reaction_label": "UNKNOWN"}
++        return unknown
+     try:
+-        report_date = datetime.fromisoformat(earnings_date).date()
++        window = _reaction_window(ticker, earnings_date, am_pm, evidence or {})
++        if window is None:
++            return unknown
++        base, react, receipts = window
++        binding = {"ticker": ticker, "earnings_date": earnings_date,
++                   "fiscal_date_ending": evidence["fiscal_date_ending"],
++                   "base_date": base["day"], "reaction_date": react["day"],
++                   "release_evidence": receipts}
++        if react["close"] >= _now():
++            return {**binding, "status": "pending", "reaction_pct": None, "reaction_label": "PENDING"}
++        from . import pricer
++        prices = await pricer.get_history_range(ticker, base["day"], react["day"], force=True)
++        base_close, react_close = _num(prices.get(base["day"])), _num(prices.get(react["day"]))
++        if base_close is None or react_close is None or min(base_close, react_close) <= 0:
++            return {**binding, "status": "unavailable", "reaction_pct": None,
++                    "reaction_label": "NO PRICE DATA", "reason": "exact_session_close_missing"}
++        ratio = react_close / base_close
++        if ratio < 0.25 or ratio > 4:
++            return {**binding, "status": "unavailable", "reaction_pct": None,
++                    "reaction_label": "PRICE BASIS UNKNOWN", "reason": "price_basis_requires_review"}
++        reaction = round((ratio - 1) * 100, 2)
++        label = "BULLISH REACTION" if reaction >= 3 else "BEARISH REACTION" if reaction <= -3 else "POSITIVE DRIFT" if reaction > 0 else "NEGATIVE DRIFT" if reaction < 0 else "FLAT"
++        return {**binding, "status": "complete", "reaction_pct": reaction, "reaction_label": label,
++                "base_close": base_close, "reaction_close": react_close,
++                "session_binding": "verified_release_exact_completed_sessions",
++                "source": "primary_daily_closes"}
+     except Exception:
+-        return {"status": "unknown", "reaction_pct": None, "reaction_label": "UNKNOWN"}
+-    if report_date >= _now().date():
+-        return {"status": "pending", "reaction_pct": None, "reaction_label": "PENDING"}
+-
+-    try:
+-        from . import pricer
+-        prices = await pricer.get_history_range(ticker, (report_date - timedelta(days=7)).isoformat(), (report_date + timedelta(days=10)).isoformat(), force=True)
+-        dates = sorted(day for day in prices if day >= report_date.isoformat())
+-        if not dates:
+-            return {"status": "unavailable", "reaction_pct": None, "reaction_label": "NO PRICE DATA"}
+-        report_idx = dates.index(dates[0])
+-        all_dates = sorted(prices)
+-        current_idx = all_dates.index(dates[0])
+-        base_idx, react_idx = (current_idx, current_idx + 1) if (am_pm or "").upper() == "PM" else (current_idx - 1, current_idx)
+-        if base_idx < 0 or react_idx >= len(all_dates):
+-            return {"status": "pending", "reaction_pct": None, "reaction_label": "PENDING"}
+-        base_close, react_close = float(prices[all_dates[base_idx]]), float(prices[all_dates[react_idx]])
+-        reaction = round((react_close - base_close) / base_close * 100, 2) if base_close else None
+-        label = "BULLISH REACTION" if reaction is not None and reaction >= 3 else "BEARISH REACTION" if reaction is not None and reaction <= -3 else "POSITIVE DRIFT" if reaction and reaction > 0 else "NEGATIVE DRIFT" if reaction and reaction < 0 else "FLAT"
+-        return {"status": "complete", "reaction_pct": reaction, "reaction_label": label, "base_close": round(base_close, 2), "reaction_close": round(react_close, 2), "reaction_date": all_dates[react_idx], "source": "primary_daily_closes"}
+-    except Exception:
+-        return {"status": "unavailable", "reaction_pct": None, "reaction_label": "NO PRICE DATA"}
++        return {**unknown, "status": "unavailable", "reason": "release_or_price_data_unavailable"}
+ 
+ 
+ # ─────────────────────────── Beat Probability ───────────────────────────
+@@ -169,16 +201,16 @@
+     comp = {}
+ 
+     # 1) EPS surprise streak
+-    hist = ticker_data.get("eps_history") or []
++    hist = [h for h in (ticker_data.get("eps_history") or []) if _num(h.get("surprise_pct")) is not None]
+     if hist:
+-        beats = sum(1 for h in hist if h["surprise_pct"] > 0)
++        beats = sum(1 for h in hist if _num(h["surprise_pct"]) > 0)
+         streak_pct = beats / len(hist)
+         delta = (streak_pct - 0.5) * 30  # ±15
+         score += delta
+         comp["eps_streak"] = {"value": f"{beats}/{len(hist)}", "delta": round(delta, 1)}
+ 
+     # 2) Momentum 20D
+-    mom = ticker_data.get("momentum_20d_pct")
++    mom = _num(ticker_data.get("momentum_20d_pct"))
+     if mom is not None:
+         if mom > 5:
+             delta = 8
+@@ -192,7 +224,7 @@
+         comp["momentum_20d"] = {"value": f"{mom:+.1f}%", "delta": delta}
+ 
+     # 3) Revenue acceleration
+-    rev = ticker_data.get("revenue_accel")
++    rev = _num(ticker_data.get("revenue_accel"))
+     if rev is not None:
+         if rev > 5:
+             delta = 7
+@@ -206,7 +238,7 @@
+         comp["revenue_accel"] = {"value": f"{rev:+.1f}%", "delta": delta}
+ 
+     # 4) Short interest (low = institutions not betting on miss)
+-    short_pct = ticker_data.get("short_pct")
++    short_pct = _num(ticker_data.get("short_pct"))
+     if short_pct is not None:
+         sp = float(short_pct) * 100  # yf returns 0.0-1.0
+         if sp > 20:
+@@ -221,8 +253,8 @@
+         comp["short_pct"] = {"value": f"{sp:.1f}%", "delta": delta}
+ 
+     # 5) Options flow direction (caller passes flow_score in [-1, 1])
+-    flow_score = ticker_data.get("flow_score")
+-    if flow_score is not None:
++    flow_score = _num(ticker_data.get("flow_score"))
++    if flow_score is not None and -1 <= flow_score <= 1:
+         flow_pct = 50 + flow_score * 50  # → 0-100 scale
+         score = score * 0.6 + flow_pct * 0.4
+         comp["flow_blend"] = {"value": f"{flow_score:+.2f}", "delta": "60/40 blend"}
+@@ -231,9 +263,11 @@
+     score = max(5.0, min(95.0, score))
+ 
+     # Strategy
+-    iv_rank = ticker_data.get("iv_rank")
+-    iv_cheap = iv_rank is None or iv_rank < 35
+-    if score >= 70 and iv_cheap:
++    iv_rank = _num(ticker_data.get("iv_rank"))
++    iv_cheap = iv_rank < 35 if iv_rank is not None and 0 <= iv_rank <= 100 else None
++    if not comp or iv_cheap is None:
++        strat = "RESEARCH ONLY"
++    elif score >= 70 and iv_cheap:
+         strat = "LONG CALL"
+     elif score >= 70:
+         strat = "CALL SPREAD (sell rich IV)"
+@@ -242,7 +276,9 @@
+     else:
+         strat = "BEAR PUT SPREAD"
+     return {
+-        "prob_pct": round(score, 1),
++        "prob_pct": round(score, 1) if comp else None,
++        "model_status": "uncalibrated_current_heuristic" if comp else "unknown",
++        "feature_count": len(comp),
+         "components": comp,
+         "strategy": strat,
+         "iv_cheap": iv_cheap,
+@@ -251,9 +287,10 @@
+ 
+ def _num(v: Any) -> float | None:
+     try:
+-        if v is None:
++        if v is None or isinstance(v, bool):
+             return None
+-        return float(v)
++        value = float(v)
++        return value if math.isfinite(value) else None
+     except Exception:
+         return None
+ 
+@@ -270,9 +307,9 @@
+     return value
+ 
+ 
+-def _score_component(value: float | None, good: float, bad: float, *, reverse: bool = False) -> int:
++def _score_component(value: float | None, good: float, bad: float, *, reverse: bool = False) -> int | None:
+     if value is None:
+-        return 50
++        return None
+     if reverse:
+         if value <= good:
+             return 85
+@@ -291,6 +328,8 @@
+     mom = _num(row.get("momentum_20d_pct"))
+     rev = _num(row.get("revenue_accel"))
+     iv_rank = _num(options.get("iv_rank"))
++    if iv_rank is not None and not 0 <= iv_rank <= 100:
++        iv_rank = None
+     implied = _num(options.get("implied_move_pct"))
+     hist_move = _num(moves.get("avg_abs_move_pct"))
+     short_pct = _num(row.get("short_pct"))
+@@ -301,7 +340,7 @@
+         "options_pricing": _score_component(iv_rank, 35, 75, reverse=True),
+         "momentum_into_print": _score_component(mom, 4, -5),
+         "revenue_acceleration": _score_component(rev, 5, -5),
+-        "historical_move_gap": 50,
++        "historical_move_gap": None,
+         "short_interest": _score_component(short_display, 5, 20, reverse=True),
+         "liquidity": _score_component(_num(row.get("average_volume")), 1_000_000, 150_000),
+     }
+@@ -313,8 +352,13 @@
+             components["historical_move_gap"] = 25
+         else:
+             components["historical_move_gap"] = 55
+-    score = round(sum(components.values()) / len(components), 1)
+-    if score >= 70:
++    observed = [value for value in components.values() if value is not None]
++    score = round(sum(value if value is not None else 50 for value in components.values()) / len(components), 1) if observed else None
++    if not observed:
++        rating = "UNKNOWN"
++    elif len(observed) < len(components):
++        rating = "RESEARCH ONLY"
++    elif score >= 70:
+         rating = "TRADEABLE"
+     elif score >= 55:
+         rating = "WATCH"
+@@ -340,11 +384,14 @@
+     if short_display is not None and short_display > 20:
+         avoid_flags.append("High short interest into binary event")
+     if beat is not None and beat < 45:
+-        avoid_flags.append("Beat probability below trade threshold")
++        avoid_flags.append("Current beat heuristic below trade threshold")
+ 
+     return {
+         "score": score,
+         "rating": rating,
++        "observed_component_count": len(observed),
++        "total_component_count": len(components),
++        "score_method": "legacy_neutral_prior_heuristic" if observed else "unknown",
+         "components": components,
+         "pricing_signal": pricing_signal,
+         "avoid_flags": avoid_flags,
+@@ -352,21 +399,18 @@
+ 
+ 
+ def _beat_miss_stats(hist: list[dict[str, Any]], moves: dict[str, Any]) -> dict[str, Any]:
+-    if not hist:
+-        return {
+-            "eps_beats": 0,
+-            "eps_misses": 0,
+-            "beat_streak": 0,
+-            "miss_streak": 0,
+-            "avg_move_after_beat_pct": None,
+-            "avg_move_after_miss_pct": None,
+-        }
+-    beats = [h for h in hist if _num(h.get("surprise_pct")) is not None and h["surprise_pct"] > 0]
+-    misses = [h for h in hist if _num(h.get("surprise_pct")) is not None and h["surprise_pct"] <= 0]
+-    streak_type = None
+-    streak = 0
+-    for h in reversed(hist):
+-        typ = "beat" if _num(h.get("surprise_pct")) and h["surprise_pct"] > 0 else "miss"
++    observed = [(h, _num(h.get("surprise_pct"))) for h in hist]
++    valid = [(h, surprise) for h, surprise in observed if surprise is not None]
++    beats = sum(surprise > 0 for _, surprise in valid)
++    misses = sum(surprise < 0 for _, surprise in valid)
++    meets = sum(surprise == 0 for _, surprise in valid)
++    streak_type, streak = None, 0
++    # Provider history is newest first; use explicit dates rather than list order.
++    dated = sorted(observed, key=lambda entry: str(entry[0].get("quarter") or ""), reverse=True)
++    for h, surprise in dated:
++        if surprise is None or surprise == 0 or not h.get("quarter"):
++            break
++        typ = "beat" if surprise > 0 else "miss"
+         if streak_type is None:
+             streak_type = typ
+         if typ != streak_type:
+@@ -374,19 +418,20 @@
+         streak += 1
+     move_by_date = {m.get("date"): m for m in (moves.get("moves") or [])}
+     beat_moves, miss_moves = [], []
+-    for h in hist:
+-        m = move_by_date.get(str(h.get("quarter")))
+-        if not m:
++    for h, surprise in valid:
++        m = move_by_date.get(str(h.get("quarter"))) or {}
++        move = _num(m.get("move_pct"))
++        if move is None or surprise == 0:
+             continue
+-        if _num(h.get("surprise_pct")) and h["surprise_pct"] > 0:
+-            beat_moves.append(m["move_pct"])
+-        else:
+-            miss_moves.append(m["move_pct"])
++        (beat_moves if surprise > 0 else miss_moves).append(move)
+     return {
+-        "eps_beats": len(beats),
+-        "eps_misses": len(misses),
+-        "beat_streak": streak if streak_type == "beat" else 0,
+-        "miss_streak": streak if streak_type == "miss" else 0,
++        "status": "observed" if valid else "unknown",
++        "eps_beats": beats if valid else None,
++        "eps_misses": misses if valid else None,
++        "eps_meets": meets if valid else None,
++        "unknown_count": len(hist) - len(valid),
++        "beat_streak": streak if streak_type == "beat" else 0 if valid else None,
++        "miss_streak": streak if streak_type == "miss" else 0 if valid else None,
+         "avg_move_after_beat_pct": round(sum(beat_moves) / len(beat_moves), 2) if beat_moves else None,
+         "avg_move_after_miss_pct": round(sum(miss_moves) / len(miss_moves), 2) if miss_moves else None,
+     }
+@@ -395,7 +440,9 @@
+ def _option_strategy(setup: dict[str, Any], beat: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
+     iv_rank = _num(options.get("iv_rank"))
+     rating = setup.get("rating")
+-    prob = _num(beat.get("prob_pct")) or 50
++    prob = _num(beat.get("prob_pct"))
++    if prob is None or iv_rank is None or not 0 <= iv_rank <= 100 or rating in ("UNKNOWN", "RESEARCH ONLY", "PENDING"):
++        return {"name": "WATCHLIST ONLY", "reason": "Required earnings setup, beat heuristic or IV evidence is unavailable."}
+     if rating == "AVOID":
+         return {"name": "NO TRADE", "reason": "Setup score or avoid flags fail the earnings gate."}
+     if iv_rank is not None and iv_rank >= 70:
+@@ -412,174 +459,36 @@
+ 
+ 
+ def _earnings_call_tone(row: dict[str, Any], synopsis: dict[str, Any]) -> dict[str, Any]:
+-    text = " ".join([
+-        str((synopsis or {}).get("text") or ""),
+-        " ".join(str(h.get("title") or "") for h in ((synopsis or {}).get("headlines") or []) if isinstance(h, dict)),
+-    ]).lower()
+-    bullish_words = [
+-        "beat", "beats", "raise", "raises", "raised", "strong", "growth", "record",
+-        "upbeat", "profit", "tops", "surge", "accelerat", "better-than-expected",
+-    ]
+-    bearish_words = [
+-        "miss", "misses", "lower", "lowers", "cut", "cuts", "weak", "decline",
+-        "warn", "pressure", "slump", "loss", "disappoint", "below", "downgrade",
+-    ]
+-    bull = sum(1 for word in bullish_words if word in text)
+-    bear = sum(1 for word in bearish_words if word in text)
+-    if _num(row.get("revenue_growth")) is not None:
+-        bull += 1 if row["revenue_growth"] > 0.08 else 0
+-        bear += 1 if row["revenue_growth"] < 0 else 0
+-    if _num(row.get("earnings_growth")) is not None:
+-        bull += 1 if row["earnings_growth"] > 0.08 else 0
+-        bear += 1 if row["earnings_growth"] < 0 else 0
+-    if _num(row.get("beat_probability_pct")) is not None:
+-        bull += 1 if row["beat_probability_pct"] >= 65 else 0
+-        bear += 1 if row["beat_probability_pct"] < 45 else 0
+-
+-    if bull >= bear + 2:
+-        tone = "BULLISH"
+-    elif bear >= bull + 2:
+-        tone = "BEARISH"
+-    else:
+-        tone = "MIXED"
+-    return {
+-        "tone": tone,
+-        "bullish_score": bull,
+-        "bearish_score": bear,
+-        "source": (synopsis or {}).get("source") or "free-data inference",
+-        "note": "Tone inferred from free news/headline context and available growth fields; transcript provider not yet connected.",
+-    }
++    # None of the configured sources provides the actual verified call transcript.
++    # Headline tone and current growth/model scores cannot stand in for that call.
++    return {"tone": "UNKNOWN", "bullish_score": None, "bearish_score": None,
++            "source": (synopsis or {}).get("source") or "unavailable",
++            "note": "Verified earnings-call transcript unavailable."}
+ 
+ 
+ def _earnings_divergence(row: dict[str, Any]) -> dict[str, Any]:
+     tone = ((row.get("earnings_call_tone") or {}).get("tone") or "UNKNOWN").upper()
+     reaction = _num((row.get("post_earnings_reaction") or {}).get("reaction_pct"))
+     reaction_status = (row.get("post_earnings_reaction") or {}).get("status")
+-    beat = _num(row.get("beat_probability_pct"))
+-    if reaction_status != "complete" or reaction is None:
+-        return {"active": False, "type": "PENDING", "label": "Pending post-print reaction", "severity": "LOW"}
+-
+-    signals: list[dict[str, Any]] = []
+-    if tone == "BULLISH" and reaction <= -2:
+-        signals.append({
+-            "type": "BULLISH_CALL_SELLOFF",
+-            "label": "Bullish call, bearish stock reaction",
+-            "read": "Possible overreaction dip, guide skepticism, or institutional selling despite positive tone.",
+-            "action": "Watch for reclaim of post-print high before chasing.",
+-            "severity": "HIGH" if reaction <= -5 else "MEDIUM",
+-        })
+-    if tone == "BEARISH" and reaction >= 2:
+-        signals.append({
+-            "type": "BEARISH_CALL_RIP",
+-            "label": "Bearish call, bullish stock reaction",
+-            "read": "Possible short squeeze or bad news already priced in.",
+-            "action": "Do not fade until price loses the reaction-day low.",
+-            "severity": "HIGH" if reaction >= 5 else "MEDIUM",
+-        })
+-    if beat is not None and beat >= 65 and reaction <= -2:
+-        signals.append({
+-            "type": "STRONG_SETUP_WEAK_REACTION",
+-            "label": "Strong setup, weak reaction",
+-            "read": "Distribution warning: the bar may have been too high.",
+-            "action": "Require confirmation before PM approves a long.",
+-            "severity": "HIGH" if reaction <= -4 else "MEDIUM",
+-        })
+-    if beat is not None and beat < 45 and reaction >= 2:
+-        signals.append({
+-            "type": "WEAK_SETUP_GREEN_REACTION",
+-            "label": "Weak setup, green reaction",
+-            "read": "Market may have already priced in the miss risk.",
+-            "action": "Squeeze watch; avoid shorting strength without breakdown.",
+-            "severity": "MEDIUM",
+-        })
+-    if tone == "MIXED" and abs(reaction) >= 5:
+-        signals.append({
+-            "type": "PRICE_ACTION_LEADS",
+-            "label": "Mixed call, violent price reaction",
+-            "read": "Price action is carrying the information edge more than the call-tone model.",
+-            "action": "Let the reaction high/low define the next setup.",
+-            "severity": "MEDIUM",
+-        })
+-
+-    if not signals:
+-        label = "Aligned bullish reaction" if reaction > 0 else "Aligned bearish reaction" if reaction < 0 else "Flat reaction"
+-        return {
+-            "active": False,
+-            "type": "ALIGNED",
+-            "label": label,
+-            "severity": "LOW",
+-            "read": "Call tone and price action do not show a material divergence.",
+-            "action": "Monitor normally.",
+-        }
+-
+-    primary = sorted(signals, key=lambda s: 0 if s["severity"] == "HIGH" else 1)[0]
+-    return {
+-        "active": True,
+-        "type": primary["type"],
+-        "label": primary["label"],
+-        "severity": primary["severity"],
+-        "read": primary["read"],
+-        "action": primary["action"],
+-        "signals": signals,
+-    }
++    if reaction_status != "complete" or reaction is None or (row.get("post_earnings_reaction") or {}).get("session_binding") != "verified_release_exact_completed_sessions":
++        return {"active": False, "type": "PENDING", "label": "Unverified or pending post-print reaction", "severity": "LOW"}
++    # Current configured sources cannot substantiate a call/price divergence.
++    return {"active": False, "type": "UNKNOWN", "label": "Call evidence unavailable", "severity": "LOW"}
+ 
+ 
+ def pead_signal(row: dict[str, Any]) -> dict[str, Any]:
+-    """Post-earnings announcement drift signal.
+-
+-    This deliberately ignores pre-print beat predictions. It only activates
+-    after a completed post-print reaction confirms direction. Guidance is
+-    proxied by free headline/call-tone and growth fields until a transcript
+-    source is connected.
+-    """
++    """Preserve price-reaction discovery; no PEAD confirmation from post-print forecasts."""
+     reaction = row.get("post_earnings_reaction") or {}
+     reaction_pct = _num(reaction.get("reaction_pct"))
+-    if reaction.get("status") != "complete" or reaction_pct is None:
+-        return {
+-            "active": False,
+-            "direction": "NONE",
+-            "reason": "post_print_reaction_not_complete",
+-            "source": "earnings_engine",
+-        }
+-    tone = ((row.get("earnings_call_tone") or {}).get("tone") or "UNKNOWN").upper()
+-    beat = _num(row.get("beat_probability_pct"))
+-    setup_score = _num(row.get("earnings_setup_score"))
+-    setup_rating = row.get("earnings_setup_rating")
+-    bullish_context = tone == "BULLISH" or (beat is not None and beat >= 58) or (setup_score is not None and setup_score >= 62)
+-    bearish_context = tone == "BEARISH" or (beat is not None and beat <= 42) or setup_rating == "AVOID"
+-
+-    if reaction_pct >= 2.0 and bullish_context:
+-        strength = "HIGH" if reaction_pct >= 5.0 and tone == "BULLISH" else "MEDIUM"
+-        return {
+-            "active": True,
+-            "direction": "BULLISH",
+-            "signal": "PEAD_BULLISH_CONFIRMED",
+-            "strength": strength,
+-            "reaction_pct": reaction_pct,
+-            "tone": tone,
+-            "reason": "post-print reaction confirmed bullish earnings drift",
+-            "source": "earnings_engine",
+-        }
+-    if reaction_pct <= -2.0 and bearish_context:
+-        strength = "HIGH" if reaction_pct <= -5.0 and tone == "BEARISH" else "MEDIUM"
+-        return {
+-            "active": True,
+-            "direction": "BEARISH",
+-            "signal": "PEAD_BEARISH_CONFIRMED",
+-            "strength": strength,
+-            "reaction_pct": reaction_pct,
+-            "tone": tone,
+-            "reason": "post-print reaction confirmed bearish earnings drift",
+-            "source": "earnings_engine",
+-        }
+-    return {
+-        "active": False,
+-        "direction": "NONE",
+-        "reaction_pct": reaction_pct,
+-        "tone": tone,
+-        "reason": "post-print reaction did not confirm a clean PEAD setup",
+-        "source": "earnings_engine",
+-    }
++    bound = (reaction.get("session_binding") == "verified_release_exact_completed_sessions"
++             and reaction.get("ticker") == row.get("ticker")
++             and reaction.get("earnings_date") == row.get("earnings_date")
++             and reaction.get("fiscal_date_ending") == row.get("fiscal_date_ending"))
++    complete = bound and reaction.get("status") == "complete" and reaction_pct is not None
++    return {"active": False, "direction": "NONE", "source": "earnings_engine",
++            "reaction_pct": reaction_pct if complete else None,
++            "watch_direction": ("BULLISH" if reaction_pct >= 2 else "BEARISH" if reaction_pct <= -2 else "NONE") if complete else "NONE",
++            "reason": "actual_surprise_or_verified_call_not_available" if complete else "post_print_reaction_not_verified"}
+ 
+ 
+ def _battle_card(row: dict[str, Any], hist: list[dict[str, Any]], moves: dict[str, Any],
+@@ -589,22 +498,22 @@
+     bull = []
+     bear = []
+     if row.get("momentum_20d_pct") is not None and row["momentum_20d_pct"] > 0:
+-        bull.append(f"Positive 20D drift of {row['momentum_20d_pct']}% into print.")
++        bull.append(f"Positive 20D drift of {row['momentum_20d_pct']}% (current observation; not a historical pre-print forecast).")
+     if row.get("revenue_accel") is not None and row["revenue_accel"] > 0:
+         bull.append(f"Revenue acceleration improved by {row['revenue_accel']} pts.")
+     if latest_surprise is not None and latest_surprise > 0:
+         bull.append(f"Last EPS print beat by {latest_surprise:.1f}%.")
+     if row.get("momentum_20d_pct") is not None and row["momentum_20d_pct"] < 0:
+-        bear.append(f"Negative 20D drift of {row['momentum_20d_pct']}% into print.")
++        bear.append(f"Negative 20D drift of {row['momentum_20d_pct']}% (current observation; not a historical pre-print forecast).")
+     if row.get("revenue_accel") is not None and row["revenue_accel"] < 0:
+         bear.append(f"Revenue acceleration weakened by {abs(row['revenue_accel'])} pts.")
+     if setup.get("avoid_flags"):
+         bear.extend(setup["avoid_flags"][:2])
+     return {
+         "bull_case": bull[:3] or ["No clear bullish edge from current free-data inputs."],
+-        "bear_case": bear[:3] or ["No major bearish red flag detected in the current setup model."],
++        "bear_case": bear[:3] or ["No measured bearish signal from available inputs; missing evidence is not clearance."],
+         "key_number_to_watch": "Guidance and revenue growth versus expectations.",
+-        "guidance_risk": "HIGH" if setup.get("score", 0) < 55 else "MEDIUM" if setup.get("score", 0) < 70 else "LOW",
++        "guidance_risk": "UNKNOWN" if setup.get("rating") in ("UNKNOWN", "RESEARCH ONLY") or setup.get("score") is None else "HIGH" if setup["score"] < 55 else "MEDIUM" if setup["score"] < 70 else "LOW",
+         "expected_move": options.get("implied_move_pct"),
+         "historical_move": moves.get("avg_abs_move_pct"),
+         "best_structure": _option_strategy(setup, {"prob_pct": row.get("beat_probability_pct")}, options),
+@@ -834,14 +743,20 @@
+                             if str(r["ticker"]).strip().upper() == ticker and r["earnings_date"] != day
+                             and ((period and r.get("fiscal_date_ending") == period)
+                                  or (row.get("fiscal_period") and r.get("fiscal_period") == row["fiscal_period"]))})
+-        row.update(conflicting_dates=conflicts, identity_conflict=ambiguous,
++        matching_receipts = [
++            {k: a.get(k) for k in ("ticker", "earnings_date", "fiscal_date_ending",
++                                    "authority", "published_at", "url", "report_time")}
++            for a in proof if a.get("ticker") == ticker and a.get("earnings_date") == day
++            and period and a.get("fiscal_date_ending") == period
++        ] if not ambiguous else []
++        row.update(release_evidence=matching_receipts, conflicting_dates=conflicts, identity_conflict=ambiguous,
+                    corroborated=not ambiguous and len(row["sources"]) > 1)
+         out.append(row)
+     return out
+ 
+ 
+ def _provenance(item):
+-    return {k: item.get(k) for k in ("date_status", "time_status", "calendar_evidence", "confirmation_urls", "corroborated", "conflicting_dates", "identity_conflict",
++    return {k: item.get(k) for k in ("date_status", "time_status", "calendar_evidence", "confirmation_urls", "release_evidence", "corroborated", "conflicting_dates", "identity_conflict",
+                                      "fiscal_date_ending", "fiscal_period", "source_timestamp")}
+ 
+ 
+@@ -863,7 +778,7 @@
+         "beat_probability_pct": None,
+         "beat_components": {},
+         "strategy": "CALENDAR ONLY",
+-        "iv_cheap": False,
++        "iv_cheap": None,
+         "axiom_match": ticker in (scan_tickers or set()),
+         "options": {},
+         "historical_moves": {},
+@@ -872,8 +787,8 @@
+         "post_earnings_reaction": {"status": "pending_enrichment"},
+         "earnings_call_tone": {"tone": "PENDING", "bull": 0, "bear": 0, "source": "calendar_only"},
+         "earnings_divergence": {"active": False, "label": "Pending enrichment", "severity": "LOW"},
+-        "setup": {"score": 0, "rating": "PENDING", "pricing_signal": "PENDING", "avoid_flags": []},
+-        "earnings_setup_score": 0,
++        "setup": {"score": None, "rating": "PENDING", "pricing_signal": "PENDING", "avoid_flags": []},
++        "earnings_setup_score": None,
+         "earnings_setup_rating": "PENDING",
+         "options_pricing_signal": "PENDING",
+         "avoid_flags": [],
+@@ -884,7 +799,7 @@
+             "bear_case": [],
+             "earnings_call_synopsis": {
+                 "source": "calendar_only",
+-                "text": "Earnings date is confirmed from the calendar feed. Full battle card enrichment is still refreshing.",
++                "text": "Scheduled date may be estimated; check issuer evidence. Full battle card enrichment is still refreshing.",
+             },
+         },
+         "data_quality": "calendar_only",
+@@ -1000,12 +915,12 @@
+             )
+             data = {**fund, "eps_history": hist,
+                      "flow_score": (flow_scores or {}).get(t)}
+-            beat = _compute_beat_probability(data)
+             moves, option_snap, synopsis = await asyncio.gather(
+                 _primary_earnings_moves(t, hist),
+                 _options_snapshot(t, item.get("earnings_date")),
+                 _primary_news_synopsis(t),
+             )
++            beat = _compute_beat_probability({**data, "iv_rank": option_snap.get("iv_rank")})
+             # AM/PM flag
+             am_pm = item.get("am_pm")
+             row = {
+@@ -1030,12 +945,15 @@
+                 "forward_pe": fund.get("forward_pe"),
+                 "profit_margin": fund.get("profit_margin"),
+                 "revenue_growth": fund.get("revenue_growth"),
++                "revenue_accel": fund.get("revenue_accel"),
+                 "earnings_growth": fund.get("earnings_growth"),
+                 "target_mean_price": fund.get("target_mean_price"),
+                 "momentum_20d_pct": fund.get("momentum_20d_pct"),
+                 "short_pct": fund.get("short_pct"),
+                 "beat_probability_pct": beat["prob_pct"],
+                 "beat_components": beat["components"],
++                "beat_model_status": beat["model_status"],
++                "beat_feature_count": beat["feature_count"],
+                 "strategy": beat["strategy"],
+                 "iv_cheap": beat["iv_cheap"],
+                 "axiom_match": (t in (scan_tickers or set())),
+@@ -1044,7 +962,7 @@
+                 "beat_miss_history": _beat_miss_stats(hist, moves),
+                 "eps_history": hist,
+             }
+-            reaction = await _primary_post_earnings_reaction(t, item.get("earnings_date"), am_pm)
++            reaction = await _primary_post_earnings_reaction(t, item.get("earnings_date"), am_pm, evidence=item)
+             row["post_earnings_reaction"] = reaction
+             row["earnings_call_tone"] = _earnings_call_tone(row, synopsis)
+             row["earnings_divergence"] = _earnings_divergence(row)
+@@ -1070,7 +988,7 @@
+         day_name = d.strftime("%A").upper()
+         by_day.setdefault(day_name, []).append(r)
+     for day in by_day.values():
+-        day.sort(key=lambda x: (x.get("am_pm") or "ZZ", -x["beat_probability_pct"]))
++        day.sort(key=lambda x: (x.get("am_pm") or "ZZ", -(_num(x.get("beat_probability_pct")) or 0)))
+     divergences = sorted(
+         [r for r in rows if (r.get("earnings_divergence") or {}).get("active")],
+         key=lambda x: (
+@@ -1136,6 +1054,23 @@
+             {"_id": 0},
+             sort=[("created_at", -1)],
+         )
++        if latest and latest.get("feature_version") != EARNINGS_FEATURE_VERSION:
++            # Prior schema can contain artificial beat, PEAD and reaction receipts.
++            # Preserve calendar discovery while refreshing through the normal path.
++            rows = {}
++            for day, items in (latest.get("by_day") or {}).items():
++                rows[day] = [_calendar_only_row({**row, "source": row.get("calendar_source"),
++                    "sources": row.get("calendar_sources"), "date_status": "legacy_unverified",
++                    "time_status": "unknown", "release_evidence": [], "confirmation_urls": [],
++                    "am_pm": None}, scan_tickers) for row in items if isinstance(row, dict)]
++            latest = {**latest, "by_day": rows, "rows": [],
++                      "earnings_divergences": [], "earnings_divergence_count": 0,
++                      "enriched_total": 0, "cache_status": "LEGACY_CALENDAR_ONLY_REFRESHING"}
++            refresh_key = f"{target_week}:{int(week_offset or 0)}"
++            if refresh_key not in _BACKGROUND_REFRESH_KEYS:
++                _BACKGROUND_REFRESH_KEYS.add(refresh_key)
++                asyncio.create_task(_refresh_week_snapshot_background(scan_tickers, week_offset, refresh_key))
++            return _json_safe(latest)
+         if latest and latest.get("created_at") and latest.get("week_of") == target_week:
+             created = datetime.fromisoformat(str(latest["created_at"]).replace("Z", "+00:00"))
+             age = (_now() - created).total_seconds() / 60.0
+@@ -1248,8 +1183,8 @@
+     price = _num(row.get("current_price")) or 0.0
+     setup_score = _num(row.get("earnings_setup_score")) or 0.0
+     beat = _num(row.get("beat_probability_pct"))
+-    hist_move = _num((row.get("historical_moves") or {}).get("avg_abs_move_pct")) or 6.0
+-    hist_move = max(3.0, min(18.0, hist_move))
++    hist_move = _num((row.get("historical_moves") or {}).get("avg_abs_move_pct"))
++    target_move = max(3.0, min(18.0, hist_move)) if hist_move is not None and hist_move > 0 else None
+     direction = "BULLISH"
+     signals = ["earnings_setup"]
+     if row.get("earnings_setup_rating") == "TRADEABLE":
+@@ -1265,14 +1200,11 @@
+     if str((row.get("option_strategy") or {}).get("name") or "").upper().find("PUT") >= 0:
+         direction = "BEARISH"
+ 
+-    target_mult = 1 + hist_move / 100.0
+-    stop_mult = 1 - min(10.0, max(4.0, hist_move * 0.65)) / 100.0
+-    if direction == "BEARISH":
+-        target = price * (1 - hist_move / 100.0) if price else 0.0
+-        stop = price * (1 + min(10.0, max(4.0, hist_move * 0.65)) / 100.0) if price else 0.0
+-    else:
+-        target = price * target_mult if price else 0.0
+-        stop = price * stop_mult if price else 0.0
++    target = stop = None
++    if target_move is not None and price > 0:
++        sign = -1 if direction == "BEARISH" else 1
++        target = price * (1 + sign * target_move / 100.0)
++        stop = price * (1 - sign * min(10.0, max(4.0, target_move * 0.65)) / 100.0)
+ 
+     return _json_safe({
+         "ticker": ticker,
+@@ -1292,7 +1224,7 @@
+         "sector": row.get("sector"),
+         "risk": {
+             "level": "HIGH" if "earnings_tradeable" in signals else "MEDIUM",
+-            "score": round(min(10.0, max(2.0, hist_move / 2.0)), 2),
++            "score": round(min(10.0, max(2.0, target_move / 2.0)), 2) if target_move is not None else None,
+             "source": "earnings_event_risk",
+         },
+         "time_target": "earnings_event_window",
+@@ -1311,6 +1243,8 @@
+             "beat_probability_pct": beat,
+             "options_pricing_signal": row.get("options_pricing_signal"),
+             "historical_move_pct": hist_move,
++            "target_move_pct": target_move,
++            "target_basis": "historical_range_heuristic" if target_move is not None else "unavailable",
+             "battle_card": row.get("battle_card"),
+         },
+     })
+@@ -1328,7 +1262,9 @@
+     for row in rows:
+         score = _num(row.get("earnings_setup_score")) or 0.0
+         pead = row.get("pead") or {}
+-        if score >= float(min_score or 0) or row.get("earnings_setup_rating") == "TRADEABLE" or pead.get("active"):
++        if row.get("earnings_setup_rating") in ("TRADEABLE", "WATCH", "AVOID") and score >= float(min_score or 0):
++            eligible.append(row)
++        elif pead.get("active") and pead_signal(row).get("active"):
+             eligible.append(row)
+ 
+     candidates = [build_pm_candidate(row) for row in eligible if row.get("ticker")]
+diff --git a/backend/services/finance_toolkit_source.py b/backend/services/finance_toolkit_source.py
+--- a/backend/services/finance_toolkit_source.py
++++ b/backend/services/finance_toolkit_source.py
+@@ -265,7 +265,7 @@
+             "quarter": row.get("date") or row.get("fiscalDateEnding") or row.get("period"),
+             "eps_actual": actual,
+             "eps_estimate": estimate,
+-            "surprise_pct": surprise or 0.0,
++            "surprise_pct": surprise,
+         })
+ 
+     out["fundamentals"] = {
+diff --git a/backend/services/lottery.py b/backend/services/lottery.py
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -73,8 +73,14 @@
+                     "selected_group_count": len(groups)}
+ 
+ 
+-def lottery_strategy_fits(row: dict[str, Any], groups: list[str] | None = None, *, now=None, serial_assessment=None) -> list[str]:
+-    """Map confluence into explicit, non-exclusive Lottery strategy lanes."""
++def lottery_strategy_evaluation(row: dict[str, Any], groups: list[str] | None = None, *, now=None) -> dict[str, Any]:
++    """Evaluate original strategy receipts exactly once at one observation clock.
++
++    The caller receives both fits and the evidence evaluated within this call.
++    No stored fit / caller-provided qualification boolean can bypass revalidation.
++    A later PM admission or execution must independently check its own clock.
++    """
++    now = now or _now()
+     groups = list(dict.fromkeys(g for g in signal_labels.labels(groups) if g in LOTTERY_SIGNAL_GROUPS)) if groups is not None else lottery_signal_groups(row)
+     components = row.get("components") or {}
+     fits: list[str] = []
+@@ -87,7 +93,8 @@
+     if has_catalyst:
+         fits.append("CATALYST_RUNNER")
+     from . import day2_setup
+-    if has_momentum and (has_volume or has_rotation) and day2_setup.retained_sequence(row, now=now):
++    day2_qualified = bool(has_momentum and (has_volume or has_rotation) and day2_setup.retained_sequence(row, now=now))
++    if day2_qualified:
+         fits.append("DAY2_CONTINUATION")
+     if (has_volume and _num(components.get("rvol"), 0) >= 9) or _num(components.get("rotation"), 0) >= 6:
+         if has_momentum or has_short or has_attention:
+@@ -97,12 +104,18 @@
+     if _num(components.get("structure"), 0) >= 4 and (has_momentum or has_rotation) and reclaim["qualified"]:
+         fits.append("RED_GREEN")
+     from . import serial_runner_setup
+-    serial = serial_runner_setup.assess(row, now=now) if serial_assessment is None else serial_assessment
++    serial = serial_runner_setup.assess(row, now=now)
+     if serial["qualified"]:
+         fits.append("SERIAL_RUNNER")
+     if not fits and len(groups) >= 2:
+         fits.append("SIGNAL_CONFLUENCE")
+-    return list(dict.fromkeys(fits))
++    return {"fits": list(dict.fromkeys(fits)), "serial": serial, "reclaim": reclaim,
++            "day2_qualified": day2_qualified}
++
++
++def lottery_strategy_fits(row: dict[str, Any], groups: list[str] | None = None, *, now=None) -> list[str]:
++    """Map confluence into explicit, non-exclusive Lottery strategy lanes."""
++    return lottery_strategy_evaluation(row, groups, now=now)["fits"]
+ 
+ 
+ def _scan_receipt_time(scan: dict[str, Any]) -> datetime | None:
+@@ -118,10 +131,9 @@
+     annotated["independent_signal_count"] = len(groups)
+     annotated["signal_band"] = f"{len(groups)} SIGNALS" if len(groups) < 5 else "5+ SIGNALS"
+     annotated["signal_gate"] = "PASS_2_PLUS" if len(groups) >= 2 else "WATCH_1_SIGNAL"
+-    from . import serial_runner_setup
+-    serial = serial_runner_setup.assess(annotated, now=now)
+-    annotated["strategy_fits"] = lottery_strategy_fits(annotated, groups, serial_assessment=serial)
+-    annotated["serial_runner_evidence"] = serial
++    evaluation = lottery_strategy_evaluation(annotated, groups, now=now)
++    annotated["strategy_fits"] = evaluation["fits"]
++    annotated["serial_runner_evidence"] = evaluation["serial"]
+     return annotated
+ FINVIZ_URL = (
+     "https://finviz.com/screener.ashx?v=111"
+diff --git a/backend/services/lottery_component_ablation.py b/backend/services/lottery_component_ablation.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/lottery_component_ablation.py
+@@ -0,0 +1,96 @@
++"""Offline-only Lottery lane component sensitivity, never an admission policy.
++
++Requires the exact original raw score packet and the lanes already discovered
++from it. No historical score reconstruction from aggregate PM receipts.
++"""
++from collections import Counter
++from . import lottery_risk_evidence as risk
++from . import catalyst_runner_setup as catalyst
++
++COMPONENTS = ("gap_surge", "rvol", "float_tier", "rotation", "catalyst",
++              "short_interest", "attention", "universe", "structure")
++LANES = {"DAY2_CONTINUATION","RED_GREEN","SUPERNOVA","SERIAL_RUNNER",
++         "CATALYST_RUNNER","SIGNAL_CONFLUENCE"}
++
++def clip(x):
++    return round(max(0,min(100,x)),1)
++
++def review(raw, rows, *, now):
++    """Sensitivity to deleting unsupported recorded points/labels.
++
++    Native subtraction is deliberately conservative, especially for scores
++    already clipped or corrected by the Supernova adapter. It is not a
++    reconstructed score, PM replay, or a recommendation to trade.
++    """
++    result={"authority":"OFFLINE_ONLY","execution_effect":"none","status":"UNAVAILABLE",
++            "ticker":raw.get("ticker"),"lanes":[]}
++    components=raw.get("components")
++    penalties=raw.get("penalties")
++    native=risk.numeric(raw.get("score"))
++    if not isinstance(components,dict) or set(components)!=set(COMPONENTS) or not isinstance(penalties,list) or native is None:
++        return {**result,"reason":"complete_native_decomposition_unavailable"}
++    values={k:risk.numeric(components[k]) for k in COMPONENTS}
++    costs=[risk.numeric(v.get("points")) if isinstance(v,dict) else None for v in penalties]
++    if any(v is None or v<0 for v in [*values.values(),*costs]) or clip(sum(values.values())-sum(costs))!=native:
++        return {**result,"reason":"native_decomposition_not_reconciled"}
++    # No released material event receipt producer in the current lane.
++    event=catalyst.assess(raw,now=now)
++    rotation=risk.supernova_review(raw,now)
++    verified_rotation=rotation["verified_rotation_points"]
++    shares=risk.numeric((raw.get("float_receipt") or {}).get("shares")) if verified_rotation is not None else None
++    float_credit=15 if shares and shares<10_000_000 else 10 if shares and shares<30_000_000 else 5 if shares and shares<60_000_000 else 0
++    unsupported={"rotation":max(0,values["rotation"]-(verified_rotation or 0)),
++                 "float_tier":max(0,values["float_tier"]-float_credit),
++                 "catalyst":0 if event["qualified"] else values["catalyst"]}
++    raw_rescore=clip(sum(values.values())-sum(costs)-sum(unsupported.values()))
++    counts=Counter((r.get("strategy_scanner") or {}).get("lane") for r in rows)
++    for row in rows:
++        scanner=row.get("strategy_scanner") or {}
++        lane=scanner.get("lane")
++        if lane not in LANES:
++            continue
++        packet={"lane":lane,"status":"UNAVAILABLE","pm_routable_reported":row.get("pm_routable"),
++                "read_only_reported":row.get("read_only")}
++        result["lanes"].append(packet)
++        if counts[lane]!=1 or row.get("ticker")!=raw.get("ticker") or row.get("raw_source")!=raw or scanner.get("screener_id")!=f"lottery_{lane.lower()}":
++            packet["reason"]="source_or_lane_identity_unverified"
++            continue
++        before=risk.numeric(scanner.get("native_score"))
++        groups=row.get("signal_groups")
++        if before is None or not isinstance(groups,list) or not all(isinstance(g,str) for g in groups):
++            packet["reason"]="lane_score_or_groups_unavailable"
++            continue
++        remaining=dict(unsupported)
++        if lane=="SUPERNOVA":
++            # Existing lane removed unsupported float/rotation already. Only
++            # trust that subtraction when its original receipt matches.
++            from .lottery import reported_signal_groups
++            original_groups,_=reported_signal_groups(raw)
++            saved=row.get("supernova_route_evidence")
++            when=risk.stamp(saved.get("evaluated_at")) if isinstance(saved,dict) else None
++            if not when or when>now:
++                packet["reason"]="supernova_receipt_unverified"
++                continue
++            original=risk.supernova_route_evidence(raw,when,original_groups)
++            if saved!=original or before!=original["effective_score"] or groups!=original["effective_groups"]:
++                packet["reason"]="supernova_receipt_unverified"
++                continue
++            remaining["rotation"]=max(0,original["effective_rotation_points"]-(verified_rotation or 0))
++            remaining["float_tier"]=max(0,original["effective_float_points"]-float_credit)
++        elif native!=before:
++            packet["reason"]="lane_score_not_reconciled"
++            continue
++        # Removing an unverified label is distinct from removing points.
++        suppressed=set()
++        if verified_rotation is None or verified_rotation<=0:
++            suppressed.add("ROTATION")
++        if not event["qualified"]:
++            suppressed.add("CATALYST")
++        after_groups=[g for g in groups if g not in suppressed]
++        packet.update(status="MEASURED_SENSITIVITY",native_before=before,
++                      native_minus_unsupported=clip(before-sum(remaining.values())),
++                      remaining_unsupported_points=remaining,groups_before=list(groups),
++                      groups_after=after_groups,removed_labels=[g for g in groups if g in suppressed])
++    return {**result,"status":"COMPONENTS_RECONCILED","raw_native":native,
++            "raw_rescore":raw_rescore,"raw_unsupported_points":unsupported,
++            "event_status":event["status"],"rotation_status":rotation["status"]}
+diff --git a/backend/services/risk_target.py b/backend/services/risk_target.py
+--- a/backend/services/risk_target.py
++++ b/backend/services/risk_target.py
+@@ -47,8 +47,47 @@
+     return value if isinstance(value, dict) else {}
+ 
+ 
+-async def fetch_fundamentals(ticker: str) -> dict[str, Any]:
+-    """Return only primary-provider facts; missing fields stay unavailable."""
++_CORE_VALUATION_FIELDS = (
++    "market_cap", "trailing_eps", "trailing_revenue", "beta",
++    "sector", "analyst_target_mean",
++)
++
++
++def fundamental_evidence(ticker: str, *, status: str, dated=(), momentum=None) -> dict[str, Any]:
++    """Describe inputs actually acquired, not a substitute for missing company facts.
++
++    Core's daily history path does not retain which eligible provider returned
++    this particular read or guarantee successive session coverage. The existing
++    Accountant cache stores compact research summaries, not issuer-bound
++    numeric facts. Neither can establish a point-in-time valuation profile.
++    """
++    return {
++        "version": "core_fundamental_evidence_v1",
++        "ticker": str(ticker or "").upper().strip(),
++        "status": status,
++        "last_close_session": dated[-1][0] if dated else None,
++        "completed_close_count": len(dated),
++        "history_source": "STRATEGY_DAILY_HISTORY",
++        "history_provider_verified": False,
++        "history_session_coverage": "NOT_VERIFIED_COMPLETE" if dated else "UNAVAILABLE",
++        "momentum_basis": "LAST_21_OBSERVED_CLOSES" if momentum is not None else "UNAVAILABLE",
++        "valuation_fundamentals_status": "NOT_FETCHED",
++        "valuation_point_in_time_verified": False,
++        "unavailable": list(_CORE_VALUATION_FIELDS),
++        "fields": {
++            key: {"status": "NOT_FETCHED", "source": None, "as_of": None}
++            for key in _CORE_VALUATION_FIELDS
++        },
++    }
++
++
++async def fetch_fundamentals(ticker: str, *, retain_failure_evidence: bool = False) -> dict[str, Any]:
++    """Return daily-close observations; missing company facts stay unavailable.
++
++    Callers that historically treated an exception as a failed/empty request
++    keep that behavior. Scanner receipts explicitly retain the failure evidence
++    without turning it into a risk score or giving it decision authority.
++    """
+     try:
+         from . import pricer
+         history = await pricer.get_history(ticker, days=25)
+@@ -57,17 +96,13 @@
+         price = closes[-1] if closes else None
+         momentum = pne.number((closes[-1] - closes[-21]) / closes[-21] * 100.0) if len(closes) >= 21 and closes[-21] else None
+         return {"price": price, "momentum_20d_pct": round(momentum, 2) if momentum is not None else None,
+-                "fundamental_evidence": {
+-                    "version": "core_fundamental_evidence_v1",
+-                    "status": "COMPLETED_DAILY_CLOSES_ONLY" if dated else "NO_DAILY_CLOSES",
+-                    "last_close_session": dated[-1][0] if dated else None,
+-                    "completed_close_count": len(dated),
+-                    "valuation_fundamentals_status": "NOT_FETCHED",
+-                    "unavailable": ["market_cap", "trailing_eps", "trailing_revenue", "beta",
+-                                    "sector", "analyst_target_mean"],
+-                }}
++                "fundamental_evidence": fundamental_evidence(
++                    ticker, status="COMPLETED_DAILY_CLOSES_ONLY" if dated else "NO_DAILY_CLOSES",
++                    dated=dated, momentum=momentum)}
+     except Exception as exc:
+         logger.debug("primary fundamentals unavailable for %s: %s", ticker, exc)
++        if retain_failure_evidence:
++            return {"fundamental_evidence": fundamental_evidence(ticker, status="HISTORY_REQUEST_FAILED")}
+         return {}
+ 
+ 
+diff --git a/backend/services/scanner.py b/backend/services/scanner.py
+--- a/backend/services/scanner.py
++++ b/backend/services/scanner.py
+@@ -257,7 +257,7 @@
+     sem = asyncio.Semaphore(2)
+     async def _bounded(tk):
+         async with sem:
+-            return await risk_target.fetch_fundamentals(tk)
++            return await risk_target.fetch_fundamentals(tk, retain_failure_evidence=True)
+     fundamentals: dict[str, dict] = {}
+     keys = sorted(needs_fund)
+     if keys:
+@@ -266,7 +266,7 @@
+             vals = await asyncio.gather(*[_bounded(k) for k in keys], return_exceptions=True)
+         for k, v in zip(keys, vals):
+             if isinstance(v, Exception):
+-                fundamentals[k] = {}
++                fundamentals[k] = {'fundamental_evidence': risk_target.fundamental_evidence(k, status='HISTORY_REQUEST_FAILED')}
+             else:
+                 fundamentals[k] = v or {}
+         stage_times["fundamentals"] = round(time.monotonic() - t0, 3)
+@@ -703,7 +703,7 @@
+     out = []
+     if by_ticker:
+         keys = list(by_ticker.keys())
+-        funds = await asyncio.gather(*[risk_target.fetch_fundamentals(t) for t in keys])
++        funds = await asyncio.gather(*[risk_target.fetch_fundamentals(t, retain_failure_evidence=True) for t in keys])
+         for ticker, fund in zip(keys, funds):
+             info = by_ticker[ticker]
+             signals = [s for s in info.get("signals", []) if s != "CONCENTRATION_WIN_PROVISIONAL"]
+diff --git a/backend/services/sec_filings.py b/backend/services/sec_filings.py
+--- a/backend/services/sec_filings.py
++++ b/backend/services/sec_filings.py
+@@ -1,15 +1,9 @@
+-"""SEC EDGAR filings monitor — v5.0.
+-
+-Polls EDGAR's Atom RSS feed and surfaces only the 5 high-signal filing types:
+-  • SC 13D (activist stake — every one fires)
+-  • Form 4 — TX code P (open-market purchase) cluster of 2+ insiders / 10d
+-  • 8-K items 1.01, 1.02, 2.01 (material agreements, terminations, acquisitions)
+-  • 13F new positions only (compared to previous quarter)
+-  • SC 13G/A initial filings only (5% ownership crossings, not amendments)
+-
+-Each filing's significance score (0–100) is computed from filing type +
+-company market cap. Narrative Lock Score reflects active AXIOM signals on
+-the same ticker during the same scan window.
++"""SEC EDGAR Atom research context.
++
++Feed entries are filing-context receipts, not verified issuer transactions,
++acceptance times, purchase clusters, materiality, or price forecasts. Retained
++metadata is available for review; transaction and primary acceptance evidence
++must be verified separately before it can support a directional claim.
+ """
+ from __future__ import annotations
+ import asyncio
+@@ -19,6 +13,7 @@
+ from datetime import datetime, timedelta, timezone
+ from typing import Any
+ import xml.etree.ElementTree as ET
++from urllib.parse import urlparse
+ 
+ import httpx
+ 
+@@ -86,19 +81,37 @@
+             summary = entry.findtext("atom:summary", default="", namespaces=ns) or ""
+             summary_text = summary.strip()
+             item_matches = re.findall(r"(?:ITEM|ITEMS?)\s*([0-9]+\.[0-9]+)", summary_text, flags=re.I)
+-            # Title format: "FORM_TYPE - COMPANY NAME (CIK)"
+-            m = re.search(r"\(([\d]{10})\)", title)
+-            cik = m.group(1) if m else None
+-            # company name between dash and (
+-            company = re.sub(r"^[A-Z\-/0-9 ]+\s*-\s*", "", title).split("(")[0].strip()
++            # Current filings often contain separate Reporting/Filer/Subject
++            # entries for one accession. The first CIK is context, not proof
++            # of the security issuer or a transaction.
++            identifiers = re.findall(r"\(([0-9]{10})\)", title)
++            cik = identifiers[0] if len(identifiers) == 1 else None
++            role_match = re.search(r"\(([0-9]{10})\)\s*\((Issuer|Subject|Reporting|Filer)\)", title, re.I)
++            role = role_match.group(2).upper() if role_match else None
++            prefix, sep, company_title = title.partition(" - ")
++            # The requested feed may include amendments or differently named
++            # forms. Preserve the actual title form, never relabel an amendment.
++            actual_form = _form_name(prefix) if sep else None
++            company = company_title.split(f"({cik})")[0].strip() if cik and sep else company_title.strip()
++            archive_cik, accession = _archive_identity(link)
++            issuer_confirmed = bool(cik and accession and (role in {"ISSUER","SUBJECT"} or
++                (role in {None,"FILER"} and actual_form in {"8-K", *FINANCING_FORMS} and archive_cik == cik)))
+             out.append({
+-                "form": form_type,
++                "form": actual_form or form_type,
++                "requested_form": form_type,
++                "form_status": "TITLE_IDENTIFIED" if actual_form else "FEED_QUERY_ONLY",
++                "filing_context_role": role,
++                "issuer_cik": cik if issuer_confirmed else None,
++                "issuer_status": "TITLE_ROLE_IDENTIFIED" if issuer_confirmed else "UNVERIFIED_CONTEXT",
++                "accession": accession,
+                 "title": title.strip(),
+                 "company": company,
+                 "cik": cik,
+                 "updated": updated,
+-                "filing_date": updated[:10] if updated else None,
+-                "accepted_at": updated or None,
++                "filing_date": None,
++                "accepted_at": None,
++                "acceptance_status": "UNVERIFIED_FEED_UPDATE_ONLY",
++                "feed_updated_at": updated or None,
+                 "link": link,
+                 "summary": summary_text,
+                 "items": sorted(set(item_matches)),
+@@ -128,7 +141,10 @@
+             data = r.json()
+             new_map = {}
+             for entry in data.values():
+-                cik = str(entry.get("cik_str", "")).zfill(10)
++                raw_cik = str(entry.get("cik_str", ""))
++                if not re.fullmatch(r"[1-9]\d{0,9}", raw_cik):
++                    continue
++                cik = raw_cik.zfill(10)
+                 t = (entry.get("ticker") or "").upper()
+                 if cik and t:
+                     new_map[cik] = t
+@@ -169,83 +185,67 @@
+     return min(100, score)
+ 
+ 
++def _form_name(value: str) -> str | None:
++    value = value.strip().upper()
++    if value in {"4", "4/A", "FORM 4", "FORM 4/A"}:
++        return "Form 4/A" if value.endswith("/A") else "Form 4"
++    if value.startswith("SCHEDULE "):
++        value = "SC " + value.removeprefix("SCHEDULE ")
++    return value if re.fullmatch(r"(?:SC 13[DG](?:/A)?|8-K(?:/A)?|13F-HR(?:/A)?|S-[13](?:/A)?|424B[1-8]|FWP)",value) else None
++
++
++def _archive_identity(link):
++    if not isinstance(link,str):
++        return None,None
++    try:
++        p = urlparse(link)
++    except ValueError:
++        return None, None
++    if p.scheme != "https" or p.netloc.lower() not in {"www.sec.gov","sec.gov"}:
++        return None,None
++    m = re.fullmatch(r"/Archives/edgar/data/(\d{1,10})/(\d{18})/(\d{10}-\d{2}-\d{6})-index\.html?", p.path, re.I)
++    if not m or m.group(2) != m.group(3).replace("-",""):
++        return None,None
++    return m.group(1).zfill(10),m.group(3)
++
++
+ def _explain_filing(filing: dict[str, Any]) -> dict[str, Any]:
+-    """Plain-language summary + bullish/bearish assessment + price effect."""
+-    form = filing["form"]
+-    company = filing.get("company") or "this issuer"
+-    if form == "SC 13D":
+-        activist = _is_activist(filing.get("title", "") + " " + filing.get("summary", ""))
+-        if activist:
+-            return {
+-                "summary": (f"{activist} disclosed a >5% activist stake in "
+-                            f"{company}. 13D mandates active engagement intent."),
+-                "bias": "BULLISH",
+-                "tradability_pct": 80,
+-                "expected_effect_pct": 8.0,
+-            }
+-        return {
+-            "summary": (f"A new 13D filing on {company} signals a >5% stake "
+-                        f"with intent to influence. Watch for activist demands."),
+-            "bias": "BULLISH",
+-            "tradability_pct": 65,
+-            "expected_effect_pct": 5.0,
+-        }
+-    if form == "SC 13G":
+-        return {
+-            "summary": (f"Initial passive 5% crossing on {company}. "
+-                        f"Institutional accumulation without activist intent."),
+-            "bias": "BULLISH",
+-            "tradability_pct": 45,
+-            "expected_effect_pct": 2.5,
+-        }
+-    if form == "8-K":
+-        items = {str(item).strip() for item in (filing.get("items") or filing.get("item_numbers") or [])}
+-        if items and not items.intersection(EIGHTK_ITEMS):
+-            return {
+-                "summary": f"{company} filed an 8-K; surfaced item numbers were not in the material-event set.",
+-                "bias": "NEUTRAL",
+-                "tradability_pct": 15,
+-                "expected_effect_pct": 0.0,
+-            }
+-        return {
+-            "summary": (f"{company} filed an 8-K covering a material agreement, "
+-                        f"termination, or completed acquisition."),
+-            "bias": "NEUTRAL",
+-            "tradability_pct": 55,
+-            "expected_effect_pct": 3.0,
+-        }
+-    if form == "Form 4":
+-        transaction_code = str(filing.get("transaction_code") or filing.get("transactionCode") or "").upper()
+-        if transaction_code and transaction_code not in {"P", "A"}:
+-            return {
+-                "summary": f"{company} Form 4 reports transaction code {transaction_code}; it is not treated as a bullish purchase.",
+-                "bias": "NEUTRAL",
+-                "tradability_pct": 10,
+-                "expected_effect_pct": 0.0,
+-            }
+-        return {
+-            "summary": (f"Cluster of 2+ insider open-market purchases at "
+-                        f"{company} within 10 days — high-conviction signal."),
+-            "bias": "BULLISH",
+-            "tradability_pct": 70,
+-            "expected_effect_pct": 5.5,
+-        }
+-    if form == "13F-HR":
+-        return {
+-            "summary": (f"New institutional position initiated in {company} "
+-                        f"(not in prior quarter)."),
+-            "bias": "BULLISH",
+-            "tradability_pct": 40,
+-            "expected_effect_pct": 2.0,
+-        }
+-    if form in FINANCING_FORMS:
+-        return {
+-            "summary": f"{company} filed {form}, which may create financing or dilution risk; verify the filing terms.",
+-            "bias": "BEARISH",
+-            "tradability_pct": 20,
+-            "expected_effect_pct": -5.0,
+-        }
+-    return {"summary": "—", "bias": "NEUTRAL", "tradability_pct": 0, "expected_effect_pct": 0.0}
++    """Feed-only context: form labels cannot prove purchases or price effect."""
++    form = filing.get("form")
++    # Do not assert that a filer-context ticker is the subject security.
++    company = filing.get("company") or "the named filing entity"
++    if form in {"SC 13D","SC 13D/A","SC 13G","SC 13G/A"}:
++        detail = "Beneficial ownership disclosure; change in stake, issuer and intent require the filing body."
++    elif form in {"Form 4","Form 4/A"}:
++        detail = "Insider reporting form; transaction code, open-market purchase and distinct owner cluster are not verified."
++    elif form in {"13F-HR","13F-HR/A"}:
++        detail = "Manager holdings report, not evidence of a new position in the filer ticker."
++    elif form in {"8-K","8-K/A"}:
++        items = {str(v) for v in (filing.get("items") or [])}
++        detail = ("Material-event item(s) reported: " + ", ".join(sorted(items & EIGHTK_ITEMS)) + "; terms and impact unverified."
++                  if items & EIGHTK_ITEMS else "Current report; material-event item and impact not established.")
++    elif form in FINANCING_FORMS:
++        detail = "Financing-document watch; issuance, proceeds and dilution are not verified."
++    else:
++        detail = "Reported filing type; issuer, transaction and impact require verification."
++    return {"assessment_summary": f"{company}: {detail}", "bias": "NEUTRAL",
++            "tradability_pct": None, "expected_effect_pct": None,
++            "direction_status": "UNVERIFIED_FEED_CONTEXT", "authority": "RESEARCH_ONLY"}
++
++
++def _review_retained(f):
++    """Do not upgrade legacy feed rows to acceptance or subject receipts."""
++    f = dict(f)
++    if f.get("acceptance_status") != "VERIFIED_PRIMARY_ACCEPTANCE":
++        f["accepted_at"] = None
++        f["acceptance_status"] = "UNVERIFIED_FEED_UPDATE_ONLY"
++        f["filing_date"] = None
++    f.setdefault("feed_updated_at",f.get("updated"))
++    f.setdefault("ticker_basis","LEGACY_CONTEXT_MAP_UNVERIFIED")
++    f.setdefault("issuer_status","UNVERIFIED_CONTEXT")
++    f.setdefault("issuer_cik",None)
++    f["accession"] = _archive_identity(f.get("link"))[1]
++    return {**f, **_explain_filing(f), "activist": None, "narrative_lock_badge": False}
+ 
+ 
+ # ─────── Master pipeline ───────
+@@ -276,10 +276,12 @@
+             f["ticker"] = ticker
+             f["significance"] = _significance_score(f)
+             f.update(_explain_filing(f))
++            f["ticker_basis"] = "CURRENT_CIK_MAP_ONLY"
+             f["evaluated_at"] = _now().isoformat()
+-            f["activist"] = _is_activist(
++            f["activist_mention"] = _is_activist(
+                 (f.get("title", "") + " " + f.get("summary", "")).strip()
+             )
++            f["activist"] = None  # a feed-text mention is not a verified stake or intent
+             # Idempotent — keyed on link
+             key = {"link": f["link"]} if f.get("link") else {
+                 "form": form, "cik": cik, "updated": f.get("updated"),
+@@ -393,10 +395,7 @@
+                 active_signals_by_t[t] = []
+ 
+     for f in rows:
+-        if not f.get("filing_date"):
+-            f["filing_date"] = (f.get("updated") or f.get("created_at") or "")[:10] or None
+-        if not f.get("accepted_at"):
+-            f["accepted_at"] = f.get("updated") or f.get("created_at")
++        f.update(_review_retained(f))
+         f.setdefault("source", "SEC EDGAR Atom")
+         sigs = active_signals_by_t.get(f.get("ticker") or "", [])
+         # Score: base + 12 per concurrent signal up to 100
+@@ -404,7 +403,8 @@
+         nls = min(100, int(base * 0.4 + len(sigs) * 15))
+         f["narrative_lock_score"] = nls
+         f["concurrent_signals"] = sigs
+-        f["narrative_lock_badge"] = nls >= 70
++        f["narrative_lock_badge"] = False
++        f["narrative_lock_status"] = "UNVERIFIED_CONTEXT_ONLY"
+         if pinned:
+             f["narrative_lock_scan_basis"] = "QUALIFICATION_CORE_SNAPSHOT"
+             f["narrative_lock_scan_finished_at"] = scan_snapshot["finished_at"]
+@@ -420,15 +420,13 @@
+ 
+ 
+ def _filing_date(f: dict[str, Any]) -> str | None:
+-    return (f.get("filing_date") or f.get("accepted_at") or f.get("updated") or f.get("created_at") or "")[:10] or None
++    if f.get("acceptance_status") != "VERIFIED_PRIMARY_ACCEPTANCE" or not f.get("issuer_cik"):
++        return None
++    return (f.get("filing_date") or f.get("accepted_at") or "")[:10] or None
+ 
+ 
+ def _accession_from_link(link: str | None) -> str | None:
+-    if not link:
+-        return None
+-    match = re.search(r"/(\d{10}-\d{2}-\d{6})-", link)
+-    return match.group(1) if match else None
+-
++    return _archive_identity(link)[1]
+ 
+ async def _one_month_reaction(ticker: str, filing_date: str | None) -> dict[str, Any]:
+     if not ticker or not filing_date:
+@@ -491,7 +489,8 @@
+     unique_rows: list[dict[str, Any]] = []
+     seen: set[str] = set()
+     for f in rows:
+-        key = f.get("link") or _accession_from_link(f.get("link")) or f"{f.get('form')}|{f.get('cik')}|{f.get('accepted_at') or f.get('updated')}"
++        f = _review_retained(f)
++        key = _accession_from_link(f.get("link")) or f.get("link") or f"{f.get('form')}|{f.get('cik')}|{f.get('updated')}"
+         if key in seen:
+             continue
+         seen.add(key)
+@@ -502,6 +501,8 @@
+     sem = asyncio.Semaphore(4)
+ 
+     async def _bounded_reaction(fd: str | None) -> dict[str, Any]:
++        if not fd:
++            return {"status": "unavailable", "reaction_pct": None, "label": "UNVERIFIED ACCEPTANCE/ISSUER"}
+         async with sem:
+             return await _one_month_reaction(t, fd)
+ 
+@@ -515,7 +516,10 @@
+             "form": f.get("form"),
+             "company": f.get("company"),
+             "filing_date": fd,
+-            "accepted_at": f.get("accepted_at") or f.get("updated") or f.get("created_at"),
++            "accepted_at": f.get("accepted_at"),
++            "acceptance_status": f.get("acceptance_status"),
++            "feed_updated_at": f.get("feed_updated_at"),
++            "issuer_status": f.get("issuer_status"),
+             "accession": _accession_from_link(f.get("link")),
+             "summary": f.get("summary") or f.get("title"),
+             "significance": f.get("significance"),
+@@ -524,13 +528,8 @@
+             "reaction_30d": reaction,
+         })
+ 
+-    now = _now()
+-    form4_recent = [
+-        f for f in rows
+-        if f.get("form") == "Form 4"
+-        and f.get("accepted_at")
+-        and (now - datetime.fromisoformat(str(f["accepted_at"]).replace("Z", "+00:00"))).days <= 10
+-    ]
++    # No Form 4 XML transaction/owner verification is implemented here.
++    form4_recent = [f for f in rows if f.get("form") in {"Form 4","Form 4/A"}]
+     reactions = [h["reaction_30d"]["reaction_pct"] for h in history if h.get("reaction_30d", {}).get("reaction_pct") is not None]
+     try:
+         from . import edgartools_bridge
+@@ -545,14 +544,15 @@
+ 
+     return {
+         "ticker": t,
+-        "company": (rows[0].get("company") if rows else None) or edgartools_snapshot.get("company"),
++        "company": edgartools_snapshot.get("company") or (rows[0].get("company") if rows and rows[0].get("issuer_cik") else None),
+         "filing_count": len(rows),
+         "history": history,
+         "insider_cluster": {
+-            "active": len(form4_recent) >= 2,
+-            "recent_form4_count": len(form4_recent),
+-            "window": "10D",
+-            "read": "Cluster detected" if len(form4_recent) >= 2 else "No active Form 4 cluster in this feed window",
++            "active": None,
++            "retained_form4_count": len(form4_recent),
++            "recent_form4_count": None,
++            "window": "UNVERIFIED",
++            "read": "Purchase cluster unverified; retained forms do not establish distinct buying owners or timing.",
+         },
+         "risk_language": _risk_hits(rows),
+         "reaction_summary": {
+diff --git a/backend/services/strategy_screeners.py b/backend/services/strategy_screeners.py
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -264,8 +264,7 @@
+ 
+ def _lottery_family_rows(rows: list[dict[str, Any]], learned_config: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+     out: list[dict[str, Any]] = []
+-    from .lottery import reported_signal_groups, lottery_strategy_fits
+-    from . import serial_runner_setup
++    from .lottery import reported_signal_groups, lottery_strategy_evaluation
+     now = _now()
+     for row in rows:
+         ticker = _ticker(row.get("ticker"))
+@@ -285,8 +284,8 @@
+         signal_groups, group_source = reported_signal_groups(row)
+         signal_count = len(signal_groups)
+         # Recompute rather than trusting persisted pre-fix Day-2 labels.
+-        serial = serial_runner_setup.assess(row, now=now)
+-        strategy_fits = lottery_strategy_fits(row, signal_groups, now=now, serial_assessment=serial)
++        evaluation = lottery_strategy_evaluation(row, signal_groups, now=now)
++        serial, strategy_fits = evaluation["serial"], evaluation["fits"]
+         has_confluence = signal_count >= 2
+         eligible = has_confluence and (bool(row.get("eligible")) or (score >= 35 and evidence_score > 0))
+         if not eligible:
+@@ -315,11 +314,10 @@
+         # confluence lane that the previous classifier did not expose.
+         if not serial["qualified"] and serial["discovery_candidate"]:
+             lanes.append("SERIAL_RUNNER")
+-        from . import red_green_setup, day2_setup
+-        reclaim = red_green_setup.assess(row, now=now)
++        reclaim = evaluation["reclaim"]
+         if not reclaim["qualified"] and reclaim["discovery_candidate"] and _num(comps.get("structure"), 0) >= 4 and ({"MOMENTUM", "ROTATION"} & set(signal_groups)):
+             lanes.append("RED_GREEN")
+-        day2_qualified = day2_setup.retained_sequence(row, now=now)
++        day2_qualified = evaluation["day2_qualified"]
+         # Preserve a prior qualified label as a research hypothesis, not
+         # standalone authority, when the original receipt cannot be verified.
+         if not day2_qualified and (pne.mapping(row.get("day2_setup")).get("qualified") is True) and {"MOMENTUM"} <= set(signal_groups) and ({"VOLUME","ROTATION"} & set(signal_groups)):
+@@ -763,17 +761,8 @@
+ 
+ 
+ def _sec_bias(row: dict[str, Any]) -> str:
+-    explanation = row.get("explanation") or row.get("assessment") or {}
+-    bias = str(row.get("bias") or explanation.get("bias") or "").upper()
+-    text = _text_blob(row)
+-    if bias:
+-        return bias
+-    bearish_terms = ("OFFERING", "424B", "S-1", "S-3", "GOING CONCERN", "DELIST", "DEFAULT", "BANKRUPTCY", "RESTATEMENT")
+-    if any(term in text for term in bearish_terms):
+-        return "BEARISH"
+-    bullish_terms = ("13D", "ACTIVIST", "FORM 4", "INSIDER PURCHASE", "SC 13G")
+-    if any(term in text for term in bullish_terms):
+-        return "BULLISH"
++    # The existing feed only supplies form/context metadata and no verified
++    # transaction-level direction. Never promote historical heuristic biases.
+     return "NEUTRAL"
+ 
+ 
+@@ -826,6 +815,33 @@
+     return sorted(by_key.values(), key=lambda r: (_ticker(r.get("ticker")), str(r.get("source_scan") or "")))
+ 
+ 
++def _admission_category(row):
++    """Describe transport scope, never PM approval or execution authority."""
++    from . import catalyst_runner_setup
++    scanner = row.get("strategy_scanner") or {}
++    if not isinstance(scanner, dict):
++        return "unknown"
++    route, readonly = row.get("pm_routable"), row.get("read_only")
++    nested_route, nested_readonly = scanner.get("pm_routable"), scanner.get("read_only")
++    if catalyst_runner_setup.catalyst_lane(row):
++        return "research_only"
++    if (nested_route is not None and route is not None and nested_route is not route
++            or nested_readonly is not None and readonly is not None and nested_readonly is not readonly):
++        return "unknown"
++    if readonly is True and route is True:
++        return "unknown"
++    if readonly is True or route is False:
++        return "research_only"
++    if route is not True or readonly is not False:
++        return "unknown"
++    if catalyst_runner_setup.confluence_lane(row):
++        return "pilot_only"
++    admission = row.get("strategy_admission")
++    if isinstance(admission, dict) and admission.get("normal_pm") == "RESEARCH_ONLY":
++        return "unknown"
++    return "ordinary_candidate"
++
++
+ def _summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+     by_family: dict[str, int] = {}
+     by_pm_family: dict[str, int] = {}
+@@ -835,12 +851,18 @@
+     read_only = 0
+     sec_read_only = 0
+     sec_bearish_read_only = 0
++    admission_counts = dict.fromkeys(("ordinary_candidate", "pilot_only", "research_only", "unknown"), 0)
++    by_admission_family = {key: {} for key in admission_counts}
+     for row in rows:
+         scanner = row.get("strategy_scanner") or {}
+         family = str(scanner.get("family") or "UNKNOWN")
+         screener_id = str(scanner.get("screener_id") or "unknown")
+         by_family[family] = by_family.get(family, 0) + 1
+         by_screener[screener_id] = by_screener.get(screener_id, 0) + 1
++        category = _admission_category(row)
++        admission_counts[category] += 1
++        family_counts = by_admission_family[category]
++        family_counts[family] = family_counts.get(family, 0) + 1
+         if row.get("pm_routable"):
+             pm_routable += 1
+             by_pm_family[family] = by_pm_family.get(family, 0) + 1
+@@ -862,6 +884,8 @@
+         "by_pm_family": by_pm_family,
+         "by_read_only_family": by_read_only_family,
+         "by_screener": by_screener,
++        "admission_counts": admission_counts,
++        "by_admission_family": by_admission_family,
+         "case_court_active_routing": False,
+         "sec_bearish_veto_enabled": False,
+     }
+diff --git a/backend/services/telegram_events.py b/backend/services/telegram_events.py
+--- a/backend/services/telegram_events.py
++++ b/backend/services/telegram_events.py
+@@ -284,6 +284,17 @@
+             code = _strategy_code(row)
+             counts[code] = counts.get(code, 0) + 1
+     return " / ".join(f"{count}{code}" for code, count in sorted(counts.items())) or "none"
++
++
++def _strategy_admission_text(summary):
++    counts = summary.get("admission_counts")
++    keys = ("ordinary_candidate", "pilot_only", "research_only", "unknown")
++    if not isinstance(counts, dict) or any(type(counts.get(k)) is not int or counts[k] < 0 for k in keys) or sum(counts[k] for k in keys) != summary.get("total"):
++        return "Admission split: <b>UNKNOWN</b> (legacy/missing receipt)"
++    return (f"Ordinary PM candidates (not approvals): <b>{counts['ordinary_candidate']}</b>"
++            f" · Pilot-only candidates: <b>{counts['pilot_only']}</b>"
++            f" · Research-only: <b>{counts['research_only']}</b>"
++            f" · Unknown: <b>{counts['unknown']}</b>")
+ 
+ 
+ def _consolidated_scan_report_text(
+@@ -362,7 +373,8 @@
+         "",
+         "<b>TOTAL SUMMARY</b>",
+         f"Scan observations: <b>{len(results) + len(lottery_rows) + len(pharma_rows) + len(shock_rows)}</b> · Unique tickers: <b>{len(all_tickers)}</b>",
+-        f"Strategy scanners: <b>{family_pm}</b> PM-routable / <b>{family_total}</b> total · Research-only: <b>{research_only}</b>",
++        f"Strategy scanners: <b>{family_pm}</b> transport candidates / <b>{family_total}</b> total",
++        _strategy_admission_text(screener_summary),
+         f"PM routes: Equity <b>{routes['EQUITY']}</b> · Options <b>{routes['OPTION']}</b> · Both <b>{routes['BOTH']}</b> · Watch <b>{routes['WATCH']}</b> · Reject <b>{routes['REJECT']}</b>",
+         f"PM actions: <b>{pm_actions['ACCUMULATE']}</b> accumulate · <b>{pm_actions['STARTER']}</b> starter · <b>{pm_actions['WATCH']}</b> watch · <b>{pm_actions['REJECT']}</b> reject · Docket <b>{len(pm_rows)}</b>",
+         f"Options: <b>{opt_summary.get('contract_selected', 0)}</b> selected · <b>{opt_summary.get('ready', 0)}</b> ready · <b>{opt_summary.get('execution_grade', 0)}</b> execution-grade",
+@@ -656,8 +668,9 @@
+         f"Duration: <b>{scan.get('duration_sec', '--')}s</b>",
+         f"Universe: <b>{scan.get('universe_size', '--')}</b>",
+         f"Core scanner passed: <b>{len(results)}</b>",
+-        f"Strategy scanners: <b>{strategy_pm_total}</b> PM-routable / <b>{strategy_total}</b> total",
+-        *([f"PM-routable families: {' | '.join(family_scan_lines)}"] if family_scan_lines else []),
++        f"Strategy scanners: <b>{strategy_pm_total}</b> transport candidates / <b>{strategy_total}</b> total",
++        _strategy_admission_text(screener_summary),
++        *([f"Transport candidate families: {' | '.join(family_scan_lines)}"] if family_scan_lines else []),
+         *([f"Research-only scanners: {' | '.join(research_lines)}"] if research_lines else []),
+         f"Terminal PM docket: <b>{terminal_docket_total}</b>",
+         (
+@@ -687,7 +700,7 @@
+         *([f"Options skip sample: {option_skip_line}"] if option_skip_line else []),
+         "",
+         "<b>SCANNER FAMILIES</b>",
+-        f"PM-routable strategy candidates: <b>{screener_summary.get('pm_routable', 0)}</b>",
++        f"Transport strategy candidates: <b>{screener_summary.get('pm_routable', 0)}</b>",
+         *([f"Families: {' | '.join(screener_lines)}"] if screener_lines else []),
+         "Earnings + SEC: <b>RESEARCH-ONLY</b> | PM routing: <b>OFF</b> | Detail digest: <b>OFF</b>",
+         "Case Court: <b>OFF ACTIVE ROUTING</b>",
+diff --git a/backend/services/terminal_cycle.py b/backend/services/terminal_cycle.py
+--- a/backend/services/terminal_cycle.py
++++ b/backend/services/terminal_cycle.py
+@@ -719,6 +719,7 @@
+         "lottery_candidates": lottery_result.get("count") if isinstance(lottery_result, dict) else None,
+         "strategy_candidates": (strategy_payload.get("summary") or {}).get("total"),
+         "pm_routable": (strategy_payload.get("summary") or {}).get("pm_routable"),
++        "strategy_admission_counts": (strategy_payload.get("summary") or {}).get("admission_counts"),
+         "ledger_candidates": (ledger_payload.get("summary") or {}).get("total") or len(ledger_payload.get("candidates") or []),
+         "options_candidates": len(options_payload.get("candidates") or []),
+         "strategy_shadow_contracts": (strategy_contract_payload.get("summary") or {}).get("total"),
+diff --git a/backend/tests/benchmark_lottery_component_ablation.py b/backend/tests/benchmark_lottery_component_ablation.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/benchmark_lottery_component_ablation.py
+@@ -0,0 +1,87 @@
++"""Offline deterministic sensitivity benchmark; explicit script, not a runtime import."""
++from collections import Counter
++from datetime import datetime
++import json
++from statistics import median
++from time import perf_counter
++from services import lottery, strategy_screeners as ss, lottery_component_ablation as ab
++from test_lottery_component_ablation import scenario, NOW, receipts
++import test_day2_sequence_and_attribution as dy
++import test_red_green_freshness as rg
++import test_serial_runner_setup as sr
++
++def workload():
++    cohorts=[]
++    for label,when,build in [
++        ("proxy",NOW,lambda i: scenario(i)),
++        ("attention",NOW,lambda i: scenario(i,earnings_this_week=False,signals=["DARK_HORSE","ATTENTION"])),
++        ("verified_rotation",NOW,lambda i: scenario(i,ticker="SYNTH",**receipts(NOW))),
++        ("day2",dy.NOW,lambda i: dy.mark(ticker=f"D{chr(65+i)}")),
++        ("redgreen",rg.NOW,lambda i: rg.row(ticker=f"R{chr(65+i)}")),
++        ("serial",sr.NOW,lambda i: sr.candidate(ticker=f"S{chr(65+i)}")),
++        ("confluence",NOW,lambda i: scenario(i,ticker=f"C{chr(65+i)}",relative_volume=2,volume=200_000,shares_outstanding=100_000_000,earnings_this_week=False,signals=["ATTENTION"])),
++    ]:
++        entries=[]
++        for i in range(20):
++            raw=build(i)
++            if label=="verified_rotation":
++                raw["ticker"]=f"V{chr(65+i)}"
++                for key in ("float_receipt","volume_receipt"):
++                    raw[key]["ticker"]=raw["ticker"]
++                # Rebuild annotations/typed receipt binding on unique identity.
++                raw=lottery.annotate_lottery_candidate(raw,now=when)
++            if label in ("proxy","attention"):
++                raw["ticker"]=f"{label[0].upper()}{chr(65+i)}"
++            if label in ("day2","redgreen","serial"):
++                raw.update(change_pct=40, volume=2_000_000, shares_outstanding=1_000_000,
++                           earnings_this_week=True, source="finviz_lottery_relvol")
++                if label!="serial": raw["relative_volume"]=10
++                if label=="day2": raw["day2_setup"]=dy.day2.classify(raw,dy.BOOK,when,dy.SESSIONS)
++                if label=="redgreen":
++                    raw["red_green_setup"]["ticker"]=raw["ticker"]
++                    raw.update(day_high=10.15, day_low=9.8)
++                if label=="serial":
++                    raw["discovery_evidence"]["ticker"]=raw["ticker"]
++                    raw["serial_wave_receipt"]["ticker"]=raw["ticker"]
++                raw=lottery.annotate_lottery_candidate(lottery._score_candidate(raw,set()),now=when)
++            entries.append(raw)
++        cohorts.append((label,when,entries))
++    return cohorts
++
++def bench(cohorts,review=False):
++    output=[]
++    t=perf_counter()
++    for label,now,raws in cohorts:
++        ss._now=lambda:now
++        for raw in raws:
++            rows=ss._lottery_family_rows([raw])
++            output.append((label,rows,ab.review(raw,rows,now=now) if review else None))
++    return (perf_counter()-t)*1000,output
++
++def main():
++    cohorts=workload()
++    base=[]; added=[]
++    for _ in range(7):
++        t,b=bench(cohorts); base.append(t)
++        t,a=bench(cohorts,True); added.append(t)
++    assert [(x,y) for x,y,_ in a]==[(x,y) for x,y,_ in b],"diagnostic mutated adapter output"
++    per={}
++    for label,rows,result in a:
++        for lane in result["lanes"]:
++            tally=per.setdefault(lane["lane"],Counter())
++            tally["rows"]+=1
++            tally["pm_routable_reported"]+=bool(lane["pm_routable_reported"])
++            if lane["status"]!="MEASURED_SENSITIVITY":
++                tally["unavailable"]+=1
++                continue
++            tally["measured"]+=1
++            tally["native_before_total"]+=lane["native_before"]
++            tally["native_sensitivity_total"]+=lane["native_minus_unsupported"]
++            for k,v in lane["remaining_unsupported_points"].items(): tally["unsupported_"+k]+=v
++            for g in lane["removed_labels"]: tally["labels_removed_"+g]+=1
++    print(json.dumps({"synthetic_unique_tickers":sum(len(c[2]) for c in cohorts),
++          "adapter_rows_before_after":sum(len(x[1]) for x in a),
++          "elapsed_ms_baseline_median":round(median(base),3),
++          "elapsed_ms_with_diagnostic_median":round(median(added),3),
++          "per_lane":per},indent=2))
++if __name__=="__main__": main()
+diff --git a/backend/tests/test_core_risk_target_receipts.py b/backend/tests/test_core_risk_target_receipts.py
+--- a/backend/tests/test_core_risk_target_receipts.py
++++ b/backend/tests/test_core_risk_target_receipts.py
+@@ -158,3 +158,46 @@
+     assert result["target_blended"] is None
+     assert result["target_basis"]["status"] == "NO_TARGET"
+     json.dumps(result, allow_nan=False)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("history,status", [
++    ({}, "NO_DAILY_CLOSES"),
++    ({"2026-12-29": True, "2026-12-28": -1}, "NO_DAILY_CLOSES"),
++    (None, "HISTORY_REQUEST_FAILED"),
++    (TimeoutError("provider test"), "HISTORY_REQUEST_FAILED"),
++])
++async def test_core_history_failure_retains_explicit_valuation_receipt_without_adding_score(monkeypatch, history, status):
++    getter = AsyncMock(side_effect=history) if isinstance(history, Exception) else AsyncMock(return_value=history)
++    monkeypatch.setattr(pricer, "get_history", getter)
++    fund = await r.fetch_fundamentals("test", retain_failure_evidence=True)
++    receipt = fund["fundamental_evidence"]
++    assert receipt["ticker"] == "TEST"
++    assert receipt["status"] == status
++    assert receipt["valuation_fundamentals_status"] == "NOT_FETCHED"
++    assert receipt["valuation_point_in_time_verified"] is False
++    assert receipt["history_provider_verified"] is False
++    assert set(receipt["fields"]) == set(receipt["unavailable"])
++    assert all(value == {"status": "NOT_FETCHED", "source": None, "as_of": None} for value in receipt["fields"].values())
++    assert not any(key in fund for key in receipt["fields"])
++    assert not fund.get("price") and not fund.get("momentum_20d_pct")
++    assert r.compute_risk(fund, [], {}, None, 0) == r.compute_risk({}, [], {}, None, 0)
++    assert r.compute_targets(fund, [], {}) == r.compute_targets({}, [], {})
++    getter.assert_awaited_once_with("test", days=25)
++
++
++@pytest.mark.asyncio
++async def test_core_non_scanner_legacy_failed_fetch_remains_empty(monkeypatch):
++    monkeypatch.setattr(pricer, "get_history", AsyncMock(side_effect=TimeoutError))
++    assert await r.fetch_fundamentals("TEST") == {}
++
++
++@pytest.mark.asyncio
++async def test_core_partial_daily_history_not_mislabeled_as_verifiable_twenty_sessions(monkeypatch):
++    monkeypatch.setattr(pricer, "get_history", AsyncMock(return_value={"2026-12-28": 10, "2026-12-29": 11}))
++    fund = await r.fetch_fundamentals("TEST", retain_failure_evidence=True)
++    receipt = fund["fundamental_evidence"]
++    assert fund["price"] == 11 and fund["momentum_20d_pct"] is None
++    assert receipt["history_session_coverage"] == "NOT_VERIFIED_COMPLETE"
++    assert receipt["momentum_basis"] == "UNAVAILABLE"
++    assert receipt["completed_close_count"] == 2
+diff --git a/backend/tests/test_earnings_release_reaction.py b/backend/tests/test_earnings_release_reaction.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_earnings_release_reaction.py
+@@ -0,0 +1,130 @@
++"""Offline synthetic receipts: no real-company or provider requests."""
++from datetime import datetime, timezone
++from unittest.mock import AsyncMock
++
++import pytest
++
++from services import earnings_engine as e, pricer, finance_toolkit_source as fmp
++
++DAY = "2026-12-23"
++PERIOD = "2026-09-30"
++NOW = datetime(2026, 12, 28, 18, tzinfo=timezone.utc)
++
++
++def proof(**changes):
++    return dict(ticker="TEST", earnings_date=DAY, fiscal_date_ending=PERIOD,
++                authority="issuer", url="https://example.invalid/actual",
++                published_at="2026-12-23T12:00:00Z", **changes)
++
++
++def evidence(receipt=None, **changes):
++    return dict(date_status="confirmed", time_status="confirmed", fiscal_date_ending=PERIOD,
++                release_evidence=[receipt or proof()]) | changes
++
++
++@pytest.mark.parametrize("item", [{}, evidence(date_status="estimated"),
++                                  evidence(time_status="scheduled"),
++                                  evidence(conflicting_dates=["2026-12-24"]),
++                                  evidence(identity_conflict=True),
++                                  evidence(dict(proof(), ticker="OTHER")),
++                                  evidence(dict(proof(), published_at="2026-12-01T12:00:00Z")),
++                                  evidence(dict(proof(), published_at="2026-12-23T20:59:00Z")),
++                                  evidence(dict(proof(), published_at="2026-12-23T21:10:00Z"))])
++async def test_unverified_release_does_not_pull_reaction(monkeypatch, item):
++    monkeypatch.setattr(e, "_now", lambda: NOW)
++    pull = AsyncMock(return_value={"2026-12-22": 10, DAY: 15})
++    monkeypatch.setattr(pricer, "get_history_range", pull)
++    value = await e._primary_post_earnings_reaction("TEST", DAY, "AM", evidence=item)
++    assert value["status"] == "unknown"
++    assert value["reaction_pct"] is None
++    pull.assert_not_awaited()
++
++
++@pytest.mark.parametrize("closes", [{DAY: 10, "2026-12-24": 12},
++                                   {"2026-12-22": 10, "2026-12-24": 12},
++                                   {"2026-12-22": 10, DAY: float("nan")},
++                                   {"2026-12-22": 0, DAY: 12},
++                                   {"2026-12-22": 10, DAY: 100}])
++async def test_missing_exact_session_or_basis(monkeypatch, closes):
++    monkeypatch.setattr(e, "_now", lambda: NOW)
++    pull = AsyncMock(return_value=closes)
++    monkeypatch.setattr(pricer, "get_history_range", pull)
++    value = await e._primary_post_earnings_reaction("TEST", DAY, "AM", evidence=evidence())
++    assert value["status"] == "unavailable" and value["reaction_pct"] is None
++    pull.assert_awaited_once_with("TEST", "2026-12-22", DAY, force=True)
++
++
++@pytest.mark.parametrize("day,slot,stamp,base,react", [
++    (DAY,"AM","2026-12-23T12:00:00Z","2026-12-22",DAY),
++    ("2026-12-24","PM","2026-12-24T18:30:00Z","2026-12-24","2026-12-28"), # NYSE early close
++])
++async def test_exact_completed_session_reaction(monkeypatch, day, slot, stamp, base, react):
++    monkeypatch.setattr(e, "_now", lambda: datetime(2026,12,29,12,tzinfo=timezone.utc))
++    pull = AsyncMock(return_value={base: 10, react: 11})
++    monkeypatch.setattr(pricer, "get_history_range", pull)
++    record = evidence(dict(proof(), earnings_date=day, published_at=stamp))
++    result = await e._primary_post_earnings_reaction("TEST", day, slot, evidence=record)
++    assert result["status"] == "complete" and result["reaction_pct"] == 10
++    assert (result["base_date"],result["reaction_date"]) == (base,react)
++    row = dict(ticker="TEST", earnings_date=day, fiscal_date_ending=PERIOD,
++               post_earnings_reaction=result, beat_probability_pct=90, earnings_setup_score=90)
++    assert e.pead_signal(row)["watch_direction"] == "BULLISH"
++    assert not e.pead_signal(row)["active"]
++    assert e._earnings_divergence(row)["type"] == "UNKNOWN"
++
++
++async def test_uncompleted_reaction(monkeypatch):
++    monkeypatch.setattr(e, "_now", lambda: NOW) # before 12/28 close
++    pull = AsyncMock(return_value={"2026-12-24": 10,"2026-12-28": 11})
++    monkeypatch.setattr(pricer, "get_history_range", pull)
++    result = await e._primary_post_earnings_reaction("TEST", "2026-12-24", "PM", evidence=evidence(
++        dict(proof(), earnings_date="2026-12-24",published_at="2026-12-24T18:30:00Z")))
++    assert result["status"] == "pending"
++    pull.assert_not_awaited()
++
++
++def test_missing_is_not_neutral_evidence():
++    beat = e._compute_beat_probability({})
++    assert beat["prob_pct"] is None and beat["iv_cheap"] is None
++    setup = e._earnings_setup({}, {}, {})
++    assert setup["score"] is None and setup["rating"] == "UNKNOWN"
++    assert e._option_strategy(setup, beat, {})["name"] == "WATCHLIST ONLY"
++    assert e._earnings_call_tone({"beat_probability_pct": 90, "revenue_growth": 1}, {"available": False})["tone"] == "UNKNOWN"
++    assert e.build_pm_candidate({"ticker": "TEST", "current_price": 10})["target_high"] is None
++
++
++def test_real_zero_preserved_and_no_imagined_miss():
++    hist = [{"quarter": "2026-09-30", "surprise_pct": None},
++            {"quarter": "2026-06-30", "surprise_pct": 0},
++            {"quarter": "2026-03-31", "surprise_pct": -1},
++            {"quarter": "2025-12-31", "surprise_pct": 10}]
++    stats = e._beat_miss_stats(hist, {})
++    assert (stats["eps_beats"], stats["eps_misses"], stats["eps_meets"],stats["unknown_count"]) == (1,1,1,1)
++    assert stats["beat_streak"] == stats["miss_streak"] == 0
++    assert e._compute_beat_probability({"eps_history": hist})["feature_count"] == 1
++
++
++async def test_fmp_surprise_missing_not_zero(monkeypatch):
++    monkeypatch.setattr(fmp,"research_bundle", AsyncMock(return_value={"ok": True,"data":{"earnings":[
++        {"date":"2026-09-30", "estimatedEPS": 0},
++        {"date":"2026-06-30", "surprisePercent":0},
++        {"date":"2026-03-31", "actualEPS":3,"estimatedEPS":2}]}}))
++    data = await fmp.earnings_context("TEST")
++    assert [x["surprise_pct"] for x in data["earnings_history"]] == [None,0,50]
++
++
++async def test_legacy_snapshot_preserves_discovery_not_false_reaction(monkeypatch):
++    from types import SimpleNamespace as Obj
++    prior = dict(week_of="2026-12-28",feature_version="3.2", created_at=NOW.isoformat(),
++                 by_day={"MONDAY":[dict(ticker="TEST", earnings_date="2026-12-28",
++                    beat_probability_pct=90, pead={"active":True}, post_earnings_reaction={"reaction_pct":10})]},
++                 earnings_divergences=[{"ticker":"TEST"}], earnings_divergence_count=1)
++    monkeypatch.setattr(e, "_now", lambda: NOW)
++    monkeypatch.setattr(e, "_target_week_window", lambda: (NOW.date(), NOW.date()))
++    monkeypatch.setattr(e, "get_db", lambda: Obj(earnings_snapshots=Obj(find_one=AsyncMock(return_value=prior))))
++    monkeypatch.setattr(e, "_BACKGROUND_REFRESH_KEYS", {"2026-12-28:0"})
++    result = await e.current_week_cached()
++    row = result["by_day"]["MONDAY"][0]
++    assert row["ticker"] == "TEST" and row["beat_probability_pct"] is None
++    assert not (row.get("pead") or {}).get("active")
++    assert result["earnings_divergences"] == []
+diff --git a/backend/tests/test_lottery_component_ablation.py b/backend/tests/test_lottery_component_ablation.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_lottery_component_ablation.py
+@@ -0,0 +1,80 @@
++from datetime import datetime,timezone
++from copy import deepcopy
++import pytest
++from services import lottery, strategy_screeners as ss, lottery_component_ablation as ab
++from test_lottery_risk_evidence import receipts
++
++NOW=datetime(2026,12,23,15,tzinfo=timezone.utc)
++
++def scenario(i=0,**changes):
++    return lottery.annotate_lottery_candidate(lottery._score_candidate({
++        "ticker":f"MOCK{i:02}","price":5,"volume":2_000_000,"relative_volume":10,
++        "change_pct":40,"shares_outstanding":1_000_000,"source":"finviz_lottery_relvol",
++        "short_float_pct":35,"earnings_this_week":True,**changes},set()),now=NOW)
++
++def test_fixed_workload_native_and_source_unchanged(monkeypatch):
++    monkeypatch.setattr(ss,"_now",lambda:NOW)
++    raw=scenario()
++    lanes=ss._lottery_family_rows([raw])
++    before=deepcopy((raw,lanes))
++    result=ab.review(raw,lanes,now=NOW)
++    assert (raw,lanes)==before
++    assert result["raw_unsupported_points"]=={"rotation":15,"float_tier":15,"catalyst":15}
++    assert result["authority"]=="OFFLINE_ONLY" and result["execution_effect"]=="none"
++    by={x["lane"]:x for x in result["lanes"]}
++    sn=by["SUPERNOVA"]
++    assert sn["remaining_unsupported_points"]=={"rotation":0,"float_tier":0,"catalyst":15}
++    assert sn["native_minus_unsupported"]==sn["native_before"]-15
++    assert "CATALYST" in sn["removed_labels"] and "ROTATION" not in sn["groups_before"]
++    c=by["CATALYST_RUNNER"]
++    assert c["remaining_unsupported_points"]==result["raw_unsupported_points"]
++    assert "ROTATION" in c["removed_labels"] and c["read_only_reported"] is True
++
++def test_verified_typed_rotation_preserved(monkeypatch):
++    monkeypatch.setattr(ss,"_now",lambda:NOW)
++    raw=scenario(ticker="SYNTH",**receipts(NOW))
++    lanes=ss._lottery_family_rows([raw])
++    result=ab.review(raw,lanes,now=NOW)
++    assert result["raw_unsupported_points"]["rotation"]==0
++    assert result["raw_unsupported_points"]["float_tier"]==0
++    assert all("ROTATION" not in x["removed_labels"] for x in result["lanes"] if x["status"]=="MEASURED_SENSITIVITY")
++
++@pytest.mark.parametrize("bad",[{"components":{}},{"score":True},{"penalties":[{"points":None}]},{"score":1}])
++def test_incomplete_or_unreconciled_native_not_scored(bad):
++    raw={**scenario(),**bad}
++    assert ab.review(raw,[],now=NOW)["status"]=="UNAVAILABLE"
++
++def test_forged_lane_and_missing_receipt_unavailable(monkeypatch):
++    monkeypatch.setattr(ss,"_now",lambda:NOW)
++    raw=scenario()
++    lanes=ss._lottery_family_rows([raw])
++    sn=next(r for r in lanes if r["source_scan"]=="lottery_supernova")
++    forged=deepcopy(sn); forged["supernova_route_evidence"]["effective_score"]=99
++    out=ab.review(raw,[forged],now=NOW)
++    assert out["lanes"][0]["status"]=="UNAVAILABLE"
++    wrong=deepcopy(sn);wrong["raw_source"]["ticker"]="OTHER"
++    assert ab.review(raw,[wrong],now=NOW)["lanes"][0]["status"]=="UNAVAILABLE"
++
++def test_attention_proxy_points_removed_without_erasing_attention(monkeypatch):
++    monkeypatch.setattr(ss,"_now",lambda:NOW)
++    raw=scenario(earnings_this_week=False,signals=["DARK_HORSE","ATTENTION"])
++    lanes=ss._lottery_family_rows([raw])
++    result=ab.review(raw,lanes,now=NOW)
++    assert result["raw_unsupported_points"]["catalyst"]==10
++    assert "ATTENTION" in raw["signal_groups"]
++    assert all("ATTENTION" in r["groups_after"] for r in result["lanes"] if r["status"]=="MEASURED_SENSITIVITY")
++
++def test_duplicate_lane_is_not_a_measured_source(monkeypatch):
++    monkeypatch.setattr(ss,"_now",lambda:NOW)
++    raw=scenario()
++    sn=next(r for r in ss._lottery_family_rows([raw]) if r["source_scan"]=="lottery_supernova")
++    assert all(p["status"]=="UNAVAILABLE" for p in ab.review(raw,[sn,deepcopy(sn)],now=NOW)["lanes"])
++
++def test_stale_previously_verified_rotation_now_unverified(monkeypatch):
++    from datetime import timedelta
++    monkeypatch.setattr(ss,"_now",lambda:NOW)
++    raw=scenario(ticker="SYNTH",**receipts(NOW))
++    lanes=ss._lottery_family_rows([raw])
++    p=next(x for x in ab.review(raw,lanes,now=NOW+timedelta(seconds=100))["lanes"] if x["lane"]=="SUPERNOVA")
++    assert p["remaining_unsupported_points"]["rotation"]>0
++    assert "ROTATION" in p["removed_labels"]
+diff --git a/backend/tests/test_lottery_evaluation_scope.py b/backend/tests/test_lottery_evaluation_scope.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_lottery_evaluation_scope.py
+@@ -0,0 +1,41 @@
++from copy import deepcopy
++from datetime import timedelta
++from unittest.mock import wraps
++import pytest
++from services import lottery, strategy_screeners as ss, day2_setup, serial_runner_setup, red_green_setup
++from test_day2_sequence_and_attribution import mark, BOOK, NOW, SESSIONS
++
++def test_exact_historic_clock_used_in_annotation():
++    row=mark(score=80,eligible=True,signals=["MOMENTUM","VOLUME"])
++    row["day2_setup"]=day2_setup.classify(row,BOOK,NOW,SESSIONS)
++    old=deepcopy(row)
++    result=lottery.annotate_lottery_candidate(row,now=NOW)
++    assert "DAY2_CONTINUATION" in result["strategy_fits"]
++    assert result["serial_runner_evidence"]["observed_at"]==NOW.isoformat()
++    assert row==old
++    late=lottery.annotate_lottery_candidate(row,now=NOW+timedelta(days=7))
++    assert "DAY2_CONTINUATION" not in late["strategy_fits"]
++
++def test_per_row_receipts_evaluated_once_and_no_cache_cross_calls(monkeypatch):
++    rows=[]
++    for i in range(40):
++        row=mark(ticker=f"TEST{i}",score=80,eligible=True,signals=["MOMENTUM","VOLUME"])
++        row["day2_setup"]=day2_setup.classify(row,BOOK,NOW,SESSIONS)
++        rows.append(row)
++    counts={}
++    for module,name in ((day2_setup,"retained_sequence"),(red_green_setup,"assess"),(serial_runner_setup,"assess")):
++        old=getattr(module,name)
++        def wrap(*a,_fn=old,_key=module.__name__,**kw):
++            counts[_key]=counts.get(_key,0)+1
++            assert kw["now"]==NOW
++            return _fn(*a,**kw)
++        monkeypatch.setattr(module,name,wrap)
++    monkeypatch.setattr(ss,"_now",lambda:NOW)
++    before=deepcopy(rows)
++    out=ss._lottery_family_rows(rows)
++    assert {r["ticker"] for r in out}=={r["ticker"] for r in rows}
++    assert sum(r["source_scan"]=="lottery_day2_continuation" and r["pm_routable"] for r in out)==40
++    assert set(counts.values())=={40}
++    assert ss._lottery_family_rows(rows)==out
++    assert set(counts.values())=={80}
++    assert rows==before
+diff --git a/backend/tests/test_sec_filing_evidence_j83.py b/backend/tests/test_sec_filing_evidence_j83.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_sec_filing_evidence_j83.py
+@@ -0,0 +1,59 @@
++"""No provider I/O: context receipts are not subject or transaction evidence."""
++import pytest
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++from services import sec_filings as sec, strategy_screeners as sc
++from services import edgartools_bridge
++
++LINK = "https://www.sec.gov/Archives/edgar/data/12345/000001234526000001/0000012345-26-000001-index.htm"
++def atom(title, link=LINK):
++    return f'<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>{title}</title><updated>2026-12-29T14:00:00Z</updated><link href="{link}"/><summary>Item 1.01</summary></entry></feed>'
++
++@pytest.mark.parametrize("title,form,issuer",[
++    ("SC 13G/A - Filer (0000012345) (Reporting)","SC 13G/A",None),
++    ("4 - Manager (0000012345) (Reporting)","Form 4",None),
++    ("4 - Subject (0000012345) (Issuer)","Form 4","0000012345"),
++    ("8-K - Company (0000012345) (Filer)","8-K","0000012345"),
++    ("8-K - Company (0000054321) (Filer)","8-K",None),
++    ("13F-HR - Manager (0000012345) (Filer)","13F-HR",None),
++])
++def test_form_and_context_not_transaction_or_acceptance(title,form,issuer):
++    row=sec._parse_atom(atom(title),"SC 13G")[0]
++    assert row["form"]==form and row["issuer_cik"]==issuer
++    assert row["accepted_at"] is None and row["filing_date"] is None
++    assert row["feed_updated_at"]=="2026-12-29T14:00:00Z"
++    assert row["accession"]=="0000012345-26-000001"
++    detail=sec._explain_filing(row)
++    assert detail["bias"]=="NEUTRAL" and detail["tradability_pct"] is None
++    assert detail["expected_effect_pct"] is None
++
++@pytest.mark.parametrize("link",[LINK.replace("sec.gov","sec.gov.evil"), LINK.replace("26000001","26000002"), "https://["])
++def test_identity_never_inferred_from_invalid_links(link):
++    row=sec._parse_atom(atom("8-K - Company (0000012345)",link),"8-K")[0]
++    assert row["issuer_cik"] is None and row["accession"] is None
++
++def test_retained_bullish_label_and_acceptance_are_not_verified():
++    old={"form":"Form 4","ticker":"XYZ","updated":"2026-12-29T14:00:00Z","accepted_at":"2026-12-29T14:00:00Z",
++         "bias":"BULLISH","expected_effect_pct":12,"tradability_pct":80,"activist":"Icahn","summary":"Insider form"}
++    row=sec._review_retained(old)
++    assert row["accepted_at"] is None and row["bias"]=="NEUTRAL"
++    assert row["expected_effect_pct"] is None and row["activist"] is None
++    assert row["summary"]==old["summary"]
++    assert sc._sec_bias(old)=="NEUTRAL"
++
++@pytest.mark.asyncio
++async def test_cluster_and_reaction_not_inferred_from_multiple_retained_forms(monkeypatch):
++    rows=[{"ticker":"XYZ","form":"Form 4","link":LINK,"updated":"2026-12-28","accepted_at":"2026-12-28","bias":"BULLISH"},
++          {"ticker":"XYZ","form":"Form 4","link":LINK.replace("000001","000002",1),"updated":"2026-12-29","accepted_at":"2026-12-29","bias":"BULLISH"}]
++    cursor=SimpleNamespace(to_list=AsyncMock(return_value=rows))
++    cursor.sort=lambda *_:cursor
++    db=SimpleNamespace(sec_filings=SimpleNamespace(find=lambda *_:cursor))
++    monkeypatch.setattr(sec,"get_db",lambda:db)
++    monkeypatch.setattr(edgartools_bridge,"company_snapshot",AsyncMock(return_value={"ok":False}))
++    reaction=AsyncMock()
++    monkeypatch.setattr(sec,"_one_month_reaction",reaction)
++    result=await sec.battle_card("XYZ")
++    assert result["insider_cluster"]["active"] is None
++    assert result["insider_cluster"]["retained_form4_count"]==2
++    assert result["reaction_summary"]["complete_count"]==0
++    reaction.assert_not_awaited()
+diff --git a/backend/tests/test_strategy_admission_display.py b/backend/tests/test_strategy_admission_display.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_strategy_admission_display.py
+@@ -0,0 +1,39 @@
++from services.strategy_screeners import _summary
++from services.telegram_events import _strategy_admission_text
++
++
++def test_admission_is_a_partition_not_an_approval_or_transport_change():
++    def row(lane, route, read_only, family="LOTTERY"):
++        return {"pm_routable": route, "read_only": read_only,
++                "strategy_scanner": {"lane": lane, "family": family}}
++    rows = [
++        row("SIGNAL_CONFLUENCE", True, False),
++        row("CATALYST_RUNNER", True, False),
++        row("SUPERNOVA", True, False),
++        row("SERIAL_RUNNER", False, True),
++        row("RED_GREEN", None, None),
++        row("DAY2", True, True),
++    ]
++    # Legacy counts deliberately reflect raw transport, not actual admission.
++    summary = _summary(rows)
++    assert summary["pm_routable"] == 4
++    assert summary["read_only"] == 2
++    assert summary["admission_counts"] == {"ordinary_candidate": 1, "pilot_only": 1, "research_only": 2, "unknown": 2}
++    assert summary["by_admission_family"]["pilot_only"] == {"LOTTERY": 1}
++    assert sum(summary["admission_counts"].values()) == summary["total"] == 6
++    text = _strategy_admission_text(summary)
++    assert "Pilot-only candidates: <b>1</b>" in text
++    assert "Ordinary PM candidates (not approvals): <b>1</b>" in text
++    assert "Research-only: <b>2</b>" in text
++
++
++def test_conflicting_nested_flags_remain_unknown():
++    summary = _summary([{"pm_routable": True, "read_only": False,
++                         "strategy_scanner": {"pm_routable": False, "lane": "SIGNAL_CONFLUENCE"}}])
++    assert summary["admission_counts"]["unknown"] == 1
++
++
++def test_old_or_inconsistent_summary_does_not_invent_an_admission_split():
++    assert "UNKNOWN" in _strategy_admission_text({"total": 1, "pm_routable": 1})
++    assert "UNKNOWN" in _strategy_admission_text({"total": 2, "admission_counts": {
++        "ordinary_candidate": 1, "pilot_only": 0, "research_only": 0, "unknown": 0}})
+diff --git a/backend/tests/test_strategy_screeners.py b/backend/tests/test_strategy_screeners.py
+--- a/backend/tests/test_strategy_screeners.py
++++ b/backend/tests/test_strategy_screeners.py
+@@ -56,7 +56,7 @@
+     assert built["pm_routable"] is False
+     assert built["strategy_scanner"]["read_only"] is True
+     assert built["strategy_scanner"]["pm_routable"] is False
+-    assert built["strategy_scanner"]["lane"] == "BEARISH_FILING"
++    assert built["strategy_scanner"]["lane"] == "NEUTRAL_FILING"
+ 
+ 
+ def test_sec_all_biases_are_research_only_contract():
+@@ -79,7 +79,7 @@
+         notes=["SEC scanner is research-only and tracked outside PM routing."],
+     )
+ 
+-    assert built["strategy_scanner"]["lane"] == "BULLISH_FILING"
++    assert built["strategy_scanner"]["lane"] == "NEUTRAL_FILING"
+     assert built["pm_routable"] is False
+     assert built["read_only"] is True
+ 
+diff --git a/frontend/src/components/CommandCenterLayout.test.jsx b/frontend/src/components/CommandCenterLayout.test.jsx
+--- a/frontend/src/components/CommandCenterLayout.test.jsx
++++ b/frontend/src/components/CommandCenterLayout.test.jsx
+@@ -1,6 +1,6 @@
+ import React from "react";
+ import { renderToString } from "react-dom/server.node";
+-import { ScanFunnel, PositionHeat, portfolioDisplayLoaded, combinedBookLoaded, GateConsole, QualityMatrix } from "./CommandCenterPage";
++import { ScanFunnel, PositionHeat, portfolioDisplayLoaded, combinedBookLoaded, GateConsole, QualityMatrix, strategyAdmissionText } from "./CommandCenterPage";
+ 
+ jest.mock("./CrtShell", () => ({ tokens: { accent: "#d7bd68", accent2: "#7df7de", muted: "#7d8796", labelLight: "#ddd" }, CrtShell: ({ children }) => <div>{children}</div> }));
+ jest.mock("sonner", () => ({ toast: jest.fn() }));
+@@ -102,3 +102,13 @@
+   monitor.display_book_receipt.options_positions_observed=false;
+   expect(combinedBookLoaded(monitor)).toBe(false);
+ });
++
++test("full-cycle summary distinguishes pilot transport from normal PM candidates", () => {
++  expect(strategyAdmissionText({strategy_candidates: 5, strategy_admission_counts: {
++    ordinary_candidate: 1, pilot_only: 2, research_only: 1, unknown: 1,
++  }})).toContain("1 ordinary PM candidates (not approvals) / 2 pilot-only / 1 research / 1 unknown");
++  expect(strategyAdmissionText({strategy_candidates: 5, pm_routable: 4})).toBe("admission split unknown");
++  expect(strategyAdmissionText({strategy_candidates: 4, strategy_admission_counts: {
++    ordinary_candidate: 1, pilot_only: 2, research_only: 1, unknown: 1,
++  }})).toBe("admission split unknown");
++});
+diff --git a/frontend/src/components/CommandCenterPage.jsx b/frontend/src/components/CommandCenterPage.jsx
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -33,6 +33,15 @@
+   return values.some(value => value == null) ? null : values.reduce((sum, value) => sum + value, 0);
+ }
+ 
++export function strategyAdmissionText(summary) {
++  const counts = summary?.strategy_admission_counts;
++  const keys = ["ordinary_candidate", "pilot_only", "research_only", "unknown"];
++  if (!counts || !keys.every(k => Number.isInteger(counts[k]) && counts[k] >= 0) ||
++      keys.reduce((total, k) => total + counts[k], 0) !== summary.strategy_candidates)
++    return "admission split unknown";
++  return `${counts.ordinary_candidate} ordinary PM candidates (not approvals) / ${counts.pilot_only} pilot-only / ${counts.research_only} research / ${counts.unknown} unknown`;
++}
++
+ const scanCommands = [
+   {
+     id: "full_terminal",
+@@ -41,7 +50,7 @@
+     method: "post",
+     complete: d => {
+       const s = d.summary || {};
+-      return `${s.core_results || 0} core / ${s.strategy_candidates || 0} strategy / ${s.options_candidates || 0} options / ${s.pm_routable || 0} PM`;
++      return `${s.core_results ?? "?"} core / ${s.strategy_candidates ?? "?"} strategy / ${s.options_candidates ?? "?"} options / ${strategyAdmissionText(s)}`;
+     },
+   },
+   { id: "main", label: "Full Signal Scan", endpoint: "/scan/run", method: "post", complete: d => `${d.results?.length || 0} targets` },
+diff --git a/frontend/src/components/Dashboard.jsx b/frontend/src/components/Dashboard.jsx
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -1,6 +1,6 @@
+ import { squeezeEvidence, rankSavedSqueezeRows } from "./SqueezeEvidence";
+ import { kronosBattleReceipt } from "./KronosBattleReceipt";
+-import { scannerBand, bandText, reportedPrice, reportedNumber, scannerScore, scannerTargetLabel, scannerRiskDisplay } from "./ScannerEntryEvidence";
++import { scannerBand, bandText, reportedPrice, reportedNumber, scannerScore, scannerTargetLabel, scannerRiskDisplay, scannerFundamentalDisplay } from "./ScannerEntryEvidence";
+ import { useEffect, useMemo, useState } from "react";
+ import { Link } from "react-router-dom";
+ import axios from "axios";
+@@ -433,6 +433,7 @@
+             const sq = r.squeeze || {};
+             const tt = r.time_target || {};
+             const riskDisplay = scannerRiskDisplay(r);
++            const fundamentalDisplay = scannerFundamentalDisplay(r);
+             const targetColor = riskDisplay.tone === "UNKNOWN" ? "#9ca3af" : risk.level === "LOW" ? "#4ade80"
+                                 : risk.level === "MEDIUM" ? accent
+                                 : risk.level === "HIGH" ? "#fb923c" : "#f87171";
+@@ -568,6 +569,7 @@
+                     color: (RISK_PILL[riskDisplay.tone] || RISK_PILL.UNKNOWN).color,
+                     borderRadius: 2, marginTop: 3, letterSpacing: "0.1em", fontWeight: 700,
+                   }}>{riskDisplay.label}</div>
++                  {fundamentalDisplay && <div title={fundamentalDisplay.detail} style={{ fontSize: 10, color: muted }}>{fundamentalDisplay.label}</div>}
+                   <div style={{ fontSize: 10, color: labelLight, letterSpacing: "0.06em" }}>SQZ {squeezeEvidence(sq).label}</div>
+                 </div>
+                 {isSel && (
+@@ -924,6 +926,26 @@
+   const n = Number(value);
+   if (!Number.isFinite(n)) return null;
+   return n <= 1 ? Math.round(n * 100) : Math.round(n);
++}
++
++export function scannerAdmissionLabel(row) {
++  const scanner = row.strategy_scanner || {};
++  const ids = [scanner.screener_id, scanner.lane, row.source_scan, row.screener_id, row.strategy_id].map(x => String(x || "").trim().toUpperCase());
++  if (ids.some(id => ["LOTTERY_CATALYST_RUNNER", "CATALYST_RUNNER"].includes(id))) return "RESEARCH-ONLY SETUP";
++  if ((scanner.pm_routable != null && row.pm_routable != null && scanner.pm_routable !== row.pm_routable) ||
++      (scanner.read_only != null && row.read_only != null && scanner.read_only !== row.read_only)) return "ADMISSION UNKNOWN";
++  if (row.read_only === true && row.pm_routable === true) return "ADMISSION UNKNOWN";
++  if (row.read_only === true || row.pm_routable === false) return "RESEARCH-ONLY SETUP";
++  const confluence = ids.some(id => ["LOTTERY_SIGNAL_CONFLUENCE", "SIGNAL_CONFLUENCE"].includes(id));
++  if (row.pm_routable === true && row.read_only === false) {
++    if (confluence) return "PILOT-ONLY CANDIDATE · NOT APPROVAL";
++    if (row.strategy_admission?.normal_pm === "RESEARCH_ONLY") return "ADMISSION UNKNOWN";
++    return "ORDINARY PM CANDIDATE · NOT APPROVAL";
++  }
++  if (confluence) return "CONFLUENCE HYPOTHESIS · ADMISSION UNKNOWN";
++  if (Array.isArray(row.strategy_fits) && row.strategy_fits.length === 1 && row.strategy_fits[0] === "SIGNAL_CONFLUENCE")
++    return "CONFLUENCE HYPOTHESIS · ADMISSION UNKNOWN";
++  return row.strategy_scanner ? "ADMISSION UNKNOWN" : null;
+ }
+ 
+ function scannerFamilyRowModel(view, row) {
+@@ -981,6 +1003,7 @@
+     entryBand,
+     stop: normalizeScannerPrice(stop),
+     route: String(route || view).replace(/_/g, " "),
++    admissionLabel: scannerAdmissionLabel(row),
+     riskLevel: riskDisplay.tone,
+     riskLabel: riskDisplay.label,
+     riskDetail: riskDisplay.detail,
+@@ -1070,6 +1093,7 @@
+             textDecoration: "none", fontFamily: "Courier New",
+           }}>${m.ticker}</Link>
+           <span style={{ fontSize: 11, color: accent, letterSpacing: "0.1em", fontWeight: 900 }}>{m.route.toUpperCase()}</span><span style={{ fontSize: 10, color: muted }}>RESEARCH ONLY</span>
++          {m.admissionLabel && <span style={{ fontSize: 10, color: muted }}>{m.admissionLabel}</span>}
+           <span style={{ fontSize: 13, color: labelLight, fontFamily: "Courier New" }}>{fmtPrice(m.price)}</span>
+           {m.dataQuality && <span style={{ fontSize: 10, color: muted, letterSpacing: "0.08em" }}>{String(m.dataQuality).toUpperCase()}</span>}
+         </div>
+@@ -1161,7 +1185,7 @@
+             <div style={{ display: "flex", flexWrap: "wrap", gap: 8, fontSize: 10, color: muted }}>
+               {m.blocked.length
+                 ? m.blocked.slice(0, 6).map(x => <span key={x} style={{ color: "#f87171" }}>{String(x).replace(/_/g, " ")}</span>)
+-                : <span>{m.strategyCase.execution_note || m.scanner.lane || "Routed into PM scoring format"}</span>}
++                : <span>{m.admissionLabel || m.strategyCase.execution_note || m.scanner.lane || "Scanner candidate; admission not verified"}</span>}
+             </div>
+           </div>
+         )}
+diff --git a/frontend/src/components/EarningsPage.jsx b/frontend/src/components/EarningsPage.jsx
+--- a/frontend/src/components/EarningsPage.jsx
++++ b/frontend/src/components/EarningsPage.jsx
+@@ -213,7 +213,7 @@
+                   </div>
+                 </div>
+                 <div style={{ marginTop: 10, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+-                  <MiniMetric label="BEAT" value={`${fmt0(r.beat_probability_pct)}%`} color={beatColor(r.beat_probability_pct)} />
++                  <MiniMetric label="BEAT HEURISTIC" value={fmt0(r.beat_probability_pct)} color={beatColor(r.beat_probability_pct)} />
+                   <MiniMetric label="IV SIGNAL" value={shortPricing(r.options_pricing_signal)} color={pricingColor(r.options_pricing_signal)} />
+                   <MiniMetric label="IMPL MOVE" value={pct(r.options?.implied_move_pct)} />
+                   <MiniMetric label="HIST MOVE" value={pct(r.historical_moves?.avg_abs_move_pct)} />
+@@ -240,7 +240,7 @@
+                       <th style={{ ...th, width: "10%" }}>TICKER</th>
+                       <th style={{ ...th, width: "22%" }}>DATE / TIME EVIDENCE</th>
+                       <th style={{ ...th, width: "13%" }}>SETUP</th>
+-                      <th style={{ ...th, width: "10%" }}>BEAT</th>
++                      <th style={{ ...th, width: "10%" }}>BEAT HEURISTIC</th>
+                       <th style={{ ...th, width: "15%" }}>MOVE</th>
+                       <th style={{ ...th, width: "11%" }}>IV</th>
+                       <th style={{ ...th, width: "9%" }}>20D</th>
+@@ -260,7 +260,7 @@
+                           {fmt0(r.earnings_setup_score)} | {shortRating(r.earnings_setup_rating)}
+                         </td>
+                         <td style={{ ...td, color: beatColor(r.beat_probability_pct), fontWeight: 900 }}>
+-                          {fmt0(r.beat_probability_pct)}%
++                          {fmt0(r.beat_probability_pct)}
+                         </td>
+                         <td style={{ ...td, color: pricingColor(r.options_pricing_signal), fontWeight: 800 }}>
+                           {pct(r.options?.implied_move_pct)} / {pct(r.historical_moves?.avg_abs_move_pct)}
+@@ -412,7 +412,7 @@
+ 
+         <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 10, marginTop: 18 }}>
+           <MiniMetric label="SETUP SCORE" value={fmt0(row.earnings_setup_score)} color={ratingColor(row.earnings_setup_rating)} />
+-          <MiniMetric label="BEAT PROB" value={`${fmt0(row.beat_probability_pct)}%`} color={beatColor(row.beat_probability_pct)} />
++          <MiniMetric label="BEAT HEURISTIC" value={fmt0(row.beat_probability_pct)} color={beatColor(row.beat_probability_pct)} />
+           <MiniMetric label="IMPLIED MOVE" value={pct(row.options?.implied_move_pct)} color={pricingColor(row.options_pricing_signal)} />
+           <MiniMetric label="HIST MOVE" value={pct(row.historical_moves?.avg_abs_move_pct)} />
+         </div>
+diff --git a/frontend/src/components/SECPage.jsx b/frontend/src/components/SECPage.jsx
+--- a/frontend/src/components/SECPage.jsx
++++ b/frontend/src/components/SECPage.jsx
+@@ -27,7 +27,12 @@
+   const p = new URLSearchParams({ days });
+   if (form) p.append("form", form);
+   const { data, error, loading, refresh: load } = useDisplayResource(`${API}/sec/filings?${p}`, 60000);
+-  const filings = useMemo(() => objectRows(data?.filings), [data]);
++  const filings = useMemo(() => objectRows(data?.filings).map(f => ({
++    ...f, bias: "NEUTRAL", tradability_pct: null, expected_effect_pct: null,
++    narrative_lock_badge: false, activist: null,
++    accepted_at: f.acceptance_status === "VERIFIED_PRIMARY_ACCEPTANCE" ? f.accepted_at : null,
++    filing_date: f.acceptance_status === "VERIFIED_PRIMARY_ACCEPTANCE" ? f.filing_date : null,
++  })), [data]);
+   const incomplete = data != null && (!Array.isArray(data.filings) || filings.length !== data.filings.length);
+   useEffect(() => { setExpanded(null); }, [form, days, data]);
+   useEffect(() => () => battleRequest.current?.abort(), []);
+@@ -77,7 +82,7 @@
+     return {
+       locked: filings.filter(f => f.narrative_lock_badge).length,
+       activist: filings.filter(f => f.form === "SC 13D" && f.activist).length,
+-      material8k: filings.filter(f => f.form === "8-K").length,
++      material8k: filings.filter(f => f.form === "8-K" && Array.isArray(f.items) && f.items.some(item => ["1.01","1.02","2.01"].includes(item))).length,
+       form4: filings.filter(f => f.form === "Form 4").length,
+       bullish: filings.filter(f => f.bias === "BULLISH").length,
+       bearish: filings.filter(f => f.bias === "BEARISH").length,
+@@ -106,9 +111,9 @@
+       {(loading || error || incomplete || pollError) && <div role={error || incomplete || pollError ? "alert" : "status"} style={{ color: "#fbbf24", marginBottom: 12 }}>{pollError || (error ? "SEC filings unavailable. Retained filings may be stale." : incomplete ? "SEC response is incomplete; only valid filings are shown." : "Loading SEC filings...")}</div>}
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label={`FILINGS - ${days}D`} value={Array.isArray(data?.filings) ? filings.length : "-"} sub="PUBLIC TICKERS" color={accent} accentBar />
+-        <Stat label="NARRATIVE LOCK" value={Array.isArray(data?.filings) ? summary.locked : "-"} sub="HIGH ALIGNMENT" color="#fbbf24" />
+-        <Stat label="ACTIVIST 13D" value={Array.isArray(data?.filings) ? summary.activist : "-"} sub="CONTROL WATCH" color="#f87171" />
+-        <Stat label="8-K MATERIAL" value={Array.isArray(data?.filings) ? summary.material8k : "-"} sub="EVENT RISK" color={accent2} />
++        <Stat label="VERIFIED DIRECTION" value="UNKNOWN" sub="BODY NOT VERIFIED" color="#fbbf24" />
++        <Stat label="ACTIVIST INTENT" value="UNKNOWN" sub="BODY NOT VERIFIED" color="#f87171" />
++        <Stat label="8-K ITEM WATCH" value={Array.isArray(data?.filings) ? summary.material8k : "-"} sub="ITEM REPORTED" color={accent2} />
+         <Stat label="FORM 4" value={Array.isArray(data?.filings) ? summary.form4 : "-"} sub="INSIDER TAPE" color="#4ade80" />
+         <Stat label="FRESHEST EDGAR" value={formatAge(summary.freshest?.ageHours)} sub="ACCEPTED AGE" color={freshnessColor(summary.freshest?.ageHours)} />
+         <Stat label="SEC SOURCE" value={error ? "STALE" : loading ? "PENDING" : incomplete ? "PARTIAL" : "STORED"} sub="EDGAR ATOM" color={error || incomplete ? "#fbbf24" : labelLight} />
+@@ -119,20 +124,20 @@
+           {summary.top ? (
+             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))", gap: 18 }}>
+               <div>
+-                <div style={eyebrow}>MOST ACTIONABLE FILING</div>
++                <div style={eyebrow}>HIGHEST CONTEXT SCORE</div>
+                 <Link to={`/ticker/${summary.top.ticker}`} style={tickerHero}>${summary.top.ticker}</Link>
+                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
+                   <span style={badge(FORM_COLORS[summary.top.form] || labelLight)}>{summary.top.form || "FILING"}</span>
+                   <span style={badge(summary.top.bias === "BULLISH" ? "#4ade80" : summary.top.bias === "BEARISH" ? "#f87171" : labelLight)}>{summary.top.bias || "UNKNOWN"}</span>
+                   {summary.top.narrative_lock_badge && <span style={badge("#fbbf24")}>NARRATIVE LOCK</span>}
+                 </div>
+-                <p style={heroCopy}>{summary.top.summary || summary.top.title || "Open the filing row for full EDGAR context."}</p>
++                <p style={heroCopy}>{summary.top.assessment_summary || summary.top.summary || summary.top.title || "Open the filing row for full EDGAR context."}</p>
+               </div>
+               <div style={miniPanel}>
+                 <SmallLine k="Company" v={summary.top.company || "-"} />
+                 <SmallLine k="Significance" v={metric(summary.top.significance, "/100")} />
+-                <SmallLine k="Tradability" v={metric(summary.top.tradability_pct, "%")} />
+-                <SmallLine k="Lock Score" v={metric(summary.top.narrative_lock_score, "/100")} />
++                <SmallLine k="Tradability (unverified)" v={metric(summary.top.tradability_pct, "%")} />
++                <SmallLine k="Context Score" v={metric(summary.top.narrative_lock_score, "/100")} />
+               </div>
+             </div>
+           ) : (
+@@ -158,11 +163,11 @@
+             <div style={sourceLine}>
+               <span>PRIMARY SOURCE</span>
+               <b>SEC EDGAR ATOM</b>
+-              <span>ACCEPTED TIMESTAMPS DRIVE FRESHNESS WHEN AVAILABLE</span>
++              <span>FEED UPDATE IS NOT ACCEPTANCE; UNKNOWN UNTIL VERIFIED</span>
+             </div>
+           </div>
+           <div style={urgentPanel}>
+-            <div style={eyebrow}>URGENT QUEUE</div>
++            <div style={eyebrow}>RECENT FILING CONTEXT</div>
+             {summary.urgent.length ? summary.urgent.map((f, i) => (
+               <Link to={`/ticker/${f.ticker}`} key={`${f.ticker}-${f.form}-${f.accepted_at || i}`} style={urgentRow}>
+                 <span style={{ color: accent, fontWeight: 900 }}>${f.ticker}</span>
+@@ -171,7 +176,7 @@
+                 <span style={{ color: labelLight }}>{f.company || f.title || "-"}</span>
+                 <span style={{ color: f.significance >= 80 ? "#4ade80" : f.significance >= 65 ? "#fbbf24" : dim, textAlign: "right" }}>{metric(f.significance)}</span>
+               </Link>
+-            )) : <div style={{ color: muted, padding: 10 }}>No urgent filings loaded.</div>}
++            )) : <div style={{ color: muted, padding: 10 }}>No filing context loaded.</div>}
+           </div>
+         </div>
+       </Card>
+@@ -222,12 +227,16 @@
+                       <tr style={{ background: "#03030680" }}>
+                         <td colSpan={7} style={{ padding: "18px 24px" }}>
+                           <Row k="SOURCE" v={f.source || "SEC EDGAR Atom"} />
+-                          <Row k="ACCEPTED" v={f.accepted_at || f.updated || "-"} />
++                          <Row k="ACCEPTED" v={f.acceptance_status === "VERIFIED_PRIMARY_ACCEPTANCE" ? f.accepted_at || "-" : "UNVERIFIED"} />
++                          <Row k="FEED UPDATE" v={f.feed_updated_at || f.updated || "-"} />
++                          <Row k="ISSUER BASIS" v={f.issuer_status || "UNVERIFIED_CONTEXT"} />
++                          <Row k="ACCESSION" v={f.accession || "-"} />
++                          <Row k="ASSESSMENT" v={f.assessment_summary || "Filing body not verified."} />
+                           <Row k="SUMMARY" v={f.summary} />
+                           <Row k="BIAS" v={f.bias} color={f.bias === "BULLISH" ? "#4ade80" : f.bias === "BEARISH" ? "#f87171" : labelLight} />
+                           <Row k="TRADABILITY" v={metric(f.tradability_pct, "%")} />
+                           <Row k="EXPECTED EFFECT" v={pct(f.expected_effect_pct)} />
+-                          <Row k="NARRATIVE LOCK" v={metric(f.narrative_lock_score, "/100")} />
++                          <Row k="CONTEXT SCORE" v={metric(f.narrative_lock_score, "/100")} />
+                           <Row k="CONCURRENT SIGNALS" v={textRows(f.concurrent_signals).join(", ") || "-"} />
+                           <Row k="EDGAR LINK" v={safeLink(f.link) ? <a href={f.link} target="_blank" rel="noreferrer" style={{ color: accent }}>{f.link}</a> : "-"} />
+                           <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 14 }}>
+@@ -361,7 +370,7 @@
+                 const r = h.reaction_30d || {};
+                 return (
+                   <tr key={`${h.form}-${h.filing_date}-${i}`} style={{ borderTop: hairline }}>
+-                    <td style={td}>{formatAccepted(h.accepted_at || h.filing_date)}</td>
++                    <td style={td}>{h.acceptance_status === "VERIFIED_PRIMARY_ACCEPTANCE" ? formatAccepted(h.accepted_at) : "UNVERIFIED"}</td>
+                     <td style={td}><span style={badge(FORM_COLORS[h.form] || labelLight)}>{h.form || "-"}</span></td>
+                     <td style={{ ...td, color: muted }}>{h.accession || "-"}</td>
+                     <td style={{ ...td, color: h.bias === "BULLISH" ? "#4ade80" : h.bias === "BEARISH" ? "#f87171" : labelLight }}>{h.bias || "UNKNOWN"}</td>
+@@ -447,7 +456,7 @@
+ }
+ 
+ function filingAgeHours(filing, now) {
+-  const stamp = filing?.accepted_at || filing?.updated || filing?.filing_date;
++  const stamp = filing?.acceptance_status === "VERIFIED_PRIMARY_ACCEPTANCE" ? filing.accepted_at : null;
+   if (!stamp) return null;
+   const parsed = new Date(stamp).getTime();
+   if (!Number.isFinite(parsed)) return null;
+diff --git a/frontend/src/components/ScannerDisplay.test.jsx b/frontend/src/components/ScannerDisplay.test.jsx
+--- a/frontend/src/components/ScannerDisplay.test.jsx
++++ b/frontend/src/components/ScannerDisplay.test.jsx
+@@ -409,3 +409,45 @@
+   expect(card.textContent).toContain("UNVERIFIED");
+   expect(card.textContent).not.toContain("LOW");
+ });
++
++test("Lottery admits confluence only as separate pilot candidate, never normal approval", async () => {
++  await act(async () => { root.render(<ScannerSubtabPanel view="lottery" rows={[
++    {...row("PILOT"), pm_routable:true, read_only:false, strategy_scanner:{lane:"SIGNAL_CONFLUENCE"}},
++    {...row("NORMAL"), pm_routable:true, read_only:false, strategy_scanner:{lane:"SUPERNOVA"}},
++    {...row("CATALYST"), pm_routable:true, read_only:false, strategy_scanner:{lane:"CATALYST_RUNNER"}},
++    {...row("LEGACY"), strategy_scanner:{lane:"SIGNAL_CONFLUENCE"}},
++  ]}/>); await flush(); });
++  const result = name => container.querySelector('[data-testid="scanner-family-row-lottery-'+name+'"]').textContent;
++  expect(result("PILOT")).toContain("PILOT-ONLY CANDIDATE · NOT APPROVAL");
++  expect(result("NORMAL")).toContain("ORDINARY PM CANDIDATE · NOT APPROVAL");
++  expect(result("CATALYST")).toContain("RESEARCH-ONLY SETUP");
++  expect(result("LEGACY")).toContain("ADMISSION UNKNOWN");
++});
++
++
++test("Core no-fundamentals receipt renders honest missing valuation coverage", async () => {
++  fixtures["/scan/latest"] = {results:[{
++    ...row("COREFAIL"), target_source:"core_model_proxy_unverified",
++    fundamental_evidence:{version:"core_fundamental_evidence_v1", ticker:"COREFAIL",
++      status:"HISTORY_REQUEST_FAILED", valuation_fundamentals_status:"NOT_FETCHED",
++      unavailable:["market_cap","trailing_eps","trailing_revenue","beta","sector","analyst_target_mean"]}
++  }]};
++  await act(async()=>{root.render(<Dashboard/>);await flush()});
++  const card=container.querySelector('[data-testid="result-row-COREFAIL"]');
++  expect(card.textContent).toContain("VALUATION NOT FETCHED · 0/6");
++  expect(card.querySelector('[title*="Daily history request failed."]').title).toContain("TTM EPS");
++  expect(card.querySelector('[title*="Daily history request failed."]').title).toContain("TTM revenue");
++});
++
++
++test("mismatched Core fundamental receipt cannot imply coverage", async () => {
++  fixtures["/scan/latest"] = {results:[{
++    ...row("COREFAIL"), target_source:"core_model_proxy_unverified",
++    fundamental_evidence:{version:"core_fundamental_evidence_v1",ticker:"OTHER",
++      status:"HISTORY_REQUEST_FAILED", valuation_fundamentals_status:"NOT_FETCHED"}
++  }]};
++  await act(async()=>{root.render(<Dashboard/>);await flush()});
++  const card=container.querySelector('[data-testid="result-row-COREFAIL"]');
++  expect(card.textContent).toContain("FUNDAMENTAL COVERAGE UNKNOWN");
++  expect(card.textContent).not.toContain("0/6");
++});
+diff --git a/frontend/src/components/ScannerEntryEvidence.js b/frontend/src/components/ScannerEntryEvidence.js
+--- a/frontend/src/components/ScannerEntryEvidence.js
++++ b/frontend/src/components/ScannerEntryEvidence.js
+@@ -70,3 +70,35 @@
+   }
+   return {label:risk.level || fallback || "—",tone:risk.level || fallback || "UNKNOWN",detail:null};
+ }
++
++// A dated close is not a dated issuer valuation profile. The scanner has no
++// authority to replace missing fundamentals with a current company snapshot.
++const valuationFields = {
++  market_cap: "Market cap", trailing_eps: "TTM EPS", trailing_revenue: "TTM revenue",
++  beta: "Beta", sector: "Sector", analyst_target_mean: "Analyst target",
++};
++export function scannerFundamentalDisplay(row) {
++  const receipt = row?.fundamental_evidence;
++  const core = row?.risk?.risk_basis?.version === "core_additive_risk_basis_v1"
++      || row?.target_source === "core_model_proxy_unverified"
++      || row?.targets?.methods?.signal_adjusted != null;
++  if (!record(receipt) || receipt.version !== "core_fundamental_evidence_v1") {
++    return core ? {label:"FUNDAMENTAL COVERAGE UNKNOWN", detail:"Saved Core row has no compatible valuation-input receipt."} : null;
++  }
++  const ticker = symbol(row?.ticker);
++  if (receipt.ticker != null && (!ticker || symbol(receipt.ticker) !== ticker)) {
++    return {label:"FUNDAMENTAL COVERAGE UNKNOWN", detail:"Saved receipt ticker does not match this row."};
++  }
++  if (receipt.valuation_fundamentals_status !== "NOT_FETCHED") {
++    return {label:"FUNDAMENTAL COVERAGE UNKNOWN", detail:"Unrecognized valuation-input receipt."};
++  }
++  const missing = Object.keys(valuationFields).filter(k => receipt.fields?.[k]?.status === "NOT_FETCHED"
++      || (Array.isArray(receipt.unavailable) && receipt.unavailable.includes(k))).map(k => valuationFields[k]);
++  const count = missing.length;
++  const close = receipt.status === "HISTORY_REQUEST_FAILED" ? "Daily history request failed."
++      : receipt.status === "NO_DAILY_CLOSES" ? "No daily closes returned; empty or unavailable history."
++      : receipt.status === "COMPLETED_DAILY_CLOSES_ONLY" ? "Historical daily closes only; provider and full session coverage not verified."
++      : "Daily history status unknown.";
++  return {label:count === 6 ? "VALUATION NOT FETCHED · 0/6" : "VALUATION NOT FETCHED",
++          detail:close + (count ? " Not fetched: " + missing.join(", ") + "." : " Field coverage unreported.")};
++}
+diff --git a/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx b/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx
+--- a/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx
++++ b/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx
+@@ -192,3 +192,15 @@
+   expect(host.querySelector('[data-testid="earnings-ZERO"]').textContent).toContain("+0.0%");
+   expect(host.textContent).toContain("LSE DEGRADED");
+ });
++
++test("SEC retained feed update is not acceptance or a directional forecast", async () => {
++  snapshot = { ...snapshot, loading: false, data: { filings: [{ticker:"ABC", form:"Form 4", accepted_at:"2026-12-29T12:00:00Z", updated:"2026-12-29T12:00:00Z", bias:"BULLISH", expected_effect_pct:11, narrative_lock_badge:true}] } };
++  await mount(SECPage);
++  await click(host.querySelector('[data-testid="sec-ABC"]'));
++  expect(host.textContent).toContain("UNVERIFIED");
++  expect(host.textContent).toContain("FEED UPDATE");
++  expect(host.textContent).toContain("ISSUER BASIS");
++  expect(host.textContent).not.toContain("+11.00%");
++  expect(host.textContent).toContain("0 BULLISH");
++  expect(host.textContent).toContain("BIASNEUTRAL");
++});
+diff --git a/frontend/src/components/TickerDisplay.test.jsx b/frontend/src/components/TickerDisplay.test.jsx
+--- a/frontend/src/components/TickerDisplay.test.jsx
++++ b/frontend/src/components/TickerDisplay.test.jsx
+@@ -218,3 +218,21 @@
+   await act(async()=>{root.render(<TickerPage/>);await flush()});
+   expect(container.textContent).toContain("SQUEEZE"+display);
+ });
++
++test("company view separates observed daily closes from unavailable Core valuation fields", async () => {
++  let calls = [];
++  axios.get.mockImplementation(url => {
++    calls.push(url);
++    return Promise.resolve({ data: url === "/api/ticker/AAA" ? {
++      ticker:"AAA",price:12.5,signal_score:7,
++      fundamental_evidence:{version:"core_fundamental_evidence_v1", ticker:"AAA",
++        status:"COMPLETED_DAILY_CLOSES_ONLY", valuation_fundamentals_status:"NOT_FETCHED",
++        unavailable:["market_cap","trailing_eps","trailing_revenue","beta","sector","analyst_target_mean"]}
++    } : {} });
++  });
++  await act(async()=>{root.render(<TickerPage/>);await flush()});
++  expect(container.textContent).toContain("VALUATION NOT FETCHED · 0/6");
++  expect(container.textContent).toContain("Historical daily closes only");
++  expect(container.textContent).toContain("TTM revenue");
++  expect(calls.filter(url=>url==="/api/ticker/AAA")).toHaveLength(1);
++});
+diff --git a/frontend/src/components/TickerPage.jsx b/frontend/src/components/TickerPage.jsx
+--- a/frontend/src/components/TickerPage.jsx
++++ b/frontend/src/components/TickerPage.jsx
+@@ -1,6 +1,6 @@
+ import { squeezeEvidence } from "./SqueezeEvidence";
+ import { kronosBattleReceipt } from "./KronosBattleReceipt";
+-import { scannerBand, bandText, scannerTargetLabel, scannerRiskDisplay } from "./ScannerEntryEvidence";
++import { scannerBand, bandText, scannerTargetLabel, scannerRiskDisplay, scannerFundamentalDisplay } from "./ScannerEntryEvidence";
+ import { useEffect, useState } from "react";
+ import { useParams, Link } from "react-router-dom";
+ import axios from "axios";
+@@ -218,6 +218,7 @@
+           </Card>
+ 
+           <Card title="PRICE TARGETS · RESEARCH ONLY">
++            {scannerFundamentalDisplay(data) && <div style={{ color: muted, fontSize: 10, marginBottom: 8 }}><strong>{scannerFundamentalDisplay(data).label}</strong><br />{scannerFundamentalDisplay(data).detail}</div>}
+             <div style={{ color: muted, fontSize: 10 }}>RESEARCH ONLY · Saved scanner evidence, not current PM authorization.</div>
+             <Row k="SCANNER ENTRY BAND" v={bandText(scannerBand(data))} />
+             <Row k="TARGET (BEAR)" v={`$${priceText(targets.target_low)}`} c="#f87171" />
