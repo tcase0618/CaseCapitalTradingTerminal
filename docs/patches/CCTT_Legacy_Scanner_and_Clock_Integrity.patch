@@ -1,0 +1,1320 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -2498,10 +2498,27 @@
+ async def tf_positions():
+     from services import trade_floor
+     db_pos = await trade_floor.open_positions_view()
+-    live = await trade_floor.list_positions()
+-    live = trade_floor.annotate_live_positions_with_stops(live, db_pos)
++    live, receipt = await trade_floor.display_legacy_positions()
++    # The receipt describes the received list, not historical local stop
++    # evidence. Keep valid broker observations if legacy annotation fails;
++    # no annotation is better than fabricated or unserializable protection.
++    if receipt["status"] == "OBSERVED":
++        try:
++            annotated = trade_floor.annotate_live_positions_with_stops(live, db_pos)
++            json.dumps(annotated, allow_nan=False)
++        except (TypeError, ValueError, OverflowError, ArithmeticError):
++            receipt["annotation_status"] = "UNAVAILABLE"
++            local_fields = {"current_stop", "stop_price", "stop_source", "below_stop",
++                            "dist_to_stop_pct", "stop_client_order_id"}
++            live = [{key: value for key, value in row.items() if key not in local_fields} for row in live]
++        else:
++            live = annotated
++            receipt["annotation_status"] = "LOCAL_HISTORY_ONLY"
++    else:
++        receipt["annotation_status"] = "NOT_OBSERVED"
+     last_log = await trade_floor.latest_scan_log()
+-    return {"db_positions": db_pos, "live_alpaca": live, "last_scan_log": last_log}
++    return {"db_positions": db_pos, "live_alpaca": live, "last_scan_log": last_log,
++            "live_alpaca_receipt": receipt}
+ 
+ 
+ @api.get("/trade_floor/regime")
+diff --git a/backend/services/trade_floor.py b/backend/services/trade_floor.py
+--- a/backend/services/trade_floor.py
++++ b/backend/services/trade_floor.py
+@@ -30,6 +30,7 @@
+ """
+ from __future__ import annotations
+ import asyncio
++import json
+ import logging
+ import os
+ from datetime import datetime, timezone, timedelta
+@@ -288,6 +289,55 @@
+             return r.json() if r.status_code == 200 else []
+     except Exception:
+         return []
++
++
++async def display_legacy_positions() -> tuple[list[dict[str, Any]], dict[str, Any]]:
++    """One existing legacy Alpaca GET, with a diagnostic receipt for display.
++
++    A returned list is only the observed payload of the selected legacy
++    endpoint, not account-identity or Public-book proof, and not permission
++    to trade. Keep the older list_positions helper's behavior for its other
++    consumers unchanged.
++    """
++    def finish(status: str, reason: str | None, rows=None, http_status=None):
++        observed = status == "OBSERVED"
++        return rows if observed else [], {
++            "version": "LEGACY_ALPACA_POSITIONS_V1", "status": status,
++            "source": "alpaca_legacy_equity", "basis": "RECEIVED_LIST_ONLY",
++            "observed_at": datetime.now(timezone.utc).isoformat(),
++            "received_count": len(rows) if observed else None,
++            "reason": reason, "http_status": http_status,
++            "research_only": True, "execution_effect": "none",
++        }
++
++    if not _alpaca_ready():
++        return finish("NOT_CONFIGURED", "credentials_not_configured")
++    try:
++        async with httpx.AsyncClient(timeout=15.0, headers=HEADERS) as c:
++            r = await c.get(f"{ALPACA_TRADE_BASE}/v2/positions")
++            if r.status_code != 200:
++                return finish("UNAVAILABLE", "http_error", http_status=r.status_code)
++            try:
++                rows = r.json()
++            except (ValueError, TypeError, OverflowError):
++                return finish("MALFORMED", "invalid_json", http_status=200)
++            # The renderer joins rows by symbol. Unidentifiable, duplicate or
++            # unserializable members cannot establish a valid received list.
++            if not isinstance(rows, list) or not all(
++                isinstance(row, dict) and isinstance(row.get("symbol"), str)
++                and row["symbol"].strip() and row["symbol"] == row["symbol"].strip()
++                for row in rows
++            ) or len({row["symbol"].upper() for row in rows}) != len(rows):
++                return finish("MALFORMED", "invalid_rows", http_status=200)
++            try:
++                json.dumps(rows, allow_nan=False)
++            except (ValueError, TypeError, OverflowError):
++                return finish("MALFORMED", "invalid_rows", http_status=200)
++            return finish("OBSERVED", None, rows, 200)
++    except httpx.TimeoutException:
++        return finish("UNAVAILABLE", "timeout")
++    except Exception:
++        return finish("UNAVAILABLE", "transport_failure")
+ 
+ 
+ async def list_orders(status: str = "all", limit: int = 100) -> list[dict[str, Any]]:
+diff --git a/backend/tests/test_legacy_alpaca_positions_receipt_j105.py b/backend/tests/test_legacy_alpaca_positions_receipt_j105.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_legacy_alpaca_positions_receipt_j105.py
+@@ -0,0 +1,88 @@
++from datetime import datetime
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++import json
++import httpx
++import pytest
++import server
++from services import trade_floor as tf
++
++ASGI_CLIENT = httpx.AsyncClient
++ROW = {"symbol":"ABC","qty":"2","current_price":"12","market_value":"24","unrealized_pl":"2"}
++DB_ROW = {"ticker":"ABC","status":"OPEN","current_stop":10.,"client_order_id":"legacy-test"}
++LOG = {"started_at":"2026-12-30T13:00:00Z","candidate_count":4}
++
++async def route(monkeypatch,kind,body=None):
++    monkeypatch.setattr(server,"_auth_required",lambda:False)
++    monkeypatch.setattr(tf,"_alpaca_ready",lambda:kind!="not_configured")
++    cursor=Mock(); cursor.sort.return_value=cursor; cursor.to_list=AsyncMock(return_value=[DB_ROW])
++    tf_trades=SimpleNamespace(find=Mock(return_value=cursor))
++    tf_scan_log=SimpleNamespace(find_one=AsyncMock(return_value=LOG))
++    monkeypatch.setattr(tf,"get_db",lambda:SimpleNamespace(tf_trades=tf_trades,tf_scan_log=tf_scan_log))
++    requests=[]
++    def wire(req):
++        requests.append((req.method,req.url.path))
++        assert req.method=='GET' and req.url.path=='/v2/positions'
++        if kind=='timeout': raise httpx.ReadTimeout('PRIVATE_TOKEN',request=req)
++        if kind=='network': raise httpx.ConnectError('PRIVATE_TOKEN',request=req)
++        if kind=='bad_json':return httpx.Response(200,content=b'not JSON PRIVATE_TOKEN')
++        if kind=='nonfinite':return httpx.Response(200,content=b'[{"symbol":"ABC","qty":NaN}]')
++        if kind=='http': return httpx.Response(body,json={"private":"PRIVATE_TOKEN"})
++        return httpx.Response(200,json=body)
++    def client(**kwargs):
++        assert kwargs['timeout']==15.0
++        return ASGI_CLIENT(transport=httpx.MockTransport(wire),timeout=kwargs['timeout'])
++    monkeypatch.setattr(tf.httpx,"AsyncClient",client)
++    async with ASGI_CLIENT(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url='http://test.invalid') as c:
++        response=await c.get('/api/trade_floor/positions')
++    tf_trades.find.assert_called_once(); cursor.to_list.assert_awaited_once_with(50); tf_scan_log.find_one.assert_awaited_once()
++    assert requests==([] if kind=='not_configured' else [('GET','/v2/positions')])
++    return response
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('kind,body,status,reason',[
++ ('not_configured',None,'NOT_CONFIGURED','credentials_not_configured'),('http',401,'UNAVAILABLE','http_error'),
++ ('http',429,'UNAVAILABLE','http_error'),('http',500,'UNAVAILABLE','http_error'),
++ ('timeout',None,'UNAVAILABLE','timeout'),('network',None,'UNAVAILABLE','transport_failure'),
++ ('bad_json',None,'MALFORMED','invalid_json'),('ok',{},'MALFORMED','invalid_rows'),
++ ('ok',[{}],'MALFORMED','invalid_rows'),('ok',[ROW,ROW],'MALFORMED','invalid_rows'),
++ ('ok',[ROW,'bad'],'MALFORMED','invalid_rows'),('nonfinite',None,'MALFORMED','invalid_rows'),
++ ('ok',[],'OBSERVED',None),('ok',[ROW],'OBSERVED',None),
++])
++async def test_actual_route_and_provider_transport_distinguish_missing_from_empty(monkeypatch,kind,body,status,reason):
++    response=await route(monkeypatch,kind,body)
++    assert response.status_code==200,response.text
++    payload=response.json(); assert payload['db_positions']==[DB_ROW] and payload['last_scan_log']==LOG
++    receipt=payload['live_alpaca_receipt']; assert receipt['version']=='LEGACY_ALPACA_POSITIONS_V1'
++    assert receipt['status']==status and receipt['reason']==reason
++    assert receipt['source']=='alpaca_legacy_equity' and receipt['research_only'] is True and receipt['execution_effect']=='none'
++    assert datetime.fromisoformat(receipt['observed_at']).tzinfo is not None
++    assert receipt['received_count']==(len(body) if status=='OBSERVED' else None)
++    assert 'PRIVATE_TOKEN' not in response.text
++    assert receipt['basis']=='RECEIVED_LIST_ONLY'
++    assert receipt['annotation_status']==('LOCAL_HISTORY_ONLY' if status=='OBSERVED' else 'NOT_OBSERVED')
++    if status=='OBSERVED' and body:
++        assert payload['live_alpaca']==tf.annotate_live_positions_with_stops(body,[DB_ROW])
++        assert payload['live_alpaca'][0]['current_stop']==10.
++    else:
++        assert payload['live_alpaca']==[]
++
++
++@pytest.mark.asyncio
++async def test_annotation_failure_does_not_erase_observed_provider_rows(monkeypatch):
++    response=await route(monkeypatch,'ok',[{**ROW,'current_price':'nan'}])
++    assert response.status_code==200
++    result=response.json(); receipt=result['live_alpaca_receipt']
++    assert receipt['status']=='OBSERVED' and receipt['received_count']==1
++    assert receipt['annotation_status']=='UNAVAILABLE'
++    assert result['live_alpaca']==[{**ROW,'current_price':'nan'}]
++    assert result['db_positions']==[DB_ROW]
++
++@pytest.mark.asyncio
++async def test_84_valid_rows_are_preserved_in_order_with_exact_existing_annotations(monkeypatch):
++    rows=[{**ROW,'symbol':f'T{i:03d}'} for i in range(83)]+[ROW]
++    response=await route(monkeypatch,'ok',rows)
++    assert response.status_code==200
++    result=response.json(); assert result['live_alpaca']==tf.annotate_live_positions_with_stops(rows,[DB_ROW])
++    assert result['live_alpaca_receipt']['received_count']==84
++    assert result['live_alpaca_receipt']['annotation_status']=='LOCAL_HISTORY_ONLY'
+diff --git a/frontend/src/components/CommandCenterLayout.test.jsx b/frontend/src/components/CommandCenterLayout.test.jsx
+--- a/frontend/src/components/CommandCenterLayout.test.jsx
++++ b/frontend/src/components/CommandCenterLayout.test.jsx
+@@ -129,3 +129,10 @@
+   expect(result).toContain("ALPACA_OPTION_PAPER: 0 SUBMITTED / -- FULL FILLS");
+   expect(result).not.toContain("99");
+ });
++
++test("J105 non-Public legacy fallback cannot interpret missing or failed receipt as known empty",()=>{
++  const receipt={version:"LEGACY_ALPACA_POSITIONS_V1",status:"OBSERVED",source:"alpaca_legacy_equity",basis:"RECEIVED_LIST_ONLY",observed_at:new Date().toISOString(),received_count:0,research_only:true,execution_effect:"none"};
++  expect(portfolioDisplayLoaded(null,{live_alpaca:[]})).toBe(false);
++  expect(portfolioDisplayLoaded(null,{live_alpaca:[],live_alpaca_receipt:{...receipt,status:"UNAVAILABLE",received_count:null}})).toBe(false);
++  expect(portfolioDisplayLoaded(null,{live_alpaca:[],live_alpaca_receipt:receipt})).toBe(true);
++});
+diff --git a/frontend/src/components/CommandCenterPage.jsx b/frontend/src/components/CommandCenterPage.jsx
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -7,6 +7,7 @@
+ import { useEffect, useMemo, useRef, useState } from "react";
+ import { Download, Search, RefreshCw } from "lucide-react";
+ import useDisplayBatch from "../hooks/useDisplayBatch";
++import { legacyAlpacaPositionsView } from "./LegacyAlpacaPositionsReceipt";
+ import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import { Link } from "react-router-dom";
+ import { API } from "../config";
+@@ -225,11 +226,11 @@
+ }
+ 
+ export function buildCommandPositions(tradeFloor, monitor, protection=null, readError=false, now=Date.now()) {
+-  const equityStops = new Map(
+-    (tradeFloor?.live_alpaca || []).map(p => [String(p.symbol || p.ticker || "").toUpperCase(), p]),
+-  );
++  const legacyView=legacyAlpacaPositionsView(tradeFloor);
++  const equityStops = new Map(legacyView.localAnnotations ? legacyView.rows.map(p => [p.symbol.toUpperCase(), p]) : []);
+   const publicBook = monitor?.equities?.broker === "public";
+-  const equityRows = Array.isArray(monitor?.equities?.positions) ? monitor.equities.positions : publicBook ? [] : tradeFloor?.live_alpaca || [];
++  const fallbackRows=legacyView.localAnnotations ? legacyView.rows : legacyView.rows.map(({current_stop,dist_to_stop_pct,below_stop,...row})=>row);
++  const equityRows = Array.isArray(monitor?.equities?.positions) ? monitor.equities.positions : publicBook ? [] : fallbackRows;
+   const equities = equityRows.map(p => {
+     const symbol = String(p.symbol || p.ticker || "").toUpperCase();
+     const publicRow=publicBook || p.asset_class==="public_equity";
+@@ -268,7 +269,7 @@
+ 
+ export function portfolioDisplayLoaded(monitor, tradeFloor) {
+   const eq = monitor?.equities;
+-  if (eq?.broker !== "public") return Array.isArray(eq?.positions) || Array.isArray(tradeFloor?.live_alpaca);
++  if (eq?.broker !== "public") return !Array.isArray(eq?.positions) && legacyAlpacaPositionsView(tradeFloor).observed;
+   const ev = eq.membership_evidence;
+   const nonnegative = n => Number.isInteger(n) && n >= 0;
+   const unique = values => values.every(v => typeof v === "string" && v.trim()) && new Set(values.map(v => v.toUpperCase())).size === values.length;
+@@ -385,7 +386,7 @@
+   const loadWarning = display.failed ? `${display.failed} DATA REQUEST(S) FAILED - LAST LOADED VALUES MAY BE OUTDATED` : "";
+ 
+   const protectionRead=useDisplayResource(`${API}/position_monitor/public_protection`,60000);
+-  const livePositions=buildCommandPositions(tradeFloor,positionMonitor,protectionRead.data,
++  const livePositions=buildCommandPositions(readStates["/trade_floor/positions"]?.error ? null : tradeFloor,positionMonitor,protectionRead.data,
+     Boolean(protectionRead.error || readStates["/position_monitor/latest"]?.error));
+   const portfolioLoaded = combinedBookLoaded(positionMonitor, Boolean(readStates["/position_monitor/latest"]?.error));
+   const portfolioTotals = useMemo(() => ({
+diff --git a/frontend/src/components/Dashboard.jsx b/frontend/src/components/Dashboard.jsx
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -7,6 +7,7 @@
+ import axios from "axios";
+ import { guardedPost } from "./guardedPost";
+ import useDisplayBatch from "../hooks/useDisplayBatch";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import { API } from "../config";
+ import { toast } from "sonner";
+ import { ChevronLeft, ChevronRight } from "lucide-react";
+@@ -29,9 +30,9 @@
+ 
+ const cls = (...x) => x.filter(Boolean).join(" ");
+ 
+-const fmtPrice = (v) => (v == null ? "—" : `$${Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 })}`);
+-const fmtPct = (v) => (v == null ? "—" : `${v >= 0 ? "+" : ""}${Number(v).toFixed(1)}%`);
+-const fmtAmt = (v) => (v == null ? "—" : `$${(Number(v) / 1e6).toFixed(1)}M`);
++const fmtPrice = v=>reportedNumber(v)==null ? "—" : `$${reportedNumber(v).toLocaleString(undefined,{maximumFractionDigits:2})}`;
++const fmtPct = v=>reportedNumber(v)==null ? "—" : `${reportedNumber(v)>=0?"+":""}${reportedNumber(v).toFixed(1)}%`;
++const fmtAmt = v=>reportedNumber(v)==null ? "—" : `$${(reportedNumber(v)/1e6).toFixed(1)}M`;
+ 
+ const SIG_TAG = {
+   insider_cluster_buy:  { label: "INSIDER",         color: "#c084fc", bg: "rgba(192,132,252,0.07)", bd: "rgba(192,132,252,0.35)" },
+@@ -61,6 +62,30 @@
+   ATTENTION:           { label: "ATTENTION",        color: "#fbbf24", bg: "rgba(251,191,36,0.07)",  bd: "rgba(251,191,36,0.28)" },
+ };
+ 
++const scannerRecord=value=>value && typeof value==="object" && !Array.isArray(value);
++const scannerText=value=>typeof value==="string" ? value : "";
++const scannerTextList=value=>Array.isArray(value) ? value.filter(item=>typeof item==="string") : [];
++const scannerIdentity=(row,core=false)=>{
++  if (!scannerRecord(row)) return "";
++  const identity=core ? row.ticker : row.ticker || row.underlying || row.symbol || row.rows?.core_scan?.ticker;
++  return typeof identity==="string" && identity.trim() ? identity : "";
++};
++const keyboardToggle=action=>event=>{
++  if (event.target===event.currentTarget && ["Enter"," "].includes(event.key)) { event.preventDefault(); action(); }
++};
++function scannerListView(raw,core=false) {
++  if (!Array.isArray(raw)) return {rows:[],available:false,partial:false,count:null};
++  const rows=raw.filter(row=>scannerIdentity(row,core));
++  let partial=rows.length!==raw.length;
++  const projected=core ? rows.map(row=>{
++    if (row.signals != null && (!Array.isArray(row.signals) || row.signals.some(value=>typeof value!=="string"))) {
++      partial=true;
++      return {...row,signals:scannerTextList(row.signals)};
++    }
++    return row;
++  }) : rows;
++  return {rows:projected,available:true,partial,count:partial?null:projected.length};
++}
+ const RISK_PILL = {
+   LOW:     { color: "#4ade80", bd: "rgba(74,222,128,0.3)" },
+   MEDIUM:  { color: "#c8a84b", bd: "rgba(200,168,75,0.3)" },
+@@ -184,7 +209,7 @@
+       ["/status", setStatus, 15000], ["/scan/latest", setScan, 15000],
+       ["/activity?limit=20", data => setActivity(Array.isArray(data) ? data : []), 15000],
+       ["/contracts?days=90&min_amount=1000000", data => setContracts(Array.isArray(data?.contracts) ? data.contracts : []), 300000],
+-      ["/congress/recent?days=30", data => setCongress(Array.isArray(data) ? data.filter(row => row?.primary_receipt && row?.disclosed_at && row?.coverage_status === "VERIFIED_PRIMARY" && row?.research_only === false) : []), 300000], ["/squeeze/leaderboard/top?limit=10", data => setSqueezeLb(rankSavedSqueezeRows(data)), 60000],
++      ["/congress/recent?days=30", data => setCongress(Array.isArray(data) ? data.filter(row => row?.primary_receipt && row?.disclosed_at && row?.coverage_status === "VERIFIED_PRIMARY" && row?.research_only === false) : []), 300000], ["/squeeze/leaderboard/top?limit=10", data => setSqueezeLb(rankSavedSqueezeRows(data)), 60000, {pureProjection:true}],
+       ["/fy/status", setFyStatus, 300000], ["/scan/preview", setPreview, 60000], ["/scan/tabs", setScanTabs, 15000],
+       ["/scan/replay_calendar?days=90", setReplayCalendar, 60000],
+       ["/scheduler/overview", setScheduler, 15000],
+@@ -192,6 +217,8 @@
+   const { refresh, failed, states: displayStates } = useDisplayBatch(API, displayReads, 15000);
+   const displayError = failed ? "Some scanner data could not refresh. Last loaded values may be outdated." : "";
+ 
++  const session=displaySessionIdentity();
++  useEffect(()=>setSelected(null),[session]);
+   useEffect(() => {
+     if (!selected) {
+       setKronosCard(null);
+@@ -203,11 +230,11 @@
+     setKronosCard(null);
+     setKronosLoading(true);
+     axios.get(`${API}/kronos/battle_card/${encodeURIComponent(selected)}`, { signal: controller.signal, timeout: 12000 })
+-      .then(r => { if (!cancelled) setKronosCard({ ticker: selected, data: r.data }); })
+-      .catch(e => { if (!cancelled) setKronosCard({ ticker: selected, data: { error: e.message } }); })
++      .then(r => { if (!cancelled && session===displaySessionIdentity()) setKronosCard({ ticker: selected, data: r.data }); })
++      .catch(e => { if (!cancelled && session===displaySessionIdentity()) setKronosCard({ ticker: selected, data: { error: e.message } }); })
+       .finally(() => { if (!cancelled) setKronosLoading(false); });
+     return () => { cancelled = true; controller.abort(); };
+-  }, [selected]);
++  }, [selected,session]);
+ 
+   const selectedKronosCard = kronosCard?.ticker === selected ? kronosCard.data : null;
+   const selectedKronosLoading = kronosLoading || Boolean(selected && kronosCard?.ticker !== selected);
+@@ -239,34 +266,33 @@
+     setDispatching(false);
+   };
+ 
+-  const results = useMemo(() => {
+-    const r = [...((scan && scan.results) || [])];
+-    r.sort((a, b) => (b.signal_score || 0) - (a.signal_score || 0));
+-    return r;
+-  }, [scan]);
+-  const ledgerCandidates = scanTabs?.ledger?.candidates || scan?.candidate_ledger?.candidates || [];
+-  const scannerTabRows = {
+-    core: results,
+-    docket: ledgerCandidates,
+-    lottery: [...(scanTabs?.tabs?.lottery || scan?.lottery_picks || [])].sort((a, b) => {
+-      const signalDelta = Number(b.independent_signal_count || 0) - Number(a.independent_signal_count || 0);
+-      if (signalDelta) return signalDelta;
+-      return Number(b.score ?? b.signal_score ?? 0) - Number(a.score ?? a.signal_score ?? 0);
+-    }),
+-    options: scanTabs?.tabs?.options || [],
+-    pharma: scanTabs?.tabs?.pharma || [],
+-    earnings: Object.values(scanTabs?.tabs?.earnings?.by_day || {}).flat(),
+-    court: scanTabs?.tabs?.case_court || [],
+-  };
+-  const scannerTabCounts = {
+-    core: results.length,
+-    docket: scanTabs?.errors?.docket ? null : ledgerCandidates.length,
+-    lottery: scanTabs?.errors?.lottery ? null : scannerTabRows.lottery.length,
+-    options: scanTabs?.errors?.options ? null : scannerTabRows.options.length,
+-    pharma: scanTabs?.errors?.pharma ? null : scannerTabRows.pharma.length,
+-    earnings: scannerTabRows.earnings.length,
+-    court: scannerTabRows.court.length,
+-  };
++  const scannerTabViews = useMemo(()=>{
++    const tabs=scanTabs?.tabs;
++    const core=scannerListView(scan?.results,true);
++    core.rows=[...core.rows].sort((a,b)=>(reportedNumber(b.signal_score)??0)-(reportedNumber(a.signal_score)??0));
++    const lottery=scannerListView(tabs?.lottery ?? scan?.lottery_picks);
++    lottery.rows=[...lottery.rows].sort((a,b)=>{
++      const delta=(reportedNumber(b.independent_signal_count)??0)-(reportedNumber(a.independent_signal_count)??0);
++      return delta || (reportedNumber(b.score??b.signal_score)??0)-(reportedNumber(a.score??a.signal_score)??0);
++    });
++    const byDay=tabs?.earnings?.by_day;
++    const buckets=scannerRecord(byDay) ? Object.values(byDay) : null;
++    const earnings=scannerListView(buckets ? buckets.filter(Array.isArray).flat() : null);
++    if(buckets?.some(bucket=>!Array.isArray(bucket))){earnings.partial=true;earnings.count=null;}
++    return {core,docket:scannerListView(scanTabs?.ledger?.candidates ?? scan?.candidate_ledger?.candidates),lottery,
++      options:scannerListView(tabs?.options),pharma:scannerListView(tabs?.pharma),earnings,court:scannerListView(tabs?.case_court)};
++  },[scan,scanTabs]);
++  const results=scannerTabViews.core.rows;
++  const scannerTabRows=Object.fromEntries(Object.entries(scannerTabViews).map(([key,view])=>[key,view.rows]));
++  const scannerTabCounts=Object.fromEntries(Object.entries(scannerTabViews).map(([key,view])=>[
++    key,displayStates[key==="core"?"/scan/latest":"/scan/tabs"]?.error || scanTabs?.errors?.[key==="court"?"case_court":key] ? null : view.count
++  ]));
++  useEffect(()=>{
++    if(selected && !(scannerTabViews[scannerView]?.rows || []).some(row=>{
++      const id=scannerIdentity(row,scannerView==="core");
++      return (scannerView==="core"?id:id.toUpperCase())===selected;
++    })) setSelected(null);
++  },[selected,scannerView,scannerTabViews]);
+   const scannerNewStats = scanTabs?.new_since_previous || {};
+ 
+   const countValue = v => Number.isInteger(v) && v >= 0 ? v : "—";
+@@ -335,7 +361,7 @@
+               { label: "UNIVERSE SWEPT", v: countValue(scan?.universe_size),
+                 sub: `INSIDER ${counts.insider} · SHORT ${counts.short} · GOV ${counts.gov}`,
+                 color: accent, isPrimary: true },
+-              { label: "TARGETS ACQUIRED", v: countValue(scan?.pre_filter_passed), sub: `${Array.isArray(scan?.results) ? scan.results.length : "—"} ANALYZED`, color: "#fff" },
++              { label: "TARGETS ACQUIRED", v: countValue(scan?.pre_filter_passed), sub: `${scannerTabCounts.core ?? "—"} ANALYZED`, color: "#fff" },
+               { label: "INSIDER SIGNALS", v: counts.insider, sub: "OPENINSIDER", color: "#c084fc" },
+               { label: "SHORT SIGNALS", v: counts.short, sub: "FINVIZ · SAVED COUNT",
+                 color: "#f87171" },
+@@ -399,7 +425,7 @@
+             <span style={{ fontSize: 8, color: dim, letterSpacing: "0.14em" }}>ACTIVE INTELLIGENCE</span>
+             <div style={{ flex: 1, height: 1, margin: "0 16px", background: "rgba(200,168,75,0.15)" }} />
+             <span style={{ fontSize: 8, color: accent, letterSpacing: "0.1em" }}>
+-              {scannerView === "calendar" ? "PERSISTED SNAPSHOT REPLAY" : scannerView === "core" ? `SHOWING ${results.length} OF ${scan?.pre_filter_passed || 0} TARGETS` : `${scannerTabCounts[scannerView] ?? "--"} ${scannerView.toUpperCase()} ROWS`}
++              {scannerView === "calendar" ? "PERSISTED SNAPSHOT REPLAY" : scannerView === "core" ? `SHOWING ${scannerTabCounts.core ?? "—"} OF ${countValue(scan?.pre_filter_passed)} TARGETS` : `${scannerTabCounts[scannerView] ?? "--"} ${scannerView.toUpperCase()} ROWS`}
+             </span>
+             <button data-testid="run-scan-button" onClick={runScan} disabled={scanning}
+               style={{
+@@ -423,7 +449,7 @@
+ 
+           {scannerView !== "court" && <ScannerNewStockGraphic
+             view={scannerView}
+-            stat={scannerNewStats[scannerView] || { count: null, tickers: [], total: scannerTabCounts[scannerView] ?? null }}
++            stat={scannerTabCounts[scannerView] != null ? scannerNewStats[scannerView] || { count: null, tickers: [], total: scannerTabCounts[scannerView] } : {count:null,tickers:[],total:null}}
+           />}
+ 
+           {scannerView === "calendar" && <ScannerSnapshotCalendar data={replayCalendar} />}
+@@ -432,7 +458,9 @@
+             <ScannerSubtabPanel
+               key={scannerView}
+               view={scannerView}
+-              loaded={scanTabs != null || (scannerView === "docket" && scan?.candidate_ledger != null)}
++              loaded={scannerTabViews[scannerView]?.available}
++              partial={scannerTabViews[scannerView]?.partial}
++              stale={Boolean(displayStates["/scan/tabs"]?.error)}
+               rows={scannerTabRows[scannerView] || []}
+               errors={scanTabs?.errors || {}}
+               sourceScope={scanTabs?.cache?.source_scopes?.[scannerView]}
+@@ -444,7 +472,9 @@
+           )}
+ 
+           {/* Stock rows */}
+-          {scannerView === "core" && results.length === 0 && (
++          {scannerView === "core" && displayStates["/scan/latest"]?.error && <div role="status" style={{padding:12,color:muted}}>CORE REFRESH FAILED · LAST LOADED ROWS MAY BE OUTDATED</div>}
++          {scannerView === "core" && (!scannerTabViews.core.available || scannerTabViews.core.partial) && <div role="status" style={{padding:12,color:muted}}>{scannerTabViews.core.available ? "CORE SCAN SNAPSHOT INCOMPLETE · VALID RETURNED ROWS ONLY" : "CORE SCAN SNAPSHOT UNAVAILABLE"}</div>}
++          {scannerView === "core" && scannerTabViews.core.available && !scannerTabViews.core.partial && !displayStates["/scan/latest"]?.error && results.length === 0 && (
+             <div style={{ padding: 40, textAlign: "center", color: dim, fontSize: 11 }}>
+               NO TARGETS ACQUIRED — RUN SCAN TO BEGIN
+             </div>
+@@ -463,6 +493,7 @@
+             return (
+               <div key={r.ticker} data-testid={`result-row-${r.ticker}`}
+                 onClick={() => setSelected(isSel ? null : r.ticker)}
++                tabIndex={0} aria-expanded={isSel} onKeyDown={keyboardToggle(()=>setSelected(isSel ? null : r.ticker))}
+                 style={{
+                   display: "grid", gridTemplateColumns: "56px 1fr 130px",
+                   borderBottom: hairlineLight, cursor: "pointer",
+@@ -475,8 +506,7 @@
+ 
+                 {/* Confidence */}
+                 <div style={{ padding: "16px 0 16px 16px", display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}>
+-                  <ScoreRing score={r.signal_score || 0} />
+-                  <StrengthBars score={r.signal_score || 0} />
++                  {reportedNumber(r.signal_score)==null ? <span aria-label="Source score unavailable">—</span> : <><ScoreRing score={reportedNumber(r.signal_score)} /><StrengthBars score={reportedNumber(r.signal_score)} /></>}
+                 </div>
+ 
+                 {/* Main */}
+@@ -487,7 +517,7 @@
+                       textDecoration: "none", fontFamily: "Courier New",
+                     }}>${r.ticker}</Link>
+                     {r.fy_multiplier_applied && <span style={{ fontSize: 9, color: accent, marginLeft: 10 }}>FY×1.5</span>}
+-                    <span style={{ fontSize: 13, color: dim, marginLeft: 10 }}>{r.sector || ""}</span><span style={{ fontSize: 10, color: muted, marginLeft: 8 }}>RESEARCH ONLY</span>
++                    <span style={{ fontSize: 13, color: dim, marginLeft: 10 }}>{scannerText(r.sector)}</span><span style={{ fontSize: 10, color: muted, marginLeft: 8 }}>RESEARCH ONLY</span>
+                     <span style={{ fontSize: 13, color: labelLight, marginLeft: 10, fontFamily: "Courier New" }}>{fmtPrice(r.price)}</span>
+                     {r.options?.crush_risk === "SEVERE" || r.options?.crush_risk === "HIGH" ? (
+                       <span style={{
+@@ -499,8 +529,8 @@
+                     ) : null}
+                   </div>
+                   <div style={{ display: "flex", flexWrap: "wrap", gap: 5, margin: "7px 0 9px" }}>
+-                    {(r.signals || []).map(s => {
+-                      const m = SIG_TAG[s] || { label: s, color: muted, bg: "rgba(255,255,255,0.03)", bd: "rgba(255,255,255,0.1)" };
++                    {scannerTextList(r.signals).map(s => {
++                      const m = (Object.hasOwn(SIG_TAG,s) ? SIG_TAG[s] : null) || { label: s, color: muted, bg: "rgba(255,255,255,0.03)", bd: "rgba(255,255,255,0.1)" };
+                       return (
+                         <span key={s} style={{
+                           fontSize: 10, padding: "3px 9px", border: `0.5px solid ${m.bd}`,
+@@ -513,14 +543,15 @@
+                   <div style={{
+                     fontSize: 13, color: "#e5e7eb", lineHeight: 1.7, marginBottom: 9,
+                     display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden",
+-                  }}>{r.thesis}</div>
++                  }}>{scannerText(r.thesis)}</div>
+                   <div style={{ display: "flex", gap: 18, flexWrap: "wrap", fontSize: 10, color: dim, letterSpacing: "0.08em" }}>
+                     <span>SCANNER ENTRY BAND <span style={{ color: labelLight }}>{bandText(scannerBand(r))}</span></span>
+                     {tt.target_date && <span>HOLD <span style={{ color: labelLight }}>{tt.hold_period_low}–{tt.hold_period_high}d</span></span>}
+                     <span>SQUEEZE <span style={{ color: labelLight }}>{squeezeEvidence(sq).label}</span></span>
+-                    {r.learning_score != null && <span>CASE SCORE <span style={{ color: accent, fontWeight: 700 }}>{r.learning_score}</span></span>}
++                    {r.learning_score != null && <span>CASE SCORE <span style={{ color: accent, fontWeight: 700 }}>{reportedNumber(r.learning_score) ?? "—"}</span></span>}
+                     {r.trade_score != null && (() => {
+-                      const ts = Number(r.trade_score), ls = r.learning_score != null ? Number(r.learning_score) : null;
++                      const ts = reportedNumber(r.trade_score), ls = reportedNumber(r.learning_score);
++                      if(ts==null)return null;
+                       // Compare at 1-decimal precision to match displayed values
+                       const tsR = Math.round(ts * 10), lsR = ls != null ? Math.round(ls * 10) : null;
+                       const c = lsR == null ? accent : tsR > lsR ? "#4ade80" : tsR < lsR ? "#f87171" : accent;
+@@ -695,7 +726,7 @@
+             display: "grid", gridTemplateColumns: "repeat(4, 1fr)", marginTop: "auto",
+           }}>
+             {[
+-              { idx: "01", label: "TOP PICK", t: topPick, detail: topPick ? `${topPick.signal_score}/10 · ${fmtPct(topPick.targets?.upside_blended)}` : "—" },
++              { idx: "01", label: "TOP PICK", t: topPick, detail: topPick ? `${reportedNumber(topPick.signal_score) ?? "—"}/10 · ${fmtPct(topPick.targets?.upside_blended)}` : "—" },
+               { idx: "02", label: "SQUEEZE WATCH", t: sqWatch, detail: sqWatch ? `${squeezeEvidence(sqWatch.squeeze).label} · ${fmtPrice(sqWatch.targets?.target_blended)}` : "UNKNOWN" },
+               { idx: "03", label: "GOV PLAY", t: govPlay, detail: govPlay ? `${fmtAmt(govPlay.contracts?.[0]?.amount)} · ${fmtPct(govPlay.targets?.upside_blended)}` : "—" },
+               { idx: "04", label: "CATALYST WATCH", t: catalystWatch, detail: catalystWatch ? `${catalystWatch.time_target?.target_date} · ${(catalystWatch.signals || [])[0] || "—"}` : "—" },
+@@ -793,9 +824,14 @@
+ }
+ 
+ function ScannerSnapshotCalendar({ data }) {
+-  const days = data?.calendar || [];
++  const raw=data?.calendar;
++  const dayValid=day=>scannerRecord(day) && typeof day.date==="string" && /^\d{4}-\d{2}-\d{2}$/.test(day.date)
++    && ["new_tickers","universe_size","scan_count"].every(key=>Number.isSafeInteger(day[key]) && day[key]>=0);
++  const days=Array.isArray(raw) ? raw.filter(dayValid) : [];
++  const partial=Array.isArray(raw) && days.length!==raw.length;
+   const byDate = Object.fromEntries(days.map(day => [day.date, day]));
+-  const end = data?.date_end ? new Date(`${data.date_end}T12:00:00`) : new Date();
++  const dateEnd=typeof data?.date_end==="string" && /^\d{4}-\d{2}-\d{2}$/.test(data.date_end) ? new Date(`${data.date_end}T12:00:00`) : null;
++  const end=dateEnd && Number.isFinite(dateEnd.getTime()) ? dateEnd : new Date();
+   const start = new Date(end);
+   start.setDate(start.getDate() - 41);
+   const cells = [];
+@@ -814,10 +850,11 @@
+           <div style={{ color: accent, fontSize: 11, letterSpacing: "0.14em", fontWeight: 700 }}>REPLAYABLE SCAN SNAPSHOTS</div>
+           <div style={{ color: muted, fontSize: 9, marginTop: 5 }}>PERSISTED SCANS · DAILY UNIQUE COUNTS · NO LIVE REFRESH</div>
+         </div>
+-        <div style={{ color: muted, fontSize: 9 }}>{data?.date_start || "—"} → {data?.date_end || "—"}</div>
+-      </div>
+-      {!data ? <div style={{ color: muted, padding: 24, textAlign: "center" }}>LOADING SNAPSHOT CALENDAR...</div> : (
++        <div style={{ color: muted, fontSize: 9 }}>{scannerText(data?.date_start) || "—"} → {scannerText(data?.date_end) || "—"}</div>
++      </div>
++      {!Array.isArray(raw) ? <div role="status" style={{ color: muted, padding: 24, textAlign: "center" }}>SNAPSHOT CALENDAR UNAVAILABLE</div> : (
+         <>
++          {partial && <div role="status">SNAPSHOT CALENDAR INCOMPLETE · VALID DAYS ONLY</div>}
+           <div className="workspace-calendar-weekdays" style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: 5, color: dim, fontSize: 9, letterSpacing: "0.08em", marginBottom: 6 }}>
+             {["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"].map(day => <span key={day}>{day}</span>)}
+           </div>
+@@ -868,7 +905,7 @@
+     <div style={scannerTabsWrap}>
+       <div className="workspace-scanner-tabs" style={scannerTabs}>
+         {tabs.map(([key, label]) => (
+-          <button key={key} onClick={() => onChange(key)} style={scannerTabBtn(active === key)}>
++          <button key={key} aria-pressed={active===key} data-testid={`scanner-tab-${key}`} onClick={() => onChange(key)} style={scannerTabBtn(active === key)}>
+             <span>{label}</span>
+             <b>{["court", "congress"].includes(key) && !counts[key] ? "--" : counts[key] ?? "--"}</b>
+           </button>
+@@ -881,7 +918,7 @@
+   );
+ }
+ 
+-export function ScannerSubtabPanel({ view, rows, errors, selected, onSelect, kronosCard, kronosLoading, loaded = true, sourceScope }) {
++export function ScannerSubtabPanel({ view, rows, errors, selected, onSelect, kronosCard, kronosLoading, loaded = true, sourceScope, partial=false, stale=false }) {
+   const [page, setPage] = useState(0);
+   useEffect(() => { setPage(0); }, [view]);
+   const lastPage = Math.max(0, Math.ceil(rows.length / 80) - 1);
+@@ -892,12 +929,12 @@
+     <div style={scannerPanel}>
+       <div style={scannerPanelHead}>
+         <span>{view === "docket" ? "UNIFIED CANDIDATE LEDGER" : `${view.toUpperCase()} SCAN VIEW`}</span>
+-        <small>{error ? `DEGRADED: ${error}` : !loaded ? "UNAVAILABLE" : view === "court" && !rows.length ? "NOT PROVIDED" : sourceScope === "EARLIER" ? "EARLIER RETAINED SNAPSHOT" : sourceScope && sourceScope !== "MATCHED" ? "UNBOUND RETAINED SNAPSHOT" : "STORED SNAPSHOT"}</small>
++        <small>{error ? `DEGRADED: ${error}` : !loaded ? "UNAVAILABLE" : stale ? "LAST LOADED · REFRESH FAILED" : partial ? "INCOMPLETE · VALID RETURNED ROWS ONLY" : view === "court" && !rows.length ? "NOT PROVIDED" : sourceScope === "EARLIER" ? "EARLIER RETAINED SNAPSHOT" : sourceScope && sourceScope !== "MATCHED" ? "UNBOUND RETAINED SNAPSHOT" : "STORED SNAPSHOT"}</small>
+       </div>
+       {!rows.length ? (
+         <div style={scannerEmpty}>
+           {view === "court" ? <>CASE COURT IS NOT PROVIDED BY THE SCANNER SNAPSHOT. <Link to="/case-court" style={{ color: accent }}>OPEN CASE COURT</Link></>
+-            : !loaded || error ? "SCAN SNAPSHOT UNAVAILABLE" : "NO ROWS IN STORED SNAPSHOT FOR THIS SCAN FAMILY"}
++            : !loaded || error || partial || stale ? "SCAN SNAPSHOT UNAVAILABLE" : "NO ROWS IN STORED SNAPSHOT FOR THIS SCAN FAMILY"}
+         </div>
+       ) : (
+         <div style={scannerCompactRows}>
+@@ -926,10 +963,10 @@
+ 
+ function normalizeScannerSignals(value) {
+   if (!value) return [];
+-  if (Array.isArray(value)) return value.filter(Boolean).map(String);
+-  if (value instanceof Set) return Array.from(value).filter(Boolean).map(String);
++  if (Array.isArray(value)) return scannerTextList(value);
++  if (value instanceof Set) return scannerTextList(Array.from(value));
+   if (typeof value === "object") return Object.keys(value).filter(Boolean);
+-  return [String(value)];
++  return typeof value==="string" ? [value] : [];
+ }
+ 
+ function normalizeScannerPrice(value) {
+@@ -969,7 +1006,7 @@
+ }
+ 
+ function scannerFamilyRowModel(view, row) {
+-  const ticker = row.ticker || row.underlying || row.symbol || row.rows?.core_scan?.ticker || "-";
++  const ticker = scannerIdentity(row) || "-";
+   const scanner = row.strategy_scanner || row.source_scan || {};
+   const strategyCase = row.strategy_case || {};
+   const options = row.options || {};
+@@ -1090,6 +1127,7 @@
+     <div
+       data-testid={`scanner-family-row-${view}-${m.ticker}`}
+       onClick={() => onSelect?.(isSel ? null : m.ticker)}
++      tabIndex={0} aria-expanded={isSel} onKeyDown={keyboardToggle(()=>onSelect?.(isSel ? null : m.ticker))}
+       style={{
+         display: "grid",
+         gridTemplateColumns: "56px minmax(0, 1fr) minmax(0, 130px)",
+@@ -1121,7 +1159,7 @@
+         <div style={{ display: "flex", flexWrap: "wrap", gap: 5, margin: "7px 0 9px" }}>
+           {tagList.map(s => {
+             const key = String(s);
+-            const tag = SIG_TAG[key] || { label: key.replace(/_/g, " "), color: muted, bg: "rgba(255,255,255,0.03)", bd: "rgba(255,255,255,0.1)" };
++            const tag = (Object.hasOwn(SIG_TAG,key) ? SIG_TAG[key] : null) || { label: key.replace(/_/g, " "), color: muted, bg: "rgba(255,255,255,0.03)", bd: "rgba(255,255,255,0.1)" };
+             return (
+               <span key={key} style={{
+                 fontSize: 10, padding: "3px 9px", border: `0.5px solid ${tag.bd}`,
+@@ -1376,7 +1414,7 @@
+ function CollapsiblePanel({ title, children, isOpen, onToggle, testid, action = null }) {
+   return (
+     <div data-testid={testid} style={{ borderBottom: hairlineLight }}>
+-      <div onClick={onToggle} style={{
++      <div onClick={onToggle} tabIndex={0} aria-expanded={isOpen} onKeyDown={keyboardToggle(onToggle)} style={{
+         padding: "12px 20px", display: "flex", justifyContent: "space-between", alignItems: "center",
+         cursor: "pointer", borderBottom: isOpen ? hairlineLight : "none",
+         background: isOpen ? cardBg : "transparent",
+diff --git a/frontend/src/components/EarlyFindingClockReceipt.test.jsx b/frontend/src/components/EarlyFindingClockReceipt.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/EarlyFindingClockReceipt.test.jsx
+@@ -0,0 +1,71 @@
++import { act } from "react";
++import { createRoot } from "react-dom/client";
++import axios from "axios";
++import { API } from "../config";
++import { displayResource } from "../hooks/useDisplayResource";
++import EarlyFindingPage from "./EarlyFindingPage";
++
++jest.mock("axios", () => ({ get: jest.fn(), defaults: { headers: { common: {} } } }));
++jest.mock("./CrtShell", () => ({ tokens: {}, CrtShell: ({ children }) => children, Card: ({ children, action }) => <section>{action}{children}</section>, Stat: ({label,value}) => <span>{label}: {value}</span> }));
++const now="2026-12-29T03:57:00.000Z", latest="2026-12-29T03:50:00.000100Z", asOf="2026-12-29T03:57:00.000100Z";
++const url=API+"/scan/early_finding";
++function receipt(ticker="KEEP", as_of=asOf, scan=latest){return {as_of,latest:scan,latest_count:1,snapshots:24,rows:[{ticker,events:[{at:scan,index:0,signals:["one","two"],period:"Current session",screen:"Pass",price:2,quoted:null}]}]};}
++let resource;
++async function request(data){axios.get.mockResolvedValueOnce({data});await resource.refresh(true);return resource.getSnapshot();}
++beforeEach(()=>{jest.useFakeTimers();jest.setSystemTime(new Date(now));sessionStorage.clear();localStorage.clear();axios.get.mockReset();resource=displayResource(url,60000);});
++afterEach(()=>{resource.dispose();jest.useRealTimers();});
++
++const malformed=[
++ ["latest is later than source receipt within same millisecond",()=>receipt("BAD","2026-12-29T03:57:00.000200Z","2026-12-29T03:57:00.000900Z")],
++ ["quote follows event within same millisecond",()=>{const d=receipt("BAD","2026-12-29T03:57:00.000200Z");d.rows[0].events[0].quoted="2026-12-29T03:50:00.000900Z";return d;}],
++ ["same index conflicts at microsecond precision",()=>{const d=receipt("BAD","2026-12-29T03:57:00.000200Z");d.rows.push({ticker:"OTHER",events:[{...d.rows[0].events[0],at:"2026-12-29T03:50:00.000200Z"}]});d.latest_count=2;return d;}],
++ ["quote calendar rollover",()=>{const d=receipt("BAD","2026-12-29T03:57:00.000200Z");d.rows[0].events[0].quoted="2026-02-30T03:50:00Z";return d;}],
++ ["latest calendar rollover",()=>receipt("BAD","2026-12-29T03:57:00.000200Z","2026-02-30T03:50:00Z")],
++ ["non-leap February 29",()=>receipt("BAD","2026-12-29T03:57:00.000200Z","2026-02-29T03:50:00Z")],
++ ["hour rollover",()=>receipt("BAD","2026-12-29T03:57:00.000200Z","2026-12-27T24:00:00Z")],
++ ["receipt future tolerance exceeded by microsecond",()=>receipt("BAD","2026-12-29T04:12:00.000001Z")],
++];
++test.each(malformed)("%s retains last real receipt without restarting clock",async(_,make)=>{
++ const good=receipt(),before=await request(good);expect(before.data).toEqual(good);
++ const rejected=await request(make());expect(rejected.data).toBe(before.data);expect(rejected.updatedAt).toBe(before.updatedAt);expect(rejected.error).toBeInstanceOf(Error);expect(rejected.error.code).toBeUndefined();
++ jest.advanceTimersByTime(1);const next=receipt("RECOVER","2026-12-29T03:57:00.000300Z");const recovered=await request(next);expect(recovered.data).toEqual(next);expect(recovered.error).toBeNull();expect(recovered.updatedAt).toBeGreaterThan(before.updatedAt);expect(axios.get).toHaveBeenCalledTimes(3);
++});
++test("impossible receipt calendar is unavailable on first read",async()=>{
++ const d=receipt("BAD","2026-11-31T03:57:00Z","2026-11-30T03:50:00Z");const r=await request(d);
++ expect(r.data).toBeNull();expect(r.updatedAt).toBeNull();expect(r.error).toBeInstanceOf(Error);
++});
++test("valid distinct same-millisecond scan indices and equal offset spellings survive",async()=>{
++ const d=receipt("KEEP",asOf,"2026-12-29T03:50:00.000900Z");
++ d.rows[0].events.push({...d.rows[0].events[0],index:1,at:"2026-12-29T03:50:00.000100Z",quoted:"2026-12-28T22:50:00.0001000-05:00"});
++ d.rows.push({ticker:"SECOND",events:[{...d.rows[0].events[1],at:"2026-12-28T22:50:00.0001000-05:00"}]});
++ const accepted=await request(d);expect(accepted.data).toEqual(d);expect(accepted.error).toBeNull();
++});
++test("valid Gregorian leap day and exact future tolerance boundary remain accepted",async()=>{
++ const d=receipt("KEEP","2026-12-29T04:12:00.000000Z","2024-02-29T03:50:00Z");const r=await request(d);expect(r.data).toEqual(d);expect(r.error).toBeNull();
++});
++test("mounted Early Finding page shows retained ticker on same-ms invalid quote then recovers",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;const host=document.createElement("div");document.body.appendChild(host);const root=createRoot(host);
++ try{
++  await request(receipt());await act(async()=>root.render(<EarlyFindingPage/>));expect(host.textContent).toContain("KEEP");
++  const bad=receipt("BAD","2026-12-29T03:57:00.000200Z");bad.rows[0].events[0].quoted="2026-12-29T03:50:00.000900Z";
++  await act(async()=>{await request(bad)});expect(host.textContent).toContain("Latest read failed");expect(host.textContent).toContain("KEEP");expect(host.textContent).not.toContain("BAD");
++  await act(async()=>{jest.advanceTimersByTime(1);await request(receipt("RECOVER","2026-12-29T03:57:00.000300Z"))});expect(host.textContent).toContain("RECOVER");expect(host.textContent).not.toContain("Latest read failed");expect(axios.get).toHaveBeenCalledTimes(3);
++ }finally{await act(async()=>root.unmount());host.remove();}
++});
++
++test("same older index must bind exact source time even when both precede latest",async()=>{
++ const d=receipt();const prior={...d.rows[0].events[0],index:1,at:"2026-12-29T03:49:00.000100Z"};
++ d.rows[0].events.push(prior);d.rows.push({ticker:"SECOND",events:[{...prior,at:"2026-12-29T03:49:00.000200Z"}]});
++ const r=await request(d);expect(r.data).toBeNull();expect(r.error).toBeInstanceOf(Error);
++});
++test("separate ticker rows may contain distinct chronologically ordered older same-ms scans",async()=>{
++ const d=receipt();const prior={...d.rows[0].events[0],index:1,at:"2026-12-29T03:49:00.000200Z"};
++ d.rows[0].events.push(prior);d.rows.push({ticker:"SECOND",events:[{...prior,index:2,at:"2026-12-29T03:49:00.000100Z"}]});
++ const accepted=await request(d);expect(accepted.data).toEqual(d);expect(accepted.error).toBeNull();
++});
++test.each(["1900-02-29T03:50:00Z","2026-04-31T03:50:00Z","2026-12-28T03:60:00Z","2026-12-28T03:50:60Z","2026-12-28T03:50:00+24:00"])("invalid calendar or time component %s cannot become a source receipt",async bad=>{
++ const r=await request(receipt("BAD",asOf,bad));expect(r.data).toBeNull();expect(r.error).toBeInstanceOf(Error);
++});
++test("century leap day 2000 is valid and not lost to strict calendar validation",async()=>{
++ const d=receipt("KEEP",asOf,"2000-02-29T03:50:00Z");const r=await request(d);expect(r.data).toEqual(d);expect(r.error).toBeNull();
++});
+diff --git a/frontend/src/components/LearningDisplayEvidence.js b/frontend/src/components/LearningDisplayEvidence.js
+--- a/frontend/src/components/LearningDisplayEvidence.js
++++ b/frontend/src/components/LearningDisplayEvidence.js
+@@ -31,10 +31,21 @@
+ export function weightHistory(raw) {
+   if (!Array.isArray(raw)) return {data:[],keys:[],series:{},available:false,verified:0,rejected:0,duplicates:0};
+   const groups=new Map(), seen=new Map(), conflicts=new Set();
++  // The retained history endpoint orders rows by ts. Adjacent weights can
++  // share one exact source clock; one call-local slot avoids repeated
++  // validation without retaining an unbounded timestamp map or any clock
++  // across different receipts. Freshness/browser time is not cached.
++  let previousRawClock, previousCanonicalClock;
+   let rejected=0,duplicates=0;
+   for (const row of raw) {
+     if (!record(row) || !identifier(row.weight_key) || finite(row.new_value)===null) {rejected++;continue;}
+-    const ts=canonicalUtcReceiptClock(row.ts);
++    const rawClock=row.ts;
++    const ts=typeof rawClock==="string" && rawClock===previousRawClock
++      ? previousCanonicalClock : canonicalUtcReceiptClock(rawClock);
++    if (typeof rawClock==="string") {
++      previousRawClock=rawClock;
++      previousCanonicalClock=ts;
++    }
+     if (!ts) {rejected++;continue;}
+     const id=JSON.stringify([ts,row.weight_key]);
+     if (seen.has(id)) {
+diff --git a/frontend/src/components/LearningDisplayEvidenceMemo.test.js b/frontend/src/components/LearningDisplayEvidenceMemo.test.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/LearningDisplayEvidenceMemo.test.js
+@@ -0,0 +1,56 @@
++import { weightHistory } from "./LearningDisplayEvidence";
++import { canonicalUtcReceiptClock } from "./UtcReceiptClock";
++
++jest.mock("./UtcReceiptClock", () => {
++  const original = jest.requireActual("./UtcReceiptClock");
++  return { ...original, canonicalUtcReceiptClock: jest.fn(original.canonicalUtcReceiptClock) };
++});
++beforeEach(() => {
++  canonicalUtcReceiptClock.mockImplementation(jest.requireActual("./UtcReceiptClock").canonicalUtcReceiptClock);
++  canonicalUtcReceiptClock.mockClear();
++});
++
++test("weight history memo only reuses adjacent exact input clocks within this receipt", () => {
++  const raw = [
++    {ts:"2026-12-30T12:00:01Z",weight_key:"A",new_value:1},
++    {ts:"2026-12-30T12:00:01Z",weight_key:"B",new_value:-0},
++    {ts:"2026-12-30T12:00:01Z",weight_key:"A",new_value:1},
++    {ts:"2026-12-30T07:00:01-05:00",weight_key:"A",new_value:2},
++    {ts:"2026-12-30T12:00:02.000001Z",weight_key:"ts",new_value:3},
++    {ts:"bad",weight_key:"C",new_value:3},
++    {ts:"bad",weight_key:"C",new_value:4},
++    {ts:"2026-12-30T12:00:02.000001Z",weight_key:"D",new_value:5},
++  ];
++  const out=weightHistory(raw);
++  expect(canonicalUtcReceiptClock).toHaveBeenCalledTimes(5);
++  expect(out).toMatchObject({available:true,verified:3,rejected:4,duplicates:1,keys:["B","ts","D"]});
++  expect(Object.is(out.data[0][out.series.B],-0)).toBe(true);
++  expect(out.data.map(r=>r.ts)).toEqual(["2026-12-30T12:00:01.000000Z","2026-12-30T12:00:02.000001Z"]);
++  expect(weightHistory(raw)).toEqual(out);
++  expect(canonicalUtcReceiptClock).toHaveBeenCalledTimes(10);
++});
++
++test("clock memo is one adjacent slot even beyond the UI history request limit",()=>{
++  const rows=Array.from({length:2001},(_,i)=>({ts:new Date(Date.UTC(2026,11,30,12,0,i)).toISOString(),weight_key:"w",new_value:i}));
++  const raw=[...rows,{...rows[2000]},{...rows[0]},{...rows[2000]}];
++  const out=weightHistory(raw);
++  // Last adjacent exact timestamp is reused; non-adjacent clocks are validated again.
++  expect(canonicalUtcReceiptClock).toHaveBeenCalledTimes(2003);
++  expect(out.verified).toBe(2001);
++  expect(out.rejected).toBe(0);
++  expect(out.duplicates).toBe(3);
++  expect(out.data).toHaveLength(2001);
++});
++
++test("invalid nonstring times and missing/malformed rows do not create fake zero",()=>{
++  const out=weightHistory([null,{ts:123,weight_key:"A",new_value:4},
++    {ts:"2026-02-29T12:00:00Z",weight_key:"A",new_value:0},
++    {ts:"2026-02-29T12:00:00Z",weight_key:"B",new_value:0},
++    {ts:"2026-12-30T12:00:00Z",weight_key:"valid",new_value:0}]);
++  expect(out.verified).toBe(1);
++  expect(out.rejected).toBe(4);
++  expect(out.keys).toEqual(["valid"]);
++  expect(out.data[0][out.series.valid]).toBe(0);
++  expect(canonicalUtcReceiptClock).toHaveBeenCalledTimes(3);
++  expect(weightHistory(null)).toMatchObject({available:false,verified:0,rejected:0,duplicates:0,data:[]});
++});
+diff --git a/frontend/src/components/LegacyAlpacaPositionsReceipt.js b/frontend/src/components/LegacyAlpacaPositionsReceipt.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/LegacyAlpacaPositionsReceipt.js
+@@ -0,0 +1,23 @@
++// Independent legacy read-only broker observation. An empty transport array
++// without this exact receipt is not evidence of zero positions.
++import { canonicalUtcReceiptClock } from "./UtcReceiptClock";
++
++export function legacyAlpacaPositionsView(payload) {
++  const unknown = (status,asOf=null) => ({ observed:false, rows:[], status, asOf, localAnnotations:false });
++  const receipt=payload?.live_alpaca_receipt;
++  if (payload?.ok === false || receipt?.version !== "LEGACY_ALPACA_POSITIONS_V1" ||
++      receipt.source !== "alpaca_legacy_equity" || receipt.basis !== "RECEIVED_LIST_ONLY" ||
++      receipt.research_only !== true || receipt.execution_effect !== "none") return unknown("UNKNOWN");
++  const asOf=canonicalUtcReceiptClock(receipt.observed_at);
++  if (!asOf) return unknown("MALFORMED");
++  const rows=payload.live_alpaca;
++  if (receipt.status !== "OBSERVED") {
++    return unknown(["NOT_CONFIGURED","UNAVAILABLE","MALFORMED"].includes(receipt.status) &&
++      receipt.received_count===null && Array.isArray(rows) && rows.length===0 ? receipt.status : "MALFORMED",asOf);
++  }
++  if (!Array.isArray(rows) || !Number.isSafeInteger(receipt.received_count) ||
++      receipt.received_count!==rows.length ||
++      !rows.every(row=>row && typeof row==="object" && !Array.isArray(row) && typeof row.symbol==="string" && row.symbol.trim()) ||
++      new Set(rows.map(row=>row.symbol.trim().toUpperCase())).size!==rows.length) return unknown("MALFORMED");
++  return { observed:true, rows, status:"OBSERVED", asOf, localAnnotations:receipt.annotation_status==="LOCAL_HISTORY_ONLY" };
++}
+diff --git a/frontend/src/components/ScannerDisplay.test.jsx b/frontend/src/components/ScannerDisplay.test.jsx
+--- a/frontend/src/components/ScannerDisplay.test.jsx
++++ b/frontend/src/components/ScannerDisplay.test.jsx
+@@ -512,3 +512,93 @@
+   expect(container.textContent).not.toContain("$999");
+   expect(container.textContent).toContain("$2.1");
+ });
++
++test("J105 actual Scanner warms then malformed core list must not crash or claim empty",async()=>{
++  await act(async()=>{root.render(<Dashboard/>);await flush()});
++  expect(container.querySelector('[data-testid="result-row-AAA"]')).not.toBeNull();
++  resources.get("/api/scan/latest").state.data={results:{}};
++  await act(async()=>{jest.advanceTimersByTime(15000);await flush()});
++  expect(container.textContent).toContain("CORE SCAN SNAPSHOT UNAVAILABLE");
++  expect(container.textContent).not.toContain("NO TARGETS ACQUIRED");
++});
++test("J105 actual Scanner mixed core null and malformed signals keeps valid row",async()=>{
++  fixtures["/scan/latest"]={results:[null,{...row("KEEP"),signals:{bad:"shape"}}]};
++  await act(async()=>{root.render(<Dashboard/>);await flush()});
++  expect(container.querySelector('[data-testid="result-row-KEEP"]')).not.toBeNull();
++  expect(container.textContent).toContain("CORE SCAN SNAPSHOT INCOMPLETE");
++});
++test("J105 actual Scanner malformed specialist list is unavailable, mixed neighbor survives",async()=>{
++  fixtures["/scan/tabs"]={tabs:{lottery:[null,row("KEEP")],options:{bad:"shape"}},errors:{}};
++  await act(async()=>{root.render(<Dashboard/>);await flush()});
++  const tab=name=>[...container.querySelectorAll("button")].find(b=>b.textContent.includes(name));
++  await act(async()=>{tab("Lottery").click();await flush()});
++  expect(container.querySelector('[data-testid="scanner-family-row-lottery-KEEP"]')).not.toBeNull();
++  expect(container.textContent).toContain("INCOMPLETE");
++  await act(async()=>{tab("Options").click();await flush()});
++  expect(container.textContent).toContain("SCAN SNAPSHOT UNAVAILABLE");
++  expect(container.textContent).not.toContain("NO ROWS IN STORED SNAPSHOT FOR THIS SCAN FAMILY");
++});
++test("J105 selected Core ticker disappearing cancels obsolete forecast request",async()=>{
++  let pending;
++  axios.get.mockImplementation((url,config)=>{pending=config;return new Promise(()=>{});});
++  await act(async()=>{root.render(<Dashboard/>);await flush()});
++  await click('[data-testid="result-row-AAA"]');
++  expect(pending.signal.aborted).toBe(false);
++  resources.get("/api/scan/latest").state.data={results:[row("BBB")]};
++  await act(async()=>{jest.advanceTimersByTime(15000);await flush()});
++  expect(pending.signal.aborted).toBe(true);
++  expect(container.querySelector('[data-testid="result-row-BBB"]')).not.toBeNull();
++});
++
++test("J105 all eight actual Scanner tabs render their own rows and keyboard detail toggle",async()=>{
++  fixtures["/scan/tabs"]={tabs:{lottery:[row("LOT")],options:[row("OPT")],pharma:[row("PHA")],earnings:{by_day:{"2026-10-08":[row("EARN")]}},case_court:[row("CRT")]},ledger:{candidates:[row("DOC")],summary:{}},errors:{}};
++  fixtures["/scan/replay_calendar?days=90"]={date_start:"2026-09-01",date_end:"2026-10-08",calendar:[{date:"2026-10-08",new_tickers:4,universe_size:84,scan_count:1}]};
++  axios.get.mockResolvedValue({data:{}});
++  await act(async()=>{root.render(<Dashboard/>);await flush()});
++  for(const [tab,ticker] of [["docket","DOC"],["lottery","LOT"],["options","OPT"],["pharma","PHA"],["earnings","EARN"],["court","CRT"]]){
++    await click('[data-testid="scanner-tab-'+tab+'"]');
++    expect(container.querySelector('[data-testid="scanner-tab-'+tab+'"]').getAttribute("aria-pressed")).toBe("true");
++    expect(container.querySelector('[data-testid="scanner-family-row-'+tab+'-'+ticker+'"]')).not.toBeNull();
++  }
++  await click('[data-testid="scanner-tab-calendar"]');
++  expect(container.textContent).toContain("REPLAYABLE SCAN SNAPSHOTS");
++  expect(container.textContent).toContain("84 SWEPT");
++  await click('[data-testid="scanner-tab-core"]');
++  let node=container.querySelector('[data-testid="result-row-AAA"]');
++  node.focus();
++  await act(async()=>{node.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}));await flush()});
++  expect(node.getAttribute("aria-expanded")).toBe("true");
++  expect(axios.get.mock.calls.some(([url])=>url.endsWith("/kronos/battle_card/AAA"))).toBe(true);
++  await act(async()=>{node.dispatchEvent(new KeyboardEvent("keydown",{key:" ",bubbles:true}));await flush()});
++  expect(node.getAttribute("aria-expanded")).toBe("false");
++});
++test("J105 malformed calendar rows preserve valid day, never fabricate empty coverage",async()=>{
++  fixtures["/scan/replay_calendar?days=90"]={date_end:"2026-10-08",calendar:[null,{date:"2026-10-08",new_tickers:4,universe_size:84,scan_count:1}]};
++  await act(async()=>{root.render(<Dashboard/>);await flush()});
++  await click('[data-testid="scanner-tab-calendar"]');
++  expect(container.textContent).toContain("SNAPSHOT CALENDAR INCOMPLETE");
++  expect(container.textContent).toContain("84 SWEPT");
++});
++
++test("J105 unchanged squeeze projection skips repeated work but metadata and new data still reach actual page",async()=>{
++  const rank=jest.spyOn(require("./SqueezeEvidence"),"rankSavedSqueezeRows");
++  fixtures["/squeeze/leaderboard/top?limit=10"]=Array.from({length:84},(_,i)=>({ticker:"S"+i,score:i,evidence_status:"COMPLETE_OBSERVED"}));
++  await act(async()=>{root.render(<Dashboard/>);await flush()});
++  await click('[data-testid="squeeze-leaderboard-section"] > div');
++  const initial=rank.mock.calls.length;
++  const resource=resources.get("/api/squeeze/leaderboard/top?limit=10");
++  resource.state.error=new Error("offline");
++  await act(async()=>{jest.advanceTimersByTime(60000);await flush()});
++  const after=rank.mock.calls.length;
++  expect(container.textContent).toContain("SQUEEZE REFRESH FAILED");
++  expect(container.querySelector('[data-testid="squeeze-row-S83"]')).not.toBeNull();
++  resource.state.data=[{ticker:"NEW",score:99,evidence_status:"COMPLETE_OBSERVED"}];
++  resource.state.error=null;
++  await act(async()=>{jest.advanceTimersByTime(60000);await flush()});
++  expect(container.querySelector('[data-testid="squeeze-row-NEW"]')).not.toBeNull();
++  expect(container.textContent).not.toContain("SQUEEZE REFRESH FAILED");
++  const changed=rank.mock.calls.length;
++  rank.mockRestore();
++  expect(after).toBe(initial);
++  expect(changed).toBe(initial+1);
++});
+diff --git a/frontend/src/components/TradeFloorPage.jsx b/frontend/src/components/TradeFloorPage.jsx
+--- a/frontend/src/components/TradeFloorPage.jsx
++++ b/frontend/src/components/TradeFloorPage.jsx
+@@ -3,6 +3,7 @@
+ import axios from "axios";
+ import { API } from "../config";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
++import { legacyAlpacaPositionsView } from "./LegacyAlpacaPositionsReceipt";
+ import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ 
+@@ -44,6 +45,8 @@
+   const mountedRef = useRef(false);
+   const reloadTimer = useRef(null);
+   const [positionsReady, setPositionsReady] = useState(false);
++  const [dbReady, setDbReady] = useState(false);
++  const [liveEvidence, setLiveEvidence] = useState({status:"UNKNOWN",asOf:null});
+   const [historyReady, setHistoryReady] = useState(false);
+   const [loading, setLoading] = useState(true);
+ 
+@@ -58,17 +61,21 @@
+     const valid = results.map(validResult);
+     const positionPayload = valid[1] ? results[1].value.data : null;
+     const historyPayload = valid[3] ? results[3].value.data : null;
+-    valid[1] = Boolean(positionPayload && completeRows(positionPayload.db_positions, "ticker") && completeRows(positionPayload.live_alpaca, "symbol"));
++    const dbObserved=Boolean(positionPayload && completeRows(positionPayload.db_positions, "ticker"));
++    const liveView=legacyAlpacaPositionsView(positionPayload);
++    valid[1] = dbObserved && liveView.observed;
+     valid[3] = Boolean(historyPayload && completeRows(historyPayload.trades, "ticker"));
+     setLoadError(valid.some(value => !value));
+     setLoading(false);
+     if (valid[0]) setAccount(results[0].value.data);
+-    if (valid[1]) {
++    if (dbObserved) {
+       setPositions(positionPayload.db_positions);
+-      setLiveAlpaca(positionPayload.live_alpaca);
+       setScanLog(positionPayload.last_scan_log);
+     }
+-    setPositionsReady(valid[1]);
++    setDbReady(dbObserved);
++    if (liveView.observed) setLiveAlpaca(liveView.rows);
++    setLiveEvidence({status:liveView.status,asOf:liveView.asOf});
++    setPositionsReady(liveView.observed);
+     if (valid[2]) setRegime(results[2].value.data);
+     if (valid[3]) setHistory(historyPayload.trades);
+     setHistoryReady(valid[3]);
+@@ -77,7 +84,7 @@
+   useLayoutEffect(() => {
+     // Prior rows are retained only during a same-scope refresh.
+     setAccount(null); setPositions([]); setLiveAlpaca([]); setScanLog(null);
+-    setRegime(null); setHistory([]); setPositionsReady(false); setHistoryReady(false); setLoadError(false);
++    setRegime(null); setHistory([]); setPositionsReady(false); setDbReady(false); setLiveEvidence({status:"UNKNOWN",asOf:null}); setHistoryReady(false); setLoadError(false);
+     mountedRef.current = true; reload();
+     return () => { mountedRef.current = false; requestRef.current?.abort(); clearTimeout(reloadTimer.current); };
+   }, [reload, session]);
+@@ -100,6 +107,7 @@
+       <div role="status" style={{ color: muted, marginBottom: 12 }}>Legacy equity history. Alpaca equity execution is retired; current equity execution is managed through Public.</div>
+       {loading && <div role="status" style={{ color: muted }}>Loading legacy Trade Floor data...</div>}
+       {loadError && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>Trade Floor refresh incomplete. Prior available data is retained.</div>}
++      <div role="status" style={{color:muted,marginBottom:12}}>Legacy Alpaca live position observation: {liveEvidence.status}{liveEvidence.asOf ? ` · checked ${liveEvidence.asOf}` : ""}{!positionsReady ? liveAlpaca.length ? " · last retained rows, current coverage unknown" : " · current coverage unknown" : ""}. Research only.</div>
+       {acctReady === false && (
+         <div style={{ padding: "14px 18px", border: `0.5px solid #f87171`,
+                        background: "#f8717115", color: "#f87171", fontSize: 11,
+@@ -110,7 +118,7 @@
+ 
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label="LIVE POS" value={positionsReady ? liveAlpaca.length : "-"} sub={`MAX 10`} color={accent} accentBar />
+-        <Stat label="PENDING" value={positionsReady ? pendingOrders.length : "-"} sub="UNFILLED ORDERS" color={pendingOrders.length ? "#fbbf24" : muted} />
++        <Stat label="PENDING" value={dbReady ? pendingOrders.length : "-"} sub="UNFILLED ORDERS" color={pendingOrders.length ? "#fbbf24" : muted} />
+         <Stat label="DEPLOYED" value={money(deployed)} sub="MARKET VALUE" color={accent2} />
+         <Stat label="UNREALIZED" value={money(unrealized)}
+               sub="P&L" color={pnlColor(unrealized)} />
+@@ -132,7 +140,7 @@
+         ))}
+       </div>
+ 
+-      {tab === "positions" && <LivePositions positions={liveAlpaca} db={positions} reload={scheduleReload} scanLog={scanLog} available={positionsReady} />}
++      {tab === "positions" && <LivePositions positions={liveAlpaca} db={positions} reload={scheduleReload} scanLog={scanLog} available={positionsReady} dbAvailable={dbReady} />}
+       {tab === "filter" && <SignalFilter scanLog={scanLog} />}
+       {tab === "account" && <AccountPerf acct={acct} history={history} available={historyReady} />}
+       {tab === "risk" && <RiskDash regime={regime} acct={acct} positions={liveAlpaca} available={positionsReady} />}
+@@ -141,7 +149,7 @@
+   );
+ }
+ 
+-function LivePositions({ positions, db, reload, scanLog, available }) {
++function LivePositions({ positions, db, reload, scanLog, available, dbAvailable }) {
+   const pending = db.filter(p => p.fill_status === "PENDING");
+   return (
+     <>
+@@ -184,8 +192,8 @@
+           </table></div>
+         )}
+       </Card>
+-      <Card title={`PENDING ORDERS · ${available ? pending.length : "UNAVAILABLE"}`}>
+-        {!pending.length ? <div style={{ color: muted, padding: 20 }}>{available ? "No pending orders returned by the legacy API." : "Pending orders unavailable."}</div> : (
++      <Card title={`PENDING ORDERS · ${dbAvailable ? pending.length : "UNAVAILABLE"}`}>
++        {!pending.length ? <div style={{ color: muted, padding: 20 }}>{dbAvailable ? "No pending orders returned by the legacy API." : "Pending orders unavailable."}</div> : (
+           <div style={{ overflowX: "auto" }}><table style={{ width: "100%", minWidth: 650, borderCollapse: "collapse" }}>
+             <thead><tr>
+               <th style={th}>TICKER</th><th style={th}>NOTIONAL</th>
+diff --git a/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx b/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx
+--- a/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx
++++ b/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx
+@@ -44,7 +44,7 @@
+ 
+ test("legacy Alpaca positions are visible but do not offer retired close endpoint",async()=>{
+   axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/positions")?{
+-    db_positions:[],live_alpaca:[{symbol:"TEST",qty:1,market_value:10}] }:
++    db_positions:[],live_alpaca:[{symbol:"TEST",qty:1,market_value:10}],live_alpaca_receipt:legacyReceipt("OBSERVED",1) }:
+     url.includes("/history")?{trades:[]}:{} }));
+   await act(async()=>{root.render(<TradeFloorPage/>);await flush()});
+   await click("LIVE POSITIONS");
+@@ -107,7 +107,7 @@
+ test.each([false,true])("J102 inventory gap: malformed legacy positions preserves warm last-good (softfail=%s)",async(softfail)=>{
+   let broken=false;
+   axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/positions")?
+-    broken?{...(softfail?{ok:false}:{}),db_positions:[null],live_alpaca:[null]}:{db_positions:[],live_alpaca:[{symbol:"TEST",qty:1,market_value:10}]}:
++    broken?{...(softfail?{ok:false}:{}),db_positions:[null],live_alpaca:[null]}:{db_positions:[],live_alpaca:[{symbol:"TEST",qty:1,market_value:10}],live_alpaca_receipt:legacyReceipt("OBSERVED",1)}:
+     url.includes("/history")?{trades:[]}:{} }));
+   await act(async()=>{root.render(<TradeFloorPage/>);await flush()});
+   expect(container.textContent).toContain("LIVE POS1");
+@@ -129,10 +129,51 @@
+   expect(container.textContent).not.toContain("No journal entries returned.");
+ });
+ test("J102 inventory gap: valid empty positions/history remain observed",async()=>{
+-  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/positions")?{db_positions:[],live_alpaca:[]}:url.includes("/history")?{trades:[]}:{}}));
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/positions")?{db_positions:[],live_alpaca:[],live_alpaca_receipt:legacyReceipt("OBSERVED",0)}:url.includes("/history")?{trades:[]}:{}}));
+   await act(async()=>{root.render(<TradeFloorPage/>);await flush()});
+   expect(container.textContent).toContain("LIVE POS0");
+   expect(container.textContent).toContain("No positions returned by the legacy API.");
+   await click("JOURNAL");
+   expect(container.textContent).toContain("No journal entries returned.");
+ });
++
++const legacyReceipt=(status,count,overrides={})=>({version:"LEGACY_ALPACA_POSITIONS_V1",status,source:"alpaca_legacy_equity",basis:"RECEIVED_LIST_ONLY",observed_at:new Date().toISOString(),received_count:count,research_only:true,execution_effect:"none",...overrides});
++test.each(["UNAVAILABLE","MALFORMED","NOT_CONFIGURED"])("J105 legacy live %s empty is unknown; DB pending independent",async status=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/positions")?{db_positions:[{ticker:"PEND",fill_status:"PENDING"}],live_alpaca:[],live_alpaca_receipt:legacyReceipt(status,null)}:url.includes("/history")?{trades:[]}:{}}));
++  await act(async()=>{root.render(<TradeFloorPage/>);await flush()});
++  expect(container.textContent).toContain("LIVE POS-");
++  expect(container.textContent).toContain("PENDING1");
++  expect(container.textContent).toContain("Legacy positions unavailable.");
++  expect(container.textContent).not.toContain("No positions returned by the legacy API.");
++});
++test("J105 missing legacy receipt empty is unknown; verified exact zero only",async()=>{
++  let observed=false;
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/positions")?{db_positions:[],live_alpaca:[],...(observed?{live_alpaca_receipt:legacyReceipt("OBSERVED",0)}:{})}:url.includes("/history")?{trades:[]}:{}}));
++  await act(async()=>{root.render(<TradeFloorPage/>);await flush()});
++  expect(container.textContent).toContain("LIVE POS-");
++  observed=true;
++  await act(async()=>{window.dispatchEvent(new Event("case-capital:display-refresh"));await flush()});
++  expect(container.textContent).toContain("LIVE POS0");
++});
++
++test("J105 warm observed broker list survives provider outage but counts remain unknown; DB rows update",async()=>{
++  let fail=false;
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/positions")?{
++    db_positions:fail?[{ticker:"LATE",fill_status:"PENDING"}]:[],
++    live_alpaca:fail?[]:[{symbol:"KEEP",qty:1,market_value:10}],
++    live_alpaca_receipt:fail?legacyReceipt("UNAVAILABLE",null):legacyReceipt("OBSERVED",1)
++  }:url.includes("/history")?{trades:[]}:{}}));
++  await act(async()=>{root.render(<TradeFloorPage/>);await flush()});
++  expect(container.textContent).toContain("LIVE POS1");
++  fail=true;await act(async()=>{window.dispatchEvent(new Event("case-capital:display-refresh"));await flush()});
++  expect(container.textContent).toContain("LIVE POS-");
++  expect(container.textContent).toContain("PENDING1");
++  expect(container.textContent).toContain("last retained rows, current coverage unknown");
++  expect(container.querySelector('[data-testid="tf-close-KEEP"]')).not.toBeNull();
++});
++test.each([{received_count:2},{observed_at:"2026-02-30T12:00:00Z"},{basis:"wrong"},{source:"wrong"},{research_only:false}])("J105 contradictory legacy receipt %p cannot mark received rows observed",async overrides=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/positions")?{db_positions:[],live_alpaca:[{symbol:"NOPE",qty:1}],live_alpaca_receipt:legacyReceipt("OBSERVED",1,overrides)}:url.includes("/history")?{trades:[]}:{}}));
++  await act(async()=>{root.render(<TradeFloorPage/>);await flush()});
++  expect(container.textContent).toContain("LIVE POS-");
++  expect(container.querySelector('[data-testid="tf-close-NOPE"]')).toBeNull();
++});
+diff --git a/frontend/src/components/Workbench.test.jsx b/frontend/src/components/Workbench.test.jsx
+--- a/frontend/src/components/Workbench.test.jsx
++++ b/frontend/src/components/Workbench.test.jsx
+@@ -84,7 +84,7 @@
+ const savedNow=Date.parse("2026-12-21T15:00:00Z");
+ const savedAt="2026-12-21T14:59:30Z";
+ const binding="a".repeat(64);
+-const legacy={live_alpaca:[{symbol:"SAME",qty:99,current_stop:1.23,dist_to_stop_pct:50,below_stop:false,market_value:999,unrealized_pl:999}]};
++const legacy={live_alpaca:[{symbol:"SAME",qty:99,current_stop:1.23,dist_to_stop_pct:50,below_stop:false,market_value:999,unrealized_pl:999}],live_alpaca_receipt:{version:"LEGACY_ALPACA_POSITIONS_V1",status:"OBSERVED",source:"alpaca_legacy_equity",basis:"RECEIVED_LIST_ONLY",observed_at:"2026-12-21T15:00:00Z",received_count:1,research_only:true,execution_effect:"none",annotation_status:"LOCAL_HISTORY_ONLY"}};
+ const position={symbol:"SAME",qty:3,asset_class:"public_equity",market_value:30,unrealized_pl:2};
+ function publicSnapshot(overrides={}) {
+   return {snapshot_at:savedAt,public_protection_binding:binding,equities:{broker:"public",status:"OBSERVED",
+@@ -165,3 +165,12 @@
+   const rows=buildCommandPositions(legacy,publicSnapshot({positions:[{...position,below_stop:true,current_stop:4,dist_to_stop_pct:-10}]}),null,false,savedNow);
+   expect(rows[0]).toMatchObject({current_stop:null,dist_to_stop_pct:null,below_stop:false,public_protection_status:"UNVERIFIED"});
+ });
++
++test("J105 unverified or unsafe local legacy stop annotations never donate to current position display",()=>{
++  const monitor={equities:{broker:"alpaca",positions:[{symbol:"SAME",qty:3}]}};
++  expect(buildCommandPositions({live_alpaca:legacy.live_alpaca},monitor)[0].current_stop).toBeUndefined();
++  const noAnnotation={...legacy,live_alpaca_receipt:{...legacy.live_alpaca_receipt,annotation_status:"UNAVAILABLE"}};
++  expect(buildCommandPositions(noAnnotation,monitor)[0].current_stop).toBeUndefined();
++  expect(buildCommandPositions(noAnnotation,null)[0].current_stop).toBeUndefined();
++  expect(buildCommandPositions(legacy,monitor)[0].current_stop).toBe(1.23);
++});
+diff --git a/frontend/src/hooks/earlyFindingReceipt.js b/frontend/src/hooks/earlyFindingReceipt.js
+--- a/frontend/src/hooks/earlyFindingReceipt.js
++++ b/frontend/src/hooks/earlyFindingReceipt.js
+@@ -1,73 +1,98 @@
+ // Validate the saved scanner projection before it can replace a retained
+ // receipt or advance the display freshness clock. No data fetch or trade logic.
+-const zoned = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+-const time = value => typeof value === "string" && zoned.test(value) ? Date.parse(value) : NaN;
++const zoned = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:Z|[+-]\d{2}:\d{2})$/;
++
++// Date.parse alone normalizes impossible calendar dates (e.g. Feb 30) and
++// truncates sub-millisecond fractions. Validate the source calendar first,
++// then retain fractional precision for every receipt/event/quote comparison.
++function parseClock(value) {
++  if (typeof value !== "string") return null;
++  const fields = value.match(zoned);
++  if (!fields || fields[0] !== value) return null;
++  const [, y, m, d, h, minute, second, fraction = ""] = fields;
++  const year = +y, month = +m, day = +d;
++  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
++  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
++  if (month < 1 || month > 12 || day < 1 || day > days[month - 1] || +h > 23 || +minute > 59 || +second > 59) return null;
++  const ms = Date.parse(value);
++  return Number.isFinite(ms) ? { ms, fraction } : null;
++}
++
++function clockOrder(a, b) {
++  if (a.ms !== b.ms) return a.ms - b.ms;
++  const width = Math.max(a.fraction.length, b.fraction.length);
++  const left = a.fraction.padEnd(width, "0"), right = b.fraction.padEnd(width, "0");
++  return left === right ? 0 : left > right ? 1 : -1;
++}
++
++function millisecondClock(ms) {
++  return { ms, fraction: String(((ms % 1000) + 1000) % 1000).padStart(3, "0") };
++}
+ const count = value => Number.isSafeInteger(value) && value >= 0;
+ const optionalNumber = value => value == null || (typeof value === "number" && Number.isFinite(value));
+ const optionalText = value => value == null || typeof value === "string";
+ const screen = new Set(["Pass", "Fail", "Unknown"]);
+ const period = new Set(["Current session", "Earlier", "Off session", "Unknown"]);
+ 
+-// Date.parse truncates fractional seconds to milliseconds. The server emits
+-// microseconds; compare the remaining precision when the instants fall in
+-// the same millisecond, regardless of offset spelling.
+-function isLaterSourceClock(next, previous) {
+-  const delta = time(next) - time(previous);
+-  if (delta !== 0) return delta > 0;
+-  const fraction = value => (value.match(/\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/)?.[1] || "");
+-  const a = fraction(next), b = fraction(previous);
+-  const width = Math.max(a.length, b.length);
+-  return a.padEnd(width, "0") > b.padEnd(width, "0");
+-}
+-
+ export function verifyEarlyFindingReceipt(data, priorReceipt = null) {
+   const reject = () => { throw new Error("Saved scanner receipt is missing or inconsistent"); };
+   if (!data || typeof data !== "object" || data.ok === false || data.error) reject();
+-  const asOf = time(data.as_of), latest = time(data.latest);
+-  if (!Number.isFinite(asOf) || !Number.isFinite(latest) || latest > asOf ||
+-      asOf > Date.now() + 15 * 60 * 1000 ||
++  // Clock values repeat across tickers in a saved 24-scan window. Cache
++  // only within this verification, never across receipts or refreshes.
++  const clocks = new Map();
++  const time = value => {
++    if (typeof value !== "string") return null;
++    if (!clocks.has(value)) clocks.set(value, parseClock(value));
++    return clocks.get(value);
++  };
++  const asOf = time(data.as_of), latest = time(data.latest), now = Date.now();
++  if (!asOf || !latest || clockOrder(latest, asOf) > 0 || !Number.isFinite(now) ||
++      clockOrder(asOf, millisecondClock(now + 15 * 60 * 1000)) > 0 ||
+       !count(data.snapshots) || data.snapshots < 1 || data.snapshots > 24 ||
+       !count(data.latest_count) || !Array.isArray(data.rows) ||
+       (data.invalid != null && !count(data.invalid)) ||
+       (data.duplicates != null && !count(data.duplicates))) reject();
+-  const tickers = new Set(), timesByIndex = new Map([[0, latest]]);
++  const tickers = new Set(), timesByIndex = new Array(data.snapshots);
++  timesByIndex[0] = latest;
+   let latestCount = 0;
+   for (const row of data.rows) {
+     if (!row || typeof row.ticker !== "string" || !/^[A-Z][A-Z0-9.-]{0,11}$/.test(row.ticker) ||
+         tickers.has(row.ticker) || !Array.isArray(row.events) || !row.events.length ||
+         row.events.length > data.snapshots) reject();
+     tickers.add(row.ticker);
+-    let priorIndex = -1, priorTime = Infinity;
++    let priorIndex = -1, priorTime = null;
+     for (const e of row.events) {
+       if (!e) reject();
+       const at = time(e.at);
+-      const quoted = e.quoted == null ? null : time(e.quoted);
++      const hasQuote = e.quoted != null, quoted = hasQuote ? time(e.quoted) : null;
+       if (!count(e.index) || e.index >= data.snapshots || e.index <= priorIndex ||
+-          !Number.isFinite(at) || at > latest || at >= priorTime ||
+-          (timesByIndex.has(e.index) && timesByIndex.get(e.index) !== at) ||
+-          (e.index !== 0 && at >= latest) ||
++          !at || clockOrder(at, latest) > 0 || (priorTime && clockOrder(at, priorTime) >= 0) ||
++          (timesByIndex[e.index] && clockOrder(timesByIndex[e.index], at) !== 0) ||
++          (e.index !== 0 && clockOrder(at, latest) >= 0) ||
+           !Array.isArray(e.signals) || e.signals.some(s => typeof s !== "string" || !s.trim()) ||
+           !screen.has(e.screen) || !period.has(e.period) ||
+-          (quoted !== null && (!Number.isFinite(quoted) || quoted > at)) ||
++          (hasQuote && (!quoted || clockOrder(quoted, at) > 0)) ||
+           !optionalNumber(e.score) || !optionalNumber(e.price) ||
+           !optionalNumber(e.average_volume) || !optionalNumber(e.short_float_pct) ||
+           !optionalText(e.warning) || !optionalText(e.source) || !optionalText(e.volume_source)) reject();
+-      timesByIndex.set(e.index, at);
++      timesByIndex[e.index] = at;
+       priorIndex = e.index; priorTime = at;
+       if (e.index === 0) latestCount += 1;
+     }
+   }
+   if (latestCount !== data.latest_count) reject();
+   // Two different indices must not disagree about the order of scan times.
+-  let previous = Infinity;
+-  for (const [, at] of [...timesByIndex].sort(([a], [b]) => a - b)) {
+-    if (at >= previous) reject();
++  let previous = null;
++  for (const at of timesByIndex) {
++    if (!at) continue;
++    if (previous && clockOrder(at, previous) >= 0) reject();
+     previous = at;
+   }
+   // An HTTP 200 replay must not replace retained evidence or restart its age.
+   // Reject even an identical receipt: the source has not proved a newer read.
+   // This uses the existing error/backoff path and never triggers another GET.
+-  if (priorReceipt && !isLaterSourceClock(data.as_of, priorReceipt.as_of)) {
++  const priorClock = priorReceipt ? time(priorReceipt.as_of) : null;
++  if (priorReceipt && (!priorClock || clockOrder(asOf, priorClock) <= 0)) {
+     const error = new Error("Saved scanner receipt did not advance");
+     error.code = "EARLY_FINDING_RECEIPT_NOT_NEWER";
+     throw error;
+diff --git a/frontend/src/hooks/useDisplayBatch.js b/frontend/src/hooks/useDisplayBatch.js
+--- a/frontend/src/hooks/useDisplayBatch.js
++++ b/frontend/src/hooks/useDisplayBatch.js
+@@ -13,16 +13,23 @@
+   useLayoutEffect(() => {
+     let active = true;
+     setStates({});
+-    const subscriptions = sources.map(([path, setter, period]) => {
++    const subscriptions = sources.map(([path, setter, period, options]) => {
+       const interval = typeof period === "number" || period === false ? period : defaultInterval;
+       const resource = displayResource(`${base}${path}`, interval);
++      let applied=false, lastData;
+       const apply = () => {
+         if (!active) return;
+         const state = resource.getSnapshot();
+         setStates(previous => previous[path] === state ? previous : { ...previous, [path]: state });
+         // Null means no receipt in this scope, not an outage of a retained
+         // receipt. Same-scope failures retain resource.data as before.
+-        setter(state.data);
++        // Only pure projections opt in. Other setters may have independent
++        // command acknowledgments needing reconciliation against the cache.
++        // Scope rebinding always applies the first value, even null.
++        if (!options?.pureProjection || !applied || !Object.is(lastData,state.data)) {
++          setter(state.data);
++          lastData=state.data;applied=true;
++        }
+       };
+       const off = resource.subscribe(apply, interval, 1);
+       apply();
+diff --git a/frontend/src/hooks/useDisplayBatch.test.jsx b/frontend/src/hooks/useDisplayBatch.test.jsx
+--- a/frontend/src/hooks/useDisplayBatch.test.jsx
++++ b/frontend/src/hooks/useDisplayBatch.test.jsx
+@@ -109,3 +109,36 @@
+   expect(container.textContent).not.toContain("old fast");
+   expect(container.textContent).toContain("fresh account");
+ });
++
++test("J105 opt-in projection applies first null/new data/scope only; error and updatedAt remain published",async()=>{
++  const applied=jest.fn();
++  function Pure(){
++    const [value,setValue]=useState(null);
++    const sources=useMemo(()=>[["/pure",data=>{applied(data);setValue(data?.value||null)},30000,{pureProjection:true}]],[]);
++    const batch=useDisplayBatch("/test",sources);
++    return <div data-testid="pure">{value||"pending"}|{batch.failed}|{batch.updatedAt||"no time"}</div>;
++  }
++  const first={value:"FIRST"};
++  axios.get.mockResolvedValue({data:first});
++  await act(async()=>{root.render(<Pure/>);await flush()});
++  expect(applied.mock.calls[0][0]).toBeNull();
++  expect(applied.mock.calls.at(-1)[0]).toBe(first);
++  const count=applied.mock.calls.length;
++  axios.get.mockRejectedValue(new Error("offline"));
++  await act(async()=>{await refreshActiveDisplays();await flush()});
++  expect(container.textContent).toContain("FIRST|1|");
++  expect(applied).toHaveBeenCalledTimes(count);
++  axios.get.mockResolvedValue({data:first});
++  await act(async()=>{await refreshActiveDisplays();await flush()});
++  expect(container.textContent).toContain("FIRST|0|");
++  expect(applied).toHaveBeenCalledTimes(count);
++  axios.get.mockResolvedValue({data:{value:"NEW"}});
++  await act(async()=>{await refreshActiveDisplays();await flush()});
++  expect(container.textContent).toContain("NEW|0|");
++  expect(applied).toHaveBeenCalledTimes(count+1);
++  axios.defaults.headers.common.Authorization="new-only-projection";
++  axios.get.mockRejectedValue(new Error("new scope unavailable"));
++  await act(async()=>{await refreshActiveDisplays();await flush()});
++  expect(container.textContent).toContain("pending|1|");
++  expect(applied.mock.calls.at(-1)[0]).toBeNull();
++});
