@@ -1,0 +1,1043 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -1780,7 +1780,10 @@
+     # former `$lt` compatibility query forced deserialization of every scan
+     # snapshot just to identify the immediately preceding cycle.
+     recent_scans = await db.scan_results.find({}, {"_id": 0}).sort("finished_at", -1).to_list(2)
+-    previous = scanner_novelty.previous_scan(recent_scans, scan)
++    # All date comparisons share this one passive request's raw clock cache.
++    # No cross-request memo, write, or provider refresh is introduced.
++    read_clock = scanner_novelty.memoized_clock()
++    previous = scanner_novelty.previous_scan(recent_scans, scan, read_clock=read_clock)
+ 
+     current_docket = (ledger or {}).get("candidates") or []
+     previous_docket = (((previous or {}).get("candidate_ledger") or {}).get("candidates") or [])
+@@ -1791,11 +1794,11 @@
+     previous_specialist = (previous or {}).get("strategy_payload") or {}
+     previous_lottery_result = (previous or {}).get("lottery_result") or {}
+     current_lottery_result = (scan or {}).get("lottery_result") or {}
+-    current_lottery_bound = scanner_novelty.lottery_matches(lottery_doc, current_lottery_result)
++    current_lottery_bound = scanner_novelty.lottery_matches(lottery_doc, current_lottery_result, read_clock=read_clock)
+     previous_lottery_receipt = previous_lottery_result.get("scan") or {}
+-    prior_lottery_clock = scanner_novelty.clock(previous_lottery_receipt.get("scanned_at"))
+-    current_lottery_clock = scanner_novelty.clock((lottery_doc or {}).get("scanned_at"))
+-    prior_lottery_valid = (scanner_novelty.lottery_matches(previous_lottery_receipt, previous_lottery_result)
++    prior_lottery_clock = read_clock(previous_lottery_receipt.get("scanned_at"))
++    current_lottery_clock = read_clock((lottery_doc or {}).get("scanned_at"))
++    prior_lottery_valid = (scanner_novelty.lottery_matches(previous_lottery_receipt, previous_lottery_result, read_clock=read_clock)
+                            and prior_lottery_clock is not None and current_lottery_clock is not None
+                            and prior_lottery_clock < current_lottery_clock)
+     previous_tab_sets = {
+@@ -1829,8 +1832,8 @@
+     }
+     current_at = (scan or {}).get("finished_at")
+     prior_at = (previous or {}).get("finished_at")
+-    specialist_scope = scanner_novelty.scope(screeners_payload, current_at)
+-    ledger_scope = scanner_novelty.scope(ledger, current_at)
++    specialist_scope = scanner_novelty.scope(screeners_payload, current_at, read_clock=read_clock)
++    ledger_scope = scanner_novelty.scope(ledger, current_at, read_clock=read_clock)
+     native_options_view = bool(options_strategy_rows) or (screeners_available and not option_docs
+                            and scanner_novelty.source_available(screeners_payload, "OPTIONS"))
+     pharma_observed = bool(pharma_strategy_rows) or (screeners_available and scanner_novelty.source_available(screeners_payload, "PHARMA"))
+@@ -1847,12 +1850,12 @@
+         "core": bool(current_at and prior_at and isinstance((previous or {}).get("results"), list)),
+         "docket": bool(current_at and prior_at and isinstance(previous_ledger, dict)
+                        and isinstance(previous_ledger.get("candidates"), list)
+-                       and scanner_novelty.scope(previous_ledger, prior_at) == "MATCHED"
++                       and scanner_novelty.scope(previous_ledger, prior_at, read_clock=read_clock) == "MATCHED"
+                        and ledger_scope == "MATCHED"),
+         "lottery": bool(current_lottery_bound and prior_lottery_valid),
+-        "options": native_options_view and scanner_novelty.comparable_specialist(screeners_payload, previous_specialist, current_at, prior_at, "OPTIONS"),
+-        "pharma": pharma_observed and scanner_novelty.comparable_specialist(screeners_payload, previous_specialist, current_at, prior_at, "PHARMA"),
+-        "strategy_screeners": scanner_novelty.comparable_specialist(screeners_payload, previous_specialist, current_at, prior_at, "ALL"),
++        "options": native_options_view and scanner_novelty.comparable_specialist(screeners_payload, previous_specialist, current_at, prior_at, "OPTIONS", read_clock=read_clock),
++        "pharma": pharma_observed and scanner_novelty.comparable_specialist(screeners_payload, previous_specialist, current_at, prior_at, "PHARMA", read_clock=read_clock),
++        "strategy_screeners": scanner_novelty.comparable_specialist(screeners_payload, previous_specialist, current_at, prior_at, "ALL", read_clock=read_clock),
+         "earnings": bool(current_at and prior_at and isinstance((previous or {}).get("earnings_week"), dict)),
+     }
+     # Prior docket can be legitimately empty; don't substitute Core for it.
+diff --git a/backend/services/claude_service.py b/backend/services/claude_service.py
+--- a/backend/services/claude_service.py
++++ b/backend/services/claude_service.py
+@@ -11,6 +11,7 @@
+ 
+ from .db import get_db
+ from . import signal_labels, pm_numeric_evidence as pne
++from .retained_spread_evidence import NOT_APPLICABLE, review_options_spread
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -93,6 +94,11 @@
+     stocks = []
+     for c in candidates:
+         opts = c.get("options") or {}
++        if not isinstance(opts, dict):
++            opts = {}
++        spread_evidence, spread = review_options_spread(opts, ticker=c["ticker"])
++        contract = opts.get("contract")
++        single_loss = contract.get("max_loss") if isinstance(contract, dict) else None
+         stocks.append({
+             "ticker": c["ticker"],
+             "price": c.get("price"),
+@@ -113,9 +119,10 @@
+             "opt_strategy": opts.get("strategy"),
+             "opt_iv_rank": opts.get("iv_rank"),
+             "opt_crush": opts.get("crush_risk"),
+-            "opt_debit": (opts.get("spread") or {}).get("net_debit"),
+-            "opt_max_profit": (opts.get("spread") or {}).get("max_profit"),
+-            "opt_max_loss": (opts.get("spread") or {}).get("max_loss") or (opts.get("contract") or {}).get("max_loss"),
++            "opt_spread_evidence": spread_evidence,
++            "opt_debit": spread["net_debit"] if spread else None,
++            "opt_max_profit": spread["max_profit"] if spread else None,
++            "opt_max_loss": spread["max_loss"] if spread else single_loss if spread_evidence == NOT_APPLICABLE else None,
+         })
+     payload = {"stocks": stocks}
+     return (
+@@ -125,7 +132,9 @@
+         "catalyst_date, conviction(low/medium/high), time_horizon(swing/short/"
+         "medium/long), stop_loss(price), options_strategy_name(3 words max), "
+         "options_one_liner(1 sentence why this strategy fits), "
+-        "hold_stock_instead(true if opt_strategy=AVOID_OPTIONS).\n"
++        "hold_stock_instead(true if opt_strategy=AVOID_OPTIONS). "
++        "Spread evidence marked MIDPOINT_RESEARCH_ONLY is a historical/research estimate, not an execution quote. "
++        "If opt_spread_evidence=UNSUPPORTED, do not infer spread prices, payoff or risk from other fields.\n"
+         f"INPUT:{json.dumps(payload, separators=(',', ':'))}\n"
+         "Return ONLY: {\"results\":[{\"ticker\":\"\",\"signal_score\":0,\"thesis\":\"\","
+         "\"entry_low\":0,\"entry_high\":0,\"catalyst_date\":\"\",\"conviction\":\"\","
+diff --git a/backend/services/retained_spread_evidence.py b/backend/services/retained_spread_evidence.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/retained_spread_evidence.py
+@@ -0,0 +1,136 @@
++"""Pure display/context validation of retained J97 midpoint research receipts.
++
++This does not validate current quotes, authorize execution, repair raw saved
++payloads, or change selection policy. The exact quote_basis discriminator and
++required quote fields establish the supported J97 receipt shape.
++"""
++from __future__ import annotations
++
++from datetime import date
++import math
++import re
++from typing import Any
++
++MIDPOINT_RESEARCH_ONLY = "MIDPOINT_RESEARCH_ONLY"
++UNSUPPORTED = "UNSUPPORTED"
++NOT_APPLICABLE = "NOT_APPLICABLE"
++_SPREAD_DIRECTIONS = {"BULL_CALL_SPREAD": "BULL", "BEAR_PUT_SPREAD": "BEAR"}
++_OCC = re.compile(r"([A-Z]{1,6})(\d{6})([CP])(\d{8})", re.ASCII)
++
++
++def _root(value: Any) -> str | None:
++    if isinstance(value, str) and value and value.isascii():
++        return value.upper()
++    return None
++
++
++def _number(value: Any) -> float | None:
++    # Saved JSON receipts contain numeric primitives, not coercible strings or
++    # booleans. Overflow/missing and nonfinite evidence cannot price the spread.
++    if isinstance(value, bool) or not isinstance(value, (float, int)):
++        return None
++    try:
++        number = float(value)
++    except (ValueError, OverflowError):
++        return None
++    return number if math.isfinite(number) else None
++
++
++def _occ(value: Any) -> tuple[str, str, str, float] | None:
++    if not isinstance(value, str) or not value.isascii():
++        return None
++    match = _OCC.fullmatch(value.upper())
++    if not match:
++        return None
++    root, date_token, right, strike_raw = match.groups()
++    try:
++        yy = int(date_token[:2])
++        # Match OCC parsing's datetime.strptime(..., "%y%m%d") year pivot.
++        year = 2000 + yy if yy <= 68 else 1900 + yy
++        expiration = date(year, int(date_token[2:4]), int(date_token[4:6])).isoformat()
++        strike = int(strike_raw) / 1000.
++    except ValueError:
++        return None
++    return (root, right, expiration, strike) if strike > 0 else None
++
++
++def validated_midpoint_spread(spread: Any, *, ticker: str | None = None,
++                              direction: str | None = None) -> dict[str, Any] | None:
++    """Return only bound research display fields; otherwise unsupported.
++
++    Historical expirations remain eligible for historical research display.
++    Quote timestamps are not a freshness claim and the receipt is never an
++    execution price/approval. Validate arithmetic against J97's exact rounding
++    sequence; notably debit uses the raw two-leg midpoints, not rounded premiums.
++    """
++    if not isinstance(spread, dict) or spread.get("quote_basis") != MIDPOINT_RESEARCH_ONLY:
++        return None
++    try:
++        side = spread.get("direction")
++        if side not in ("BULL", "BEAR") or (direction is not None and side != direction):
++            return None
++        right = "C" if side == "BULL" else "P"
++        kind = "CALL_SPREAD" if right == "C" else "PUT_SPREAD"
++        if spread.get("type") != kind:
++            return None
++        root = _root(spread.get("base_symbol"))
++        if root is None or (ticker is not None and _root(ticker) != root):
++            return None
++        buy, sell = _occ(spread.get("buy_symbol")), _occ(spread.get("sell_symbol"))
++        expiry = spread.get("expiration")
++        if not buy or not sell or buy[:3] != (root, right, expiry) or sell[:3] != buy[:3]:
++            return None
++        buy_strike, sell_strike = buy[3], sell[3]
++        if (right == "C" and sell_strike <= buy_strike) or (right == "P" and sell_strike >= buy_strike):
++            return None
++        if _number(spread.get("buy_strike")) != buy_strike or _number(spread.get("sell_strike")) != sell_strike:
++            return None
++        b_bid, b_ask, s_bid, s_ask = (_number(spread.get(key)) for key in
++                                    ("buy_bid", "buy_ask", "sell_bid", "sell_ask"))
++        if None in (b_bid, b_ask, s_bid, s_ask) or not (0 < b_bid <= b_ask and 0 < s_bid <= s_ask):
++            return None
++        buy_mid, sell_mid = (b_bid + b_ask) / 2., (s_bid + s_ask) / 2.
++        if not math.isfinite(buy_mid) or not math.isfinite(sell_mid):
++            return None
++        width = abs(sell_strike - buy_strike)
++        raw_debit = buy_mid - sell_mid
++        debit = round(raw_debit, 2)
++        if not (0 < raw_debit < width and 0 < debit < width):
++            return None
++        loss = round(debit * 100, 2)
++        profit = round(width * 100 - debit * 100, 2)
++        if not (math.isfinite(loss) and math.isfinite(profit) and loss > 0 and profit > 0):
++            return None
++        amounts = {
++            "buy_strike": buy_strike, "sell_strike": sell_strike, "width": width,
++            "buy_premium": round(buy_mid, 2), "sell_premium": round(sell_mid, 2),
++            "net_debit": debit, "max_loss": loss, "max_profit": profit,
++            "risk_reward": round(profit / loss, 1),
++            "break_even": round(buy_strike + debit if right == "C" else buy_strike - debit, 2),
++        }
++        if any(_number(spread.get(key)) != value for key, value in amounts.items()):
++            return None
++        return {**amounts, "expiration": expiry, "right": right, "direction": side,
++                "quote_basis": MIDPOINT_RESEARCH_ONLY}
++    except (TypeError, ValueError, OverflowError, ArithmeticError):
++        return None
++
++
++def review_options_spread(opts: Any, *, ticker: str | None = None) -> tuple[str, dict[str, Any] | None]:
++    """Classify wrapper identity and spread intent without substituting a leg."""
++    if not isinstance(opts, dict):
++        return NOT_APPLICABLE, None
++    strategy = opts.get("strategy")
++    direction = _SPREAD_DIRECTIONS.get(strategy) if isinstance(strategy, str) else None
++    spread = opts.get("spread")
++    if direction is None:
++        return (NOT_APPLICABLE if spread is None else UNSUPPORTED), None
++    if opts.get("direction") is not None and opts.get("direction") != direction:
++        return UNSUPPORTED, None
++    opts_ticker = opts.get("ticker")
++    if opts_ticker is not None and (_root(opts_ticker) is None or (
++            ticker is not None and _root(opts_ticker) != _root(ticker))):
++        return UNSUPPORTED, None
++    valid = validated_midpoint_spread(spread, ticker=ticker if ticker is not None else opts_ticker,
++                                     direction=direction)
++    return (MIDPOINT_RESEARCH_ONLY, valid) if valid else (UNSUPPORTED, None)
+diff --git a/backend/services/scanner_novelty.py b/backend/services/scanner_novelty.py
+--- a/backend/services/scanner_novelty.py
++++ b/backend/services/scanner_novelty.py
+@@ -12,23 +12,48 @@
+         return None
+ 
+ 
+-def scope(packet, core_at, *, field="scan_finished_at", rows="candidates"):
++def memoized_clock():
++    """Request-local parser for retained receipts; never cache across reads."""
++    parsed = {}
++
++    def read(value):
++        # JSON string keys are safe to memoize. Other raw values still go
++        # through the original parser, including non-hashable malformed data.
++        if type(value) is not str:
++            return clock(value)
++        if value not in parsed:
++            parsed[value] = clock(value)
++        return parsed[value]
++
++    return read
++
++
++def scope(packet, core_at, *, field="scan_finished_at", rows="candidates", read_clock=None):
+     if not isinstance(packet, dict) or packet.get("ok") is False or not isinstance(packet.get(rows), list):
+         return "UNAVAILABLE"
+-    source = clock(packet.get(field))
+-    core = clock(core_at)
++    parse = clock if read_clock is None else read_clock
++    source = parse(packet.get(field))
++    core = parse(core_at)
+     if source is None or core is None:
+         return "UNVERIFIED_CLOCK"
+     return "MATCHED" if source == core else "EARLIER" if source < core else "LATER"
+ 
+ 
+-def previous_scan(scans, current):
+-    at = clock((current or {}).get("finished_at"))
++def previous_scan(scans, current, *, read_clock=None):
++    parse = clock if read_clock is None else read_clock
++    at = parse((current or {}).get("finished_at"))
+     if at is None:
+         return None
+-    prior = [row for row in scans if isinstance(row, dict)
+-             and clock(row.get("finished_at")) is not None and clock(row["finished_at"]) < at]
+-    return max(prior, key=lambda row: clock(row["finished_at"]), default=None)
++    best, previous = None, None
++    for row in scans:
++        if not isinstance(row, dict):
++            continue
++        value = parse(row.get("finished_at"))
++        # Keep first encountered row for an equal UTC instant, as max()
++        # did before. Never sort/reconstruct the raw retained receipt.
++        if value is not None and value < at and (best is None or value > best):
++            best, previous = value, row
++    return previous
+ 
+ 
+ def specialist_rows(packet, family):
+@@ -53,9 +78,9 @@
+     return all(isinstance(health.get(k), dict) and health[k].get("status") in {"OBSERVED", "VERIFIED_EMPTY"} for k in keys)
+ 
+ 
+-def comparable_specialist(current, prior, current_at, prior_at, family):
++def comparable_specialist(current, prior, current_at, prior_at, family, *, read_clock=None):
+     return (
+-        scope(current, current_at) == scope(prior, prior_at) == "MATCHED"
++        scope(current, current_at, read_clock=read_clock) == scope(prior, prior_at, read_clock=read_clock) == "MATCHED"
+         and isinstance(current.get("version"), str) and bool(current["version"])
+         and current.get("version") == prior.get("version")
+         and (current.get("qualification_timing") or {}).get("options_native_enabled")
+@@ -64,12 +89,14 @@
+     )
+ 
+ 
+-def lottery_matches(doc, attached):
++def lottery_matches(doc, attached, *, read_clock=None):
+     receipt = (attached or {}).get("scan") or {}
+-    return bool(isinstance(doc, dict) and isinstance(attached, dict) and attached.get("ok") is True
+-                and doc.get("scan_id") and doc.get("scan_id") == receipt.get("scan_id")
+-                and clock(doc.get("scanned_at")) is not None
+-                and clock(doc.get("scanned_at")) == clock(receipt.get("scanned_at"))
++    if not (isinstance(doc, dict) and isinstance(attached, dict) and attached.get("ok") is True
++            and doc.get("scan_id") and doc.get("scan_id") == receipt.get("scan_id")):
++        return False
++    parse = clock if read_clock is None else read_clock
++    doc_at = parse(doc.get("scanned_at"))
++    return bool(doc_at is not None and doc_at == parse(receipt.get("scanned_at"))
+                 and isinstance(doc.get("candidates"), list)
+                 and isinstance(attached.get("candidates"), list)
+                 and doc["candidates"] == attached["candidates"])
+diff --git a/backend/services/telegram_service.py b/backend/services/telegram_service.py
+--- a/backend/services/telegram_service.py
++++ b/backend/services/telegram_service.py
+@@ -15,6 +15,7 @@
+ from . import claude_service, risk_target, scanner, usaspending
+ from .db import get_db, log_activity
+ from .scrapers import fetch_quote
++from .retained_spread_evidence import UNSUPPORTED, review_options_spread, validated_midpoint_spread
+ 
+ logger = logging.getLogger(__name__)
+ ET = pytz.timezone("America/New_York")
+@@ -399,10 +400,13 @@
+     return rank is not None and rank < 35 and opts.get("strategy") == "LONG_CALL"
+ 
+ 
+-def _format_options_block(opts: dict[str, Any] | None) -> str:
++def _format_options_block(opts: dict[str, Any] | None, *, ticker: str | None = None) -> str:
+     """Telegram options block (Part 12). Returns '' when no options data."""
+-    if not opts:
++    if not isinstance(opts, dict) or not opts:
+         return ""
++    spread_evidence, spread = review_options_spread(opts, ticker=ticker)
++    if spread_evidence == UNSUPPORTED:
++        return "\n⚠️ <b>SPREAD — UNSUPPORTED</b> · Retained spread evidence unavailable or invalid; no payoff estimate."
+     strat = opts.get("strategy") or "LONG_CALL"
+     name = _esc(opts.get("strategy_name") or strat.replace("_", " ").title())
+     one = _esc(opts.get("one_liner") or opts.get("strategy_reason") or "")
+@@ -422,14 +426,12 @@
+         )
+ 
+     contract = opts.get("contract") or {}
+-    spread = opts.get("spread") or {}
+-
+-    if strat in ("BULL_CALL_SPREAD", "BEAR_PUT_SPREAD") and spread:
++    if spread:
+         return (
+-            f"\n🎯 <b>SPREAD — {name}</b>\n"
++            f"\n🎯 <b>SPREAD — {name}</b> · MIDPOINT_RESEARCH_ONLY\n"
+             f"   └ <i>{one}</i>\n"
+-            f"   └ Buy ${spread['buy_strike']}{contract.get('type','C')} / "
+-            f"Sell ${spread['sell_strike']}{contract.get('type','C')} exp {_esc(spread['expiration'])}\n"
++            f"   └ Buy ${spread['buy_strike']}{spread['right']} / "
++            f"Sell ${spread['sell_strike']}{spread['right']} exp {_esc(spread['expiration'])}\n"
+             f"   └ Net debit: ${spread['net_debit']} · Max profit: ${spread['max_profit']}\n"
+             f"   └ Max loss: ${spread['max_loss']} · BE: ${spread['break_even']} · R/R: {spread['risk_reward']}:1\n"
+             f"   └ IV rank: {iv_rank} {_esc(iv_label)}"
+@@ -1129,7 +1131,7 @@
+         # Provide a default name so the formatter has something
+         opts["strategy_name"] = opts.get("strategy", "LONG_CALL").replace("_", " ").title()
+         opts["one_liner"] = opts.get("strategy_reason", "")
+-        block = _format_options_block(opts)
++        block = _format_options_block(opts, ticker=ticker)
+         await send_message(f"🎯 <b>OPTIONS — ${_esc(ticker)}</b>{block}", chat_id=chat_id)
+         return
+ 
+@@ -1188,22 +1190,18 @@
+         if not chain:
+             await send_message(f"No options chain for ${_esc(ticker)}.", chat_id=chat_id)
+             return
+-        bull = options_engine.build_spread(chain, "BULL")
+-        bear = options_engine.build_spread(chain, "BEAR")
+         lines = [f"🎯 <b>SPREAD ANALYSIS — ${_esc(ticker)}</b>", "━━━━━━━━━━━━━━━━━━"]
+-        if bull:
++        for direction, title in (("BULL", "BULL CALL SPREAD"), ("BEAR", "BEAR PUT SPREAD")):
++            spread = validated_midpoint_spread(options_engine.build_spread(chain, direction),
++                                              ticker=ticker, direction=direction)
++            if not spread:
++                lines.append(f"<b>{title}</b> · UNSUPPORTED — midpoint research evidence unavailable or invalid.")
++                continue
+             lines.append(
+-                f"<b>BULL CALL SPREAD</b>\n"
+-                f"Buy ${bull['buy_strike']}C / Sell ${bull['sell_strike']}C exp {_esc(bull['expiration'])}\n"
+-                f"Net debit: ${bull['net_debit']} · Max P: ${bull['max_profit']} · "
+-                f"Max L: ${bull['max_loss']} · R/R {bull['risk_reward']}:1"
+-            )
+-        if bear:
+-            lines.append(
+-                f"\n<b>BEAR PUT SPREAD</b>\n"
+-                f"Buy ${bear['buy_strike']}P / Sell ${bear['sell_strike']}P exp {_esc(bear['expiration'])}\n"
+-                f"Net debit: ${bear['net_debit']} · Max P: ${bear['max_profit']} · "
+-                f"Max L: ${bear['max_loss']} · R/R {bear['risk_reward']}:1"
++                f"<b>{title}</b> · MIDPOINT_RESEARCH_ONLY\n"
++                f"Buy ${spread['buy_strike']}{spread['right']} / Sell ${spread['sell_strike']}{spread['right']} exp {_esc(spread['expiration'])}\n"
++                f"Net debit: ${spread['net_debit']} · Max P: ${spread['max_profit']} · "
++                f"Max L: ${spread['max_loss']} · R/R {spread['risk_reward']}:1"
+             )
+         await send_message("\n".join(lines), chat_id=chat_id)
+         return
+diff --git a/backend/tests/test_retained_spread_review_j98.py b/backend/tests/test_retained_spread_review_j98.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_retained_spread_review_j98.py
+@@ -0,0 +1,189 @@
++"""Retained spread display/analyst context must not grant stale payoff evidence."""
++from copy import deepcopy
++from datetime import date, timedelta
++import json
++from unittest.mock import AsyncMock
++
++import pandas as pd
++import pytest
++
++from services import claude_service as claude, options_engine as engine, telegram_service as telegram
++
++
++def _occ(strike, cp="C", root="ABC", days=35):
++    expiration = date.today() + timedelta(days=days)
++    return f"{root}{expiration:%y%m%d}{cp}{int(round(strike*1000)):08d}"
++
++
++def valid_options(cp="C"):
++    direction = "BULL" if cp == "C" else "BEAR"
++    exp = (date.today() + timedelta(days=35)).isoformat()
++    base = {"expiration": exp, "lastPrice": 1., "openInterest": 1000, "volume": 500, "type": cp}
++    sell = 15.005 if cp == "C" else 5.005
++    rows = [
++        base | {"strike": 10.005, "contractSymbol": _occ(10.005, cp), "bid": 1., "ask": 1.11, "delta": .55 if cp == "C" else -.55},
++        base | {"strike": sell, "contractSymbol": _occ(sell, cp), "bid": .3, "ask": .31, "delta": .25 if cp == "C" else -.25},
++    ]
++    chain = {"ticker": "ABC", "price": 10., "calls" if cp == "C" else "puts": pd.DataFrame(rows), "data_provider": "ALPACA_OPTIONS", "data_quality": "INDICATIVE"}
++    spread = engine.build_spread(chain, direction)
++    assert spread
++    return {"ticker": "ABC", "direction": direction, "strategy": "BULL_CALL_SPREAD" if cp == "C" else "BEAR_PUT_SPREAD",
++            "contract": engine.find_best_contract(chain, direction), "spread": spread}
++
++
++def context(opts, ticker="ABC"):
++    prompt = claude._build_prompt([{"ticker": ticker, "signals": [], "options": opts}])
++    return json.loads(prompt.split("INPUT:", 1)[1].split("\nReturn ONLY:", 1)[0])["stocks"][0]
++
++
++def unsupported(opts, ticker="ABC"):
++    before = deepcopy(opts)
++    c = context(opts, ticker)
++    assert c["opt_spread_evidence"] == "UNSUPPORTED"
++    assert all(c[k] is None for k in ("opt_debit", "opt_max_profit", "opt_max_loss"))
++    text = telegram._format_options_block(opts, ticker=ticker)
++    assert "UNSUPPORTED" in text and "Net debit" not in text and "Max profit" not in text
++    assert opts == before
++
++
++def test_old_cross_expiration_spread_rejects_numbers_and_preserves_raw():
++    opts = valid_options()
++    s = opts["spread"]
++    s["sell_symbol"] = _occ(s["sell_strike"], days=90)
++    for key in ("quote_basis", "buy_bid", "buy_ask", "sell_bid", "sell_ask"):
++        s.pop(key)
++    unsupported(opts)
++
++
++@pytest.mark.parametrize("change", [
++    {"quote_basis": "EXECUTION_GRADE"}, {"quote_basis": None}, {"base_symbol": "XYZ"},
++    {"buy_symbol": _occ(10.005, root="XYZ")}, {"sell_symbol": _occ(15.005, cp="P")},
++    {"sell_symbol": _occ(15.005, days=90)}, {"sell_symbol": _occ(14.)},
++    {"sell_symbol": "invalid"}, {"direction": "BEAR"}, {"type": "PUT_SPREAD"},
++    {"expiration": "2027-99-99"}, {"sell_strike": 10.005}, {"buy_strike": True},
++    {"buy_bid": 0.}, {"buy_ask": .9}, {"sell_bid": True}, {"sell_ask": None},
++    {"sell_bid": "0.3"}, {"sell_bid": 1.2}, {"sell_ask": 1.2},
++    {"buy_premium": 1.23}, {"sell_premium": .32}, {"net_debit": .05},
++    {"max_loss": 5.}, {"max_profit": 495.}, {"risk_reward": 999.}, {"break_even": 999.}, {"width": 6.},
++])
++def test_bound_quote_or_payoff_tampering_unsupported(change):
++    opts = valid_options()
++    opts["spread"].update(change)
++    unsupported(opts)
++
++
++@pytest.mark.parametrize("payload", [None, {}, [], ["legacy"], "legacy", True, {"net_debit": .05}])
++def test_missing_or_malformed_spread_is_not_a_single_leg_max_loss(payload):
++    opts = valid_options()
++    opts["spread"] = payload
++    unsupported(opts)
++
++
++@pytest.mark.parametrize("key,value", [("buy_bid", float("nan")), ("net_debit", float("inf")), ("risk_reward", -float("inf"))])
++def test_nonfinite_receipt_unsupported(key, value):
++    opts = valid_options()
++    opts["spread"][key] = value
++    c = context(opts)
++    assert c["opt_spread_evidence"] == "UNSUPPORTED"
++    assert c["opt_debit"] is None and c["opt_max_loss"] is None and c["opt_max_profit"] is None
++    assert "Net debit" not in telegram._format_options_block(opts, ticker="ABC")
++
++
++@pytest.mark.parametrize("cp", ["C", "P"])
++def test_current_j97_receipts_still_research_only_with_correct_right(cp):
++    opts = valid_options(cp)
++    s = opts["spread"]
++    c = context(opts)
++    assert c["opt_spread_evidence"] == "MIDPOINT_RESEARCH_ONLY"
++    assert c["opt_debit"] == s["net_debit"] and c["opt_max_profit"] == s["max_profit"] and c["opt_max_loss"] == s["max_loss"]
++    # A mismatched independent contract right cannot alter the spread's right.
++    opts["contract"]["type"] = "P" if cp == "C" else "C"
++    t = telegram._format_options_block(opts, ticker="ABC")
++    assert "MIDPOINT_RESEARCH_ONLY" in t and "Net debit" in t
++    assert f"{s['buy_strike']}{cp}" in t and f"{s['sell_strike']}{cp}" in t
++
++
++def test_retained_spread_requires_same_external_and_options_underlying():
++    unsupported(valid_options(), "XYZ")
++    opts = valid_options()
++    opts["ticker"] = "XYZ"
++    unsupported(opts)
++
++
++def test_unexpected_spread_for_single_leg_not_treated_as_spread_or_contract_economics():
++    opts = valid_options()
++    opts["strategy"] = "LONG_CALL"
++    unsupported(opts)
++
++
++def test_actual_single_leg_unchanged():
++    opts = valid_options()
++    opts["strategy"] = "LONG_CALL"
++    opts["spread"] = None
++    c = context(opts)
++    assert c["opt_spread_evidence"] == "NOT_APPLICABLE"
++    assert c["opt_debit"] is None and c["opt_max_profit"] is None
++    assert c["opt_max_loss"] == opts["contract"]["max_loss"]
++    assert "OPTIONS PLAY" in telegram._format_options_block(opts, ticker="ABC")
++
++
++@pytest.mark.asyncio
++async def test_spread_command_marks_bad_builder_response_without_displaying_payoff(monkeypatch):
++    opts = valid_options()
++    malformed = opts["spread"] | {"net_debit": .05}
++    bull = valid_options()["spread"]
++    monkeypatch.setenv("TELEGRAM_CHAT_ID", "fixture")
++    send = AsyncMock()
++    monkeypatch.setattr(telegram, "send_message", send)
++    monkeypatch.setattr(telegram, "log_activity", AsyncMock())
++    monkeypatch.setattr(telegram, "get_db", lambda: object())
++    monkeypatch.setattr(engine, "get_options_data", AsyncMock(return_value={"ticker": "ABC"}))
++    monkeypatch.setattr(engine, "build_spread", lambda chain, direction: malformed if direction == "BULL" else None)
++    await telegram.handle_update({"message":{"text":"/spread ABC","chat":{"id":"fixture"}}})
++    text = send.await_args.args[0]
++    assert "UNSUPPORTED" in text and "Net debit" not in text
++    monkeypatch.setattr(engine, "build_spread", lambda chain, direction: bull if direction == "BULL" else None)
++    await telegram.handle_update({"message":{"text":"/spread ABC","chat":{"id":"fixture"}}})
++    text = send.await_args.args[0]
++    assert "MIDPOINT_RESEARCH_ONLY" in text and "Net debit" in text
++
++
++def test_historical_expired_supported_receipt_is_review_only_not_live_quote():
++    opts = valid_options()
++    s = opts["spread"]
++    s["expiration"] = "2024-01-15"
++    s["buy_symbol"] = "ABC240115C00010005"
++    s["sell_symbol"] = "ABC240115C00015005"
++    c = context(opts)
++    assert c["opt_spread_evidence"] == "MIDPOINT_RESEARCH_ONLY"
++    assert c["opt_debit"] == s["net_debit"]
++    assert "MIDPOINT_RESEARCH_ONLY" in telegram._format_options_block(opts, ticker="ABC")
++
++
++@pytest.mark.parametrize("field,value", [
++    ("quote_basis", ["MIDPOINT_RESEARCH_ONLY"]), ("direction", ["BULL"]),
++    ("sell_symbol", {"symbol":"ABC"}), ("max_loss", 10**1000),
++    ("buy_bid", 1e308), ("buy_ask", 1e308),
++    ("buy_symbol", "ABC270230C00010005"), # impossible OCC expiration
++])
++def test_untrusted_shapes_do_not_raise_or_price(field,value):
++    opts = valid_options()
++    opts["spread"][field] = value
++    unsupported(opts)
++
++
++def test_wrapper_direction_conflict_and_missing_base_symbol_are_unsupported():
++    opts = valid_options()
++    opts["direction"] = "BEAR"
++    unsupported(opts)
++    opts = valid_options()
++    opts["spread"].pop("base_symbol")
++    unsupported(opts)
++
++
++def test_context_prompt_explicitly_forbids_unsupported_spread_inference():
++    opts = valid_options()
++    opts["spread"].pop("quote_basis")
++    text = claude._build_prompt([{"ticker":"ABC","signals":[],"options":opts}])
++    assert "not an execution quote" in text
++    assert "do not infer spread prices, payoff or risk" in text
+diff --git a/backend/tests/test_scan_novelty_clock_j98.py b/backend/tests/test_scan_novelty_clock_j98.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_scan_novelty_clock_j98.py
+@@ -0,0 +1,137 @@
++"""Receipt parser work is bounded without changing Scanner tab semantics."""
++from copy import deepcopy
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++
++from services import scanner_novelty as n
++from services import scanner, candidate_ledger, lottery, strategy_screeners
++
++CURRENT = "2026-12-30T15:00:00.000001Z"
++CURRENT_OFFSET = "2026-12-30T10:00:00.000001-05:00"
++PRIOR = "2026-12-30T15:00:00Z"
++PRIOR_OFFSET = "2026-12-30T10:00:00-05:00"
++KEYS = (
++    "pharma_calendar", "options_momentum_underlying_finviz",
++    "options_breakout_underlying_finviz", "options_liquid_largecap_leaps_finviz",
++    "options_finviz_high_short", "options_yahoo_trending", "options_pharma_calendar",
++)
++
++
++def packet(at, rows):
++    return {
++        "ok": True, "scan_finished_at": at, "version": "v1", "candidates": rows,
++        "qualification_timing": {"options_native_enabled": True, "source_health": {
++            "status": "OBSERVED", "sources": {k: {"status": "VERIFIED_EMPTY"} for k in KEYS},
++        }},
++    }
++
++
++def test_previous_scan_parses_each_row_once_and_preserves_first_tie(monkeypatch):
++    parse = n.clock
++    calls = []
++    monkeypatch.setattr(n, "clock", lambda v: (calls.append(v), parse(v))[1])
++    first = {"finished_at": PRIOR_OFFSET, "receipt": {"raw": ["first"]}}
++    tie = {"finished_at": PRIOR, "receipt": {"raw": ["tie"]}}
++    rows = [None, first, tie, {"finished_at": CURRENT}, {"finished_at": "bad"},
++            {"finished_at": []}, {"finished_at": "2026-12-30T15:00:00"}]
++    prior = n.previous_scan(iter(rows), {"finished_at": CURRENT})
++    assert prior is first
++    assert calls == [CURRENT, PRIOR_OFFSET, PRIOR, CURRENT, "bad", [], "2026-12-30T15:00:00"]
++
++
++def test_request_local_clock_handles_malformed_without_memoizing_other_values(monkeypatch):
++    parse = n.clock
++    calls = []
++    monkeypatch.setattr(n, "clock", lambda v: (calls.append(v), parse(v))[1])
++    read = n.memoized_clock()
++    for _ in range(3):
++        assert read(CURRENT) == read(CURRENT_OFFSET)
++        assert read("bad") is None
++        for value in (None, False, 0, [], {}):
++            assert read(value) is None
++    assert calls.count(CURRENT) == calls.count(CURRENT_OFFSET) == calls.count("bad") == 1
++    assert sum(v is False for v in calls) == 3
++    assert sum(type(v) is int and v == 0 for v in calls) == 3
++    assert calls.count([]) == calls.count({}) == 3
++    other_request = n.memoized_clock()
++    assert other_request(CURRENT) == read(CURRENT)
++    assert calls.count(CURRENT) == 2
++
++
++@pytest.mark.parametrize("family", ["OPTIONS", "PHARMA", "ALL"])
++def test_scope_and_source_semantics_unchanged(family):
++    cur = packet(CURRENT_OFFSET, [{"ticker":"AAA","scanner_family":"OPTIONS","raw":{"x":None}}])
++    prior = packet(PRIOR_OFFSET, [])
++    read = n.memoized_clock()
++    assert n.scope(cur, CURRENT, read_clock=read) == "MATCHED"
++    assert n.scope(cur, PRIOR, read_clock=read) == "LATER"
++    assert n.comparable_specialist(cur, prior, CURRENT, PRIOR, family, read_clock=read)
++    for ok, expected in [(False,False), (None, True), (0,True)]:
++        test = deepcopy(cur)
++        test["ok"] = ok
++        assert n.comparable_specialist(test, prior, CURRENT, PRIOR, family, read_clock=read) is expected
++    test = deepcopy(prior)
++    test["qualification_timing"]["options_native_enabled"] = None
++    assert not n.comparable_specialist(cur, test, CURRENT, PRIOR, family, read_clock=read)
++    test = deepcopy(cur)
++    test["qualification_timing"]["source_health"] = "bad"
++    with pytest.raises(AttributeError):
++        n.comparable_specialist(test, prior, CURRENT, PRIOR, family, read_clock=read)
++
++
++class Cursor:
++    def __init__(self, rows): self.rows = rows
++    def sort(self, *args): return self
++    async def to_list(self, limit):
++        assert limit <= 100
++        return self.rows[:limit]
++
++
++@pytest.mark.asyncio
++async def test_actual_scan_tabs_memoizes_clocks_and_preserves_retained_rows(monkeypatch):
++    import server
++    current_rows = [{"ticker":"NEW","scanner_family":"OPTIONS","raw":{"x":None}},
++                    {"ticker":"PHA","scanner_family":"PHARMA"}]
++    previous_rows = [{"ticker":"OLD","scanner_family":"OPTIONS"}]
++    current_pkt, prior_pkt = packet(CURRENT_OFFSET, current_rows),packet(PRIOR_OFFSET, previous_rows)
++    current_ledger, previous_ledger = packet(CURRENT, [{"ticker":"DOCK"}]), packet(PRIOR, [])
++    current_ll = {"scanned_at":CURRENT, "scan_id":"ll-new", "candidates":[{"ticker":"LNEW"}]}
++    previous_ll = {"scanned_at":PRIOR, "scan_id":"ll-old", "candidates":[{"ticker":"LOLD"}]}
++    current_result = {"ok":True, "scan":current_ll | {"scanned_at":CURRENT_OFFSET}, "candidates":current_ll["candidates"]}
++    previous_result = {"ok":True, "scan":previous_ll, "candidates":previous_ll["candidates"]}
++    scan = {"finished_at":CURRENT,"results":[{"ticker":"CORE"}],"lottery_result":current_result}
++    previous = {"finished_at":PRIOR,"results":[],"strategy_payload":prior_pkt,
++                "candidate_ledger":previous_ledger,"lottery_result":previous_result}
++    called = []
++    parse = n.clock
++    monkeypatch.setattr(n, "clock", lambda v: (called.append(v),parse(v))[1])
++    db = SimpleNamespace(
++        ll_scans=SimpleNamespace(find_one=AsyncMock(return_value=current_ll)),
++        options_desk_candidates=SimpleNamespace(find=lambda *a, **k:Cursor([])),
++        strategy_screeners=SimpleNamespace(find_one=AsyncMock(return_value=current_pkt)),
++        scan_results=SimpleNamespace(find=lambda *a,**k:Cursor([scan,previous])),
++    )
++    monkeypatch.setattr(server,"get_db",lambda:db)
++    monkeypatch.setattr(scanner,"latest_scan",AsyncMock(return_value=scan))
++    ledger_read = AsyncMock(return_value=current_ledger)
++    monkeypatch.setattr(candidate_ledger,"latest",ledger_read)
++    monkeypatch.setattr(lottery,"annotate_lottery_candidate",lambda row:row)
++    no_refresh = AsyncMock(side_effect=AssertionError("unexpected active provider path"))
++    monkeypatch.setattr(strategy_screeners,"run_all",no_refresh)
++    result = await server.scan_tabs()
++    assert result["tabs"]["options"] == [current_rows[0]]
++    assert result["tabs"]["pharma"] == [current_rows[1]]
++    for tab, expected in {"options":"NEW","pharma":"PHA","lottery":"LNEW","core":"CORE","docket":"DOCK"}.items():
++        assert result["new_since_previous"][tab]["count"] == 1
++        assert result["new_since_previous"][tab]["tickers"] == [expected]
++        assert result["new_since_previous"][tab]["previous_scan_at"] == PRIOR
++    assert result["new_since_previous"]["strategy_screeners"]["count"] == 2
++    assert result["cache"]["source_scopes"] == {
++        "docket":"MATCHED","pharma":"MATCHED","options":"MATCHED",
++        "lottery":"MATCHED","strategy_screeners":"MATCHED",
++    }
++    assert sorted(called) == sorted([CURRENT, CURRENT_OFFSET, PRIOR, PRIOR_OFFSET])
++    ledger_read.assert_awaited_once_with(rebuild=False)
++    no_refresh.assert_not_awaited()
++    assert db.strategy_screeners.find_one.await_count == 1
+diff --git a/frontend/src/components/Dashboard.jsx b/frontend/src/components/Dashboard.jsx
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -1,3 +1,4 @@
++import { spreadResearchEvidence } from "./SpreadResearchEvidence";
+ import { squeezeEvidence, rankSavedSqueezeRows } from "./SqueezeEvidence";
+ import { kronosBattleReceipt } from "./KronosBattleReceipt";
+ import { scannerBand, bandText, reportedPrice, reportedNumber, scannerScore, scannerTargetLabel, scannerRiskDisplay, scannerFundamentalDisplay } from "./ScannerEntryEvidence";
+@@ -10,6 +11,21 @@
+ import { toast } from "sonner";
+ import { ChevronLeft, ChevronRight } from "lucide-react";
+ import { CrtShell, SystemBar, tokens as crtTokens } from "./CrtShell";
++
++function RetainedSpreadSummary({opts, ticker}) {
++  const review = spreadResearchEvidence(opts, ticker);
++  const {accent,dim,muted,labelLight} = crtTokens;
++  if (review.status === "NOT_APPLICABLE") return null;
++  if (review.status === "UNSUPPORTED") return <div style={{gridColumn:"1 / -1",color:muted}}>Spread evidence unverified; payoff unavailable</div>;
++  const spread = review.spread;
++  return <>
++    <div style={{gridColumn:"1 / -1",color:muted}}>MIDPOINT RESEARCH ONLY</div>
++    <div><span style={{color:dim}}>SPREAD </span><span style={{color:accent}}>${spread.buy_strike}/${spread.sell_strike}</span></div>
++    <div><span style={{color:dim}}>MAX PROFIT </span><span style={{color:"#4ade80",fontWeight:700}}>${spread.max_profit}</span></div>
++    <div><span style={{color:dim}}>R/R </span><span style={{color:"#fff",fontWeight:700}}>{spread.risk_reward}:1</span></div>
++    <div><span style={{color:dim}}>BREAK EVEN </span><span style={{color:labelLight}}>${spread.break_even}</span></div>
++  </>;
++}
+ 
+ const cls = (...x) => x.filter(Boolean).join(" ");
+ 
+@@ -512,7 +528,7 @@
+                     })()}
+                   </div>
+                   {/* Options panel */}
+-                  {r.options && (r.options.contract || r.options.spread || r.options.strategy === "AVOID_OPTIONS") && (
++                  {r.options && (r.options.contract || r.options.spread || ["AVOID_OPTIONS","BULL_CALL_SPREAD","BEAR_PUT_SPREAD"].includes(r.options.strategy)) && (
+                     <div style={{
+                       marginTop: 12, padding: "10px 12px",
+                       background: "#0a0a10", borderLeft: `2px solid ${accent}`,
+@@ -540,12 +556,7 @@
+                           <div><span style={{ color: dim }}>EXP </span><span style={{ color: labelLight }}>{r.options.contract.expiration}</span></div>
+                           <div><span style={{ color: dim }}>PREMIUM </span><span style={{ color: "#fff", fontWeight: 700 }}>${r.options.contract.premium}</span></div>
+                           <div><span style={{ color: dim }}>MAX LOSS </span><span style={{ color: "#f87171", fontWeight: 700 }}>${r.options.contract.max_loss}</span></div>
+-                          {r.options.spread && (<>
+-                            <div><span style={{ color: dim }}>SPREAD </span><span style={{ color: accent }}>${r.options.spread.buy_strike}/${r.options.spread.sell_strike}</span></div>
+-                            <div><span style={{ color: dim }}>MAX PROFIT </span><span style={{ color: "#4ade80", fontWeight: 700 }}>${r.options.spread.max_profit}</span></div>
+-                            <div><span style={{ color: dim }}>R/R </span><span style={{ color: "#fff", fontWeight: 700 }}>{r.options.spread.risk_reward}:1</span></div>
+-                            <div><span style={{ color: dim }}>BREAK EVEN </span><span style={{ color: labelLight }}>${r.options.spread.break_even}</span></div>
+-                          </>)}
++                          <RetainedSpreadSummary opts={r.options} ticker={r.ticker} />
+                           <div><span style={{ color: dim }}>LIQ </span><span style={{ color: r.options.contract.liquidity === "GOOD" ? "#4ade80" : r.options.contract.liquidity === "WARN" ? "#fb923c" : "#f87171", fontWeight: 700 }}>{r.options.contract.liquidity}</span></div>
+                           {r.options.flow && (<>
+                             <div><span style={{ color: dim }}>FLOW </span><span style={{ color: muted, fontWeight: 700 }}>{r.options.flow.activity_basis === "SCOPED_CONTRACT_COUNTS_ONLY" ? r.options.flow.flow_bias : "UNVERIFIED"}</span></div>
+@@ -553,7 +564,7 @@
+                             <div><span style={{ color: dim }}>CRUSH </span><span style={{ color: r.options.crush_risk === "SEVERE" ? "#f87171" : r.options.crush_risk === "HIGH" ? "#fb923c" : r.options.crush_risk === "LOW" ? "#4ade80" : accent, fontWeight: 700 }}>{r.options.crush_risk}</span></div>
+                           </>)}
+                         </div>
+-                      ) : null}
++                      ) : <RetainedSpreadSummary opts={r.options} ticker={r.ticker} />}
+                     </div>
+                   )}
+                 </div>
+@@ -1144,7 +1155,7 @@
+           {m.blocked.length ? <span>BLOCKERS <span style={{ color: "#f87171", fontWeight: 700 }}>{m.blocked.length}</span></span> : null}
+         </div>
+ 
+-        {m.options && (m.options.contract || m.options.spread || m.options.strategy === "AVOID_OPTIONS") && (
++        {m.options && (m.options.contract || m.options.spread || ["AVOID_OPTIONS","BULL_CALL_SPREAD","BEAR_PUT_SPREAD"].includes(m.options.strategy)) && (
+           <div style={{
+             marginTop: 12, padding: "10px 12px",
+             background: "#0a0a10", borderLeft: `2px solid ${accent}`,
+@@ -1174,6 +1185,7 @@
+                 <div><span style={{ color: dim }}>MAX LOSS </span><span style={{ color: "#f87171", fontWeight: 700 }}>${m.options.contract.max_loss}</span></div>
+               </div>
+             ) : null}
++            <RetainedSpreadSummary opts={m.options} ticker={m.ticker} />
+           </div>
+         )}
+ 
+diff --git a/frontend/src/components/ScannerDisplay.test.jsx b/frontend/src/components/ScannerDisplay.test.jsx
+--- a/frontend/src/components/ScannerDisplay.test.jsx
++++ b/frontend/src/components/ScannerDisplay.test.jsx
+@@ -500,3 +500,15 @@
+   expect(container.textContent).toContain("EARLIER RETAINED SNAPSHOT");
+   expect(container.textContent).toContain("OLD");
+ });
++
++test("scanner expanded option intel never presents wrong-expiration retained payoff",async()=>{
++  axios.get.mockResolvedValue({data:{}});
++  fixtures["/scan/latest"]={results:[{...row("AAA"),options:{strategy:"BULL_CALL_SPREAD",contract:{strike:10,type:"C",expiration:"2027-02-03",premium:2.1,max_loss:210,liquidity:"GOOD"},spread:{
++    base_symbol:"AAA",direction:"BULL",type:"CALL_SPREAD",buy_symbol:"AAA270203C00010000",sell_symbol:"AAA270330C00015000",expiration:"2027-02-03",buy_strike:10,sell_strike:15,net_debit:1,max_profit:999,max_loss:100,break_even:11,risk_reward:9.9
++  }}}]};
++  await act(async()=>{root.render(<Dashboard/>);await flush()});
++  await click('[data-testid="result-row-AAA"]');
++  expect(container.textContent).toContain("Spread evidence unverified");
++  expect(container.textContent).not.toContain("$999");
++  expect(container.textContent).toContain("$2.1");
++});
+diff --git a/frontend/src/components/SpreadResearchEvidence.js b/frontend/src/components/SpreadResearchEvidence.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/SpreadResearchEvidence.js
+@@ -0,0 +1,60 @@
++// Retained spread receipts are historical midpoint research, never execution quotes.
++const rec = v => v !== null && typeof v === "object" && !Array.isArray(v);
++const num = v => typeof v === "number" && Number.isFinite(v);
++const root = v => typeof v === "string" && /^[A-Za-z]{1,6}$/.test(v) ? v.toUpperCase() : null;
++const side = { BULL_CALL_SPREAD: "BULL", BEAR_PUT_SPREAD: "BEAR" };
++const occ = v => {
++  if (typeof v !== "string" || !/^[\x00-\x7f]+$/.test(v)) return null;
++  const m = /^([A-Z]{1,6})(\d{6})([CP])(\d{8})$/.exec(v.toUpperCase());
++  if (!m) return null;
++  const yy = Number(m[2].slice(0, 2)), y = yy <= 68 ? 2000 + yy : 1900 + yy;
++  const mo = Number(m[2].slice(2, 4)), d = Number(m[2].slice(4, 6));
++  const date = new Date(Date.UTC(y, mo - 1, d)), strike = Number(m[4]) / 1000;
++  if (date.getUTCFullYear() !== y || date.getUTCMonth() !== mo - 1 || date.getUTCDate() !== d || strike <= 0) return null;
++  return {root:m[1], right:m[3], expiration:date.toISOString().slice(0,10), strike};
++};
++// Python round uses nearest/even for exact binary halfway values. toFixed
++// agrees for non-ties, while representable decimal half-ties have an odd
++// integer after multiplication by 2^(digits+1).
++const pyRound = (v, digits) => {
++  if (!Number.isFinite(v)) return NaN;
++  const scale = 10 ** digits;
++  const binary = Math.abs(v) * 2 ** (digits + 1);
++  if (Number.isSafeInteger(binary) && binary % 2 === 1) {
++    const scaled = Math.abs(v) * scale;
++    const lower = Math.floor(scaled);
++    if (scaled - lower === .5) return Math.sign(v) * (lower + lower % 2) / scale;
++  }
++  return Number(v.toFixed(digits));
++};
++
++export function spreadResearchEvidence(opts, ticker) {
++  if (!rec(opts)) return {status:"NOT_APPLICABLE"};
++  const s = opts.spread;
++  const direction = Object.prototype.hasOwnProperty.call(side, opts.strategy) ? side[opts.strategy] : null;
++  if (!direction && s == null) return {status:"NOT_APPLICABLE"};
++  const unsupported = {status:"UNSUPPORTED"};
++  if (!direction || !rec(s) || s.quote_basis !== "MIDPOINT_RESEARCH_ONLY" ||
++      (opts.direction != null && opts.direction !== direction) || s.direction !== direction) return unsupported;
++  const r = root(ticker), base = root(s.base_symbol);
++  if (!r || r !== base || (opts.ticker != null && root(opts.ticker) !== r)) return unsupported;
++  const right = direction === "BULL" ? "C" : "P";
++  if (s.type !== (right === "C" ? "CALL_SPREAD" : "PUT_SPREAD")) return unsupported;
++  const b = occ(s.buy_symbol), a = occ(s.sell_symbol);
++  if (!b || !a || b.root !== r || a.root !== r || b.right !== right || a.right !== right ||
++      b.expiration !== s.expiration || a.expiration !== b.expiration ||
++      s.buy_strike !== b.strike || s.sell_strike !== a.strike ||
++      (right === "C" ? a.strike <= b.strike : a.strike >= b.strike)) return unsupported;
++  const quotes = [s.buy_bid,s.buy_ask,s.sell_bid,s.sell_ask];
++  if (!quotes.every(num) || !(0 < s.buy_bid && s.buy_bid <= s.buy_ask && 0 < s.sell_bid && s.sell_bid <= s.sell_ask)) return unsupported;
++  const bm = (s.buy_bid + s.buy_ask) / 2, sm = (s.sell_bid + s.sell_ask) / 2;
++  const width = Math.abs(b.strike-a.strike), raw = bm-sm, debit = pyRound(raw,2);
++  if (!(raw > 0 && raw < width && debit > 0 && debit < width)) return unsupported;
++  const loss = pyRound(debit*100,2), profit = pyRound(width*100-debit*100,2);
++  if (!(loss > 0 && profit > 0)) return unsupported;
++  const expected = {width, buy_premium:pyRound(bm,2), sell_premium:pyRound(sm,2), net_debit:debit,
++    max_loss:loss,max_profit:profit,risk_reward:pyRound(profit/loss,1),
++    break_even:pyRound(right === "C" ? b.strike+debit : b.strike-debit,2)};
++  if (!Object.entries(expected).every(([k,v])=>num(s[k]) && s[k] === v)) return unsupported;
++  return {status:"MIDPOINT_RESEARCH_ONLY", spread:s};
++}
+diff --git a/frontend/src/components/SpreadResearchEvidence.test.js b/frontend/src/components/SpreadResearchEvidence.test.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/SpreadResearchEvidence.test.js
+@@ -0,0 +1,36 @@
++import {spreadResearchEvidence} from "./SpreadResearchEvidence";
++const spread={
++  quote_basis:"MIDPOINT_RESEARCH_ONLY", base_symbol:"ABC", direction:"BULL", type:"CALL_SPREAD",
++  buy_symbol:"ABC270203C00010000",sell_symbol:"ABC270203C00015000",expiration:"2027-02-03",
++  buy_strike:10,sell_strike:15,width:5,buy_bid:2,buy_ask:2.2,sell_bid:1,sell_ask:1.2,
++  buy_premium:2.1,sell_premium:1.1,net_debit:1,max_loss:100,max_profit:400,break_even:11,risk_reward:4
++};
++const wrap=s=>({ticker:"ABC",strategy:"BULL_CALL_SPREAD",direction:"BULL",spread:s});
++test("exact historical midpoint receipt retained",()=>{
++  expect(spreadResearchEvidence(wrap(spread),"ABC")).toEqual({status:"MIDPOINT_RESEARCH_ONLY",spread});
++});
++test("put spread right and strike orientation",()=>{
++ const s={...spread,direction:"BEAR",type:"PUT_SPREAD",buy_symbol:"ABC270203P00015000",sell_symbol:"ABC270203P00010000",buy_strike:15,sell_strike:10,break_even:14};
++ expect(spreadResearchEvidence({ticker:"ABC",strategy:"BEAR_PUT_SPREAD",direction:"BEAR",spread:s},"ABC").status).toBe("MIDPOINT_RESEARCH_ONLY");
++});
++test.each([
++ {quote_basis:null},{sell_symbol:"ABC270330C00015000"},{sell_symbol:"DEF270203C00015000"},
++ {sell_symbol:"ABC270203P00015000"},{expiration:"2027-02-30"},{buy_strike:11},
++ {buy_bid:3},{buy_bid:0},{buy_ask:"2.2"},{buy_bid:true},{buy_ask:Infinity},
++ {net_debit:0},{max_profit:999},{max_loss:99},{break_even:12},{width:4},
++ {risk_reward:3.9},{buy_premium:2.11},{sell_premium:1.11}
++])("inconsistent retained data rejected %j",changes=>{
++ expect(spreadResearchEvidence(wrap({...spread,...changes}),"ABC").status).toBe("UNSUPPORTED");
++});
++test("no wrapper identity or direction substitution",()=>{
++ expect(spreadResearchEvidence(wrap(spread),"DEF").status).toBe("UNSUPPORTED");
++ expect(spreadResearchEvidence({...wrap(spread),direction:"BEAR"},"ABC").status).toBe("UNSUPPORTED");
++ expect(spreadResearchEvidence({strategy:"LONG_CALL",spread},"ABC").status).toBe("UNSUPPORTED");
++ expect(spreadResearchEvidence({strategy:"BULL_CALL_SPREAD"},"ABC").status).toBe("UNSUPPORTED");
++ expect(spreadResearchEvidence({strategy:"LONG_CALL"},"ABC").status).toBe("NOT_APPLICABLE");
++});
++test("rounding preserves Python ties-to-even and non-ties",()=>{
++ const s={...spread,buy_bid:2.125,buy_ask:2.125,sell_bid:1.125,sell_ask:1.125,buy_premium:2.12,sell_premium:1.12};
++ expect(spreadResearchEvidence(wrap(s),"ABC").status).toBe("MIDPOINT_RESEARCH_ONLY");
++ expect(spreadResearchEvidence(wrap({...s,buy_premium:2.13}),"ABC").status).toBe("UNSUPPORTED");
++});
+diff --git a/frontend/src/components/TickerDisplay.test.jsx b/frontend/src/components/TickerDisplay.test.jsx
+--- a/frontend/src/components/TickerDisplay.test.jsx
++++ b/frontend/src/components/TickerDisplay.test.jsx
+@@ -236,3 +236,32 @@
+   expect(container.textContent).toContain("TTM revenue");
+   expect(calls.filter(url=>url==="/api/ticker/AAA")).toHaveLength(1);
+ });
++
++const midpointSpreadFixture = {
++  quote_basis:"MIDPOINT_RESEARCH_ONLY", base_symbol:"AAA", direction:"BULL", type:"CALL_SPREAD",
++  buy_symbol:"AAA270203C00010000", sell_symbol:"AAA270203C00015000",
++  expiration:"2027-02-03", buy_strike:10, sell_strike:15, width:5,
++  buy_bid:2, buy_ask:2.2, sell_bid:1, sell_ask:1.2, buy_premium:2.1,sell_premium:1.1,
++  net_debit:1,max_profit:400,max_loss:100,break_even:11,risk_reward:4
++};
++test.each([
++  {...midpointSpreadFixture,quote_basis:undefined,sell_symbol:"AAA270330C00015000"},
++  {...midpointSpreadFixture,sell_symbol:"AAA270330C00015000"},
++  {...midpointSpreadFixture,max_profit:999},
++])("retained malformed spread payoff is unavailable, single leg stays visible",async spread=>{
++  const opts={strategy:"BULL_CALL_SPREAD", iv_rank:15,iv_label:"LOW",
++    contract:{strike:10,type:"C",expiration:"2027-02-03",premium:2.1,max_loss:210,liquidity:"GOOD",contracts_at_budget:1}, spread};
++  axios.get.mockImplementation(url=>Promise.resolve({data:url==="/api/ticker/AAA"?{ticker:"AAA",price:10}:url==="/api/options/AAA"?{ticker:"AAA",options:opts}:{}}));
++  await act(async()=>{root.render(<TickerPage/>);await flush()});
++  expect(container.textContent).toContain("BEST CONTRACT");
++  expect(container.textContent).toContain("Spread evidence unverified");
++  expect(container.textContent).not.toContain("MAX PROFIT");
++});
++test("exact midpoint spread remains labeled research only",async()=>{
++  const opts={strategy:"BULL_CALL_SPREAD",iv_rank:15,iv_label:"LOW",
++    contract:{strike:10,type:"C",expiration:"2027-02-03",premium:2.1,max_loss:210,liquidity:"GOOD"},spread:midpointSpreadFixture};
++  axios.get.mockImplementation(url=>Promise.resolve({data:url==="/api/ticker/AAA"?{ticker:"AAA",price:10}:url==="/api/options/AAA"?{ticker:"AAA",options:opts}:{}}));
++  await act(async()=>{root.render(<TickerPage/>);await flush()});
++  expect(container.textContent).toContain("MIDPOINT RESEARCH ONLY");
++  expect(container.textContent).toContain("MAX PROFIT$400");
++});
+diff --git a/frontend/src/components/TickerPage.jsx b/frontend/src/components/TickerPage.jsx
+--- a/frontend/src/components/TickerPage.jsx
++++ b/frontend/src/components/TickerPage.jsx
+@@ -1,3 +1,4 @@
++import { spreadResearchEvidence } from "./SpreadResearchEvidence";
+ import { squeezeEvidence } from "./SqueezeEvidence";
+ import { kronosBattleReceipt } from "./KronosBattleReceipt";
+ import { scannerBand, bandText, scannerTargetLabel, scannerRiskDisplay, scannerFundamentalDisplay } from "./ScannerEntryEvidence";
+@@ -151,6 +152,7 @@
+   );
+ 
+   const t = ticker;
++  const spreadReview = spreadResearchEvidence(opts, t);
+   const risk = data.risk || {};
+   const targets = data.targets || {};
+   const sq = data.squeeze || {};
+@@ -274,11 +276,11 @@
+                     <Row k="CONTRACTS AT $100" v={opts.contract.contracts_at_budget} />
+                   </>
+                 )}
+-                {opts.spread && (
++                {spreadReview.status === "MIDPOINT_RESEARCH_ONLY" ? (
+                   <>
+                     <div style={{ marginTop: 14, paddingTop: 12, borderTop: hairline,
+                                    fontSize: 10, color: dim, letterSpacing: "0.14em" }}>
+-                      {"// SPREAD DETAILS"}
++                      {"// SPREAD DETAILS · MIDPOINT RESEARCH ONLY"}
+                     </div>
+                     <Row k="BUY/SELL" v={`$${opts.spread.buy_strike} / $${opts.spread.sell_strike}`} c={accent} />
+                     <Row k="NET DEBIT" v={`$${opts.spread.net_debit}`} />
+@@ -287,7 +289,7 @@
+                     <Row k="BREAK EVEN" v={`$${opts.spread.break_even}`} />
+                     <Row k="R/R" v={`${opts.spread.risk_reward}:1`} c={accent} />
+                   </>
+-                )}
++                ) : spreadReview.status === "UNSUPPORTED" ? <div style={{color:muted,marginTop:12}}>Spread evidence unverified; payoff unavailable</div> : null}
+                 <div style={{ marginTop: 12, padding: "10px 12px", background: "rgba(200,168,75,0.04)",
+                                borderLeft: `2px solid ${accent}`, fontSize: 12, color: labelLight,
+                                lineHeight: 1.6 }}>
