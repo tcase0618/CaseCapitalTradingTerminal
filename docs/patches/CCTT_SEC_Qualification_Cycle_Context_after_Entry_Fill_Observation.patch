@@ -1,0 +1,236 @@
+diff --git a/backend/services/sec_filings.py b/backend/services/sec_filings.py
+--- a/backend/services/sec_filings.py
++++ b/backend/services/sec_filings.py
+@@ -324,10 +324,45 @@
+     return health
+ 
+ 
++def completed_scan_context(scan: Any) -> bool:
++    """Only a dated, complete Core result can bind SEC research to a cycle."""
++    if (not isinstance(scan, dict) or not isinstance(scan.get("results"), list)
++            or scan.get("ok") is False or scan.get("error")):
++        return False
++    if any(not isinstance(row, dict) or (row.get("ticker") and not isinstance(row["ticker"], str))
++           for row in scan["results"]):
++        return False
++    try:
++        start, end = (datetime.fromisoformat(scan[key].replace("Z", "+00:00"))
++                      for key in ("started_at", "finished_at"))
++        return (start.tzinfo is not None and end.tzinfo is not None
++                and start <= end <= _now())
++    except (KeyError, AttributeError, ValueError, TypeError, OverflowError):
++        return False
++
++
++def narrative_scan_snapshot(scan: Any) -> dict[str, Any] | None:
++    """Copy only local evidence used by the SEC research cross-reference."""
++    if not completed_scan_context(scan):
++        return None
++    return {"started_at": scan["started_at"], "finished_at": scan["finished_at"],
++            "results": [{"ticker": row.get("ticker"),
++                         "signals": dict(row["signals"]) if isinstance(row.get("signals"), dict)
++                         else list(row["signals"]) if isinstance(row.get("signals"), list)
++                         else None}
++                        for row in scan["results"]]}
++
++
+ async def recent_filings(days: int = 7, form: str | None = None,
+-                           min_cap: float | None = None) -> list[dict[str, Any]]:
+-    """Read back surfaced filings, optionally filtered. Attaches Narrative
+-    Lock Score by cross-referencing the latest scan_results."""
++                           min_cap: float | None = None, *,
++                           scan_snapshot: dict[str, Any] | None = None) -> list[dict[str, Any]]:
++    """Read surfaced filings with Narrative Lock evidence.
++
++    Standalone readers keep the latest-scan lookup. The strategy qualifier
++    can use its own completed Core packet; neither a concurrent newer scan
++    nor a second read can silently change that cycle's reference.
++    """
++    scan_snapshot = narrative_scan_snapshot(scan_snapshot)
+     db = get_db()
+     cutoff = (_now() - timedelta(days=days)).isoformat()
+     q: dict[str, Any] = {"created_at": {"$gte": cutoff}}
+@@ -336,9 +371,13 @@
+     rows = await db.sec_filings.find(q, {"_id": 0}).sort("significance", -1).to_list(500)
+ 
+     # Narrative Lock cross-reference
+-    last_scan = await db.scan_results.find_one(
+-        {}, {"_id": 0, "results": 1}, sort=[("started_at", -1)],
+-    )
++    pinned = scan_snapshot is not None
++    if pinned:
++        last_scan = scan_snapshot
++    else:
++        last_scan = await db.scan_results.find_one(
++            {}, {"_id": 0, "results": 1}, sort=[("started_at", -1)],
++        )
+     active_signals_by_t: dict[str, list[str]] = {}
+     if last_scan:
+         for r in (last_scan.get("results") or []):
+@@ -366,6 +405,9 @@
+         f["narrative_lock_score"] = nls
+         f["concurrent_signals"] = sigs
+         f["narrative_lock_badge"] = nls >= 70
++        if pinned:
++            f["narrative_lock_scan_basis"] = "QUALIFICATION_CORE_SNAPSHOT"
++            f["narrative_lock_scan_finished_at"] = scan_snapshot["finished_at"]
+     rows.sort(key=lambda r: -r.get("significance", 0))
+     return rows
+ 
+diff --git a/backend/services/strategy_screeners.py b/backend/services/strategy_screeners.py
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -655,11 +655,12 @@
+     return "NEUTRAL"
+ 
+ 
+-async def _sec_rows() -> list[dict[str, Any]]:
++async def _sec_rows(scan_snapshot: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+     try:
+         from . import sec_filings
+ 
+-        rows = await sec_filings.recent_filings(days=7)
++        rows = await sec_filings.recent_filings(
++            days=7, **({"scan_snapshot": scan_snapshot} if scan_snapshot is not None else {}))
+     except Exception:
+         rows = []
+     out: list[dict[str, Any]] = []
+@@ -757,6 +758,8 @@
+         scan = await db.scan_results.find_one({}, {"_id": 0}, sort=[("finished_at", -1)])
+     scan = scan or {}
+     scan_rows = scan.get("results") or []
++    from . import sec_filings
++    frozen_sec_scan = sec_filings.narrative_scan_snapshot(scan)
+     lottery_rows: list[dict[str, Any]] = []
+     # Prefer the result produced by this cycle. Re-reading the mutable
+     # `current` document here allowed a concurrent scheduler run to replace a
+@@ -781,7 +784,12 @@
+         rows.extend(await _independent_options_rows())
+     rows.extend(await _pharma_rows(scan_rows, pharma_result=pharma_result) if pharma_result is not None else await _pharma_rows(scan_rows))
+     rows.extend(await _earnings_rows(scan_rows))
+-    rows.extend(await _sec_rows())
++    # SEC narrative locks are evidence-only. Reference this completed Core
++    # packet rather than re-reading the latest mutable scan mid-cycle.
++    if frozen_sec_scan is not None:
++        rows.extend(await _sec_rows(frozen_sec_scan))
++    else:
++        rows.extend(await _sec_rows())
+     rows = _dedupe(rows)
+     from . import stop_engine
+     semaphore = asyncio.Semaphore(12)
+diff --git a/backend/tests/test_sec_qualification_cycle_snapshot.py b/backend/tests/test_sec_qualification_cycle_snapshot.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_sec_qualification_cycle_snapshot.py
+@@ -0,0 +1,111 @@
++"""Saved-data-only SEC cross-reference; no provider or live database."""
++import asyncio
++from copy import deepcopy
++from datetime import datetime, timezone, timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import sec_filings as sec, strategy_screeners as sc
++
++
++def scan(rows=None, **extra):
++    now=datetime.now(timezone.utc)
++    return {"started_at":(now-timedelta(minutes=2)).isoformat(),
++            "finished_at":(now-timedelta(minutes=1)).isoformat(),
++            "results": [{"ticker":"TEST","signals":["A","B"]}] if rows is None else rows, **extra}
++
++class Cursor:
++    def __init__(self, db): self.db=db
++    def sort(self, key, direction):
++        assert (key,direction)==("significance",-1)
++        return self
++    async def to_list(self, limit):
++        self.db.calls.append(("sec_list",limit))
++        assert limit==500
++        await asyncio.sleep(self.db.delay)
++        if self.db.fail: raise RuntimeError("fixture SEC unavailable")
++        return deepcopy(self.db.filings[:limit])
++
++class DB:
++    def __init__(self, selected, *, delay=0, count=1, fail=False):
++        self.selected=selected;self.delay=delay;self.fail=fail;self.calls=[]
++        self.filings=[{"ticker":"TEST" if i==0 else f"T{i:03d}","significance":80,
++                       "form":"8-K","created_at":selected["finished_at"]} for i in range(count)]
++        self.sec_filings=SimpleNamespace(find=self.find)
++        self.scan_results=SimpleNamespace(find_one=self.latest)
++        self.strategy_screeners=SimpleNamespace(update_one=AsyncMock())
++        self.strategy_screeners_history=SimpleNamespace(update_one=AsyncMock())
++    def find(self, query, projection):
++        assert set(query)=={"created_at"} and projection=={"_id":0}
++        return Cursor(self)
++    async def latest(self, query, projection, sort):
++        self.calls.append(("latest_scan",sort))
++        assert query=={} and projection=={"_id":0,"results":1} and sort==[("started_at",-1)]
++        await asyncio.sleep(self.delay)
++        return deepcopy(self.selected)
++
++def mock_qualification(monkeypatch, db):
++    monkeypatch.setattr(sec,"get_db",lambda:db)
++    monkeypatch.setattr(sc,"get_db",lambda:db)
++    monkeypatch.setattr(sc,"_lottery_learned_config",AsyncMock(return_value=None))
++    for n in ("_independent_options_rows","_pharma_rows","_earnings_rows"):
++        monkeypatch.setattr(sc,n,AsyncMock(return_value=[]))
++
++@pytest.mark.asyncio
++async def test_same_scan_only_one_read_and_same_scores(monkeypatch):
++    selected=scan();db=DB(selected,count=510)
++    mock_qualification(monkeypatch,db)
++    baseline=await sec.recent_filings()
++    assert db.calls==[("sec_list",500),("latest_scan",[("started_at",-1)])]
++    db.calls.clear()
++    result=await sc.run_all(scan=selected,lottery_result={"candidates":[]},persist=True)
++    assert db.calls==[("sec_list",500)]
++    rows=result["candidates"];assert len(rows)==120
++    assert result["summary"]["read_only"]==120 and result["summary"]["pm_routable"]==0
++    expected={r["ticker"]:r for r in baseline[:120]}
++    for r in rows:
++        raw=r["raw_source"]
++        assert raw["narrative_lock_scan_basis"]=="QUALIFICATION_CORE_SNAPSHOT"
++        assert raw["narrative_lock_scan_finished_at"]==selected["finished_at"]
++        assert {k:v for k,v in raw.items() if not k.startswith("narrative_lock_scan_")}==expected[r["ticker"]]
++    db.strategy_screeners.update_one.assert_awaited_once()
++    db.strategy_screeners_history.update_one.assert_awaited_once()
++
++@pytest.mark.asyncio
++async def test_concurrent_newer_scan_and_caller_mutation_do_not_rebind(monkeypatch):
++    selected=scan();newer=scan([{"ticker":"TEST","signals":["OTHER"]}])
++    db=DB(newer);mock_qualification(monkeypatch,db)
++    async def mutate(_):
++        selected["results"][0]["signals"].append("LATE")
++        return []
++    monkeypatch.setattr(sc,"_earnings_rows",mutate)
++    result=await sc.run_all(scan=selected,lottery_result={"candidates":[]})
++    raw=result["candidates"][0]["raw_source"]
++    assert raw["concurrent_signals"]==["A","B"] and raw["narrative_lock_score"]==62
++    assert db.calls==[("sec_list",500)]
++    assert not result["candidates"][0]["pm_routable"]
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("invalid", [
++    {},{"results":[]}, {"started_at":"invalid","finished_at":"invalid","results":[]},
++    {"started_at":"2026-12-29T18:00:00","finished_at":"2026-12-29T18:01:00","results":[]},
++    scan([None]),scan([{"ticker":True}]),scan(ok=False),scan(error="fixture"),
++])
++async def test_bad_context_keeps_standalone_latest_fallback(monkeypatch,invalid):
++    db=DB(scan());mock_qualification(monkeypatch,db)
++    r=await sec.recent_filings(scan_snapshot=invalid)
++    assert r[0]["concurrent_signals"]==["A","B"]
++    assert "narrative_lock_scan_basis" not in r[0]
++    assert len(db.calls)==2
++
++@pytest.mark.asyncio
++async def test_valid_empty_core_is_not_fallback(monkeypatch):
++    db=DB(scan());mock_qualification(monkeypatch,db)
++    r=await sec.recent_filings(scan_snapshot=scan([]))
++    assert r[0]["concurrent_signals"]==[] and len(db.calls)==1
++
++@pytest.mark.asyncio
++async def test_sec_failure_never_claims_rows_or_reads_latest(monkeypatch):
++    db=DB(scan(),fail=True);mock_qualification(monkeypatch,db)
++    r=await sc.run_all(scan=scan(),lottery_result={"candidates":[]})
++    assert r["candidates"]==[] and db.calls==[("sec_list",500)]
