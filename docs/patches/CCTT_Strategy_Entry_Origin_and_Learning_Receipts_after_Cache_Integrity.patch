@@ -1,0 +1,1010 @@
+diff --git a/backend/services/discovery_evidence.py b/backend/services/discovery_evidence.py
+--- a/backend/services/discovery_evidence.py
++++ b/backend/services/discovery_evidence.py
+@@ -10,6 +10,7 @@
+ 
+ NY = ZoneInfo("America/New_York")
+ VERSION = "public-discovery-evidence-v1"
++BAR_INTEGRITY = "STRICT_COMPLETED_BAR_INTEGRITY_V2"
+ 
+ 
+ def number(value):
+@@ -46,27 +47,42 @@
+     )
+ 
+ 
++def _ohlc(raw):
++    if not isinstance(raw, dict):
++        return None
++    values = {k: number(raw.get(k)) if not isinstance(raw.get(k), bool) else None
++              for k in ("open", "high", "low", "close")}
++    if (not all(values.values()) or not values["low"] <= min(values["open"], values["close"])
++            <= max(values["open"], values["close"]) <= values["high"]):
++        return None
++    return values
++
++
+ def daily_evidence(payload, now, sessions):
+     completed = {s["day"] for s in sessions if s["close"] < now}
+-    book, duplicates = {}, set()
++    book, seen, invalid = {}, set(), set()
+     for raw in payload.get("bars") or []:
+-        day = str(raw.get("timestamp") or "")[:10]
+-        values = {k: number(raw.get(k)) for k in ("open", "high", "low", "close")}
+-        if day not in completed or not all(values.values()):
+-            continue
+-        if (
+-            not values["low"]
+-            <= min(values["open"], values["close"])
+-            <= max(values["open"], values["close"])
+-            <= values["high"]
+-        ):
+-            continue
+-        if day in book:
+-            duplicates.add(day)
++        if not isinstance(raw, dict):
++            continue
++        label = raw.get("timestamp")
++        day = label[:10] if isinstance(label, str) else ""
++        if day not in completed:
++            continue
++        # Detect duplicate session labels before examining their prices, including
++        # malformed variants sharing that label. Never select the surviving bar.
++        if day in seen:
++            invalid.add(day)
++        seen.add(day)
++        if label != day and timestamp(label) is None:
++            invalid.add(day)
++            continue
++        values = _ohlc(raw)
++        if values is None:
++            invalid.add(day)
++            continue
+         book[day] = values
+-    book = {day: values for day, values in book.items() if day not in duplicates}
+     needed = sorted(completed)[-21:]
+-    if len(needed) < 21 or any(day not in book for day in needed):
++    if len(needed) < 21 or any(day not in book or day in invalid for day in needed):
+         return {"status": "INCOMPLETE_COMPLETED_SESSIONS", "version": VERSION}
+     ordered = [book[day] for day in needed]
+     discontinuity = any(
+@@ -84,6 +100,7 @@
+         "status": "VERIFIED",
+         "version": VERSION,
+         "source": "Public_completed_daily_bars",
++        "bar_integrity": BAR_INTEGRITY,
+         "asof_session": needed[-1],
+         "observed_at": now.isoformat(),
+         "prior_high": max(bar["high"] for bar in ordered[-20:]),
+@@ -99,30 +116,20 @@
+ def intraday_evidence(payload, now, sessions):
+     today = str(now.astimezone(NY).date())
+     session = next((s for s in sessions if s["day"] == today), None)
+-    bars = []
++    bars, seen = [], set()
+     for raw in (payload.get("regularMarket") or {}).get("bars") or []:
+-        at = timestamp(raw.get("timestamp"))
+-        values = {k: number(raw.get(k)) for k in ("open", "high", "low", "close")}
+-        if (
+-            not session
+-            or not at
+-            or not all(values.values())
+-            or at.second
+-            or at.microsecond
+-        ):
+-            continue
+-        if (
+-            not session["open"] <= at < session["close"]
+-            or at + timedelta(minutes=1) > now
+-        ):
+-            continue
+-        if (
+-            not values["low"]
+-            <= min(values["open"], values["close"])
+-            <= max(values["open"], values["close"])
+-            <= values["high"]
+-        ):
+-            continue
++        at = timestamp(raw.get("timestamp")) if isinstance(raw, dict) else None
++        if not session:
++            continue
++        # The provider's regular-session envelope must identify each bar.
++        if not at:
++            return {"status": "MALFORMED_MINUTE_PATH", "version": VERSION, "qualified": False}
++        if not session["open"] <= at < session["close"] or at + timedelta(minutes=1) > now:
++            continue
++        values = _ohlc(raw)
++        if at.second or at.microsecond or at in seen or values is None:
++            return {"status": "MALFORMED_MINUTE_PATH", "version": VERSION, "qualified": False}
++        seen.add(at)
+         bars.append((at, values))
+     bars.sort(key=lambda x: x[0])
+     if (
+@@ -225,6 +232,7 @@
+     for packet in docs:
+         symbol = keys.get(packet.get("_id"))
+         if (not symbol or packet.get("ticker", symbol) != symbol
++                or packet.get("bar_integrity") != BAR_INTEGRITY
+                 or not {"prior5_return_pct", "prior_high", "prior_runner_events"} <= packet.keys()):
+             continue
+         # The keyed cache lookup binds legacy v1 packets to the exact symbol.
+diff --git a/backend/services/options_desk.py b/backend/services/options_desk.py
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -66,7 +66,7 @@
+ OPTIONS_POLICY = get_policy()
+ PM_EXECUTABLE_ACTIONS = {"ACCUMULATE", "STARTER"}
+ OPTIONS_ENTRY_AUTHORITY_FIELDS = (
+-    "candidate_id", "cycle_id", "scan_finished_at", "ticker", "route", "pm_action",
++    "candidate_id", "cycle_id", "scan_finished_at", "ticker", "route", "pm_action", "pm_option_view",
+     "strategy", "strategy_lane", "direction", "instrument", "contracts", "risk_budget",
+     "manual_fire_ready", "data_provider", "data_quality",
+ )
+@@ -932,6 +932,15 @@
+     }
+ 
+ 
++def _pm_structure_block(view: Any, instrument: dict[str, Any]) -> str | None:
++    # A fresh chain selects an instrument, not a new PM structure mandate.
++    if view == "STOCK_ONLY":
++        return "pm_structure_stock_only"
++    if view == "SPREAD_ONLY" and instrument.get("kind") != "spread":
++        return "pm_structure_spread_only"
++    return None
++
++
+ def _normalize_candidate_execution_state(ticket: dict[str, Any]) -> dict[str, Any]:
+     """Re-apply current execution policy to cached candidate rows.
+ 
+@@ -957,6 +966,9 @@
+     )
+ 
+     if route in {"OPTION", "BOTH"}:
++        structure_block = _pm_structure_block(row.get("pm_option_view"), instrument)
++        if structure_block:
++            _add_block(blocked, structure_block)
+         if _contract_direction_conflict(row.get("direction"), instrument):
+             _add_block(blocked, "option contract contradicts research direction")
+         if not OPTIONS_EXECUTION_ENABLED:
+@@ -1390,6 +1402,7 @@
+                 pm_action in PM_EXECUTABLE_ACTIONS
+                 and pm_score >= OPTIONS_PM_MIN_SCORE
+                 and pm_rr >= OPTIONS_PM_MIN_RR
++                and pm_row.get("option_view") != "STOCK_ONLY"
+             )
+             if should_refresh and not options_research.research_only() and alpaca_refreshes < OPTIONS_ALPACA_REFRESH_LIMIT:
+                 from . import options_engine
+@@ -1405,10 +1418,8 @@
+                 )
+                 if refreshed:
+                     execution_opts = refreshed
+-                    pm_row = {
+-                        **pm_row,
+-                        "option_view": portfolio_manager._option_view(row, float(pm_row.get("risk_reward") or 0)),
+-                    }
++                    # Keep the original PM mandate; refreshing the chain is
++                    # not authority to recompute or widen its structure.
+                 alpaca_refreshes += 1
+         except Exception as exc:
+             logger.warning("options chain refresh failed for %s: %s", ticker, exc)
+@@ -1433,6 +1444,9 @@
+         data_quality = execution_view.get("data_quality") or instrument.get("data_quality") or opts.get("data_quality")
+         quality_state = "EXECUTION_GRADE" if data_provider == "ALPACA_OPTIONS" and _execution_grade_allowed(data_quality) else "RESEARCH_ONLY"
+         if route in {"OPTION", "BOTH"}:
++            structure_block = _pm_structure_block(pm_row.get("option_view"), instrument)
++            if structure_block:
++                blocked.append(structure_block)
+             if _contract_direction_conflict(opts.get("direction"), instrument):
+                 blocked.append("option contract contradicts research direction")
+             if str(pm_row.get("action") or "").upper() not in PM_EXECUTABLE_ACTIONS:
+@@ -1471,6 +1485,7 @@
+             "ticker": ticker,
+             "route": route,
+             "pm_action": pm_row.get("action"),
++            "pm_option_view": pm_row.get("option_view"),
+             "pm_score": pm_row.get("pm_score"),
+             "risk_reward": pm_row.get("risk_reward"),
+             "signals": _signals(row),
+@@ -1845,7 +1860,8 @@
+         return bool(ticker and len(matching) == 1
+                     and matching[0].get("action") in PM_EXECUTABLE_ACTIONS
+                     and matching[0].get("action") == ticket.get("pm_action")
+-                    and matching[0].get("option_view") != "STOCK_ONLY")
++                    and (ticket.get("pm_option_view") is None or ticket.get("pm_option_view") == matching[0].get("option_view"))
++                    and not _pm_structure_block(matching[0].get("option_view"), ticket.get("instrument") or {}))
+     except Exception:
+         # DB failure or malformed authority must never become an entry permit.
+         return False
+@@ -1878,6 +1894,9 @@
+         return {"ok": False, "reason": "candidate_batch_identity_changed_or_missing", "candidate": ticket}
+     if expected_cycle_id is None and not await _manual_pm_cycle_valid(ticket):
+         return {"ok": False, "reason": "manual_pm_cycle_unavailable_or_stale", "candidate": ticket}
++    structure_block = _pm_structure_block(ticket.get("pm_option_view"), ticket.get("instrument") or {})
++    if structure_block:
++        return {"ok": False, "reason": structure_block, "candidate": ticket}
+     gate = await execution_gate.check(scope="options", ticker=ticket.get("ticker"), record=True)
+     if not gate.get("ok"):
+         return {"ok": False, "reason": "execution_gate_blocked", "gate": gate, "candidate": ticket}
+diff --git a/backend/services/pm_entry_reprice.py b/backend/services/pm_entry_reprice.py
+--- a/backend/services/pm_entry_reprice.py
++++ b/backend/services/pm_entry_reprice.py
+@@ -7,7 +7,7 @@
+ from math import isfinite
+ from datetime import datetime, timedelta, timezone
+ 
+-SCHEMA = "pm_entry_reprice_v1"
++SCHEMA = "pm_entry_reprice_v2"
+ RANK = {"REJECT": 0, "WATCH": 1, "STARTER": 2, "ACCUMULATE": 3}
+ RULE_KEYS = ("starter_score","starter_rr","accumulate_score","accumulate_rr","watch_score")
+ 
+@@ -40,7 +40,13 @@
+         # The existing regime test only checks anchor presence, not underlying payloads.
+         "pead": {"active": pm._has_anchor_signal(pm._signals(source), source)},
+     }
+-    return {"schema": SCHEMA, "frozen_at": None, "price": numeric(price), "target": numeric(target), "stop": numeric(stop),
++    from . import shadow_lineage
++    scanner = source.get("strategy_scanner") or {}
++    return {"schema": SCHEMA, "frozen_at": None,
++            "ticker": str(source.get("ticker") or "").strip().upper(),
++            "source_scan": source.get("source_scan"),
++            "strategy_id": str(scanner.get("screener_id") or source.get("source_scan") or "CORE"),
++            "source_observation_lineage": deepcopy(shadow_lineage.decision_lineage(source)), "price": numeric(price), "target": numeric(target), "stop": numeric(stop),
+             "score": numeric(score), "action": action,
+             "profile": {k: numeric(profile.get(k)) for k in RULE_KEYS},
+             "regime": (regime or {}).get("status") or "green",
+@@ -53,6 +59,65 @@
+             "proxy": bool(source.get("target_is_proxy") or source.get("target_source")=="thesis_lane_proxy_pending_validation")}
+ 
+ 
++
++def _stamp(value):
++    try:
++        t = datetime.fromisoformat(str(value).replace("Z","+00:00"))
++        return t if t.tzinfo and t.utcoffset() is not None else None
++    except (ValueError, TypeError, OverflowError):
++        return None
++
++
++def _binding_error(row, contract, *, quote=None, now=None):
++    """Diagnostic proof that the frozen packet belongs to this recommendation.
++
++    Deterministic offline evaluation can omit a final quote; the runtime preview
++    with a final quote must establish the actual mark/decision/quote chronology.
++    No new age threshold or executable permission is introduced.
++    """
++    ticker = str(row.get("ticker") or "").strip().upper()
++    evidence = row.get("price_evidence")
++    selected = row.get("entry_strategy")
++    raw = contract.get("inputs")
++    if not isinstance(raw,dict):
++        return "original_score_inputs_unverified"
++    if (not ticker or contract.get("ticker") != ticker
++            or contract.get("source_scan") != row.get("source_scan")
++            or not isinstance(evidence, dict)
++            or evidence.get("source") != contract.get("price_source")
++            or evidence.get("provider_timestamp") != contract.get("price_timestamp")
++            or row.get("target_source") != contract.get("target_source")
++            or row.get("signals") != raw.get("signals")
++            or row.get("source_observation_lineage") != contract.get("source_observation_lineage")):
++        return "original_setup_identity_or_evidence_changed"
++    # Freeze and PM display share the original score evidence. Even a
++    # numeric substitution that happens to produce the same rounded score
++    # must not be reported as replay of the original setup.
++    from . import pm_numeric_evidence as pne
++    fields = pne.mapping(pne.mapping(row.get("numeric_score_evidence")).get("fields"))
++    required = ("trade_score","signal_score","learning_score","case_score","strategy_confidence","squeeze_score","risk_score")
++    if any(not isinstance(fields.get(key),dict) or "status" not in fields[key] or "value" not in fields[key] for key in required):
++        return "original_score_evidence_unavailable"
++    if (any(raw.get(key) != pne.effective(fields,key) for key in required[:5])
++            or pne.mapping(raw.get("squeeze")).get("score") != pne.effective(fields,"squeeze_score")
++            or pne.mapping(raw.get("risk")).get("score") != fields["risk_score"]["value"]
++            or (row.get("regime") or "green") != contract.get("regime")):
++        return "original_score_or_regime_changed"
++    if isinstance(selected, dict):
++        ids = [selected[k] for k in ("strategy_id","screener_id") if selected.get(k)]
++        if not ids or any(str(value) != contract.get("strategy_id") for value in ids):
++            return "selected_strategy_changed_after_freeze"
++    if quote is not None or contract.get("frozen_at") is not None:
++        mark, frozen = _stamp(contract.get("price_timestamp")), _stamp(contract.get("frozen_at"))
++        if not mark or not frozen or mark > frozen:
++            return "original_mark_or_decision_clock_unverified"
++        if quote is not None:
++            final = _stamp(quote.get("quote_time")) if isinstance(quote, dict) else None
++            clock = now if now is not None else datetime.now(timezone.utc)
++            if not final or not isinstance(clock,datetime) or clock.tzinfo is None or not frozen <= final <= clock:
++                return "original_setup_and_final_quote_chronology_unverified"
++    return None
++
+ def _grade(contract, price):
+     from . import portfolio_manager as pm
+     target, stop, profile, row = contract["target"], contract["stop"], contract["profile"], contract["inputs"]
+@@ -64,7 +129,7 @@
+     return score,rr,action
+ 
+ 
+-def review(row, price):
++def review(row, price, *, quote=None, now=None):
+     """Compute the candidate outcome before submission; never place an order.
+ 
+     Reprice fixed geometry and only the score's price-sensitive component.
+@@ -86,6 +151,8 @@
+     if not isinstance(c,dict) or c.get("schema")!=SCHEMA:
+         return result("UNKNOWN","missing_frozen_pm_contract")
+     try:
++        if reason := _binding_error(row,c,quote=quote,now=now):
++            return result("UNKNOWN",reason)
+         if c.get("proxy") or c["action"] not in ("STARTER","ACCUMULATE"):
+             return result("UNKNOWN","not_original_structural_approval")
+         original,target,stop,score = (numeric(c[k]) for k in ("price","target","stop","score"))
+@@ -127,7 +194,7 @@
+         return result("UNKNOWN","invalid_or_incomplete_frozen_contract")
+ 
+ 
+-def entry_band_review(row, price):
++def entry_band_review(row, price, *, quote=None, now=None):
+     """Candidate parity for normal scan and spread-watch approved entry ceiling.
+ 
+     Explicit two-sided band only. A missing band never becomes a blanket veto.
+@@ -138,6 +205,8 @@
+     px=numeric(price)
+     if not isinstance(c,dict) or c.get("schema")!=SCHEMA or px is None or px<=0:
+         return {**out,"reason":"missing_frozen_band_or_executable_quote"}
++    if reason := _binding_error(row,c,quote=quote,now=now):
++        return {**out,"reason":reason}
+     low,high=numeric(c.get("entry_low")),numeric(c.get("entry_high"))
+     if low is None or high is None or not 0<low<=high:
+         return {**out,"reason":"missing_or_invalid_explicit_entry_band"}
+@@ -201,8 +270,8 @@
+ 
+ 
+ def preview(row, price, quote=None, *, now=None):
+-    repriced=review(row,price)
+-    band=entry_band_review(row,price)
++    repriced=review(row,price,quote=quote,now=now)
++    band=entry_band_review(row,price,quote=quote,now=now)
+     reclaim=reclaim_review(row,quote,now=now)
+     from .day2_setup import final_quote_review
+     day2=final_quote_review(row,quote,now=now)
+diff --git a/backend/services/public_execution.py b/backend/services/public_execution.py
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -271,6 +271,31 @@
+         return None
+ 
+ 
++def _receipt_id(value):
++    return value if isinstance(value, str) and value and value.strip() == value else None
++
++
++def _posted_ids(row, field):
++    values = row.get(field)
++    if not isinstance(values, list) or not values or not all(_receipt_id(x) for x in values):
++        return []
++    return values if len(set(values)) == len(values) else []
++
++
++def _learning_attribution(trade):
++    # Unlike a scanner default, a financial history row cannot invent Core
++    # membership. A conflicting decision snapshot is unbound for learning.
++    recorded = trade.get("strategy_attribution")
++    recorded = recorded if isinstance(recorded, dict) else {}
++    decision = trade.get("entry_decision")
++    packet = decision.get("strategy") if isinstance(decision, dict) else None
++    packet = packet if isinstance(packet, dict) else {}
++    candidates = [v for v in (recorded.get("strategy_id"), trade.get("strategy_id"), packet.get("strategy_id")) if v is not None]
++    if not candidates or any(not _receipt_id(v) for v in candidates) or len(set(candidates)) != 1:
++        return {"strategy_id": "UNATTRIBUTED", "screener_id": "UNATTRIBUTED", "strategy_lanes": []}
++    return {**recorded, "strategy_id": candidates[0]}
++
++
+ def _posted_outcome(trade: dict[str, Any]) -> tuple[float | None, float | None, str | None]:
+     """Recognize cash-reconciled outcomes, not estimated direct-order P&L."""
+     if str(trade.get("status") or "").upper() != "CLOSED":
+@@ -290,6 +315,24 @@
+         return None, None, "nonfinite_or_missing_realized_outcome"
+     if (pnl < 0 < pct) or (pct < 0 < pnl):
+         return None, None, "contradictory_realized_outcome"
++    # A legacy flag pair does not identify posted economic transactions.
++    from .public_accounting import VERSION
++    if (trade.get("accounting_version") != VERSION or trade.get("realized_pnl_source") != VERSION
++            or trade.get("accounting_match_status") != "MATCHED"
++            or trade.get("accounting_entry_verified") is not True
++            or not _receipt_id(trade.get("accounting_account_key"))
++            or not _receipt_id(trade.get("client_order_id")) or trade.get("broker_base") != BROKER_BASE):
++        return None, None, "posted_cash_receipt_unbound"
++    buys = _posted_ids(trade, "broker_entry_transaction_ids")
++    sells = _posted_ids(trade, "broker_exit_transaction_ids")
++    if not buys or not sells or set(buys) & set(sells):
++        return None, None, "posted_cash_transaction_identity_invalid"
++    cost = _finite_outcome_number(trade.get("filled_entry_cash_cost"))
++    proceeds = _finite_outcome_number(trade.get("broker_exit_proceeds"))
++    if (cost is None or cost <= 0 or proceeds is None or proceeds < 0
++            or abs((proceeds-cost)-pnl) > .011
++            or abs((proceeds-cost)/cost*100-pct) > .011):
++        return None, None, "posted_cash_math_conflict"
+     return pnl, pct, None
+ 
+ 
+@@ -446,11 +489,11 @@
+     Open positions and closes without a matched broker fill remain observable,
+     but cannot be silently treated as evidence for a strategy.
+     """
+-    attribution = trade.get("strategy_attribution") or _strategy_attribution(trade)
++    attribution = _learning_attribution(trade)
+     realized_pnl, realized_pct, financial_reason = _posted_outcome(trade)
+     closed = str(trade.get("status") or "").upper() == "CLOSED"
+     verified = financial_reason is None
+-    strategy_id = attribution.get("strategy_id") or trade.get("strategy_id") or "UNATTRIBUTED"
++    strategy_id = attribution["strategy_id"]
+     legacy_or_unattributed = strategy_id in {"UNATTRIBUTED", "LEGACY_UNATTRIBUTED"}
+     outcome_class, outcome_reason, entry_learning_eligible, exit_learning_eligible = _classify_trade_outcome(trade)
+     experimental_rebound = bool(trade.get("rebound_entry_policy"))
+@@ -465,6 +508,7 @@
+         and trade.get("order_receipt_status") == "EXECUTIONS_VERIFIED"
+         and trade.get("entry_execution_time_verified") is True
+         and actual_first and actual_final and actual_first <= actual_final)
++    hold_seconds = _observed_hold_seconds(trade) if verified else None
+     close_at = (trade.get("broker_exit_filled_at") if close_basis in
+                 {"POSTED_BROKER_HISTORY", "BROKER_EXECUTIONS", "BROKER_FILLED_AT"}
+                 and _utc_datetime(trade.get("broker_exit_filled_at")) is not None else None)
+@@ -485,18 +529,18 @@
+         "close_at": close_at,
+         "close_time_basis": close_basis if close_at is not None else "UNVERIFIED",
+         "close_observed_at": trade.get("closed_at"),
+-        "hold_seconds": _observed_hold_seconds(trade),
++        "hold_seconds": hold_seconds,
+         # This compatibility interval is based on posted-history timestamps,
+         # not verified individual executions. Keep learning behavior unchanged
+         # while making true entry clocks available as separate evidence.
+-        "hold_time_basis": "POSTED_HISTORY_ESTIMATE" if _observed_hold_seconds(trade) is not None else "UNVERIFIED",
++        "hold_time_basis": "POSTED_HISTORY_ESTIMATE" if hold_seconds is not None else "UNVERIFIED",
+         "entry_time_basis": trade.get("broker_entry_time_basis") or "LEGACY_UNVERIFIED",
+         "entry_execution_time_verified": entry_execution_verified,
+         "first_entry_execution_at": trade.get("first_entry_execution_at") if entry_execution_verified else None,
+         "final_entry_execution_at": trade.get("final_entry_execution_at") if entry_execution_verified else None,
+         "status": str(trade.get("status") or "UNKNOWN").upper(),
+         "realized_pnl": realized_pnl,
+-        "outcome_evidence_version": "public-posted-outcome-v2",
++        "outcome_evidence_version": "public-posted-outcome-v3",
+         "financial_exclusion_reason": financial_reason,
+         "realized_pct": realized_pct if verified else None,
+         "outcome_verified": verified,
+@@ -514,16 +558,66 @@
+     }
+ 
+ 
++def public_learning_cohort_issues(rows, *, truncated=False):
++    """Detect ambiguity in saved bounded Public rows, without treating shared FIFO sells as duplicates."""
++    ids = Counter()
++    buys = Counter()
++    sells = set()
++    for row in rows:
++        if not isinstance(row, dict):
++            continue
++        client, account = _receipt_id(row.get("client_order_id")), _receipt_id(row.get("accounting_account_key"))
++        if client:
++            ids[client] += 1
++        if account:
++            for buy in _posted_ids(row, "broker_entry_transaction_ids"):
++                buys[(account,buy)] += 1
++            for sell in _posted_ids(row, "broker_exit_transaction_ids"):
++                sells.add((account,sell))
++    issues = {}
++    for i,row in enumerate(rows):
++        if not isinstance(row,dict):
++            issues[i] = "malformed_trade_record"
++            continue
++        client,account = _receipt_id(row.get("client_order_id")),_receipt_id(row.get("accounting_account_key"))
++        owned = _posted_ids(row,"broker_entry_transaction_ids")
++        sold = _posted_ids(row,"broker_exit_transaction_ids")
++        if truncated:
++            issues[i] = "posted_cohort_truncated"
++        elif client and ids[client] != 1:
++            issues[i] = "duplicate_client_order_identity"
++        elif account and (any(buys[(account,b)] != 1 or (account,b) in sells for b in owned)
++                          or any((account,x) in buys for x in sold)):
++            issues[i] = "conflicting_posted_transaction_ownership"
++    return issues
++
++
++def suppress_ambiguous_learning(record, reason):
++    return {**record,"outcome_verified":False,"realized_pnl":None,"realized_pct":None,
++            "financial_exclusion_reason":reason,"entry_learning_eligible":False,
++            "exit_learning_eligible":False,"learning_eligible":False,
++            "learning_exclusion_reason":reason,"outcome_reason":reason,
++            "outcome_class":OUTCOME_BROKER_RECONCILIATION_EXIT}
++
++
+ async def sync_public_learning_ledger() -> dict[str, int]:
+-    """Persist Public execution outcomes without altering strategy weights."""
++    """Persist verified bounded Public execution outcomes without changing strategy weights."""
+     db = get_db()
+-    rows = await db.tf_trades.find({"broker_base": BROKER_BASE}, {"_id": 0}).to_list(5_000)
++    raw = await db.tf_trades.find({"broker_base": BROKER_BASE}, {"_id": 0}).to_list(5_001)
++    rows = raw[:5000]
++    issues = public_learning_cohort_issues(rows,truncated=len(raw)>5000)
+     written = eligible = verified = 0
+-    for trade in rows:
+-        client_order_id = str(trade.get("client_order_id") or "")
+-        if not client_order_id:
++    seen = set()
++    for i,trade in enumerate(rows):
++        if not isinstance(trade,dict):
+             continue
++        client_order_id = _receipt_id(trade.get("client_order_id"))
++        if not client_order_id or client_order_id in seen:
++            continue
++        seen.add(client_order_id)
+         record = _public_learning_record(trade)
++        if i in issues:
++            record = suppress_ambiguous_learning(record,issues[i])
+         await db.public_trade_learning.update_one(
+             {"learning_id": record["learning_id"]},
+             {"$set": stamped({**record, "updated_at": datetime.now(timezone.utc).isoformat()})},
+@@ -532,7 +626,7 @@
+         written += 1
+         verified += 1 if record["outcome_verified"] else 0
+         eligible += 1 if record["learning_eligible"] else 0
+-    return {"written": written, "verified_outcomes": verified, "learning_eligible": eligible}
++    return {"written": written, "verified_outcomes": verified, "learning_eligible": eligible, "truncated": len(raw)>5000}
+ 
+ 
+ async def label_legacy_unattributed_positions() -> int:
+diff --git a/backend/services/rebound_live_pilot.py b/backend/services/rebound_live_pilot.py
+--- a/backend/services/rebound_live_pilot.py
++++ b/backend/services/rebound_live_pilot.py
+@@ -151,22 +151,29 @@
+     config = await db.bot_state.find_one({"_id": "rebound_live_pilot"}, {"_id": 0}) or {}
+     opportunities = await db.rebound_live_opportunities.find({"pilot_id": PILOT_ID}, {"_id": 0}).to_list(2001)
+     trades = await db.tf_trades.find({"broker_base": "public", "rebound_pilot.pilot_id": PILOT_ID}, {"_id": 0}).to_list(2001)
+-    outcomes = [verified_outcome(t) for t in trades[:2000]]
++    from .public_execution import public_learning_cohort_issues, suppress_ambiguous_learning
++    rows = trades[:2000]
++    issues = public_learning_cohort_issues(rows,truncated=len(trades)>2000)
++    pairs = [(t,suppress_ambiguous_learning(verified_outcome(t),issues[i]) if i in issues else verified_outcome(t))
++                for i,t in enumerate(rows) if isinstance(t,dict)]
++    outcomes = [o for _,o in pairs]
+     verified = [t for t in outcomes if t["outcome_verified"]]
++    multiple_accounts = len({t.get("accounting_account_key") for t,o in pairs if o["outcome_verified"]}) > 1
+     by_session = {}
+     for session in sorted({str(t.get("entry_session") or "UNKNOWN") for t in outcomes}):
+         subset = [t for t in outcomes if str(t.get("entry_session") or "UNKNOWN") == session]
+         closed = [t for t in subset if t["outcome_verified"]]
+-        by_session[session] = {"trade_records": len(subset), "verified_closes": len(closed),
+-                               "wins": sum(t["realized_pnl"] > 0 for t in closed),
+-                               "losses": sum(t["realized_pnl"] < 0 for t in closed),
+-                               "realized_pnl": sum(t["realized_pnl"] for t in closed) if closed else None}
++        by_session[session] = {"trade_records": len(subset), "verified_closes": len(closed) if not multiple_accounts else None,
++                               "wins": sum(t["realized_pnl"] > 0 for t in closed) if not multiple_accounts else None,
++                               "losses": sum(t["realized_pnl"] < 0 for t in closed) if not multiple_accounts else None,
++                               "realized_pnl": sum(t["realized_pnl"] for t in closed) if closed and not multiple_accounts else None}
+     return {"config": config, "active_now": active(config, datetime.now(timezone.utc)),
+             "opportunities": opportunities[:2000], "trade_outcomes": outcomes,
+             "new_entry_policy_trade_records": sum(bool(t.get("rebound_entry_policy")) for t in outcomes),
+             "ordinary_pm_trade_records": sum(not t.get("rebound_entry_policy") for t in outcomes),
+             "by_order_session": by_session,
+-            "verified_closed_count": len(verified),
+-            "verified_realized_pnl": sum(t["realized_pnl"] for t in verified) if verified else None,
++            "verified_closed_count": len(verified) if not multiple_accounts else None,
++            "verified_realized_pnl": sum(t["realized_pnl"] for t in verified) if verified and not multiple_accounts else None,
++            "multiple_account_basis": multiple_accounts,
+             "truncated": len(opportunities) > 2000 or len(trades) > 2000,
+             "warning": "Only broker-verified closes contribute realized results; submissions are not fills. No automatic strategy promotion."}
+diff --git a/backend/services/red_green_setup.py b/backend/services/red_green_setup.py
+--- a/backend/services/red_green_setup.py
++++ b/backend/services/red_green_setup.py
+@@ -38,10 +38,10 @@
+     result = {"qualified": False, "discovery_candidate": candidate, "reason": "opening_reclaim_unverified"}
+     if not candidate or not ticker or not valid_packet(p, ticker, now=now):
+         return result
+-    mark, reclaim = (evidence.timestamp(v) for v in (row.get("price_timestamp"), p.get("reclaimed_at")))
++    mark, reclaim, last = (evidence.timestamp(v) for v in (row.get("price_timestamp"), p.get("reclaimed_at"), p.get("last_bar_at")))
+     price = pne.number(row.get("price"))
+-    if (row.get("price_source") not in {"public_quote", "public_quote_mid"} or not mark or not reclaim
+-            or not reclaim <= mark <= now or now - mark > WINDOW or price is None
++    if (row.get("price_source") not in {"public_quote", "public_quote_mid"} or not mark or not reclaim or not last
++            or not reclaim <= last + timedelta(minutes=1) <= mark <= now or now - mark > WINDOW or price is None
+             or price <= pne.number(p.get("session_open"))):
+         return {**result, "reason": "current_reclaim_mark_unverified_or_failed"}
+     return {"qualified": True, "discovery_candidate": True, "reason": "verified_current_reclaim"}
+diff --git a/backend/tests/test_discovery_bar_integrity_j95.py b/backend/tests/test_discovery_bar_integrity_j95.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_discovery_bar_integrity_j95.py
+@@ -0,0 +1,70 @@
++from copy import deepcopy
++from datetime import datetime,timedelta,timezone
++import pytest
++from services import discovery_evidence as ev, red_green_setup as rg, strategy_screeners as ss
++from test_zero_buy_repairs import history,minute_payload,NOW as DAILY_NOW
++from test_red_green_freshness import row, NOW
++
++@pytest.mark.parametrize("bad", [None,True,"NaN",0])
++def test_daily_duplicate_invalid_prices_cannot_be_hidden(bad):
++    sessions,payload=history()
++    payload["bars"].append({**payload["bars"][-1],"close":bad})
++    assert ev.daily_evidence(payload,DAILY_NOW,sessions)["status"]!="VERIFIED"
++
++def test_daily_invalid_timestamp_with_valid_prefix_not_accepted():
++    sessions,payload=history()
++    payload["bars"][-1]["timestamp"] += "bogus"
++    assert ev.daily_evidence(payload,DAILY_NOW,sessions)["status"]!="VERIFIED"
++
++@pytest.mark.parametrize("bad",[None,True,"NaN",0])
++def test_red_green_duplicate_bad_bar_cannot_be_hidden(bad):
++    payload=minute_payload()
++    bars=payload["regularMarket"]["bars"]
++    bars.append({**bars[-1],"close":bad})
++    assert not ev.intraday_evidence(payload,NOW,ev.sessions_for("2026-12-11"))["qualified"]
++
++def test_bad_completed_trailing_bar_cannot_be_ignored_to_reuse_reclaim():
++    payload=minute_payload()
++    bars=payload["regularMarket"]["bars"]
++    bars.append({**bars[-1],"timestamp":"2026-12-11T14:32:00Z","close":None})
++    assert not ev.intraday_evidence(payload,NOW+timedelta(minutes=1),ev.sessions_for("2026-12-11"))["qualified"]
++
++def test_mark_must_follow_latest_completed_bar_not_only_old_reclaim(monkeypatch):
++    payload=minute_payload()
++    bars=payload["regularMarket"]["bars"]
++    bars.append({**bars[-1],"timestamp":"2026-12-11T14:32:00Z"})
++    later=NOW+timedelta(minutes=1)
++    setup={**ev.intraday_evidence(payload,later,ev.sessions_for("2026-12-11")),"ticker":"SYNTH"}
++    assert setup["qualified"]
++    fresh=row(red_green_setup=setup,price_timestamp=later.isoformat())
++    old={**fresh,"price_timestamp":NOW.isoformat()}
++    monkeypatch.setattr(ss,"_now",lambda:later)
++    before=ss._lottery_family_rows([fresh])
++    after=ss._lottery_family_rows([old])
++    assert any(x["source_scan"]=="lottery_red_green" and x["pm_routable"] for x in before)
++    assert any(x["source_scan"]=="lottery_red_green" and x["read_only"] and not x["pm_routable"] for x in after)
++    assert {x["source_scan"] for x in before}=={x["source_scan"] for x in after}
++
++@pytest.mark.asyncio
++async def test_legacy_cache_refetches_invalid_duplicate_not_reused(monkeypatch):
++    from services import db,public_api
++    from test_zero_buy_repairs import Collection
++    from types import SimpleNamespace
++    sessions,payload=history()
++    cached=ev.daily_evidence(payload,DAILY_NOW,sessions)
++    cached.pop("bar_integrity",None)
++    coll=Collection([{"_id":"discovery_daily:SYNTH",**cached}])
++    monkeypatch.setattr(db,"get_db",lambda:SimpleNamespace(bot_state=coll))
++    calls=[]
++    class Client:
++        async def __aenter__(self):return self
++        async def __aexit__(self,*args):pass
++        async def bars(self,symbol,**kwargs):
++            calls.append(symbol)
++            return {"bars":[*payload["bars"],{**payload["bars"][-1],"close":None}]}
++    monkeypatch.setattr(public_api,"PublicAPIClient",Client)
++    rows=[{"ticker":"SYNTH","price":10}]
++    await ev.enrich(rows,now=DAILY_NOW)
++    assert calls==["SYNTH"]
++    assert rows[0]["discovery_evidence"]["status"]!="VERIFIED"
++    assert "prior_high" not in rows[0] and not coll.writes
+diff --git a/backend/tests/test_options_pm_structure_j95.py b/backend/tests/test_options_pm_structure_j95.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_options_pm_structure_j95.py
+@@ -0,0 +1,80 @@
++"""Offline regression: chain refresh cannot revise the PM's approved structure."""
++from datetime import datetime,timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import options_desk as desk,options_engine,options_contract_learning,options_research,execution_gate,safety
++from test_claude_audit_lock_reporting import MemoryCollection
++
++def packet(ticker):
++    return {"ticker":ticker,"strategy":"LONG_CALL","direction":"BULL","data_provider":"ALPACA_OPTIONS","data_quality":"REALTIME",
++            "contract":{"symbol":ticker+"270115C00010000","type":"C","ask":.50,"bid":.49,"delta":.55,"provider_delta_present":True,"open_interest":500,"volume":500,"max_loss":50}}
++def state(monkeypatch, views):
++    now=datetime.now(timezone.utc).isoformat()
++    names=[f"T{i}" for i in range(len(views))]
++    pm=[{"ticker":t,"action":"STARTER","pm_score":80,"risk_reward":2,"option_view":v} for t,v in zip(names,views)]
++    rows=[{"ticker":t,"options":packet(t),"signals":[]} for t in names]
++    scan={"cycle_id":"test","finished_at":now,"full_cycle_finished_at":now,"results":rows,
++          "pm_payload":{"scan_finished_at":now,"recommendations":pm}}
++    db=SimpleNamespace(options_lane_throttle=MemoryCollection(),scan_results=MemoryCollection([scan]),options_desk_candidates=MemoryCollection())
++    monkeypatch.setattr(desk,"get_db",lambda:db)
++    monkeypatch.setattr(desk,"OPTIONS_EXECUTION_ENABLED",True)
++    monkeypatch.setattr(desk,"OPTIONS_ALPACA_REFRESH_LIMIT",1000)
++    monkeypatch.setattr(desk,"paper_only",lambda:True)
++    monkeypatch.setattr(desk,"_execution_grade_allowed",lambda *_:True)
++    monkeypatch.setattr(desk,"_risk_budget",lambda route,*_:200 if route in {"OPTION","BOTH"} else 0)
++    monkeypatch.setattr(options_research,"research_only",lambda:False)
++    monkeypatch.setattr(options_contract_learning,"record_selection",AsyncMock(return_value=None))
++    refresh=AsyncMock(side_effect=lambda row,**kw:packet(row["ticker"]))
++    monkeypatch.setattr(options_engine,"analyze_ticker",refresh)
++    return scan,pm,db,refresh
++
++@pytest.mark.asyncio
++async def test_chain_refresh_cannot_overwrite_persisted_structure(monkeypatch):
++    scan,pm,db,refresh=state(monkeypatch,["CALL_ALLOWED","STOCK_ONLY","SPREAD_ONLY"])
++    out=await desk.build_candidates(limit=84,persist=False,scan=scan,pm_recommendations=pm)
++    tickets={t["ticker"]:t for t in out["candidates"]}
++    assert len(tickets)==3
++    assert tickets["T0"]["manual_fire_ready"]
++    assert not tickets["T1"]["manual_fire_ready"]
++    assert not tickets["T2"]["manual_fire_ready"]
++    assert tickets["T2"]["pm_option_view"]=="SPREAD_ONLY"
++    assert refresh.await_count==2
++
++@pytest.mark.asyncio
++async def test_manual_cached_single_leg_rejected_when_persisted_pm_requires_spread(monkeypatch):
++    scan,pm,db,_=state(monkeypatch,["SPREAD_ONLY"])
++    ticket={"candidate_id":"demo","cycle_id":"test","scan_finished_at":scan["finished_at"],"ticker":"T0","pm_action":"STARTER","route":"BOTH","manual_fire_ready":True,
++            "instrument":{"kind":"single_leg","symbol":"T0270115C00010000"}}
++    db.options_desk_candidates.rows.append(ticket)
++    monkeypatch.setattr(safety,"trading_enabled",AsyncMock(return_value=(True,{})))
++    gate=AsyncMock(return_value={"ok":False})
++    monkeypatch.setattr(execution_gate,"check",gate)
++    result=await desk.execute("demo")
++    assert result["reason"]=="manual_pm_cycle_unavailable_or_stale"
++    gate.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_spread_research_does_not_allow_refreshed_single_leg(monkeypatch):
++    scan,pm,db,refresh=state(monkeypatch,["SPREAD_ONLY"])
++    scan["results"][0]["options"]["spread"]={"max_loss":50,"direction":"BULL"}
++    out=await desk.build_candidates(limit=84,persist=False,scan=scan,pm_recommendations=pm)
++    ticket=out["candidates"][0]
++    assert ticket["route"]=="BOTH"
++    assert ticket["instrument"]["kind"]=="single_leg"
++    assert "pm_structure_spread_only" in ticket["blocked_reasons"]
++    assert not ticket["manual_fire_ready"]
++    assert ticket["pm_option_view"]=="SPREAD_ONLY"
++    assert not desk._normalize_candidate_execution_state(ticket)["manual_fire_ready"]
++
++@pytest.mark.asyncio
++async def test_batch_reloaded_pm_structure_change_blocks_before_entry_gate(monkeypatch):
++    scan,pm,db,_=state(monkeypatch,["CALL_ALLOWED"])
++    ticket={"candidate_id":"demo","cycle_id":"test","ticker":"T0","pm_option_view":"CALL_ALLOWED","pm_action":"STARTER"}
++    db.options_desk_candidates.rows.append({**ticket,"pm_option_view":"SPREAD_ONLY"})
++    monkeypatch.setattr(safety,"trading_enabled",AsyncMock(return_value=(True,{})))
++    gate=AsyncMock(return_value={"ok":False})
++    monkeypatch.setattr(execution_gate,"check",gate)
++    result=await desk.execute("demo",expected_cycle_id="test",expected_candidate=ticket)
++    assert result["reason"]=="candidate_batch_identity_changed_or_missing"
++    gate.assert_not_awaited()
+diff --git a/backend/tests/test_pm_entry_origin_j95.py b/backend/tests/test_pm_entry_origin_j95.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_pm_entry_origin_j95.py
+@@ -0,0 +1,57 @@
++from copy import deepcopy
++from datetime import datetime, timezone
++import pytest
++from services import pm_entry_reprice as r
++from test_pm_entry_reprice import approval
++
++@pytest.mark.parametrize("changed", ["ticker", "source_scan", "provider_timestamp", "price_source", "signals", "lineage"])
++def test_same_geometry_cannot_borrow_original_setup(changed):
++    row = approval(entry_low=9.8, entry_high=10.2, price_source="public_quote")
++    assert r.preview(row, 10)["proposed_execution_action"] == "ORIGINAL_ACTION_STILL_ELIGIBLE"
++    if changed in ("ticker", "source_scan"):
++        row[changed] = "OTHER"
++    elif changed == "provider_timestamp":
++        row["price_evidence"]["provider_timestamp"] = "2026-12-21T15:01:00Z"
++    elif changed == "price_source":
++        row["price_evidence"]["source"] = "other_provider"
++    elif changed == "signals":
++        row["signals"] = ["w", "x", "y", "z"]
++    else:
++        row["source_observation_lineage"] = {"status":"OTHER"}
++    out = r.preview(row, 10)
++    assert out["status"] == "UNKNOWN"
++    assert out["entry_band"]["status"] == "UNKNOWN"
++    assert out["proposed_execution_action"] == "INSUFFICIENT_EVIDENCE"
++
++def test_swapped_frozen_approval_does_not_change_output_identity():
++    a = approval(ticker="AAA", entry_low=9.8, entry_high=10.2)
++    b = approval(ticker="BBB", entry_low=9.8, entry_high=10.2)
++    b["entry_reprice_contract"] = deepcopy(a["entry_reprice_contract"])
++    assert r.preview(b, 10)["proposed_execution_action"] == "INSUFFICIENT_EVIDENCE"
++
++@pytest.mark.parametrize("frozen,quoted", [
++    ("2026-12-21T14:59:00Z","2026-12-21T15:01:00Z"),
++    ("2026-12-21T15:02:00Z","2026-12-21T15:01:00Z"),
++    ("2026-12-21T15:00:30Z","2026-12-21T15:03:00Z"),
++])
++def test_original_mark_decision_and_final_quote_require_ordered_clocks(frozen, quoted):
++    row=approval(entry_low=9.8,entry_high=10.2)
++    row["entry_reprice_contract"]["frozen_at"]=frozen
++    out=r.preview(row,10,{"quote_time":quoted},now=datetime(2026,12,21,15,2,tzinfo=timezone.utc))
++    assert out["proposed_execution_action"]=="INSUFFICIENT_EVIDENCE"
++
++def test_correct_original_clock_and_evidence_are_still_eligible():
++    row=approval(entry_low=9.8,entry_high=10.2)
++    row["entry_reprice_contract"]["frozen_at"]="2026-12-21T15:00:30Z"
++    out=r.preview(row,10,{"quote_time":"2026-12-21T15:01:00Z"},now=datetime(2026,12,21,15,1,5,tzinfo=timezone.utc))
++    assert out["proposed_execution_action"]=="ORIGINAL_ACTION_STILL_ELIGIBLE"
++
++def test_same_total_score_does_not_hide_changed_score_receipt():
++    row=approval(entry_low=9.8,entry_high=10.2)
++    row["numeric_score_evidence"]["fields"]["trade_score"]["value"]=31
++    assert r.preview(row,10)["proposed_execution_action"]=="INSUFFICIENT_EVIDENCE"
++
++def test_invalid_inputs_do_not_raise_from_band_review():
++    row=approval(entry_low=9.8,entry_high=10.2)
++    row["entry_reprice_contract"]["inputs"]=[]
++    assert r.preview(row,10)["entry_band"]["status"]=="UNKNOWN"
+diff --git a/backend/tests/test_public_accounting.py b/backend/tests/test_public_accounting.py
+--- a/backend/tests/test_public_accounting.py
++++ b/backend/tests/test_public_accounting.py
+@@ -154,7 +154,8 @@
+ 
+ def test_learning_uses_verified_broker_times_not_old_position_absent_poll_times():
+     from services.public_execution import _public_learning_record
+-    row = trade(strategy_id="CORE", broker_exit_verified=True, accounting_verified=True,
++    from test_public_outcome_evidence import posted_cash_fields
++    row = trade(**posted_cash_fields(6,-1.03,"terminal"),strategy_id="CORE", broker_exit_verified=True, accounting_verified=True,
+                 close_reason="public_position_absent", broker_exit_unconfirmed=False,
+                 filled_at="2026-12-01T10:00:00Z", closed_at="2026-12-01T10:00:01Z",
+                 broker_entry_filled_at="2026-12-01T10:00:00Z", broker_exit_filled_at="2026-12-01T11:00:00Z")
+diff --git a/backend/tests/test_public_execution_helpers.py b/backend/tests/test_public_execution_helpers.py
+--- a/backend/tests/test_public_execution_helpers.py
++++ b/backend/tests/test_public_execution_helpers.py
+@@ -166,7 +166,9 @@
+ 
+ def test_public_learning_record_requires_verified_attributed_exit():
+     now = datetime.now(timezone.utc)
++    from test_public_outcome_evidence import posted_cash_fields
+     base = {
++        **posted_cash_fields(.2/.0425,.2,"order-1"),
+         "client_order_id": "order-1",
+         "ticker": "AAPL",
+         "status": "CLOSED",
+@@ -943,6 +945,9 @@
+     }],equity=1000,mode="BALANCED")[0]
+     assert pm_row["action"]=="ACCUMULATE"
+     pm_row["allocation_usd"]=6
++    # Actual PM recommendation persistence stamps the frozen packet before
++    # submission; the deterministic evaluator alone does not stamp it.
++    pm_row["entry_reprice_contract"]["frozen_at"]=datetime.now(timezone.utc).isoformat()
+     result=await public_execution.execute_pm_equity([pm_row],cycle_id="cycle-1")
+     if expected_reason:
+         assert result["executed"] == [] and fake_client.submitted == []
+@@ -1022,7 +1027,9 @@
+ 
+ def test_public_learning_accepts_only_verified_measured_thesis_outcome():
+     now = datetime.now(timezone.utc)
++    from test_public_outcome_evidence import posted_cash_fields
+     measured = {
++        **posted_cash_fields(.38/.0625,.38,"public-thesis"),
+         "client_order_id": "public-thesis",
+         "broker_base": "public",
+         "ticker": "ABC",
+diff --git a/backend/tests/test_public_learning_receipt_scope_j95.py b/backend/tests/test_public_learning_receipt_scope_j95.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_public_learning_receipt_scope_j95.py
+@@ -0,0 +1,70 @@
++from types import SimpleNamespace
++from unittest.mock import AsyncMock,MagicMock
++import pytest
++from services import public_execution as e,rebound_live_pilot as pilot
++from test_public_outcome_evidence import BASE,posted_cash_fields
++
++@pytest.mark.parametrize("fault,why",[
++    ({"accounting_version":None},"posted_cash_receipt_unbound"),
++    ({"accounting_account_key":None},"posted_cash_receipt_unbound"),
++    ({"broker_entry_transaction_ids":["same"],"broker_exit_transaction_ids":["same"]},"posted_cash_transaction_identity_invalid"),
++    ({"broker_exit_proceeds":7},"posted_cash_math_conflict"),
++    ({"filled_entry_cash_cost":0},"posted_cash_math_conflict"),
++])
++def test_learning_no_flags_only_outcomes(fault,why):
++    row={**BASE,**fault}
++    result=e._public_learning_record(row)
++    assert not result["outcome_verified"] and result["realized_pnl"] is None and not result["learning_eligible"]
++    assert result["financial_exclusion_reason"]==why
++    assert result["hold_seconds"] is None
++    assert not pilot.verified_outcome(row)["outcome_verified"]
++
++def test_no_invented_or_conflicting_strategy_identity():
++    row={**BASE,"strategy_id":None}
++    result=e._public_learning_record(row)
++    assert result["outcome_verified"] and result["strategy_id"]=="UNATTRIBUTED" and not result["learning_eligible"]
++    result=e._public_learning_record({**BASE,"entry_decision":{"strategy":{"strategy_id":"LOTTERY"}}})
++    assert result["outcome_verified"] and not result["learning_eligible"] and result["strategy_id"]=="UNATTRIBUTED"
++
++def collection(rows):
++    c=MagicMock()
++    c.to_list=AsyncMock(side_effect=lambda n:rows[:n])
++    return SimpleNamespace(find=MagicMock(return_value=c),find_one=AsyncMock(return_value={}),update_one=AsyncMock())
++
++def row(key,**kw):
++    return {**BASE,**posted_cash_fields(5,.25,key),**kw}
++
++@pytest.mark.asyncio
++async def test_sync_cash_transaction_ownership_and_duplicate_ids(monkeypatch):
++    rows=[row("A"),row("B",broker_entry_transaction_ids=["A-buy"]),row("C"),row("D",broker_exit_transaction_ids=["C-buy"]),
++          row("E"),row("F",broker_exit_transaction_ids=["E-sell"]),row("G"),row("G",strategy_id="LOTTERY")]
++    db=SimpleNamespace(tf_trades=collection(rows),public_trade_learning=collection([]))
++    monkeypatch.setattr(e,"get_db",lambda:db)
++    result=await e.sync_public_learning_ledger()
++    assert result["written"]==7 and result["verified_outcomes"]==2 and result["learning_eligible"]==2
++    saved={x.args[0]["learning_id"]:x.args[1]["$set"] for x in db.public_trade_learning.update_one.await_args_list}
++    assert saved["public-learning:G"]["financial_exclusion_reason"]=="duplicate_client_order_identity"
++    assert saved["public-learning:F"]["outcome_verified"] and saved["public-learning:E"]["outcome_verified"]
++    for key in "ABCDG":
++        assert not saved["public-learning:"+key]["learning_eligible"]
++
++@pytest.mark.asyncio
++async def test_pilot_does_not_sum_conflicting_duplicates(monkeypatch):
++    rows=[row("A"),row("B",broker_entry_transaction_ids=["A-buy"]),row("C"),row("D",broker_exit_transaction_ids=["C-sell"])]
++    db=SimpleNamespace(tf_trades=collection(rows),bot_state=collection([]),rebound_live_opportunities=collection([]))
++    monkeypatch.setattr(pilot,"get_db",lambda:db)
++    result=await pilot.latest()
++    assert result["verified_closed_count"]==2 and result["verified_realized_pnl"]==.5
++
++def test_cohort_limit_explicitly_unverified():
++    assert e.public_learning_cohort_issues([row("A")],truncated=True)=={0:"posted_cohort_truncated"}
++
++
++@pytest.mark.asyncio
++async def test_pilot_does_not_blend_accounts(monkeypatch):
++    rows=[row("A"),row("B",accounting_account_key="second")]
++    db=SimpleNamespace(tf_trades=collection(rows),bot_state=collection([]),rebound_live_opportunities=collection([]))
++    monkeypatch.setattr(pilot,"get_db",lambda:db)
++    result=await pilot.latest()
++    assert result["multiple_account_basis"] and result["verified_realized_pnl"] is None
++    assert result["verified_closed_count"] is None
+diff --git a/backend/tests/test_public_outcome_evidence.py b/backend/tests/test_public_outcome_evidence.py
+--- a/backend/tests/test_public_outcome_evidence.py
++++ b/backend/tests/test_public_outcome_evidence.py
+@@ -2,7 +2,17 @@
+ import pytest
+ 
+ 
++def posted_cash_fields(cost, pnl, key="test"):
++    """Synthetic receipt fields matching actual public_accounting producer."""
++    return {"broker_base":"public","client_order_id":key,"accounting_account_key":"mock-account",
++            "accounting_entry_verified":True,"accounting_match_status":"MATCHED",
++            "accounting_version":"public-cash-accounting-v2","realized_pnl_source":"public-cash-accounting-v2",
++            "broker_entry_transaction_ids":[key+"-buy"],"broker_exit_transaction_ids":[key+"-sell"],
++            "filled_entry_cash_cost":cost,"broker_exit_proceeds":cost+pnl}
++
++
+ BASE = {
++    **posted_cash_fields(5,.25),
+     "client_order_id": "test", "ticker": "ABC", "status": "CLOSED", "strategy_id": "CORE",
+     "broker_exit_verified": True, "accounting_verified": True, "accounting_match_status": "MATCHED",
+     "broker_entry_filled_at": "2026-12-21T14:30:00Z",
+@@ -50,8 +60,8 @@
+ 
+ def test_real_wins_losses_flat_and_protective_exits_stay_distinct():
+     win = execution._public_learning_record(BASE)
+-    loss = execution._public_learning_record({**BASE, "realized_pnl": -.25, "realized_pl_pct": -5})
+-    flat = execution._public_learning_record({**BASE, "realized_pnl": 0, "realized_pl_pct": 0})
++    loss = execution._public_learning_record({**BASE, "realized_pnl": -.25, "realized_pl_pct": -5, "broker_exit_proceeds":4.75})
++    flat = execution._public_learning_record({**BASE, "realized_pnl": 0, "realized_pl_pct": 0, "broker_exit_proceeds":5})
+     protected = execution._public_learning_record({**BASE, "close_reason": "public_protective_stop_filled"})
+     assert win["outcome_class"] == execution.OUTCOME_THESIS_WIN and win["learning_eligible"]
+     assert loss["outcome_class"] == execution.OUTCOME_THESIS_LOSS and loss["learning_eligible"]
+diff --git a/backend/tests/test_rebound_entry_policy.py b/backend/tests/test_rebound_entry_policy.py
+--- a/backend/tests/test_rebound_entry_policy.py
++++ b/backend/tests/test_rebound_entry_policy.py
+@@ -289,7 +289,8 @@
+ 
+ 
+ def test_experimental_fills_do_not_train_baseline_weights_but_pnl_is_reportable():
+-    trade = {"ticker": "ABC", "status": "CLOSED", "broker_exit_verified": True,
++    from test_public_outcome_evidence import posted_cash_fields
++    trade = {**posted_cash_fields(6,.6),"ticker": "ABC", "status": "CLOSED", "broker_exit_verified": True,
+              "accounting_verified": True, "realized_pl_pct": 10, "realized_pnl": .6,
+              "strategy_id": "lottery_serial_runner", "rebound_entry_policy": {"version": policy.VERSION}}
+     normalized = public_execution._public_learning_record(trade)
+diff --git a/backend/tests/test_rebound_live_pilot.py b/backend/tests/test_rebound_live_pilot.py
+--- a/backend/tests/test_rebound_live_pilot.py
++++ b/backend/tests/test_rebound_live_pilot.py
+@@ -115,6 +115,9 @@
+              "realized_pl_pct": 10, "realized_pnl": 0.6}
+     assert pilot.verified_outcome(trade)["outcome_verified"] is False
+     trade["accounting_verified"] = True
++    assert pilot.verified_outcome(trade)["outcome_verified"] is False
++    from test_public_outcome_evidence import posted_cash_fields
++    trade.update(posted_cash_fields(6,.6))
+     assert pilot.verified_outcome(trade)["realized_pnl"] == 0.6
+     del trade["realized_pnl"]
+     assert pilot.verified_outcome(trade)["outcome_verified"] is False
