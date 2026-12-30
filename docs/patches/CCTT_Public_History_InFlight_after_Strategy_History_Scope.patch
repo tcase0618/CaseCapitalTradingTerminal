@@ -1,0 +1,278 @@
+diff --git a/backend/services/pricer.py b/backend/services/pricer.py
+--- a/backend/services/pricer.py
++++ b/backend/services/pricer.py
+@@ -25,6 +25,7 @@
+ import logging
+ import os
+ from datetime import date, datetime, timedelta, timezone
++from dataclasses import dataclass
+ from typing import Any
+ 
+ import httpx
+@@ -950,6 +951,91 @@
+     return result
+ 
+ 
++# Scope only concurrent Public research-history reads, not execution quotes,
++# the Massive fallback, cache invalidation, or forced requests. The client
++# already owns its immutable provider config; compare it without storing any
++# credential in a key, trace, or diagnostic.
++@dataclass(repr=False)
++class _HistoryFlight:
++    client: Any
++    task: asyncio.Task
++    waiters: int = 0
++
++
++_HISTORY_FLIGHTS: dict[tuple, _HistoryFlight] = {}
++_HISTORY_FLIGHT_LIMIT = 128
++
++
++async def _read_public_history(client, ticker, days, scope):
++    from . import public_api
++    async with client:
++        payload = await client.bars(ticker, days=days)
++    if (not isinstance(payload, dict) or payload.get("symbol", ticker) != ticker
++            or payload.get("error") or payload.get("ok") is False):
++        raise ValueError("unverified Public daily history")
++    raw, conflicts = {}, set()
++    for bar in payload.get("bars") or []:
++        if not isinstance(bar, dict):
++            continue
++        timestamp = bar.get("timestamp") or bar.get("time")
++        day = str(timestamp)[:10] if timestamp else ""
++        close = _positive_price(bar.get("close", bar.get("c")))
++        if day in raw and raw[day] != close:
++            conflicts.add(day)
++        raw[day] = close
++    for day in conflicts:
++        raw.pop(day, None)
++    closes = dict(list(_valid_history_closes(raw, end_date=scope["last_completed_session"]).items())[-days:])
++    period = payload.get("barRequestPeriod")
++    if period != public_api.daily_bar_period_name(days):
++        period = None
++    return closes, period
++
++
++async def _public_history_observation(client, ticker, days, scope, *, force):
++    from .public_api import PublicAPIConfig
++    cfg = getattr(client, "cfg", None)
++    if force or not isinstance(cfg, PublicAPIConfig):
++        return await _read_public_history(client, ticker, days, scope)
++    key = (asyncio.get_running_loop(), ticker, days, scope["request_date"], scope["last_completed_session"])
++    flight = _HISTORY_FLIGHTS.get(key)
++    if flight is not None and flight.task.done():
++        _HISTORY_FLIGHTS.pop(key, None)
++        flight = None
++    if flight is not None and flight.client.cfg != cfg:
++        # Account, provider endpoint, entitlement/auth configuration changed.
++        return await _read_public_history(client, ticker, days, scope)
++    if flight is None:
++        if len(_HISTORY_FLIGHTS) >= _HISTORY_FLIGHT_LIMIT:
++            return await _read_public_history(client, ticker, days, scope)
++        flight = _HistoryFlight(client, asyncio.create_task(_read_public_history(client, ticker, days, scope)))
++        _HISTORY_FLIGHTS[key] = flight
++        joined = False
++    else:
++        joined = True
++    flight.waiters += 1
++    try:
++        try:
++            closes, period = await asyncio.shield(flight.task)
++        except Exception:
++            if not joined:
++                raise
++            # Never use a shared failure to remove an independent attempt.
++            return await _read_public_history(client, ticker, days, scope)
++        if joined and len(closes) < days:
++            return await _read_public_history(client, ticker, days, scope)
++        return dict(closes), period
++    finally:
++        flight.waiters -= 1
++        if not flight.waiters:
++            if _HISTORY_FLIGHTS.get(key) is flight:
++                _HISTORY_FLIGHTS.pop(key)
++            if not flight.task.done():
++                flight.task.cancel()
++            # Retrieve errors and drain cancellation; no orphan provider task.
++            await asyncio.gather(flight.task, return_exceptions=True)
++
++
+ async def get_history(ticker: str, days: int = 120,
+                        force: bool = False) -> dict[str, float]:
+     """Observed daily closes through the last completed session cutoff.
+@@ -976,28 +1062,9 @@
+     if _public_configured():
+         try:
+             from . import public_api
+-            async with public_api.PublicAPIClient() as client:
+-                payload = await client.bars(ticker, days=days)
+-            if (not isinstance(payload, dict) or payload.get("symbol", ticker) != ticker
+-                    or payload.get("error") or payload.get("ok") is False):
+-                raise ValueError("unverified Public daily history")
+-            raw, conflicts = {}, set()
+-            for bar in payload.get("bars") or []:
+-                if not isinstance(bar, dict):
+-                    continue
+-                timestamp = bar.get("timestamp") or bar.get("time")
+-                day = str(timestamp)[:10] if timestamp else ""
+-                close = _positive_price(bar.get("close", bar.get("c")))
+-                if day in raw and raw[day] != close:
+-                    conflicts.add(day)
+-                raw[day] = close
+-            for day in conflicts:
+-                raw.pop(day, None)
+-            closes = dict(list(_valid_history_closes(raw, end_date=scope["last_completed_session"]).items())[-days:])
++            client = public_api.PublicAPIClient()
++            closes, period = await _public_history_observation(client, ticker, days, scope, force=force)
+             if closes:
+-                period = payload.get("barRequestPeriod")
+-                if period != public_api.daily_bar_period_name(days):
+-                    period = None  # Old/mocked wrapper: exact request only.
+                 try:
+                     await _store_history(ticker, closes, "public", days=days, scope=scope, public_period=period)
+                 except Exception:
+diff --git a/backend/tests/test_public_history_inflight.py b/backend/tests/test_public_history_inflight.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_public_history_inflight.py
+@@ -0,0 +1,139 @@
++"""Exact-scope duplicate provider reads; network-free."""
++import asyncio
++from dataclasses import replace
++from datetime import date, timedelta
++from types import SimpleNamespace
++
++import pytest
++
++from services import pricer as p, public_api, risk_target, earnings_engine
++from test_strategy_history_scope import fixture, NOW, SCOPE
++
++
++def cfg(account="synthetic"):
++    return public_api.PublicAPIConfig(True, "https://invalid.example", "mock", "", account,
++                                     True, False, 100, 5, 12, True)
++
++
++def payload(ticker, days):
++    days_list = [(date(2026,12,29)-timedelta(days=i)).isoformat() for i in range(25)]
++    return {"symbol": ticker, "barRequestPeriod": "YEAR",
++            "bars": [{"timestamp": day, "close": 100+i} for i,day in enumerate(sorted(days_list))]}
++
++
++class Client:
++    def __init__(self, gate, config=None, result=payload):
++        self.cfg = config or cfg()
++        self.gate, self.result = gate, result
++        self.calls = 0
++        self.entered = asyncio.Event()
++        self.exits = 0
++    async def __aenter__(self):
++        return self
++    async def __aexit__(self,*_):
++        self.exits += 1
++    async def bars(self,ticker,days):
++        self.calls += 1
++        self.entered.set()
++        await self.gate.wait()
++        return self.result(ticker,days)
++
++
++async def pause():
++    await asyncio.sleep(0)
++    await asyncio.sleep(0)
++
++
++@pytest.mark.asyncio
++async def test_parallel_actual_scanner_and_earnings(fixture,monkeypatch):
++    cache,bars,massive,clock,_=fixture
++    gate=asyncio.Event()
++    clients=[]
++    def build():
++        c=Client(gate);clients.append(c);return c
++    monkeypatch.setattr(public_api,"PublicAPIClient",build)
++    a=asyncio.create_task(risk_target.fetch_fundamentals("TEST"))
++    b=asyncio.create_task(earnings_engine._primary_fundamentals("TEST"))
++    await pause();await pause()
++    gate.set()
++    primary,earnings=await asyncio.gather(a,b)
++    assert primary["price"]==earnings["current_price"]==124
++    assert primary["momentum_20d_pct"]==earnings["momentum_20d_pct"]
++    assert sum(c.calls for c in clients)==1
++    assert cache.reads==cache.writes==2
++    assert not p._HISTORY_FLIGHTS
++    massive.assert_not_awaited()
++
++
++async def pair(a,b,*,ticker="TEST",days=25,scope=SCOPE,force=False):
++    first=asyncio.create_task(p._public_history_observation(a,"TEST",25,SCOPE,force=False))
++    await a.entered.wait()
++    second=asyncio.create_task(p._public_history_observation(b,ticker,days,scope,force=force))
++    await pause()
++    return first,second
++
++
++@pytest.mark.asyncio
++async def test_copy_and_no_completed_flight_reuse():
++    gate=asyncio.Event();a,b=Client(gate),Client(gate)
++    first,second=await pair(a,b)
++    gate.set();x,y=await asyncio.gather(first,second)
++    assert x==y and a.calls==1 and b.calls==0
++    x[0].clear();assert y[0]
++    c=Client(gate)
++    assert await p._public_history_observation(c,"TEST",25,SCOPE,force=False)==y
++    assert c.calls==1 and not p._HISTORY_FLIGHTS
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("variant",["ticker","days","date","session","force","config","endpoint","sdk","capacity"])
++async def test_distinct_request_never_shares(variant,monkeypatch):
++    gate=asyncio.Event();a,b=Client(gate),Client(gate)
++    kwargs={}
++    if variant=="ticker":kwargs["ticker"]="OTHER"
++    if variant=="days":kwargs["days"]=26
++    if variant=="date":kwargs["scope"]={**SCOPE,"request_date":"2026-12-30"}
++    if variant=="session":kwargs["scope"]={**SCOPE,"last_completed_session":"2026-12-28"}
++    if variant=="force":kwargs["force"]=True
++    if variant=="config":b.cfg=cfg("other")
++    if variant=="endpoint":b.cfg=replace(cfg(),api_base="https://other.invalid")
++    if variant=="sdk":b.cfg=replace(cfg(),sdk_enabled=False)
++    if variant=="capacity": # distinct scope spills beyond the registry limit
++        monkeypatch.setattr(p,"_HISTORY_FLIGHT_LIMIT",1);kwargs["ticker"]="OTHER"
++    first,second=await pair(a,b,**kwargs)
++    gate.set();await asyncio.gather(first,second)
++    assert a.calls==b.calls==1 and not p._HISTORY_FLIGHTS
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("kind",["empty","partial","error"])
++async def test_follower_preserves_attempt_on_inconclusive_shared_result(kind):
++    def bad(ticker,days):
++        if kind=="error":raise RuntimeError("synthetic")
++        return {"symbol":ticker,"bars":[] if kind=="empty" else [{"timestamp":"2026-12-29","close":100}]}
++    gate=asyncio.Event();a,b=Client(gate,result=bad),Client(gate)
++    first,second=await pair(a,b)
++    gate.set();x,y=await asyncio.gather(first,second,return_exceptions=True)
++    assert len(y[0])==25 and a.calls==b.calls==1 and not p._HISTORY_FLIGHTS
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("cancel_first",[True,False])
++async def test_cancel_one_waiter_does_not_cancel_remaining(cancel_first):
++    gate=asyncio.Event();a,b=Client(gate),Client(gate)
++    first,second=await pair(a,b)
++    cancelled,remaining=(first,second) if cancel_first else (second,first)
++    cancelled.cancel()
++    with pytest.raises(asyncio.CancelledError):await cancelled
++    assert a.exits==0
++    gate.set();assert len((await remaining)[0])==25
++    assert a.calls==1 and a.exits==1 and b.calls==0 and not p._HISTORY_FLIGHTS
++
++
++@pytest.mark.asyncio
++async def test_last_waiter_cancels_and_drains_provider():
++    gate=asyncio.Event();a,b=Client(gate),Client(gate)
++    first,second=await pair(a,b)
++    first.cancel();second.cancel()
++    await asyncio.gather(first,second,return_exceptions=True)
++    assert a.exits==1 and b.calls==0 and not p._HISTORY_FLIGHTS
