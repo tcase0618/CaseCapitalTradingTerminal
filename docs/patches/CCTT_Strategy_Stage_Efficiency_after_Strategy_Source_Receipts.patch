@@ -1,0 +1,2381 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -2329,9 +2329,10 @@
+ @api.get("/contracts")
+ async def contracts_list(days: int = 90, min_amount: float = 1_000_000,
+                           agency: str | None = None):
++    receipt = {}
+     rows = await usaspending.list_prime_contracts(days=days, min_amount=min_amount,
+-                                                    agency=agency)
+-    return {"contracts": rows, "fetched_at": datetime.now(timezone.utc).isoformat(),
++                                                    agency=agency, display_receipt=receipt)
++    return {"contracts": rows, "display_receipt": receipt, "fetched_at": datetime.now(timezone.utc).isoformat(),
+              "filters": {"days": days, "min_amount": min_amount, "agency": agency}}
+ 
+ 
+diff --git a/backend/services/case_court.py b/backend/services/case_court.py
+--- a/backend/services/case_court.py
++++ b/backend/services/case_court.py
+@@ -335,7 +335,8 @@
+ def _scanner_exhibit(row: dict[str, Any], scan_age: float | None) -> dict[str, Any]:
+     if row.get("synthetic_from_pm"):
+         return _exhibit("scanner", "Scanner Evidence", MISSING_REQUIRED, score=14, detail="Ticker was not present in the latest stock scan; PM-only row cannot borrow scanner freshness.", source="scan_results", required=True)
+-    sigs = _signals(row)
++    from .option_flow_policy import without_unverified_flow_labels
++    sigs = without_unverified_flow_labels(_signals(row))
+     if not sigs:
+         return _exhibit("scanner", "Scanner Evidence", MISSING_REQUIRED, score=14, detail="No scanner signal stack was found.", source="scan_results", required=True)
+     if scan_age is None or scan_age > 26:
+diff --git a/backend/services/conviction.py b/backend/services/conviction.py
+--- a/backend/services/conviction.py
++++ b/backend/services/conviction.py
+@@ -6,7 +6,7 @@
+ Max Conviction scoring (per spec):
+   • Dark Horse active        +3
+   • X Factor active          +3
+-  • Unusual flow             +2
++  • Unusual flow             research-only: direction unverified
+   • Insider cluster buy      +2
+   • Squeeze score >70        +2
+   • Earnings this week       +2
+@@ -46,6 +46,7 @@
+     observed = bool(isinstance(ticker, str) and ticker and
+                     flow.get("ticker") == ticker.upper() and
+                     flow.get("flow_evidence") == "OBSERVED" and
++                    flow.get("activity_basis") == "SCOPED_CONTRACT_COUNTS_ONLY" and
+                     opts.get("data_provider"))
+     unusual = observed and (flow.get("unusual_calls") is True or flow.get("unusual_puts") is True)
+     # There is no validated score producer in the current options engine.
+@@ -77,8 +78,6 @@
+         parts.append(("DARK_HORSE", 3))
+     if x_factor and not passive_only_alert(x_factor):
+         parts.append(("X_FACTOR", 3))
+-    if flow["unusual_activity_observed"]:
+-        parts.append(("UNUSUAL_FLOW", 2))
+     if "insider_cluster_buy" in sigs:
+         parts.append(("INSIDER", 2))
+     if sq_score > 70:
+diff --git a/backend/services/earnings_engine.py b/backend/services/earnings_engine.py
+--- a/backend/services/earnings_engine.py
++++ b/backend/services/earnings_engine.py
+@@ -1173,115 +1173,157 @@
+     return out
+ 
+ 
+-def build_pm_candidate(row: dict[str, Any]) -> dict[str, Any]:
+-    """Translate an earnings setup into the scanner-shaped evidence PM expects.
+-
+-    This is advisory routing only. It does not submit orders and does not bypass
+-    the existing PM/execution gate chain.
++EARNINGS_PM_REVIEW_VERSION = "earnings-pm-research-v1"
++
++
++def _review_reaction(row: dict[str, Any], *, snapshot_status: str) -> dict[str, Any]:
++    """Validate retained release and session receipt, without another provider pull."""
++    unknown = {"status": "UNKNOWN", "watch_direction": "UNKNOWN", "reaction_pct": None}
++    if snapshot_status != "CURRENT_SNAPSHOT":
++        return {**unknown, "reason": "snapshot_not_current"}
++    reaction = row.get("post_earnings_reaction")
++    if not isinstance(reaction, dict) or reaction.get("status") != "complete":
++        return {**unknown, "reason": "reaction_incomplete"}
++    try:
++        window = _reaction_window(str(row.get("ticker") or "").upper(), row.get("earnings_date"),
++                                  row.get("am_pm"), row)
++        if not window:
++            return {**unknown, "reason": "release_unverified"}
++        base, react, receipts = window
++        if (react["close"] >= _now()
++                or reaction.get("session_binding") != "verified_release_exact_completed_sessions"
++                or reaction.get("ticker") != row.get("ticker")
++                or reaction.get("earnings_date") != row.get("earnings_date")
++                or reaction.get("fiscal_date_ending") != row.get("fiscal_date_ending")
++                or reaction.get("base_date") != base["day"]
++                or reaction.get("reaction_date") != react["day"]
++                or reaction.get("release_evidence") != receipts):
++            return {**unknown, "reason": "receipt_scope_mismatch"}
++        b, r, p = (_num(reaction.get(k)) for k in ("base_close", "reaction_close", "reaction_pct"))
++        if b is None or r is None or p is None or min(b, r) <= 0 or not 0.25 <= r / b <= 4:
++            return {**unknown, "reason": "price_basis_unverified"}
++        expected = round((r / b - 1) * 100, 2)
++        if abs(expected - p) > 1e-8:
++            return {**unknown, "reason": "reaction_arithmetic_mismatch"}
++        return {"status": "REPORTED_REACTION_RESEARCH_ONLY", "reaction_pct": expected,
++                "watch_direction": "BULLISH" if expected >= 2 else "BEARISH" if expected <= -2 else "NONE",
++                "reason": "observed_reaction_not_forward_direction_or_calibrated_pead"}
++    except Exception:
++        return {**unknown, "reason": "reaction_scope_unavailable"}
++
++
++def _review_snapshot_status(snapshot: dict[str, Any], week_offset: int) -> str:
++    """A fresh receipt is not a point-in-time trading signal."""
++    try:
++        monday, _ = _target_week_window()
++        target = (monday + timedelta(days=7 * int(week_offset or 0))).isoformat()
++        if (snapshot.get("feature_version") != EARNINGS_FEATURE_VERSION
++                or snapshot.get("week_of") != target
++                or snapshot.get("cache_status") not in ("HIT", "MISS")):
++            return "SNAPSHOT_UNVERIFIED_OR_STALE"
++        # MISS is the response generated synchronously by the current cache call.
++        if snapshot.get("cache_status") == "MISS":
++            return "CURRENT_SNAPSHOT"
++        from .discovery_evidence import timestamp
++        created = timestamp(snapshot.get("created_at"))
++        if created and 0 <= (_now() - created).total_seconds() <= 120 * 60:
++            return "CURRENT_SNAPSHOT"
++    except Exception:
++        pass
++    return "SNAPSHOT_UNVERIFIED_OR_STALE"
++
++
++def build_pm_candidate(row: dict[str, Any], *, snapshot_status: str = "SNAPSHOT_UNVERIFIED_OR_STALE") -> dict[str, Any]:
++    """Retain research ranking once, never convert magnitude into long/short approval.
++
++    Current data does not establish a calibrated forward directional edge, an
++    executable price receipt, or independent PM analyst/trade/learning scores.
+     """
+     ticker = str(row.get("ticker") or "").upper().strip()
+-    price = _num(row.get("current_price")) or 0.0
+-    setup_score = _num(row.get("earnings_setup_score")) or 0.0
++    price = _num(row.get("current_price"))
++    setup_score = _num(row.get("earnings_setup_score"))
+     beat = _num(row.get("beat_probability_pct"))
+     hist_move = _num((row.get("historical_moves") or {}).get("avg_abs_move_pct"))
+-    target_move = max(3.0, min(18.0, hist_move)) if hist_move is not None and hist_move > 0 else None
+-    direction = "BULLISH"
+-    signals = ["earnings_setup"]
+-    if row.get("earnings_setup_rating") == "TRADEABLE":
+-        signals.append("earnings_tradeable")
+-    if row.get("options_pricing_signal") == "OPTIONS UNDERPRICED":
+-        signals.append("earnings_options_underpriced")
+-    if beat is not None and beat >= 60:
+-        signals.append("earnings_beat_edge")
+-    pead = row.get("pead") or {}
+-    if pead.get("active"):
+-        signals.append(str(pead.get("signal") or "pead_confirmed").lower())
+-        direction = "BEARISH" if pead.get("direction") == "BEARISH" else "BULLISH"
+-    if str((row.get("option_strategy") or {}).get("name") or "").upper().find("PUT") >= 0:
+-        direction = "BEARISH"
+-
+-    target = stop = None
+-    if target_move is not None and price > 0:
+-        sign = -1 if direction == "BEARISH" else 1
+-        target = price * (1 + sign * target_move / 100.0)
+-        stop = price * (1 - sign * min(10.0, max(4.0, target_move * 0.65)) / 100.0)
+-
++    reaction = _review_reaction(row, snapshot_status=snapshot_status)
++    price = price if price is not None and price > 0 else None
+     return _json_safe({
+         "ticker": ticker,
+-        "source": "earnings_war_room",
+-        "source_type": "earnings_pm_advisory",
+-        "price": round(price, 4) if price else None,
+-        "current_price": round(price, 4) if price else None,
+-        "target_blended": round(target, 4) if target else None,
+-        "target_high": round(target, 4) if target else None,
+-        "stop_loss": round(stop, 4) if stop else None,
+-        "entry_low": round(price * 0.995, 4) if price else None,
+-        "entry_high": round(price * 1.005, 4) if price else None,
+-        "signals": signals,
+-        "signal_score": round(setup_score, 2),
+-        "trade_score": round(setup_score, 2),
+-        "learning_score": round(setup_score, 2),
++        "source": "earnings_war_room", "source_type": "earnings_pm_advisory",
++        "price": price, "current_price": price,
++        "target_blended": None, "target_high": None, "stop_loss": None,
++        "entry_low": None, "entry_high": None, "signals": [],
++        "signal_score": None, "trade_score": None, "learning_score": None,
+         "sector": row.get("sector"),
+-        "risk": {
+-            "level": "HIGH" if "earnings_tradeable" in signals else "MEDIUM",
+-            "score": round(min(10.0, max(2.0, target_move / 2.0)), 2) if target_move is not None else None,
+-            "source": "earnings_event_risk",
+-        },
++        "risk": {"level": "UNKNOWN", "score": None, "source": "earnings_event_risk_unverified"},
+         "time_target": "earnings_event_window",
+         "options": {
+             "strategy": (row.get("option_strategy") or {}).get("name"),
+             "strategy_reason": (row.get("option_strategy") or {}).get("reason"),
+-            "direction": direction,
++            "direction": "UNKNOWN",
+             "iv_rank": (row.get("options") or {}).get("iv_rank"),
+             "implied_move_pct": (row.get("options") or {}).get("implied_move_pct"),
+         },
+         "earnings": {
+-            "earnings_date": row.get("earnings_date"),
+-            "am_pm": row.get("am_pm"),
+-            "setup_score": setup_score,
+-            "setup_rating": row.get("earnings_setup_rating"),
+-            "beat_probability_pct": beat,
+-            "options_pricing_signal": row.get("options_pricing_signal"),
+-            "historical_move_pct": hist_move,
+-            "target_move_pct": target_move,
+-            "target_basis": "historical_range_heuristic" if target_move is not None else "unavailable",
+-            "battle_card": row.get("battle_card"),
++            "earnings_date": row.get("earnings_date"), "am_pm": row.get("am_pm"),
++            "setup_score": setup_score, "setup_rating": row.get("earnings_setup_rating"),
++            "beat_probability_pct": beat, "options_pricing_signal": row.get("options_pricing_signal"),
++            "historical_move_pct": hist_move, "target_move_pct": None,
++            "target_basis": "unavailable", "battle_card": row.get("battle_card"),
+         },
++        "earnings_review": {"version": EARNINGS_PM_REVIEW_VERSION, "snapshot_status": snapshot_status,
++                            "research_only": True, "execution_allowed": False,
++                            "price_status": "REPORTED_MARK_NOT_EXECUTABLE_RECEIPT" if price is not None else "UNKNOWN",
++                            "setup_score_basis": "SINGLE_UNCALIBRATED_HEURISTIC",
++                            "direction_status": "FORWARD_DIRECTION_UNVERIFIED",
++                            "reaction": reaction},
+     })
+ 
+ 
++def _research_pm_decision(candidate: dict[str, Any]) -> dict[str, Any]:
++    return {"ticker": candidate.get("ticker"), "action": "WATCH",
++            "pm_score": None, "price": candidate.get("price"),
++            "target": None, "stop": None, "risk_reward": None,
++            "allocation_usd": 0, "shares": 0, "risk_usd": 0,
++            "decision_status": "RESEARCH_ONLY", "execution_allowed": False,
++            "earnings_review": candidate["earnings_review"],
++            "reasons": ["No independently verified forward directional edge or executable entry geometry."]}
++
++
+ async def route_week_to_pm(week_offset: int = 0, min_score: float = 58.0, persist: bool = True) -> dict[str, Any]:
+-    from . import portfolio_manager
+-
+     db = get_db()
+     last_scan = await db.scan_results.find_one({}, {"_id": 0, "results": 1}, sort=[("finished_at", -1)])
+     scan_set = {str(r.get("ticker") or "").upper() for r in (last_scan or {}).get("results", []) or []}
+     snapshot = await current_week_cached(scan_tickers=scan_set, week_offset=week_offset, max_age_minutes=120)
+     rows = _flatten_week_rows(snapshot)
+-    eligible: list[dict[str, Any]] = []
++    status = _review_snapshot_status(snapshot, week_offset)
++    eligible: list[tuple[dict[str, Any], dict[str, Any]]] = []
++    not_routed = []
+     for row in rows:
+-        score = _num(row.get("earnings_setup_score")) or 0.0
+-        pead = row.get("pead") or {}
+-        if row.get("earnings_setup_rating") in ("TRADEABLE", "WATCH", "AVOID") and score >= float(min_score or 0):
+-            eligible.append(row)
+-        elif pead.get("active") and pead_signal(row).get("active"):
+-            eligible.append(row)
+-
+-    candidates = [build_pm_candidate(row) for row in eligible if row.get("ticker")]
+-    pm_rows = portfolio_manager.evaluate_rows(candidates, equity=portfolio_manager.DEFAULT_EQUITY, mode="BALANCED")
+-    by_ticker = {str(r.get("ticker") or "").upper(): r for r in pm_rows}
++        score = _num(row.get("earnings_setup_score"))
++        candidate = build_pm_candidate(row, snapshot_status=status)
++        if (score is not None and score >= float(min_score or 0)
++                and row.get("earnings_setup_rating") in ("TRADEABLE", "WATCH", "AVOID", "RESEARCH ONLY")) \
++                or candidate["earnings_review"]["reaction"]["status"] == "REPORTED_REACTION_RESEARCH_ONLY":
++            eligible.append((row, candidate))
++        else:
++            not_routed.append({"ticker": candidate["ticker"], "earnings_date": row.get("earnings_date"),
++                               "earnings_setup_score": candidate["earnings"]["setup_score"],
++                               "decision_scope": "RESEARCH_ONLY", "status": "BELOW_REVIEW_THRESHOLD_OR_UNVERIFIED",
++                               "execution_allowed": False})
++
+     decisions = []
+     now_iso = _now().isoformat()
+-    for row in eligible:
+-        ticker = str(row.get("ticker") or "").upper()
+-        pm = by_ticker.get(ticker) or {}
++    for row, candidate in eligible:
++        ticker = candidate["ticker"]
++        pm = _research_pm_decision(candidate)
+         doc = _json_safe({
+             "ticker": ticker,
+             "earnings_date": row.get("earnings_date"),
+             "week_of": snapshot.get("week_of"),
+             "authority": "PM_DISCRETION_NO_EARNINGS_EXECUTION",
++            "review_version": EARNINGS_PM_REVIEW_VERSION, "decision_scope": "RESEARCH_ONLY",
+             "pm_decision": pm,
+-            "earnings_setup_score": row.get("earnings_setup_score"),
++            "earnings_setup_score": candidate["earnings"]["setup_score"],
+             "earnings_setup_rating": row.get("earnings_setup_rating"),
+             "options_pricing_signal": row.get("options_pricing_signal"),
+             "option_strategy": row.get("option_strategy"),
+@@ -1305,6 +1347,9 @@
+         "week_offset": int(week_offset or 0),
+         "eligible": len(eligible),
+         "routed": len(decisions),
++        "decision_scope": "RESEARCH_ONLY", "snapshot_status": status,
++        "calendar_discovery_count": len(rows), "not_routed_count": len(not_routed),
++        "not_routed": not_routed,
+         "min_score": float(min_score or 0),
+         "authority": "PM_DISCRETION_NO_EARNINGS_EXECUTION",
+         "decisions": decisions,
+@@ -1318,4 +1363,15 @@
+     if ticker:
+         query["ticker"] = str(ticker).upper()
+     rows = await db.earnings_pm_decisions.find(query, {"_id": 0}).sort("routed_at", -1).to_list(max(1, min(500, int(limit or 100))))
+-    return {"ok": True, "decisions": rows, "count": len(rows), "generated_at": _now().isoformat()}
++    projected = []
++    for row in rows:
++        legacy = row.get("pm_decision") or {}
++        if (row.get("review_version") != EARNINGS_PM_REVIEW_VERSION
++                or row.get("decision_scope") != "RESEARCH_ONLY"
++                or legacy.get("action") != "WATCH" or legacy.get("execution_allowed") is not False):
++            candidate = build_pm_candidate(row)
++            row = {**row, "decision_scope": "LEGACY_RESEARCH_ONLY",
++                   "legacy_pm_action": legacy.get("action"),
++                   "pm_decision": _research_pm_decision(candidate)}
++        projected.append(row)
++    return {"ok": True, "decisions": projected, "count": len(projected), "generated_at": _now().isoformat()}
+diff --git a/backend/services/option_flow_policy.py b/backend/services/option_flow_policy.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/option_flow_policy.py
+@@ -0,0 +1,11 @@
++"""Aggregate option volume is research only, not signed trade flow."""
++
++FLOW_LABELS = frozenset({"UNUSUAL_FLOW", "CALL_SWEEP", "OPTIONS_FLOW_BULLISH"})
++
++
++def has_unverified_flow_labels(signals):
++    return any(str(s).strip().upper() in FLOW_LABELS for s in signals)
++
++
++def without_unverified_flow_labels(signals):
++    return [s for s in signals if str(s).strip().upper() not in FLOW_LABELS]
+diff --git a/backend/services/options_desk.py b/backend/services/options_desk.py
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -1176,8 +1176,8 @@
+         lane = "LEAPS_CORE"
+         posture = "LONG_DURATION_DEFINED_PREMIUM"
+         preferred = "long_call_leap_or_diagonal_overlay"
+-    elif "UNUSUAL_FLOW" in signals or "CALL_SWEEP" in signals or "MOMENTUM_STACK" in signals:
+-        reasons.append("Flow or momentum stack favors tactical convexity.")
++    elif "MOMENTUM_STACK" in signals:
++        reasons.append("Momentum stack favors tactical convexity.")
+         lane = "TACTICAL_MOMENTUM_CALL"
+         posture = "SHORT_TO_MEDIUM_CONVEXITY"
+         preferred = "long_call"
+diff --git a/backend/services/options_engine.py b/backend/services/options_engine.py
+--- a/backend/services/options_engine.py
++++ b/backend/services/options_engine.py
+@@ -707,7 +707,7 @@
+     is_earnings = "upcoming_earnings" in lower_signals or "earnings" in " ".join(lower_signals)
+     is_contract = "contract_surge" in lower_signals or "contract" in " ".join(lower_signals)
+     is_congress = "congressional_buy" in lower_signals or "congress" in " ".join(lower_signals)
+-    is_flow = bool({"call_sweep", "unusual_flow", "cheap_iv", "options_flow_bullish"} & lower_signals)
++    is_flow = False  # Volume/OI and cheap IV have no trade-side or directional receipt.
+     is_squeeze = "high_short_interest" in lower_signals or sq_score >= 55
+     is_bearish = bool({"bearish", "risk_off", "negative_catalyst", "dark_pool_bearish"} & lower_signals)
+     has_bullish_anchor = any([is_insider, is_contract, is_congress, is_flow, is_squeeze, is_earnings])
+@@ -836,70 +836,61 @@
+ 
+ # ---------------- unusual flow (Part 7) ----------------
+ def _detect_unusual_flow_from_chain(ticker: str, chain: dict | None) -> dict[str, Any]:
+-    """Detect unusual options activity vs open interest baseline from an existing chain."""
+-    if not chain:
+-        return {"flow_evidence": "UNAVAILABLE", "unusual_calls": False, "unusual_puts": False, "call_sweep": False,
+-                "total_call_volume": 0, "total_put_volume": 0,
+-                "call_put_ratio": 0.0, "flow_bias": "NEUTRAL"}
+-    try:
+-        calls = chain["calls"]; puts = chain["puts"]
+-        if calls is None or puts is None:
+-            return {"flow_evidence": "UNAVAILABLE", "unusual_calls": False, "unusual_puts": False, "call_sweep": False,
+-                    "total_call_volume": 0, "total_put_volume": 0,
+-                    "call_put_ratio": 0.0, "flow_bias": "NEUTRAL"}
+-        # A reporting receipt only; preserve existing numeric outputs for
+-        # strategy consumers. Missing/malformed observations are not measured zero.
+-        observed = False
+-        try:
+-            observed = all(
+-                len(frame) > 0 and all(
+-                    key in frame.columns and all(value is True for value in frame[key].tolist())
+-                    for key in ("flowVolumeObserved", "flowOiObserved")
+-                ) and all(
+-                    key in frame.columns and all(
+-                        isinstance(value, (int, float)) and not isinstance(value, bool)
+-                        and math.isfinite(value) and value >= 0
+-                        for value in frame[key].tolist()
+-                    ) for key in ("volume", "openInterest")
+-                ) for frame in (calls, puts)
+-            )
+-        except Exception:
+-            observed = False
+-        cv = _safe_int(calls["volume"].fillna(0).sum()) if "volume" in calls.columns else 0
+-        pv = _safe_int(puts["volume"].fillna(0).sum()) if "volume" in puts.columns else 0
+-        coi = _safe_int(calls["openInterest"].fillna(0).sum()) if "openInterest" in calls.columns else 0
+-        poi = _safe_int(puts["openInterest"].fillna(0).sum()) if "openInterest" in puts.columns else 0
+-        call_ratio = (cv / coi) if coi > 0 else 0.0
+-        put_ratio = (pv / poi) if poi > 0 else 0.0
+-        cp_ratio = (cv / pv) if pv > 0 else (cv if cv else 0.0)
+-        unusual_c = call_ratio > 0.15
+-        unusual_p = put_ratio > 0.15
+-        call_sweep = (cv + pv) > 10000 and cp_ratio > 2.0
+-        if cv >= pv * 1.5 and cv > 0:
+-            bias = "BULLISH"
+-        elif pv >= cv * 1.5 and pv > 0:
+-            bias = "BEARISH"
+-        else:
+-            bias = "NEUTRAL"
+-        return {
+-            "flow_evidence": "OBSERVED" if observed else "UNAVAILABLE",
+-            "unusual_calls": bool(unusual_c),
+-            "unusual_puts": bool(unusual_p),
+-            "call_sweep": bool(call_sweep),
+-            "total_call_volume": cv,
+-            "total_put_volume": pv,
+-            "call_oi": coi,
+-            "put_oi": poi,
+-            "call_volume_ratio": round(call_ratio, 3),
+-            "put_volume_ratio": round(put_ratio, 3),
+-            "call_put_ratio": round(cp_ratio, 2),
+-            "flow_bias": bias,
++    """Count scoped contracts; aggregate volume and OI do not show trade side."""
++    unavailable = {
++        "flow_evidence": "UNAVAILABLE", "unusual_calls": False, "unusual_puts": False,
++        "call_sweep": False, "call_volume_dominant": None, "total_call_volume": 0,
++        "total_put_volume": 0, "call_put_ratio": 0.0, "flow_bias": "UNKNOWN",
++        "direction_status": "UNVERIFIED", "sweep_status": "UNVERIFIED",
++        "volume_session_status": "UNVERIFIED", "oi_asof_status": "UNVERIFIED",
++        "bullish_score_authority": False, "contract_count": 0,
++    }
++    ticker = str(ticker or "").upper()
++    if not chain or not ticker or chain.get("ticker") != ticker:
++        return unavailable
++    try:
++        seen = set()
++        counts = {"C": [0, 0], "P": [0, 0]}
++        for cp, frame in (("C", chain.get("calls")), ("P", chain.get("puts"))):
++            keys = ("contractSymbol", "strike", "expiration", "type", "volume",
++                    "openInterest", "flowVolumeObserved", "flowOiObserved")
++            if frame is None or frame.empty or not set(keys).issubset(frame.columns):
++                return unavailable
++            for sym, strike, expiration, kind, vol, oi, vol_ok, oi_ok in frame[list(keys)].itertuples(index=False, name=None):
++                parsed = _parse_occ_symbol(sym)
++                if (not parsed or parsed["root"] != ticker or parsed["expiration"] != expiration
++                        or parsed["type"] != cp or kind != cp
++                        or isinstance(strike, bool) or not isinstance(strike, (int, float))
++                        or not math.isfinite(strike) or strike <= 0 or strike != parsed["strike"]
++                        or sym.upper() in seen or vol_ok is not True or oi_ok is not True
++                        or not _flow_count_observed(vol, vol) or not _flow_count_observed(oi, oi)):
++                    return unavailable
++                seen.add(sym.upper())
++                counts[cp][0] += int(vol)
++                counts[cp][1] += int(oi)
++        cv, coi = counts["C"]
++        pv, poi = counts["P"]
++        call_ratio = cv / coi if coi else None
++        put_ratio = pv / poi if poi else None
++        cp_ratio = cv / pv if pv else None
++        activity = ("CALL_VOLUME_DOMINANT" if cv > 0 and cv >= 1.5 * pv
++                    else "PUT_VOLUME_DOMINANT" if pv > 0 and pv >= 1.5 * cv
++                    else "NEUTRAL")
++        return {**unavailable,
++            "flow_evidence": "OBSERVED", "activity_basis": "SCOPED_CONTRACT_COUNTS_ONLY",
++            "ticker": ticker, "contract_count": len(seen),
++            "unusual_calls": call_ratio is not None and call_ratio > 0.15,
++            "unusual_puts": put_ratio is not None and put_ratio > 0.15,
++            "call_volume_dominant": activity == "CALL_VOLUME_DOMINANT",
++            "total_call_volume": cv, "total_put_volume": pv, "call_oi": coi, "put_oi": poi,
++            "call_volume_ratio": round(call_ratio, 3) if call_ratio is not None else None,
++            "put_volume_ratio": round(put_ratio, 3) if put_ratio is not None else None,
++            "call_put_ratio": round(cp_ratio, 2) if cp_ratio is not None else None,
++            "flow_bias": activity,
+         }
+     except Exception as e:
+         logger.warning("detect_unusual_flow failed for %s: %s", ticker, e)
+-        return {"flow_evidence": "UNAVAILABLE", "unusual_calls": False, "unusual_puts": False, "call_sweep": False,
+-                "total_call_volume": 0, "total_put_volume": 0,
+-                "call_put_ratio": 0.0, "flow_bias": "NEUTRAL"}
++        return unavailable
+ 
+ 
+ async def detect_unusual_flow(ticker: str, *, public_client: Any | None = None) -> dict[str, Any]:
+diff --git a/backend/services/pharma.py b/backend/services/pharma.py
+--- a/backend/services/pharma.py
++++ b/backend/services/pharma.py
+@@ -30,6 +30,7 @@
+ """
+ from __future__ import annotations
+ import asyncio
++import hashlib
+ import logging
+ import math
+ import os
+@@ -37,6 +38,7 @@
+ from datetime import datetime, timedelta, timezone
+ from typing import Any
+ from calendar import monthrange
++from urllib.parse import urlparse
+ 
+ import httpx
+ from bs4 import BeautifulSoup
+@@ -208,17 +210,19 @@
+ def _map_pharma_article_tickers(article: dict[str, Any]) -> list[str]:
+     text = _article_text(article)
+     upper = text.upper()
++    from .news_intel import _EXPLICIT
++    hinted = article.get("tickers")
+     mapped = {
+-        str(t).upper().strip()
+-        for t in (article.get("tickers") or [])
+-        if str(t or "").strip()
++        t.upper().strip()
++        for t in (hinted if isinstance(hinted, (list, tuple, set)) else ())
++        if isinstance(t, str) and t.strip()
+     }
+     for alias, ticker in PHARMA_COMPANY_ALIASES.items():
+-        if alias in upper:
++        if _has_phrase(upper.lower(), alias.lower()):
+             mapped.add(ticker)
+-    for match in re.findall(r"\$([A-Z][A-Z0-9.]{0,5})\b", text):
++    for match in _EXPLICIT.findall(text):
+         mapped.add(match.upper().strip("."))
+-    return sorted(t for t in mapped if 1 < len(t) <= 6)
++    return sorted(t for t in mapped if 1 < len(t) <= 6 and re.fullmatch(r"[A-Z][A-Z0-9]*(?:[.-][A-Z0-9]+)?", t))
+ 
+ 
+ def _has_phrase(text: str, phrase: str) -> bool:
+@@ -236,9 +240,10 @@
+         age = float(age) if age is not None else None
+     except (TypeError, ValueError):
+         age = None
++    age = age if age is not None and math.isfinite(age) and age >= 0 else None
+     recency = 18 if age is not None and age <= 90 else 12 if age is not None and age <= 360 else 7
+     ticker_weight = 15 if ticker else 0
+-    source_score = int(article.get("score") or 0)
++    source_score = _finite_score_number(article.get("score"), maximum=100) or 0
+     news_quality = 12 if source_score >= 80 else 8 if source_score >= 65 else 4
+     score = max(0, min(100, 28 + bullish_score + recency + ticker_weight + news_quality - bearish_score))
+     direction = "BEARISH" if bearish_score > bullish_score else "BULLISH" if bullish_score else "WATCH"
+@@ -251,6 +256,50 @@
+         "age_minutes": age,
+         "current_price": price,
+     }
++
++
++def _shock_source_receipt(article: dict[str, Any], ticker: str, observed_at: datetime) -> dict[str, Any]:
++    """Retain mentions but never call feed hints or inferred event outcomes verified."""
++    from .news_intel import _EXPLICIT
++    title = str(article.get("title") or "")
++    explicit = set(_EXPLICIT.findall(title))
++    aliases = {symbol for alias, symbol in PHARMA_COMPANY_ALIASES.items()
++               if _has_phrase(title.lower(), alias.lower())}
++    title_symbols = explicit | aliases
++    matched = ticker in title_symbols
++    raw_time = article.get("published_at")
++    try:
++        published = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
++        if published.tzinfo is None or published.utcoffset() is None:
++            published = None
++    except (AttributeError, TypeError, ValueError, OverflowError):
++        published = None
++    age = (observed_at - published).total_seconds() / 60 if published else None
++    freshness = ("UNKNOWN" if age is None else "FUTURE" if age < 0 else
++                 "STALE" if age > 1440 else "WITHIN_24H")
++    try:
++        url = urlparse(str(article.get("url") or ""))
++        source_link = url.scheme in {"https", "http"} and bool(url.hostname)
++    except ValueError:
++        source_link = False
++    identity = ("SINGLE_TITLE_MENTION" if matched and len(title_symbols) == 1 else
++                "MULTIPLE_TITLE_MENTIONS" if matched else "UNBOUND_TITLE_MENTION")
++    eligible = identity == "SINGLE_TITLE_MENTION" and freshness == "WITHIN_24H" and source_link
++    return {"version": "pharma_shock_source_v1", "observed_at": observed_at.isoformat(),
++            "published_at": published.isoformat() if published else None, "age_minutes": age,
++            "freshness": freshness, "identity": identity,
++            "title_symbols": sorted(title_symbols), "source_link_present": source_link,
++            "research_alert_eligible": eligible, "clinical_outcome_verified": False,
++            "execution_effect": "none"}
++
++
++def _shock_article_key(article: dict[str, Any]) -> str:
++    # A source URL is the article identity across refreshes. A missing URL
++    # never overwrites another missing-URL row from the same ticker.
++    if article.get("url"):
++        return str(article["url"])
++    parts = tuple(str(article.get(k) or "") for k in ("source_key", "source", "id", "title", "published_at"))
++    return "unlinked:" + hashlib.sha256(repr(parts).encode()).hexdigest()
+ 
+ 
+ # ─────── FDA PDUFA Calendar ───────
+@@ -1855,19 +1904,39 @@
+     intel = await news_intel.latest(force_refresh=force_refresh, lane="discovery", limit=120)
+     candidates: list[dict[str, Any]] = []
+     seen: set[tuple[str, str]] = set()
++    observed_at = _now()
++    prices: dict[str, tuple[float | None, str]] = {}
++    lookup_count = 0
+     for article in intel.get("articles") or []:
++        if not isinstance(article, dict):
++            continue
+         text = _article_text(article).lower()
+         if not any(_has_phrase(text, term) for term in [*PHARMA_CATALYST_WEIGHTS, *PHARMA_BEARISH_CATALYST_WEIGHTS]):
+             continue
+         for ticker in _map_pharma_article_tickers(article):
+-            key = (ticker, str(article.get("id") or article.get("url") or article.get("title") or ""))
++            key = (ticker, _shock_article_key(article))
+             if key in seen:
+                 continue
+             seen.add(key)
+-            price = await pricer.get_latest_close(ticker, force=True)
+-            score = _score_catalyst_shock(article, ticker, price)
+-            if score["shock_score"] < 55:
++            receipt = _shock_source_receipt(article, ticker, observed_at)
++            original = _score_catalyst_shock(article, ticker)
++            score = _score_catalyst_shock({**article, "age_minutes": receipt["age_minutes"]}, ticker)
++            if max(score["shock_score"], original["shock_score"]) < 55:
+                 continue
++            # One exact research price snapshot per symbol in this scan only.
++            # Preserve missing results; never retry a symbol per article. No
++            # executable quote timestamp/freshness can be inferred from a mark.
++            if ticker not in prices:
++                price = await pricer.get_latest_close(ticker, force=True)
++                prices[ticker] = (_finite_score_number(price) if price else None, _now().isoformat())
++                lookup_count += 1
++            price, price_observed_at = prices[ticker]
++            score["current_price"] = price
++            score["uncapped_keyword_score"] = score["shock_score"]
++            if not receipt["research_alert_eligible"]:
++                score["shock_score"] = min(74, score["shock_score"])
++                score["tier"] = "MONITOR"
++                score["direction"] = "WATCH"
+             row = stamped({
+                 "ticker": ticker,
+                 "event_type": "PHARMA_CATALYST_SHOCK",
+@@ -1881,21 +1950,27 @@
+                 "triggered_by": triggered_by,
+                 "news_score": article.get("score"),
+                 "bias": article.get("bias"),
++                "article_key": key[1],
++                "source_receipt": receipt,
++                "price_receipt": {"observed_at": price_observed_at, "source": "research_mark",
++                                  "execution_quote_verified": False},
+                 **score,
+             })
+             candidates.append(row)
+ 
+-    candidates.sort(key=lambda row: (row.get("shock_score") or 0, -(row.get("age_minutes") or 999999)), reverse=True)
++    candidates.sort(key=lambda row: (row.get("shock_score") or 0, -(row["age_minutes"] if row.get("age_minutes") is not None else 999999)), reverse=True)
+     db = get_db()
+     for row in candidates:
+         await db.pharma_catalyst_shocks.update_one(
+-            {"ticker": row["ticker"], "url": row.get("url")},
++            ({"ticker": row["ticker"], "url": row["url"]} if row.get("url") else
++             {"ticker": row["ticker"], "article_key": row["article_key"]}),
+             {"$set": row},
+             upsert=True,
+         )
+         await _mirror_pg("pharma_catalyst_shocks", row)
+ 
+-    hot = [r for r in candidates if (r.get("shock_score") or 0) >= CATALYST_SHOCK_THRESHOLD]
++    hot = [r for r in candidates if r["source_receipt"]["research_alert_eligible"] and
++           (r.get("shock_score") or 0) >= CATALYST_SHOCK_THRESHOLD]
+     if notify:
+         try:
+             from . import telegram_events
+@@ -1919,6 +1994,8 @@
+         "source": "news_intel.discovery",
+         "candidate_count": len(candidates),
+         "hot_count": len(hot),
++        "price_lookup_count": lookup_count,
++        "source_receipt_count": len(candidates),
+         "results": candidates[:50],
+     }
+ 
+diff --git a/backend/services/portfolio_manager.py b/backend/services/portfolio_manager.py
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -123,7 +123,8 @@
+ 
+ def _signals(row: dict[str, Any]) -> list[str]:
+     from .usaspending import exclude_unverified_award_signals
+-    return sorted(exclude_unverified_award_signals(signal_labels.selected(row)[0], row))
++    from .option_flow_policy import without_unverified_flow_labels
++    return sorted(without_unverified_flow_labels(exclude_unverified_award_signals(signal_labels.selected(row)[0], row)))
+ 
+ 
+ def _is_lottery_row(row: dict[str, Any]) -> bool:
+@@ -530,6 +531,13 @@
+         risk_input = numeric_fields["risk_score"]
+         risk_score = pne.effective(numeric_fields,"risk_score",100.0 if risk_input["status"]=="INVALID" else 0.0)
+         action = _action(score, rr, len(set(_signals(row))), risk_score, row_profile)
++        from .option_flow_policy import has_unverified_flow_labels
++        legacy_flow = has_unverified_flow_labels(signal_labels.selected(row)[0])
++        if legacy_flow:
++            # Historical pooled analyst/trade/learning points cannot be exactly
++            # unstiched from the old directional flow bonus. Require a fresh
++            # source packet before giving this row new sizing authority.
++            numeric_evidence["entry_blockers"].append("legacy_option_flow_score_unverified")
+         if numeric_evidence["entry_blockers"] and action in {"STARTER","ACCUMULATE"}:
+             action = "WATCH"
+         reasons, cautions = _reasons(row, action, rr, upside, pne.effective(numeric_fields,"risk_score"), score=score, profile=row_profile)
+@@ -559,7 +567,7 @@
+             stop,
+             upside,
+             rr,
+-            signals,
++            signal_labels.selected(row)[0],
+             no_capped_tp=_is_lottery_row(row),
+         )
+         strategy_case = dict(pne.mapping(row.get("strategy_case")))
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -549,6 +549,46 @@
+             cursor.sort(sort)
+         rows = await cursor.to_list(1)
+         return rows[0] if rows else None
++
++    async def latest_short_window(self, symbols: list[str], oldest: str, cutoff: str) -> dict[str, dict]:
++        """One bounded SQL roundtrip; identical independent per-symbol latest
++        windows (including the post-window Python matcher). No global cap or
++        substitution of an older valid row for a malformed latest receipt.
++        """
++        if self.name != "short_history" or not 0 < len(symbols) <= 64 or len(set(symbols)) != len(symbols):
++            raise ValueError("Invalid short observation window")
++        if not await init_schema() or _pool is None:
++            raise RuntimeError(_last_error or "Postgres unavailable")
++        params: list[Any] = [self.name]
++        windows = []
++        queries = {}
++        for symbol in symbols:
++            query = {"ticker": symbol, "ts": {"$gte": oldest, "$lte": cutoff}}
++            queries[symbol] = query
++            predicate, exact = _sql_filter(query, params)
++            if not exact:
++                raise ValueError("Short window predicate is not exact")
++            params.append(symbol)
++            # Select at most two latest rows to detect ambiguous ordering;
++            # ties use the existing scalar find_one rather than picking a new row.
++            windows.append(f"(select ${len(params)}::text as symbol, payload from cc_collection_snapshots "
++                           f"where collection=$1 and ({predicate}) "
++                           "order by payload #>> string_to_array('ts', '.') DESC nulls last limit 2)")
++        _read_stats["reads"] += 1
++        async with _pool.acquire() as conn:
++            rows = await conn.fetch("select * from (" + " union all ".join(windows) + ") as batch_rows "
++                                    "order by symbol, payload #>> string_to_array('ts', '.') DESC nulls last", *params)
++        grouped = {}
++        for raw in rows:
++            grouped.setdefault(raw["symbol"], []).append(_decode_payload(raw))
++        output = {}
++        for symbol, values in grouped.items():
++            if (len(values) > 1 and
++                    _path_get(values[0], "ts") == _path_get(values[1], "ts")):
++                output[symbol] = await self.find_one(queries[symbol], sort=[("ts", -1)])
++            elif isinstance(values[0], dict) and _matches(values[0], queries[symbol]):
++                output[symbol] = values[0]
++        return output
+ 
+     async def latest_scan_status_fields(self) -> dict[str, Any] | None:
+         """Read only the three counters consumed by the shell status route.
+diff --git a/backend/services/scanner.py b/backend/services/scanner.py
+--- a/backend/services/scanner.py
++++ b/backend/services/scanner.py
+@@ -16,6 +16,7 @@
+     learning_engine, lottery, macro_pulse, options_engine, pnl_tracker, pricer, \
+     risk_target, squeeze as squeeze_mod, ticker_hygiene, time_target, usaspending, x_factor
+ from .db import get_db, log_activity, stamped
++from .option_flow_policy import without_unverified_flow_labels
+ from .scrapers import collect_all_signals
+ 
+ logger = logging.getLogger(__name__)
+@@ -296,6 +297,7 @@
+     # Compute risk + targets + squeeze + time_target in pure Python (zero Claude tokens)
+     enriched: list[dict[str, Any]] = []
+     section_started = time.monotonic()
++    short_context = await squeeze_mod.prepare_short_context([(c["ticker"], _short_pct(c)) for c in candidates])
+     for c in candidates:
+         ticker = c["ticker"]
+         fund = dict(fundamentals.get(ticker, {}) or {})
+@@ -313,14 +315,18 @@
+         short_pct_val = _short_pct(c)
+ 
+         # Persist short observation for squeeze rate-of-change tracking
+-        await squeeze_mod.record_short_observation(ticker, short_pct_val)
++        if short_context is None:
++            await squeeze_mod.record_short_observation(ticker, short_pct_val)
+ 
+         risk = risk_target.compute_risk(
+             fund, c["signals"], gov_summary,
+             short_pct=short_pct_val, insider_buys=_insider_buys(c),
+         )
+         targets = risk_target.compute_targets(fund, c["signals"], gov_summary)
+-        sq = await squeeze_mod.compute_squeeze(ticker, short_pct_val, _squeeze_inputs(fund, c.get('short_summary') or {}))
++        sq = await squeeze_mod.compute_squeeze(
++            ticker, short_pct_val, _squeeze_inputs(fund, c.get('short_summary') or {}),
++            **({"observed_roc": short_context.get(ticker.upper())} if short_context is not None else {}),
++        )
+         tt = time_target.compute_time_target(c["signals"], "")
+ 
+         c["fundamentals"] = fund
+@@ -371,13 +377,9 @@
+         opts_results = await asyncio.gather(*[_bounded_opts(s) for s in enriched])
+         for stock, opts in zip(enriched, opts_results):
+             stock["options"] = opts
+-            # UNUSUAL_FLOW signal injection (+2 pts), CALL_SWEEP (+3 pts)
+-            if opts and opts.get("flow"):
+-                f = opts["flow"]
+-                if (f.get("unusual_calls") or f.get("unusual_puts")) and "UNUSUAL_FLOW" not in stock["signals"]:
+-                    stock["signals"].append("UNUSUAL_FLOW")
+-                if f.get("call_sweep") and "CALL_SWEEP" not in stock["signals"]:
+-                    stock["signals"].append("CALL_SWEEP")
++            # Keep observed option activity in the options receipt for research;
++            # chain counts cannot prove buying, sweep or bullish direction.
++            stock["signals"] = without_unverified_flow_labels(stock["signals"])
+         stage_times["options"] = round(time.monotonic() - section_started, 3)
+ 
+     # Single batched Claude call (only thesis/conviction/horizon/stop_loss/entry/score)
+@@ -402,11 +404,8 @@
+         # Apply FY seasonality multiplier on signal_score (gov signals only)
+         score = a.get("signal_score") or 0
+         score, fy_applied = time_target.apply_fy_multiplier(c["signals"], score)
+-        # +2 for UNUSUAL_FLOW, +3 for CALL_SWEEP (additive bonuses)
+-        if "UNUSUAL_FLOW" in c["signals"]:
+-            score = min(10, score + 2)
+-        if "CALL_SWEEP" in c["signals"]:
+-            score = min(10, score + 3)
++        # Aggregate option activity has no directional score authority.
++        c["signals"] = without_unverified_flow_labels(c["signals"])
+         # AXIOM Learning Engine — additive points per signal from live weights
+         # Capped at 10 so existing dashboards keep the 0-10 scale; the raw
+         # learning_score is also surfaced separately for the Learning UI.
+@@ -433,7 +432,7 @@
+             "signal_score": score,
+             "signal_score_basis": ({**a["signal_score_basis"], "final_scanner_signal_score": score,
+                 "fy_multiplier_applied": fy_applied,
+-                "option_signal_bonus_labels": [key for key in ("UNUSUAL_FLOW", "CALL_SWEEP") if key in c["signals"]]}
++                "option_signal_bonus_labels": [], "option_flow_score_authority": "NONE"}
+                 if isinstance(a.get("signal_score_basis"), dict) else None),
+             "learning_score": round(learning_score, 1),
+             "fy_multiplier_applied": fy_applied,
+diff --git a/backend/services/squeeze.py b/backend/services/squeeze.py
+--- a/backend/services/squeeze.py
++++ b/backend/services/squeeze.py
+@@ -52,6 +52,50 @@
+     return (v - lo) / (hi - lo) if hi > lo else 0.0
+ 
+ 
++_UNSET = object()
++BATCH_SIZE = 64
++
++
++def _short_receipt(symbol, value, now):
++    receipt = now.isoformat()
++    return {"_id": f"short-observation:{symbol}:{receipt}",
++            "ticker": symbol, "short_pct": value, "ts": receipt,
++            "timestamp_basis": "OBSERVED_LOCAL_RECEIPT_NOT_REPORT_DATE",
++            "report_date_status": "UNVERIFIED"}
++
++
++async def prepare_short_context(pairs: list[tuple[str, float | None]]) -> dict[str, float | None] | None:
++    """Freeze a local observation time and batch only unique, valid current inputs.
++
++    Preserve insert events and exact pruning; no fallback after any mutation.
++    Unknown history never becomes a measured zero. Nonstandard collection
++    adapters or duplicate symbols use the ordinary per-row path.
++    """
++    valid = [(ticker.upper(), nonnegative(pct)) for ticker, pct in pairs]
++    valid = [(ticker, pct) for ticker, pct in valid if pct is not None]
++    if not valid:
++        return {}
++    if len({ticker for ticker, _ in valid}) != len(valid):
++        return None
++    history = get_db().short_history
++    lookup = getattr(history, "latest_short_window", None)
++    if not callable(lookup):
++        return None
++    now = datetime.now(timezone.utc)
++    oldest, cutoff = now - timedelta(days=60), now - timedelta(days=30)
++    output = {}
++    for i in range(0, len(valid), BATCH_SIZE):
++        batch = valid[i:i+BATCH_SIZE]
++        symbols = [ticker for ticker, _ in batch]
++        # insert_many uses ordinary insert_one/event semantics in this adapter.
++        await history.insert_many([_short_receipt(ticker, pct, now) for ticker, pct in batch])
++        await history.delete_many({"ticker": {"$in": symbols}, "ts": {"$lt": oldest.isoformat()}})
++        rows = await lookup(symbols, oldest.isoformat(), cutoff.isoformat())
++        for ticker, pct in batch:
++            output[ticker] = _short_change_from_row(ticker, pct, rows.get(ticker), oldest, cutoff)
++    return output
++
++
+ async def record_short_observation(ticker: str, short_pct: float | None) -> None:
+     """Persist short_pct sample so we can compute 30d rate-of-change."""
+     short_pct = nonnegative(short_pct)
+@@ -60,20 +104,12 @@
+     db = get_db()
+     now = datetime.now(timezone.utc)
+     symbol = ticker.upper()
+-    receipt = now.isoformat()
+     # The collection adapter otherwise keys on ticker alone, so every
+     # later observation is an ON CONFLICT no-op. Explicit receipt identity
+     # retains distinct observations and makes a repeated receipt idempotent.
+     # Do not change the global doc_key policy: legacy rows without _id keep
+     # their original ticker keys and can still be removed by normal pruning.
+-    await db.short_history.insert_one({
+-        "_id": f"short-observation:{symbol}:{receipt}",
+-        "ticker": symbol,
+-        "short_pct": short_pct,
+-        "ts": receipt,
+-        "timestamp_basis": "OBSERVED_LOCAL_RECEIPT_NOT_REPORT_DATE",
+-        "report_date_status": "UNVERIFIED",
+-    })
++    await db.short_history.insert_one(_short_receipt(symbol, short_pct, now))
+     # Trim old samples beyond 60 days
+     cutoff = (now - timedelta(days=60)).isoformat()
+     await db.short_history.delete_many({"ticker": symbol, "ts": {"$lt": cutoff}})
+@@ -90,6 +126,10 @@
+         {"ticker": ticker.upper(), "ts": {"$gte": oldest.isoformat(), "$lte": cutoff.isoformat()}},
+         sort=[("ts", -1)],
+     )
++    return _short_change_from_row(ticker, current_pct, doc, oldest, cutoff)
++
++
++def _short_change_from_row(ticker, current_pct, doc, oldest, cutoff):
+     if not isinstance(doc, dict) or doc.get("ticker") != ticker.upper():
+         return None
+     observed = observation_clock(doc.get("ts"))
+@@ -112,7 +152,7 @@
+     return "low", "⚪"
+ 
+ 
+-async def compute_squeeze(ticker: str, short_pct: float | None, fund: dict[str, Any]) -> dict[str, Any]:
++async def compute_squeeze(ticker: str, short_pct: float | None, fund: dict[str, Any], *, observed_roc=_UNSET) -> dict[str, Any]:
+     """Returns {score:int, band:str, emoji:str, components:{...}}."""
+     fund = fund if isinstance(fund, dict) else {}
+     short_pct = nonnegative(short_pct)
+@@ -129,7 +169,7 @@
+             dtc_basis = "DERIVED_SHORT_FLOAT_VOLUME"
+ 
+     # Rate-of-change in observed short %; no history read for missing current input.
+-    roc = finite_number(await _short_30d_change(ticker, short_pct)) if short_pct is not None else None
++    roc = finite_number(await _short_30d_change(ticker, short_pct) if observed_roc is _UNSET else observed_roc) if short_pct is not None else None
+     if roc is not None and finite_number(roc * 100) is None:
+         roc = None
+ 
+diff --git a/backend/services/tail_hunter.py b/backend/services/tail_hunter.py
+--- a/backend/services/tail_hunter.py
++++ b/backend/services/tail_hunter.py
+@@ -118,14 +118,8 @@
+ 
+ 
+ def _has_flow(row: dict[str, Any], opts: dict[str, Any] | None = None) -> bool:
+-    sigs = _signals(row)
+-    flow = ((opts or {}).get("flow") or row.get("flow") or {})
+-    return (
+-        "UNUSUAL_FLOW" in sigs
+-        or "CALL_SWEEP" in sigs
+-        or bool(flow.get("call_sweep"))
+-        or bool(flow.get("unusual_calls"))
+-    )
++    # Neither legacy labels nor snapshot activity are signed trade flow.
++    return False
+ 
+ 
+ def _has_squeeze_or_float(row: dict[str, Any], chain: dict[str, Any] | None = None) -> bool:
+diff --git a/backend/services/telegram_service.py b/backend/services/telegram_service.py
+--- a/backend/services/telegram_service.py
++++ b/backend/services/telegram_service.py
+@@ -411,8 +411,8 @@
+     iv_rank = _format_iv_rank(rank)
+     iv_label = (opts.get("iv_label") or "") if rank is not None else ""
+     flow = opts.get("flow") or {}
+-    bias = flow.get("flow_bias") or "NEUTRAL"
+-    cp = flow.get("call_put_ratio") or 0
++    bias = flow.get("flow_bias") if flow.get("activity_basis") == "SCOPED_CONTRACT_COUNTS_ONLY" else "UNKNOWN"
++    cp = flow.get("call_put_ratio") if flow.get("activity_basis") == "SCOPED_CONTRACT_COUNTS_ONLY" else None
+ 
+     # AVOID block
+     if strat == "AVOID_OPTIONS":
+@@ -434,7 +434,7 @@
+             f"   └ Max loss: ${spread['max_loss']} · BE: ${spread['break_even']} · R/R: {spread['risk_reward']}:1\n"
+             f"   └ IV rank: {iv_rank} {_esc(iv_label)}"
+             f"{_crush_line(crush)}"
+-            f"\n⚡ FLOW: {_esc(bias)} · P/C ratio {cp}"
++            f"\n⚡ FLOW: {_esc(bias)} · C/P ratio {cp}"
+         )
+ 
+     # Single-leg
+@@ -448,7 +448,7 @@
+         f"   └ R/R per contract · Liquidity: {_esc(contract.get('liquidity','?'))}\n"
+         f"   └ IV rank: {iv_rank} {_esc(iv_label)}"
+         f"{_crush_line(crush)}"
+-        f"\n⚡ FLOW: {_esc(bias)} · P/C ratio {cp}"
++        f"\n⚡ FLOW: {_esc(bias)} · C/P ratio {cp}"
+     )
+ 
+ 
+@@ -793,31 +793,29 @@
+     }
+ 
+ 
++def _award_display_amount(value: Any) -> str:
++    import math
++    try:
++        num = float(value) if value is not None and not isinstance(value, bool) else float("nan")
++    except (ValueError, TypeError, OverflowError):
++        num = float("nan")
++    return f"${num/1e6:.1f}M" if math.isfinite(num) else "UNKNOWN"
++
++
+ def format_contracts_condensed(rows: list[dict[str, Any]]) -> str:
+-    """For /contracts: one line per award."""
++    """Display mapped award-search rows, not verified new procurement wins."""
+     if not rows:
+-        return "No recent gov contracts to public companies."
+-    lines = ["🏛 <b>GOV CONTRACTS — RECENT</b>"]
++        return "No mapped award rows returned; coverage unknown."
++    lines = ["🏛 <b>GOV AWARD SEARCH — RESEARCH ONLY</b>",
++             "Accumulated award amounts, not new obligations or revenue. Ticker mapping and publication unverified."]
+     for r in rows:
+-        amt = (r.get("amount") or 0) / 1e6
+         agency = _esc((r.get("agency") or "?")[:25])
+-        lines.append(
+-            f"🏛 <b>${_esc(r['ticker'])}</b> — ${amt:.1f}M — {agency}"
+-        )
++        lines.append(f"🏛 <b>${_esc(r.get('ticker',''))}</b> — {_award_display_amount(r.get('amount'))} — {agency}")
+     return "\n".join(lines)
+ 
+ 
+ def format_contracts_list(rows: list[dict[str, Any]]) -> str:
+-    if not rows:
+-        return "No recent gov contracts to public companies."
+-    lines = ["🏛 <b>TOP RECENT GOV CONTRACTS</b>"]
+-    for r in rows:
+-        amount = r.get('amount') or 0
+-        lines.append(
+-            f"• <b>${_esc(r['ticker'])}</b> — {_esc((r.get('agency') or '?')[:35])}\n"
+-            f"  ${amount/1e6:.1f}M · {_esc((r.get('recipient') or '')[:40])}"
+-        )
+-    return "\n".join(lines)
++    return format_contracts_condensed(rows)
+ 
+ 
+ # ============== Command handler ==============
+@@ -948,16 +946,7 @@
+     if cmd == "/contracts":
+         from . import usaspending as _u
+         rows = await _u.list_recent_contracts_for_tickers(limit=5)
+-        if not rows:
+-            await send_message("🏛 No recent contracts.", chat_id=chat_id); return
+-        lines = ["🏛 <b>RECENT CONTRACTS</b>"]
+-        for r in rows:
+-            amt = r.get("amount") or 0
+-            lines.append(
+-                f"<b>${_esc(r.get('ticker',''))}</b> · ${amt/1e6:.1f}M · "
+-                f"{_esc(r.get('agency',''))[:30]}"
+-            )
+-        await send_message("\n".join(lines), chat_id=chat_id); return
++        await send_message(format_contracts_condensed(rows), chat_id=chat_id); return
+ 
+     if cmd == "/checkup":
+         # Portfolio check-up: buys+sells + unrealized/realized since last checkup
+@@ -1151,14 +1140,17 @@
+         ticker = args[0].upper().lstrip("$")
+         from . import options_engine
+         flow = await options_engine.detect_unusual_flow(ticker)
++        if flow.get("flow_evidence") != "OBSERVED" or flow.get("activity_basis") != "SCOPED_CONTRACT_COUNTS_ONLY":
++            await send_message(f"⚡ FLOW — ${ticker}: source unavailable or unverified.", chat_id=chat_id)
++            return
+         await send_message(
+             f"⚡ <b>FLOW — ${_esc(ticker)}</b>\n"
+             "━━━━━━━━━━━━━━━━━━\n"
+             f"Call vol: <b>{flow['total_call_volume']:,}</b> · OI: {flow.get('call_oi', 0):,}\n"
+             f"Put vol:  <b>{flow['total_put_volume']:,}</b> · OI: {flow.get('put_oi', 0):,}\n"
+-            f"P/C ratio: <b>{flow['call_put_ratio']}</b>\n"
+-            f"Bias: <b>{_esc(flow['flow_bias'])}</b>\n"
+-            f"{'🔥 CALL SWEEP DETECTED' if flow.get('call_sweep') else ''}",
++            f"C/P ratio: <b>{flow['call_put_ratio']}</b>\n"
++            f"Activity: <b>{_esc(flow['flow_bias'])}</b>\n"
++            "Trade direction and sweep unverified; research only.",
+             chat_id=chat_id,
+         )
+         return
+@@ -1224,17 +1216,17 @@
+             await send_message("⏳ Running fresh scan...", chat_id=chat_id)
+             latest = await scanner.run_scan(triggered_by=f"telegram:{chat_id}", auto_execute=False)
+         results = latest.get("results", [])
++        def scoped_flow(row):
++            flow = (row.get("options") or {}).get("flow") or {}
++            return flow if flow.get("activity_basis") == "SCOPED_CONTRACT_COUNTS_ONLY" else {}
+         if cmd == "/calls":
+-            picks = [r for r in results
+-                     if "UNUSUAL_FLOW" in r.get("signals", []) or "CALL_SWEEP" in r.get("signals", [])
+-                     or (r.get("options", {}) or {}).get("flow", {}).get("flow_bias") == "BULLISH"]
+-            picks.sort(key=lambda x: (x.get("options", {}) or {}).get("flow", {}).get("call_volume_ratio", 0), reverse=True)
+-            title = "📞 CALLS — UNUSUAL FLOW"
++            picks = [r for r in results if scoped_flow(r).get("unusual_calls") is True]
++            picks.sort(key=lambda x: scoped_flow(x).get("call_volume_ratio") or 0, reverse=True)
++            title = "📞 CALLS — ACTIVITY RESEARCH (SIDE UNKNOWN)"
+         elif cmd == "/puts":
+-            picks = [r for r in results
+-                     if (r.get("options", {}) or {}).get("flow", {}).get("flow_bias") == "BEARISH"]
+-            picks.sort(key=lambda x: (x.get("options", {}) or {}).get("flow", {}).get("put_volume_ratio", 0), reverse=True)
+-            title = "📉 PUTS — UNUSUAL FLOW"
++            picks = [r for r in results if scoped_flow(r).get("unusual_puts") is True]
++            picks.sort(key=lambda x: scoped_flow(x).get("put_volume_ratio") or 0, reverse=True)
++            title = "📉 PUTS — ACTIVITY RESEARCH (SIDE UNKNOWN)"
+         else:  # /noiv
+             picks = [r for r in results
+                      if _low_iv_entry(r.get("options"))]
+@@ -1427,25 +1419,7 @@
+             return
+         name = " ".join(args)
+         rows = await usaspending.awards_for_agency(name, days=30, limit=15)
+-        if not rows:
+-            await send_message(f"No public-company awards from <b>{name}</b> in last 30d.", chat_id=chat_id)
+-            return
+-        # Group by ticker
+-        by_t: dict[str, list[dict]] = {}
+-        for r in rows:
+-            by_t.setdefault(r["ticker"], []).append(r)
+-        lines = [f"🏛 <b>{name}</b> — last 30d public-company winners:"]
+-        for ticker, items in by_t.items():
+-            total = sum(i["amount"] for i in items)
+-            fund = await risk_target.fetch_fundamentals(ticker)
+-            risk = risk_target.compute_risk(fund or {}, [], None, None, 0)
+-            targets = risk_target.compute_targets(fund or {}, [], None)
+-            lines.append(
+-                f"• <b>${ticker}</b> {risk['emoji']} — ${total/1e6:.1f}M total "
+-                f"({len(items)} awards) → target {_fmt_price(targets.get('target_blended'))} "
+-                f"({_fmt_pct(targets.get('upside_blended'))})"
+-            )
+-        await send_message("\n".join(lines), chat_id=chat_id)
++        await send_message(f"<b>{_esc(name)}</b> — requested 30d search\n"+format_contracts_condensed(rows), chat_id=chat_id)
+         return
+ 
+     if cmd == "/watchlist_contracts":
+@@ -1453,19 +1427,18 @@
+         if not items:
+             await send_message("Watchlist empty.", chat_id=chat_id)
+             return
+-        lines = ["📋 <b>Watchlist — recent gov wins (7d)</b>"]
++        lines = ["📋 <b>Watchlist — gov award search (7d, research only)</b>"]
+         any_hits = False
+         for it in items:
+             wins = await usaspending.recent_wins_for_ticker(it["ticker"], days=7)
+             if not wins:
+                 continue
+             any_hits = True
+-            total = sum(w["amount"] for w in wins)
+-            lines.append(f"• <b>${it['ticker']}</b>: {len(wins)} wins, ${total/1e6:.1f}M total")
++            lines.append(f"• <b>${_esc(it['ticker'])}</b>: {len(wins)} returned rows; issuer and incremental obligation unverified")
+             for w in wins[:2]:
+-                lines.append(f"   └ {w['agency'][:40]} ${w['amount']/1e6:.1f}M")
++                lines.append(f"   └ {_esc((w.get('agency') or '?')[:40])} {_award_display_amount(w.get('amount'))}")
+         if not any_hits:
+-            lines.append("No gov contract wins in last 7d.")
++            lines.append("No mapped award rows returned; coverage unknown.")
+         await send_message("\n".join(lines), chat_id=chat_id)
+         return
+ 
+diff --git a/backend/services/usaspending.py b/backend/services/usaspending.py
+--- a/backend/services/usaspending.py
++++ b/backend/services/usaspending.py
+@@ -629,6 +629,14 @@
+     }
+ 
+ 
++def _display_award_amount(raw):
++    try:
++        value = float(raw) if raw is not None and not isinstance(raw, bool) else None
++        return value if value is not None and math.isfinite(value) else None
++    except (ValueError, TypeError, OverflowError):
++        return None
++
++
+ async def list_recent_contracts_for_tickers(limit: int = 5) -> list[dict[str, Any]]:
+     """Top recent gov contracts to public companies (for /contracts command)."""
+     rows = await fetch_awards(date.today() - timedelta(days=14),
+@@ -647,7 +655,7 @@
+             "ticker": t,
+             "recipient": r.get("Recipient Name"),
+             "agency": r.get("Awarding Agency"),
+-            "amount": float(r.get("Award Amount") or 0),
++            "amount": _display_award_amount(r.get("Award Amount")),
+             "award_id": r.get("Award ID"),
+             "start": r.get("Period of Performance Start Date"),
+         })
+@@ -683,7 +691,7 @@
+             "ticker": t,
+             "recipient": r.get("Recipient Name"),
+             "agency": r.get("Awarding Agency"),
+-            "amount": float(r.get("Award Amount") or 0),
++            "amount": _display_award_amount(r.get("Award Amount")),
+         })
+         if len(out) >= limit:
+             break
+@@ -719,7 +727,7 @@
+         "ticker": ticker,
+         "recipient": r.get("Recipient Name"),
+         "agency": r.get("Awarding Agency"),
+-        "amount": float(r.get("Award Amount") or 0),
++        "amount": _display_award_amount(r.get("Award Amount")),
+         "award_id": r.get("Award ID"),
+     } for r in rows]
+ 
+@@ -753,7 +761,7 @@
+ 
+ async def list_prime_contracts(days: int = 90, min_amount: float = 1_000_000,
+                                  agency: str | None = None,
+-                                 enrich_subs: bool = True) -> list[dict[str, Any]]:
++                                 enrich_subs: bool = True, display_receipt: dict | None = None) -> list[dict[str, Any]]:
+     """Top-level contracts list for the Contracts tab. Returns prime awards
+     with ticker mapping. When `enrich_subs=True`, the sub-awards endpoint
+     is called for each prime in bounded parallel (max 6 concurrent) and
+@@ -776,14 +784,32 @@
+     }
+     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+         data = await _post(client, "/search/spending_by_award/", payload)
+-    rows = (data or {}).get("results", []) if data else []
++    valid_result = isinstance(data, dict) and isinstance(data.get("results"), list)
++    rows = data["results"] if valid_result else []
++    if display_receipt is not None:
++        display_receipt.update({
++            "version": "GOV_AWARD_DISPLAY_V1", "status": "RETURNED_SCOPE_ONLY" if valid_result else "UNAVAILABLE",
++            "returned_source_rows": len(rows) if valid_result else None,
++            "issuer_binding_verified": False, "incremental_obligation_verified": False,
++            "publication_time_verified": False, "population_complete": False,
++            "amount_basis": "AWARD_SEARCH_AMOUNT_NOT_INCREMENTAL_OBLIGATION",
++            "research_only": True, "execution_effect": "none",
++        })
+     out: list[dict[str, Any]] = []
+     for r in rows:
++        if not isinstance(r, dict):
++            continue
+         recipient = r.get("Recipient Name") or ""
+         ticker = name_to_ticker(recipient)
+         if not ticker:
+             continue
+-        amt = float(r.get("Award Amount") or 0)
++        raw_amount = r.get("Award Amount")
++        try:
++            amt = float(raw_amount) if raw_amount is not None and not isinstance(raw_amount, bool) else None
++            if amt is not None and not math.isfinite(amt):
++                amt = None
++        except (TypeError, ValueError, OverflowError):
++            amt = None
+         out.append({
+             "award_id": r.get("Award ID"),
+             "generated_internal_id": r.get("generated_internal_id"),
+@@ -792,11 +818,17 @@
+             "recipient": recipient,
+             "agency": r.get("Awarding Agency"),
+             "amount": amt,
++            "amount_basis": "AWARD_SEARCH_AMOUNT_NOT_INCREMENTAL_OBLIGATION",
++            "issuer_binding_verified": False,
++            "research_only": True,
++            "sub_awards_coverage": "UNKNOWN",
+             "description": r.get("Description") or "",
+             "period_start": r.get("Period of Performance Start Date"),
+             "period_end": r.get("Period of Performance Current End Date"),
+             "sub_awards": [],
+         })
++    if display_receipt is not None:
++        display_receipt["mapped_rows"] = len(out) if valid_result else None
+     if not enrich_subs or not out:
+         return out
+ 
+@@ -820,6 +852,7 @@
+                     # v5.0: also filter cached subs to public-only (handles legacy cache entries)
+                     cached_subs = cached.get("sub_awards") or []
+                     prime["sub_awards"] = [s for s in cached_subs if s.get("ticker")]
++                    prime["sub_awards_coverage"] = "RETAINED_PUBLIC_MAPPED_ROWS_ONLY"
+                     return
+             except Exception:
+                 pass
+@@ -828,6 +861,7 @@
+         # v5.0: only surface PUBLICLY TRADED subs (must have a mapped ticker)
+         public_subs = [s for s in subs if s.get("ticker")]
+         prime["sub_awards"] = public_subs
++        prime["sub_awards_coverage"] = "PUBLIC_MAPPED_ROWS_ONLY"
+         await db.subaward_cache.update_one(
+             {"_id": award_id},
+             {"$set": {"sub_awards": public_subs,
+diff --git a/backend/tests/test_catalyst_timing_receipt.py b/backend/tests/test_catalyst_timing_receipt.py
+--- a/backend/tests/test_catalyst_timing_receipt.py
++++ b/backend/tests/test_catalyst_timing_receipt.py
+@@ -83,6 +83,7 @@
+     mock(scanner.pricer, "batch_live_price_meta", {})
+     if overlay_error:
+         scanner.pricer.batch_live_price_meta.side_effect = RuntimeError("synthetic quote failure")
++    mock(scanner.squeeze_mod, "prepare_short_context", None)
+     mock(scanner.squeeze_mod, "record_short_observation", None)
+     mock(scanner.squeeze_mod, "compute_squeeze", {"score": 0})
+     monkeypatch.setattr(scanner.risk_target, "compute_risk", Mock(return_value={"score": 4}))
+diff --git a/backend/tests/test_conviction_flow_provenance.py b/backend/tests/test_conviction_flow_provenance.py
+--- a/backend/tests/test_conviction_flow_provenance.py
++++ b/backend/tests/test_conviction_flow_provenance.py
+@@ -11,7 +11,7 @@
+ def row(ticker="TEST", *, observed=True, scope=None, unusual=True, score=None):
+     flow = {"ticker": scope or ticker,
+             "flow_evidence": "OBSERVED" if observed else "UNAVAILABLE",
+-            "unusual_calls": unusual, "unusual_puts": False}
++            "unusual_calls": unusual, "unusual_puts": False, "activity_basis":"SCOPED_CONTRACT_COUNTS_ONLY"}
+     if score is not None:
+         flow["score"] = score
+     return {"ticker": ticker, "price": 10, "signal_score": 4,
+@@ -34,10 +34,10 @@
+ 
+ 
+ @pytest.mark.parametrize("score", [None, 75, 76, True, float("nan")])
+-def test_measured_activity_retains_credit_but_cannot_invent_score(score):
++def test_measured_activity_retains_research_but_cannot_invent_score(score):
+     result = row(score=score)
+     got = conviction.conviction_score(result, None, None, None, False)
+-    assert got["score"] == 3
++    assert got["score"] == 1
+     assert got["flow_evidence"]["unusual_activity_observed"]
+     assert got["flow_evidence"]["flow_score"] is None
+     assert not conviction.detect_narrative_lock(result, {"ticker": "TEST"}, {"triggers": [{"type": "ON_LIST"}]})
+@@ -51,12 +51,12 @@
+     monkeypatch.setattr(options_engine, "select_strategy",
+                         lambda *a: {"strategy": "AVOID_OPTIONS", "direction": "NONE", "reason": "mock"})
+     monkeypatch.setattr(options_engine, "_detect_unusual_flow_from_chain",
+-                        lambda *a: {"flow_evidence": "OBSERVED", "unusual_calls": True})
++                        lambda *a: {"flow_evidence": "OBSERVED", "unusual_calls": True, "activity_basis":"SCOPED_CONTRACT_COUNTS_ONLY"})
+     opts = await options_engine.analyze_ticker({"ticker": "TEST", "price": 10})
+     assert opts["flow"]["ticker"] == "TEST"
+     assert "score" not in opts["flow"]
+     got = conviction.conviction_score({"ticker": "TEST", "options": opts}, None, None, None, False)
+-    assert ("UNUSUAL_FLOW", 2) in got["components"]
++    assert ("UNUSUAL_FLOW", 2) not in got["components"]
+ 
+ 
+ @pytest.mark.asyncio
+@@ -72,8 +72,8 @@
+     out = await conviction.compute_for_scan(r, {}, {}, set(), {})
+     assert r == before
+     assert len(out["all_scored"]) == 4 and len(out["top3"]) == 3
+-    assert [p["ticker"] for p in out["top3"] if p["is_max_conviction"]] == ["VALID"]
+-    assert {p["ticker"] for p in out["top3"] if p["ranking_only"]} == {"MISSING", "LABEL"}
++    assert [p["ticker"] for p in out["top3"] if p["is_max_conviction"]] == []
++    assert {p["ticker"] for p in out["top3"] if p["ranking_only"]} == {"VALID","MISSING", "LABEL"}
+     assert db.max_conviction_picks.update_one.await_count == 3
+     assert db.narrative_lock_alerts.update_one.await_count == 0
+ 
+@@ -98,7 +98,7 @@
+     out = await scanner._run_v32_pipeline(results)
+     assert [(r["ticker"], r.get("signal_score")) for r in results] == before
+     assert out["narrative_locks"] == []
+-    assert [r["ticker"] for r in results if r.get("max_conviction")] == ["VALID"]
++    assert [r["ticker"] for r in results if r.get("max_conviction")] == []
+     assert all(r["conviction_overlay_evidence"]["flow_evidence"]["flow_score"] is None for r in results)
+ 
+ 
+diff --git a/backend/tests/test_core_option_flow_authority.py b/backend/tests/test_core_option_flow_authority.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_core_option_flow_authority.py
+@@ -0,0 +1,84 @@
++"""No provider calls: honest Core price/target/risk evidence and scan continuity."""
++from datetime import date, timedelta
++from types import SimpleNamespace as Obj
++from unittest.mock import AsyncMock
++
++import pytest
++
++from services import pricer, risk_target as r, scanner, strategy_contracts
++
++
++@pytest.mark.asyncio
++async def test_core_scan_flow_never_lends_directional_credit(monkeypatch):
++    from services import trade_floor, trade_floor_learning, postgres_store, candidate_ledger
++    symbols = [f"TEST{i:02d}" for i in range(84)]
++    raw = {"insider_clusters": [], "high_short_interest": [{"ticker": s} for s in symbols],
++           "upcoming_earnings": [{"ticker": s} for s in symbols]}
++    def mock(obj, name, value):
++        monkeypatch.setattr(obj, name, AsyncMock(return_value=value))
++    mock(scanner, "log_activity", None)
++    mock(scanner, "collect_all_signals", raw)
++    mock(scanner.usaspending, "detect_gov_signals", {})
++    mock(scanner.congress, "detect_congress_signals", {})
++    # Entry point's real fetch_fundamentals and risk/target calculators.
++    end = date(2026, 12, 29)
++    history = {(end - timedelta(days=20-i)).isoformat(): 10.0 for i in range(21)}
++    mock(pricer, "get_history", history)
++    mock(scanner.pricer, "batch_live_price_meta", {})
++    mock(scanner.squeeze_mod, "record_short_observation", None)
++    mock(scanner.squeeze_mod, "compute_squeeze", {"score": 0})
++    async def flow(c):
++        i = int(c["ticker"][-2:])
++        return {"strategy":"AVOID_OPTIONS","flow":{"unusual_calls":i%3==0,"unusual_puts":i%3==1,
++            "call_sweep":i%3==0,"flow_evidence":"OBSERVED" if i%3!=2 else "UNAVAILABLE"}}
++    monkeypatch.setattr(scanner.options_engine,"analyze_ticker",flow)
++    mock(scanner.claude_service, "analyze_batch", [{"ticker":s,"signal_score":7,"stop_loss":9} for s in symbols])
++    mock(scanner.learning_engine, "get_weights", {"UNUSUAL_FLOW":5,"CALL_SWEEP":12})
++    monkeypatch.setattr(scanner.ticker_hygiene, "filter_rows", lambda rows: {"rows":rows,"rejected":[],"rejected_count":0})
++    mock(scanner.ticker_hygiene, "record_rejections", None)
++    mock(scanner, "_run_v32_pipeline", {})
++    mock(trade_floor, "regime_status", {})
++    weight_read = AsyncMock(return_value={"weights":{"high_short_interest":0.4,"upcoming_earnings":0.6}})
++    monkeypatch.setattr(trade_floor_learning,"get_db",lambda:Obj(tf_weights=Obj(find_one=weight_read)))
++    mock(candidate_ledger, "build_from_scan", {})
++    mock(postgres_store, "mirror_document", None)
++    mock(postgres_store, "upsert_snapshot", None)
++    mock(scanner.pnl_tracker, "record_scan_picks", 84)
++    db = Obj(scan_results=Obj(find_one=AsyncMock(return_value=None),insert_one=AsyncMock()),
++             bot_state=Obj(update_one=AsyncMock()))
++    monkeypatch.setattr(scanner,"get_db",lambda:db)
++    monkeypatch.setattr(scanner,"stamped",lambda row:row)
++    result = await scanner.run_scan(auto_execute=False, run_sidecars=False)
++    assert len(result["results"]) == len(symbols)
++    assert {row["ticker"] for row in result["results"]} == set(symbols)
++    for row in result["results"]:
++        assert row["target_source"] == "core_model_proxy_unverified"
++        assert row["targets"]["target_blended"] == 12.8  # Existing bundle uplift 28%.
++        assert row["risk"]["score"] == 2 and row["risk"]["risk_basis"]["adverse_factors_measured"] == 0
++        assert row["stop_loss"] == 9 and row["signal_score"] == 7
++        assert row["learning_score"] == 0
++        assert row["options"]["flow"] is not None
++        assert not set(row["signals"]) & {"UNUSUAL_FLOW","CALL_SWEEP"}
++        assert row["fundamental_evidence"]["valuation_fundamentals_status"] == "NOT_FETCHED"
++        assert not row.get("target_is_proxy")
++    assert pricer.get_history.await_count == len(symbols)
++    db.scan_results.insert_one.assert_awaited_once()
++    assert db.scan_results.insert_one.await_args.args[0]["results"] == result["results"]
++
++    for c in scanner.claude_service.analyze_batch.await_args.args[0]:
++        assert not set(c["signals"]) & {"UNUSUAL_FLOW","CALL_SWEEP"}
++
++def test_retained_legacy_flow_cannot_authorize_portfolio_or_tail():
++    from services import portfolio_manager as pm, tail_hunter, options_engine, case_court
++    row = {"ticker":"TEST","signals":["CALL_SWEEP","insider_cluster_buy","high_short_interest"],
++           "price":10,"target_blended":20,"stop_loss":9,"signal_score":10,"trade_score":40,
++           "learning_score":10,"case_score":100,"strategy_confidence":1,"risk_score":0}
++    old = pm.evaluate_rows([row], regime={"status":"green"})[0]
++    assert old["action"] not in ("STARTER","ACCUMULATE")
++    assert "legacy_option_flow_score_unverified" in old["numeric_score_evidence"]["entry_blockers"]
++    assert "CALL_SWEEP" not in old["signals"]
++    assert not tail_hunter._has_flow(row, {"flow":{"unusual_calls":True,"call_sweep":True}})
++    alone = {"ticker":"TEST","signals":["CALL_SWEEP","UNUSUAL_FLOW"],"score":65,"risk_reward":2}
++    assert options_engine.select_strategy(alone,{"iv_rank":50})["strategy"] not in ("LONG_CALL","LONG_CALL_SCOUT")
++    exhibit = case_court._scanner_exhibit(alone,1)
++    assert not any(claim.get("side")=="DEFENSE" for claim in exhibit.get("claims",[]))
+diff --git a/backend/tests/test_core_risk_target_receipts.py b/backend/tests/test_core_risk_target_receipts.py
+--- a/backend/tests/test_core_risk_target_receipts.py
++++ b/backend/tests/test_core_risk_target_receipts.py
+@@ -102,10 +102,11 @@
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_core_scan_preserves_all_candidates_and_stamps_model_basis(monkeypatch):
++@pytest.mark.parametrize("use_batch", [False, True])
++async def test_core_scan_preserves_all_candidates_and_stamps_model_basis(monkeypatch, use_batch):
+     from services import trade_floor, trade_floor_learning, postgres_store, candidate_ledger
+     symbols = [f"TEST{i:02d}" for i in range(84)]
+-    raw = {"insider_clusters": [], "high_short_interest": [{"ticker": s} for s in symbols],
++    raw = {"insider_clusters": [], "high_short_interest": [{"ticker": s, "short_float_pct": 0 if use_batch else None} for s in symbols],
+            "upcoming_earnings": [{"ticker": s} for s in symbols]}
+     def mock(obj, name, value):
+         monkeypatch.setattr(obj, name, AsyncMock(return_value=value))
+@@ -118,8 +119,15 @@
+     history = {(end - timedelta(days=20-i)).isoformat(): 10.0 for i in range(21)}
+     mock(pricer, "get_history", history)
+     mock(scanner.pricer, "batch_live_price_meta", {})
+-    mock(scanner.squeeze_mod, "record_short_observation", None)
+-    mock(scanner.squeeze_mod, "compute_squeeze", {"score": 0})
++    if use_batch:
++        short_hist = Obj(insert_many=AsyncMock(), delete_many=AsyncMock(), latest_short_window=AsyncMock(return_value={}))
++        monkeypatch.setattr(scanner.squeeze_mod, "get_db", lambda:Obj(short_history=short_hist))
++        mock(scanner.squeeze_mod, "record_short_observation", None)
++        mock(scanner.squeeze_mod, "_short_30d_change", None)
++    else:
++        mock(scanner.squeeze_mod, "prepare_short_context", None)
++        mock(scanner.squeeze_mod, "record_short_observation", None)
++        mock(scanner.squeeze_mod, "compute_squeeze", {"score": 0})
+     mock(scanner.options_engine, "analyze_ticker", None)
+     mock(scanner.claude_service, "analyze_batch", [{"ticker":s,"signal_score":7,"stop_loss":9} for s in symbols])
+     mock(scanner.learning_engine, "get_weights", {})
+@@ -148,6 +156,12 @@
+         assert row["fundamental_evidence"]["valuation_fundamentals_status"] == "NOT_FETCHED"
+         assert not row.get("target_is_proxy")
+     assert pricer.get_history.await_count == len(symbols)
++    if use_batch:
++        assert short_hist.insert_many.await_count == short_hist.delete_many.await_count == short_hist.latest_short_window.await_count == 2
++        assert sum(len(c.args[0]) for c in short_hist.insert_many.await_args_list) == 84
++        scanner.squeeze_mod.record_short_observation.assert_not_awaited()
++        scanner.squeeze_mod._short_30d_change.assert_not_awaited()
++        assert all(row["squeeze"]["components"]["short_pct"] == 0 for row in result["results"])
+     db.scan_results.insert_one.assert_awaited_once()
+     assert db.scan_results.insert_one.await_args.args[0]["results"] == result["results"]
+ 
+diff --git a/backend/tests/test_earnings_pm_research.py b/backend/tests/test_earnings_pm_research.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_earnings_pm_research.py
+@@ -0,0 +1,91 @@
++from datetime import datetime, timezone
++from types import SimpleNamespace as Obj
++from unittest.mock import AsyncMock, Mock
++import pytest
++
++from services import earnings_engine as e, portfolio_manager as pm
++
++NOW = datetime(2026,12,29,18,tzinfo=timezone.utc)
++PERIOD = "2026-09-30"
++DAY = "2026-12-23"
++RECEIPT = dict(ticker="TEST", earnings_date=DAY, fiscal_date_ending=PERIOD,
++               authority="issuer", url="https://example.invalid/receipt",
++               published_at=DAY+"T12:00:00Z")
++
++def row(**kwargs):
++    return dict(ticker="TEST", earnings_date=DAY, fiscal_date_ending=PERIOD,
++                am_pm="AM", date_status="confirmed", time_status="confirmed",
++                release_evidence=[RECEIPT], current_price=10, earnings_setup_score=90,
++                earnings_setup_rating="TRADEABLE", beat_probability_pct=80,
++                historical_moves={"avg_abs_move_pct":15}, options_pricing_signal="OPTIONS UNDERPRICED",
++                pead={"active":True,"direction":"BULLISH"}, option_strategy={"name":"LONG CALL"}) | kwargs
++
++def reaction(**kwargs):
++    return dict(ticker="TEST", earnings_date=DAY, fiscal_date_ending=PERIOD,
++                status="complete", session_binding="verified_release_exact_completed_sessions",
++                base_date="2026-12-22", reaction_date=DAY, base_close=10, reaction_close=11,
++                release_evidence=[RECEIPT], reaction_pct=10) | kwargs
++
++@pytest.mark.parametrize("r",[row(),row(current_price=None, earnings_setup_score=None),
++                              row(option_strategy={"name":"LONG PUT"}), row(earnings_setup_rating="AVOID")])
++def test_uncalibrated_evidence_cannot_become_score_or_geometry(r):
++    c=e.build_pm_candidate(r)
++    assert c["signals"] == []
++    assert c["options"]["direction"] == "UNKNOWN"
++    assert all(c[k] is None for k in ("signal_score","trade_score","learning_score","target_high","target_blended","stop_loss","entry_low","entry_high"))
++    assert c["earnings"]["setup_score"]==r["earnings_setup_score"]
++    assert c["earnings_review"]["execution_allowed"] is False
++    assert c["risk"]["score"] is None
++
++@pytest.mark.parametrize("r,expected",[
++    (reaction(),"BULLISH"),(reaction(reaction_close=9,reaction_pct=-10),"BEARISH"),
++    (reaction(reaction_close=10,reaction_pct=0),"NONE"),
++    (reaction(reaction_pct=50),"UNKNOWN"),(reaction(ticker="OTHER"),"UNKNOWN"),
++    (reaction(release_evidence=[]),"UNKNOWN"),(reaction(reaction_date="2026-12-24"),"UNKNOWN"),
++])
++def test_reaction_scope_is_research_not_pead(monkeypatch,r,expected):
++    monkeypatch.setattr(e,"_now",lambda: NOW)
++    c=e.build_pm_candidate(row(post_earnings_reaction=r),snapshot_status="CURRENT_SNAPSHOT")
++    assert c["earnings_review"]["reaction"]["watch_direction"] == expected
++    assert not c["signals"] and c["options"]["direction"]=="UNKNOWN"
++    assert c["target_high"] is None
++
++@pytest.mark.parametrize("status,version,age,expected",[
++    ("HIT",e.EARNINGS_FEATURE_VERSION,0,"CURRENT_SNAPSHOT"),("STALE",e.EARNINGS_FEATURE_VERSION,0,"SNAPSHOT_UNVERIFIED_OR_STALE"),
++    ("HIT","legacy",0,"SNAPSHOT_UNVERIFIED_OR_STALE"),("HIT",e.EARNINGS_FEATURE_VERSION,121,"SNAPSHOT_UNVERIFIED_OR_STALE"),
++    ("HIT",e.EARNINGS_FEATURE_VERSION,-1,"SNAPSHOT_UNVERIFIED_OR_STALE"),
++])
++async def test_route_research_preserves_rows_exact_dates_and_never_calls_pm(monkeypatch,status,version,age,expected):
++    from datetime import timedelta
++    monkeypatch.setattr(e,"_now",lambda: NOW)
++    monkeypatch.setattr(e,"_target_week_window",lambda:(NOW.date(),NOW.date()))
++    visit=Mock(side_effect=AssertionError("no uncalibrated PM decision"))
++    monkeypatch.setattr(pm,"evaluate_rows",visit)
++    write=AsyncMock()
++    monkeypatch.setattr(e,"get_db",lambda: Obj(scan_results=Obj(find_one=AsyncMock(return_value={})),
++                                              earnings_pm_decisions=Obj(update_one=write)))
++    snap=dict(week_of=NOW.date().isoformat(),feature_version=version,cache_status=status,
++              created_at=(NOW-timedelta(minutes=age)).isoformat(), rows=[
++        row(post_earnings_reaction=reaction()),row(earnings_date="2026-12-24",current_price=20),
++        row(ticker="RESEARCH",earnings_setup_rating="RESEARCH ONLY",current_price=None),
++        row(ticker="LOW",earnings_setup_score=None,earnings_setup_rating="UNKNOWN"),
++    ])
++    monkeypatch.setattr(e,"current_week_cached",AsyncMock(return_value=snap))
++    result=await e.route_week_to_pm(persist=False)
++    assert result["snapshot_status"]==expected and result["routed"]==3
++    assert result["calendar_discovery_count"]==4 and result["not_routed_count"]==1
++    assert result["not_routed"][0]["ticker"]=="LOW" and result["not_routed"][0]["execution_allowed"] is False
++    assert [d["pm_decision"]["price"] for d in result["decisions"]]==[10,20,None]
++    assert all(d["pm_decision"]["action"]=="WATCH" and d["pm_decision"]["pm_score"] is None and d["pm_decision"]["allocation_usd"]==0 for d in result["decisions"])
++    assert result["decisions"][0]["pm_decision"]["earnings_review"]["reaction"]["watch_direction"]==("BULLISH" if expected=="CURRENT_SNAPSHOT" else "UNKNOWN")
++    visit.assert_not_called()
++    write.assert_not_awaited()
++
++async def test_legacy_decisions_projected_without_mutating_history(monkeypatch):
++    old=dict(ticker="TEST",pm_decision={"action":"ACCUMULATE","allocation_usd":50})
++    cursor=Obj(sort=lambda *a: Obj(to_list=AsyncMock(return_value=[old])))
++    monkeypatch.setattr(e,"get_db",lambda: Obj(earnings_pm_decisions=Obj(find=lambda *a:cursor)))
++    result=await e.latest_pm_decisions()
++    assert result["decisions"][0]["legacy_pm_action"]=="ACCUMULATE"
++    assert result["decisions"][0]["pm_decision"]["action"]=="WATCH"
++    assert old["pm_decision"]["action"]=="ACCUMULATE"
+diff --git a/backend/tests/test_gov_display_receipt.py b/backend/tests/test_gov_display_receipt.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_gov_display_receipt.py
+@@ -0,0 +1,31 @@
++import pytest
++from services import usaspending, telegram_service
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("payload, status, count", [
++    (None, "UNAVAILABLE", None),
++    ({"results": []}, "RETURNED_SCOPE_ONLY", 0),
++    ({"results": [{"Award ID": "A", "Recipient Name": "LOCKHEED MARTIN",
++                    "Awarding Agency": "Fixture", "Award Amount": None},
++                   {"Award ID": "A", "Recipient Name": "LOCKHEED MARTIN",
++                    "Awarding Agency": "Fixture", "Award Amount": 0}]},
++     "RETURNED_SCOPE_ONLY", 2),
++])
++async def test_display_receipt_preserves_scope_and_unknown(monkeypatch, payload, status, count):
++    async def mock_post(*args):
++        return payload
++    monkeypatch.setattr(usaspending, "_post", mock_post)
++    receipt = {}
++    rows = await usaspending.list_prime_contracts(enrich_subs=False, display_receipt=receipt)
++    assert receipt["status"] == status and receipt["mapped_rows"] == count
++    assert receipt["research_only"] and not receipt["incremental_obligation_verified"]
++    if count:
++        assert [r["amount"] for r in rows] == [None, 0]
++        assert all(r["ticker"] == "LMT" and r["research_only"] for r in rows)
++
++
++def test_telegram_does_not_treat_missing_award_as_zero_or_verified_win():
++    msg = telegram_service.format_contracts_condensed([{"ticker":"LMT", "amount":None}])
++    assert "RESEARCH ONLY" in msg and "UNKNOWN" in msg and "$0.0M" not in msg
++    assert "coverage unknown" in telegram_service.format_contracts_condensed([])
+diff --git a/backend/tests/test_option_flow_display_evidence.py b/backend/tests/test_option_flow_display_evidence.py
+--- a/backend/tests/test_option_flow_display_evidence.py
++++ b/backend/tests/test_option_flow_display_evidence.py
+@@ -8,11 +8,15 @@
+     assert result["flow_evidence"] == "UNAVAILABLE"
+ 
+ def test_measured_zero_is_observed_and_preserves_legacy_values():
+-    df = pd.DataFrame({"volume":[0],"openInterest":[10],"flowVolumeObserved":[True],"flowOiObserved":[True]})
+-    result = _detect_unusual_flow_from_chain("TEST", {"calls":df,"puts":df})
++    call = _contract("C", 0, 10)
++    put = _contract("P", 0, 10)
++    result = _detect_unusual_flow_from_chain("TEST", {"ticker":"TEST","calls":call,"puts":put})
+     assert result["flow_evidence"] == "OBSERVED"
+     assert result["flow_bias"] == "NEUTRAL"
+     assert result["total_call_volume"] == result["total_put_volume"] == 0
++    assert result["call_put_ratio"] is None
++    assert result["direction_status"] == "UNVERIFIED"
++
+ 
+ 
+ @pytest.mark.parametrize("normalized,raw,expected", [(0,(None,),False),(0,(0,),True),(0,(False,),False),(5,(0,5),False),(2,(2.5,),False),(6,("6",),True),(1,(float("nan"),),False),(3,(None,3),True)])
+@@ -22,3 +26,45 @@
+ def test_normalized_zero_without_raw_source_receipt_is_unknown():
+     df = pd.DataFrame({"volume":[0],"openInterest":[10]})
+     assert _detect_unusual_flow_from_chain("TEST", {"calls":df,"puts":df})["flow_evidence"] == "UNAVAILABLE"
++
++
++def _contract(cp, vol, oi):
++    return pd.DataFrame({
++        "contractSymbol":[f"TEST270115{cp}00010000"], "strike":[10.0],
++        "expiration":["2027-01-15"], "type":[cp], "volume":[vol], "openInterest":[oi],
++        "flowVolumeObserved":[True], "flowOiObserved":[True],
++    })
++
++
++@pytest.mark.parametrize("cv,pv,bias", [
++    (15000,1000,"CALL_VOLUME_DOMINANT"), (1000,15000,"PUT_VOLUME_DOMINANT"), (2000,2000,"NEUTRAL")
++])
++def test_aggregate_activity_is_not_a_direction_or_sweep(cv,pv,bias):
++    result = _detect_unusual_flow_from_chain("TEST", {"ticker":"TEST",
++        "calls":_contract("C",cv,100),"puts":_contract("P",pv,100)})
++    assert result["flow_evidence"] == "OBSERVED"
++    assert result["flow_bias"] == bias
++    assert result["call_sweep"] is False
++    assert result["bullish_score_authority"] is False
++    assert result["volume_session_status"] == "UNVERIFIED"
++    assert result["oi_asof_status"] == "UNVERIFIED"
++
++
++@pytest.mark.parametrize("field,value", [
++    ("contractSymbol","OTHER270115C00010000"), ("strike",11),
++    ("type","P"), ("expiration","2027-01-22"), ("volume",2.5),
++    ("volume",True), ("flowVolumeObserved",False), ("openInterest",-1)
++])
++def test_invalid_contract_packet_fails_closed(field,value):
++    calls = _contract("C",1000,100)
++    calls[field]=value
++    result = _detect_unusual_flow_from_chain("TEST", {"ticker":"TEST","calls":calls,"puts":_contract("P",100,100)})
++    assert result["flow_evidence"] == "UNAVAILABLE"
++    assert result["flow_bias"] == "UNKNOWN"
++
++
++def test_duplicate_contracts_and_wrong_root_are_not_counted():
++    calls = _contract("C",1000,100)
++    for c in ({"ticker":"TEST","calls":pd.concat([calls,calls]),"puts":_contract("P",100,100)},
++              {"ticker":"OTHER","calls":calls,"puts":_contract("P",100,100)}):
++        assert _detect_unusual_flow_from_chain("TEST", c)["flow_evidence"] == "UNAVAILABLE"
+diff --git a/backend/tests/test_pharma_shock_source_receipt.py b/backend/tests/test_pharma_shock_source_receipt.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_pharma_shock_source_receipt.py
+@@ -0,0 +1,77 @@
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++
++from services import news_intel, pharma, telegram_events
++
++NOW = datetime(2026, 12, 30, 13, 0, tzinfo=timezone.utc)
++
++
++def article(i, *, title=None, published=NOW, ticker="MRNA", url=True):
++    return {"id": str(i), "title": title or "Moderna cancer vaccine phase 3 trial met primary endpoint",
++            "summary": "clinical trial data", "tickers": [ticker], "score": 85,
++            "age_minutes": 1, "published_at": published.isoformat() if published is not None else None,
++            "url": f"https://example.com/{i}" if url else None, "source": "fixture"}
++
++
++@pytest.mark.asyncio
++async def test_scan_retains_research_and_reuses_exact_symbol_price(monkeypatch):
++    rows = [
++        article(1), article(2),
++        article(3, published=NOW + timedelta(minutes=1)),
++        article(4, published=NOW - timedelta(hours=25)),
++        article(5, published=None),
++        article(6, title="A vaccine phase 3 trial met primary endpoint"),
++        article(7, title="Moderna and Pfizer vaccine phase 3 trial met primary endpoint"),
++        article(8, url=False), article(9, url=False),
++    ]
++    rows += [rows[0]]
++    async def mark(*args, **kwargs):
++        return 10.0
++    price = AsyncMock(side_effect=mark)
++    update = AsyncMock()
++    alerts = AsyncMock()
++    mirror = AsyncMock()
++    monkeypatch.setattr(pharma, "_now", lambda: NOW)
++    monkeypatch.setattr(news_intel, "latest", AsyncMock(return_value={"articles": rows}))
++    monkeypatch.setattr(pharma.pricer, "get_latest_close", price)
++    monkeypatch.setattr(pharma, "get_db", lambda: SimpleNamespace(pharma_catalyst_shocks=SimpleNamespace(update_one=update)))
++    monkeypatch.setattr(pharma, "log_activity", AsyncMock())
++    monkeypatch.setattr(pharma, "_mirror_pg", mirror)
++    monkeypatch.setattr(telegram_events, "_standalone_telegram_allowed", lambda *_: True)
++    monkeypatch.setattr(telegram_events, "dispatch_pharma_shock_alerts", alerts)
++    result = await pharma.run_catalyst_shock_scan()
++    assert result["candidate_count"] == 10 # dual-title Pfizer adds a research mention
++    assert result["hot_count"] == 2
++    assert result["price_lookup_count"] == 2
++    assert price.await_count == 2
++    assert update.await_count == mirror.await_count == 10
++    assert len(alerts.await_args.args[0]) == 2
++    assert all(r["source_receipt"]["research_alert_eligible"] for r in alerts.await_args.args[0])
++    assert all(r["price_receipt"]["execution_quote_verified"] is False for r in result["results"])
++    statuses = {r["source_receipt"]["freshness"] for r in result["results"]}
++    assert statuses == {"WITHIN_24H", "STALE", "FUTURE", "UNKNOWN"}
++    assert all(r["direction"] == "WATCH" and r["shock_score"] < 75 for r in result["results"]
++               if not r["source_receipt"]["research_alert_eligible"])
++    unlinked = [a.args[0] for a in update.await_args_list if "article_key" in a.args[0]]
++    assert len(unlinked) == 2 and unlinked[0] != unlinked[1]
++    # A new scan must not reuse old prices.
++    await pharma.run_catalyst_shock_scan(notify=False)
++    assert price.await_count == 4
++
++
++@pytest.mark.parametrize("published,status", [(None, "UNKNOWN"), (NOW.replace(tzinfo=None), "UNKNOWN"),
++    (NOW + timedelta(seconds=1), "FUTURE"), (NOW - timedelta(hours=24, seconds=1), "STALE")])
++def test_false_recency_never_qualifies(published, status):
++    receipt = pharma._shock_source_receipt(article(1, published=published), "MRNA", NOW)
++    assert receipt["freshness"] == status and not receipt["research_alert_eligible"]
++
++
++def test_ticker_hint_and_partial_alias_are_not_title_evidence():
++    a = article(1, title="ModernAxiom announced a clinical trial")
++    assert not pharma._shock_source_receipt(a, "MRNA", NOW)["research_alert_eligible"]
++    a["tickers"] = "MRNA"
++    assert pharma._map_pharma_article_tickers(a) == []
++    assert pharma._map_pharma_article_tickers(article(1, title="NASDAQ:ABCD cancer trial result", ticker="ABCD")) == ["ABCD"]
+diff --git a/backend/tests/test_short_context_batch.py b/backend/tests/test_short_context_batch.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_short_context_batch.py
+@@ -0,0 +1,69 @@
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from contextlib import asynccontextmanager
++from unittest.mock import AsyncMock
++import pytest
++from services import squeeze, postgres_store as store
++
++NOW = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
++class Frozen(datetime):
++    @classmethod
++    def now(cls, tz=None):
++        return NOW if tz else NOW.replace(tzinfo=None)
++
++@pytest.mark.asyncio
++async def test_batch_freezes_clock_and_keeps_missing_invalid_zero(monkeypatch):
++    monkeypatch.setattr(squeeze,"datetime",Frozen)
++    history = SimpleNamespace(insert_many=AsyncMock(), delete_many=AsyncMock(), latest_short_window=AsyncMock(return_value={
++        "ABC":{"ticker":"ABC","ts":(NOW-timedelta(days=40)).isoformat(),"short_pct":10},
++        "DEF":{"ticker":"DEF","ts":(NOW-timedelta(days=29)).isoformat(),"short_pct":12},
++        "ZERO":{"ticker":"ZERO","ts":(NOW-timedelta(days=30)).isoformat(),"short_pct":10},
++    }))
++    monkeypatch.setattr(squeeze,"get_db",lambda:SimpleNamespace(short_history=history))
++    result = await squeeze.prepare_short_context([("abc",20),("DEF",20),("ZERO",0),("MISSING",None),("BAD",True)])
++    assert result == {"ABC":1,"DEF":None,"ZERO":-1}
++    docs=history.insert_many.await_args.args[0]
++    assert {d["ticker"] for d in docs}=={"ABC","DEF","ZERO"}
++    assert {d["ts"] for d in docs}=={NOW.isoformat()}
++    history.delete_many.assert_awaited_once_with({"ticker":{"$in":["ABC","DEF","ZERO"]},"ts":{"$lt":(NOW-timedelta(days=60)).isoformat()}})
++    score=await squeeze.compute_squeeze("ABC",20,{"short_ratio":6}, observed_roc=result["ABC"])
++    monkeypatch.setattr(squeeze,"_short_30d_change",AsyncMock(return_value=1))
++    assert score == await squeeze.compute_squeeze("ABC",20,{"short_ratio":6})
++    await squeeze.compute_squeeze("DEF",20,{},observed_roc=None)
++    assert squeeze._short_30d_change.await_count==1
++
++@pytest.mark.asyncio
++async def test_duplicate_and_failure_no_retry(monkeypatch):
++    history=SimpleNamespace(insert_many=AsyncMock(side_effect=RuntimeError),delete_many=AsyncMock(),latest_short_window=AsyncMock())
++    monkeypatch.setattr(squeeze,"get_db",lambda:SimpleNamespace(short_history=history))
++    assert await squeeze.prepare_short_context([("ABC",1),("abc",2)]) is None
++    history.insert_many.assert_not_awaited()
++    with pytest.raises(RuntimeError):
++        await squeeze.prepare_short_context([("ABC",1)])
++    history.delete_many.assert_not_awaited()
++    history.latest_short_window.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_exact_window_transport_tie_and_malformed(monkeypatch):
++    oldest=(NOW-timedelta(days=60)).isoformat()
++    cutoff=(NOW-timedelta(days=30)).isoformat()
++    a={"ticker":"AAA","ts":cutoff,"short_pct":None}
++    b={"ticker":"BBB","ts":cutoff,"short_pct":12}
++    invalid={"ticker":["CCC"],"ts":cutoff,"short_pct":2}
++    class Conn:
++        async def fetch(self,sql,*args):
++            assert sql.count("limit 2")==3 and sql.count("union all")==2
++            assert args[0]=="short_history"
++            return [{"symbol":"AAA","payload":a},{"symbol":"BBB","payload":b},
++                    {"symbol":"BBB","payload":{**b,"short_pct":13}},{"symbol":"CCC","payload":invalid}]
++        @asynccontextmanager
++        async def acquire(self):
++            yield self
++    monkeypatch.setattr(store,"_pool",Conn())
++    monkeypatch.setattr(store,"init_schema",AsyncMock(return_value=True))
++    h=store.PostgresCollection("short_history")
++    monkeypatch.setattr(h,"find_one",AsyncMock(return_value=b))
++    rows=await h.latest_short_window(["AAA","BBB","CCC"],oldest,cutoff)
++    assert rows=={"AAA":a,"BBB":b,"CCC":invalid}
++    h.find_one.assert_awaited_once_with({"ticker":"BBB","ts":{"$gte":oldest,"$lte":cutoff}},sort=[("ts",-1)])
++    assert squeeze._short_change_from_row("CCC",20,invalid,NOW-timedelta(days=60),NOW-timedelta(days=30)) is None
+diff --git a/frontend/src/components/ContractsPage.jsx b/frontend/src/components/ContractsPage.jsx
+--- a/frontend/src/components/ContractsPage.jsx
++++ b/frontend/src/components/ContractsPage.jsx
+@@ -7,8 +7,35 @@
+ 
+ const { accent, accent2, dim, muted, labelLight, hairline, cardBg } = tokens;
+ 
++function awardAmount(amt) {
++  if (amt == null || typeof amt === "boolean" || String(amt).trim() === "") return null;
++  const n = Number(amt);
++  return Number.isFinite(n) ? n : null;
++}
++
++function awardKey(row) {
++  if (row.generated_internal_id) return JSON.stringify(["global", row.generated_internal_id]);
++  if (row.award_id && row.agency && row.recipient) return JSON.stringify(["local", row.agency, row.recipient, row.award_id]);
++  return null;
++}
++
++// All raw mapped rows remain visible. Aggregate only when every amount and
++// identity is present and unique; repeated/conflicting rows are not new awards.
++export function scopedAwardTotal(rows) {
++  const seen = new Set();
++  let sum = 0;
++  for (const row of rows) {
++    const key = awardKey(row), amount = awardAmount(row.amount);
++    if (!key || seen.has(key) || amount == null) return null;
++    seen.add(key);
++    sum += amount;
++  }
++  return rows.length && Number.isFinite(sum) ? sum : null;
++}
++
+ function fmtMoney(amt) {
+-  const n = Number(amt);
++  const n = awardAmount(amt);
++  if (n == null) return "UNKNOWN";
+   if (!Number.isFinite(n)) return "-";
+   if (Math.abs(n) >= 1e9) return `$${(n / 1e9).toFixed(2)}B`;
+   if (Math.abs(n) >= 1e6) return `$${(n / 1e6).toFixed(2)}M`;
+@@ -25,6 +52,7 @@
+   const [contracts, setContracts] = useState([]);
+   const [loading, setLoading] = useState(true);
+   const [loadError, setLoadError] = useState(false);
++  const [receipt, setReceipt] = useState(null);
+   const requestRef = useRef(null);
+   const [days, setDays] = useState(90);
+   const [minAmount, setMinAmount] = useState(1_000_000);
+@@ -49,7 +77,8 @@
+       if (agency) params.append("agency", agency);
+       const r = await axios.get(`${API}/contracts?${params.toString()}`, { signal: controller.signal, timeout: 20000 });
+       if (controller.signal.aborted) return;
+-      if (!Array.isArray(r.data?.contracts)) { setLoadError(true); return; }
++      if (!Array.isArray(r.data?.contracts) || r.data?.display_receipt?.status === "UNAVAILABLE") { setLoadError(true); return; }
++      setReceipt(r.data?.display_receipt || null);
+       setContracts(r.data.contracts.filter(row => row && typeof row === "object").map(row => ({ ...row, sub_awards: Array.isArray(row.sub_awards) ? row.sub_awards.filter(Boolean) : [] })));
+     } catch {
+       if (!controller.signal.aborted) setLoadError(true);
+@@ -58,7 +87,7 @@
+     }
+   }, [days, minAmount, agency]);
+ 
+-  useEffect(() => { setContracts([]); load(); return () => requestRef.current?.abort(); }, [load]);
++  useEffect(() => { setContracts([]); setReceipt(null); load(); return () => requestRef.current?.abort(); }, [load]);
+   useDisplayRefresh(load);
+ 
+   const filtered = useMemo(() => {
+@@ -75,7 +104,7 @@
+   }, [contracts, onlyWithSubs, tickerFilter, textFilter]);
+ 
+   const summary = useMemo(() => {
+-    const total = filtered.reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
++    const total = scopedAwardTotal(filtered);
+     const sorted = [...filtered].sort((a, b) => (b.amount || 0) - (a.amount || 0));
+     const agencies = {};
+     const tickers = {};
+@@ -90,8 +119,8 @@
+       top: sorted[0],
+       mega: filtered.filter(c => (c.amount || 0) >= 1e9).length,
+       subCount,
+-      agencies: Object.entries(agencies).sort((a, b) => b[1] - a[1]).slice(0, 5),
+-      tickers: Object.entries(tickers).sort((a, b) => b[1] - a[1]).slice(0, 10),
++      agencies: total == null ? [] : Object.entries(agencies).sort((a, b) => b[1] - a[1]).slice(0, 5),
++      tickers: Object.entries(tickers).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([ticker, amount]) => [ticker, total == null ? null : amount]),
+     };
+   }, [filtered]);
+ 
+@@ -103,7 +132,7 @@
+     const history = contracts
+       .filter(c => c.ticker === targetTicker)
+       .sort((a, b) => String(b.period_start || "").localeCompare(String(a.period_start || "")));
+-    const historyTotal = history.reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
++    const historyTotal = scopedAwardTotal(history);
+     const agencyMix = {};
+     history.forEach(c => {
+       agencyMix[c.agency || "Unknown"] = (agencyMix[c.agency || "Unknown"] || 0) + (Number(c.amount) || 0);
+@@ -114,18 +143,23 @@
+       targetTicker,
+       history,
+       historyTotal,
+-      agencyMix: Object.entries(agencyMix).sort((a, b) => b[1] - a[1]).slice(0, 4),
++      agencyMix: historyTotal == null ? [] : Object.entries(agencyMix).sort((a, b) => b[1] - a[1]).slice(0, 4),
+     };
+   }, [contracts, focusTicker, summary.top]);
+ 
+   return (
+     <CrtShell title="CONTRACTS - USASPENDING">
+       {loadError && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>Contract source unavailable or malformed. Retained rows are from the last successful request, not a new empty scan.</div>}
++      <div role="status" style={{color: labelLight, marginBottom: 12}}>
++        RESEARCH ONLY — award-search amounts are accumulated values, not new obligations, revenue, or verified announcement dates. Ticker mapping is unverified; returned scope is incomplete.
++        {receipt?.version !== "GOV_AWARD_DISPLAY_V1" && " Legacy or missing source receipt: coverage unknown."}
++        {filtered.length > 0 && summary.total == null && " Aggregate unavailable: repeated/unverified award identity or amount."}
++      </div>
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+-        <Stat label="CONTRACT VALUE" value={fmtMoney(summary.total)} sub={`LAST ${days}D`} color={accent} accentBar />
+-        <Stat label="PRIME AWARDS" value={filtered.length} sub="PUBLIC TICKERS" color={accent2} />
+-        <Stat label="MEGA AWARDS" value={summary.mega} sub=">= $1B" color="#4ade80" />
+-        <Stat label="SUB AWARDS" value={summary.subCount} sub="DISCLOSED NETWORK" color="#fbbf24" />
++        <Stat label="RETURNED AWARD VALUE" value={fmtMoney(summary.total)} sub="NOT INCREMENTAL" color={accent} accentBar />
++        <Stat label="MAPPED ROWS" value={receipt?.status === "RETURNED_SCOPE_ONLY" || filtered.length ? filtered.length : "UNKNOWN"} sub="UNVERIFIED TICKER MAP" color={accent2} />
++        <Stat label="MEGA AWARDS" value={summary.total == null ? "UNKNOWN" : summary.mega} sub=">= $1B" color="#4ade80" />
++        <Stat label="SUB AWARDS" value={filtered.length ? summary.subCount : "UNKNOWN"} sub="PUBLIC MAPPED ROWS ONLY" color="#fbbf24" />
+       </div>
+ 
+       <div style={commandGrid}>
+@@ -140,11 +174,11 @@
+                     {fmtMoney(summary.top.amount)}
+                   </div>
+                   <p style={heroCopy}>
+-                    {summary.top.recipient || "Unknown recipient"} won through {summary.top.agency || "unknown agency"}. {summary.top.description || "Open the row below for award details and subcontractor exposure."}
++                    {summary.top.recipient || "Unknown recipient"} mapped by name to {summary.top.agency || "unknown agency"}. {summary.top.description || "Open the row below for award details and subcontractor exposure."}
+                   </p>
+                 </>
+               ) : (
+-                <p style={heroCopy}>No awards match the active filters.</p>
++                <p style={heroCopy}>No mapped rows available in returned scope; coverage is unknown.</p>
+               )}
+             </div>
+             <div style={miniPanel}>
+@@ -189,7 +223,7 @@
+         <Card title="AGENCY DRILLDOWN" accentColor="#fbbf24">
+           <div style={agencyDrillGrid}>
+             {drilldown.agencyOptions.slice(0, 8).map(name => {
+-              const total = contracts.filter(c => c.agency === name).reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
++              const total = scopedAwardTotal(contracts.filter(c => c.agency === name));
+               return (
+                 <button key={name} type="button" onClick={() => setAgency(name)} style={agencyDrillButton(agency === name)}>
+                   <span>{truncate(name, 34)}</span>
+@@ -227,23 +261,23 @@
+         {loading ? (
+           <div style={{ color: muted, padding: 20 }}>LOADING...</div>
+         ) : !filtered.length ? (
+-          <div style={{ color: muted, padding: 20 }}>No contracts match these filters.</div>
++          <div style={{ color: muted, padding: 20 }}>No returned mapped rows; this is not evidence of no awards.</div>
+         ) : (
+           <table style={{ width: "100%", borderCollapse: "collapse" }}>
+             <thead>
+               <tr>
+-                <th style={th}>TICKER</th><th style={th}>BADGE</th><th style={th}>AMOUNT</th>
+-                <th style={th}>AGENCY</th><th style={th}>DATE</th><th style={th}></th>
++                <th style={th}>TICKER</th><th style={th}>BADGE</th><th style={th}>AWARD AMOUNT</th>
++                <th style={th}>AGENCY</th><th style={th}>PERIOD START</th><th style={th}></th>
+               </tr>
+             </thead>
+             <tbody>
+-              {filtered.map(c => {
+-                const id = c.generated_internal_id || c.award_id;
++              {filtered.map((c, index) => {
++                const id = `${c.generated_internal_id || c.award_id || "unknown"}-${index}`;
+                 const open = expanded === id;
+                 const battleOpen = battleContractId === id;
+                 const subs = c.sub_awards || [];
+                 const publicSubs = subs.filter(s => s.ticker);
+-                const subTotal = subs.reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
++                const subTotal = subs.length && subs.every(s => awardAmount(s.amount) != null) ? subs.reduce((sum, s) => sum + Number(s.amount), 0) : null;
+                 const hiddenSubs = Math.max(0, subs.length - publicSubs.length);
+                 return (
+                   <Fragment key={id}>
+@@ -255,7 +289,7 @@
+                     }}>
+                       <td style={{ ...td, color: accent, fontWeight: 700 }}>${c.ticker}</td>
+                       <td style={td}>
+-                        <span style={badge("#fbbf24")}>CONTRACT</span>
++                        <span style={badge("#fbbf24")}>RESEARCH</span>
+                         {subs.length > 0 && <span style={{ marginLeft: 6, color: "#fbbf24", fontSize: 9, letterSpacing: "0.1em", fontWeight: 700 }}>- {subs.length} SUBS</span>}
+                       </td>
+                       <td style={{ ...td, color: tierColor(c.amount), fontWeight: 700, fontSize: 14 }}>{fmtMoney(c.amount)}</td>
+@@ -274,7 +308,7 @@
+                             <Row k="PERIOD" v={`${c.period_start || "-"} -> ${c.period_end || "-"}`} />
+                             <div style={detailReadGrid}>
+                               <DetailMetric label="Prime Award" value={fmtMoney(c.amount)} />
+-                              <DetailMetric label="Sub Flow Visible" value={fmtMoney(subTotal)} />
++                              <DetailMetric label="Mapped Subaward Value" value={fmtMoney(subTotal)} />
+                               <DetailMetric label="Public Subs" value={publicSubs.length} />
+                               <DetailMetric label="Private/Hidden Subs" value={hiddenSubs} />
+                             </div>
+@@ -308,7 +342,7 @@
+                           )}
+                           <div style={panelTitle}>// SUBCONTRACTORS - {subs.length} ROWS</div>
+                           {!subs.length ? (
+-                            <div style={{ color: muted, fontSize: 11 }}>No subcontractors reported by prime to USASpending.</div>
++                            <div style={{ color: muted, fontSize: 11 }}>No mapped public subaward rows available; coverage unknown.</div>
+                           ) : (
+                             <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                               <thead>
+@@ -319,7 +353,7 @@
+                               </thead>
+                               <tbody>
+                                 {subs.slice().sort((a, b) => (b.amount || 0) - (a.amount || 0)).map((s, i) => {
+-                                  const pct = c.amount ? (s.amount / c.amount * 100) : 0;
++                                  const pct = awardAmount(c.amount) > 0 && awardAmount(s.amount) != null ? (s.amount / c.amount * 100) : null;
+                                   return (
+                                     <tr key={`${s.recipient || "x"}-${s.amount || 0}-${i}`} style={{ borderTop: hairline }}>
+                                       <td style={td}>{s.recipient}</td>
+@@ -331,8 +365,8 @@
+                                         ) : "-"}
+                                       </td>
+                                       <td style={{ ...td, color: "#fff" }}>{fmtMoney(s.amount)}</td>
+-                                      <td style={{ ...td, color: accent2 }}>{pct.toFixed(1)}%</td>
+-                                      <td style={td}>{s.ticker && <span style={badge(accent2)}>SUBCONTRACTOR_WIN</span>}</td>
++                                      <td style={{ ...td, color: accent2 }}>{pct == null ? "UNKNOWN" : `${pct.toFixed(1)}%`}</td>
++                                      <td style={td}>{s.ticker && <span style={badge(accent2)}>UNVERIFIED_MAP</span>}</td>
+                                     </tr>
+                                   );
+                                 })}
+@@ -393,7 +427,7 @@
+         <button type="button" onClick={() => onTicker(ticker)} style={buttonStyle(accent)}>[ FOCUS ]</button>
+       </div>
+       <div style={dossierMetrics}>
+-        <DetailMetric label="Latest Award" value={latest?.period_start?.slice(0, 10) || "-"} />
++        <DetailMetric label="Latest Period Start" value={latest?.period_start?.slice(0, 10) || "-"} />
+         <DetailMetric label="Largest Award" value={fmtMoney(biggest?.amount)} />
+         <DetailMetric label="Subaward Rows" value={subCount} />
+       </div>
+@@ -403,7 +437,7 @@
+           <HeatList rows={agencyMix} total={total} />
+         </div>
+         <div>
+-          <div style={panelTitle}>// RECENT WINS</div>
++          <div style={panelTitle}>// RETURNED AWARD ROWS</div>
+           <div style={historyList}>
+             {rows.slice(0, 4).map((row, i) => (
+               <div key={`${row.award_id || row.generated_internal_id || "award"}-${i}`} style={historyRow}>
+@@ -423,7 +457,7 @@
+ function MoneyFlowBattleCard({ contract }) {
+   const subs = (contract.sub_awards || []).slice().sort((a, b) => (b.amount || 0) - (a.amount || 0));
+   const publicSubs = subs.filter(s => s.ticker).slice(0, 6);
+-  const subTotal = subs.reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
++  const subTotal = subs.length && subs.every(s => awardAmount(s.amount) != null) ? subs.reduce((sum, s) => sum + Number(s.amount), 0) : null;
+   return (
+     <div style={battleGrid}>
+       <SankeyFlowChart contract={contract} publicSubs={publicSubs} subTotal={subTotal} />
+@@ -443,7 +477,7 @@
+ function ContractSummaryModal({ contract, onClose }) {
+   const subs = contract.sub_awards || [];
+   const publicSubs = subs.filter(s => s.ticker);
+-  const subTotal = subs.reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
++  const subTotal = subs.length && subs.every(s => awardAmount(s.amount) != null) ? subs.reduce((sum, s) => sum + Number(s.amount), 0) : null;
+   return (
+     <div style={modalBackdrop} onClick={onClose}>
+       <div style={modalPanel} onClick={e => e.stopPropagation()}>
+@@ -458,7 +492,7 @@
+           <SmallLine k="Recipient" v={contract.recipient || "-"} />
+           <SmallLine k="Agency" v={contract.agency || "-"} />
+           <SmallLine k="Prime Award" v={fmtMoney(contract.amount)} />
+-          <SmallLine k="Sub Flow Visible" v={fmtMoney(subTotal)} />
++          <SmallLine k="Mapped Subaward Value" v={fmtMoney(subTotal)} />
+           <SmallLine k="Public Subs" v={publicSubs.length} />
+           <SmallLine k="Total Subs" v={subs.length} />
+           <SmallLine k="Award ID" v={contract.award_id || "-"} />
+@@ -476,7 +510,7 @@
+               <strong>{fmtMoney(s.amount)}</strong>
+             </div>
+           ))}
+-          {!subs.length && <div style={{ color: muted, fontSize: 12 }}>No subcontractors reported by prime to USASpending.</div>}
++          {!subs.length && <div style={{ color: muted, fontSize: 12 }}>No mapped public subaward rows available; coverage unknown.</div>}
+         </div>
+       </div>
+     </div>
+@@ -484,8 +518,8 @@
+ }
+ 
+ function SankeyFlowChart({ contract, publicSubs, subTotal }) {
+-  const total = Number(contract.amount) || subTotal || 1;
+-  const untraced = Math.max(0, total - subTotal);
++  const total = subTotal;
++  const untraced = 0;
+   const shownSubs = publicSubs.slice(0, 5);
+   const shownSubTotal = shownSubs.reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
+   const otherPublic = Math.max(0, subTotal - shownSubTotal);
+@@ -521,7 +555,7 @@
+ 
+   return (
+     <div style={sankeyWrap}>
+-      <svg viewBox="0 0 980 420" preserveAspectRatio="xMidYMid meet" style={sankeySvg} role="img" aria-label="Contract money flow diagram">
++      <svg viewBox="0 0 980 420" preserveAspectRatio="xMidYMid meet" style={sankeySvg} role="img" aria-label="Research-only reported subaward amounts, not traced cash flow">
+         <defs>
+           <filter id="sankeyGlow" x="-20%" y="-20%" width="140%" height="140%">
+             <feGaussianBlur stdDeviation="2.4" result="blur" />
+@@ -532,8 +566,8 @@
+           </filter>
+         </defs>
+         <rect x="18" y="18" width="944" height="384" fill="rgba(255,255,255,0.015)" stroke="rgba(255,255,255,0.12)" />
+-        <text x="38" y="42" fill={dim} fontSize="10" fontWeight="800" letterSpacing="2">MONEY FLOW MAP</text>
+-        <text x="38" y="66" fill={accent2} fontSize="22" fontWeight="900">{fmtMoney(total)} PRIME AWARD</text>
++        <text x="38" y="42" fill={dim} fontSize="10" fontWeight="800" letterSpacing="2">RETURNED MAPPED SUBAWARD ROWS</text>
++        <text x="38" y="66" fill={accent2} fontSize="22" fontWeight="900">{fmtMoney(total)} REPORTED SUBAWARDS</text>
+ 
+         <path d="M 150 210 C 270 210, 282 210, 402 210" stroke="rgba(251,191,36,0.34)" strokeWidth="74" fill="none" filter="url(#sankeyGlow)" />
+         <path d="M 150 210 C 270 210, 282 210, 402 210" stroke="rgba(255,255,255,0.18)" strokeWidth="1" fill="none" />
+diff --git a/frontend/src/components/Dashboard.jsx b/frontend/src/components/Dashboard.jsx
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -541,8 +541,8 @@
+                           </>)}
+                           <div><span style={{ color: dim }}>LIQ </span><span style={{ color: r.options.contract.liquidity === "GOOD" ? "#4ade80" : r.options.contract.liquidity === "WARN" ? "#fb923c" : "#f87171", fontWeight: 700 }}>{r.options.contract.liquidity}</span></div>
+                           {r.options.flow && (<>
+-                            <div><span style={{ color: dim }}>FLOW </span><span style={{ color: r.options.flow.flow_bias === "BULLISH" ? "#4ade80" : r.options.flow.flow_bias === "BEARISH" ? "#f87171" : muted, fontWeight: 700 }}>{r.options.flow.flow_bias}</span></div>
+-                            <div><span style={{ color: dim }}>P/C </span><span style={{ color: labelLight }}>{r.options.flow.call_put_ratio}</span></div>
++                            <div><span style={{ color: dim }}>FLOW </span><span style={{ color: muted, fontWeight: 700 }}>{r.options.flow.activity_basis === "SCOPED_CONTRACT_COUNTS_ONLY" ? r.options.flow.flow_bias : "UNVERIFIED"}</span></div>
++                            <div><span style={{ color: dim }}>C/P </span><span style={{ color: labelLight }}>{r.options.flow.activity_basis === "SCOPED_CONTRACT_COUNTS_ONLY" ? r.options.flow.call_put_ratio ?? "—" : "—"}</span></div>
+                             <div><span style={{ color: dim }}>CRUSH </span><span style={{ color: r.options.crush_risk === "SEVERE" ? "#f87171" : r.options.crush_risk === "HIGH" ? "#fb923c" : r.options.crush_risk === "LOW" ? "#4ade80" : accent, fontWeight: 700 }}>{r.options.crush_risk}</span></div>
+                           </>)}
+                         </div>
+diff --git a/frontend/src/components/EarningsPage.jsx b/frontend/src/components/EarningsPage.jsx
+--- a/frontend/src/components/EarningsPage.jsx
++++ b/frontend/src/components/EarningsPage.jsx
+@@ -127,7 +127,7 @@
+     setRouteStatus("");
+     try {
+       const res = await axios.post(`${API}/v32/earnings_pm/route`, null, { params: { week_offset: weekOffset, min_score: 58 } });
+-      if (weekRef.current === weekOffset) setRouteStatus(res.data?.ok ? `PM ROUTED ${res.data.routed ?? "-"}` : "PM ROUTE FAILED");
++      if (weekRef.current === weekOffset) setRouteStatus(res.data?.ok ? (res.data.decision_scope === "RESEARCH_ONLY" ? `RESEARCH REVIEW ${res.data.routed ?? "-"} · NO BUY AUTHORITY` : `PM ROUTED ${res.data.routed ?? "-"} · SCOPE UNVERIFIED`) : "PM ROUTE FAILED");
+     } catch {
+       if (weekRef.current === weekOffset) setRouteStatus("PM ROUTE FAILED");
+     } finally {
+diff --git a/frontend/src/components/IntelPage.jsx b/frontend/src/components/IntelPage.jsx
+--- a/frontend/src/components/IntelPage.jsx
++++ b/frontend/src/components/IntelPage.jsx
+@@ -19,7 +19,7 @@
+   SCANNER: 16,
+   CONVICTION: 16,
+   SEC: 14,
+-  CONTRACT: 13,
++  CONTRACT: 0,
+   DARK_HORSE: 12,
+   X_FACTOR: 11,
+   DISCOVERY: 8,
+@@ -122,7 +122,7 @@
+ 
+ function scoreRow(row) {
+   let score = 0;
+-  row.sourceSet.forEach(source => { score += SOURCE_WEIGHTS[source] || 5; });
++  row.sourceSet.forEach(source => { score += SOURCE_WEIGHTS[source] ?? 5; });
+   if (finite(row.pmScore) != null) score += Math.min(18, finite(row.pmScore) / 5);
+   if (row.tradeFloor) score += 12;
+   if (row.signals.length >= 4) score += 8;
+@@ -135,7 +135,7 @@
+ function laneFor(row) {
+   if (row.tradeFloor || ["ACCUMULATE", "STARTER"].includes(row.pmAction) || row.score >= 76) return "ACT NOW";
+   if (row.sourceSet.has("DISCOVERY") && row.sourceSet.size <= 2) return "HIDDEN TAPE";
+-  if (row.catalysts.length || row.sourceSet.has("SEC") || row.sourceSet.has("CONTRACT")) return "CATALYST";
++  if (row.catalysts.length || row.sourceSet.has("SEC")) return "CATALYST";
+   return "WATCH";
+ }
+ 
+@@ -206,7 +206,11 @@
+     const entries = await Promise.allSettled(
+       Object.entries(endpoints).map(async ([key, path]) => {
+         try {
+-          if (!sharedFeeds.has(key)) return [key, (await axios.get(`${API}${path}`, { timeout: 15000, signal: controller.signal })).data];
++          if (!sharedFeeds.has(key)) {
++            const data = (await axios.get(`${API}${path}`, { timeout: 15000, signal: controller.signal })).data;
++            if (key === "contracts" && (!Array.isArray(data?.contracts) || data?.display_receipt?.status === "UNAVAILABLE")) throw new Error("Contract scope unavailable");
++            return [key, data];
++          }
+           const resource = displayResource(`${API}${path}`, 60000);
+           const cached = resource.getSnapshot();
+           if (force || cached.updatedAt == null || Date.now() - cached.updatedAt >= 60000) await resource.refresh(force);
+@@ -284,11 +288,14 @@
+       row.sector = item.sector || row.sector;
+       row.thesis = item.thesis || row.thesis;
+       row.updatedAt = data.scan?.finished_at || data.scan?.created_at || row.updatedAt;
+-      asArray(item.signals).forEach(signal => addUnique(row.signals, signal));
++      asArray(item.signals).filter(signal => !item.gov_summary || !["CONTRACT_SURGE","NEW_WINNER","CONCENTRATION_WIN","CONCENTRATION_WIN_PROVISIONAL","MOMENTUM_STACK","BUDGET_SURGE"].includes(String(signal).trim().toUpperCase())).forEach(signal => addUnique(row.signals, signal));
+       if (item.catalyst_date) addUnique(row.catalysts, `Catalyst ${item.catalyst_date}`);
+       if (item.targets?.upside_blended != null) addUnique(row.reasons, `${percent(item.targets.upside_blended)} blended upside`);
+       if (item.options?.strategy_name) addUnique(row.reasons, item.options.strategy_name);
+-      if (item.gov_summary?.total_30d) addUnique(row.catalysts, `Gov awards ${money(item.gov_summary.total_30d)} in 30D`);
++      if (item.gov_summary) {
++        addSource(row, "CONTRACT", "research only");
++        addUnique(row.reasons, "Government award search context; amount is not incremental obligation. Issuer and publication unverified.");
++      }
+     });
+ 
+     asArray(data.conviction?.top3, "top3").forEach(item => {
+@@ -344,9 +351,9 @@
+     asArray(data.contracts, "contracts").forEach(item => {
+       const row = ensure(map, item.ticker);
+       if (!row) return;
+-      addSource(row, "CONTRACT", money(item.amount));
++      addSource(row, "CONTRACT", "research only");
+       row.company = item.recipient || row.company;
+-      addUnique(row.catalysts, `${item.agency || "Agency"} ${money(item.amount)}`);
++      addUnique(row.reasons, `Research only: ${item.agency || "Agency"} returned award-search amount ${money(item.amount)}; not new obligation; ticker map unverified`);
+       if (item.description) addUnique(row.reasons, item.description);
+     });
+ 
+@@ -426,7 +433,7 @@
+     { key: "pm", label: "PM", count: feedCount(payloads?.pm, "recommendations") },
+     { key: "tradeFloor", label: "Trade Floor", count: feedCount(payloads?.tradeFloor, "db_positions") },
+     { key: "sec", label: "SEC", count: feedCount(payloads?.sec, "filings") },
+-    { key: "contracts", label: "Contracts", count: feedCount(payloads?.contracts, "contracts") },
++    { key: "contracts", label: "Contracts", count: payloads?.contracts?.display_receipt?.status === "RETURNED_SCOPE_ONLY" ? feedCount(payloads?.contracts, "contracts") : null },
+     { key: "xFactor", label: "X Factor (saved)", count:xFactor.known&&!xFactor.stale?xFactor.count:null, labelCount:xFactor.displayCount, limited:xFactor.truncated, sourceStale:xFactor.stale },
+     { key: "georisk", label: "GeoRisk", count: geo.count },
+     { key: "newsIntel", label: "Newswire", count: feedCount(payloads?.newsIntel, "articles") },
+diff --git a/frontend/src/components/IntelTabDisplayAudit.test.jsx b/frontend/src/components/IntelTabDisplayAudit.test.jsx
+--- a/frontend/src/components/IntelTabDisplayAudit.test.jsx
++++ b/frontend/src/components/IntelTabDisplayAudit.test.jsx
+@@ -294,3 +294,19 @@
+   expect(dark.textContent).toContain("CURRENT EVALUATION UNAVAILABLE");
+   expect(dark.textContent).not.toContain("NO PRINTS");
+ });
++
++test("contract search names remain visible but do not contribute catalyst ranking", async () => {
++  fixtures["/contracts?days=90&min_amount=1000000"] = {
++    display_receipt:{status:"RETURNED_SCOPE_ONLY"},
++    contracts:[{ticker:"LMT",amount:100000000,agency:"Fixture",recipient:"Test"},
++               {ticker:"LMT",amount:200000000,agency:"Other",recipient:"Test"}]
++  };
++  await act(async()=>root.render(<IntelPage/>));
++  expect(container.textContent).toContain("$LMT");
++  await clickText("EXPAND");
++  await clickText("OPEN STACK");
++  expect(container.textContent).toContain("Research only:");
++  expect(container.textContent).toContain("not new obligation");
++  expect(container.textContent).not.toContain("ACT NOW1");
++  expect(axios.post).not.toHaveBeenCalled();
++});
+diff --git a/frontend/src/components/ResearchDisplay.test.jsx b/frontend/src/components/ResearchDisplay.test.jsx
+--- a/frontend/src/components/ResearchDisplay.test.jsx
++++ b/frontend/src/components/ResearchDisplay.test.jsx
+@@ -199,3 +199,27 @@
+   expect(container.textContent).not.toContain("DATA MODELRETAINED");
+   expect(container.textContent).not.toContain("BULLISH");
+ });
++
++test("Contracts retains duplicate mapped rows and refuses invented aggregate", async () => {
++  axios.get.mockResolvedValue({data:{display_receipt:{version:"GOV_AWARD_DISPLAY_V1",status:"RETURNED_SCOPE_ONLY"},contracts:[
++    {ticker:"LMT", award_id:"A", recipient:"Fixture", agency:"Test",amount:100},
++    {ticker:"LMT", award_id:"A", recipient:"Fixture", agency:"Test",amount:120},
++    {ticker:"RTX", award_id:"B", recipient:"Other", agency:"Test",amount:null}
++  ]}});
++  await act(async()=>{root.render(<ContractsPage/>);await flush();});
++  expect(container.querySelectorAll('[data-testid^="contract-"]').length).toBe(3);
++  expect(container.textContent).toContain("RETURNED AWARD VALUEUNKNOWN");
++  expect(container.textContent).toContain("RESEARCH ONLY");
++  expect(container.textContent).toContain("Aggregate unavailable");
++});
++
++test("Contracts does not replace retained rows with provider-unavailable empty data", async () => {
++  axios.get.mockResolvedValue({data:{display_receipt:{version:"GOV_AWARD_DISPLAY_V1",status:"RETURNED_SCOPE_ONLY"},contracts:[
++    {ticker:"LMT",award_id:"A",recipient:"Fixture",agency:"Test",amount:100}
++  ]}});
++  await act(async()=>{root.render(<ContractsPage/>);await flush();});
++  axios.get.mockResolvedValue({data:{display_receipt:{status:"UNAVAILABLE"},contracts:[]}});
++  await act(async()=>{container.querySelector('[data-testid="contracts-apply"]').click();await flush();});
++  expect(container.textContent).toContain("Contract source unavailable");
++  expect(container.querySelectorAll('[data-testid^="contract-"]').length).toBe(1);
++});
+diff --git a/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx b/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx
+--- a/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx
++++ b/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx
+@@ -204,3 +204,11 @@
+   expect(host.textContent).toContain("0 BULLISH");
+   expect(host.textContent).toContain("BIASNEUTRAL");
+ });
++
++test("earnings PM research response is visibly not buy authority", async () => {
++  axios.post.mockResolvedValue({ data: { ok: true, routed: 2, decision_scope: "RESEARCH_ONLY" } });
++  await mount(EarningsPage);
++  await click(button("ROUTE TO PM"));
++  expect(host.textContent).toContain("RESEARCH REVIEW 2");
++  expect(host.textContent).toContain("NO BUY AUTHORITY");
++});
+diff --git a/frontend/src/components/TickerDisplay.test.jsx b/frontend/src/components/TickerDisplay.test.jsx
+--- a/frontend/src/components/TickerDisplay.test.jsx
++++ b/frontend/src/components/TickerDisplay.test.jsx
+@@ -106,7 +106,7 @@
+   const data={
+     "/api/ticker/AAA":{ticker:"AAA",price:12.5,signals:[],times_found:0},
+     "/api/options/AAA":{ticker:"AAA",options:{strategy:"NONE",iv_rank:0,iv_label:"LOW"}},
+-    "/api/flow/AAA":{ticker:"AAA",flow:{flow_evidence:"OBSERVED",flow_bias:"NEUTRAL",total_call_volume:0,total_put_volume:0,call_put_ratio:0}},
++    "/api/flow/AAA":{ticker:"AAA",flow:{flow_evidence:"OBSERVED",activity_basis:"SCOPED_CONTRACT_COUNTS_ONLY",flow_bias:"NEUTRAL",total_call_volume:0,total_put_volume:0,call_put_ratio:0}},
+     "/api/pm/company/AAA?limit=12":{ok:false,ticker:"AAA",profile:null,decisions:[],observations:[],data_role:"pm_memory_and_decision_audit"},
+   };
+   axios.get.mockImplementation(url=>Promise.resolve({data:data[url]||{}}));
+diff --git a/frontend/src/components/TickerPage.jsx b/frontend/src/components/TickerPage.jsx
+--- a/frontend/src/components/TickerPage.jsx
++++ b/frontend/src/components/TickerPage.jsx
+@@ -302,21 +302,13 @@
+               <div role="status" style={{ color: muted, fontSize: 13 }}>{sourceStatus.flow === "loading" ? "Flow data loading..." : sourceStatus.flow === "unavailable" ? "Flow source unavailable." : "No flow data returned."}</div>
+             ) : (
+               <>
+-                <Row k="FLOW BIAS" v={flow.flow_bias}
+-                     c={flow.flow_bias === "BULLISH" ? "#4ade80"
+-                         : flow.flow_bias === "BEARISH" ? "#f87171" : accent} />
+-                <Row k="CALL VOLUME" v={flow.total_call_volume?.toLocaleString() ?? "—"} />
+-                <Row k="PUT VOLUME" v={flow.total_put_volume?.toLocaleString() ?? "—"} />
+-                <Row k="C/P RATIO" v={flow.call_put_ratio ?? "—"} c={accent} />
+-                <Row k="CALL VOL/OI" v={flow.call_volume_ratio ?? "—"} />
+-                {flow.call_sweep && (
+-                  <div style={{ marginTop: 12, padding: "8px 12px",
+-                                 background: "rgba(45,212,191,0.07)",
+-                                 borderLeft: "2px solid #2dd4bf", color: "#2dd4bf",
+-                                 fontWeight: 700, fontSize: 12 }}>
+-                    🔥 CALL SWEEP DETECTED
+-                  </div>
+-                )}
++                <Row k="FLOW ACTIVITY" v={flow.activity_basis === "SCOPED_CONTRACT_COUNTS_ONLY" ? flow.flow_bias : "UNVERIFIED"} c={accent} />
++                <Row k="TRADE DIRECTION" v="UNVERIFIED" />
++                <Row k="CALL VOLUME" v={flow.activity_basis === "SCOPED_CONTRACT_COUNTS_ONLY" ? flow.total_call_volume?.toLocaleString() ?? "—" : "—"} />
++                <Row k="PUT VOLUME" v={flow.activity_basis === "SCOPED_CONTRACT_COUNTS_ONLY" ? flow.total_put_volume?.toLocaleString() ?? "—" : "—"} />
++                <Row k="C/P RATIO" v={flow.activity_basis === "SCOPED_CONTRACT_COUNTS_ONLY" ? flow.call_put_ratio ?? "—" : "—"} c={accent} />
++                <Row k="CALL VOL/OI" v={flow.activity_basis === "SCOPED_CONTRACT_COUNTS_ONLY" ? flow.call_volume_ratio ?? "—" : "—"} />
++                <div style={{color:muted,fontSize:12}}>Research only. Volume/OI do not identify buyer side or a sweep.</div>
+               </>
+             )}
+           </Card>
