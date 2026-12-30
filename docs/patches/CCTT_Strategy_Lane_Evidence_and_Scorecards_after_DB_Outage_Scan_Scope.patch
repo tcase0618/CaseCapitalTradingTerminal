@@ -1,0 +1,693 @@
+diff --git a/backend/services/day2_setup.py b/backend/services/day2_setup.py
+--- a/backend/services/day2_setup.py
++++ b/backend/services/day2_setup.py
+@@ -131,6 +131,20 @@
+         return False
+ 
+ 
++def current_hold_mark(row, *, now):
++    """Current source eligibility is distinct from an original valid sequence.
++
++    A retained completed-session receipt can describe historical discovery
++    without establishing a live hold. Match Red Green/Serial's five-minute
++    Public mark bound; a fallback price or a fresh scan clock is not a quote.
++    """
++    mark_at = timestamp(row.get("price_timestamp"))
++    return bool(row.get("price_source") in {"public_quote", "public_quote_mid"}
++                and number(row.get("price")) is not None
++                and mark_at is not None
++                and timedelta(0) <= now - mark_at <= timedelta(minutes=5))
++
++
+ def routed_day2(row):
+     scanner = row.get("strategy_scanner")
+     scanner = scanner if isinstance(scanner, dict) else {}
+@@ -158,7 +172,8 @@
+             or row.get("read_only") or scanner.get("read_only")
+             or row.get("pm_routable") is not True or scanner.get("pm_routable") is not True):
+         return True
+-    return not retained_sequence(raw, now=now)
++    now = now or datetime.now(timezone.utc)
++    return not (current_hold_mark(raw, now=now) and retained_sequence(raw, now=now))
+ 
+ 
+ async def enrich(rows, *, now=None):
+diff --git a/backend/services/equity_shadow_lab.py b/backend/services/equity_shadow_lab.py
+--- a/backend/services/equity_shadow_lab.py
++++ b/backend/services/equity_shadow_lab.py
+@@ -4,6 +4,7 @@
+ import asyncio
+ import hashlib
+ import math
++from statistics import median
+ from collections import defaultdict
+ from datetime import datetime, timedelta, timezone
+ from typing import Any
+@@ -11,6 +12,7 @@
+ from .db import get_db
+ 
+ VERSION = "equity-shadow-v1"
++ATTRIBUTION_VERSION = "origin-and-lane-v2"
+ HORIZONS = (1, 3, 5, 10)
+ COST_BPS = (25, 100, 250)
+ MIN_BIN_SAMPLES = 30
+@@ -91,6 +93,8 @@
+ def calibration_for(row: dict, strategy: str, report: dict, now: datetime, *, variant: str = "raw") -> dict:
+     result = {"status": "INSUFFICIENT_DATA", "probability": None, "execution_effect": "none",
+               "target": "next_CORE_open_to_3_session_close_net_100bps_positive", "score_is_probability": False}
++    if report.get("attribution_version") != ATTRIBUTION_VERSION:
++        return result
+     bucket = score_bin(row.get("pm_score") if variant == "raw" else evidence_audit(row)["shadow_overlap_adjusted_points"])
+     try:
+         if timestamp(report["generated_at"]) >= now:
+@@ -124,14 +128,17 @@
+         ticker = str(row.get("ticker") or "").strip().upper()
+         if not ticker or str(row.get("direction") or "BULLISH").upper() in {"BEARISH", "SHORT", "PUT"}:
+             continue
+-        for strategy in strategy_ids(row):
++        lanes = strategy_ids(row)
++        single_lane = origin == "PM" and len(lanes) == 1
++        for strategy in lanes:
+             if origin == "DISCOVERY" and strategy.startswith("options_"):
+                 continue
+-            identity = hashlib.sha256(f"{VERSION}|{now.date()}|{strategy}|{ticker}".encode()).hexdigest()[:28]
++            identity = hashlib.sha256(f"{VERSION}|{ATTRIBUTION_VERSION}|{origin}|{now.date()}|{strategy}|{ticker}".encode()).hexdigest()[:28]
+             doc = {"_id": identity, "observation_id": identity, "version": VERSION, "ticker": ticker,
+                    "strategy_id": strategy, "cycle_id": cycle_id, "observed_at": now.isoformat(),
+                    "action": str(row.get("action") or "WATCH").upper(), "pm_score": number(row.get("pm_score")),
+-                   "score_scope": "merged_PM_row_not_strategy_specific_probability",
++                   "score_scope": "single_recorded_PM_lane" if single_lane else "merged_PM_row_not_strategy_specific_probability",
++                   "attribution_version": ATTRIBUTION_VERSION,
+                    "case_score": number(row.get("case_score")), "evidence_audit": evidence_audit(row),
+                    "calibration_at_observation": calibration_for(row, strategy, report, now),
+                    "overlap_calibration_at_observation": calibration_for(row, strategy, report, now, variant="overlap_adjusted"),
+@@ -153,7 +160,12 @@
+             if origin == 'DISCOVERY':
+                 doc['action'] = 'DISCOVERED_RESEARCH'
+                 doc['score_scope'] = 'discovery_not_a_PM_approval'
+-            doc['watch_policy_snapshot'] = watch_policy_review.snapshot(row,strategy,watch_review,now)
++            # Do not replicate a merged PM score, approval or watch-policy prediction
++            # into every constituent strategy as if each independently qualified.
++            if not single_lane:
++                doc["calibration_at_observation"] = {"status": "UNVERIFIABLE_ATTRIBUTION", "probability": None, "execution_effect": "none"}
++                doc["overlap_calibration_at_observation"] = dict(doc["calibration_at_observation"])
++            doc['watch_policy_snapshot'] = watch_policy_review.snapshot(row,strategy,watch_review,now) if single_lane else None
+             await db.equity_shadow_observations.update_one({"_id": identity}, {"$setOnInsert": doc}, upsert=True)
+             count += 1
+     return {"mode": "SHADOW_ONLY", "observations_considered": count, "execution_effect": "none", "origin": origin, "truncated_rows": max(0,len(rows)-2000)}
+@@ -242,13 +254,23 @@
+     return results
+ 
+ 
++def attribution_population(row):
++    if row.get("attribution_version") != ATTRIBUTION_VERSION:
++        return "LEGACY_UNVERIFIED"
++    if row.get("origin") == "DISCOVERY":
++        return "DISCOVERY_ONLY"
++    if row.get("origin") == "PM" and row.get("score_scope") == "single_recorded_PM_lane":
++        return "PM_SINGLE_LANE"
++    return "PM_POOLED_UNVERIFIED"
++
++
+ def report(observations: list[dict], now: datetime) -> dict:
+     """Use nonoverlapping ten-session episodes per ticker/strategy for metrics."""
+     groups = defaultdict(list)
+     for row in observations:
+         outcomes = [o for o in row.get("outcomes") or [] if timestamp(o["window_end_at"]) <= now and timestamp(o["resolved_at"]) <= now]
+         if any(o.get("horizon_sessions") == 10 for o in outcomes):
+-            groups[(row["strategy_id"], row["ticker"])].append({**row, "outcomes": outcomes})
++            groups[(row["strategy_id"], row["ticker"], attribution_population(row))].append({**row, "outcomes": outcomes})
+     independent = []
+     for rows in groups.values():
+         previous_end = None
+@@ -262,9 +284,10 @@
+     for row in independent:
+         for outcome in row["outcomes"]:
+             horizon = outcome["horizon_sessions"]
+-            stratum = "APPROVED" if row["action"] in {"STARTER", "ACCUMULATE"} else "NOT_APPROVED"
++            population = attribution_population(row)
++            stratum = ("APPROVED" if row["action"] in {"STARTER", "ACCUMULATE"} else "NOT_APPROVED") if population == "PM_SINGLE_LANE" else population
+             scorecards[(row["strategy_id"], horizon, stratum)].append((row, outcome))
+-            if horizon == 3:
++            if horizon == 3 and population == "PM_SINGLE_LANE":
+                 for variant, score in [("raw", row.get("pm_score")), ("overlap_adjusted", (row.get("evidence_audit") or {}).get("shadow_overlap_adjusted_points"))]:
+                     bucket = score_bin(score)
+                     if bucket is not None:
+@@ -286,6 +309,8 @@
+                             "status": "SHADOW_ESTIMATE" if n >= MIN_BIN_SAMPLES and entry_days >= MIN_BIN_ENTRY_DAYS and tickers >= MIN_BIN_TICKERS else "INSUFFICIENT_DATA"}
+     forward = defaultdict(list)
+     for row in independent:
++        if attribution_population(row) != "PM_SINGLE_LANE":
++            continue
+         three = next((o for o in row["outcomes"] if o["horizon_sessions"] == 3), None)
+         if not three:
+             continue
+@@ -312,6 +337,9 @@
+                        if all(str(cost) in o["returns"]["time_exit"] and str(cost) in o["returns"]["daily_ratchet"] for _, o in samples)}
+         cards.append({"strategy_id": strategy, "horizon_sessions": horizon, "selection_population": stratum, "episodes": len(samples),
+                       "baseline_mean_net_pct": sum(baseline)/len(samples),
++                      "wins": sum(v > 0 for v in baseline), "losses": sum(v < 0 for v in baseline),
++                      "flat": sum(v == 0 for v in baseline),
++                      "median_net_pct": median(baseline),
+                       "daily_ratchet_mean_net_pct": sum(ratchet)/len(samples),
+                       "relative_strength_mean_per_opportunity_pct": sum(rs_values)/len(samples),
+                       "relative_strength_ratchet_mean_per_opportunity_pct": sum(rs_ratchet)/len(samples),
+@@ -327,18 +355,25 @@
+     from .watch_policy_review import forward_cards
+     from .strategy_cohort_review import forward_cards as cohort_cards
+     return {"version": VERSION, "mode": "SHADOW_ONLY", "generated_at": now.isoformat(),
+-            "watch_policy_forward_scorecards": forward_cards(independent),
+-            "strategy_case_scorecards": cohort_cards(independent),
++            "attribution_version": ATTRIBUTION_VERSION,
++            "watch_policy_forward_scorecards": forward_cards([r for r in independent if attribution_population(r) == "PM_SINGLE_LANE"]),
++            "strategy_case_scorecards": cohort_cards([r for r in independent if attribution_population(r) == "DISCOVERY_ONLY"]),
+             "execution_effect": "none", "automatic_promotion": False, "raw_observations": len(observations),
+-            "nonoverlapping_mature_episodes": len(independent), "minimum_calibration_bin_samples": MIN_BIN_SAMPLES,
++            "nonoverlapping_mature_episodes": len(independent),
++            "mature_episode_count_basis": "within_attribution_population_not_additive_across_populations",
++            "distinct_mature_strategy_ticker_entry_windows": len({(r["strategy_id"],r["ticker"],timestamp(r["entry_at"])) for r in independent}),
++            "minimum_calibration_bin_samples": MIN_BIN_SAMPLES,
+             "calibration": calibration, "forward_calibration_evaluation": calibration_evaluation, "strategy_scorecards": cards,
+             "strategy_coverage": [{"strategy_id": strategy,
+                                    "observations": sum(r["strategy_id"] == strategy for r in observations),
+-                                   "mature_episodes": sum(r["strategy_id"] == strategy for r in independent)} for strategy in strategies],
+-            "recent_evidence": [{key: r.get(key) for key in ("ticker", "strategy_id", "observed_at", "pm_score", "evidence_audit", "calibration_at_observation", "status")}
++                                   "mature_episodes": sum(r["strategy_id"] == strategy for r in independent),
++                                   "mature_by_population": {p: sum(r["strategy_id"] == strategy and attribution_population(r) == p for r in independent)
++                                      for p in ("DISCOVERY_ONLY", "PM_SINGLE_LANE", "PM_POOLED_UNVERIFIED", "LEGACY_UNVERIFIED")}} for strategy in strategies],
++            "recent_evidence": [{key: r.get(key) for key in ("ticker", "strategy_id", "observed_at", "pm_score", "origin", "score_scope", "attribution_version", "evidence_audit", "calibration_at_observation", "status")}
+                                 for r in sorted(observations, key=lambda r: r["observed_at"], reverse=True)[:20]],
+             "limitations": ["Ten-session common maturity and overlap purging reduce sample size.",
+-                            "Repeated ticker/date clusters across strategies are still correlated.",
++                            "Repeated ticker/date clusters across strategies and origins are still correlated; populations must not be added as independent trades.",
++                            "Single recorded PM lane is not verified independent qualification; pooled and legacy rows are excluded from calibration.",
+                             "Daily prior-session ratchets are not an executable intraday replay.",
+                             "Raw PM points are not probabilities. No automatic weight or gate changes."]}
+ 
+diff --git a/backend/services/lottery.py b/backend/services/lottery.py
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -93,7 +93,8 @@
+     if has_catalyst:
+         fits.append("CATALYST_RUNNER")
+     from . import day2_setup
+-    day2_qualified = bool(has_momentum and (has_volume or has_rotation) and day2_setup.retained_sequence(row, now=now))
++    day2_qualified = bool(has_momentum and (has_volume or has_rotation) and day2_setup.retained_sequence(row, now=now)
++                          and day2_setup.current_hold_mark(row, now=now))
+     if day2_qualified:
+         fits.append("DAY2_CONTINUATION")
+     if (has_volume and _num(components.get("rvol"), 0) >= 9) or _num(components.get("rotation"), 0) >= 6:
+diff --git a/backend/services/pharma.py b/backend/services/pharma.py
+--- a/backend/services/pharma.py
++++ b/backend/services/pharma.py
+@@ -1278,6 +1278,9 @@
+ 
+     snap = row.get("option_snapshot") or {}
+     chain = snap.get("chain") or {}
++    row_rank = _finite_score_number(row.get("iv_rank"), maximum=100)
++    chain_rank = _finite_score_number(chain.get("iv_rank"), maximum=100)
++    effective_rank = chain_rank if chain_rank is not None else row_rank
+     contract = snap.get("contract") or {}
+     if snap.get("ok") and contract:
+         opts = {
+@@ -1293,7 +1296,7 @@
+             "spot": chain.get("spot") or price,
+             "expiration": contract.get("expiration") or chain.get("expiration_selected"),
+             "contract": contract,
+-            "crush_risk": "HIGH" if float(chain.get("iv_rank") or row.get("iv_rank") or 50) >= 70 else "MODERATE",
++            "crush_risk": ("UNKNOWN" if effective_rank is None else "HIGH" if effective_rank >= 70 else "MODERATE"),
+             "crush_recommendation": "Defined premium only; reassess before catalyst and never hold through FDA binary without PM approval.",
+         }
+     else:
+@@ -1311,7 +1314,7 @@
+         risk_score += 8.0
+     if not snap.get("ok"):
+         risk_score += 8.0
+-    if float(row.get("iv_rank") or 50) >= 70:
++    if row_rank is not None and row_rank >= 70:
+         risk_score += 8.0
+     risk_score = min(85.0, risk_score)
+ 
+@@ -1332,7 +1335,7 @@
+         "sector": "Healthcare",
+         "risk": {"score": risk_score, "level": "HIGH", "stop_loss": stop},
+         "options": opts,
+-        "time_target": {"target_date": row.get("pdufa_date"), "days_remaining": row.get("days_until") or 30},
++        "time_target": {"target_date": row.get("pdufa_date"), "days_remaining": _event_days_remaining(row)},
+         "pharma": {
+             "drug": row.get("drug"),
+             "indication": row.get("indication"),
+@@ -1393,16 +1396,26 @@
+         return default
+ 
+ 
+-def _date_from_iso(value: Any) -> datetime | None:
+-    if not value:
++def _event_days_remaining(row: dict[str, Any]) -> int | None:
++    """Use the actual disclosed event date, not a retained countdown."""
++    value = row.get("pdufa_date")
++    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+         return None
+     try:
+-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+-    except Exception:
+-        try:
+-            return datetime.fromisoformat(str(value)[:10])
+-        except Exception:
+-            return None
++        return (datetime.fromisoformat(value).date() - _now().date()).days
++    except ValueError:
++        return None
++
++
++def _evaluation_timestamp(value: Any) -> datetime | None:
++    # A date-only/timezone-less/malformed clock cannot establish freshness.
++    if not isinstance(value, str):
++        return None
++    try:
++        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
++    except ValueError:
++        return None
++    return parsed if parsed.tzinfo is not None else None
+ 
+ 
+ def pharma_data_gate(row: dict[str, Any]) -> dict[str, Any]:
+@@ -1418,14 +1431,12 @@
+         blockers.append("event_identity_unverified")
+     sources.append({"key": "ticker_match", "status": "PASS" if ticker else "BLOCK", "detail": ticker or "-"})
+ 
+-    pdufa_date = str(row.get("pdufa_date") or "").strip()
+-    parsed_pdufa = _date_from_iso(pdufa_date)
+-    if not parsed_pdufa:
++    days_until = _event_days_remaining(row)
++    if days_until is None:
+         blockers.append("missing_pdufa_date")
+     else:
+-        days_until = (parsed_pdufa.date() - _now().date()).days
+         if days_until < 0:
+-            warnings.append("pdufa_date_elapsed")
++            blockers.append("pdufa_date_elapsed")
+         if days_until > 365:
+             warnings.append("pdufa_date_far_out")
+     source_name = row.get("source") or row.get("data_quality") or "unknown"
+@@ -1434,7 +1445,7 @@
+     if source_status == "WARN":
+         warnings.append("calendar_source_fallback")
+ 
+-    price = _as_float(row.get("current_price"))
++    price = _finite_score_number(row.get("current_price"))
+     if price is None or price <= 0:
+         blockers.append("missing_live_price")
+     sources.append({"key": "price", "status": "PASS" if price and price > 0 else "BLOCK", "detail": price})
+@@ -1489,17 +1500,19 @@
+         "detail": snap.get("status") or snap.get("reason") or "-",
+     })
+ 
+-    evaluated_at = _date_from_iso(row.get("evaluated_at") or row.get("updated_at") or row.get("created_at"))
++    # Do not substitute a later storage/write clock for the original evaluation.
++    evaluated_at = _evaluation_timestamp(row.get("evaluated_at"))
+     age_hours = None
+     if evaluated_at:
+-        if evaluated_at.tzinfo is None:
+-            evaluated_at = evaluated_at.replace(tzinfo=timezone.utc)
+-        age_hours = round((_now() - evaluated_at).total_seconds() / 3600, 2)
+-        if age_hours > 24:
++        age_sec = (_now() - evaluated_at).total_seconds()
++        age_hours = round(age_sec / 3600, 2)
++        if age_sec < 0:
++            blockers.append("future_evaluation_timestamp")
++        elif age_sec > 24 * 3600:
+             warnings.append("pharma_row_stale_gt_24h")
+     else:
+         warnings.append("missing_evaluation_timestamp")
+-    sources.append({"key": "freshness", "status": "PASS" if age_hours is not None and age_hours <= 24 else "WARN", "detail": age_hours})
++    sources.append({"key": "freshness", "status": "PASS" if age_hours is not None and 0 <= age_sec <= 24 * 3600 else "WARN", "detail": age_hours})
+ 
+     decision = "BLOCK" if blockers else "WATCH" if warnings else "PASS"
+     score = 100 - (len(blockers) * 25) - (len(warnings) * 6) - (len(neutralized) * 2)
+@@ -1511,23 +1524,27 @@
+         "neutralized_exhibits": sorted(set(neutralized)),
+         "sources": sources,
+         "age_hours": age_hours,
++        "days_until": days_until,
+     }
+ 
+ 
+ def pharma_strategy_read(row: dict[str, Any]) -> dict[str, Any]:
+     score = _as_float(row.get("binary_event_score"), 0) or 0
+-    days = _as_float(row.get("days_until"), 999) or 999
+-    iv_rank = _as_float(row.get("iv_rank"), 50) or 50
++    days = _event_days_remaining(row)
++    iv_rank = _finite_score_number(row.get("iv_rank"), maximum=100)
+     snap = row.get("option_snapshot") or {}
+     contract = snap.get("contract") or {}
+     data_gate = row.get("data_gate") or pharma_data_gate(row)
+     if data_gate.get("decision") == "BLOCK":
+         lane = "DATA_BLOCK"
+         strategy = "PASS_UNTIL_DATA_CLEAN"
++    elif days is None:
++        lane = "DATA_BLOCK"
++        strategy = "PASS_UNTIL_DATA_CLEAN"
+     elif days <= 7:
+         lane = "BINARY_WINDOW"
+         strategy = "DEFINED_PREMIUM_ONLY"
+-    elif iv_rank >= 70:
++    elif iv_rank is not None and iv_rank >= 70:
+         lane = "EXPENSIVE_VOL"
+         strategy = "DEBIT_SPREAD_OR_PASS"
+     elif score >= 80 and snap.get("ok") and contract:
+@@ -1592,6 +1609,7 @@
+             "authority": "SHADOW_RESEARCH_ONLY",
+             "clinical_probability_calibrated": False,
+         }
++    hydrated["days_until"] = _event_days_remaining(hydrated)
+     hydrated["data_gate"] = pharma_data_gate(hydrated)
+     hydrated["strategy_read"] = pharma_strategy_read(hydrated)
+     hydrated["scenario"] = pharma_scenario_model(hydrated)
+diff --git a/backend/services/scanner.py b/backend/services/scanner.py
+--- a/backend/services/scanner.py
++++ b/backend/services/scanner.py
+@@ -797,16 +797,36 @@
+     # can render badges inline
+     earnings_tickers = set()
+     earnings_by_ticker: dict[str, dict[str, Any]] = {}
++    earnings_events: dict[str, list[dict[str, Any]]] = {}
+     for day_rows in (earnings_week.get("by_day") or {}).values():
+-        for r in day_rows:
+-            earnings_tickers.add(r["ticker"])
+-            earnings_by_ticker[r["ticker"]] = r
++        for er in day_rows:
++            if isinstance(er, dict) and er.get("ticker"):
++                earnings_events.setdefault(er["ticker"], []).append(er)
++    # Never select the last arbitrarily ordered calendar row for an issuer.
++    # A conflicting event is retained for research, not an independent
++    # conviction/lottery earnings input. One unambiguous scheduled event
++    # retains the pre-existing calendar (not confirmed surprise) semantics.
++    for ticker, events in earnings_events.items():
++        if (len(events) == 1 and events[0].get("earnings_date")
++                and not events[0].get("identity_conflict")
++                and not events[0].get("conflicting_dates")):
++            earnings_tickers.add(ticker)
++            earnings_by_ticker[ticker] = events[0]
+     for r in final:
+         t = r["ticker"]
+         if t in dh_by_ticker:
+             r["dark_horse"] = dh_by_ticker[t]
+         if t in xf_by_ticker:
+             r["x_factor"] = xf_by_ticker[t]
++        if t in earnings_events:
++            r["earnings_overlay_evidence"] = {
++                "status": ("SINGLE_CALENDAR_EVENT" if t in earnings_tickers
++                           else "AMBIGUOUS_EVENT"),
++                "events": [{k: er.get(k) for k in (
++                    "earnings_date", "fiscal_date_ending", "date_status",
++                    "identity_conflict", "conflicting_dates", "calendar_sources",
++                )} for er in earnings_events[t]],
++            }
+         if t in earnings_tickers:
+             r["earnings_this_week"] = True
+             er = earnings_by_ticker.get(t) or {}
+diff --git a/backend/tests/test_core_earnings_overlay_binding_j92.py b/backend/tests/test_core_earnings_overlay_binding_j92.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_core_earnings_overlay_binding_j92.py
+@@ -0,0 +1,42 @@
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import scanner, conviction
++
++
++@pytest.mark.asyncio
++async def test_conflicting_earnings_events_never_earn_overlay_points(monkeypatch):
++    event_rows = [
++        {"ticker": "VALID", "earnings_date": "2026-12-30"},
++        {"ticker": "AMB", "earnings_date": "2026-12-30"},
++        {"ticker": "CONFLICT", "earnings_date": "2026-12-30", "identity_conflict": True},
++        {"ticker": "DISPUTED", "earnings_date": "2026-12-30", "conflicting_dates": ["2026-12-31"]},
++    ]
++    second = {"ticker": "AMB", "earnings_date": "2026-12-31"}
++    for obj, method, value in [
++        (scanner.x_factor, "batch_evaluate", []),
++        (scanner.x_factor, "discovery_candidates", []),
++        (scanner.macro_pulse, "upcoming_events", []),
++        (scanner.earnings_engine, "current_week_with_probability", {"by_day":{"WEDNESDAY":event_rows,"THURSDAY":[second]}}),
++        (scanner.lottery, "evaluate_for_scan", []),
++        (scanner.lottery, "log_picks", None),
++    ]:
++        monkeypatch.setattr(obj, method, AsyncMock(return_value=value))
++    db = SimpleNamespace(max_conviction_picks=SimpleNamespace(update_one=AsyncMock()),
++                         narrative_lock_alerts=SimpleNamespace(update_one=AsyncMock()))
++    monkeypatch.setattr(conviction, "get_db", lambda: db)
++    monkeypatch.setattr(conviction, "log_activity", AsyncMock())
++    rows=[{"ticker":t, "signal_score":70} for t in ("VALID","AMB","CONFLICT","DISPUTED","OTHER")]
++    out=await scanner._run_v32_pipeline(rows)
++    seen={r["ticker"]:r for r in rows}
++    assert len(seen)==5 and all(r["signal_score"]==70 for r in rows)
++    assert seen["VALID"]["earnings_this_week"] is True
++    assert seen["VALID"]["earnings_overlay_evidence"]["status"]=="SINGLE_CALENDAR_EVENT"
++    assert out["max_conviction"]["top3"][0]["conviction_score"]==3
++    for ticker in ("AMB","CONFLICT","DISPUTED"):
++        r=seen[ticker]
++        assert not r.get("earnings_this_week") and not r.get("earnings_row")
++        assert r["earnings_overlay_evidence"]["status"]=="AMBIGUOUS_EVENT"
++        assert not r.get("max_conviction")
++    assert len(seen["AMB"]["earnings_overlay_evidence"]["events"])==2
++    assert out["earnings_summary"]["by_day_counts"]=={"WEDNESDAY":4,"THURSDAY":1}
+diff --git a/backend/tests/test_day2_sequence_and_attribution.py b/backend/tests/test_day2_sequence_and_attribution.py
+--- a/backend/tests/test_day2_sequence_and_attribution.py
++++ b/backend/tests/test_day2_sequence_and_attribution.py
+@@ -20,7 +20,7 @@
+ 
+ 
+ def mark(**extra):
+-    return {"ticker": "ABC", "price": 13, "price_timestamp": NOW.isoformat(),
++    return {"ticker": "ABC", "price": 13, "price_timestamp": NOW.isoformat(), "price_source": "public_quote",
+             "signal_groups": ["MOMENTUM", "VOLUME"], "components": {"gap_surge": 13, "rvol": 9}, **extra}
+ 
+ 
+@@ -313,7 +313,7 @@
+     clean = mark()
+     clean["day2_setup"] = day2.classify(clean, BOOK, NOW, SESSIONS)
+     row = {**clean, "source_scan":"lottery_day2_continuation",
+-           "entry_reprice_contract":{"price":13,"price_timestamp":NOW.isoformat(),"price_source":None,
++           "entry_reprice_contract":{"price":13,"price_timestamp":NOW.isoformat(),"price_source":"public_quote",
+                                     "day2_setup":deepcopy(clean["day2_setup"]),"frozen_at":NOW.isoformat()}}
+     now = NOW + timedelta(seconds=1)
+     quote = {"bid":bid,"ask":ask,"limit_price":limit,"quote_time":now.isoformat()}
+@@ -328,3 +328,26 @@
+     assert day2.final_quote_review({**row,"rebound_entry_policy":{"version":"rebound-entry-v2"}},quote,now=now)["status"]=="UNKNOWN"
+     assert day2.final_quote_review({**row,"source_scan":"lottery_supernova"},quote,now=now)["status"]=="NOT_APPLICABLE"
+     assert day2.final_quote_review(row,quote,now=now+timedelta(minutes=5))["status"]=="UNKNOWN"
++
++@pytest.mark.parametrize("age,source,expected", [
++    (0, "public_quote", True), (300, "public_quote_mid", True),
++    (301, "public_quote", False), (3600, "public_quote", False),
++    (0, "finviz", False), (0, None, False),
++])
++def test_day2_recheck_retains_discovery_without_stale_or_fallback_current_hold(monkeypatch, age, source, expected):
++    from datetime import timedelta
++    earlier = NOW - timedelta(seconds=age)
++    raw = mark(price_source=source, price_timestamp=earlier.isoformat(),
++               score=90, eligible=True)
++    raw["day2_setup"] = day2.classify(raw, BOOK, earlier, SESSIONS)
++    assert raw["day2_setup"]["qualified"]
++    assert day2.retained_sequence(raw, now=NOW, sessions=SESSIONS)
++    assert day2.current_hold_mark(raw, now=NOW) is expected
++    monkeypatch.setattr(strategy_screeners, "_now", lambda: NOW)
++    rows = strategy_screeners._lottery_family_rows([raw])
++    day2_row = next(x for x in rows if x["source_scan"]=="lottery_day2_continuation")
++    assert day2_row["pm_routable"] is expected
++    assert day2_row["read_only"] is not expected
++    assert day2.routed_day2_blocked(day2_row,now=NOW) is not expected
++    assert any(x["source_scan"]=="lottery_supernova" for x in rows)
++    assert raw["day2_setup"]["mark_timestamp"] == earlier.isoformat()
+diff --git a/backend/tests/test_equity_shadow_lab.py b/backend/tests/test_equity_shadow_lab.py
+--- a/backend/tests/test_equity_shadow_lab.py
++++ b/backend/tests/test_equity_shadow_lab.py
+@@ -78,7 +78,7 @@
+ def episode(index, *, offset=0, wins=True):
+     start, _, _ = fixture()
+     entry = start+timedelta(days=offset)
+-    return {"observation_id": str(index), "strategy_id": "CORE", "ticker": f"T{index}", "action": "STARTER",
++    return {"observation_id": str(index), "attribution_version": lab.ATTRIBUTION_VERSION, "origin": "PM", "score_scope": "single_recorded_PM_lane", "strategy_id": "CORE", "ticker": f"T{index}", "action": "STARTER",
+             "observed_at": (entry-timedelta(hours=1)).isoformat(), "entry_at": entry.isoformat(), "pm_score": 75,
+             "outcomes": [{"horizon_sessions": h, "window_end_at": (entry+timedelta(days=h)).isoformat(),
+                           "entry_day": entry.date().isoformat(), "returns": {"time_exit": {"100": 2 if wins else -2}, "daily_ratchet": {"100": 1}},
+@@ -206,3 +206,34 @@
+ 
+ def timestamp_or_fail(value):
+     return datetime.fromisoformat(value)
++
++@pytest.mark.asyncio
++async def test_discovery_and_pm_receipts_do_not_suppress_each_other(monkeypatch):
++    documents = {}
++    class Observations:
++        async def update_one(self, query, update, **_kwargs):
++            documents.setdefault(query["_id"], copy.deepcopy(update["$setOnInsert"]))
++    db = SimpleNamespace(bot_state=SimpleNamespace(find_one=AsyncMock(return_value=None)), equity_shadow_observations=Observations())
++    monkeypatch.setattr(lab, "get_db", lambda: db)
++    row = {"ticker":"TEST", "strategy_id":"CORE", "action":"STARTER", "pm_score": 75,
++           "strategy_views":[{"strategy_id":"lottery_day2_continuation"}]}
++    await lab.capture([row], cycle_id="one", origin="DISCOVERY")
++    await lab.capture([row], cycle_id="one", origin="PM")
++    await lab.capture([row], cycle_id="two", origin="PM")
++    assert len(documents) == 4
++    assert sorted(lab.attribution_population(r) for r in documents.values()) == ["DISCOVERY_ONLY"]*2+["PM_POOLED_UNVERIFIED"]*2
++    assert all(r["calibration_at_observation"]["probability"] is None for r in documents.values())
++
++
++def test_pooled_and_legacy_observations_cannot_train_a_strategy_or_count_as_approval():
++    now = datetime(2027, 2, 1, tzinfo=timezone.utc)
++    rows = [episode(i, offset=i%15) for i in range(30)]
++    pooled = [{**r, "score_scope":"merged_PM_row_not_strategy_specific_probability"} for r in rows]
++    legacy = [{**r, "attribution_version":None} for r in rows]
++    discovery = [{**r, "origin":"DISCOVERY", "action":"DISCOVERED_RESEARCH"} for r in rows]
++    result = lab.report(pooled+legacy+discovery, now)
++    assert result["calibration"] == {}
++    assert {c["selection_population"] for c in result["strategy_scorecards"]} == {"DISCOVERY_ONLY","LEGACY_UNVERIFIED","PM_POOLED_UNVERIFIED"}
++    assert result["nonoverlapping_mature_episodes"] == 90
++    assert next(c for c in result["strategy_case_scorecards"] if c["horizon_sessions"]==5 and c["population"]=="ALL_DISCOVERIES")["n"]==30
++    assert all(c["wins"]==30 and c["losses"]==0 and c["median_net_pct"]==2 for c in result["strategy_scorecards"])
+diff --git a/backend/tests/test_pharma_event_clock_j92.py b/backend/tests/test_pharma_event_clock_j92.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_pharma_event_clock_j92.py
+@@ -0,0 +1,76 @@
++from datetime import datetime, timezone, timedelta
++
++import pytest
++
++from services import pharma
++
++
++NOW = datetime(2026, 12, 30, 16, tzinfo=timezone.utc)
++
++
++@pytest.fixture(autouse=True)
++def frozen_clock(monkeypatch):
++    monkeypatch.setattr(pharma, "_now", lambda: NOW)
++
++
++def row(days=0, **extra):
++    return {"ticker":"FIX","drug":"FixtureDrug","pdufa_date":(NOW.date()+timedelta(days=days)).isoformat(),
++            "days_until":30, "binary_event_score":85, "current_price":10,
++            "source":"fixture", "evaluated_at":NOW.isoformat(),
++            "iv_rank":20,"option_snapshot":{"ok":True,"contract":{"symbol":"FIXC"}}, **extra}
++
++
++@pytest.mark.parametrize("days", [0,1,7])
++def test_actual_binary_window_not_stale_saved_countdown(days):
++    candidate = row(days)
++    assert pharma.pharma_strategy_read(candidate)["lane"] == "BINARY_WINDOW"
++    assert pharma.build_pm_candidate(candidate)["time_target"]["days_remaining"] == days
++
++
++def test_elapsed_event_retained_for_discovery_but_not_current_pm_candidate():
++    candidate=row(-1, days_until=30)
++    gate=pharma.pharma_data_gate(candidate)
++    assert "pdufa_date_elapsed" in gate["blockers"]
++    assert pharma.pharma_strategy_read(candidate)["lane"] == "DATA_BLOCK"
++
++
++@pytest.mark.parametrize("value", ["2026-12-30junk","2026-02-30", None])
++def test_bad_date_not_silently_truncated(value):
++    candidate=row(pdufa_date=value)
++    assert "missing_pdufa_date" in pharma.pharma_data_gate(candidate)["blockers"]
++    assert pharma.build_pm_candidate(candidate)["time_target"]["days_remaining"] is None
++
++
++@pytest.mark.parametrize("value", ["2026-12-30", "2026-12-30T15:59:00", "2026-12-30junk", None])
++def test_unknown_evaluation_clock_not_promoted_by_storage_clock(value):
++    gate=pharma.pharma_data_gate(row(30,evaluated_at=value,updated_at=NOW.isoformat()))
++    assert "missing_evaluation_timestamp" in gate["warnings"]
++    assert next(s for s in gate["sources"] if s["key"]=="freshness")["status"]=="WARN"
++
++
++def test_future_and_just_expired_clocks_do_not_pass():
++    future=pharma.pharma_data_gate(row(30,evaluated_at=(NOW+timedelta(seconds=1)).isoformat()))
++    assert "future_evaluation_timestamp" in future["blockers"]
++    late=pharma.pharma_data_gate(row(30,evaluated_at=(NOW-timedelta(hours=24,seconds=1)).isoformat()))
++    assert "pharma_row_stale_gt_24h" in late["warnings"]
++
++
++@pytest.mark.parametrize("value", [float("inf"),True,0,-1])
++def test_invalid_price_cannot_pass_gate(value):
++    assert "missing_live_price" in pharma.pharma_data_gate(row(30,current_price=value))["blockers"]
++
++
++def test_real_zero_chain_rank_not_replaced_with_expensive_row_rank():
++    candidate=row(30, iv_rank=90, option_snapshot={"ok":True,"contract":{"symbol":"FIXC"},"chain":{"iv_rank":0}})
++    assert pharma.build_pm_candidate(candidate)["options"]["crush_risk"] == "MODERATE"
++
++
++def test_missing_rank_remains_unknown_and_no_crash():
++    candidate=row(30, iv_rank="missing")
++    assert pharma.build_pm_candidate(candidate)["options"]["crush_risk"] == "UNKNOWN"
++
++
++def test_healthy_current_lanes_preserved():
++    candidate=row(30,days_until=30)
++    assert pharma.pharma_strategy_read(candidate)["lane"] == "CATALYST_CALL"
++    assert pharma.build_pm_candidate(candidate)["time_target"]["days_remaining"] == 30
+diff --git a/frontend/src/components/EquityShadowLab.jsx b/frontend/src/components/EquityShadowLab.jsx
+--- a/frontend/src/components/EquityShadowLab.jsx
++++ b/frontend/src/components/EquityShadowLab.jsx
+@@ -16,7 +16,8 @@
+   const coverage = Array.isArray(data.strategy_coverage) ? data.strategy_coverage : [];
+   const cards = (Array.isArray(data.strategy_scorecards) ? data.strategy_scorecards : []).filter(r =>
+     r && r.horizon_sessions === horizon && (!strategy || r.strategy_id === strategy));
+-  const bins = Object.entries(data.calibration || {}).filter(([key, row]) => row && (!strategy || key.startsWith(`${strategy}|`)));
++  const verifiedAttribution = data.attribution_version === "origin-and-lane-v2";
++  const bins = Object.entries(verifiedAttribution ? data.calibration || {} : {}).filter(([key, row]) => row && (!strategy || key.startsWith(`${strategy}|`)));
+   const evidence = (Array.isArray(data.recent_evidence) ? data.recent_evidence : []).filter(r => r && (!strategy || r.strategy_id === strategy));
+   const cell = { padding: "8px", borderBottom: tokens.hairline, textAlign: "left", whiteSpace: "nowrap" };
+   return <Card title="EQUITY SHADOW LAB">
+@@ -41,15 +42,16 @@
+         <td style={{ ...cell, whiteSpace: "normal", minWidth: 160 }} title={(r.reasons || []).join("; ")}>{r.judgment === "READY_FOR_MANUAL_EVIDENCE_REVIEW" ? "Ready for evidence review" : "Collecting / inconclusive"}{r.proxy_spy_entries > 0 ? " · SPY minute proxy" : ""}</td>
+       </tr>)}</tbody></table></div>
+     <div style={{ overflowX: "auto", maxWidth: "100%" }}>
+-      <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse" }}><thead><tr>{["Strategy", "PM population", "Episodes", "Baseline net", "Daily ratchet net", "Relative strength / opportunity", "RS + ratchet / opportunity", "SPY net"].map(s => <th key={s} style={cell}>{s}</th>)}</tr></thead>
+-        <tbody>{cards.map(r => <tr key={`${r.strategy_id}:${horizon}:${r.selection_population}`}><td style={cell}>{r.strategy_id}</td><td style={cell}>{r.selection_population || "Unknown"}</td><td style={cell}>{r.episodes}</td><td style={cell}>{value(r.baseline_mean_net_pct)}</td><td style={cell}>{value(r.daily_ratchet_mean_net_pct)}</td><td style={cell}>{value(r.relative_strength_mean_per_opportunity_pct)}</td><td style={cell}>{value(r.relative_strength_ratchet_mean_per_opportunity_pct)}</td><td style={cell}>{value(r.mean_matched_spy_net_pct)}</td></tr>)}</tbody>
++      <table style={{ width: "100%", fontSize: 12, borderCollapse: "collapse" }}><thead><tr>{["Strategy", "Evidence population", "Episodes", "G:L", "Median net", "Baseline net", "Daily ratchet net", "Relative strength / opportunity", "RS + ratchet / opportunity", "SPY net"].map(s => <th key={s} style={cell}>{s}</th>)}</tr></thead>
++        <tbody>{cards.map(r => <tr key={`${r.strategy_id}:${horizon}:${r.selection_population}`}><td style={cell}>{r.strategy_id}</td><td style={cell}>{verifiedAttribution ? r.selection_population || "Unknown" : "LEGACY_UNVERIFIED"}</td><td style={cell}>{r.episodes}</td><td style={cell}>{verifiedAttribution && Number.isFinite(r.wins) && Number.isFinite(r.losses) ? `${r.wins}:${r.losses}` : "—"}</td><td style={cell}>{verifiedAttribution ? value(r.median_net_pct) : "—"}</td><td style={cell}>{value(r.baseline_mean_net_pct)}</td><td style={cell}>{value(r.daily_ratchet_mean_net_pct)}</td><td style={cell}>{value(r.relative_strength_mean_per_opportunity_pct)}</td><td style={cell}>{value(r.relative_strength_ratchet_mean_per_opportunity_pct)}</td><td style={cell}>{value(r.mean_matched_spy_net_pct)}</td></tr>)}</tbody>
+       </table>
+     </div>
+     {!cards.length && <div style={{ padding: 14, color: tokens.muted }}>{read.data ? "Awaiting nonoverlapping, ten-session-mature observations." : "Loading shadow research…"}</div>}
+-    <div style={{ color: tokens.muted, padding: 10, fontSize: 11 }}>MODELED DAILY RETURNS · 100 BPS COST · NOT ACTUAL FILLS</div>
++    <div style={{ color: tokens.muted, padding: 10, fontSize: 11 }}>MODELED DAILY RETURNS · 100 BPS COST · NOT ACTUAL FILLS · populations can overlap; single recorded PM lane is not independent approval</div>
++    {!verifiedAttribution && read.data && <div role="status">Legacy strategy attribution unverified; calibration withheld.</div>}
+     <div style={{ overflowX: "auto", maxWidth: "100%" }}><table style={{ width: "100%", fontSize: 12 }}><thead><tr><th style={cell}>Calibration bin</th><th style={cell}>Samples</th><th style={cell}>Observed win rate</th><th style={cell}>Shadow probability</th></tr></thead>
+       <tbody>{bins.map(([key, r]) => <tr key={key}><td style={cell}>{key}</td><td style={cell}>{r.samples}</td><td style={cell}>{value(typeof r.observed_win_rate === "number" ? r.observed_win_rate * 100 : null)}</td><td style={cell}>{r.status === "SHADOW_ESTIMATE" ? value(r.smoothed_win_probability * 100) : "Insufficient data"}</td></tr>)}</tbody></table></div>
+-    <div style={{ overflowX: "auto", maxWidth: "100%" }}><table style={{ width: "100%", fontSize: 12 }}><thead><tr>{["Latest evidence", "Strategy", "Live PM points", "Shadow overlap points", "Label count", "Evidence families", "Direction conflicts"].map(s => <th key={s} style={cell}>{s}</th>)}</tr></thead>
+-      <tbody>{evidence.map(r => <tr key={`${r.ticker}:${r.strategy_id}:${r.observed_at}`}><td style={cell}>{r.ticker}</td><td style={cell}>{r.strategy_id}</td><td style={cell}>{r.pm_score ?? "—"}</td><td style={cell}>{r.evidence_audit?.shadow_overlap_adjusted_points ?? "—"}</td><td style={cell}>{r.evidence_audit?.raw_label_count ?? "—"}</td><td style={cell}>{r.evidence_audit?.evidence_family_count ?? "—"}</td><td style={cell}>{(r.evidence_audit?.direction_conflicts || []).join(", ") || "—"}</td></tr>)}</tbody></table></div>
++    <div style={{ overflowX: "auto", maxWidth: "100%" }}><table style={{ width: "100%", fontSize: 12 }}><thead><tr>{["Latest evidence", "Strategy", "Score scope", "Live PM points", "Shadow overlap points", "Label count", "Evidence families", "Direction conflicts"].map(s => <th key={s} style={cell}>{s}</th>)}</tr></thead>
++      <tbody>{evidence.map(r => <tr key={`${r.ticker}:${r.strategy_id}:${r.observed_at}:${r.origin || "legacy"}`}><td style={cell}>{r.ticker}</td><td style={cell}>{r.strategy_id}</td><td style={cell}>{r.attribution_version === "origin-and-lane-v2" ? r.score_scope || "Unknown" : "Legacy unverified"}</td><td style={cell}>{r.pm_score ?? "—"}</td><td style={cell}>{r.evidence_audit?.shadow_overlap_adjusted_points ?? "—"}</td><td style={cell}>{r.evidence_audit?.raw_label_count ?? "—"}</td><td style={cell}>{r.evidence_audit?.evidence_family_count ?? "—"}</td><td style={cell}>{(r.evidence_audit?.direction_conflicts || []).join(", ") || "—"}</td></tr>)}</tbody></table></div>
+   </Card>;
+ }
+diff --git a/frontend/src/components/EquityShadowLab.test.jsx b/frontend/src/components/EquityShadowLab.test.jsx
+--- a/frontend/src/components/EquityShadowLab.test.jsx
++++ b/frontend/src/components/EquityShadowLab.test.jsx
+@@ -16,6 +16,7 @@
+ 
+ test("insufficient probability is withheld and live points stay separate", () => {
+   useDisplayResource.mockReturnValue({ data: {
++    attribution_version: "origin-and-lane-v2",
+     strategy_coverage: [{ strategy_id: "CORE", mature_episodes: 2 }],
+     strategy_scorecards: [{ strategy_id: "CORE", horizon_sessions: 3, episodes: 2, baseline_mean_net_pct: -1, daily_ratchet_mean_net_pct: .5 }],
+     calibration: { "CORE|APPROVED|raw|7": { samples: 2, observed_win_rate: .5, smoothed_win_probability: .5, status: "INSUFFICIENT_DATA" } },
+@@ -47,3 +48,14 @@
+   expect(html).toContain("Paired closes / 30");
+   expect(html).not.toContain("$0.00");
+ });
++
++test("legacy pooled reports cannot display calibrated probability or approval as verified", () => {
++  useDisplayResource.mockReturnValue({data: {
++    strategy_scorecards:[{strategy_id:"CORE", horizon_sessions:3, selection_population:"APPROVED", episodes:50, baseline_mean_net_pct:2}],
++    calibration: {"CORE|APPROVED|raw|7":{samples:50, observed_win_rate:.9,smoothed_win_probability:.9,status:"SHADOW_ESTIMATE"}}
++  },refresh:jest.fn()});
++  const html=renderToString(<EquityShadowLab/>);
++  expect(html).toContain("LEGACY_UNVERIFIED");
++  expect(html).toContain("calibration withheld");
++  expect(html).not.toContain("90.00%");
++});
