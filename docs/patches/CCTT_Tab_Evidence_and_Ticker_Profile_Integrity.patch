@@ -1,0 +1,780 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -6,6 +6,7 @@
+ import hmac
+ import json
+ import logging
++import math
+ import os
+ import platform
+ import secrets
+@@ -1474,6 +1475,64 @@
+     return {"top3": top3, "narrative_locks_14d": locks}
+ 
+ 
++def _profile_positive_number(value: Any) -> float | None:
++    # Retained numeric values must be actual finite numbers, not a boolean
++    # or malformed string coerced into favourable historical evidence.
++    if type(value) not in (int, float):
++        return None
++    try:
++        number = float(value)
++        return number if math.isfinite(number) and number > 0 else None
++    except (TypeError, ValueError, OverflowError):
++        return None
++
++
++def _profile_change_pct(current: Any, reference: Any) -> float | None:
++    current, reference = _profile_positive_number(current), _profile_positive_number(reference)
++    if current is None or reference is None:
++        return None
++    try:
++        pct = (current - reference) / reference * 100.0
++        return round(pct, 2) if math.isfinite(pct) else None
++    except (TypeError, ValueError, OverflowError, ZeroDivisionError):
++        return None
++
++
++def _profile_first_alert(row: Any, ticker: str, now: datetime) -> dict[str, Any] | None:
++    # The ticker-level Core discovery ledger, not newest performance row,
++    # owns the FIRST FOUND clock. Keep a date-only legacy sighting only if
++    # its day is canonical; a supplied timestamp must bind that same day.
++    if not isinstance(row, dict) or row.get("ticker") != ticker:
++        return None
++    day_raw = row.get("first_seen_date")
++    tz = ZoneInfo("America/New_York")
++    try:
++        if not isinstance(day_raw, str):
++            return None
++        day = date.fromisoformat(day_raw)
++        if day.isoformat() != day_raw or day > now.astimezone(tz).date():
++            return None
++        stamp_raw = row.get("first_seen_ts")
++        if stamp_raw is not None:
++            if not isinstance(stamp_raw, str):
++                return None
++            stamp = datetime.fromisoformat(stamp_raw.replace("Z", "+00:00"))
++            if stamp.tzinfo is None or stamp > now or stamp.astimezone(tz).date() != day:
++                return None
++    except (TypeError, ValueError, OverflowError):
++        return None
++    sigs = row.get("first_signals")
++    score = row.get("first_signal_score")
++    try:
++        if type(score) not in (int, float) or not math.isfinite(score):
++            score = None
++    except (TypeError, ValueError, OverflowError):
++        score = None
++    return {"date": day_raw, "price": _profile_positive_number(row.get("first_seen_price")),
++            "signals": [s for s in sigs if isinstance(s, str)] if isinstance(sigs, list) else [],
++            "signal_score": score}
++
++
+ @api.get("/ticker/{ticker}")
+ async def ticker_detail(ticker: str):
+     """Full deep-dive for a single ticker — used by /ticker/:ticker frontend page."""
+@@ -1498,36 +1557,20 @@
+                 break
+     if pnl_record:
+         result["pnl_record"] = pnl_record
+-        result["first_found"] = pnl_record.get("date")
+     times_found = await db.signal_performance.count_documents({"ticker": t})
+     result["times_found"] = times_found
+     result["fundamentals"] = fund or {}
+-    result["price"] = (q or {}).get("price")
+-    result["change_pct"] = None
+-    if q and q.get("previous_close") and q.get("price"):
+-        try:
+-            result["change_pct"] = round(
+-                (q["price"] - q["previous_close"]) / q["previous_close"] * 100, 2
+-            )
+-        except Exception:
+-            pass
+-    if first_seen:
+-        first_price = first_seen.get("first_seen_price")
+-        current_price = result.get("price")
+-        result["first_alert"] = {
+-            "date": first_seen.get("first_seen_date"),
+-            "price": first_price,
+-            "signals": first_seen.get("first_signals") or [],
+-            "signal_score": first_seen.get("first_signal_score"),
+-        }
+-        result["change_since_first_alert_pct"] = None
+-        if first_price and current_price and first_price > 0:
+-            try:
+-                result["change_since_first_alert_pct"] = round(
+-                    (current_price - first_price) / first_price * 100.0, 2
+-                )
+-            except Exception:
+-                pass
++    # Do not reinterpret the legacy quote facade's missing previous close.
++    quote = q if isinstance(q, dict) and q.get("ticker") == t else {}
++    result["price"] = _profile_positive_number(quote.get("price"))
++    result["change_pct"] = _profile_change_pct(result["price"], quote.get("previous_close"))
++    first_alert = _profile_first_alert(first_seen, t, datetime.now(timezone.utc))
++    # Clear stale fields inherited from the latest scan. No first-sighting
++    # inference from newer performance, and no return without two valid marks.
++    result["first_found"] = first_alert["date"] if first_alert else None
++    result["first_alert"] = first_alert
++    result["change_since_first_alert_pct"] = _profile_change_pct(
++        result["price"], first_alert["price"] if first_alert else None)
+     return result
+ 
+ 
+diff --git a/backend/tests/test_ticker_profile_receipt_j104.py b/backend/tests/test_ticker_profile_receipt_j104.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_ticker_profile_receipt_j104.py
+@@ -0,0 +1,53 @@
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import httpx
++import pytest
++import server
++
++async def profile(monkeypatch, first, quote=None):
++    db = SimpleNamespace(
++        scan_results=SimpleNamespace(find_one=AsyncMock(return_value={"results":[{"ticker":"ABC","first_found":"stale-scan-field","signal_score":7}]})),
++        signal_performance=SimpleNamespace(find_one=AsyncMock(return_value={"ticker":"ABC","date":"2026-12-28","gain_pct":2}), count_documents=AsyncMock(return_value=7)),
++        signal_first_seen=SimpleNamespace(find_one=AsyncMock(return_value=first)),
++    )
++    monkeypatch.setattr(server,"_auth_required",lambda:False)
++    monkeypatch.setattr(server,"get_db",lambda:db)
++    funding=AsyncMock(return_value={"shortName":"ABC"})
++    price=AsyncMock(return_value=quote if quote is not None else {"ticker":"ABC","price":12.,"previous_close":None,"source":"public_quote","quote_time":"2026-12-30T14:00:00Z","execution_eligible":True})
++    monkeypatch.setattr(server.risk_target,"fetch_fundamentals",funding)
++    monkeypatch.setattr(server,"fetch_quote",price)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://test.invalid") as c:
++        response=await c.get('/api/ticker/ABC')
++    db.signal_first_seen.find_one.assert_awaited_once()
++    funding.assert_awaited_once_with('ABC'); price.assert_awaited_once_with('ABC')
++    return response
++
++def first(**changes):
++    return {"ticker":"ABC","first_seen_date":"2026-12-01","first_seen_price":10.,"first_signals":["momentum"],"first_signal_score":7,**changes}
++
++@pytest.mark.asyncio
++async def test_original_first_sighting_not_latest_performance_or_scan_overlay(monkeypatch):
++    response=await profile(monkeypatch,first())
++    assert response.status_code==200,response.text
++    d=response.json(); assert d['first_found']=='2026-12-01' and d['pnl_record']['date']=='2026-12-28'
++    assert d['change_since_first_alert_pct']==20. and d['first_alert']['price']==10. and d['times_found']==7
++    assert d['change_pct'] is None
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('bad',[None,True,0,-1,'10','bad',float('nan'),float('inf')])
++async def test_bad_first_price_keeps_company_profile_available_no_false_return(monkeypatch,bad):
++    response=await profile(monkeypatch,first(first_seen_price=bad)); assert response.status_code==200,response.text
++    d=response.json(); assert d['first_found']=='2026-12-01' and d['first_alert']['price'] is None
++    assert d['change_since_first_alert_pct'] is None and d['times_found']==7
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('record',[None,first(ticker='OTHER'),first(first_seen_date='bad'),first(first_seen_date='2099-01-01'),first(first_seen_ts='2026-12-05T14:00:00Z')])
++async def test_unverified_first_sighting_not_reconstructed_from_latest_performance(monkeypatch,record):
++    response=await profile(monkeypatch,record); assert response.status_code==200,response.text
++    d=response.json(); assert d['first_found'] is None and d['first_alert'] is None and d['change_since_first_alert_pct'] is None
++    assert d['times_found']==7 and d['pnl_record']['date']=='2026-12-28'
++
++@pytest.mark.asyncio
++async def test_first_price_return_rejects_nonfinite_overflow(monkeypatch):
++    r=await profile(monkeypatch,first(first_seen_price=1e-300),{"ticker":"ABC","price":1e300,"previous_close":None})
++    assert r.status_code==200 and r.json()['change_since_first_alert_pct'] is None
+diff --git a/frontend/src/components/ContractsPage.jsx b/frontend/src/components/ContractsPage.jsx
+--- a/frontend/src/components/ContractsPage.jsx
++++ b/frontend/src/components/ContractsPage.jsx
+@@ -1,21 +1,48 @@
+-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
++import { Fragment, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+ import axios from "axios";
+ import { API } from "../config";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import { Link, useNavigate } from "react-router-dom";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ 
+ const { accent, accent2, dim, muted, labelLight, hairline, cardBg } = tokens;
+ 
+ function awardAmount(amt) {
+-  if (amt == null || typeof amt === "boolean" || String(amt).trim() === "") return null;
++  if (!(typeof amt === "number" || (typeof amt === "string" && amt.trim()))) return null;
+   const n = Number(amt);
+   return Number.isFinite(n) ? n : null;
+ }
+ 
++const plainRow = row => row && typeof row === "object" && !Array.isArray(row);
++const idPrimitive = value => (typeof value === "string" && value.trim()) || (typeof value === "number" && Number.isFinite(value) && value !== 0);
++const validText = value => typeof value === "string";
++const textFields = ["ticker", "recipient", "agency", "description", "period_start", "period_end"];
++function projectContract(row, sub=false) {
++  const projected = {...row};
++  let partial = false;
++  for (const key of textFields) {
++    if (projected[key] != null && !validText(projected[key])) { projected[key] = null; partial = true; }
++  }
++  for (const key of ["generated_internal_id", "award_id"]) {
++    if (projected[key] != null && !idPrimitive(projected[key])) { projected[key] = null; partial = true; }
++  }
++  if (projected.amount != null && awardAmount(projected.amount) == null) { projected.amount = null; partial = true; }
++  if (!sub) {
++    const raw = projected.sub_awards;
++    const kids = Array.isArray(raw) ? raw.map(value => plainRow(value) ? projectContract(value, true) : {amount:null, malformed:true}) : [];
++    const badSubs = (raw != null && !Array.isArray(raw)) || kids.some(value => value.malformed);
++    projected.sub_awards = kids;
++    projected.sub_awards_malformed = badSubs;
++    partial = partial || badSubs;
++  }
++  projected.malformed = partial;
++  return projected;
++}
+ function awardKey(row) {
+-  if (row.generated_internal_id) return JSON.stringify(["global", row.generated_internal_id]);
+-  if (row.award_id && row.agency && row.recipient) return JSON.stringify(["local", row.agency, row.recipient, row.award_id]);
++  if (!plainRow(row)) return null;
++  if (idPrimitive(row.generated_internal_id)) return JSON.stringify(["global", row.generated_internal_id]);
++  if (idPrimitive(row.award_id) && validText(row.agency) && row.agency && validText(row.recipient) && row.recipient) return JSON.stringify(["local", row.agency, row.recipient, row.award_id]);
+   return null;
+ }
+ 
+@@ -25,7 +52,7 @@
+   const seen = new Set();
+   let sum = 0;
+   for (const row of rows) {
+-    const key = awardKey(row), amount = awardAmount(row.amount);
++    const key = awardKey(row), amount = awardAmount(row?.amount);
+     if (!key || seen.has(key) || amount == null) return null;
+     seen.add(key);
+     sum += amount;
+@@ -53,6 +80,7 @@
+   const [loading, setLoading] = useState(true);
+   const [loadError, setLoadError] = useState(false);
+   const [receipt, setReceipt] = useState(null);
++  const [malformedRows, setMalformedRows] = useState(false);
+   const requestRef = useRef(null);
+   const [days, setDays] = useState(90);
+   const [minAmount, setMinAmount] = useState(1_000_000);
+@@ -77,9 +105,11 @@
+       if (agency) params.append("agency", agency);
+       const r = await axios.get(`${API}/contracts?${params.toString()}`, { signal: controller.signal, timeout: 20000 });
+       if (controller.signal.aborted) return;
+-      if (!Array.isArray(r.data?.contracts) || r.data?.display_receipt?.status === "UNAVAILABLE") { setLoadError(true); return; }
++      if (r.data?.ok === false || !Array.isArray(r.data?.contracts) || r.data?.display_receipt?.status === "UNAVAILABLE") { setLoadError(true); return; }
+       setReceipt(r.data?.display_receipt || null);
+-      setContracts(r.data.contracts.filter(row => row && typeof row === "object").map(row => ({ ...row, sub_awards: Array.isArray(row.sub_awards) ? row.sub_awards.filter(Boolean) : [] })));
++      const projected = r.data.contracts.filter(plainRow).map(row => projectContract(row));
++      setMalformedRows(projected.length !== r.data.contracts.length || projected.some(row => row.malformed));
++      setContracts(projected);
+     } catch {
+       if (!controller.signal.aborted) setLoadError(true);
+     } finally {
+@@ -87,7 +117,8 @@
+     }
+   }, [days, minAmount, agency]);
+ 
+-  useEffect(() => { setContracts([]); setReceipt(null); load(); return () => requestRef.current?.abort(); }, [load]);
++  const session = displaySessionIdentity();
++  useLayoutEffect(() => { setContracts([]); setReceipt(null); setMalformedRows(false); setSummaryContract(null); setExpanded(null); setBattleContractId(null); load(); return () => requestRef.current?.abort(); }, [load, session]);
+   useDisplayRefresh(load);
+ 
+   const filtered = useMemo(() => {
+@@ -104,10 +135,10 @@
+   }, [contracts, onlyWithSubs, tickerFilter, textFilter]);
+ 
+   const summary = useMemo(() => {
+-    const total = scopedAwardTotal(filtered);
++    const total = malformedRows ? null : scopedAwardTotal(filtered);
+     const sorted = [...filtered].sort((a, b) => (b.amount || 0) - (a.amount || 0));
+-    const agencies = {};
+-    const tickers = {};
++    const agencies = Object.create(null);
++    const tickers = Object.create(null);
+     let subCount = 0;
+     filtered.forEach(c => {
+       agencies[c.agency || "Unknown"] = (agencies[c.agency || "Unknown"] || 0) + (Number(c.amount) || 0);
+@@ -122,7 +153,7 @@
+       agencies: total == null ? [] : Object.entries(agencies).sort((a, b) => b[1] - a[1]).slice(0, 5),
+       tickers: Object.entries(tickers).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([ticker, amount]) => [ticker, total == null ? null : amount]),
+     };
+-  }, [filtered]);
++  }, [filtered, malformedRows]);
+ 
+   const drilldown = useMemo(() => {
+     const tickerRows = [...contracts].sort((a, b) => (b.amount || 0) - (a.amount || 0));
+@@ -132,8 +163,8 @@
+     const history = contracts
+       .filter(c => c.ticker === targetTicker)
+       .sort((a, b) => String(b.period_start || "").localeCompare(String(a.period_start || "")));
+-    const historyTotal = scopedAwardTotal(history);
+-    const agencyMix = {};
++    const historyTotal = malformedRows ? null : scopedAwardTotal(history);
++    const agencyMix = Object.create(null);
+     history.forEach(c => {
+       agencyMix[c.agency || "Unknown"] = (agencyMix[c.agency || "Unknown"] || 0) + (Number(c.amount) || 0);
+     });
+@@ -145,7 +176,7 @@
+       historyTotal,
+       agencyMix: historyTotal == null ? [] : Object.entries(agencyMix).sort((a, b) => b[1] - a[1]).slice(0, 4),
+     };
+-  }, [contracts, focusTicker, summary.top]);
++  }, [contracts, focusTicker, summary.top, malformedRows]);
+ 
+   return (
+     <CrtShell title="CONTRACTS - USASPENDING">
+@@ -153,13 +184,14 @@
+       <div role="status" style={{color: labelLight, marginBottom: 12}}>
+         RESEARCH ONLY — award-search amounts are accumulated values, not new obligations, revenue, or verified announcement dates. Ticker mapping is unverified; returned scope is incomplete.
+         {receipt?.version !== "GOV_AWARD_DISPLAY_V1" && " Legacy or missing source receipt: coverage unknown."}
+-        {filtered.length > 0 && summary.total == null && " Aggregate unavailable: repeated/unverified award identity or amount."}
++        {(malformedRows || filtered.length > 0 && summary.total == null) && " Aggregate unavailable: repeated/unverified award identity or amount."}
++        {malformedRows && " Malformed returned rows; valid fields and neighboring rows shown, coverage unknown."}
+       </div>
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label="RETURNED AWARD VALUE" value={fmtMoney(summary.total)} sub="NOT INCREMENTAL" color={accent} accentBar />
+-        <Stat label="MAPPED ROWS" value={receipt?.status === "RETURNED_SCOPE_ONLY" || filtered.length ? filtered.length : "UNKNOWN"} sub="UNVERIFIED TICKER MAP" color={accent2} />
++        <Stat label="MAPPED ROWS" value={!malformedRows && (receipt?.status === "RETURNED_SCOPE_ONLY" || filtered.length) ? filtered.length : "UNKNOWN"} sub="UNVERIFIED TICKER MAP" color={accent2} />
+         <Stat label="MEGA AWARDS" value={summary.total == null ? "UNKNOWN" : summary.mega} sub=">= $1B" color="#4ade80" />
+-        <Stat label="SUB AWARDS" value={filtered.length ? summary.subCount : "UNKNOWN"} sub="PUBLIC MAPPED ROWS ONLY" color="#fbbf24" />
++        <Stat label="SUB AWARDS" value={!malformedRows && filtered.length ? summary.subCount : "UNKNOWN"} sub="PUBLIC MAPPED ROWS ONLY" color="#fbbf24" />
+       </div>
+ 
+       <div style={commandGrid}>
+@@ -169,7 +201,7 @@
+               <div style={eyebrow}>TOP PRIME EXPOSURE</div>
+               {summary.top ? (
+                 <>
+-                  <Link to={`/ticker/${summary.top.ticker}`} style={tickerHero}>${summary.top.ticker}</Link>
++                  {summary.top.ticker ? <Link to={`/ticker/${summary.top.ticker}`} style={tickerHero}>${summary.top.ticker}</Link> : <span style={tickerHero}>UNKNOWN TICKER</span>}
+                   <div style={{ color: tierColor(summary.top.amount), fontSize: 28, fontWeight: 900, marginTop: 8 }}>
+                     {fmtMoney(summary.top.amount)}
+                   </div>
+@@ -223,7 +255,7 @@
+         <Card title="AGENCY DRILLDOWN" accentColor="#fbbf24">
+           <div style={agencyDrillGrid}>
+             {drilldown.agencyOptions.slice(0, 8).map(name => {
+-              const total = scopedAwardTotal(contracts.filter(c => c.agency === name));
++              const total = malformedRows ? null : scopedAwardTotal(contracts.filter(c => c.agency === name));
+               return (
+                 <button key={name} type="button" onClick={() => setAgency(name)} style={agencyDrillButton(agency === name)}>
+                   <span>{truncate(name, 34)}</span>
+@@ -277,7 +309,7 @@
+                 const battleOpen = battleContractId === id;
+                 const subs = c.sub_awards || [];
+                 const publicSubs = subs.filter(s => s.ticker);
+-                const subTotal = subs.length && subs.every(s => awardAmount(s.amount) != null) ? subs.reduce((sum, s) => sum + Number(s.amount), 0) : null;
++                const subTotal = !c.sub_awards_malformed && subs.length && subs.every(s => awardAmount(s.amount) != null) ? subs.reduce((sum, s) => sum + Number(s.amount), 0) : null;
+                 const hiddenSubs = Math.max(0, subs.length - publicSubs.length);
+                 return (
+                   <Fragment key={id}>
+@@ -287,7 +319,7 @@
+                         setBattleContractId(null);
+                       }
+                     }}>
+-                      <td style={{ ...td, color: accent, fontWeight: 700 }}>${c.ticker}</td>
++                      <td style={{ ...td, color: accent, fontWeight: 700 }}>{c.ticker ? `$${c.ticker}` : "UNKNOWN"}</td>
+                       <td style={td}>
+                         <span style={badge("#fbbf24")}>RESEARCH</span>
+                         {subs.length > 0 && <span style={{ marginLeft: 6, color: "#fbbf24", fontSize: 9, letterSpacing: "0.1em", fontWeight: 700 }}>- {subs.length} SUBS</span>}
+@@ -457,10 +489,10 @@
+ function MoneyFlowBattleCard({ contract }) {
+   const subs = (contract.sub_awards || []).slice().sort((a, b) => (b.amount || 0) - (a.amount || 0));
+   const publicSubs = subs.filter(s => s.ticker).slice(0, 6);
+-  const subTotal = subs.length && subs.every(s => awardAmount(s.amount) != null) ? subs.reduce((sum, s) => sum + Number(s.amount), 0) : null;
++  const subTotal = !contract.sub_awards_malformed && subs.length && subs.every(s => awardAmount(s.amount) != null) ? subs.reduce((sum, s) => sum + Number(s.amount), 0) : null;
+   return (
+     <div style={battleGrid}>
+-      <SankeyFlowChart contract={contract} publicSubs={publicSubs} subTotal={subTotal} />
++      {subTotal == null ? <div role="status">Mapped subaward flow unavailable.</div> : <SankeyFlowChart contract={contract} publicSubs={publicSubs} subTotal={subTotal} />}
+     </div>
+   );
+ }
+@@ -477,7 +509,7 @@
+ function ContractSummaryModal({ contract, onClose }) {
+   const subs = contract.sub_awards || [];
+   const publicSubs = subs.filter(s => s.ticker);
+-  const subTotal = subs.length && subs.every(s => awardAmount(s.amount) != null) ? subs.reduce((sum, s) => sum + Number(s.amount), 0) : null;
++  const subTotal = !contract.sub_awards_malformed && subs.length && subs.every(s => awardAmount(s.amount) != null) ? subs.reduce((sum, s) => sum + Number(s.amount), 0) : null;
+   return (
+     <div style={modalBackdrop} onClick={onClose}>
+       <div style={modalPanel} onClick={e => e.stopPropagation()}>
+diff --git a/frontend/src/components/IntelPage.jsx b/frontend/src/components/IntelPage.jsx
+--- a/frontend/src/components/IntelPage.jsx
++++ b/frontend/src/components/IntelPage.jsx
+@@ -2,7 +2,7 @@
+ import { xFactorView, xFactorMetrics } from "./XFactorDisplay";
+ import { geoDisplay } from "./geoDisplay";
+ import { useCalendarClock, macroView, MacroCoverage, timed } from "./CalendarEvidence";
+-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
++import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+ import { Link } from "react-router-dom";
+ import axios from "axios";
+ import { API } from "../config";
+@@ -10,6 +10,7 @@
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ import { displayResource } from "../hooks/useDisplayResource";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ 
+ const { accent, accent2, dim, muted, labelLight, hairline, cardBg, pageBg } = tokens;
+ 
+@@ -35,7 +36,7 @@
+ ];
+ 
+ function cleanTicker(ticker) {
+-  return String(ticker || "").replace(/^\$/, "").trim().toUpperCase();
++  return typeof ticker === "string" ? ticker.replace(/^\$/, "").trim().toUpperCase() : "";
+ }
+ 
+ function asArray(payload, key) {
+@@ -44,7 +45,18 @@
+   return [];
+ }
+ 
+-const finite = value => value == null || typeof value === "boolean" || String(value).trim() === "" || !Number.isFinite(Number(value)) ? null : Number(value);
++const finite = value => (typeof value === "number" || (typeof value === "string" && value.trim())) && Number.isFinite(Number(value)) ? Number(value) : null;
++const text = value => typeof value === "string" ? value : "";
++const scannerList = payload => Array.isArray(payload) ? payload : Array.isArray(payload?.results) ? payload.results : null;
++const scannerProjection = payload => {
++  const list = scannerList(payload);
++  const rows = (list || []).filter(row => row && typeof row === "object" && !Array.isArray(row) && cleanTicker(row.ticker));
++  const partial = !!list && (rows.length !== list.length || rows.some(row =>
++    ["sector","thesis","catalyst_date"].some(key => row[key] != null && typeof row[key] !== "string") ||
++    ["signal_score","price"].some(key => row[key] != null && finite(row[key]) == null) ||
++    (row.signals != null && (!Array.isArray(row.signals) || row.signals.some(signal => typeof signal !== "string")))));
++  return {rows, partial, count:list && !partial ? rows.length : null};
++};
+ const feedCount = (payload, key) => Array.isArray(payload) ? asArray(payload).length : Array.isArray(payload?.[key]) ? asArray(payload, key).length : null;
+ 
+ // Only inspected DB/catalog reads are cached. No polling of plan/provider GETs.
+@@ -67,7 +79,7 @@
+ 
+ function shortDate(value) {
+   if (!value) return "-";
+-  const raw = String(value);
++  const raw = typeof value === "string" || typeof value === "number" ? String(value) : "-";
+   if (/^\d{8}$/.test(raw)) return `${raw.slice(4, 6)}/${raw.slice(6, 8)}/${raw.slice(2, 4)}`;
+   return raw.slice(0, 16).replace("T", " ");
+ }
+@@ -115,8 +127,8 @@
+ }
+ 
+ function addUnique(list, value) {
+-  if (!value) return;
+-  const text = String(value).trim();
++  if (typeof value !== "string" || !value) return;
++  const text = value.trim();
+   if (text && !list.includes(text)) list.push(text);
+ }
+ 
+@@ -127,7 +139,7 @@
+   if (row.tradeFloor) score += 12;
+   if (row.signals.length >= 4) score += 8;
+   if (row.catalysts.length >= 2) score += 7;
+-  if (row.rr != null && Number(row.rr) >= 2.5) score += 6;
++  if (finite(row.rr) != null && finite(row.rr) >= 2.5) score += 6;
+   if (row.sourceSet.has("DISCOVERY") && row.sourceSet.size === 1) score -= 6;
+   return Math.max(0, Math.min(100, Math.round(score)));
+ }
+@@ -172,12 +184,12 @@
+   const mounted = useRef(false);
+   const refreshController = useRef(null);
+   const refreshing = useRef(false);
+-  const newsPending = useRef(false);
++  const newsPending = useRef(null);
+   const [newsRefreshing, setNewsRefreshing] = useState(false);
+   const [newsRefreshError, setNewsRefreshError] = useState("");
+ 
+   const refresh = useCallback(async (force = false) => {
+-    if (newsPending.current || (refreshing.current && !refreshController.current?.signal.aborted)) return;
++    if (newsPending.current === displaySessionIdentity() || (refreshing.current && !refreshController.current?.signal.aborted)) return;
+     refreshing.current = true;
+     const controller = new AbortController();
+     refreshController.current = controller;
+@@ -216,6 +228,7 @@
+           if (force || cached.updatedAt == null || Date.now() - cached.updatedAt >= 60000) await resource.refresh(force);
+           const state = resource.getSnapshot();
+           if (state.error) throw state.error;
++          if (key === "scan" && (state.data?.ok === false || !scannerList(state.data))) throw new Error("Scanner scope unavailable");
+           return [key, state.data];
+         } catch (error) { throw { key, error }; }
+       })
+@@ -239,7 +252,9 @@
+     setLoading(false);
+   }, []);
+ 
+-  useEffect(() => {
++  const session = displaySessionIdentity();
++  useLayoutEffect(() => {
++    setPayloads(null); setFailedFeeds([]); setSelected(null);
+     mounted.current = true;
+     const initialRead = () => {
+       if (document.visibilityState === "hidden") return;
+@@ -249,11 +264,12 @@
+     initialRead();
+     if (document.visibilityState === "hidden") document.addEventListener("visibilitychange", initialRead);
+     return () => { mounted.current = false; refreshController.current?.abort(); document.removeEventListener("visibilitychange", initialRead); };
+-  }, [refresh]);
++  }, [refresh, session]);
+   useDisplayRefresh(() => refresh(true));
+   const refreshNews = async () => {
+     if (newsPending.current || refreshing.current) return;
+-    newsPending.current = true;
++    const newsScope = displaySessionIdentity();
++    newsPending.current = newsScope;
+     setNewsRefreshing(true);
+     setNewsRefreshError("");
+     try {
+@@ -261,36 +277,37 @@
+       const response = await axios.post(`${API}/news_intel/refresh?limit=80&lane=active`, null, { timeout: 25000 });
+       if (!response.data?.ok) throw new Error("Refresh did not return a successful receipt");
+       const { data } = await axios.get(`${API}/news_intel/latest?limit=80`, { timeout: 15000 });
+-      if (!mounted.current) return;
++      if (!mounted.current || newsScope !== displaySessionIdentity()) return;
+       setPayloads(previous => ({ ...previous, newsIntel: data }));
+       setFailedFeeds(previous => previous.filter(key => key !== "newsIntel"));
+       if (!data?.ok || data.cache !== "SAVED") setNewsRefreshError("News refreshed; complete current evidence is unavailable.");
+     } catch {
+-      if (mounted.current) setNewsRefreshError("News refresh unavailable; retained evidence may be stale.");
++      if (mounted.current && newsScope === displaySessionIdentity()) setNewsRefreshError("News refresh unavailable; retained evidence may be stale.");
+     } finally {
+-      newsPending.current = false;
++      newsPending.current = null;
+       if (mounted.current) setNewsRefreshing(false);
+     }
+   };
+ 
+   const darkHorse = darkHorseView(payloads?.darkHorse,14,failedFeeds.includes("darkHorse"));
+   const xFactor = xFactorView(payloads?.xFactor,14,failedFeeds.includes("xFactor"));
++  const scannerEvidence = useMemo(() => scannerProjection(payloads?.scan), [payloads?.scan]);
+   const intel = useMemo(() => {
+     const data = payloads || {};
+     const map = new Map();
+-    const scanRows = asArray(data.scan, "results");
++    const scanRows = scannerEvidence.rows;
+ 
+     scanRows.forEach(item => {
+       const row = ensure(map, item.ticker);
+       if (!row) return;
+-      addSource(row, "SCANNER", `score ${item.signal_score ?? "-"}`);
+-      row.price = item.price ?? row.price;
+-      row.sector = item.sector || row.sector;
+-      row.thesis = item.thesis || row.thesis;
++      addSource(row, "SCANNER", `score ${finite(item.signal_score) ?? "-"}`);
++      row.price = finite(item.price) ?? row.price;
++      row.sector = text(item.sector) || row.sector;
++      row.thesis = text(item.thesis) || row.thesis;
+       row.updatedAt = data.scan?.finished_at || data.scan?.created_at || row.updatedAt;
+-      asArray(item.signals).filter(signal => !item.gov_summary || !["CONTRACT_SURGE","NEW_WINNER","CONCENTRATION_WIN","CONCENTRATION_WIN_PROVISIONAL","MOMENTUM_STACK","BUDGET_SURGE"].includes(String(signal).trim().toUpperCase())).forEach(signal => addUnique(row.signals, signal));
+-      if (item.catalyst_date) addUnique(row.catalysts, `Catalyst ${item.catalyst_date}`);
+-      if (item.targets?.upside_blended != null) addUnique(row.reasons, `${percent(item.targets.upside_blended)} blended upside`);
++      asArray(item.signals).filter(signal => typeof signal === "string").filter(signal => !item.gov_summary || !["CONTRACT_SURGE","NEW_WINNER","CONCENTRATION_WIN","CONCENTRATION_WIN_PROVISIONAL","MOMENTUM_STACK","BUDGET_SURGE"].includes(String(signal).trim().toUpperCase())).forEach(signal => addUnique(row.signals, signal));
++      if (text(item.catalyst_date)) addUnique(row.catalysts, `Catalyst ${item.catalyst_date}`);
++      if (finite(item.targets?.upside_blended) != null) addUnique(row.reasons, `${percent(item.targets.upside_blended)} blended upside`);
+       if (item.options?.strategy_name) addUnique(row.reasons, item.options.strategy_name);
+       if (item.gov_summary) {
+         addSource(row, "CONTRACT", "research only");
+@@ -302,8 +319,8 @@
+       const row = ensure(map, item.ticker);
+       if (!row) return;
+       addSource(row, "CONVICTION", `conviction ${item.conviction_score ?? "-"}`);
+-      row.price = item.price ?? row.price;
+-      row.thesis = item.thesis || row.thesis;
++      row.price = finite(item.price) ?? row.price;
++      row.thesis = text(item.thesis) || row.thesis;
+       asArray(item.components).forEach(component => addUnique(row.signals, component));
+       if (item.narrative_lock) addUnique(row.catalysts, "Narrative lock");
+     });
+@@ -313,7 +330,7 @@
+       if (!row) return;
+       addSource(row, "CONVICTION", "narrative lock");
+       addUnique(row.catalysts, "Narrative lock");
+-      row.thesis = item.thesis || row.thesis;
++      row.thesis = text(item.thesis) || row.thesis;
+     });
+ 
+     // Historical FINRA/ADV proxy rows are displayed separately, not fused as current catalysts.
+@@ -341,7 +358,7 @@
+       const row = ensure(map, item.ticker);
+       if (!row) return;
+       addSource(row, "SEC", `${item.form || "filing"} ${item.significance ?? "-"} sig`);
+-      row.company = item.company || row.company;
++      row.company = text(item.company) || row.company;
+       addUnique(row.catalysts, `${item.form || "SEC"} ${shortDate(item.filing_date || item.accepted_at || item.updated)}`);
+       addUnique(row.reasons, item.summary);
+       if (item.bias && item.bias !== "NEUTRAL") addUnique(row.signals, `SEC_${item.bias}`);
+@@ -352,7 +369,7 @@
+       const row = ensure(map, item.ticker);
+       if (!row) return;
+       addSource(row, "CONTRACT", "research only");
+-      row.company = item.recipient || row.company;
++      row.company = text(item.recipient) || row.company;
+       addUnique(row.reasons, `Research only: ${item.agency || "Agency"} returned award-search amount ${money(item.amount)}; not new obligation; ticker map unverified`);
+       if (item.description) addUnique(row.reasons, item.description);
+     });
+@@ -361,12 +378,12 @@
+       const row = ensure(map, item.ticker);
+       if (!row) return;
+       addSource(row, "PM", item.action || "reviewed");
+-      row.pmAction = item.action || row.pmAction;
+-      row.pmScore = item.pm_score ?? row.pmScore;
+-      row.allocation = item.allocation_usd ?? row.allocation;
+-      row.rr = item.risk_reward ?? row.rr;
+-      row.price = item.price ?? row.price;
+-      row.sector = item.sector || row.sector;
++      row.pmAction = text(item.action) || row.pmAction;
++      row.pmScore = finite(item.pm_score) ?? row.pmScore;
++      row.allocation = finite(item.allocation_usd) ?? row.allocation;
++      row.rr = finite(item.risk_reward) ?? row.rr;
++      row.price = finite(item.price) ?? row.price;
++      row.sector = text(item.sector) || row.sector;
+       asArray(item.signals).forEach(signal => addUnique(row.signals, signal));
+       asArray(item.reasons).forEach(reason => addUnique(row.reasons, reason));
+       asArray(item.cautions).forEach(caution => addUnique(row.cautions, caution));
+@@ -377,9 +394,9 @@
+       if (!row) return;
+       addSource(row, "TRADE_FLOOR", item.pm_action || "position");
+       row.tradeFloor = true;
+-      row.pmAction = row.pmAction || item.pm_action;
+-      row.pmScore = row.pmScore ?? item.pm_score;
+-      row.rr = row.rr ?? item.risk_reward;
++      row.pmAction = row.pmAction || text(item.pm_action);
++      row.pmScore = row.pmScore ?? finite(item.pm_score);
++      row.rr = row.rr ?? finite(item.risk_reward);
+       addUnique(row.catalysts, "Live trade-floor position");
+     });
+ 
+@@ -394,7 +411,7 @@
+ 
+     rows.sort((a, b) => b.score - a.score || b.sources.length - a.sources.length || a.ticker.localeCompare(b.ticker));
+     return rows;
+-  }, [payloads,xFactor.stale]);
++  }, [payloads,xFactor.stale,scannerEvidence]);
+ 
+   const visibleIntel = useMemo(() => {
+     if (lane === "all") return intel;
+@@ -407,7 +424,7 @@
+   }, [intel, lane]);
+ 
+   const top = intel[0] || null;
+-  const fusionLoaded = xFactor.known&&!xFactor.stale || [[payloads?.scan, "results"], [payloads?.pm, "recommendations"], [payloads?.tradeFloor, "db_positions"], [payloads?.conviction, "top3"], [payloads?.discoveries, "discoveries"], [payloads?.sec, "filings"], [payloads?.contracts, "contracts"]].some(([payload, key]) => feedCount(payload, key) != null);
++  const fusionLoaded = xFactor.known&&!xFactor.stale || scannerEvidence.count != null || [[payloads?.pm, "recommendations"], [payloads?.tradeFloor, "db_positions"], [payloads?.conviction, "top3"], [payloads?.discoveries, "discoveries"], [payloads?.sec, "filings"], [payloads?.contracts, "contracts"]].some(([payload, key]) => feedCount(payload, key) != null);
+   const macro=macroView(payloads?.macro,failedFeeds.includes("macro"));
+   const macroEvents=macro.events;
+   const pmSummary = payloads?.pm?.summary || {};
+@@ -429,7 +446,7 @@
+     { key: "HY", label: "CREDIT", source: payloads?.fredHighYield, risk: finite(payloads?.fredHighYield?.value) == null ? null : Number(payloads.fredHighYield.value) >= 3.5 },
+   ];
+   const sourceCoverage = [
+-    { key: "scan", label: "Scanner", count: feedCount(payloads?.scan, "results") },
++    { key: "scan", label: "Scanner", count: scannerEvidence.count },
+     { key: "pm", label: "PM", count: feedCount(payloads?.pm, "recommendations") },
+     { key: "tradeFloor", label: "Trade Floor", count: feedCount(payloads?.tradeFloor, "db_positions") },
+     { key: "sec", label: "SEC", count: feedCount(payloads?.sec, "filings") },
+@@ -439,7 +456,7 @@
+     { key: "newsIntel", label: "Newswire", count: feedCount(payloads?.newsIntel, "articles") },
+     { key: "lseMacro", label: "LSE", count: Array.isArray(payloads?.lseMacro?.economic_calendar) && Array.isArray(payloads?.lseMacro?.bond_yields) ? asArray(payloads.lseMacro.economic_calendar).length + asArray(payloads.lseMacro.bond_yields).length : null },
+     { key: "fred", label: "FRED", count: macroSeries.some(item => item.source) ? macroSeries.filter(item => item.source?.ok && finite(item.source.value) != null).length : null },
+-  ].map(source => ({ ...source, ok: source.count != null && !source.limited && !source.sourceStale && !failedFeeds.includes(source.key) && (source.key!=="georisk" || geo.known) && (source.key!=="newsIntel" || newsIntel.cache==="SAVED"), stale: source.sourceStale || failedFeeds.includes(source.key) || (source.key==="georisk" && geo.usable && !geo.known) || (source.key==="newsIntel" && ["STALE","PARTIAL"].includes(newsIntel.cache)) }));
++  ].map(source => ({ ...source, ok: source.count != null && !source.limited && !source.sourceStale && !failedFeeds.includes(source.key) && (source.key!=="georisk" || geo.known) && (source.key!=="newsIntel" || newsIntel.cache==="SAVED"), stale: source.sourceStale || (failedFeeds.includes(source.key) && (source.key !== "scan" || !!scannerList(payloads?.scan))) || (source.key==="georisk" && geo.usable && !geo.known) || (source.key==="newsIntel" && ["STALE","PARTIAL"].includes(newsIntel.cache)) }));
+   const criticalGeo = georiskEvents.filter(event => ["CRITICAL", "HIGH"].includes(event.severity)).slice(0, 6);
+   const freeConfigured = freeSources.filter(source => source.configured).length;
+   const freeApiNeeded = freeSources.filter(source => !source.configured && String(source.cost || "").toLowerCase().includes("key"));
+@@ -540,6 +557,7 @@
+ 
+       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))", gap: 18 }}>
+         <Card title="SOURCE FUSION MATRIX" accentColor="#4ade80">
++          {scannerEvidence.partial && <div role="status">Scanner returned incomplete or malformed evidence; valid ticker rows retained, coverage unknown.</div>}
+           <div style={matrixGrid}>
+             {sourceCoverage.map(source => (
+               <div key={source.label} style={matrixCell(source.ok)}>
+@@ -801,7 +819,7 @@
+         <Card title="MACRO AND FEED HEALTH" accentColor="#a78bfa">
+           <div style={{ display: "grid", gap: 10 }}>
+             <BriefLine label="FRED" value={payloads?.macro?.fred_available == null ? "UNKNOWN" : payloads.macro.fred_available ? "ONLINE" : "DEGRADED"} color={payloads?.macro?.fred_available == null ? muted : payloads.macro.fred_available ? "#4ade80" : "#fb923c"} />
+-            <BriefLine label="SCAN ROWS" value={num(feedCount(payloads?.scan, "results"))} color={accent} />
++            <BriefLine label="SCAN ROWS" value={num(scannerEvidence.count)} color={accent} />
+             <BriefLine label="CLAUDE CALLS" value={num(payloads?.scan?.claude_calls_made)} color={payloads?.scan?.claude_calls_made ? "#fb923c" : muted} />
+             <BriefLine label="PM RISK" value={money(pmSummary.planned_risk)} color="#f87171" />
+             <div style={{ borderTop: hairline, paddingTop: 10 }}>
+diff --git a/frontend/src/components/IntelTabDisplayAudit.test.jsx b/frontend/src/components/IntelTabDisplayAudit.test.jsx
+--- a/frontend/src/components/IntelTabDisplayAudit.test.jsx
++++ b/frontend/src/components/IntelTabDisplayAudit.test.jsx
+@@ -310,3 +310,35 @@
+   expect(container.textContent).not.toContain("ACT NOW1");
+   expect(axios.post).not.toHaveBeenCalled();
+ });
++
++test("J102 inventory gap: scanner malformed literal object ticker must not crash Intel",async()=>{
++  fixtures["/scan/latest"]={results:[{ticker:{toString:null,valueOf:null},signals:[]},{ticker:"KEEP",signals:[]}]};
++  await act(async()=>root.render(<IntelPage/>));
++  expect(container.textContent).toContain("KEEP");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("J104 scanner malformed score, labels and signals are unknown not a fusion boost",async()=>{
++  const bad={toString:null,valueOf:null};
++  fixtures["/scan/latest"]={results:[null,{ticker:bad},{ticker:"KEEP",signal_score:bad,price:bad,thesis:bad,sector:bad,catalyst_date:bad,signals:[bad,"Volume"]}]};
++  await act(async()=>root.render(<IntelPage/>));
++  expect(container.textContent).toContain("$KEEP");
++  expect(container.textContent).toContain("Scanner returned incomplete or malformed evidence");
++  expect(container.querySelector('[aria-label="SOURCE FUSION MATRIX"]').textContent).toContain("ScannerUNKNOWN-");
++  expect(container.textContent).not.toContain("[object Object]");
++  expect(container.textContent).toContain("16/100 FUSION");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++test("J104 malformed scanner response preserves warm last-good, verified empty can replace it",async()=>{
++  fixtures["/scan/latest"]={results:[{ticker:"KEEP",signal_score:50}]};
++  await act(async()=>root.render(<IntelPage/>));
++  expect(container.textContent).toContain("$KEEP");
++  fixtures["/scan/latest"]={results:{}};
++  await clickText("REFRESH");
++  expect(container.textContent).toContain("$KEEP");
++  expect(container.querySelector('[aria-label="SOURCE FUSION MATRIX"]').textContent).toContain("ScannerSTALE1");
++  fixtures["/scan/latest"]={results:[]};
++  await clickText("REFRESH");
++  expect(container.querySelector('[aria-label="SOURCE FUSION MATRIX"]').textContent).toContain("ScannerLOADED0");
++  expect(container.textContent).not.toContain("$KEEP");
++});
+diff --git a/frontend/src/components/ResearchDisplay.test.jsx b/frontend/src/components/ResearchDisplay.test.jsx
+--- a/frontend/src/components/ResearchDisplay.test.jsx
++++ b/frontend/src/components/ResearchDisplay.test.jsx
+@@ -223,3 +223,40 @@
+   expect(container.textContent).toContain("Contract source unavailable");
+   expect(container.querySelectorAll('[data-testid^="contract-"]').length).toBe(1);
+ });
++
++test("J102 inventory gap: contract malformed amount keeps readable valid neighbor",async()=>{
++  axios.get.mockResolvedValue({data:{contracts:[{ticker:"BROKEN",amount:{toString:null,valueOf:null},agency:"Fixture"},{ticker:"KEEP",amount:1000000,agency:"Fixture"}]}});
++  await act(async()=>{root.render(<ContractsPage/>);await flush()});
++  expect(container.textContent).toContain("KEEP");
++  expect(container.textContent).toContain("Aggregate unavailable");
++});
++
++test("J104 partial malformed contract rows and subaward values keep valid rows but not mapped-flow aggregate",async()=>{
++  const bad={toString:null,valueOf:null};
++  axios.get.mockResolvedValue({data:{display_receipt:{version:"GOV_AWARD_DISPLAY_V1",status:"RETURNED_SCOPE_ONLY"},contracts:[
++    {ticker:"KEEP",generated_internal_id:"good",amount:1000000,agency:"Fixture",recipient:"Good",sub_awards:[{ticker:"SUB",recipient:"Good Sub",amount:10},{ticker:bad,recipient:bad,amount:bad}]},
++    {ticker:bad,generated_internal_id:bad,amount:bad,agency:bad,recipient:bad,period_start:bad},
++    ]}});
++  await act(async()=>{root.render(<ContractsPage/>);await flush()});
++  expect(container.textContent).toContain("KEEP");
++  expect(container.textContent).toContain("Malformed returned rows");
++  expect(container.textContent).toContain("Aggregate unavailable");
++  expect(container.querySelectorAll('[data-testid^="contract-"]').length).toBe(2);
++  await act(async()=>{container.querySelector('[data-testid="contract-good-0"]').click();await flush()});
++  const battle=[...container.querySelectorAll("button")].find(b=>b.textContent.includes("BATTLE CARD"));
++  await act(async()=>{battle.click();await flush()});
++  expect(container.textContent).toContain("Mapped subaward flow unavailable");
++  expect(container.textContent).toContain("SUB");
++  expect(container.textContent).not.toContain("[object Object]");
++});
++test("J104 prototype-shaped agency and ticker labels remain ordinary scoped map entries",async()=>{
++  axios.get.mockResolvedValue({data:{contracts:[
++    {ticker:"KEEP",generated_internal_id:"a",amount:1000000,agency:"__proto__",recipient:"Prime"},
++    {ticker:"constructor",generated_internal_id:"b",amount:2000000,agency:"constructor",recipient:"Other"},
++  ]}});
++  await act(async()=>{root.render(<ContractsPage/>);await flush()});
++  expect(container.textContent).toContain("$3.00M");
++  expect(container.textContent).toContain("__proto__");
++  expect(container.textContent).toContain("constructor");
++  expect(container.textContent).not.toContain("[object Object]");
++});
