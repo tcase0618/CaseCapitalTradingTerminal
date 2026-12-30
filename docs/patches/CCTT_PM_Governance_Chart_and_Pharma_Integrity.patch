@@ -1,0 +1,1449 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -3055,7 +3055,7 @@
+ @api.get("/portfolio_manager/rulesets")
+ async def portfolio_manager_rulesets():
+     from services import pm_rules
+-    return await pm_rules.list_rulesets()
++    return await pm_rules.display_rulesets()
+ 
+ 
+ @api.post("/portfolio_manager/rulesets")
+diff --git a/backend/services/pm_rules.py b/backend/services/pm_rules.py
+--- a/backend/services/pm_rules.py
++++ b/backend/services/pm_rules.py
+@@ -6,6 +6,10 @@
+ from __future__ import annotations
+ 
+ from datetime import datetime, timezone
++import copy
++import json
++import math
++from collections import Counter
+ from typing import Any
+ 
+ from . import portfolio_manager
+@@ -77,6 +81,198 @@
+     for doc in docs:
+         doc["active"] = doc.get("ruleset_id") == active
+     return {"active_ruleset_id": active, "rulesets": docs, "allowed_fields": sorted(ALLOWED_FIELDS)}
++
++
++_DISPLAY_VERSION = "PM_RULESET_DISPLAY_V1"
++_DISPLAY_LIMIT = 100
++
++
++def _display_id(value):
++    return value if isinstance(value, str) and value and value == value.strip() else None
++
++
++def _display_clock(value, observed):
++    if not isinstance(value, str):
++        return None
++    try:
++        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return value if stamp.tzinfo is not None and stamp <= observed else None
++    except (TypeError, ValueError, OverflowError):
++        return None
++
++
++def _display_number(value):
++    try:
++        return type(value) in (int, float) and math.isfinite(value)
++    except (TypeError, ValueError, OverflowError):
++        return False
++
++
++def _display_definition_valid(doc):
++    """Validate retained display shape, not effective execution policy."""
++    if not isinstance(doc, dict) or _display_id(doc.get("ruleset_id")) is None:
++        return False
++    if not isinstance(doc.get("name"), str) or not doc["name"].strip():
++        return False
++    if doc.get("description") is not None and not isinstance(doc["description"], str):
++        return False
++    overrides = doc.get("mode_overrides")
++    if not isinstance(overrides, dict) or any(
++        mode not in portfolio_manager.MODE_PROFILES or not isinstance(profile, dict)
++        or any(field not in ALLOWED_FIELDS or not _display_number(value) for field, value in profile.items())
++        for mode, profile in overrides.items()
++    ):
++        return False
++    base = doc.get("base_profiles")
++    if base is not None and (not isinstance(base, dict) or any(
++        not isinstance(profile, dict) or any(not _display_number(value) for value in profile.values())
++        for profile in base.values()
++    )):
++        return False
++    try:
++        json.dumps(doc, allow_nan=False)
++    except (TypeError, ValueError, OverflowError):
++        return False
++    return True
++
++
++def _display_rule(doc, definition_valid):
++    """Keep usable visible fields when retained legacy material is malformed.
++    Never project a malformed nonfinite value as a favorable parameter.
++    """
++    if definition_valid:
++        return copy.deepcopy(doc)
++    if not isinstance(doc, dict):
++        return {"ruleset_id": None, "name": None, "description": None, "mode_overrides": None,
++                "base_profiles": None, "created_at": None, "updated_at": None}
++    result = {key: doc.get(key) if isinstance(doc.get(key), str) else None
++              for key in ("name", "description", "created_at", "updated_at")}
++    result["ruleset_id"] = _display_id(doc.get("ruleset_id"))
++    for key in ("mode_overrides", "base_profiles"):
++        source = doc.get(key)
++        if isinstance(source, dict):
++            result[key] = {mode: {field: value if _display_number(value) else None
++                                   for field,value in profile.items() if isinstance(field, str)}
++                           if isinstance(profile, dict) else None
++                           for mode, profile in source.items() if isinstance(mode, str)}
++        else:
++            result[key] = None
++    return result
++
++
++async def display_rulesets() -> dict[str, Any]:
++    """Passive governance evidence; never seed defaults or activate rules.
++
++    Active execution accessors remain independent and unchanged. Read the
++    retained state once, check its exact definition independent of the capped
++    list, and identify visible inconsistencies rather than selecting a winner.
++    These independent reads are observations, not an atomic governance snap.
++    """
++    receipt = {"version": _DISPLAY_VERSION, "scope": "RETAINED_RULESET_STATE_AND_DEFINITIONS",
++               "status": "UNAVAILABLE", "configured_active_ruleset_id": None,
++               "state_updated_at": None, "state_observed_at": None, "state_rows": None,
++               "active_definition_rows": None, "identity_read_limit": 2, "active_in_window": None,
++               "history_status": "UNAVAILABLE", "history_returned_rows": None,
++               "history_has_more": None, "history_limit": _DISPLAY_LIMIT,
++               "duplicate_visible_ids": [], "malformed_visible_rows": None,
++               "built_in_default_ruleset_id": DEFAULT_RULESET_ID, "research_only": True,
++               "execution_effect": "none", "atomic_snapshot": False}
++    history = []
++    active = None
++    try:
++        db = get_db()
++    except Exception:
++        db = None
++    if db is not None:
++        try:
++            states = await db.pm_rulesets_state.find({"_id": ACTIVE_DOC_ID}).to_list(2)
++            state_observed = datetime.now(timezone.utc)
++            receipt["state_observed_at"] = state_observed.isoformat()
++            if not isinstance(states, list):
++                raise ValueError("invalid ruleset state read")
++            receipt["state_rows"] = len(states)
++            if not states:
++                receipt["status"] = "MISSING_STATE"
++            elif len(states) != 1:
++                receipt["status"] = "AMBIGUOUS_STATE"
++            else:
++                state = states[0]
++                rid = _display_id(state.get("ruleset_id")) if isinstance(state, dict) else None
++                stamp = state.get("updated_at") if isinstance(state, dict) else None
++                if (not isinstance(state, dict) or state.get("_id") != ACTIVE_DOC_ID or rid is None
++                        or (stamp is not None and _display_clock(stamp, state_observed) is None)):
++                    receipt["status"] = "MALFORMED_STATE"
++                else:
++                    receipt.update(configured_active_ruleset_id=rid, state_updated_at=stamp)
++                    try:
++                        matches = await db.pm_rulesets.find({"ruleset_id": rid}, {"_id": 0}).to_list(2)
++                        if not isinstance(matches, list):
++                            raise ValueError("invalid ruleset definition read")
++                        receipt["active_definition_rows"] = len(matches)
++                        if not matches:
++                            receipt["status"] = "MISSING_ACTIVE_DEFINITION"
++                        elif len(matches) != 1:
++                            receipt["status"] = "AMBIGUOUS_ACTIVE_DEFINITION"
++                        elif not _display_definition_valid(matches[0]) or matches[0].get("ruleset_id") != rid:
++                            receipt["status"] = "MALFORMED_ACTIVE_DEFINITION"
++                        else:
++                            active = matches[0]
++                            receipt["status"] = "VERIFIED"
++                    except Exception:
++                        receipt["status"] = "UNAVAILABLE"
++        except Exception:
++            receipt["status"] = "UNAVAILABLE"
++        try:
++            rows = await db.pm_rulesets.find({}, {"_id": 0}).sort("created_at", -1).to_list(_DISPLAY_LIMIT+1)
++            if not isinstance(rows, list):
++                raise ValueError("invalid ruleset history read")
++            history = rows[:_DISPLAY_LIMIT]
++            receipt.update(history_status="OBSERVED_SCOPE_ONLY", history_has_more=len(rows)>_DISPLAY_LIMIT,
++                           history_returned_rows=len(history))
++        except Exception:
++            pass
++    # Keep original visible history order. A duplicate at the capped boundary
++    # cannot prove globally unique history IDs. Active ID is separately checked.
++    counts = Counter(_display_id(row.get("ruleset_id")) for row in history if isinstance(row, dict))
++    receipt["duplicate_visible_ids"] = sorted(key for key,count in counts.items() if key is not None and count>1)
++    history_valid = [_display_definition_valid(row) for row in history]
++    if receipt["history_status"] == "OBSERVED_SCOPE_ONLY":
++        receipt["malformed_visible_rows"] = sum(not valid for valid in history_valid)
++        if receipt["malformed_visible_rows"] or receipt["duplicate_visible_ids"]:
++            receipt["history_status"] = "PARTIAL"
++        if active is not None:
++            rid = active["ruleset_id"]
++            listed = [row for row in history if isinstance(row, dict) and row.get("ruleset_id") == rid]
++            # Separate reads may race: never promote a changed/conflicting
++            # visible active definition, even if its second receipt looked OK.
++            def without_flag(doc):
++                return {key: value for key,value in doc.items() if key != "active"}
++            if len(listed)>1 or (listed and without_flag(listed[0]) != without_flag(active)):
++                receipt["status"] = "INCONSISTENT_READ"
++                active = None
++            elif not listed and not receipt["history_has_more"]:
++                receipt["status"] = "INCONSISTENT_READ"
++                active = None
++            else:
++                receipt["active_in_window"] = bool(listed)
++    active_id = active["ruleset_id"] if active is not None else None
++    projected = []
++    for row, definition_valid in zip(history, history_valid):
++        doc = _display_rule(row, definition_valid)
++        rid = doc.get("ruleset_id")
++        doc["identity_status"] = ("MALFORMED" if not definition_valid else
++                                  "DUPLICATE_IN_RETURNED_SCOPE" if counts[rid]>1 else
++                                  "VERIFIED_ACTIVE" if active_id is not None and rid==active_id else
++                                  "OBSERVED_UNIQUE_IN_WINDOW" if not receipt["history_has_more"] else
++                                  "UNVERIFIED_OUTSIDE_SCOPE")
++        doc["active"] = rid==active_id if active_id is not None else None
++        if rid is None or not definition_valid:
++            doc["active"] = None
++        projected.append(doc)
++    active_display = {**copy.deepcopy(active), "active": True, "identity_status": "VERIFIED_ACTIVE"} if active is not None else None
++    receipt["observed_at"] = _now()
++    return {"active_ruleset_id": active_id, "active_ruleset": active_display,
++            "rulesets": projected, "allowed_fields": sorted(ALLOWED_FIELDS), "display_receipt": receipt}
+ 
+ 
+ async def active_ruleset_id() -> str:
+diff --git a/backend/tests/test_pm_governance_display_j110.py b/backend/tests/test_pm_governance_display_j110.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_pm_governance_display_j110.py
+@@ -0,0 +1,136 @@
++from contextlib import asynccontextmanager
++from contextvars import ContextVar
++from copy import deepcopy
++from datetime import datetime,timezone,timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import httpx,pytest,server
++from services import pm_rules as rules,postgres_store as store
++
++NOW=datetime.now(timezone.utc)
++def row(id='RULE',**kw):
++    return {'ruleset_id':id,'name':id,'description':'fixture','active':False,'mode_overrides':{'BALANCED':{'starter_score':65}},'base_profiles':rules.portfolio_manager.MODE_PROFILES,'created_at':'2026-12-01T13:00:00Z','updated_at':'2026-12-01T13:00:00Z',**kw}
++def state(id='RULE',**kw):return {'_id':'active','ruleset_id':id,'updated_at':'2026-12-01T14:00:00Z',**kw}
++class Wire:
++    """Real adapter SQL predicate compiler, window, projection and final matcher; simulated transport/writes."""
++    def __init__(self,m,docs,states,fail=None):
++        self.docs={'pm_rulesets':[(f'R{i:04}',deepcopy(r)) for i,r in enumerate(docs)],'pm_rulesets_state':[(f'S{i:04}',deepcopy(r)) for i,r in enumerate(states)]}
++        self.query=ContextVar('query');self.reads=[];self.writes=[];self.fail=fail
++        comp=store._sql_filter
++        def compile(q,params):self.query.set(q);return comp(q,params)
++        m.setattr(store,'_sql_filter',compile);m.setattr(store,'_pool',self);m.setattr(store,'init_schema',AsyncMock(return_value=True))
++        async def insert(coll,doc):
++            self.writes.append((coll.name,deepcopy(doc))); self.docs[coll.name].append(('INSERT',deepcopy(doc)))
++        async def forbidden(*args,**kw):raise AssertionError('unexpected mutation')
++        m.setattr(store.PostgresCollection,'insert_one',insert);m.setattr(store.PostgresCollection,'update_one',forbidden)
++    @asynccontextmanager
++    async def acquire(self):yield self
++    async def fetch(self,sql,*params):
++        name=params[0];q=self.query.get();self.reads.append((name,deepcopy(q)))
++        if self.fail=='history' and name=='pm_rulesets' and q=={}:raise RuntimeError('PRIVATE_ERR')
++        if self.fail=='state' and name=='pm_rulesets_state':raise RuntimeError('PRIVATE_ERR')
++        if self.fail=='active' and name=='pm_rulesets' and 'ruleset_id' in q and q['ruleset_id']!='pm-default-v1':raise RuntimeError('PRIVATE_ERR')
++        rows=[(key,deepcopy(doc)) for key,doc in self.docs[name] if store._matches(doc,q)]
++        if self.fail=='race' and name=='pm_rulesets' and q=={}:
++            for _,doc in rows:
++                if doc.get('ruleset_id')=='RULE':doc['name']='Changed after active read'
++        if 'order by doc_key limit' in sql:
++            last=params[-1] if 'doc_key >' in sql else None
++            return [{'doc_key':key,'payload':doc} for key,doc in rows if last is None or key>last][:store.READ_BATCH_SIZE]
++        if 'order by payload' in sql:rows.sort(key=lambda x:str(x[1].get('created_at') or ''),reverse='DESC' in sql)
++        return [{'payload':doc} for _,doc in rows[params[-2]:params[-2]+params[-1]]]
++
++async def route(m,docs,states,fail=None):
++    w=Wire(m,docs,states,fail)
++    d=SimpleNamespace(**{name:store.PostgresCollection(name) for name in w.docs})
++    m.setattr(rules,'get_db',lambda:d);m.setattr(server,'_auth_required',lambda:False)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url='http://test.invalid') as c:
++        response=await c.get('/api/portfolio_manager/rulesets')
++    assert response.status_code==200,response.text
++    return response.json(),w
++
++@pytest.mark.asyncio
++async def test_missing_state_does_not_seed_or_invent_active_on_get(monkeypatch):
++    result,w=await route(monkeypatch,[],[])
++    assert not w.writes and len(w.reads)==2
++    assert result['active_ruleset_id'] is None and result['rulesets']==[]
++    rec=result['display_receipt'];assert rec['status']=='MISSING_STATE' and rec['built_in_default_ruleset_id']=='pm-default-v1'
++
++@pytest.mark.asyncio
++async def test_84_unique_valid_rulesets_keep_exact_values_and_active_identity(monkeypatch):
++    docs=[row(f'R{i:03}') for i in range(83)]+[row('pm-default-v1')]
++    result,w=await route(monkeypatch,docs,[state('R042')]); assert not w.writes and len(w.reads)==3
++    assert result['active_ruleset_id']=='R042' and result['active_ruleset']['ruleset_id']=='R042'
++    assert result['display_receipt']['status']=='VERIFIED' and result['display_receipt']['active_in_window'] is True
++    assert len(result['rulesets'])==84 and sum(r['active'] is True for r in result['rulesets'])==1
++    for raw,display in zip(docs,result['rulesets']):
++        assert display['mode_overrides']==raw['mode_overrides'] and display['base_profiles']==raw['base_profiles']
++    assert result['allowed_fields']==sorted(rules.ALLOWED_FIELDS)
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('docs,states,status',[
++ ([row('RULE'),row('RULE',name='Conflict'),row('pm-default-v1')],[state()],'AMBIGUOUS_ACTIVE_DEFINITION'),
++ ([row('RULE'),row('pm-default-v1')],[state(),state('pm-default-v1')],'AMBIGUOUS_STATE'),
++ ([row('pm-default-v1')],[state('MISSING')],'MISSING_ACTIVE_DEFINITION'),
++ ([row('RULE'),row('pm-default-v1')],[state(['RULE'])],'MALFORMED_STATE'),
++ ([row('RULE',mode_overrides={'BALANCED':{'starter_score':float('nan')}}),row('pm-default-v1')],[state()],'MALFORMED_ACTIVE_DEFINITION'),
++ ([row('RULE'),row('pm-default-v1')],[state(updated_at='2099-01-01T00:00:00Z')],'MALFORMED_STATE'),
++])
++async def test_duplicate_missing_malformed_identities_cannot_claim_active(monkeypatch,docs,states,status):
++    result,w=await route(monkeypatch,docs,states)
++    assert not w.writes and result['active_ruleset_id'] is None and result['active_ruleset'] is None
++    assert all(d['active'] is None for d in result['rulesets'])
++    assert result['display_receipt']['status']==status
++    assert result['display_receipt']['research_only'] is True and result['display_receipt']['execution_effect']=='none'
++
++@pytest.mark.asyncio
++async def test_active_outside_capped_window_separate_exact_bound_definition(monkeypatch):
++    docs=[row(f'R{i:03}',created_at='2026-12-02T14:00:00Z') for i in range(101)]+[row('OLD',created_at='2026-12-01T14:00:00Z'),row('pm-default-v1',created_at='2026-11-01T14:00:00Z')]
++    result,w=await route(monkeypatch,docs,[state('OLD')]);assert not w.writes
++    assert len(result['rulesets'])==100 and result['active_ruleset_id']=='OLD' and result['active_ruleset']['name']=='OLD'
++    assert result['display_receipt']['history_has_more'] is True and result['display_receipt']['active_in_window'] is False
++    assert all(r['active'] is False for r in result['rulesets'])
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('failure',['state','history','active'])
++async def test_independent_read_failure_unknown_not_reseed(monkeypatch,failure):
++    result,w=await route(monkeypatch,[row(),row('pm-default-v1')],[state()],failure)
++    assert not w.writes
++    rec=result['display_receipt']
++    if failure=='history':
++        assert rec['status']=='VERIFIED' and rec['history_status']=='UNAVAILABLE' and rec['history_returned_rows'] is None
++        assert result['active_ruleset_id']=='RULE' and result['rulesets']==[]
++    else:
++        assert rec['status']=='UNAVAILABLE' and result['active_ruleset_id'] is None
++        assert len(result['rulesets'])==2 and all(r['active'] is None for r in result['rulesets'])
++
++
++@pytest.mark.asyncio
++async def test_conflicting_independent_read_is_not_active(monkeypatch):
++    result,w=await route(monkeypatch,[row(),row('pm-default-v1')],[state()],fail='race')
++    assert not w.writes and result['active_ruleset_id'] is None
++    assert result['display_receipt']['status']=='INCONSISTENT_READ'
++    assert all(r['active'] is None for r in result['rulesets'])
++
++@pytest.mark.asyncio
++async def test_duplicate_active_definition_outside_visible_window_is_ambiguous(monkeypatch):
++    docs=[row(f'R{i:03}',created_at='2026-12-02T14:00:00Z') for i in range(101)]+[row('OLD'),row('OLD',name='Duplicate')]
++    result,w=await route(monkeypatch,docs,[state('OLD')]);assert not w.writes
++    assert result['display_receipt']['status']=='AMBIGUOUS_ACTIVE_DEFINITION'
++    assert result['display_receipt']['active_definition_rows']==2 and result['display_receipt']['history_has_more'] is True
++    assert result['active_ruleset_id'] is None and len(result['rulesets'])==100
++
++@pytest.mark.asyncio
++async def test_legacy_missing_activation_clock_is_observed_not_invented(monkeypatch):
++    result,w=await route(monkeypatch,[row(),row('pm-default-v1')],[{'_id':'active','ruleset_id':'RULE'}]);assert not w.writes
++    assert result['display_receipt']['status']=='VERIFIED' and result['display_receipt']['state_updated_at'] is None
++    assert result['active_ruleset_id']=='RULE'
++
++
++@pytest.mark.asyncio
++async def test_unrelated_history_ambiguity_does_not_erase_exact_active_definition(monkeypatch):
++    result,w=await route(monkeypatch,[row(),row('DUP'),row('DUP',name='Conflicting history'),row('BROKEN',mode_overrides=None)],[state()]);assert not w.writes
++    rec=result['display_receipt'];assert rec['status']=='VERIFIED' and rec['history_status']=='PARTIAL'
++    assert rec['duplicate_visible_ids']==['DUP'] and rec['malformed_visible_rows']==1
++    assert result['active_ruleset_id']=='RULE' and result['active_ruleset']['active'] is True
++    assert [r['active'] for r in result['rulesets']]==[True,False,False,None]
+diff --git a/frontend/src/components/PharmaDisplayReceipt.js b/frontend/src/components/PharmaDisplayReceipt.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/PharmaDisplayReceipt.js
+@@ -0,0 +1,102 @@
++// Display projection only. No routing or source qualification is performed here.
++const object = v => v && typeof v === "object" && !Array.isArray(v) ? v : {};
++const array = v => Array.isArray(v) ? v : [];
++const record = v => v && typeof v === "object" && !Array.isArray(v);
++const text = v => typeof v === "string" ? v : null;
++export const pharmaNumber = v => (typeof v === "number" || (typeof v === "string" && v.trim() !== "")) && Number.isFinite(Number(v)) ? Number(v) : null;
++const bool = v => typeof v === "boolean" ? v : null;
++const fields = (v, names, map=text) => Object.fromEntries(names.map(k=>[k,map(object(v)[k])]));
++const strings = v => array(v).filter(x=>typeof x==="string");
++const ticker = v => typeof v==="string"&&/^[A-Z0-9][A-Z0-9.-]{0,15}$/i.test(v)&&v===v.trim()?v:null;
++const day = v => typeof v==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&Number.isFinite(Date.parse(v+"T00:00:00Z"))&&new Date(v+"T00:00:00Z").toISOString().slice(0,10)===v?v:null;
++const integer = v => typeof v==="number"&&Number.isInteger(v)&&v>=0?v:null;
++function link(v){ try {const url=new URL(v);return typeof v==="string"&&["http:","https:"].includes(url.protocol)?v:null;}catch{return null;}}
++export const eventIdentity = v => JSON.stringify([v.ticker,v.pdufa_date,v.drug]);
++const validKey = v => typeof v==="string"&&/^fda-event-v1:[0-9a-f]{64}$/.test(v);
++const eventBound = (r,v) => record(v)&&r.event_identity_status==="EXACT_EVENT"&&validKey(r.pharma_event_key)&&ticker(r.ticker)&&day(r.pdufa_date)&&typeof r.drug==="string"&&r.drug.trim()===r.drug&&r.drug.length>0&&v.pharma_event_key===r.pharma_event_key&&v.ticker===r.ticker&&v.drug===r.drug&&v.pdufa_date===r.pdufa_date;
++
++function projectEvent(r) {
++  if(!record(r)||!ticker(r.ticker))return null;
++  const gate=object(r.data_gate),pm=object(r.pm_summary),opt=object(r.option_summary),trial=object(r.trial),score=object(r.score_evidence),rawPm=object(r.pm_decision),rawOpt=object(r.option_snapshot),contract=object(rawOpt.contract);
++  const pmBound=eventBound(r,rawPm)&&rawPm.authority==="PM_DISCRETION_NO_PHARMA_EXECUTION"&&pm.authority===rawPm.authority&&typeof pm.action==="string"&&pm.action===rawPm.decision?.action;
++  const optBound=eventBound(r,rawOpt)&&rawOpt.authority==="RESEARCH_ONLY_NO_EXECUTION"&&rawOpt.ok===true&&opt.ok===true&&typeof opt.contract==="string"&&opt.contract===(contract.symbol||contract.contractSymbol)&&opt.status===rawOpt.status;
++  const out={...fields(r,["ticker","drug","indication","tier","source","data_quality","outcome_status","event_identity_status"]),
++    ...fields(r,["binary_event_score","current_price","days_until","short_pct","iv_rank","entry_score","entry_price","exit_price","research_return_pct"],pharmaNumber),
++    pdufa_date:day(r.pdufa_date),pharma_event_key:validKey(r.pharma_event_key)?r.pharma_event_key:null,
++    prevalence:fields(r.prevalence,["pct","patient_count"],pharmaNumber),
++    trial:{...fields(trial,["status","primary_completion"]),nct_id:typeof trial.nct_id==="string"&&/^NCT\d{8}$/.test(trial.nct_id)?trial.nct_id:null,phases:strings(trial.phases),enrollment:pharmaNumber(trial.enrollment)},
++    score_evidence:{...fields(score,["status"]),...fields(score,["supplied_points","supplied_capacity","unavailable_input_points"],pharmaNumber),unavailable_components:strings(score.unavailable_components)},
++    score_components:Object.fromEntries(Object.entries(object(r.score_components)).filter(([,v])=>record(v)).map(([k,v])=>[k,{...fields(v,["note","input_status"]),...fields(v,["points","max"],pharmaNumber)}])),
++    data_gate:{...fields(gate,["decision"]),score:pharmaNumber(gate.score),blockers:strings(gate.blockers),warnings:strings(gate.warnings),sources:array(gate.sources).filter(record).map(v=>fields(v,["key","status"]))},
++    pm_summary:pmBound?{action:text(rawPm.decision.action),authority:text(rawPm.authority),routed_at:text(rawPm.routed_at),score:pharmaNumber(rawPm.decision.pm_score??rawPm.decision.score),risk_reward:pharmaNumber(rawPm.decision.risk_reward)}:{action:"NOT_ROUTED",authority:"EVENT RECEIPT UNAVAILABLE"},
++    option_summary:optBound?{status:text(rawOpt.status),contract:text(contract.symbol||contract.contractSymbol),expiration:day(contract.expiration||rawOpt.chain?.expiration_selected),reason:text(rawOpt.reason),tradeability:text(rawOpt.tradeability),strike:pharmaNumber(contract.strike),premium:pharmaNumber(contract.premium),spread_pct:pharmaNumber(rawOpt.spread_pct),ok:true}:{status:"NO_SNAPSHOT",ok:false,reason:"EVENT RECEIPT UNAVAILABLE"},
++    strategy_read:fields(r.strategy_read,["lane","strategy"]),
++    scenario:fields(r.scenario,["approval_probability_proxy","base_move_pct","bear_move_pct","bull_move_pct"],pharmaNumber),
++  };
++  // A retained legacy row is context only. A nested receipt must match all event
++  // fields and the persisted key; its summary is never independent authority.
++  if(!pmBound&&pm.action&&pm.action!=="NOT_ROUTED" || !optBound&&(opt.ok===true||opt.contract))out._partial=true;
++  for(const key of ["drug","indication","tier","source","pdufa_date","binary_event_score","days_until"])if(r[key]!=null&&out[key]==null)out._partial=true;
++  if(trial.nct_id!=null&&out.trial.nct_id==null || gate.decision!=null&&out.data_gate.decision==null)out._partial=true;
++  return out;
++}
++export function projectPharmaRows(raw, kind="event") {
++  if(!Array.isArray(raw))return {rows:[],partial:true};
++  const rows=raw.map(r=>{
++    if(kind!=="shock")return projectEvent(r);
++    if(!record(r)||!ticker(r.ticker))return null;
++    return {...fields(r,["ticker","title","direction","source","source_key"]),...fields(r,["shock_score","current_price"],pharmaNumber),url:link(r.url),bullish_terms:strings(r.bullish_terms),bearish_terms:strings(r.bearish_terms),_partial:r.title!=null&&text(r.title)==null||r.url!=null&&link(r.url)==null};
++  }).filter(Boolean);
++  const counts=new Map();
++  if(kind==="event")rows.forEach(r=>counts.set(eventIdentity(r),(counts.get(eventIdentity(r))||0)+1));
++  const projected=rows.map((r,index)=>{
++    const key=eventIdentity(r);
++    if(kind==="event"&&counts.get(key)>1)return {...r,_entryKey:JSON.stringify([key,index]),_partial:true,pm_summary:{action:"NOT_ROUTED",authority:"AMBIGUOUS EVENT"},option_summary:{status:"NO_SNAPSHOT",ok:false,reason:"AMBIGUOUS EVENT"}};
++    return {...r,_entryKey:JSON.stringify([key,index])};
++  });
++  return {rows:projected,partial:projected.length!==raw.length||projected.some(r=>r._partial)};
++}
++export function projectFdaMonth(raw, year, month) {
++  if(!record(raw)||raw.ok===false||raw.year!==year||raw.month!==month||!Array.isArray(raw.days))throw new Error("Malformed calendar scope");
++  const prefix=year+"-"+String(month).padStart(2,"0")+"-";
++  const grouped=new Map();
++  let partial=false;
++  for(const r of raw.days){
++    if(!record(r)||!day(r.date)||!r.date.startsWith(prefix)){partial=true;continue;}
++    const prior=grouped.get(r.date)||[];prior.push(r);grouped.set(r.date,prior);
++  }
++  const days=[];
++  for(const [date,group] of grouped){
++    if(group.length!==1){partial=true;days.push({date,event_count:null,status:"UNKNOWN",events:null});continue;}
++    const r=group[0],p=projectPharmaRows(r.events),events=p.rows.filter(v=>v.pdufa_date===date);
++    if(p.partial||!Array.isArray(r.events)||events.length!==r.events?.length||integer(r.event_count)!==events.length){
++      partial=true;days.push({date,event_count:null,status:"UNKNOWN",events:events.length?events:null,partial:true});continue;
++    }
++    const observedCount = v => integer(v)!=null&&v<=events.length?v:null;
++    const hot=observedCount(r.hot_count),blocked=observedCount(r.blocked_count),pmReady=observedCount(r.pm_ready_count);
++    const validPm=events.filter(e=>e.pm_summary.action!=="NOT_ROUTED").length;
++    days.push({date,events,event_count:events.length,status:text(r.status),hot_count:hot,blocked_count:blocked,pm_ready_count:pmReady===validPm?pmReady:null,best_score:pharmaNumber(r.best_score)});
++  }
++  const monthRows=projectPharmaRows(raw.events),validMonth=monthRows.rows.filter(v=>v.pdufa_date?.startsWith(prefix));
++  const dayRows=days.flatMap(d=>d.events||[]);
++  const keys=v=>v.map(eventIdentity).sort();
++  const totalBound=!partial&&grouped.size===new Date(year,month,0).getDate()&&!monthRows.partial&&validMonth.length===monthRows.rows.length&&JSON.stringify(keys(validMonth))===JSON.stringify(keys(dayRows))&&integer(raw.summary?.events)===validMonth.length;
++  if(!totalBound)partial=true;
++  const summary=totalBound?fields(raw.summary,["events","hot","pm_ready","option_ready","blocked","cross_checked_calendar","live_calendar","fallback_calendar"],integer):{};
++  // If event-level authority was unavailable, do not present a precomputed
++  // PM or option-readiness count as verified.
++  if(totalBound){
++    if(summary.pm_ready!==validMonth.filter(r=>r.pm_summary.action!=="NOT_ROUTED").length)summary.pm_ready=null;
++    if(summary.option_ready!==validMonth.filter(r=>r.option_summary.ok===true).length)summary.option_ready=null;
++  }
++  return {year,month,days,events:totalBound?validMonth:dayRows,summary,available_years:array(raw.available_years).filter(v=>Number.isInteger(v)&&v>=1&&v<=9999),partial};
++}
++export function projectFreeIntel(raw, requested) {
++  if(!record(raw)||raw.ok!==true||raw.ticker!==requested)return {ok:false,unavailable:true};
++  const sec=object(raw.sec),lookup=object(sec.lookup),facts=object(sec.companyfacts),metrics=object(facts.metrics);
++  const canonical=v=> (typeof v==="string"||typeof v==="number")&&/^\d{1,10}$/.test(String(v))?String(v).replace(/^0+/,"")||null:null;
++  const factsBound=raw.identity_receipt_version===1&&lookup.ok===true&&lookup.ticker===requested&&facts.ok===true&&facts.identity_verified===true&&canonical(lookup.cik)!=null&&canonical(lookup.cik)===canonical(facts.cik);
++  const metric=v=>({...fields(v,["period_end"]),value:pharmaNumber(object(v).value)});
++  const search=v=>({...fields(v,["quality"]),...fields(v,["returned_count","trial_count"],integer),event_count:integer(v?.event_count)??(Array.isArray(v?.events)?v.events.length:null)});
++  return {ok:true,company_name:text(raw.company_name),sec:{lookup:{cik:factsBound?text(String(lookup.cik)):null},companyfacts:factsBound?{...fields(facts,["source"]),fact_count:integer(facts.fact_count),metrics:Object.fromEntries(["revenue","net_income","cash","cash_and_equivalents"].map(k=>[k,metric(metrics[k])]))}:{}},clinical_trials:search(raw.clinical_trials),openfda:search(raw.openfda),sources:array(raw.sources).filter(record).map(v=>v.key==="sec_edgar"&&!factsBound?{key:"sec_edgar",quality:"unverified",ok:false}:({...fields(v,["key","quality"]),ok:bool(v.ok)}))};
++}
+diff --git a/frontend/src/components/PharmaPage.jsx b/frontend/src/components/PharmaPage.jsx
+--- a/frontend/src/components/PharmaPage.jsx
++++ b/frontend/src/components/PharmaPage.jsx
+@@ -6,12 +6,14 @@
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ import { displayResource } from "../hooks/useDisplayResource";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
++import { pharmaNumber, eventIdentity, projectPharmaRows, projectFdaMonth, projectFreeIntel } from "./PharmaDisplayReceipt";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ 
+ const { accent, accent2, dim, muted, labelLight, hairline, cardBg } = tokens;
+ 
+ const list = value => Array.isArray(value) ? value.filter(value => value != null) : [];
+ const rows = value => list(value).filter(value => typeof value === "object" && !Array.isArray(value));
+-const number = value => value == null || typeof value === "boolean" || String(value).trim() === "" || !Number.isFinite(Number(value)) ? null : Number(value);
++const number = pharmaNumber;
+ const fixed = (value, digits = 0) => number(value) == null ? "-" : number(value).toFixed(digits);
+ const count = value => number(value) ?? "-";
+ 
+@@ -25,13 +27,13 @@
+   return state.data;
+ }
+ 
+-const TIER_COLOR = {
++const TIER_COLOR = Object.assign(Object.create(null), {
+   STRONG: "#4ade80",
+   WATCH: "#fbbf24",
+   NEUTRAL: "#9ca3af",
+   WEAK: "#6b7280",
+   MANUAL: accent2,
+-};
++});
+ 
+ function scoreColor(s) {
+   if (s == null) return muted;
+@@ -43,6 +45,7 @@
+ 
+ export default function PharmaPage() {
+   const now = new Date();
++  const session = displaySessionIdentity();
+   const [pdufa, setPdufa] = useState([]);
+   const [active, setActive] = useState([]);
+   const [shocks, setShocks] = useState([]);
+@@ -64,6 +67,9 @@
+   const feedController = useRef(null);
+   const feedRequest = useRef(0);
+   const mounted = useRef(false);
++  const scanVisit = useRef(null);
++  const selectedMonth = useRef({year:calendarYear,month:calendarMonth});
++  selectedMonth.current = {year:calendarYear,month:calendarMonth};
+ 
+   const loadCalendar = useCallback((year = calendarYear, month = calendarMonth, forceRefresh = false) => {
+     const request = ++calendarRequest.current;
+@@ -75,16 +81,17 @@
+     setCalendar(previous => previous?.year === year && previous?.month === month ? previous : null);
+     axios.get(`${API}/pharma/fda_calendar`, { params: { year, month, force_refresh: forceRefresh }, timeout: forceRefresh ? 60000 : 15000, signal: controller.signal })
+       .then(r => {
+-        if (!mounted.current || request !== calendarRequest.current) return;
+-        if (!r.data || !Array.isArray(r.data.days)) throw new Error("Malformed calendar");
+-        setCalendar(r.data || null);
+-        const firstEventDay = rows(r.data?.days).find(d => d.event_count > 0);
++        if (!mounted.current || request !== calendarRequest.current || displaySessionIdentity() !== session) return;
++        const next = projectFdaMonth(r.data, year, month);
++        setCalendar(next);
++        if (next.partial) setCalendarError("FDA calendar response is incomplete; unverified days and counts are unavailable.");
++        const firstEventDay = rows(next.days).find(d => d.event_count > 0);
+         const prefix = `${year}-${String(month).padStart(2, "0")}-`;
+         setSelectedDate(prev => (prev && String(prev).startsWith(prefix)) ? prev : firstEventDay?.date || null);
+       })
+       .catch(() => { if (mounted.current && request === calendarRequest.current && !controller.signal.aborted) setCalendarError("FDA calendar unavailable; any retained values may be stale."); })
+       .finally(() => { if (mounted.current && request === calendarRequest.current) setCalendarLoading(false); });
+-  }, [calendarMonth, calendarYear]);
++  }, [calendarMonth, calendarYear, session]);
+ 
+   const reload = useCallback(async (force = false) => {
+     const request = ++feedRequest.current;
+@@ -95,10 +102,12 @@
+       .then(data => {
+         if (field && !Array.isArray(data?.[field])) throw new Error("Malformed feed");
+         if (key === "track" && !Array.isArray(data?.history)) throw new Error("Malformed track record");
+-        if (!data || typeof data !== "object") throw new Error("Unavailable feed");
+-        if (mounted.current && request === feedRequest.current) {
+-          setter(field ? rows(data[field]) : data);
+-          setLoaded(previous => ({ ...previous, [key]: true }));
++        if (!data || typeof data !== "object" || data.ok === false) throw new Error("Unavailable feed");
++        if (mounted.current && request === feedRequest.current && displaySessionIdentity() === session) {
++          const projected=projectPharmaRows(field ? data[field] : data.history,key==="shocks"?"shock":key==="pdufa"?"event":"history");
++          setter(field ? projected.rows : {history:projected.rows,open:number(data.open)});
++          setLoaded(previous => ({ ...previous, [key]: !projected.partial }));
++          if(projected.partial)throw new Error("Partial feed");
+         }
+       });
+     const results = await Promise.allSettled([
+@@ -108,9 +117,10 @@
+       read("/pharma/track_record", "track", setTrack, null, false),
+     ]);
+     if (mounted.current && request === feedRequest.current) setLoadError(results.some(result => result.status === "rejected") ? "Pharma feeds unavailable or malformed; retained values may be stale." : "");
+-  }, []);
++  }, [session]);
+ 
+   useEffect(() => {
++    setPdufa([]);setActive([]);setShocks([]);setTrack({});setLoaded({});setFreeIntel({});setCalendar(null);setExpanded(null);scanVisit.current=null;setScanning(false);
+     mounted.current = true;
+     reload();
+     return () => { mounted.current = false; feedController.current?.abort(); calendarController.current?.abort(); };
+@@ -124,22 +134,26 @@
+       .slice(0, 4)
+       .map(p => p.ticker)
+       .filter(Boolean);
++    setFreeIntel({});
+     if (!top.length) return;
+     let cancelled = false;
+     const controller = new AbortController();
+     Promise.allSettled([...new Set(top)].map(async ticker => [ticker, (await axios.get(`${API}/data/free/ticker/${encodeURIComponent(ticker)}`, { signal: controller.signal, timeout: 15000 })).data]))
+       .then(results => {
+-        if (cancelled) return;
+-        const next = {};
++        if (cancelled || displaySessionIdentity() !== session) return;
++        const next = Object.create(null);
+         results.forEach((r, index) => {
+-          next[[...new Set(top)][index]] = r.status === "fulfilled" ? r.value[1] : { ok: false, unavailable: true };
++          next[[...new Set(top)][index]] = r.status === "fulfilled" ? projectFreeIntel(r.value[1], [...new Set(top)][index]) : { ok: false, unavailable: true };
+         });
+         setFreeIntel(next);
+       });
+     return () => { cancelled = true; controller.abort(); };
+-  }, [pdufa]);
++  }, [pdufa, session]);
+ 
+   const runScan = async () => {
++    if(scanVisit.current)return;
++    const visit={};scanVisit.current=visit;
++    const current=()=>mounted.current&&scanVisit.current===visit&&displaySessionIdentity()===session;
+     setScanning(true);
+     toast("PHARMA SCAN + CATALYST SHOCK SWEEP INITIATED");
+     try {
+@@ -147,6 +161,7 @@
+         axios.post(`${API}/pharma/scan`),
+         axios.post(`${API}/pharma/shocks/scan`),
+       ]);
++      if(!current())return;
+       if (calendar.data?.ok === false || shock.data?.ok === false ||
+           !Array.isArray(calendar.data?.results) || !Number.isFinite(shock.data?.hot_count))
+         throw new Error("Pharma scan or catalyst sweep receipt incomplete");
+@@ -155,20 +170,20 @@
+         + `${shock.data.hot_count} HOT SHOCKS`
+       );
+       reload(true);
+-      loadCalendar(calendarYear, calendarMonth, true);
++      loadCalendar(selectedMonth.current.year, selectedMonth.current.month, true);
+     } catch {
+-      toast("PHARMA SCAN FAILED");
++      if(current())toast("PHARMA SCAN FAILED");
+     } finally {
+-      setScanning(false);
++      if(current()){scanVisit.current=null;setScanning(false);}
+     }
+   };
+ 
+   const summary = useMemo(() => {
+-    const baseRows = loaded.pdufa ? pdufa : rows(calendar?.events);
++    const baseRows = pdufa.length || loaded.pdufa ? pdufa : rows(calendar?.events);
+     const counts = baseRows.reduce((a, p) => {
+       a[p.tier] = (a[p.tier] || 0) + 1;
+       return a;
+-    }, {});
++    }, Object.create(null));
+     const sorted = [...baseRows].sort((a, b) => (b.binary_event_score || 0) - (a.binary_event_score || 0));
+     const urgent = baseRows.filter(p => number(p.days_until) != null && number(p.days_until) >= 0 && number(p.days_until) <= 14).sort((a, b) => number(a.days_until) - number(b.days_until));
+     const speculative = sorted.map(p => ({
+@@ -202,8 +217,8 @@
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label="PDUFA - 90D" value={loaded.pdufa ? pdufa.length : "-"} sub={`${count(calendar?.summary?.events)} FDA MONTH`} color={accent} accentBar />
+         <Stat label="CATALYST SHOCKS" value={loaded.shocks ? shocks.length : "-"} sub={`${loaded.shocks ? shocks.filter(s => Number(s.shock_score) >= 75).length : "-"} HOT`} color="#fb7185" />
+-        <Stat label="STRONG >=80" value={loaded.pdufa || Array.isArray(calendar?.events) ? summary.counts.STRONG || 0 : "-"} sub="RESEARCH ONLY" color={TIER_COLOR.STRONG} />
+-        <Stat label="WATCH >=65" value={loaded.pdufa || Array.isArray(calendar?.events) ? summary.counts.WATCH || 0 : "-"} sub="MONITORING" color={TIER_COLOR.WATCH} />
++        <Stat label="STRONG >=80" value={loaded.pdufa || (Array.isArray(calendar?.events) && !calendar.partial && !pdufa.length) ? summary.counts.STRONG || 0 : "-"} sub="RESEARCH ONLY" color={TIER_COLOR.STRONG} />
++        <Stat label="WATCH >=65" value={loaded.pdufa || (Array.isArray(calendar?.events) && !calendar.partial && !pdufa.length) ? summary.counts.WATCH || 0 : "-"} sub="MONITORING" color={TIER_COLOR.WATCH} />
+         <Stat label="ACTIVE PLAYS" value={loaded.active ? active.length : "-"} sub={`${count(track.open)} OPEN`} color={accent2} />
+         <Stat label="HIT RATE" value="-" sub="BROKER OUTCOMES UNVERIFIED" color={muted} />
+         <Stat label="UNREALIZED P&L" value="-" sub="NO BROKER RECEIPTS" color={muted} />
+@@ -246,7 +261,7 @@
+       ) : (
+         <>
+           <Card title="CATALYST SHOCK TAPE - SAME DAY CLINICAL / FDA NEWS" accentColor="#fb7185">
+-            <ShockTape rows={shocks} />
++            <ShockTape rows={shocks} observed={loaded.shocks} />
+           </Card>
+ 
+           <div style={commandGrid}>
+@@ -285,11 +300,11 @@
+ 
+         <Card title="CATALYST COUNTDOWN" accentColor="#fb923c">
+           {!summary.urgent.length ? (
+-            <div style={{ color: muted, padding: 20 }}>No PDUFA events inside 14 days.</div>
++            <div style={{ color: muted, padding: 20 }}>{loaded.pdufa ? "No PDUFA events inside 14 days." : "PDUFA countdown unavailable."}</div>
+           ) : (
+             <div style={{ display: "grid", gap: 9 }}>
+               {summary.urgent.slice(0, 6).map(p => (
+-                <div key={`${p.ticker}-${p.pdufa_date}`} style={urgentRow(p.days_until)}>
++                <div key={p._entryKey || eventIdentity(p)} style={urgentRow(p.days_until)}>
+                   <Link to={`/ticker/${p.ticker}`} style={{ color: accent, fontWeight: 900, textDecoration: "none" }}>${p.ticker}</Link>
+                   <span style={{ color: labelLight, flex: 1 }}>{p.drug || p.indication || "Catalyst"}</span>
+                   <span style={{ color: Number(p.days_until) <= 7 ? "#f87171" : "#fb923c", fontWeight: 900 }}>{p.days_until}D</span>
+@@ -303,7 +318,7 @@
+           <Card title="SPECULATIVE DATA DEPTH - FREE SOURCE LEDGER" accentColor="#93c5fd">
+         <div style={sourceLedgerGrid}>
+           {summary.speculative.slice(0, 4).map(p => (
+-            <DataDepthCard key={p.ticker} p={p} intel={freeIntel[p.ticker]} />
++            <DataDepthCard key={p._entryKey || eventIdentity(p)} p={p} intel={freeIntel[p.ticker]} />
+           ))}
+           {!summary.speculative.length && <div style={{ color: muted, padding: 20 }}>No pharma candidates loaded.</div>}
+         </div>
+@@ -312,14 +327,14 @@
+           <Card title="RISK STACK - WHY THIS IS SPECULATIVE" accentColor="#f87171">
+         <div style={riskQueue}>
+           {summary.speculative.slice(0, 8).map(p => (
+-            <div key={`${p.ticker}-${p.pdufa_date}-risk`} style={riskCard(p.riskFlags.length)}>
++            <div key={p._entryKey || eventIdentity(p)} style={riskCard(p.riskFlags.length)}>
+               <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}>
+                 <Link to={`/ticker/${p.ticker}`} style={{ color: accent, fontWeight: 900, textDecoration: "none" }}>${p.ticker}</Link>
+                 <span style={{ color: scoreColor(p.binary_event_score), fontWeight: 900 }}>{fixed(p.binary_event_score)}/100</span>
+               </div>
+               <div style={{ color: labelLight, fontSize: 12, marginTop: 6 }}>{p.drug} - {p.indication}</div>
+               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 9 }}>
+-                {(p.riskFlags.length ? p.riskFlags : ["clean current flags"]).map(flag => <span key={flag} style={badge(p.riskFlags.length ? "#f87171" : "#4ade80")}>{flag.toUpperCase()}</span>)}
++                {(p.riskFlags.length ? p.riskFlags : ["no reported flags; research only"]).map(flag => <span key={flag} style={badge(p.riskFlags.length ? "#f87171" : "#4ade80")}>{flag.toUpperCase()}</span>)}
+               </div>
+             </div>
+           ))}
+@@ -329,7 +344,7 @@
+           <Card title="PDUFA CALENDAR - NEXT 90 DAYS - SORTED BY SCORE">
+         {!pdufa.length ? (
+           <div style={{ color: muted, padding: 20 }}>
+-            No scored next-90-day PDUFA rows are currently active. FDA calendar has {count(calendar?.summary?.events)} event(s)
++            {loaded.pdufa ? "No scored next-90-day PDUFA rows are currently active." : "Scored PDUFA rows unavailable."} FDA calendar has {count(calendar?.summary?.events)} event(s)
+             for {monthName(calendarMonth)} {calendarYear}; use the FDA Calendar subtab for the full docket.
+           </div>
+         ) : (
+@@ -342,11 +357,11 @@
+             </thead>
+             <tbody>
+               {scoredPdufa.map(p => {
+-                const key = `${p.ticker}-${p.pdufa_date}`;
+-                const open = expanded === key;
++                const key = p._entryKey;
++                const open = expanded?.key === key && expanded.rows === pdufa;
+                 return (
+                   <Fragment key={key}>
+-                    <tr data-testid={`pdufa-${p.ticker}`} className="row-hover" style={{ borderTop: hairline, cursor: "pointer" }} onClick={() => setExpanded(open ? null : key)}>
++                    <tr data-testid={`pdufa-${p.ticker}`} className="row-hover" style={{ borderTop: hairline, cursor: "pointer" }} onClick={() => setExpanded(open ? null : {key,rows:pdufa})}>
+                       <td style={{ ...td, color: scoreColor(p.binary_event_score), fontWeight: 700, fontSize: 14 }}>{fixed(p.binary_event_score)}<span style={{ color: dim, fontSize: 10 }}>/100</span><ScoreEvidenceCaption evidence={p.score_evidence} /></td>
+                       <td style={td}><span style={badge(TIER_COLOR[p.tier] || labelLight)}>{p.tier}</span></td>
+                       <td style={{ ...td, color: accent, fontWeight: 700 }}>${p.ticker}</td>
+@@ -357,7 +372,7 @@
+                       <td style={{ ...td, color: p.days_until <= 14 ? "#fb923c" : labelLight }}>{p.days_until}d</td>
+                       <td style={{ ...td, color: p.data_quality === "fallback_calendar" ? "#fbbf24" : accent2, fontSize: 10, fontWeight: 700 }}>{String(p.source || "UNKNOWN").replace(/_/g, " ").toUpperCase()}</td>
+                       <td style={td}>{number(p.current_price) != null ? `$${fixed(p.current_price, 2)}` : "-"}</td>
+-                      <td style={{ ...td, color: dim, textAlign: "right" }}><button type="button" aria-label={`Research ${p.ticker}`} aria-expanded={open} onClick={e => { e.stopPropagation(); setExpanded(open ? null : key); }} style={buttonStyle(accent2)}>{open ? "v" : ">"}</button></td>
++                      <td style={{ ...td, color: dim, textAlign: "right" }}><button type="button" aria-label={`Research ${p.ticker}`} aria-expanded={open} onClick={e => { e.stopPropagation(); setExpanded(open ? null : {key,rows:pdufa}); }} style={buttonStyle(accent2)}>{open ? "v" : ">"}</button></td>
+                     </tr>
+                     {open && (
+                       <tr style={{ background: "#03030680" }}>
+@@ -467,12 +482,16 @@
+     return <div style={{ color: muted, padding: 20 }}>Select an FDA calendar day to inspect PM dockets, options snapshots, and evidence gates.</div>;
+   }
+   if (!Array.isArray(day.events)) return <div style={{ color: muted, padding: 20 }}>FDA events unavailable on {day.date}.</div>;
++  if (day.partial || day.event_count == null) {
++    if (!rows(day.events).length) return <div style={{color:muted,padding:20}}>FDA events unavailable on {day.date}.</div>;
++  }
+   if (!rows(day.events).length) {
+     return <div style={{ color: muted, padding: 20 }}>No FDA/PDUFA events on {day.date}.</div>;
+   }
+   return (
+     <div style={{ display: "grid", gap: 10 }}>
+       <div style={panelTitle}>// SELECTED FDA DOCKET - {day.date}</div>
++      {day.partial && <div role="status">Partial FDA docket; event counts unverified.</div>}
+       {rows(day.events).map((event, idx) => (
+         <FdaEventDocket key={`${event.ticker}-${event.pdufa_date}-${idx}`} event={event} />
+       ))}
+@@ -567,12 +586,12 @@
+   );
+ }
+ 
+-function ShockTape({ rows }) {
++function ShockTape({ rows, observed }) {
+   const top = useMemo(() => [...rows].sort((a, b) => (number(b.shock_score) ?? -Infinity) - (number(a.shock_score) ?? -Infinity)).slice(0, 10), [rows]);
+   if (!top.length) {
+     return (
+       <div style={{ color: muted, padding: 20 }}>
+-        No same-day pharma catalyst shocks captured yet. This tape watches clinical trial, Phase 3, oncology vaccine, FDA approval, and trial-failure headlines.
++        {observed ? "No same-day pharma catalyst shocks captured yet. This tape watches clinical trial, Phase 3, oncology vaccine, FDA approval, and trial-failure headlines." : "Catalyst shock tape unavailable."}
+       </div>
+     );
+   }
+diff --git a/frontend/src/components/PharmaTabDisplayAudit.test.jsx b/frontend/src/components/PharmaTabDisplayAudit.test.jsx
+--- a/frontend/src/components/PharmaTabDisplayAudit.test.jsx
++++ b/frontend/src/components/PharmaTabDisplayAudit.test.jsx
+@@ -21,9 +21,9 @@
+ let cache;
+ const date = (year, month, day) => `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+ const calendar = (year, month) => ({ year, month, days: [
+-  { date: date(year, month, 1), event_count: 1, events: [{ ticker: "FDA", drug: "Docket" }] },
++  { date: date(year, month, 1), event_count: 1, events: [{ ticker: "FDA", drug: "Docket", pdufa_date: date(year,month,1) }] },
+   { date: date(year, month, 2), event_count: 0, events: [] },
+-], events: [], summary: { events: 1 } });
++], events: [{ticker:"FDA",drug:"Docket",pdufa_date:date(year,month,1)}], summary: { events: 1 } });
+ const clickText = async text => act(async () => Array.from(container.querySelectorAll("button")).find(button => button.textContent === text).click());
+ 
+ beforeEach(() => {
+@@ -149,3 +149,103 @@
+   expect(container.textContent).toContain("LEGACY UNVERIFIED");
+   expect(container.textContent).toContain("USER INPUT");
+ });
++
++const eventRow=(drug="Drug A",overrides={})=>({ticker:"ABC",drug,pdufa_date:date(new Date().getFullYear(),new Date().getMonth()+1,1),binary_event_score:80,tier:"STRONG",...overrides});
++test("J110 same ticker and FDA day separate drug research panels", async()=>{
++ fixtures["/pharma/pdufa?days=90"]={results:[eventRow("Drug A",{trial:{nct_id:"NCT00000001"}}),eventRow("Drug B",{trial:{nct_id:"NCT00000002"}})]};
++ await act(async()=>root.render(<PharmaPage/>));await clickText("Command");
++ const controls=[...container.querySelectorAll('[aria-label="Research ABC"]')];
++ await act(async()=>controls[0].click());
++ expect(controls[0].getAttribute("aria-expanded")).toBe("true");
++ expect(controls[1].getAttribute("aria-expanded")).toBe("false");
++ expect(container.textContent).toContain("NCT00000001");expect(container.textContent).not.toContain("NCT00000002");
++ await act(async()=>controls[1].click());
++ expect(container.textContent).toContain("NCT00000002");expect(container.textContent).not.toContain("NCT00000001");
++});
++test("J110 wrong returned month rejects payload instead of labeling wrong counts",async()=>{
++ const old=axios.get.getMockImplementation();
++ axios.get.mockImplementation(async(url,c)=>url.endsWith("/pharma/fda_calendar")?{data:{...calendar(c.params.year,c.params.month===1?2:1),summary:{events:999}}}:old(url,c));
++ await act(async()=>root.render(<PharmaPage/>));
++ expect(container.textContent).toContain("FDA calendar unavailable");
++ expect(container.textContent).not.toContain("999");
++});
++test("J110 wrong-date docket event and duplicate day do not become measured empty or current",async()=>{
++ const old=axios.get.getMockImplementation();
++ axios.get.mockImplementation(async(url,c)=>{if(!url.endsWith("/pharma/fda_calendar"))return old(url,c);
++ const {year,month}=c.params, day1=date(year,month,1), day2=date(year,month,2), day3=date(year,month,3);
++ return {data:{ok:true,year,month,days:[{date:day1,event_count:1,events:[eventRow("WRONG DATE",{pdufa_date:day2})]},{date:day2,event_count:0,events:[]},{date:day2,event_count:1,events:[eventRow("DUPLICATE",{pdufa_date:day2})]},{date:day3,event_count:1,events:[eventRow("VALID",{pdufa_date:day3})]}],events:[],summary:{events:3}}};
++ });
++ await act(async()=>root.render(<PharmaPage/>));const today=new Date();
++ const d1=date(today.getFullYear(),today.getMonth()+1,1),d2=date(today.getFullYear(),today.getMonth()+1,2),d3=date(today.getFullYear(),today.getMonth()+1,3);
++ expect(container.querySelector('[aria-label="'+d1+': events unavailable"]')).not.toBeNull();
++ expect(container.querySelector('[aria-label="'+d2+': events unavailable"]')).not.toBeNull();
++ await act(async()=>container.querySelector('[aria-label="'+d3+': 1 FDA events"]').click());
++ expect(container.textContent).toContain("VALID");expect(container.textContent).not.toContain("WRONG DATE");expect(container.textContent).not.toContain("DUPLICATE");
++});
++test("J110 malformed nested Pharma fields and wrong event receipt preserve valid neighboring event",async()=>{
++ const key="fda-event-v1:"+"a".repeat(64);
++ fixtures["/pharma/pdufa?days=90"]={results:[eventRow("GOOD"),eventRow("MAL",{trial:{nct_id:{bad:1},status:{bad:2}},score_components:{adcom:{note:{bad:3},points:[9],max:10}},pharma_event_key:key,event_identity_status:"EXACT_EVENT",pm_decision:{ticker:"ABC",drug:"OTHER",pdufa_date:eventRow().pdufa_date,pharma_event_key:key},pm_summary:{action:"STARTER",score:99},option_summary:{ok:true,contract:"BAD CONTRACT"},data_gate:{decision:{bad:4},blockers:[{bad:5}]}})]};
++ await act(async()=>root.render(<PharmaPage/>));await clickText("Command");
++ const controls=[...container.querySelectorAll('[aria-label="Research ABC"]')];await act(async()=>controls[1].click());
++ expect(container.textContent).toContain("GOOD");expect(container.textContent).toContain("MAL");
++ expect(container.textContent).not.toContain("STARTER");expect(container.textContent).not.toContain("BAD CONTRACT");expect(container.textContent).not.toContain("[object Object]");
++ expect(container.textContent).toContain("unavailable");
++});
++test("J110 wrong ticker free-source result is unavailable and does not leak another issuer",async()=>{
++ fixtures["/pharma/pdufa?days=90"]={results:[eventRow()]};
++ const old=axios.get.getMockImplementation();
++ axios.get.mockImplementation(async(url,c)=>url.includes("/data/free/ticker/")?{data:{ok:true,ticker:"OTHER",company_name:"WRONG ISSUER"}}:old(url,c));
++ await act(async()=>root.render(<PharmaPage/>));await clickText("Command");
++ expect(container.textContent).not.toContain("WRONG ISSUER");expect(container.textContent).toContain("UNAVAILABLE");
++});
++test("J110 exact bound drug event retains valid research PM and option contract without trusting summary drift",async()=>{
++ const key="fda-event-v1:"+"b".repeat(64),p=eventRow("VERIFIED",{pharma_event_key:key,event_identity_status:"EXACT_EVENT"});
++ const identity={ticker:p.ticker,drug:p.drug,pdufa_date:p.pdufa_date,pharma_event_key:key};
++ const pm={...identity,authority:"PM_DISCRETION_NO_PHARMA_EXECUTION",decision:{action:"WATCH",pm_score:80}};
++ const opt={...identity,authority:"RESEARCH_ONLY_NO_EXECUTION",ok:true,status:"CAPTURED",contract:{symbol:"ABC270101C00010000",expiration:"2027-01-01",strike:10}};
++ fixtures["/pharma/pdufa?days=90"]={results:[{...p,pm_decision:pm,pm_summary:{action:"WATCH",authority:pm.authority,score:99},option_snapshot:opt,option_summary:{ok:true,status:"CAPTURED",contract:opt.contract.symbol,expiration:"2099-01-01",strike:999}}]};
++ await act(async()=>root.render(<PharmaPage/>));await clickText("Command");
++ await act(async()=>container.querySelector('[aria-label="Research ABC"]').click());
++ expect(container.textContent).toContain("PM RulingWATCHscore 80.0");
++ expect(container.textContent).toContain("ABC270101C000100002027-01-01");
++ expect(container.textContent).not.toContain("2099-01-01");
++ expect(container.textContent).not.toContain("score 99.0");
++});
++test("J110 duplicate exact event leaves both rows inspectable but cannot borrow PM authority",async()=>{
++ const key="fda-event-v1:"+"c".repeat(64),p=eventRow("DUP",{pharma_event_key:key,event_identity_status:"EXACT_EVENT"});
++ const pm={ticker:p.ticker,drug:p.drug,pdufa_date:p.pdufa_date,pharma_event_key:key,authority:"PM_DISCRETION_NO_PHARMA_EXECUTION",decision:{action:"WATCH",pm_score:80}};
++ const row={...p,pm_decision:pm,pm_summary:{action:"WATCH",authority:pm.authority,score:80}};
++ fixtures["/pharma/pdufa?days=90"]={results:[row,row]};
++ await act(async()=>root.render(<PharmaPage/>));await clickText("Command");
++ const controls=[...container.querySelectorAll('[aria-label="Research ABC"]')];expect(controls).toHaveLength(2);
++ await act(async()=>controls[0].click());
++ expect(container.textContent).toContain("AMBIGUOUS EVENT");
++ expect(controls[1].getAttribute("aria-expanded")).toBe("false");
++});
++test("J110 source CIK mismatch suppresses even plausible numeric companyfacts",async()=>{
++ fixtures["/pharma/pdufa?days=90"]={results:[eventRow()]};
++ const old=axios.get.getMockImplementation();
++ axios.get.mockImplementation(async(url,c)=>url.includes("/data/free/ticker/")?{data:{ok:true,ticker:"ABC",identity_receipt_version:1,company_name:"ABC INC",sec:{lookup:{ok:true,ticker:"ABC",cik:"0000000001"},companyfacts:{ok:true,identity_verified:true,cik:"0000000002",metrics:{revenue:{value:98700000}}}},sources:[{key:"sec_edgar",ok:true,quality:"live"}]}}:old(url,c));
++ await act(async()=>root.render(<PharmaPage/>));await clickText("Command");
++ expect(container.textContent).not.toContain("$98.7M");expect(container.textContent).toContain("sec_edgar:unverified");
++});
++test("J110 finishing explicit scan uses currently selected FDA month, not old month",async()=>{
++ let resolve;const pending=new Promise(yes=>{resolve=yes;});
++ axios.post.mockReturnValue(pending);
++ await act(async()=>root.render(<PharmaPage/>));
++ const select=container.querySelector('[aria-label="FDA calendar month"]'),old=Number(select.value),next=old===1?2:1;
++ await act(async()=>container.querySelector('[data-testid="pharma-scan-btn"]').click());
++ await act(async()=>{select.value=String(next);select.dispatchEvent(new Event("change",{bubbles:true}));});
++ await act(async()=>resolve({data:{results:[],hot_count:0}}));
++ const forced=axios.get.mock.calls.filter(([url,c])=>url.endsWith("/pharma/fda_calendar")&&c.params.force_refresh);
++ expect(forced).toHaveLength(1);expect(forced[0][1].params.month).toBe(next);
++});
++test("J110 complete bound retained FDA empty month remains measured zero",async()=>{
++ const old=axios.get.getMockImplementation();
++ axios.get.mockImplementation(async(url,c)=>{if(!url.endsWith("/pharma/fda_calendar"))return old(url,c);
++ const {year,month}=c.params;return {data:{ok:true,year,month,days:Array.from({length:new Date(year,month,0).getDate()},(_,i)=>({date:date(year,month,i+1),event_count:0,events:[],hot_count:0,pm_ready_count:0,blocked_count:0,status:"EMPTY"})),events:[],summary:{events:0,hot:0,pm_ready:0,option_ready:0,blocked:0}}};
++ });
++ await act(async()=>root.render(<PharmaPage/>));
++ expect(container.textContent).toContain("EVENTS 0");expect(container.textContent).toContain("HOT 0");
++ expect(container.textContent).not.toContain("FDA calendar response is incomplete");
++});
+diff --git a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+--- a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
++++ b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+@@ -307,3 +307,119 @@
+   expect(container.textContent).toContain("AUTO_ONLY");
+   expect(axios.post).not.toHaveBeenCalled();
+ });
++
++const governanceCard = fund => [...container.querySelectorAll("section")].find(e=>e.querySelector("h2")?.textContent===fund+" PM RULES");
++const governanceRule = (id, active, name = "RULE_"+id) => ({ruleset_id:id,active,name,description:"DESC_"+id,mode_overrides:{},identity_status:active===true?"VERIFIED_ACTIVE":"OBSERVED_UNIQUE_IN_WINDOW"});
++const governanceReceipt = (id, rows, active = governanceRule(id,true), override = {}) => ({
++  active_ruleset_id:id, active_ruleset:active, rulesets:rows, allowed_fields:[],
++  display_receipt:{version:"PM_RULESET_DISPLAY_V1",scope:"RETAINED_RULESET_STATE_AND_DEFINITIONS",status:"VERIFIED",
++    configured_active_ruleset_id:id,state_updated_at:null,state_observed_at:"2026-10-08T14:59:59Z",state_rows:1,
++    active_definition_rows:1,identity_read_limit:2,active_in_window:true,history_status:"OBSERVED_SCOPE_ONLY",history_returned_rows:rows.length,
++    history_has_more:false,history_limit:100,duplicate_visible_ids:[],malformed_visible_rows:0,
++    built_in_default_ruleset_id:"pm-default-v1",research_only:true,execution_effect:"none",atomic_snapshot:false,
++    observed_at:"2026-10-08T15:00:00Z",...override},
++});
++const governancePath = url=>url.endsWith("/portfolio_manager/rulesets");
++
++test("equity and options governance identify the same unique matching returned active ruleset",async()=>{
++  const rules=governanceReceipt("actual",[governanceRule("other",false),governanceRule("actual",true)]);
++  axios.get.mockImplementation(url=>Promise.resolve({data:governancePath(url)?rules:fixture(url)}));
++  await mount();
++  await click("EQUITIES");
++  expect(governanceCard("EQUITIES").textContent).toContain("ACTIVE RULESETRULE_actual");
++  expect(governanceCard("EQUITIES").textContent).toContain("RULESET IDactual");
++  expect(governanceCard("EQUITIES").textContent).not.toContain("RULE_other");
++  await click("OPTIONS");
++  expect(governanceCard("OPTIONS").textContent).toContain("ACTIVE RULESETRULE_actual");
++  expect(governanceCard("OPTIONS").textContent).toContain("REPORTED RULESET RECEIPT");
++  expect(governanceCard("OPTIONS").textContent).toContain("Not execution authorization");
++  expect(governanceCard("OPTIONS").textContent).toContain("OPTIONS POLICY UNVERIFIED");
++  expect(governanceCard("OPTIONS").textContent).not.toContain("ROUTING + OPTIONS PREFLIGHT");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test.each([
++  ["duplicate same ID", governanceReceipt("actual",[governanceRule("actual",true,"DUPLICATE"),governanceRule("actual",true,"DUPLICATE_2")])],
++  ["active ID disagreement",governanceReceipt("actual",[governanceRule("other",true,"WRONG"),governanceRule("actual",false)])],
++  ["truthy nonboolean active",governanceReceipt("actual",[governanceRule("actual","false","WRONG")])],
++  ["missing ID target",governanceReceipt("unreturned",[governanceRule("actual",false,"WRONG")])],
++  ["two active distinct",governanceReceipt("actual",[governanceRule("other",true,"WRONG"),governanceRule("actual",true)])],
++  ["malformed row",governanceReceipt("actual",[null,governanceRule("actual",true,"WRONG")])],
++  ["missing flag",governanceReceipt("actual",[governanceRule("other",undefined),governanceRule("actual",true,"WRONG")])],
++])("conflicting governance receipt %s is explicitly unresolved on both real fund tabs",async(_label,rules)=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:governancePath(url)?rules:fixture(url)}));
++  await mount();
++  for(const fund of ["EQUITIES","OPTIONS"]){
++    await click(fund);
++    const card=governanceCard(fund).textContent;
++    expect(card).toContain("ACTIVE RULESETUNKNOWN");
++    expect(card).toContain("RULESET IDUNKNOWN");
++    expect(card).toContain("RULESET RECEIPT");
++    expect(card).not.toContain("DUPLICATE");
++    expect(card).not.toContain("WRONG");
++    expect(card).not.toContain("Default PM rules");
++  }
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("missing governance and saved plan ruleset do not fabricate DEFAULT rules",async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:governancePath(url)?{}:fixture(url)}));
++  await mount();await click("EQUITIES");
++  const card=governanceCard("EQUITIES").textContent;
++  expect(card).toContain("ACTIVE RULESETUNKNOWN");
++  expect(card).toContain("DESCRIPTIONUNKNOWN");
++  expect(card).not.toContain("DEFAULT");
++  expect(container.textContent).not.toContain("RULESET: DEFAULT");
++  expect(container.textContent).toContain("RULESET: UNKNOWN");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("failed initial governance read still presents an explicit unknown and permits existing refresh recovery",async()=>{
++  let healthy=false;
++  axios.get.mockImplementation(url=>governancePath(url)&&!healthy?Promise.reject(new Error("offline")):Promise.resolve({data:governancePath(url)?governanceReceipt("actual",[governanceRule("actual",true)]):fixture(url)}));
++  await mount();await click("EQUITIES");
++  expect(governanceCard("EQUITIES").textContent).toContain("RULESET RECEIPT UNAVAILABLE");
++  expect(governanceCard("EQUITIES").textContent).toContain("REFRESH PM RULES");
++  healthy=true; await click("REFRESH PM RULES");
++  expect(governanceCard("EQUITIES").textContent).toContain("ACTIVE RULESETRULE_actual");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("failed ruleset refresh preserves prior valid reported identity but marks it retained and not current",async()=>{
++  let healthy=true;
++  axios.get.mockImplementation(url=>governancePath(url)&&!healthy?Promise.reject(new Error("offline")):Promise.resolve({data:governancePath(url)?governanceReceipt("actual",[governanceRule("actual",true)]):fixture(url)}));
++  await mount();await click("EQUITIES");
++  healthy=false;await click("REFRESH PM RULES");
++  expect(governanceCard("EQUITIES").textContent).toContain("RETAINED RULESET RECEIPT");
++  expect(governanceCard("EQUITIES").textContent).toContain("RULE_actual");
++  expect(governanceCard("EQUITIES").textContent).toContain("Not execution authorization");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test.each([
++  ["outside history",governanceReceipt("actual",Array.from({length:100},(_,i)=>governanceRule("older_"+i,false)),governanceRule("actual",true),{active_in_window:false,history_has_more:true})],
++  ["history unavailable",governanceReceipt("actual",[],governanceRule("actual",true),{active_in_window:null,history_status:"UNAVAILABLE",history_returned_rows:null,history_has_more:null})],
++  ["partial unrelated history",governanceReceipt("actual",[governanceRule("actual",true),{ruleset_id:null,active:null,identity_status:"MALFORMED"}],governanceRule("actual",true),{history_status:"PARTIAL",malformed_visible_rows:1})],
++])("direct verified active receipt remains visible even when %s",async(_label,rules)=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:governancePath(url)?rules:fixture(url)}));
++  await mount();await click("EQUITIES");
++  expect(governanceCard("EQUITIES").textContent).toContain("ACTIVE RULESETRULE_actual");
++  expect(governanceCard("EQUITIES").textContent).toContain("RULESET IDactual");
++  expect(governanceCard("EQUITIES").textContent).toContain("REPORTED RULESET RECEIPT");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++test.each([
++  ["legacy positive active",{active_ruleset_id:"actual",rulesets:[governanceRule("actual",true)]}],
++  ["negative backend status",governanceReceipt("actual",[governanceRule("actual",true)],governanceRule("actual",true),{status:"AMBIGUOUS_STATE"})],
++  ["mismatched state ID",governanceReceipt("actual",[governanceRule("actual",true)],governanceRule("actual",true),{configured_active_ruleset_id:"wrong"})],
++  ["duplicate state count",governanceReceipt("actual",[governanceRule("actual",true)],governanceRule("actual",true),{state_rows:2})],
++  ["claimed execution authority",governanceReceipt("actual",[governanceRule("actual",true)],governanceRule("actual",true),{execution_effect:"live"})],
++  ["malformed clock",governanceReceipt("actual",[governanceRule("actual",true)],governanceRule("actual",true),{observed_at:"yesterday"})],
++  ["impossible date clock",governanceReceipt("actual",[governanceRule("actual",true)],governanceRule("actual",true),{observed_at:"2026-11-31T15:00:00Z"})],
++])("governance cannot show current active identity from %s",async(_label,rules)=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:governancePath(url)?rules:fixture(url)}));
++  await mount();await click("EQUITIES");
++  expect(governanceCard("EQUITIES").textContent).toContain("ACTIVE RULESETUNKNOWN");
++  expect(governanceCard("EQUITIES").textContent).toContain("RULESET IDUNKNOWN");
++  expect(axios.post).not.toHaveBeenCalled();
++});
+diff --git a/frontend/src/components/PortfolioManagerPage.jsx b/frontend/src/components/PortfolioManagerPage.jsx
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -9,7 +9,7 @@
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
+ import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import { API } from "../config";
+-import { CartesianGrid, Cell, Line, LineChart, Pie, PieChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
++import PortfolioRetainedChartSlot from "./PortfolioRetainedChartSlot";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ import { TradeJournalView } from "./TradeJournalPage";
+ import EquityShadowLab from "./EquityShadowLab";
+@@ -337,6 +337,7 @@
+         exposure={exposure}
+         regime={regime}
+         rulesets={rulesets}
++        rulesetsError={readErrors["portfolio_manager/rulesets"]}
+         health={health}
+         optionsAccount={optionsAccount}
+         optionsPositions={optionsPositions}
+@@ -406,6 +407,7 @@
+   exposure,
+   regime,
+   rulesets,
++  rulesetsError,
+   health,
+   optionsAccount,
+   optionsPositions,
+@@ -482,6 +484,7 @@
+           exposure={exposure}
+           regime={regime}
+           rulesets={rulesets}
++          rulesetsError={rulesetsError}
+           health={health}
+           refreshRules={refreshRules}
+           refreshHealth={refreshHealth}
+@@ -493,6 +496,7 @@
+           positions={optionsPositions}
+           orders={optionsOrders}
+           rulesets={rulesets}
++          rulesetsError={rulesetsError}
+           health={health}
+           refreshOptions={refreshOptions}
+         />
+@@ -576,17 +580,7 @@
+               <PlanRow k="BENCHMARK" v={data?.benchmark || "SPY"} />
+             </div>
+             <div style={{ height: 300, border: hairline, background: "rgba(255,255,255,0.018)", padding: 10 }}>
+-              <ResponsiveContainer width="100%" height="100%">
+-                <LineChart data={pmDetailChartRows(rows, selected.date)} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}>
+-                  <CartesianGrid stroke="rgba(255,255,255,0.055)" vertical={false} />
+-                  <XAxis dataKey="label" stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} />
+-                  <YAxis stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} tickFormatter={v => `${v}%`} />
+-                  <Tooltip contentStyle={{ background: "#050509", border: hairline, color: labelLight, fontSize: 11 }} formatter={(v, name) => [`${Number(v).toFixed(2)}%`, name]} />
+-                  <ReferenceLine y={0} stroke={dim} strokeDasharray="3 3" />
+-                  <Line type="monotone" dataKey="terminal" name="stock signal average" stroke={accent} strokeWidth={3} dot />
+-                  <Line type="monotone" dataKey="spy" name="SPY" stroke={accent2} strokeWidth={2} strokeDasharray="5 5" dot={false} />
+-                </LineChart>
+-              </ResponsiveContainer>
++              <PortfolioRetainedChartSlot kind="calendar" data={pmDetailChartRows(rows, selected.date)} />
+             </div>
+           </div>
+         ) : (
+@@ -654,14 +648,14 @@
+   );
+ }
+ 
+-function EquitiesFundView({ plan, optionsPlan, rows, filter, setFilter, summary, exposure, regime, rulesets, health, refreshRules, refreshHealth }) {
++function EquitiesFundView({ plan, optionsPlan, rows, filter, setFilter, summary, exposure, regime, rulesets, rulesetsError, health, refreshRules, refreshHealth }) {
+   const routeSummary = optionsPlan?.summary || {};
+   return (
+     <>
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label="EQUITY BASIS" value={plan && Number.isFinite(pmNumber(summary.equity_basis)) ? `$${Math.round(pmNumber(summary.equity_basis))}` : "--"} sub={String(summary.equity_source || "UNKNOWN").toUpperCase()} color={accent} accentBar />
+         <Stat label="PM MODE" value={summary.mode || plan?.mode || "—"} sub={`REGIME ${String(regime.status || "UNKNOWN").toUpperCase()}`} color={regime.status === "red" || regime.status === "doomsday" ? "#f87171" : regime.status === "yellow" || regime.status === "downtrend" ? "#fbbf24" : accent2} />
+-        <Stat label="RULESET" value={plan ? plan.ruleset?.name || "DEFAULT" : "—"} sub={plan ? plan.ruleset?.ruleset_id || "PM" : "UNKNOWN"} color={accent} />
++        <Stat label="RULESET" value={ruleText(plan?.ruleset?.ruleset_id) && ruleLabel(plan?.ruleset?.name) ? plan.ruleset.name : "UNKNOWN"} sub={ruleText(plan?.ruleset?.ruleset_id) || "PLAN ID UNKNOWN"} color={accent} />
+         <Stat label="ACCUMULATE" value={summary.accumulate ?? "UNKNOWN"} sub="FULL RULE PASS" color="#4ade80" />
+         <Stat label="STARTERS" value={summary.starter ?? "UNKNOWN"} sub="PARTIAL SIZE" color={accent2} />
+         <Stat label="PLANNED DEPLOY" value={plan && Number.isFinite(pmNumber(summary.planned_deployment)) ? `$${Math.round(pmNumber(summary.planned_deployment))}` : "--"} sub="NOT ORDERS" color={labelLight} />
+@@ -809,6 +803,7 @@
+       <FundGovernanceView
+         fund="EQUITIES"
+         rulesets={rulesets}
++        rulesetsError={rulesetsError}
+         health={health}
+         refreshRules={refreshRules}
+         refreshHealth={refreshHealth}
+@@ -817,7 +812,7 @@
+   );
+ }
+ 
+-function OptionsFundView({ optionsPlan, optionsAccount, positions, orders, rulesets, health, refreshOptions }) {
++function OptionsFundView({ optionsPlan, optionsAccount, positions, orders, rulesets, rulesetsError, health, refreshOptions }) {
+   const summary = optionsPlan?.summary || {};
+   const candidates = pmRows(optionsPlan?.candidates);
+   const account = optionsAccount?.account || {};
+@@ -880,7 +875,7 @@
+         </Card>
+       </div>
+ 
+-      <FundGovernanceView fund="OPTIONS" rulesets={rulesets} health={health} optionsAccount={optionsAccount} />
++      <FundGovernanceView fund="OPTIONS" rulesets={rulesets} rulesetsError={rulesetsError} health={health} optionsAccount={optionsAccount} />
+     </>
+   );
+ }
+@@ -904,33 +899,88 @@
+   );
+ }
+ 
+-function FundGovernanceView({ fund, rulesets, health, optionsAccount, refreshRules, refreshHealth }) {
++// The API supplies a list and an independent active ID. The displayed active
++// document must be unique and agree with the ID and strict boolean flags.
++// A missing or contradictory receipt is not the default ruleset and cannot
++// certify which rules are active in the execution process.
++const ruleText = value => typeof value === "string" && value.trim() === value && value.length > 0 ? value : null;
++const ruleLabel = value => typeof value === "string" && value.trim() ? value : null;
++function receiptClock(value) {
++  if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) return false;
++  const parts = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/.exec(value);
++  if (!parts) return false;
++  const [year,month,day,hour,minute,second,zoneHour=0,zoneMinute=0] = parts.slice(1).map(v=>v === undefined ? undefined : Number(v));
++  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
++  const days = [31,leap?29:28,31,30,31,30,31,31,30,31,30,31];
++  return year > 0 && month >= 1 && month <= 12 && day >= 1 && day <= days[month-1]
++    && hour < 24 && minute < 60 && second < 60 && zoneHour < 24 && zoneMinute < 60;
++}
++const RULESET_UNRESOLVED = new Set(["MISSING_STATE","AMBIGUOUS_STATE","MALFORMED_STATE","MISSING_ACTIVE_DEFINITION","AMBIGUOUS_ACTIVE_DEFINITION","MALFORMED_ACTIVE_DEFINITION","INCONSISTENT_READ","UNAVAILABLE"]);
++function fundRulesetReceipt(payload) {
++  const receipt = payload?.display_receipt;
++  const unknown = status => ({ status, active: null, observedAt: null });
++  if (receipt?.version !== "PM_RULESET_DISPLAY_V1" || receipt.scope !== "RETAINED_RULESET_STATE_AND_DEFINITIONS"
++      || receipt.research_only !== true || receipt.execution_effect !== "none" || receipt.atomic_snapshot !== false
++      || !receiptClock(receipt.observed_at)) return unknown("UNAVAILABLE");
++  if (receipt.status !== "VERIFIED") return unknown(RULESET_UNRESOLVED.has(receipt.status) ? receipt.status : "UNAVAILABLE");
++  const active = payload.active_ruleset;
++  const id = ruleText(payload.active_ruleset_id);
++  if (!id || receipt.configured_active_ruleset_id !== id || receipt.state_rows !== 1 || receipt.active_definition_rows !== 1 || receipt.identity_read_limit !== 2
++      || !receiptClock(receipt.state_observed_at) || Date.parse(receipt.state_observed_at) > Date.parse(receipt.observed_at)
++      || active?.ruleset_id !== id || active.active !== true || active.identity_status !== "VERIFIED_ACTIVE"
++      || !ruleLabel(active.name) || (active.description != null && typeof active.description !== "string")
++      || !Array.isArray(payload.rulesets)) return unknown("AMBIGUOUS");
++  // A separately verified active object may be beyond a truncated history
++  // window or survive a failed history read. Never substitute the first
++  // visible row for it; check the returned window when one is observed.
++  const rows = payload.rulesets;
++  if (receipt.history_status === "UNAVAILABLE") {
++    if (rows.length !== 0 || receipt.active_in_window !== null || receipt.history_returned_rows !== null || receipt.history_has_more !== null) return unknown("AMBIGUOUS");
++  } else {
++    if (!["OBSERVED_SCOPE_ONLY","PARTIAL"].includes(receipt.history_status)
++        || typeof receipt.history_has_more !== "boolean" || typeof receipt.active_in_window !== "boolean"
++        || receipt.history_returned_rows !== rows.length || rows.length > receipt.history_limit
++        || receipt.history_limit !== 100 || (receipt.history_has_more && rows.length !== receipt.history_limit) || (!receipt.active_in_window && !receipt.history_has_more)) return unknown("AMBIGUOUS");
++    let listed = 0;
++    for (const row of rows) {
++      if (!row || typeof row !== "object" || Array.isArray(row)) return unknown("AMBIGUOUS");
++      if (row.ruleset_id === id) {
++        listed += 1;
++        if (row.active !== true || row.identity_status !== "VERIFIED_ACTIVE" || row.name !== active.name || row.description !== active.description) return unknown("AMBIGUOUS");
++      } else if (row.active !== false && !(row.active === null && row.identity_status === "MALFORMED")) return unknown("AMBIGUOUS");
++    }
++    if (listed !== (receipt.active_in_window ? 1 : 0)) return unknown("AMBIGUOUS");
++  }
++  return { status: "REPORTED", active, observedAt: receipt.observed_at,
++    historyNote: receipt.history_status === "UNAVAILABLE" ? "History unavailable; active definition independently observed."
++      : receipt.active_in_window === false ? "Active definition outside returned history window."
++      : receipt.history_status === "PARTIAL" ? "Returned history partial." : null };
++}
++
++function FundGovernanceView({ fund, rulesets, rulesetsError, health, optionsAccount, refreshRules, refreshHealth }) {
+   health = passiveDiagnostic(health);
+   const isOptions = fund === "OPTIONS";
+-  const active = pmRows(rulesets?.rulesets).find(r => r.active) || null;
++  const { status, active, observedAt, historyNote } = fundRulesetReceipt(rulesets);
+   const healthOk = isOptions ? Boolean(optionsAccount?.ok && optionsAccount?.paper_only) : false;
+   return (
+     <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))", gap: 18 }}>
+       <Card title={`${fund} PM RULES`} accentColor={accent}>
+-        {!rulesets ? (
+-          <div style={{ color: muted, padding: 20 }}>Loading PM rules...</div>
+-        ) : (
+-          <>
+-            <PlanRow k="ACTIVE RULESET" v={active?.name || rulesets.active_ruleset_id || "DEFAULT"} color={accent} />
+-            <PlanRow k="RULESET ID" v={active?.ruleset_id || rulesets.active_ruleset_id || "--"} />
+-            <PlanRow k="SCOPE" v={isOptions ? "ROUTING + OPTIONS PREFLIGHT" : "EQUITY SIZING + TRADE FLOOR"} color={accent2} />
+-            <PlanRow k="MODE SOURCE" v="PM AUTO / OVERRIDE" />
+-            <PlanRow k="DESCRIPTION" v={active?.description || "Default PM rules"} />
+-            {refreshRules && (
+-              <button onClick={refreshRules} style={{
+-                width: "100%", marginTop: 12,
+-                background: "transparent", border: `0.5px solid ${accent}`,
+-                color: accent, fontSize: 11, padding: "8px 16px",
+-                cursor: "pointer", letterSpacing: "0.14em",
+-                fontFamily: "JetBrains Mono", fontWeight: 700,
+-              }}>REFRESH PM RULES</button>
+-            )}
+-          </>
++        <div role="status" style={{ color: active ? muted : "#fbbf24", fontSize: 11, marginBottom: 8 }}>
++          {active ? (rulesetsError ? "RETAINED RULESET RECEIPT · Refresh failed" : "REPORTED RULESET RECEIPT") : `RULESET RECEIPT ${status}`} · Not execution authorization.{observedAt ? ` Observed ${observedAt}.` : ""}{historyNote ? ` ${historyNote}` : ""}
++        </div>
++        <PlanRow k="ACTIVE RULESET" v={ruleLabel(active?.name) || "UNKNOWN"} color={accent} />
++        <PlanRow k="RULESET ID" v={ruleText(active?.ruleset_id) || "UNKNOWN"} />
++        <PlanRow k="SCOPE" v={isOptions ? "RETAINED PM GOVERNANCE · OPTIONS POLICY UNVERIFIED" : "RETAINED EQUITY PM GOVERNANCE"} color={accent2} />
++        <PlanRow k="MODE SOURCE" v={isOptions ? "NOT ESTABLISHED FOR OPTIONS" : "PM AUTO / OVERRIDE"} />
++        <PlanRow k="DESCRIPTION" v={typeof active?.description === "string" && active.description.trim() ? active.description : "UNKNOWN"} />
++        {refreshRules && (
++          <button onClick={refreshRules} style={{
++            width: "100%", marginTop: 12,
++            background: "transparent", border: `0.5px solid ${accent}`,
++            color: accent, fontSize: 11, padding: "8px 16px",
++            cursor: "pointer", letterSpacing: "0.14em",
++            fontFamily: "JetBrains Mono", fontWeight: 700,
++          }}>REFRESH PM RULES</button>
+         )}
+       </Card>
+       <Card title={`${fund} SYSTEM HEALTH`} accentColor={healthOk ? "#4ade80" : "#f87171"}>
+@@ -980,17 +1030,7 @@
+   if (!data.length) return <div style={{ color: muted, padding: 20 }}>No active exposure.</div>;
+   return (
+     <div className="pm-owned-exposure" style={{ display: "grid", gridTemplateColumns: "160px minmax(0, 1fr)", minHeight: 160, gap: 14, alignItems: "center" }}>
+-      <ResponsiveContainer width="100%" height={160}>
+-        <PieChart>
+-          <Pie data={data} dataKey="value" nameKey="name" innerRadius={42} outerRadius={68} stroke="#050509" strokeWidth={2}>
+-            {data.map((_, i) => <Cell key={i} fill={PIE_COLORS[i % PIE_COLORS.length]} />)}
+-          </Pie>
+-          <Tooltip
+-            contentStyle={{ background: "#050509", border: `0.5px solid ${dim}`, color: labelLight, fontSize: 11 }}
+-            formatter={(value, name) => [`$${Number(value).toFixed(2)}`, name]}
+-          />
+-        </PieChart>
+-      </ResponsiveContainer>
++      <PortfolioRetainedChartSlot kind="exposure" data={data} colors={PIE_COLORS} />
+       <div>
+         {data.map((d, i) => (
+           <div key={d.name} style={{ display: "grid", gridTemplateColumns: "10px 1fr auto", gap: 8, alignItems: "center", padding: "5px 0", borderBottom: hairline }}>
+diff --git a/frontend/src/components/PortfolioRetainedChartSlot.jsx b/frontend/src/components/PortfolioRetainedChartSlot.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/PortfolioRetainedChartSlot.jsx
+@@ -0,0 +1,25 @@
++import { Component, lazy, Suspense } from "react";
++import { loadPortfolioRetainedCharts } from "./portfolioRetainedChartLoader";
++import { tokens } from "./CrtShell";
++
++const Chart = lazy(loadPortfolioRetainedCharts);
++const messageStyle = { color: tokens.muted, fontSize: 13, padding: "8px", boxSizing: "border-box" };
++
++class ChartLoadBoundary extends Component {
++  state = { failed: false };
++  static getDerivedStateFromError() { return { failed: true }; }
++  render() {
++    if (this.state.failed) return <div role="status" style={{...messageStyle, height:this.props.height}}>Chart unavailable. Displayed values remain visible. Reload the page to retry the chart.</div>;
++    return this.props.children;
++  }
++}
++
++export default function PortfolioRetainedChartSlot({ kind, data, colors }) {
++  // Keep the grid footprint (pie) / existing detail frame (calendar) bounded during loading or failure.
++  const height = kind === "calendar" ? "100%" : 160;
++  return <ChartLoadBoundary height={height}>
++    <Suspense fallback={<div role="status" style={{...messageStyle, height, background: tokens.cardBg}}>Loading chart…</div>}>
++      <Chart kind={kind} data={data} colors={colors} />
++    </Suspense>
++  </ChartLoadBoundary>;
++}
+diff --git a/frontend/src/components/PortfolioRetainedCharts.jsx b/frontend/src/components/PortfolioRetainedCharts.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/PortfolioRetainedCharts.jsx
+@@ -0,0 +1,41 @@
++import { CartesianGrid, Cell, Line, LineChart, Pie, PieChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
++import { tokens } from "./CrtShell";
++
++const { accent, accent2, dim, muted, labelLight, hairline } = tokens;
++
++function CalendarDetail({ data }) {
++  return (
++    <ResponsiveContainer width="100%" height="100%">
++      <LineChart data={data} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}>
++        <CartesianGrid stroke="rgba(255,255,255,0.055)" vertical={false} />
++        <XAxis dataKey="label" stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} />
++        <YAxis stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} tickFormatter={v => `${v}%`} />
++        <Tooltip contentStyle={{ background: "#050509", border: hairline, color: labelLight, fontSize: 11 }} formatter={(v, name) => [`${Number(v).toFixed(2)}%`, name]} />
++        <ReferenceLine y={0} stroke={dim} strokeDasharray="3 3" />
++        <Line type="monotone" dataKey="terminal" name="stock signal average" stroke={accent} strokeWidth={3} dot />
++        <Line type="monotone" dataKey="spy" name="SPY" stroke={accent2} strokeWidth={2} strokeDasharray="5 5" dot={false} />
++      </LineChart>
++    </ResponsiveContainer>
++  );
++}
++
++function Exposure({ data, colors }) {
++  return (
++    <ResponsiveContainer width="100%" height={160}>
++      <PieChart>
++        <Pie data={data} dataKey="value" nameKey="name" innerRadius={42} outerRadius={68} stroke="#050509" strokeWidth={2}>
++          {data.map((_, i) => <Cell key={i} fill={colors[i % colors.length]} />)}
++        </Pie>
++        <Tooltip
++          contentStyle={{ background: "#050509", border: `0.5px solid ${dim}`, color: labelLight, fontSize: 11 }}
++          formatter={(value, name) => [`$${Number(value).toFixed(2)}`, name]}
++        />
++      </PieChart>
++    </ResponsiveContainer>
++  );
++}
++
++// Presentation only. Existing parent owns selected day, retained evidence and exposure legend.
++export default function PortfolioRetainedCharts({ kind, data, colors }) {
++  return kind === "calendar" ? <CalendarDetail data={data} /> : <Exposure data={data} colors={colors} />;
++}
+diff --git a/frontend/src/components/PortfolioRetainedCharts.test.jsx b/frontend/src/components/PortfolioRetainedCharts.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/PortfolioRetainedCharts.test.jsx
+@@ -0,0 +1,68 @@
++import React, { act } from "react";
++import { createRoot } from "react-dom/client";
++import axios from "axios";
++import PortfolioManagerPage from "./PortfolioManagerPage";
++import { displayResource } from "../hooks/useDisplayResource";
++
++const mockLoadChart=jest.fn();
++jest.mock("./portfolioRetainedChartLoader",()=>({loadPortfolioRetainedCharts:()=>mockLoadChart()}));
++jest.mock("../config",()=>({API:"/api"}));
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn(),defaults:{headers:{common:{}}}}));
++jest.mock("./CrtShell",()=>({tokens:{accent:"#c8a84b",accent2:"#5eead4",dim:"#888",muted:"#999",labelLight:"#fff",hairline:"1px solid #333",cardBg:"#111",cardBgHi:"#222"},CrtShell:({children,headerRight})=><main>{headerRight}{children}</main>,Card:({title,children})=><section><h2>{title}</h2>{children}</section>,Stat:({label,value,sub})=><div>{label}: {value}<small>{sub}</small></div>}));
++jest.mock("./Institutional",()=>({DataConfidenceStrip:()=>null}));
++jest.mock("./TradeJournalPage",()=>({TradeJournalView:()=>null}));
++jest.mock("./PublicProtection",()=>()=> <div>PROTECTION FIXTURE</div>);
++jest.mock("./DailyPnL",()=>()=> <div>DAILY PNL FIXTURE</div>);
++jest.mock("./EquityShadowLab",()=>()=>null);
++jest.mock("recharts",()=>({
++ ResponsiveContainer:({width,height,children})=><div data-width={width} data-height={height}>{children}</div>,
++ PieChart:({children})=><div>{children}</div>,Pie:({data,dataKey,nameKey,innerRadius,outerRadius,children})=><div data-pie={JSON.stringify(data)} data-key={dataKey} data-name={nameKey} data-radius={`${innerRadius}/${outerRadius}`}>{children}</div>,Cell:({fill})=><div data-fill={fill}/>,
++ LineChart:({data,margin,children})=><div data-calendar-chart={JSON.stringify(data)} data-margin={JSON.stringify(margin)}>{children}</div>,Line:({dataKey,name,stroke})=><div data-line={dataKey} data-label={name} data-stroke={stroke}/>,XAxis:({dataKey})=><div data-x={dataKey}/>,YAxis:({tickFormatter})=><div data-y={tickFormatter(-3)}/>,Tooltip:()=>null,ReferenceLine:()=>null,CartesianGrid:()=>null
++}));
++const sector=[{name:"TECH",value:60,pct:60},{name:"HEALTH",value:40,pct:40}];
++const action=[{name:"STARTER",value:100,pct:100}];
++const calendar=[{date:"2026-10-07",stock_gain_pct:3,spy_return_pct:-1,stock_positions:2,stock_eligible:3},{date:"2026-10-08",stock_gain_pct:5,spy_return_pct:2,stock_positions:3,stock_eligible:4}];
++const flush=async()=>{for(let i=0;i<100;i++)await Promise.resolve();};
++test("default healthy total, options and empty calendar do not load charts; exposure and selected calendar share one local lazy module",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;jest.useFakeTimers();jest.setSystemTime(new Date("2026-10-08T15:00:00Z"));
++ axios.defaults.headers.common.Authorization="pm-chart-conditional-test";sessionStorage.clear();displayResource("/pm-chart-test-reset").dispose();
++ let calendarRows=[],resolveChart;
++ mockLoadChart.mockImplementation(()=>new Promise(resolve=>{resolveChart=resolve;}));
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith("/portfolio_manager/latest")?{summary:{equity_basis:1000,planned_risk:50},recommendations:[],exposure:{by_sector:sector,by_action:action}}:url.endsWith("/account")?{ok:true,paper_only:true,account:{equity:2000}}:url.includes("benchmark_curve")?{ok:true,display_receipt:{display_only:true,basis:"RETAINED_DAILY_OBSERVATIONS_NOT_PORTFOLIO_RETURN",kind:"benchmark"},curve:calendarRows}:{} }));
++ const container=document.createElement("div");document.body.append(container);const root=createRoot(container);
++ const click=async text=>{const node=[...container.querySelectorAll("button")].find(b=>b.textContent.trim()===text);expect(node).toBeDefined();await act(async()=>{node.click();await flush();});};
++ try{
++   await act(async()=>{root.render(<PortfolioManagerPage/>);await flush();});
++   expect(container.textContent).toContain("TOTAL FUND CAPITAL");
++   expect(container.textContent).toContain("NOT EXECUTION AUTHORIZATION");
++   expect(mockLoadChart).not.toHaveBeenCalled();
++   expect(container.querySelector("[data-pie]")).toBeNull();
++   await click("OPTIONS");expect(mockLoadChart).not.toHaveBeenCalled();
++   await click("P/L CALENDAR");expect(container.textContent).toContain("No selected proxy observation.");
++   expect(mockLoadChart).not.toHaveBeenCalled();
++   expect(container.textContent).toContain("not realized fund P/L");
++   await click("FUND");await click("EQUITIES");
++   expect(mockLoadChart).toHaveBeenCalledTimes(1);
++   expect(container.textContent).toContain("Loading chart…");
++   expect(container.textContent).toContain("TECH60%");
++   expect(container.textContent).toContain("HEALTH40%");
++   expect(container.textContent).toContain("STARTER100%");
++   const loaded=await import("./PortfolioRetainedCharts");await act(async()=>{resolveChart(loaded);await flush();});
++   const pies=[...container.querySelectorAll("[data-pie]")];
++   expect(pies.map(p=>JSON.parse(p.dataset.pie))).toEqual([sector,action]);
++   expect(pies.map(p=>p.dataset.radius)).toEqual(["42/68","42/68"]);
++   expect(pies.flatMap(p=>[...p.querySelectorAll("[data-fill]")].map(e=>e.dataset.fill))).toEqual(["#c8a84b","#5eead4","#c8a84b"]);
++   expect(pies.every(p=>p.dataset.key==="value"&&p.dataset.name==="name")).toBe(true);
++   await click("P/L CALENDAR");calendarRows=calendar;await click("REFRESH P/L");
++   const chart=container.querySelector("[data-calendar-chart]");expect(chart).not.toBeNull();
++   expect(JSON.parse(chart.dataset.calendarChart)).toEqual([{label:"10-07",terminal:3,spy:-1},{label:"10-08",terminal:5,spy:2}]);
++   expect(JSON.parse(chart.dataset.margin)).toEqual({top:10,right:12,left:0,bottom:0});
++   expect([...chart.querySelectorAll("[data-line]")].map(e=>[e.dataset.line,e.dataset.label,e.dataset.stroke])).toEqual([["terminal","stock signal average","#c8a84b"],["spy","SPY","#5eead4"]]);
++   expect(chart.querySelector("[data-x]").dataset.x).toEqual("label");
++   expect(chart.querySelector("[data-y]").dataset.y).toEqual("-3%");
++   expect(container.textContent).toContain("EQUITY SIGNAL AVG: +5.0%");
++   expect(container.textContent).toContain("not realized fund P/L");
++   expect(mockLoadChart).toHaveBeenCalledTimes(1);
++   expect(axios.post).not.toHaveBeenCalled();
++ }finally{await act(async()=>{root.unmount();await flush();});container.remove();jest.useRealTimers();}
++});
+diff --git a/frontend/src/components/PortfolioRetainedChartsFailure.test.jsx b/frontend/src/components/PortfolioRetainedChartsFailure.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/PortfolioRetainedChartsFailure.test.jsx
+@@ -0,0 +1,42 @@
++import React,{act} from "react";
++import { createRoot } from "react-dom/client";
++import axios from "axios";
++import PortfolioManagerPage from "./PortfolioManagerPage";
++import { displayResource } from "../hooks/useDisplayResource";
++const mockLoadChart=jest.fn();
++jest.mock("./portfolioRetainedChartLoader",()=>({loadPortfolioRetainedCharts:()=>mockLoadChart()}));
++jest.mock("../config",()=>({API:"/api"}));
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn(),defaults:{headers:{common:{}}}}));
++jest.mock("./CrtShell",()=>({tokens:{accent:"#c8a84b",accent2:"#5eead4",dim:"#888",muted:"#999",labelLight:"#fff",hairline:"1px solid #333",cardBg:"#111",cardBgHi:"#222"},CrtShell:({children,headerRight})=><main>{headerRight}{children}</main>,Card:({title,children})=><section><h2>{title}</h2>{children}</section>,Stat:({label,value,sub})=><div>{label}: {value}<small>{sub}</small></div>}));
++jest.mock("./Institutional",()=>({DataConfidenceStrip:()=>null}));
++jest.mock("./TradeJournalPage",()=>({TradeJournalView:()=>null}));
++jest.mock("./PublicProtection",()=>()=> <div>PROTECTION FIXTURE</div>);
++jest.mock("./DailyPnL",()=>()=> <div>DAILY PNL FIXTURE</div>);
++jest.mock("./EquityShadowLab",()=>()=>null);
++const flush=async()=>{for(let i=0;i<100;i++)await Promise.resolve();};
++test("chart import failure is local to the pies and calendar, retaining text/diagnostics and no mutation",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;jest.useFakeTimers();jest.setSystemTime(new Date("2026-10-08T15:00:00Z"));
++ axios.defaults.headers.common.Authorization="pm-chart-failed-test";sessionStorage.clear();displayResource("/pm-chart-failed-reset").dispose();
++ const error=new Error("fixture missing PM chart chunk"),caught=jest.fn();mockLoadChart.mockImplementation(()=>Promise.reject(error));
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith("/portfolio_manager/latest")?{summary:{equity_basis:1000,planned_risk:50},recommendations:[],exposure:{by_sector:[{name:"TECH",value:100,pct:100}],by_action:[]}}:url.includes("benchmark_curve")?{ok:true,display_receipt:{display_only:true,basis:"RETAINED_DAILY_OBSERVATIONS_NOT_PORTFOLIO_RETURN",kind:"benchmark"},curve:[{date:"2026-10-08",stock_gain_pct:5,spy_return_pct:2}]}:{} }));
++ const container=document.createElement("div");document.body.append(container);const root=createRoot(container,{onCaughtError:caught});
++ const click=async text=>{const node=[...container.querySelectorAll("button")].find(b=>b.textContent.trim()===text);expect(node).toBeDefined();await act(async()=>{node.click();await flush();});};
++ try{
++   await act(async()=>{root.render(<PortfolioManagerPage/>);await flush();});expect(mockLoadChart).not.toHaveBeenCalled();
++   await click("EQUITIES");
++   expect(container.textContent).toContain("Chart unavailable. Displayed values remain visible.");
++   expect(container.textContent).toContain("TECH100%");
++   expect(container.textContent).toContain("No active exposure.");
++   expect(container.textContent).toContain("PROTECTION FIXTURE");
++   expect(container.textContent).toContain("DAILY PNL FIXTURE");
++   expect(caught).toHaveBeenCalledWith(error,expect.any(Object));
++   await click("P/L CALENDAR");
++   expect(container.textContent).toContain("Chart unavailable. Displayed values remain visible.");
++   expect(container.textContent).toContain("EQUITY SIGNAL AVG: +5.0%");
++   expect(container.textContent).toContain("not realized fund P/L");
++   expect(container.textContent).not.toContain("No selected proxy observation.");
++   expect(mockLoadChart).toHaveBeenCalledTimes(1);
++   await click("FUND");expect(container.textContent).toContain("TECH100%");
++   expect(axios.post).not.toHaveBeenCalled();
++ }finally{await act(async()=>{root.unmount();await flush();});container.remove();jest.useRealTimers();}
++});
+diff --git a/frontend/src/components/portfolioRetainedChartLoader.js b/frontend/src/components/portfolioRetainedChartLoader.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/portfolioRetainedChartLoader.js
+@@ -0,0 +1,3 @@
++export function loadPortfolioRetainedCharts() {
++  return import("./PortfolioRetainedCharts");
++}
