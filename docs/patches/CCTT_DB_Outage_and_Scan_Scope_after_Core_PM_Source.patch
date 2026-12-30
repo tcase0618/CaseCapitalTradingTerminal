@@ -1,0 +1,929 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -227,10 +227,17 @@
+     }
+ 
+ 
++from services.passive_db_status import failed_status_guard
++
++
+ @api.get("/postgres/status")
++@failed_status_guard(lambda packet: packet.get("ready") is not True)
+ async def postgres_status():
+     from services import postgres_store
+-    return await postgres_store.status()
++    packet = await postgres_store.status()
++    if packet.get("last_error") is not None:
++        packet["last_error"] = database_failure_reason(RuntimeError(packet["last_error"]))
++    return packet
+ 
+ 
+ @api.post("/auth/login")
+@@ -297,6 +304,7 @@
+ 
+ 
+ @api.get("/status")
++@failed_status_guard(lambda packet: packet.get("bot", {}).get("db_available") is not True)
+ async def status():
+     db_available = True
+     db_reason = None
+@@ -1701,7 +1709,7 @@
+ 
+ @api.get("/scan/tabs")
+ async def scan_tabs():
+-    from services import candidate_ledger, lottery, options_desk, strategy_screeners
++    from services import candidate_ledger, lottery, options_desk, scanner_novelty
+     scan = await scanner.latest_scan()
+     db = get_db()
+     # Scanner tabs are read views of persisted scan artifacts. Rebuilding the
+@@ -1772,10 +1780,7 @@
+     # former `$lt` compatibility query forced deserialization of every scan
+     # snapshot just to identify the immediately preceding cycle.
+     recent_scans = await db.scan_results.find({}, {"_id": 0}).sort("finished_at", -1).to_list(2)
+-    previous = next(
+-        (row for row in recent_scans if row.get("finished_at") != (scan or {}).get("finished_at")),
+-        None,
+-    )
++    previous = scanner_novelty.previous_scan(recent_scans, scan)
+ 
+     current_docket = (ledger or {}).get("candidates") or []
+     previous_docket = (((previous or {}).get("candidate_ledger") or {}).get("candidates") or [])
+@@ -1783,39 +1788,28 @@
+     def _ticker_set(rows):
+         return {_ticker_from_row(row) for row in (rows or []) if _ticker_from_row(row)}
+ 
+-    def _source_ticker_set(rows, source):
+-        found = set()
+-        for row in rows or []:
+-            sources = set(row.get("sources") or []) if isinstance(row, dict) else set()
+-            nested_rows = set((row.get("rows") or {}).keys()) if isinstance(row, dict) else set()
+-            if source in sources or source in nested_rows:
+-                ticker = _ticker_from_row(row)
+-                if ticker:
+-                    found.add(ticker)
+-        return found
+-
+-    previous_core = _ticker_set((previous or {}).get("results") or [])
+-    previous_lottery = _ticker_set((previous or {}).get("lottery_picks") or []) | _source_ticker_set(previous_docket, "lottery")
+-    previous_options = _source_ticker_set(previous_docket, "options") | {
+-        _ticker_from_row(row)
+-        for row in ((previous or {}).get("results") or [])
+-        if ((row.get("options") or {}).get("strategy") not in {None, "", "AVOID_OPTIONS"})
+-    }
+-    previous_pharma = _source_ticker_set(previous_docket, "pharma")
+-    previous_earnings = _source_ticker_set(previous_docket, "earnings") | {
+-        _ticker_from_row(row)
+-        for rows in ((((previous or {}).get("earnings_week") or {}).get("by_day") or {}).values())
+-        for row in (rows or [])
+-        if _ticker_from_row(row)
+-    }
++    previous_specialist = (previous or {}).get("strategy_payload") or {}
++    previous_lottery_result = (previous or {}).get("lottery_result") or {}
++    current_lottery_result = (scan or {}).get("lottery_result") or {}
++    current_lottery_bound = scanner_novelty.lottery_matches(lottery_doc, current_lottery_result)
++    previous_lottery_receipt = previous_lottery_result.get("scan") or {}
++    prior_lottery_clock = scanner_novelty.clock(previous_lottery_receipt.get("scanned_at"))
++    current_lottery_clock = scanner_novelty.clock((lottery_doc or {}).get("scanned_at"))
++    prior_lottery_valid = (scanner_novelty.lottery_matches(previous_lottery_receipt, previous_lottery_result)
++                           and prior_lottery_clock is not None and current_lottery_clock is not None
++                           and prior_lottery_clock < current_lottery_clock)
+     previous_tab_sets = {
+-        "core": previous_core,
+-        "docket": _ticker_set(previous_docket) or previous_core,
+-        "lottery": previous_lottery or previous_core,
+-        "options": previous_options,
+-        "pharma": previous_pharma,
+-        "earnings": previous_earnings,
+-        "strategy_screeners": _source_ticker_set(previous_docket, "strategy_screeners") or previous_core,
++        "core": _ticker_set((previous or {}).get("results") or []),
++        "docket": _ticker_set(previous_docket),
++        "lottery": _ticker_set(previous_lottery_result.get("candidates") or []),
++        "options": _ticker_set(scanner_novelty.specialist_rows(previous_specialist, "OPTIONS")),
++        "pharma": _ticker_set(scanner_novelty.specialist_rows(previous_specialist, "PHARMA")),
++        "earnings": {
++            _ticker_from_row(row)
++            for rows in ((((previous or {}).get("earnings_week") or {}).get("by_day") or {}).values())
++            for row in (rows or []) if _ticker_from_row(row)
++        },
++        "strategy_screeners": _ticker_set(previous_specialist.get("candidates") or []),
+         "court": set(),
+     }
+     tab_sets = {
+@@ -1833,23 +1827,32 @@
+         "strategy_screeners": _ticker_set(tab_rows["strategy_screeners"]),
+         "court": set(),
+     }
++    current_at = (scan or {}).get("finished_at")
++    prior_at = (previous or {}).get("finished_at")
++    specialist_scope = scanner_novelty.scope(screeners_payload, current_at)
++    ledger_scope = scanner_novelty.scope(ledger, current_at)
++    native_options_view = bool(options_strategy_rows) or (screeners_available and not option_docs
++                           and scanner_novelty.source_available(screeners_payload, "OPTIONS"))
++    pharma_observed = bool(pharma_strategy_rows) or (screeners_available and scanner_novelty.source_available(screeners_payload, "PHARMA"))
+     available = {"core": isinstance((scan or {}).get("results"), list),
+                  "docket": ledger_available, "lottery": lottery_available,
+-                 "options": bool(option_docs) or bool(options_strategy_rows),
+-                 "pharma": screeners_available, "earnings": isinstance((scan or {}).get("earnings_week"), dict),
++                 "options": bool(option_docs) or native_options_view,
++                 "pharma": pharma_observed, "earnings": isinstance((scan or {}).get("earnings_week"), dict),
+                  "strategy_screeners": screeners_available, "court": False}
+     # Originating lanes must be comparable, not substituted with Core or
+     # inferred from a different artifact type/cadence. Older specialty rows
+     # stay visible, but cannot establish novelty against the prior Core scan.
+     previous_ledger = (previous or {}).get("candidate_ledger")
+-    current_at = (scan or {}).get("finished_at")
+-    prior_at = (previous or {}).get("finished_at")
+     comparable = {
+         "core": bool(current_at and prior_at and isinstance((previous or {}).get("results"), list)),
+         "docket": bool(current_at and prior_at and isinstance(previous_ledger, dict)
+                        and isinstance(previous_ledger.get("candidates"), list)
+-                       and previous_ledger.get("scan_finished_at") == prior_at
+-                       and (ledger or {}).get("scan_finished_at") == current_at),
++                       and scanner_novelty.scope(previous_ledger, prior_at) == "MATCHED"
++                       and ledger_scope == "MATCHED"),
++        "lottery": bool(current_lottery_bound and prior_lottery_valid),
++        "options": native_options_view and scanner_novelty.comparable_specialist(screeners_payload, previous_specialist, current_at, prior_at, "OPTIONS"),
++        "pharma": pharma_observed and scanner_novelty.comparable_specialist(screeners_payload, previous_specialist, current_at, prior_at, "PHARMA"),
++        "strategy_screeners": scanner_novelty.comparable_specialist(screeners_payload, previous_specialist, current_at, prior_at, "ALL"),
+         "earnings": bool(current_at and prior_at and isinstance((previous or {}).get("earnings_week"), dict)),
+     }
+     # Prior docket can be legitimately empty; don't substitute Core for it.
+@@ -1859,7 +1862,8 @@
+             "count": len(tickers - previous_tab_sets.get(key, set())) if available[key] and comparable.get(key) else None,
+             "tickers": sorted(tickers - previous_tab_sets.get(key, set()))[:18] if available[key] and comparable.get(key) else [],
+             "total": len(tickers) if available[key] else None,
+-            "previous_scan_at": (previous or {}).get("finished_at"),
++            "previous_scan_at": prior_at,
++            "scope": "COMPARABLE_RETAINED_ROWS" if available[key] and comparable.get(key) else "UNVERIFIED_COMPARISON",
+         }
+         for key, tickers in tab_sets.items()
+     }
+@@ -1874,6 +1878,10 @@
+             "scan_finished_at": (scan or {}).get("finished_at"),
+             "lottery_scan_at": (lottery_doc or {}).get("scanned_at"),
+             "strategy_scan_at": (screeners_payload or {}).get("scan_finished_at"),
++            "source_scopes": {"docket": ledger_scope, "pharma": specialist_scope,
++                              "options": specialist_scope if native_options_view else "INDEPENDENT_UNBOUND",
++                              "lottery": "MATCHED" if current_lottery_bound else "INDEPENDENT_UNBOUND",
++                              "strategy_screeners": specialist_scope},
+         },
+         "errors": {
+             "docket": None if ledger_available else "Retained candidate ledger unavailable",
+@@ -1881,7 +1889,7 @@
+             "options": None if available["options"] else "Retained Options snapshot unavailable",
+             "strategy_screeners": None if screeners_available else "Retained specialist snapshot unavailable",
+             "case_court": None,
+-            "pharma": pharma_error,
++            "pharma": None if available["pharma"] else (pharma_error or "Pharma source coverage unavailable"),
+         },
+     }
+ 
+diff --git a/backend/services/passive_db_status.py b/backend/services/passive_db_status.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/passive_db_status.py
+@@ -0,0 +1,70 @@
++"""Short failure-only suppression for passive status routes, never DB operations."""
++from __future__ import annotations
++
++import asyncio
++from copy import deepcopy
++from datetime import datetime, timezone
++from functools import wraps
++from weakref import WeakKeyDictionary
++
++
++RETRY_SECONDS = 1.0
++
++
++def failed_status_guard(is_failure):
++    """Coalesce concurrent UI status reads and bound retries after a failed read.
++
++    Successful observations are never cached across requests. A retained failure
++    is still unhealthy, explicitly dated and distinguished from a fresh probe.
++    Callers of underlying DB functions (including readiness and exit logic)
++    never traverse this guard.
++    """
++    def decorate(probe):
++        completed_failures = WeakKeyDictionary()
++        pending = WeakKeyDictionary()
++
++        async def observe(loop, args, kwargs):
++            result = await probe(*args, **kwargs)
++            observed_at = datetime.now(timezone.utc).isoformat()
++            packet = deepcopy(result)
++            packet["db_read_receipt"] = {"state": "OBSERVED", "observed_at": observed_at}
++            if is_failure(result):
++                completed_failures[loop] = (loop.time() + RETRY_SECONDS, packet)
++            else:
++                completed_failures.pop(loop, None)
++            return packet
++
++        @wraps(probe)
++        async def guarded(*args, **kwargs):
++            loop = asyncio.get_running_loop()
++            current = pending.get(loop)
++            if current is not None and not current.done():
++                return deepcopy(await asyncio.shield(current))
++            failure = completed_failures.get(loop)
++            if failure is not None:
++                deadline, packet = failure
++                if loop.time() < deadline:
++                    retained = deepcopy(packet)
++                    retained["db_read_receipt"] = {
++                        "state": "RECENT_FAILED_READ_RETRY_DEFERRED",
++                        "observed_at": packet["db_read_receipt"]["observed_at"],
++                        "retry_after_ms": max(0, int((deadline - loop.time()) * 1000)),
++                    }
++                    # 'now' describes render time; observed_at remains the
++                    # original failed read. There is no current-data claim.
++                    if "now" in retained:
++                        retained["now"] = datetime.now(timezone.utc).isoformat()
++                    return retained
++                completed_failures.pop(loop, None)
++            current = loop.create_task(observe(loop, args, kwargs))
++            pending[loop] = current
++            # Tasks should not keep a closed event loop alive in the weak map.
++            def done(task):
++                if pending.get(loop) is task:
++                    pending.pop(loop, None)
++                if not task.cancelled():
++                    task.exception()
++            current.add_done_callback(done)
++            return deepcopy(await asyncio.shield(current))
++        return guarded
++    return decorate
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -1532,6 +1532,7 @@
+ 
+ 
+ async def status() -> dict[str, Any]:
++    global _last_error
+     ready = await init_schema() if enabled() else False
+     counts: dict[str, int] = {}
+     if ready and _pool is not None:
+@@ -1546,9 +1547,10 @@
+                     """
+                 )
+             counts = {r["collection"]: r["count"] for r in rows}
++            _last_error = None
+         except Exception as exc:
+-            global _last_error
+-            _last_error = str(exc)[:500]
++            from .db import database_failure_reason
++            _last_error = database_failure_reason(exc)
+             ready = False
+     return {
+         "enabled": enabled(),
+diff --git a/backend/services/scanner_novelty.py b/backend/services/scanner_novelty.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/scanner_novelty.py
+@@ -0,0 +1,75 @@
++"""Passive retained scan comparisons; never infer a missing source from Core."""
++from datetime import datetime, timezone
++
++
++def clock(value):
++    if not isinstance(value, str):
++        return None
++    try:
++        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return dt.astimezone(timezone.utc) if dt.tzinfo else None
++    except (ValueError, OverflowError):
++        return None
++
++
++def scope(packet, core_at, *, field="scan_finished_at", rows="candidates"):
++    if not isinstance(packet, dict) or packet.get("ok") is False or not isinstance(packet.get(rows), list):
++        return "UNAVAILABLE"
++    source = clock(packet.get(field))
++    core = clock(core_at)
++    if source is None or core is None:
++        return "UNVERIFIED_CLOCK"
++    return "MATCHED" if source == core else "EARLIER" if source < core else "LATER"
++
++
++def previous_scan(scans, current):
++    at = clock((current or {}).get("finished_at"))
++    if at is None:
++        return None
++    prior = [row for row in scans if isinstance(row, dict)
++             and clock(row.get("finished_at")) is not None and clock(row["finished_at"]) < at]
++    return max(prior, key=lambda row: clock(row["finished_at"]), default=None)
++
++
++def specialist_rows(packet, family):
++    return [r for r in (packet.get("candidates") or []) if isinstance(r, dict)
++            and str(r.get("scanner_family") or "").upper() == family]
++
++
++def source_available(packet, family):
++    if not isinstance(packet, dict) or packet.get("ok") is False:
++        return False
++    health = ((packet.get("qualification_timing") or {}).get("source_health") or {}).get("sources") or {}
++    if family == "PHARMA":
++        keys = ["pharma_calendar"]
++    elif family == "OPTIONS":
++        if (packet.get("qualification_timing") or {}).get("options_native_enabled") is not True:
++            return False
++        keys = ["options_momentum_underlying_finviz", "options_breakout_underlying_finviz",
++                "options_liquid_largecap_leaps_finviz", "options_finviz_high_short",
++                "options_yahoo_trending", "options_pharma_calendar"]
++    else:
++        return ((packet.get("qualification_timing") or {}).get("source_health") or {}).get("status") == "OBSERVED"
++    return all(isinstance(health.get(k), dict) and health[k].get("status") in {"OBSERVED", "VERIFIED_EMPTY"} for k in keys)
++
++
++def comparable_specialist(current, prior, current_at, prior_at, family):
++    return (
++        scope(current, current_at) == scope(prior, prior_at) == "MATCHED"
++        and isinstance(current.get("version"), str) and bool(current["version"])
++        and current.get("version") == prior.get("version")
++        and (current.get("qualification_timing") or {}).get("options_native_enabled")
++        == (prior.get("qualification_timing") or {}).get("options_native_enabled")
++        and source_available(current, family) and source_available(prior, family)
++    )
++
++
++def lottery_matches(doc, attached):
++    receipt = (attached or {}).get("scan") or {}
++    return bool(isinstance(doc, dict) and isinstance(attached, dict) and attached.get("ok") is True
++                and doc.get("scan_id") and doc.get("scan_id") == receipt.get("scan_id")
++                and clock(doc.get("scanned_at")) is not None
++                and clock(doc.get("scanned_at")) == clock(receipt.get("scanned_at"))
++                and isinstance(doc.get("candidates"), list)
++                and isinstance(attached.get("candidates"), list)
++                and doc["candidates"] == attached["candidates"])
+diff --git a/backend/services/schedule_control.py b/backend/services/schedule_control.py
+--- a/backend/services/schedule_control.py
++++ b/backend/services/schedule_control.py
+@@ -11,7 +11,7 @@
+ from datetime import datetime, timezone
+ from typing import Any, Awaitable, Callable
+ 
+-from .db import get_db, log_activity, stamped
++from .db import database_failure_reason, get_db, log_activity, stamped
+ from .options_risk_evidence import describe_options_risk, risk_display_status
+ 
+ 
+@@ -91,7 +91,7 @@
+ async def _latest_doc(src: ScheduleSource) -> dict[str, Any]:
+     db = get_db()
+     query = src.query or {}
+-    projection = {"_id": 0}
++    projection = {"_id": 0, "finished_at": 1, "created_at": 1} if src.key == "latest_scan" else {"_id": 0}
+     sort = [src.sort] if src.sort else None
+     if sort:
+         return await db[src.collection].find_one(query, projection, sort=sort) or {}
+@@ -347,10 +347,12 @@
+ 
+ async def rows() -> list[dict[str, Any]]:
+     market_day, market_reason = await _market_day_now()
+-    latest_scan_at = await _latest_scan_finished_at()
++    latest_scan_at = None
+     out: list[dict[str, Any]] = []
+     for src in SOURCES:
+         doc = await _latest_doc(src)
++        if src.key == "latest_scan":
++            latest_scan_at = doc.get("finished_at")
+         ts = _timestamp_from_doc(doc, src.timestamp_fields)
+         age = _age_minutes(ts)
+         paused = bool(src.market_session_only and not market_day)
+@@ -406,7 +408,22 @@
+ 
+ 
+ async def overview() -> dict[str, Any]:
+-    source_rows, jobs, last_event = await asyncio.gather(rows(), runtime_jobs(), latest_watchdog_event())
++    # Runtime scheduling metadata does not prove persisted source coverage.
++    # If the retained evidence read fails, do not enqueue another DB read or
++    # coerce the unknown population into an empty/stale or healthy result.
++    jobs = await runtime_jobs()
++    try:
++        source_rows = await rows()
++        last_event = await latest_watchdog_event()
++    except Exception as exc:
++        return {"ok": False, "generated_at": _now_iso(),
++                "status": "RETAINED_EVIDENCE_UNAVAILABLE",
++                "db_reason": database_failure_reason(exc),
++                "summary": {"sources": len(SOURCES), "live": None, "display_live": None,
++                            "unverified_evidence": None, "standby": None, "stale": None,
++                            "critical_stale": None, "scheduled_jobs": len(jobs)},
++                "rows": None, "jobs": jobs, "last_watchdog": None,
++                "policy": "Retained scheduler evidence unavailable; runtime job metadata only."}
+     stale = [r for r in source_rows if r["stale"]]
+     critical_stale = [r for r in stale if r["critical"]]
+     return {
+@@ -450,14 +467,26 @@
+ 
+ async def watchdog(*, auto_fix: bool = True, max_repairs: int = 4, critical_only: bool = False) -> dict[str, Any]:
+     started = _now_iso()
+-    before = await rows()
++    try:
++        before = await rows()
++    except Exception as exc:
++        return {"ok": False, "status": "RETAINED_EVIDENCE_UNAVAILABLE",
++                "db_reason": database_failure_reason(exc), "event": None,
++                "rows": None, "repairs_started": 0, "repairs": []}
+     stale = [r for r in before if r["stale"] and (r["critical"] or not critical_only)]
+     stale.sort(key=lambda r: (not r["critical"], r.get("age_minutes") or 999999))
+     selected = stale[: max(0, min(int(max_repairs or 0), 12))] if auto_fix else []
+     repairs = []
+-    for row in selected:
+-        repairs.append(await repair(row["key"], timeout_seconds=45.0))
+-    after = await rows()
++    repairs_started = 0
++    try:
++        for row in selected:
++            repairs_started += 1
++            repairs.append(await repair(row["key"], timeout_seconds=45.0))
++        after = await rows()
++    except Exception as exc:
++        return {"ok": False, "status": "WATCHDOG_EVIDENCE_UNAVAILABLE",
++                "db_reason": database_failure_reason(exc), "event": None,
++                "rows": None, "repairs_started": repairs_started, "repairs": repairs}
+     event = stamped({
+         "event_type": "schedule_watchdog",
+         "generated_at": started,
+@@ -476,6 +505,11 @@
+         "repairs": repairs,
+     })
+     db = get_db()
+-    await db.schedule_watchdog_events.insert_one(event)
+-    await log_activity("Scheduler watchdog completed", "info", event["summary"])
++    try:
++        await db.schedule_watchdog_events.insert_one(event)
++        await log_activity("Scheduler watchdog completed", "info", event["summary"])
++    except Exception as exc:
++        return {"ok": False, "status": "WATCHDOG_PERSISTENCE_UNVERIFIED",
++                "db_reason": database_failure_reason(exc), "event": None,
++                "rows": None, "repairs_started": repairs_started, "repairs": repairs}
+     return {"ok": True, "event": {k: v for k, v in event.items() if k != "_id"}, "rows": after}
+diff --git a/backend/services/scheduler.py b/backend/services/scheduler.py
+--- a/backend/services/scheduler.py
++++ b/backend/services/scheduler.py
+@@ -1171,6 +1171,10 @@
+         try:
+             from . import schedule_control
+             result = await schedule_control.watchdog(auto_fix=True, max_repairs=4, critical_only=False)
++            if result.get("ok") is False:
++                logger.warning("schedule watchdog incomplete: status=%s db_reason=%s repairs_started=%s",
++                               result.get("status"), result.get("db_reason"), result.get("repairs_started"))
++                return
+             summary = (result.get("event") or {}).get("summary") or {}
+             if summary.get("critical_stale_after", 0):
+                 try:
+diff --git a/backend/tests/test_passive_db_status_j91.py b/backend/tests/test_passive_db_status_j91.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_passive_db_status_j91.py
+@@ -0,0 +1,67 @@
++import asyncio
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++import server
++from services import passive_db_status as guard, postgres_store as pg
++
++
++@pytest.mark.asyncio
++async def test_public_failed_read_coalesces_and_cooldown_retries(monkeypatch):
++    monkeypatch.setattr(guard, "RETRY_SECONDS", .02)
++    read = AsyncMock(side_effect=OSError("fixture secret"))
++    db = SimpleNamespace(bot_state=SimpleNamespace(find_one=read))
++    monkeypatch.setattr(server, "get_db", lambda: db)
++    rs = await asyncio.gather(*(server.status() for _ in range(42)))
++    assert read.await_count == 1
++    assert all(r["bot"]["db_available"] is False for r in rs)
++    assert all(r["db_read_receipt"]["state"] == "OBSERVED" for r in rs)
++    assert all("fixture secret" not in str(r) for r in rs)
++    saved = rs[0]["db_read_receipt"]["observed_at"]
++    for _ in range(42):
++        r = await server.status()
++        assert r["db_read_receipt"]["state"] == "RECENT_FAILED_READ_RETRY_DEFERRED"
++        assert r["db_read_receipt"]["observed_at"] == saved
++        assert r["bot"]["db_available"] is False
++        assert all(v is None for v in r["stats"].values())
++    assert read.await_count == 1
++    await asyncio.sleep(.025)
++    r = await server.status()
++    assert r["db_read_receipt"]["state"] == "OBSERVED" and read.await_count == 2
++
++
++@pytest.mark.asyncio
++async def test_outage_feedback_never_suppresses_direct_storage_calls(monkeypatch):
++    monkeypatch.setattr(guard, "RETRY_SECONDS", .03)
++    call = AsyncMock(return_value={"enabled": True, "ready": False, "last_error":"database_connection_failed"})
++    monkeypatch.setattr(pg,"status",call)
++    assert not (await server.postgres_status())["ready"]
++    assert not (await server.postgres_status())["ready"]
++    assert call.await_count == 1
++    # Readiness and direct service callers are not wrapped.
++    call.return_value = {"enabled":True,"ready":True,"last_error":None}
++    assert (await pg.status())["ready"]
++    assert call.await_count == 2
++    assert not (await server.postgres_status())["ready"]
++    await asyncio.sleep(.04)
++    assert (await server.postgres_status())["ready"]
++    assert (await server.postgres_status())["ready"]
++    assert call.await_count == 4
++
++
++@pytest.mark.asyncio
++async def test_cancelled_waiter_does_not_poison_remaining_status_waiters():
++    calls = 0
++    @guard.failed_status_guard(lambda p: not p["ok"])
++    async def probe():
++        nonlocal calls
++        calls += 1
++        await asyncio.sleep(.01)
++        return {"ok":True}
++    a=asyncio.create_task(probe());b=asyncio.create_task(probe())
++    await asyncio.sleep(.001)
++    a.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await a
++    assert (await b)["ok"] and calls==1
++    assert (await probe())["ok"] and calls==2
+diff --git a/backend/tests/test_postgres_status_recovery_j91.py b/backend/tests/test_postgres_status_recovery_j91.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_postgres_status_recovery_j91.py
+@@ -0,0 +1,28 @@
++from unittest.mock import AsyncMock
++import pytest
++from services import postgres_store as pg
++
++class Lease:
++    def __init__(self,conn): self.conn=conn
++    async def __aenter__(self): return self.conn
++    async def __aexit__(self,*args): pass
++
++class Pool:
++    def __init__(self,conn): self.conn=conn
++    def acquire(self): return Lease(self.conn)
++
++@pytest.mark.asyncio
++async def test_status_recovers_and_never_exposes_raw_error(monkeypatch):
++    from types import SimpleNamespace
++    conn=SimpleNamespace(fetch=AsyncMock(side_effect=[OSError("synthetic secret in error"),[{"collection":"scan_results","count":4}]]))
++    monkeypatch.setattr(pg,"_pool",Pool(conn))
++    monkeypatch.setattr(pg,"enabled",lambda:True)
++    monkeypatch.setattr(pg,"init_schema",AsyncMock(return_value=True))
++    monkeypatch.setattr(pg,"_last_error",None)
++    failed=await pg.status()
++    assert failed["ready"] is False and failed["last_error"]=="database_connection_failed"
++    assert "synthetic secret" not in str(failed)
++    recovered=await pg.status()
++    assert recovered["ready"] is True and recovered["last_error"] is None
++    assert recovered["mirrored_counts"]=={"scan_results":4}
++    assert conn.fetch.await_count==2
+diff --git a/backend/tests/test_scan_novelty_j91.py b/backend/tests/test_scan_novelty_j91.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_scan_novelty_j91.py
+@@ -0,0 +1,73 @@
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import scanner_novelty as n, scanner, candidate_ledger, strategy_screeners
++
++CURRENT="2026-12-30T15:00:00Z"
++PRIOR="2026-12-30T13:00:00Z"
++
++def spec(at, rows, status="OBSERVED"):
++    return {"ok":True,"version":"v1","scan_finished_at":at,"candidates":rows,
++            "qualification_timing":{"options_native_enabled":True,"source_health":{"sources":{
++                key:{"status":status} for key in
++                ("pharma_calendar","options_momentum_underlying_finviz","options_breakout_underlying_finviz",
++                 "options_liquid_largecap_leaps_finviz","options_finviz_high_short",
++                 "options_yahoo_trending","options_pharma_calendar")}}}}
++
++class Cursor:
++    def __init__(self, rows): self.rows=rows
++    def sort(self,*args): return self
++    async def to_list(self,limit): assert limit<=100; return self.rows[:limit]
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("outcome",["matched","earlier","partial","known_empty","newer_race"])
++async def test_exact_retained_specialty_novelty(monkeypatch,outcome):
++    import server
++    current_rows=[{"ticker":"NEW","scanner_family":"PHARMA"},{"ticker":"OPTION","scanner_family":"OPTIONS"}]
++    prior_rows=[{"ticker":"OLD","scanner_family":"PHARMA"}]
++    current=spec(PRIOR if outcome=="earlier" else CURRENT, [] if outcome=="known_empty" else current_rows,
++                 "PARTIAL" if outcome=="partial" else "VERIFIED_EMPTY" if outcome=="known_empty" else "OBSERVED")
++    prior=spec(PRIOR,prior_rows)
++    scan={"finished_at":CURRENT,"results":[{"ticker":"XYZ"}]}
++    previous={"finished_at":PRIOR,"results":[],"strategy_payload":prior}
++    scans=[scan,previous] if outcome!="newer_race" else [{"finished_at":"2026-12-30T16:00:00Z","results":[]},scan]
++    db=SimpleNamespace(candidate_ledgers=SimpleNamespace(find_one=AsyncMock(return_value=None)),
++        ll_scans=SimpleNamespace(find_one=AsyncMock(return_value=None)),
++        options_desk_candidates=SimpleNamespace(find=lambda *a,**k:Cursor([])),
++        strategy_screeners=SimpleNamespace(find_one=AsyncMock(return_value=current)),
++        scan_results=SimpleNamespace(find=lambda *a,**k:Cursor(scans)))
++    monkeypatch.setattr(server,"get_db",lambda:db)
++    monkeypatch.setattr(candidate_ledger,"get_db",lambda:db)
++    monkeypatch.setattr(scanner,"latest_scan",AsyncMock(return_value=scan))
++    forbidden=AsyncMock(side_effect=AssertionError("passive read must not rebuild"))
++    monkeypatch.setattr(strategy_screeners,"run_all",forbidden)
++    result=await server.scan_tabs()
++    stat=result["new_since_previous"]["pharma"]
++    if outcome=="matched":
++        assert stat["count"]==1 and stat["tickers"]==["NEW"]
++        assert result["new_since_previous"]["options"]["count"]==1
++    elif outcome=="known_empty":
++        assert stat["count"]==0 and stat["total"]==0 and result["errors"]["pharma"] is None
++        assert result["new_since_previous"]["options"]["count"]==0
++    else:
++        assert stat["count"] is None
++        assert result["tabs"]["pharma"]==[current_rows[0]]
++    if outcome=="earlier":
++        assert result["cache"]["source_scopes"]["pharma"]=="EARLIER"
++    if outcome=="newer_race":
++        assert result["new_since_previous"]["core"]["count"] is None
++    assert db.strategy_screeners.find_one.await_count==1
++    forbidden.assert_not_awaited()
++
++def test_equivalent_clock_and_missing_option_source():
++    p=spec("2026-12-30T10:00:00-05:00",[])
++    assert n.scope(p,CURRENT)=="MATCHED"
++    del p["qualification_timing"]["source_health"]["sources"]["options_yahoo_trending"]
++    assert not n.source_available(p,"OPTIONS")
++
++def test_lottery_receipt_identity_requires_exact_candidates():
++    doc={"scanned_at":CURRENT,"scan_id":"ll-1","candidates":[{"ticker":"AAA"}]}
++    attached={"ok":True,"scan":dict(doc),"candidates":doc["candidates"]}
++    assert n.lottery_matches(doc,attached)
++    assert not n.lottery_matches({**doc,"candidates":[]},attached)
++    assert not n.lottery_matches({**doc,"scan_id":"other"},attached)
+diff --git a/backend/tests/test_scheduler_outage_scope_j91.py b/backend/tests/test_scheduler_outage_scope_j91.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_scheduler_outage_scope_j91.py
+@@ -0,0 +1,65 @@
++from datetime import datetime, timezone, timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import schedule_control as sc
++
++@pytest.mark.asyncio
++async def test_overview_db_unavailable_no_second_read(monkeypatch):
++    monkeypatch.setattr(sc, "runtime_jobs", AsyncMock(return_value=[{"id":"core"}]))
++    monkeypatch.setattr(sc, "rows", AsyncMock(side_effect=OSError("secret")))
++    event=AsyncMock(side_effect=AssertionError("must not read again"))
++    monkeypatch.setattr(sc,"latest_watchdog_event",event)
++    result=await sc.overview()
++    assert result["ok"] is False and result["rows"] is None
++    assert result["summary"]["critical_stale"] is None and result["summary"]["live"] is None
++    assert result["db_reason"]=="database_connection_failed" and result["jobs"]==[{"id":"core"}]
++    assert result["last_watchdog"] is None
++    event.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_watchdog_no_repairs_when_source_read_failed(monkeypatch):
++    monkeypatch.setattr(sc,"rows",AsyncMock(side_effect=OSError("secret")))
++    repairs=AsyncMock(side_effect=AssertionError("must not repair"))
++    monkeypatch.setattr(sc,"repair",repairs)
++    monkeypatch.setattr(sc,"get_db",lambda: (_ for _ in ()).throw(AssertionError("must not persist")))
++    result=await sc.watchdog()
++    assert result["ok"] is False and result["repairs_started"]==0 and result["rows"] is None
++    repairs.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_watchdog_stops_after_unverified_repair(monkeypatch):
++    source={"key":"latest_scan","critical":True,"stale":True}
++    monkeypatch.setattr(sc,"rows",AsyncMock(return_value=[source,dict(source,key="second")]))
++    repairs=AsyncMock(side_effect=OSError("failed to persist"))
++    monkeypatch.setattr(sc,"repair",repairs)
++    result=await sc.watchdog()
++    assert result["ok"] is False and result["repairs_started"]==1 and not result["repairs"]
++    assert repairs.await_count==1 and sc.rows.await_count==1
++
++@pytest.mark.asyncio
++async def test_core_single_source_clock_for_current_cycle(monkeypatch):
++    clock=datetime.now(timezone.utc)
++    monkeypatch.setattr(sc,"_market_day_now",AsyncMock(return_value=(True,"test")))
++    def doc(source):
++        if source.key=="latest_scan":
++            return {"finished_at":clock.isoformat()}
++        if source.key=="strategy_screeners":
++            return {"generated_at":clock.isoformat(),"scan_finished_at":(clock-timedelta(minutes=1)).isoformat()}
++        return {}
++    read=AsyncMock(side_effect=doc)
++    monkeypatch.setattr(sc,"_latest_doc",read)
++    redundant=AsyncMock(side_effect=AssertionError("second source read"))
++    monkeypatch.setattr(sc,"_latest_scan_finished_at",redundant)
++    rows=await sc.rows()
++    assert read.await_count==len(sc.SOURCES)
++    assert next(r for r in rows if r["key"]=="latest_scan")["status"]=="LIVE"
++    assert next(r for r in rows if r["key"]=="strategy_screeners")["status"]=="STALE"
++    redundant.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_core_read_only_timestamp_projection(monkeypatch):
++    find=AsyncMock(return_value={"finished_at":"2026-12-30T15:00:00+00:00"})
++    monkeypatch.setattr(sc,"get_db",lambda:{"scan_results":SimpleNamespace(find_one=find)})
++    await sc._latest_doc(sc.SOURCES[0])
++    assert find.await_args.args[1]=={"_id":0,"finished_at":1,"created_at":1}
+diff --git a/frontend/src/components/Dashboard.jsx b/frontend/src/components/Dashboard.jsx
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -253,11 +253,17 @@
+   };
+   const scannerNewStats = scanTabs?.new_since_previous || {};
+ 
++  const countValue = v => Number.isInteger(v) && v >= 0 ? v : "—";
++  const statusFailed = Boolean(displayStates["/status"]?.error);
++  const dbState = statusFailed ? "UNVERIFIED" : status?.bot?.db_available === false
++    ? "UNAVAILABLE" : status?.bot?.db_available === true ? "RESPONDING" : "UNVERIFIED";
++  const telegramState = statusFailed ? "UNKNOWN" : status?.bot?.telegram_configured === true
++    ? "CONFIGURED" : status?.bot?.telegram_configured === false ? "OFF" : "UNKNOWN";
+   const counts = {
+-    insider: scan?.raw_counts?.insider_clusters || 0,
+-    short: scan?.raw_counts?.high_short_interest || 0,
+-    earnings: scan?.raw_counts?.upcoming_earnings || 0,
+-    gov: scan?.raw_counts?.gov_public_tickers || 0,
++    insider: countValue(scan?.raw_counts?.insider_clusters),
++    short: countValue(scan?.raw_counts?.high_short_interest),
++    earnings: countValue(scan?.raw_counts?.upcoming_earnings),
++    gov: countValue(scan?.raw_counts?.gov_public_tickers),
+     congress: congress.length || null,
+     pre_award: 0,
+   };
+@@ -310,16 +316,16 @@
+               background: `linear-gradient(90deg, ${accent} 0%, ${accent}33 30%, transparent 100%)`,
+             }} />
+             {[
+-              { label: "UNIVERSE SWEPT", v: scan?.universe_size || "—",
++              { label: "UNIVERSE SWEPT", v: countValue(scan?.universe_size),
+                 sub: `INSIDER ${counts.insider} · SHORT ${counts.short} · GOV ${counts.gov}`,
+                 color: accent, isPrimary: true },
+-              { label: "TARGETS ACQUIRED", v: scan?.pre_filter_passed || 0, sub: `${scan?.results?.length || 0} ANALYZED`, color: "#fff" },
++              { label: "TARGETS ACQUIRED", v: countValue(scan?.pre_filter_passed), sub: `${Array.isArray(scan?.results) ? scan.results.length : "—"} ANALYZED`, color: "#fff" },
+               { label: "INSIDER SIGNALS", v: counts.insider, sub: "OPENINSIDER", color: "#c084fc" },
+-              { label: "SHORT SIGNALS", v: counts.short, sub: counts.short === 0 ? "FINVIZ · EMPTY" : "FINVIZ",
+-                color: counts.short === 0 ? "#f87171" : "#f87171" },
++              { label: "SHORT SIGNALS", v: counts.short, sub: "FINVIZ · SAVED COUNT",
++                color: "#f87171" },
+               { label: "GOV SIGNALS", v: counts.gov, sub: "USASPENDING", color: "#5eead4" },
+-              { label: "CACHE SAVED", v: scan?.claude_cache_hits || 0, sub: `${scan?.claude_calls_made || 0} BATCHED`, color: muted },
+-              { label: "UPLINK", v: status?.bot?.telegram_configured ? "LIVE" : "OFF", sub: "TELEGRAM", color: status?.bot?.telegram_configured ? "#4ade80" : "#fb923c", isText: true },
++              { label: "CACHE SAVED", v: countValue(scan?.claude_cache_hits), sub: `${countValue(scan?.claude_calls_made)} BATCHED`, color: muted },
++              { label: "DATABASE", v: dbState, sub: `TELEGRAM ${telegramState} · DELIVERY UNVERIFIED`, color: dbState === "RESPONDING" ? "#4ade80" : "#fb923c", isText: true },
+             ].map((c, i) => (
+               <div key={i} data-testid={`metric-${i}`} className="row-hover" style={{
+                 padding: "18px 20px", borderRight: i < 6 ? hairline : "none",
+@@ -413,6 +419,7 @@
+               loaded={scanTabs != null || (scannerView === "docket" && scan?.candidate_ledger != null)}
+               rows={scannerTabRows[scannerView] || []}
+               errors={scanTabs?.errors || {}}
++              sourceScope={scanTabs?.cache?.source_scopes?.[scannerView]}
+               selected={selected}
+               onSelect={setSelected}
+               kronosCard={selectedKronosCard}
+@@ -740,7 +747,7 @@
+     <div style={scannerNewGraphic}>
+       <div style={scannerNewGraphicMain}>
+         <div>
+-          <div style={scannerNewLabel}>NEW SINCE LAST SCAN</div>
++          <div style={scannerNewLabel}>NEW SINCE LAST SCAN (RETAINED ROWS)</div>
+           <div style={scannerNewMeta}>{label} / {stat?.total == null ? "--" : total} TRACKED</div>
+         </div>
+         <div style={scannerNewCountWrap}>
+@@ -863,7 +870,7 @@
+   );
+ }
+ 
+-export function ScannerSubtabPanel({ view, rows, errors, selected, onSelect, kronosCard, kronosLoading, loaded = true }) {
++export function ScannerSubtabPanel({ view, rows, errors, selected, onSelect, kronosCard, kronosLoading, loaded = true, sourceScope }) {
+   const [page, setPage] = useState(0);
+   useEffect(() => { setPage(0); }, [view]);
+   const lastPage = Math.max(0, Math.ceil(rows.length / 80) - 1);
+@@ -874,7 +881,7 @@
+     <div style={scannerPanel}>
+       <div style={scannerPanelHead}>
+         <span>{view === "docket" ? "UNIFIED CANDIDATE LEDGER" : `${view.toUpperCase()} SCAN VIEW`}</span>
+-        <small>{error ? `DEGRADED: ${error}` : !loaded ? "UNAVAILABLE" : view === "court" && !rows.length ? "NOT PROVIDED" : "STORED SNAPSHOT"}</small>
++        <small>{error ? `DEGRADED: ${error}` : !loaded ? "UNAVAILABLE" : view === "court" && !rows.length ? "NOT PROVIDED" : sourceScope === "EARLIER" ? "EARLIER RETAINED SNAPSHOT" : sourceScope && sourceScope !== "MATCHED" ? "UNBOUND RETAINED SNAPSHOT" : "STORED SNAPSHOT"}</small>
+       </div>
+       {!rows.length ? (
+         <div style={scannerEmpty}>
+diff --git a/frontend/src/components/FrontendEvidenceReceipts.test.jsx b/frontend/src/components/FrontendEvidenceReceipts.test.jsx
+--- a/frontend/src/components/FrontendEvidenceReceipts.test.jsx
++++ b/frontend/src/components/FrontendEvidenceReceipts.test.jsx
+@@ -221,3 +221,13 @@
+   expect(row.textContent).toContain("11/12 specialist reads observed");
+   expect(axios.post).not.toHaveBeenCalled();
+ });
++
++test("scheduler outage shows runtime jobs without stale or healthy count",async()=>{
++  fixtures["/scheduler/overview"]={ok:false,status:"RETAINED_EVIDENCE_UNAVAILABLE",summary:{sources:16,live:null,critical_stale:null,stale:null,scheduled_jobs:1},rows:null,jobs:[{id:"core-recovery",next_run_time:"2026-12-25T15:10:00Z"}]};
++  await render(QualityPage);await click("SCHEDULER");
++  expect(container.textContent).toContain("Scheduler sources unavailable.");
++  expect(container.textContent).toContain("core-recovery");
++  expect(container.textContent).not.toContain("No stale scheduler sources returned.");
++  expect(container.textContent).not.toContain("ARMED");
++  expect(axios.post).not.toHaveBeenCalled();
++});
+diff --git a/frontend/src/components/QualityPage.jsx b/frontend/src/components/QualityPage.jsx
+--- a/frontend/src/components/QualityPage.jsx
++++ b/frontend/src/components/QualityPage.jsx
+@@ -200,7 +200,7 @@
+   const malformed = [
+     ["checks", data, data?.checks], ["blockers", passive ? null : data, data?.trading_gate?.blockers, validBlocker],
+     ["remediation attempts", data?.remediation, remediation.attempts],
+-    ["scheduler rows", scheduler, scheduler?.rows], ["scheduler jobs", scheduler, scheduler?.jobs],
++    ["scheduler rows", scheduler?.status==="RETAINED_EVIDENCE_UNAVAILABLE"?null:scheduler, scheduler?.rows], ["scheduler jobs", scheduler, scheduler?.jobs],
+     ["events", eventDisplay.data, eventDisplay.data?.events],
+     ...checks.map(row => ["source warnings", row.warnings, row.warnings, item => typeof item === "string"]),
+   ].filter(([, owner, list, valid = isRecord]) => owner != null && (!Array.isArray(list) || list.some(item => !valid(item)))).map(([name]) => name);
+@@ -489,14 +489,15 @@
+   const schedulerDetail = row => row.key === "strategy_screeners"
+     ? (typeof row.evidence?.detail === "string" ? row.evidence.detail : "Specialist source coverage unverified; no scoped receipt.")
+     : riskEvidenceDetail(row);
+-  const evidenceUnknown=rows.some(row=>optionsRiskUnverified(row)||specialistUnknown(row));
++  const evidenceUnavailable=scheduler?.status==="RETAINED_EVIDENCE_UNAVAILABLE";
++  const evidenceUnknown=evidenceUnavailable||rows.some(row=>optionsRiskUnverified(row)||specialistUnknown(row));
+   const evidenceLive=Array.isArray(scheduler?.rows)?rows.filter(r=>schedulerStatus(r)==="LIVE").length:null;
+   return (
+     <div style={{ display: "grid", gap: 18 }}>
+       <DataConfidenceStrip
+         items={[
+           { label: "Sources", value: loading ? "--" : summary.sources ?? rows.length },
+-          { label: "Live", value: readFailed?"LAST "+(evidenceLive??"--"):evidenceLive??"--", color: readFailed?muted:evidenceUnknown?"#fbbf24":"#4ade80" },
++          { label: "Live", value: evidenceUnavailable?"--":readFailed?"LAST "+(evidenceLive??"--"):evidenceLive??"--", color: readFailed?muted:evidenceUnknown?"#fbbf24":"#4ade80" },
+           { label: "Standby", value: summary.standby ?? "--", color: accent },
+           { label: "Stale", value: summary.stale ?? "--", color: (summary.stale || 0) ? "#fbbf24" : muted },
+           { label: "Critical Stale", value: summary.critical_stale ?? "--", color: (summary.critical_stale || 0) ? "#ef4444" : muted },
+@@ -515,7 +516,7 @@
+             <div>
+               <div style={gateLabel}>WATCHDOG</div>
+               <div style={{ ...gateValue, color: readFailed?muted:(summary.critical_stale || 0) ? "#ef4444" : evidenceUnknown?"#fbbf24":accent2 }}>
+-                {readFailed?"LAST LOADED":summary.critical_stale == null ? "UNAVAILABLE" : summary.critical_stale ? "REPAIR" : evidenceUnknown?"EVIDENCE UNVERIFIED":"ARMED"}
++                {evidenceUnavailable?"UNAVAILABLE":readFailed?"LAST LOADED":summary.critical_stale == null ? "UNAVAILABLE" : summary.critical_stale ? "REPAIR" : evidenceUnknown?"EVIDENCE UNVERIFIED":"ARMED"}
+               </div>
+             </div>
+             <button onClick={runWatchdog} disabled={watchdogRunning} style={secondaryButton}>
+@@ -524,7 +525,7 @@
+             </button>
+           </div>
+           <div style={gatePolicy}>
+-            Last pass: {shortStamp(last.created_at || last.generated_at)} / repairs {last.summary?.repairs_attempted ?? 0} / stale after {last.summary?.stale_after ?? "-"}.
++            Last pass: {shortStamp(last.created_at || last.generated_at)} / repairs {last.summary?.repairs_attempted ?? (evidenceUnavailable ? "--" : 0)} / stale after {last.summary?.stale_after ?? "-"}.
+           </div>
+           <div style={miniLine}><Zap size={13} /> Repairs run out-of-band; display feeds do not slow execution gates.</div>
+         </div>
+@@ -555,7 +556,7 @@
+                   <Td><Badge status={schedulerStatus(row)} /></Td>
+                   <Td>{fmtAge(row.age_minutes)}</Td>
+                   <Td>{fmtAge(row.max_age_minutes)}</Td>
+-                  <Td color={row.critical ? (row.stale ? "#ef4444" : optionsRiskUnverified(row)?"#fbbf24":"#4ade80") : muted}>{row.critical ? (row.stale ? "IMPACT" : optionsRiskUnverified(row)?"UNVERIFIED":"CLEAR") : "DISPLAY"}</Td>
++                  <Td color={row.critical ? (row.stale ? "#ef4444" : optionsRiskUnverified(row)?"#fbbf24":"#4ade80") : muted}>{row.critical ? (readFailed ? "LAST OBSERVED" : row.stale ? "IMPACT" : optionsRiskUnverified(row)?"UNVERIFIED":"CLEAR") : "DISPLAY"}</Td>
+                   <Td color={accent}>{String(row.repair || "-").replaceAll("_", " ").toUpperCase()}</Td>
+                   <Td muted>{[row.cadence,schedulerDetail(row)].filter(Boolean).join(" / ")}</Td>
+                 </tr>
+diff --git a/frontend/src/components/ScannerDisplay.test.jsx b/frontend/src/components/ScannerDisplay.test.jsx
+--- a/frontend/src/components/ScannerDisplay.test.jsx
++++ b/frontend/src/components/ScannerDisplay.test.jsx
+@@ -480,3 +480,23 @@
+   expect(container.textContent).toContain("SCAN SNAPSHOT UNAVAILABLE");
+   expect(container.textContent).not.toContain("NO ROWS IN STORED SNAPSHOT FOR THIS SCAN FAMILY");
+ });
++
++
++test("scanner shows database outage without claiming Telegram delivery or source completeness",async()=>{
++  fixtures["/status"]={bot:{online:true,db_available:false,telegram_configured:true}};
++  fixtures["/scan/latest"]={};
++  await act(async()=>{root.render(<Dashboard/>);await flush();});
++  expect(container.querySelector('[data-testid="metric-6"]').textContent).toContain("UNAVAILABLE");
++  expect(container.querySelector('[data-testid="metric-6"]').textContent).toContain("TELEGRAM CONFIGURED");
++  expect(container.querySelector('[data-testid="metric-6"]').textContent).toContain("DELIVERY UNVERIFIED");
++  expect(container.querySelector('[data-testid="metric-3"]').textContent).not.toContain("EMPTY");
++  expect(container.querySelector('[data-testid="metric-1"]').textContent).toContain("—");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("earlier retained specialist rows stay visible with explicit source scope", async () => {
++  await act(async () => { root.render(<ScannerSubtabPanel view="pharma" rows={[row("OLD")]} errors={{}}
++    selected={null} onSelect={()=>{}} sourceScope="EARLIER"/>); await flush(); });
++  expect(container.textContent).toContain("EARLIER RETAINED SNAPSHOT");
++  expect(container.textContent).toContain("OLD");
++});
+diff --git a/frontend/src/hooks/useDisplayResource.js b/frontend/src/hooks/useDisplayResource.js
+--- a/frontend/src/hooks/useDisplayResource.js
++++ b/frontend/src/hooks/useDisplayResource.js
+@@ -169,7 +169,9 @@
+           // A diagnostic can truthfully contain failed checks. Preserve those
+           // details for inspection, but don't record an unsuccessful receipt as
+           // a successful refresh or replace a last-good portfolio payload.
+-          if (Array.isArray(response.data.checks) || Array.isArray(response.data.checklist)) {
++          if (Array.isArray(response.data.checks) || Array.isArray(response.data.checklist) ||
++              (url === API + "/scheduler/overview" && response.data.status === "RETAINED_EVIDENCE_UNAVAILABLE"
++                && response.data.rows === null && Array.isArray(response.data.jobs))) {
+             publish({ data: response.data, degradedReport: true });
+           }
+           const reason = response.data.reason;
