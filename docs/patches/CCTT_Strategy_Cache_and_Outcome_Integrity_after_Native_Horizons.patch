@@ -1,0 +1,894 @@
+diff --git a/backend/services/claude_service.py b/backend/services/claude_service.py
+--- a/backend/services/claude_service.py
++++ b/backend/services/claude_service.py
+@@ -1,6 +1,7 @@
+ """Single-batch Claude analysis with a 24h PostgreSQL-backed cache."""
+ from __future__ import annotations
+ import json
++import hashlib
+ import logging
+ import os
+ import re
+@@ -198,7 +199,28 @@
+     }
+ 
+ 
+-def _cached_analysis(doc: Any, ticker: str, *, batch: bool) -> dict[str, Any] | None:
++def _input_fingerprint(scope: str, candidate: dict[str, Any]) -> str:
++    # Bind the cached recommendation to the setup supplied to analysis, not
++    # just a ticker and 24h clock. Include dated event context even when the
++    # compact batch prompt omits those raw receipts. A change is a cache miss,
++    # not proof that the new source is valid.
++    if scope == "BATCH":
++        inputs = {
++            "prompt": _build_prompt([candidate]),
++            "earnings_summary": candidate.get("earnings_summary"),
++            "insider_summary": candidate.get("insider_summary"),
++            "short_summary": candidate.get("short_summary"),
++            "gov_summary": candidate.get("gov_summary"),
++            "congress_summary": candidate.get("congress_summary"),
++        }
++    else:
++        inputs = candidate
++    payload = json.dumps({"version": 1, "scope": scope, "model": CLAUDE_MODEL,
++                          "inputs": inputs}, sort_keys=True, separators=(",", ":"), default=str)
++    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
++
++
++def _cached_analysis(doc: Any, ticker: str, *, batch: bool, input_fingerprint: str) -> dict[str, Any] | None:
+     if not isinstance(doc, dict):
+         return None
+     if "ticker" in doc and _ticker_identity(doc.get("ticker")) != ticker:
+@@ -208,13 +230,17 @@
+         return None
+     basis = item.get("signal_score_basis")
+     scope = basis.get("scope") if isinstance(basis, dict) else "LEGACY_UNKNOWN"
+-    if scope not in ("BATCH", "SINGLE", "LEGACY_UNKNOWN") or (batch and scope == "SINGLE"):
++    if scope != ("BATCH" if batch else "SINGLE"):
++        return None
++    if not isinstance(basis, dict) or basis.get("input_fingerprint") != input_fingerprint:
+         return None
+     if isinstance(basis, dict) and ("ticker" in basis and _ticker_identity(basis["ticker"]) != ticker):
+         return None
+     analysis = _model_analysis(item, ticker, scope=scope)
+     if analysis is not None:
+-        analysis["signal_score_basis"]["cache_scope_verified"] = scope != "LEGACY_UNKNOWN"
++        analysis["signal_score_basis"]["cache_scope_verified"] = True
++        analysis["signal_score_basis"]["input_fingerprint"] = input_fingerprint
++        analysis["signal_score_basis"]["cache_input_verified"] = True
+     return analysis
+ 
+ 
+@@ -278,12 +304,24 @@
+ 
+     results: dict[str, dict[str, Any]] = {}
+     to_analyze: list[dict[str, Any]] = []
+-
++    fingerprints: dict[str, str] = {}
++    # Model/cache results are ticker keyed. Do not bind one result to two
++    # different input packets for the same ticker. Preserve each discovery
++    # with its own deterministic research fallback instead.
++    packet_fingerprints: dict[str, set[str]] = {}
+     for c in candidates:
+         t = _ticker_identity(c.get("ticker"))
+-        if not t:
++        if t:
++            packet_fingerprints.setdefault(t, set()).add(_input_fingerprint("BATCH", c))
++    ambiguous = {t for t, values in packet_fingerprints.items() if len(values) > 1}
++
++    for c in candidates:
++        t = _ticker_identity(c.get("ticker"))
++        if not t or t in ambiguous or t in fingerprints:
+             continue
+-        cached = _cached_analysis(await get_cached(t), t, batch=True)
++        fingerprints[t] = next(iter(packet_fingerprints[t]))
++        cached = _cached_analysis(await get_cached(t), t, batch=True,
++                                  input_fingerprint=fingerprints[t])
+         if cached:
+             results[t] = {**cached, "cached": True}
+         else:
+@@ -314,6 +352,7 @@
+                     analysis = _model_analysis(item, t, scope="BATCH")
+                     if analysis is None:
+                         continue
++                    analysis["signal_score_basis"]["input_fingerprint"] = fingerprints[t]
+                     results[t] = {**analysis, "cached": False}
+                     try:
+                         await set_cached(t, analysis)
+@@ -331,7 +370,9 @@
+ 
+     merged: list[dict[str, Any]] = []
+     for c in candidates:
+-        a = results.get(_ticker_identity(c.get("ticker")))
++        t = _ticker_identity(c.get("ticker"))
++        a = ({**_fallback_analysis({**c,"ticker":t}), "cached":False}
++             if t in ambiguous else results.get(t))
+         if not a:
+             continue
+         merged.append({
+@@ -349,13 +390,15 @@
+     ticker = _ticker_identity(ticker)
+     if not ticker:
+         return None
+-    cached = _cached_analysis(await get_cached(ticker), ticker, batch=False)
++    payload = {"ticker": ticker, "context": context or {}}
++    fingerprint = _input_fingerprint("SINGLE", payload)
++    cached = _cached_analysis(await get_cached(ticker), ticker, batch=False,
++                              input_fingerprint=fingerprint)
+     if cached:
+         return {**cached, "cached": True}
+     if claude_analysis_disabled():
+         return {**_fallback_analysis({**(context or {}), "ticker": ticker}), "cached": False}
+ 
+-    payload = {"ticker": ticker.upper(), "context": context or {}}
+     prompt = (
+         f"Analyze single stock and respond ONLY with JSON: "
+         f"{json.dumps(payload, separators=(',', ':'))}\n"
+@@ -371,6 +414,7 @@
+         analysis = _model_analysis(item, ticker, scope="SINGLE")
+         if analysis is None:
+             return None
++        analysis["signal_score_basis"]["input_fingerprint"] = fingerprint
+         await set_cached(ticker, analysis)
+         return {**analysis, "cached": False}
+     except Exception as e:
+diff --git a/backend/services/day2_setup.py b/backend/services/day2_setup.py
+--- a/backend/services/day2_setup.py
++++ b/backend/services/day2_setup.py
+@@ -3,7 +3,7 @@
+ 
+ import asyncio
+ import math
+-from datetime import datetime, time, timedelta, timezone
++from datetime import date, datetime, time, timedelta, timezone
+ from functools import lru_cache
+ from zoneinfo import ZoneInfo
+ 
+@@ -48,20 +48,60 @@
+     return sessions[target], sessions[target - 1], sessions[target - 2]
+ 
+ 
++def daily_session_label(raw):
++    """Daily labels are calendar dates or complete, timezone-aware ISO timestamps."""
++    if not isinstance(raw, str):
++        return None
++    try:
++        if len(raw) == 10:
++            return date.fromisoformat(raw).isoformat()
++        if timestamp(raw) is not None:
++            return date.fromisoformat(raw[:10]).isoformat()
++    except ValueError:
++        pass
++    return None
++
++
++def normalized_bar(bar):
++    if not isinstance(bar, dict):
++        return None
++    values = {k: number(bar.get(k)) for k in ("open", "high", "low", "close")}
++    if not all(values.values()):
++        return None
++    return values if values["low"] <= min(values["open"], values["close"]) <= max(values["open"], values["close"]) <= values["high"] else None
++
++
+ def completed_bars(payload, now, sessions):
+-    book, duplicates = {}, set()
++    book, seen, duplicates = {}, set(), set()
+     by_day = {s["day"]: s for s in sessions}
+     for bar in payload.get("bars") or []:
+-        day = str(bar.get("timestamp") or bar.get("date") or "")[:10]
+-        values = {k: number(bar.get(k)) for k in ("open", "high", "low", "close")}
+-        if day not in by_day or by_day[day]["close"] > now or not all(values.values()):
++        if not isinstance(bar, dict):
+             continue
+-        if not values["low"] <= min(values["open"], values["close"]) <= max(values["open"], values["close"]) <= values["high"]:
++        day = daily_session_label(bar.get("timestamp") or bar.get("date"))
++        if day not in by_day or by_day[day]["close"] > now:
+             continue
+-        if day in book:
++        if day in seen:
+             duplicates.add(day)
+-        book[day] = values
++        seen.add(day)
++        values = normalized_bar(bar)
++        if values:
++            book[day] = values
+     return {day: bar for day, bar in book.items() if day not in duplicates}
++
++
++def cached_history(cached, ticker, prior, needed, now):
++    """Only reuse a complete Public receipt bound to its original ticker and clock."""
++    if not isinstance(cached, dict):
++        return None
++    fetched = timestamp(cached.get("fetched_at"))
++    book = cached.get("bars")
++    if (cached.get("ticker") != ticker or cached.get("source") != "public"
++            or cached.get("prior_session") != prior["day"] or fetched is None
++            or not prior["close"] <= fetched <= now
++            or not isinstance(book, dict) or not needed.issubset(book)):
++        return None
++    normalized = {day: normalized_bar(book[day]) for day in needed}
++    return normalized if all(normalized.values()) else None
+ 
+ 
+ def classify(row, book, now, sessions=None):
+@@ -202,15 +242,19 @@
+     db, semaphore = get_db(), asyncio.Semaphore(3)
+     async def one(row, client):
+         async with semaphore:
+-            key = f"day2_bars:{row['ticker']}"
++            ticker = str(row.get("ticker") or "").strip().upper()
++            key = f"day2_bars:{ticker}"
+             try:
+                 cached = await db.bot_state.find_one({"_id": key}, {"_id": 0}) or {}
+-                book = cached.get("bars") or {}
+-                if cached.get("prior_session") != ctx[1]["day"] or not needed.issubset(book):
+-                    payload = await asyncio.wait_for(client.bars(row["ticker"], days=12), timeout=5)
++                book = cached_history(cached, ticker, ctx[1], needed, now)
++                if book is None:
++                    payload = await asyncio.wait_for(client.bars(ticker, days=12), timeout=5)
++                    if not isinstance(payload, dict) or payload.get("symbol") != ticker:
++                        row["day2_setup"] = {"version": VERSION, "qualified": False, "status": "UNVERIFIED", "reason": "public_history_symbol_unverified"}
++                        return
+                     book = {day: bar for day, bar in completed_bars(payload, now, sessions).items() if day in needed}
+                     if needed.issubset(book):
+-                        await db.bot_state.update_one({"_id": key}, {"$set": {"prior_session": ctx[1]["day"], "bars": book, "source": "public", "fetched_at": now.isoformat()}}, upsert=True)
++                        await db.bot_state.update_one({"_id": key}, {"$set": {"ticker": ticker, "prior_session": ctx[1]["day"], "bars": book, "source": "public", "fetched_at": now.isoformat()}}, upsert=True)
+                 row["day2_setup"] = classify(row, book, now, sessions)
+             except Exception as exc:
+                 row["day2_setup"] = {"version": VERSION, "qualified": False, "status": "UNVERIFIED", "reason": f"public_history_unavailable:{type(exc).__name__}"}
+diff --git a/backend/services/options_desk.py b/backend/services/options_desk.py
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -1200,24 +1200,37 @@
+     }
+ 
+ 
++def _finite_market_number(value: Any) -> float | None:
++    if isinstance(value, bool):
++        return None
++    try:
++        number = float(value)
++    except (TypeError, ValueError, OverflowError):
++        return None
++    return number if math.isfinite(number) else None
++
++
+ def _spread_is_too_wide(instrument: dict[str, Any]) -> bool:
+-    bid = float(instrument.get("bid") or 0)
+-    ask = float(instrument.get("ask") or instrument.get("premium") or 0)
+-    if bid <= 0 or ask <= 0:
++    # Recompute from the actual two-sided quote. A retained spread or last
++    # premium is not evidence of an executable ask and can hide a crossed
++    # or unexpectedly wide market after the contract was selected.
++    bid = _finite_market_number(instrument.get("bid"))
++    ask = _finite_market_number(instrument.get("ask"))
++    if bid is None or ask is None or bid <= 0 or ask <= 0 or ask < bid:
+         return True
+     if ask < MIN_OPTION_PREMIUM:
+         return True
+-    spread = float(instrument.get("spread") or 0)
+-    if spread <= 0 and ask > bid:
+-        spread = ask - bid
+-    premium = ask
+-    spread_pct = spread / premium if premium > 0 else 1.0
++    spread = ask - bid
++    spread_pct = spread / ask
+     max_spread_pct = (
+         MAX_INDICATIVE_SPREAD_PCT
+         if str(instrument.get("data_quality") or "").upper() == "INDICATIVE"
+         else MAX_SPREAD_PCT
+     )
+-    return spread > MAX_SPREAD_ABS or spread_pct > max_spread_pct
++    return (
++        (spread > MAX_SPREAD_ABS and not math.isclose(spread, MAX_SPREAD_ABS, rel_tol=1e-12))
++        or (spread_pct > max_spread_pct and not math.isclose(spread_pct, max_spread_pct, rel_tol=1e-12))
++    )
+ 
+ 
+ def _indicative_execution_too_thin(instrument: dict[str, Any]) -> bool:
+@@ -1258,7 +1271,14 @@
+ 
+ 
+ def _delta_out_of_band(instrument: dict[str, Any], strategy: str | None) -> bool:
+-    delta = abs(float(instrument.get("delta") or 0))
++    signed_delta = _finite_market_number(instrument.get("delta"))
++    if signed_delta is None:
++        return True
++    contract_type = str(instrument.get("type") or "").upper()
++    if ((contract_type in {"C", "CALL"} and signed_delta < 0)
++            or (contract_type in {"P", "PUT"} and signed_delta > 0)):
++        return True
++    delta = abs(signed_delta)
+     strategy_name = str(strategy or "").upper()
+     min_delta = 0.30 if strategy_name in {"LONG_CALL_EVENT_SCOUT"} else MIN_ABS_DELTA
+     return delta < min_delta or delta > MAX_ABS_DELTA
+diff --git a/backend/services/performance_audit.py b/backend/services/performance_audit.py
+--- a/backend/services/performance_audit.py
++++ b/backend/services/performance_audit.py
+@@ -8,6 +8,7 @@
+ 
+ from collections import Counter
+ from datetime import datetime, timezone
++from math import isfinite, isclose
+ from typing import Any
+ 
+ from .db import get_db
+@@ -18,16 +19,83 @@
+ 
+ 
+ def _has_order_id(row: dict[str, Any]) -> bool:
+-    order = row.get("order") or {}
++    order = row.get("order")
++    order = order if isinstance(order, dict) else {}
+     return bool(row.get("order_id") or row.get("id") or order.get("id"))
+ 
+ 
+ def _number(value: Any) -> float | None:
++    if isinstance(value, bool):
++        return None
+     try:
+         number = float(value)
+-        return number if number == number else None
++        return number if isfinite(number) else None
++    except (TypeError, ValueError, OverflowError):
++        return None
++
++
++def _order_id(value):
++    return value if isinstance(value, str) and value and value.strip() == value else None
++
++
++def _stamp(value):
++    try:
++        stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
++        return stamp if stamp.tzinfo else None
+     except (TypeError, ValueError):
+         return None
++
++
++def _option_gross_evidence(rows, now):
++    """Single-entry/single-exit paired fills only; no fee or account claims."""
++    from .options_desk import _actual_option_fill, _contract_quantity
++
++    ids = Counter()
++    for row in rows:
++        for field in ("entry_order_id", "exit_order_id"):
++            if (oid := _order_id(row.get(field))) is not None:
++                ids[oid] += 1
++        partials = row.get("partial_exits")
++        if isinstance(partials, list):
++            for partial in partials:
++                if isinstance(partial, dict) and (oid := _order_id(partial.get("exit_order_id"))):
++                    ids[oid] += 1
++    vals = []
++    closed = 0
++    reported = 0
++    for row in rows:
++        reported += _number(row.get("realized_pnl")) is not None
++        if _status(row) != "CLOSED":
++            continue
++        closed += 1
++        entry, exit_ = row.get("entry_order"), row.get("exit_order")
++        if not isinstance(entry, dict) or not isinstance(exit_, dict):
++            continue
++        if row.get("partial_exits") not in (None, []) or row.get("last_partial_exit") is not None:
++            continue
++        if any(not _order_id(row.get(f)) or ids[row[f]] != 1 for f in ("entry_order_id", "exit_order_id")):
++            continue
++        if (entry.get("id") != row["entry_order_id"] or exit_.get("id") != row["exit_order_id"]
++                or entry.get("side") != "buy" or exit_.get("side") != "sell"
++                or entry.get("symbol") != row.get("symbol") or exit_.get("symbol") != row.get("symbol")):
++            continue
++        entry_kind, qty, price = _actual_option_fill(entry)
++        exit_kind, exit_qty, exit_price = _actual_option_fill(exit_)
++        opened, closed_at = _stamp(entry.get("filled_at")), _stamp(exit_.get("filled_at"))
++        if (entry_kind != "ACTUAL_FILL" or exit_kind != "ACTUAL_FILL" or qty != exit_qty
++                or _contract_quantity(row.get("exit_allocated_qty")) != qty
++                or _number(row.get("fill_price")) != price or _number(row.get("exit_premium")) != exit_price
++                or not opened or not closed_at or not opened <= closed_at <= now
++                or _stamp(row.get("entry_filled_at")) != opened or _stamp(row.get("exit_filled_at")) != closed_at):
++            continue
++        gross = (exit_price - price) * qty * 100
++        saved = _number(row.get("realized_pnl"))
++        if saved is None or not isfinite(gross) or not isclose(saved, gross, rel_tol=0, abs_tol=.00501):
++            continue
++        vals.append(round(gross, 2))
++    return {"closed_records":closed, "reported_fields":reported, "gross_paired_count":len(vals),
++            "gross_paired_dollars":round(sum(vals), 2) if vals else None,
++            "basis":"SAVED_SINGLE_ENTRY_EXIT_OPTION_FILL_PAIRS_GROSS_BEFORE_FEES_NOT_ACCOUNT_PNL"}
+ 
+ 
+ async def overview(limit: int = 2000) -> dict[str, Any]:
+@@ -36,9 +104,13 @@
+     scans = await db.scan_results.find(
+         {}, {"_id": 0, "finished_at": 1, "results": 1, "pre_filter_passed": 1}
+     ).sort("finished_at", -1).to_list(min(limit, 500))
+-    tf_trades = await db.tf_trades.find({}, {"_id": 0}).sort("submitted_at", -1).to_list(limit)
++    tf_trades = await db.tf_trades.find({}, {"_id": 0}).sort("submitted_at", -1).to_list(limit+1)
++    tf_truncated = len(tf_trades)>limit
++    tf_trades = [r for r in tf_trades[:limit] if isinstance(r,dict)]
+     option_orders = await db.options_desk_orders.find({}, {"_id": 0}).sort("submitted_at", -1).to_list(limit)
+-    option_trades = await db.options_desk_trades.find({}, {"_id": 0}).sort("last_synced_at", -1).to_list(limit)
++    option_trades = await db.options_desk_trades.find({}, {"_id": 0}).sort("last_synced_at", -1).to_list(limit+1)
++    option_truncated = len(option_trades)>limit
++    option_trades = [r for r in option_trades[:limit] if isinstance(r,dict)]
+     signal_rows = await db.signal_performance.find({}, {"_id": 0}).sort("ts", -1).to_list(limit)
+     option_perf = await db.options_performance.find({}, {"_id": 0}).sort("ts", -1).to_list(limit)
+ 
+@@ -54,14 +126,15 @@
+     ]
+     filled_equity = [row for row in tf_trades if _status(row) in {"FILLED", "CLOSED", "EXITED", "FILLED_CLOSED"}]
+     filled_options = [row for row in option_trades if _status(row) in {"FILLED", "OPEN", "CLOSED"}]
+-    equity_pct = [value for row in tf_trades if not (row.get("broker_base") == "public" and row.get("accounting_verified") is False)
+-                  and (value := _number(row.get("realized_pl_pct"))) is not None]
+-    option_dollars = [value for row in option_trades if (value := _number(row.get("realized_pnl"))) is not None]
++    from .retained_performance import posted_trade_evidence
++    now = datetime.now(timezone.utc)
++    equity = posted_trade_evidence(tf_trades, truncated=tf_truncated)
++    options = _option_gross_evidence(option_trades, now)
+ 
+     return {
+         "ok": True,
+         "read_only": True,
+-        "generated_at": datetime.now(timezone.utc).isoformat(),
++        "generated_at": now.isoformat(),
+         "latest_scan": {
+             "finished_at": latest_scan.get("finished_at"),
+             "rows": len(latest_rows),
+@@ -88,11 +161,19 @@
+             "warning": "option proxy returns are not broker fills unless linked to an options trade",
+         },
+         "realized_evidence": {
+-            "equity_records_with_realized_pct": len(equity_pct),
+-            "equity_sum_realized_pct": round(sum(equity_pct), 4) if equity_pct else None,
+-            "options_records_with_realized_dollars": len(option_dollars),
+-            "options_sum_realized_dollars": round(sum(option_dollars), 4) if option_dollars else None,
+-            "warning": "these are separate units; use broker cash activity for account-level P&L",
++            "equity_records_with_realized_pct": equity["closed_with_pct"],
++            "equity_sum_realized_pct": equity["sample_sum_pct"],
++            "equity_posted_cash_pnl": equity["sample_net_cash_pnl"],
++            "equity_basis": equity["basis"],
++            "equity_multiple_account_basis": equity["multiple_account_basis"],
++            "equity_truncated": tf_truncated,
++            "options_records_with_realized_dollars": options["gross_paired_count"],
++            "options_sum_realized_dollars": options["gross_paired_dollars"],
++            "options_reported_realized_fields": options["reported_fields"],
++            "options_closed_records": options["closed_records"],
++            "options_basis": options["basis"],
++            "options_truncated": option_truncated,
++            "warning": "Bounded saved sample, not verified current account return. Equity percent sum is not portfolio P&L; option gross paired fills omit fees and unverified partial lots.",
+         },
+         "consistency_flags": [
+             "embedded_pm_approvals_need_cycle_join" if approved else None,
+diff --git a/backend/services/retained_performance.py b/backend/services/retained_performance.py
+--- a/backend/services/retained_performance.py
++++ b/backend/services/retained_performance.py
+@@ -143,9 +143,9 @@
+                             "avg_return_proxy":None,"avg_return_actual":None,"avg_iv_at_entry":None,"win_rate_actual":None}
+                            for k,v in sorted(groups.items())],"by_crush_risk":[]}
+ 
+-async def _posted_trades(db):
++def posted_trade_evidence(rows, *, truncated=False):
++    """Validate saved Public cash records over the supplied bounded sample."""
+     from . import public_accounting
+-    rows,truncated=await _rows(db.tf_trades,[("submitted_at",-1),("client_order_id",1)])
+     def key(r):
+         if not isinstance(r,dict) or r.get("broker_base")!="public": return None
+         a,b=r.get("accounting_account_key"),r.get("client_order_id")
+@@ -157,7 +157,9 @@
+             return []
+         return v
+     buy_counts=Counter((key(r)[0],i) for r in rows if key(r) for i in ids(r,"broker_entry_transaction_ids"))
++    sell_keys={(key(r)[0],i) for r in rows if key(r) for i in ids(r,"broker_exit_transaction_ids")}
+     vals=[]
++    dollars=[]
+     closed=0
+     accounts=set()
+     for r in rows:
+@@ -169,7 +171,7 @@
+                 or r.get("accounting_version")!=public_accounting.VERSION
+                 or r.get("realized_pnl_source")!=public_accounting.VERSION): continue
+         buys=ids(r,"broker_entry_transaction_ids");sells=ids(r,"broker_exit_transaction_ids")
+-        if not buys or not sells or set(buys)&set(sells) or any(buy_counts[(k[0],i)]!=1 for i in buys): continue
++        if not buys or not sells or set(buys)&set(sells) or any(buy_counts[(k[0],i)]!=1 or (k[0],i) in sell_keys for i in buys) or any((k[0],i) in buy_counts for i in sells): continue
+         if (str(r.get("status") or "").upper()!="CLOSED" or r.get("broker_exit_verified") is not True
+                 or r.get("accounting_verified") is not True
+                 or r.get("broker_exit_unconfirmed") is not None and r.get("broker_exit_unconfirmed") is not False): continue
+@@ -179,10 +181,16 @@
+         proceeds=p._display_number(r.get("broker_exit_proceeds"))
+         if pnl is None or pct is None or cost is None or cost<=0 or proceeds is None or proceeds<0: continue
+         if abs((proceeds-cost)-pnl)>.011 or abs((proceeds-cost)/cost*100-pct)>.011: continue
+-        accounts.add(k[0]);vals.append(pct)
++        accounts.add(k[0]);vals.append(pct);dollars.append(pnl)
+     return {"basis":"SAVED_PUBLIC_POSTED_CLOSED_ROWS_NOT_CURRENT_ACCOUNT_RETURN","total_records":len(rows),
+             "closed_records":closed,"closed_with_pct":len(vals) if len(accounts)<=1 else None,"truncated":truncated,
+-            "distribution":distribution(vals) if len(accounts)<=1 else None,"by_regime":[],"multiple_account_basis":len(accounts)>1}
++            "distribution":distribution(vals) if len(accounts)<=1 else None,"by_regime":[],"multiple_account_basis":len(accounts)>1,
++            "sample_sum_pct":round(sum(vals),4) if vals and len(accounts)==1 else None,
++            "sample_net_cash_pnl":round(sum(dollars),2) if dollars and len(accounts)==1 else None}
++
++async def _posted_trades(db):
++    rows,truncated=await _rows(db.tf_trades,[("submitted_at",-1),("client_order_id",1)])
++    return posted_trade_evidence(rows,truncated=truncated)
+ 
+ def _receipt(now):
+     return {"basis":BASIS,"display_only":True,"observed_at":now.isoformat(),"status":"UNAVAILABLE","sample_limit":LIMIT}
+diff --git a/backend/tests/test_claude_analysis_receipt.py b/backend/tests/test_claude_analysis_receipt.py
+--- a/backend/tests/test_claude_analysis_receipt.py
++++ b/backend/tests/test_claude_analysis_receipt.py
+@@ -22,7 +22,9 @@
+ @pytest.mark.asyncio
+ async def test_foreign_response_cannot_replace_cached_peer_or_seed_cache(monkeypatch):
+     write=mocks(monkeypatch,{"results":[model("CACHED",10),model("FOREIGN",10),model("FRESH",7)]},
+-                {"CACHED":{"ticker":"CACHED","analysis":model("CACHED",4)}})
++                {"CACHED":{"ticker":"CACHED","analysis":{**model("CACHED",4),
++                    "signal_score_basis":{"scope":"BATCH","ticker":"CACHED",
++                       "input_fingerprint":c._input_fingerprint("BATCH",candidate("CACHED"))}}}})
+     out={a["ticker"]:a for a in await c.analyze_batch([candidate("CACHED"),candidate("FRESH")])}
+     assert out["CACHED"]["signal_score"]==4 and out["CACHED"]["cached"] is True
+     assert out["FRESH"]["signal_score"]==7
+@@ -90,13 +92,12 @@
+     assert out[0]["signal_score"]==8 and write.await_count==1
+ 
+ @pytest.mark.asyncio
+-async def test_legacy_matching_cache_is_not_discarded_or_certified(monkeypatch):
++async def test_legacy_matching_cache_is_reanalyzed_not_certified(monkeypatch):
+     write=mocks(monkeypatch,{"results":[]},{"ABC":{"analysis":model("ABC",8)}})
+     out=await c.analyze_batch([candidate("ABC")])
+-    assert out[0]["signal_score"]==8 and out[0]["cached"]
+-    assert out[0]["signal_score_basis"]["scope"]=="LEGACY_UNKNOWN"
+-    assert not out[0]["signal_score_basis"]["cache_scope_verified"]
+-    assert write.await_count==0 and c._call_claude.await_count==0
++    assert out[0]["signal_score"]==4 and not out[0]["cached"]
++    assert out[0]["signal_score_basis"]["source"]=="DETERMINISTIC_FALLBACK"
++    assert write.await_count==0 and c._call_claude.await_count==1
+ 
+ @pytest.mark.asyncio
+ async def test_cache_write_failure_does_not_discard_valid_peers(monkeypatch):
+diff --git a/backend/tests/test_core_analyst_evidence_cache_j94.py b/backend/tests/test_core_analyst_evidence_cache_j94.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_core_analyst_evidence_cache_j94.py
+@@ -0,0 +1,91 @@
++"""Synthetic cache replay; no provider, DB, or broker calls."""
++import json
++from unittest.mock import AsyncMock
++import pytest
++from services import claude_service as c
++
++def candidate(t, **kw):
++    return {"ticker":t,"price":10,"signals":["A","B"],"target_blended":13,
++            "risk_score":0,"earnings_summary":{"earnings_date":"2027-01-12"},**kw}
++
++def model(t, score=8, price=10):
++    return {"ticker":t,"signal_score":score,"entry_low":price*.98,
++            "entry_high":price*1.02,"stop_loss":price*.9,"thesis":"reported model"}
++
++@pytest.mark.asyncio
++async def test_batch_cache_bound_to_setup_not_only_ticker(monkeypatch):
++    names=[f"T{i:02}" for i in range(84)]
++    cache={}
++    async def write(t, analysis): cache[t]={"ticker":t,"analysis":analysis}
++    async def read(t): return cache.get(t)
++    monkeypatch.setattr(c, "get_cached", AsyncMock(side_effect=read))
++    monkeypatch.setattr(c, "set_cached", AsyncMock(side_effect=write))
++    call=AsyncMock(return_value=json.dumps({"results":[model(t) for t in names]}))
++    monkeypatch.setattr(c, "_call_claude", call)
++    monkeypatch.delenv("DISABLE_CLAUDE_ANALYSIS",raising=False)
++    original=[candidate(t) for t in names]
++    first=await c.analyze_batch(original)
++    assert len(first)==84
++    unchanged=await c.analyze_batch(original)
++    assert all(r["cached"] for r in unchanged) and call.await_count==1
++    changed=[{**x,"price":20,"signals":["A","C"],"target_blended":25,
++              "earnings_summary":{"earnings_date":"2027-01-19"}} if i%2 else x
++             for i,x in enumerate(original)]
++    call.return_value=json.dumps({"results":[model(t,6,20) for t in names[1::2]]})
++    replay=await c.analyze_batch(changed)
++    assert len(replay)==84
++    assert sum(r["cached"] for r in replay)==42
++    assert all(r["signal_score"]==6 and r["entry_high"]==20.4
++               for r in replay if int(r["ticker"][1:])%2)
++    assert call.await_count==2
++
++@pytest.mark.asyncio
++async def test_single_context_does_not_reuse_batch_or_other_context(monkeypatch):
++    stored={}
++    async def write(t,analysis): stored[t]={"ticker":t,"analysis":analysis}
++    async def read(t): return stored.get(t)
++    monkeypatch.setattr(c,"get_cached",AsyncMock(side_effect=read))
++    monkeypatch.setattr(c,"set_cached",AsyncMock(side_effect=write))
++    call=AsyncMock(return_value=json.dumps(model("ABC",8)))
++    monkeypatch.setattr(c,"_call_claude",call)
++    monkeypatch.delenv("DISABLE_CLAUDE_ANALYSIS",raising=False)
++    await c.analyze_single("ABC",{"price":10})
++    assert (await c.analyze_single("ABC",{"price":10}))["cached"]
++    call.return_value=json.dumps(model("ABC",6,20))
++    revised=await c.analyze_single("ABC",{"price":20})
++    assert not revised["cached"] and revised["signal_score"]==6
++    assert call.await_count==2
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("update",[
++    {"earnings_summary":{"earnings_date":"2027-01-19"}},
++    {"risk_score":6}, {"target_blended":9}, {"signals":["A","C"]},
++])
++async def test_each_material_change_requalifies_even_without_price_move(monkeypatch, update):
++    cache={}
++    async def write(t,analysis): cache[t]={"ticker":t,"analysis":analysis}
++    monkeypatch.setattr(c,"get_cached",AsyncMock(side_effect=lambda t:cache.get(t)))
++    monkeypatch.setattr(c,"set_cached",AsyncMock(side_effect=write))
++    call=AsyncMock(return_value=json.dumps({"results":[model("ABC")]}))
++    monkeypatch.setattr(c,"_call_claude",call)
++    monkeypatch.delenv("DISABLE_CLAUDE_ANALYSIS",raising=False)
++    first=candidate("ABC")
++    await c.analyze_batch([first])
++    second=await c.analyze_batch([{**first,**update}])
++    assert not second[0]["cached"] and call.await_count==2
++
++
++@pytest.mark.asyncio
++async def test_conflicting_ticker_packets_never_share_model_or_cache_result(monkeypatch):
++    call=AsyncMock(return_value=json.dumps({"results":[model("ABC")]}))
++    monkeypatch.setattr(c,"get_cached",AsyncMock(return_value=None))
++    monkeypatch.setattr(c,"set_cached",AsyncMock())
++    monkeypatch.setattr(c,"_call_claude",call)
++    monkeypatch.delenv("DISABLE_CLAUDE_ANALYSIS",raising=False)
++    rows=await c.analyze_batch([candidate("ABC",price=10),candidate("ABC",price=20)])
++    assert len(rows)==2
++    assert {r["entry_high"] for r in rows}=={10.2,20.4}
++    assert all(r["signal_score_basis"]["source"]=="DETERMINISTIC_FALLBACK" for r in rows)
++    call.assert_not_awaited()
++    c.set_cached.assert_not_awaited()
+diff --git a/backend/tests/test_day2_receipt_integrity_j94.py b/backend/tests/test_day2_receipt_integrity_j94.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_day2_receipt_integrity_j94.py
+@@ -0,0 +1,94 @@
++"""Completed-session evidence must not be laundered by malformed or foreign receipts."""
++from copy import deepcopy
++from datetime import timedelta
++from types import SimpleNamespace
++
++import pytest
++
++from services import day2_setup as day2, lottery, strategy_screeners
++from test_day2_sequence_and_attribution import NOW, SESSIONS, BOOK, mark
++
++
++def bars():
++    return [{"timestamp": day, **bar} for day, bar in BOOK.items()]
++
++
++@pytest.mark.parametrize("bad", ["2026-12-10garbage", "2026-12-10Tgarbage", "2026-12-10T15:00:00"])
++def test_day2_invalid_daily_timestamp_not_a_session_label(bad):
++    payload = {"bars": [bars()[0], {**bars()[1], "timestamp": bad}]}
++    book = day2.completed_bars(payload, NOW, SESSIONS)
++    assert not day2.classify(mark(), book, NOW, SESSIONS)["qualified"]
++
++
++def test_day2_invalid_duplicate_cannot_be_cherry_picked():
++    payload = {"bars": [*bars(), {**bars()[1], "close": None}]}
++    assert not day2.classify(mark(), day2.completed_bars(payload, NOW, SESSIONS), NOW, SESSIONS)["qualified"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("fault", ["wrong_symbol", "wrong_cache_symbol", "wrong_cache_source", "future_cache", "invalid_cache_bar"])
++async def test_history_enrichment_reads_only_bound_completed_evidence(monkeypatch, fault):
++    from services import db, public_api
++    cached = {"prior_session": "2026-12-10", "source": "public", "ticker": "ABC",
++              "fetched_at": NOW.isoformat(), "bars": deepcopy(BOOK)}
++    if fault == "wrong_cache_symbol":
++        cached["ticker"] = "OTHER"
++    elif fault == "wrong_cache_source":
++        cached["source"] = "finviz"
++    elif fault == "future_cache":
++        cached["fetched_at"] = (NOW + timedelta(hours=1)).isoformat()
++    elif fault == "invalid_cache_bar":
++        cached["bars"]["2026-12-10"]["low"] = 20
++    else:
++        cached = {}
++    calls, writes = [], []
++    class Collection:
++        async def find_one(self, query, projection):
++            return cached
++        async def update_one(self, *args, **kwargs):
++            writes.append((args, kwargs))
++    class Client:
++        async def __aenter__(self): return self
++        async def __aexit__(self, *args): pass
++        async def bars(self, ticker, days):
++            calls.append(ticker)
++            return {"symbol": "OTHER", "bars": bars()}
++    monkeypatch.setattr(day2, "sessions_for", lambda day: SESSIONS)
++    monkeypatch.setattr(db, "get_db", lambda: SimpleNamespace(bot_state=Collection()))
++    monkeypatch.setattr(public_api, "PublicAPIClient", Client)
++    raw = mark(score=90, eligible=True)
++    await day2.enrich([raw], now=NOW)
++    assert calls == ["ABC"]
++    assert not writes
++    assert not raw["day2_setup"]["qualified"]
++    assert "SUPERNOVA" in lottery.lottery_strategy_fits(raw, now=NOW)
++    monkeypatch.setattr(strategy_screeners, "_now", lambda: NOW)
++    assert any(row["source_scan"]=="lottery_supernova" for row in strategy_screeners._lottery_family_rows([raw]))
++
++
++@pytest.mark.asyncio
++async def test_legacy_unbound_cache_refetched_once_and_reused(monkeypatch):
++    from services import db, public_api
++    cache = {"prior_session": "2026-12-10", "source": "public", "fetched_at": NOW.isoformat(), "bars": deepcopy(BOOK)}
++    calls = []
++    class Collection:
++        async def find_one(self, query, projection):
++            return cache
++        async def update_one(self, query, update, upsert):
++            cache.update(update["$set"])
++    class Client:
++        async def __aenter__(self): return self
++        async def __aexit__(self, *args): pass
++        async def bars(self, ticker, days):
++            calls.append(ticker)
++            return {"symbol": ticker, "bars": [{**b, "timestamp": b["timestamp"]+"T00:00:00Z"} for b in bars()]}
++    monkeypatch.setattr(day2, "sessions_for", lambda day: SESSIONS)
++    monkeypatch.setattr(db, "get_db", lambda: SimpleNamespace(bot_state=Collection()))
++    monkeypatch.setattr(public_api, "PublicAPIClient", Client)
++    for _ in range(2):
++        row = mark()
++        await day2.enrich([row], now=NOW)
++        assert row["day2_setup"]["qualified"]
++        assert day2.retained_sequence(row, now=NOW, sessions=SESSIONS)
++    assert calls == ["ABC"]
++    assert cache["ticker"] == "ABC"
+diff --git a/backend/tests/test_day2_sequence_and_attribution.py b/backend/tests/test_day2_sequence_and_attribution.py
+--- a/backend/tests/test_day2_sequence_and_attribution.py
++++ b/backend/tests/test_day2_sequence_and_attribution.py
+@@ -233,7 +233,7 @@
+         async def __aexit__(self, *args): pass
+         async def bars(self, ticker, days):
+             calls.append(ticker)
+-            return {"bars": [{"timestamp": date, **bar} for date, bar in BOOK.items()]}
++            return {"symbol": ticker, "bars": [{"timestamp": date, **bar} for date, bar in BOOK.items()]}
+     monkeypatch.setattr(day2, "sessions_for", lambda day: SESSIONS)
+     monkeypatch.setattr(db, "get_db", lambda: SimpleNamespace(bot_state=Collection()))
+     monkeypatch.setattr(public_api, "PublicAPIClient", Client)
+diff --git a/backend/tests/test_options_desk_quote_integrity_j94.py b/backend/tests/test_options_desk_quote_integrity_j94.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_options_desk_quote_integrity_j94.py
+@@ -0,0 +1,40 @@
++"""Actual desk quote validation, independent of chain selection."""
++import math
++import pytest
++from unittest.mock import AsyncMock
++from services import options_desk as desk
++
++@pytest.mark.parametrize("instrument,blocked",[
++    ({"bid":1.0,"ask":1.1,"spread":0.1},False),
++    ({"bid":1.3,"ask":1.1,"spread":0},True),
++    ({"bid":1.0,"ask":1.6,"spread":0.01},True),
++    ({"bid":1.0,"ask":None,"premium":1.1},True),
++    ({"bid":float("nan"),"ask":1.1,"spread":0.1},True),
++    ({"bid":1.0,"ask":float("inf"),"spread":0.1},True),
++    ({"bid":True,"ask":1.1,"spread":0.1},True),
++    ({"bid":"bad","ask":1.1},True),
++])
++def test_desk_uses_actual_executable_quote(instrument,blocked):
++    assert desk._spread_is_too_wide(instrument) is blocked
++
++@pytest.mark.parametrize("instrument,blocked",[
++    ({"type":"C","delta":0.55},False),
++    ({"type":"P","delta":-0.55},False),
++    ({"type":"C","delta":-0.55},True),
++    ({"type":"P","delta":0.55},True),
++    ({"type":"C","delta":float("nan")},True),
++    ({"type":"C","delta":"bad"},True),
++])
++def test_provider_delta_direction_and_validity(instrument,blocked):
++    assert desk._delta_out_of_band(instrument,"LONG_CALL") is blocked
++
++@pytest.mark.asyncio
++async def test_fresh_revalidation_uses_executable_spread(monkeypatch):
++    monkeypatch.setattr(desk,"_option_snapshot",AsyncMock(return_value={
++        "ok":True,"bid":1.3,"ask":1.1,"delta":0.55,"volume":500,
++        "open_interest":500,"data_quality":"OPRA"}))
++    monkeypatch.setattr(desk,"_quote_age_seconds",lambda _:1)
++    monkeypatch.setattr(desk,"_execution_grade_allowed",lambda _:True)
++    result=await desk._fresh_execution_preflight({"strategy":"LONG_CALL","instrument":{
++        "kind":"single_leg","type":"C","symbol":"SYNTH","bid":1,"ask":1.1,"delta":0.55}})
++    assert not result["ok"] and result["reason"]=="fresh_spread_too_wide"
+diff --git a/backend/tests/test_performance_audit_cash_scope.py b/backend/tests/test_performance_audit_cash_scope.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_performance_audit_cash_scope.py
+@@ -0,0 +1,70 @@
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, MagicMock
++import pytest
++import server
++from services import performance_audit as a, retained_performance as rp
++from services.public_accounting import VERSION
++
++def collection(rows):
++    cursor=MagicMock();cursor.sort.return_value=cursor
++    cursor.to_list=AsyncMock(side_effect=lambda n:list(rows)[:n])
++    return SimpleNamespace(find=MagicMock(return_value=cursor),update_one=AsyncMock())
++
++def equity(i, **kw):
++    return dict(status="CLOSED",broker_base="public",client_order_id=f"entry{i}",accounting_account_key="private-account",accounting_version=VERSION,realized_pnl_source=VERSION,accounting_entry_verified=True,accounting_verified=True,broker_exit_verified=True,broker_exit_unconfirmed=False,accounting_match_status="MATCHED",broker_entry_transaction_ids=[f"buy{i}"],broker_exit_transaction_ids=[f"sell{i}"],filled_entry_cash_cost=10,broker_exit_proceeds=11,realized_pnl=1,realized_pl_pct=10)|kw
++
++def option(i, **kw):
++    sym="ABC270115C00010000"
++    entry=dict(id=f"OB{i}",symbol=sym,side="buy",qty="1",filled_qty="1",filled_avg_price="1",status="filled",filled_at="2026-12-01T15:00:00Z")
++    exit_=dict(id=f"OS{i}",symbol=sym,side="sell",qty="1",filled_qty="1",filled_avg_price="1.2",status="filled",filled_at="2026-12-02T15:00:00Z")
++    return dict(status="closed",symbol=sym,entry_order_id=entry["id"],entry_order=entry,exit_order_id=exit_["id"],exit_order=exit_,entry_filled_at=entry["filled_at"],exit_filled_at=exit_["filled_at"],fill_price=1,exit_premium=1.2,exit_allocated_qty=1,realized_pnl=20)|kw
++
++def db_for(monkeypatch, equities, options):
++    db=SimpleNamespace(scan_results=collection([]),tf_trades=collection(equities),options_desk_orders=collection([]),options_desk_trades=collection(options),signal_performance=collection([]),options_performance=collection([]))
++    monkeypatch.setattr(a,"get_db",lambda:db)
++    return db
++
++@pytest.mark.asyncio
++async def test_audit_only_counts_cash_reconciled_public_and_paired_option_gross(monkeypatch):
++    db=db_for(monkeypatch,[equity(1),equity(2,accounting_verified=None),equity(3,status="OPEN"),equity(4,realized_pl_pct=float("inf")),equity(5,broker_base="unknown")],
++    [option(1),option(2,exit_order=None),option(3,status="active"),option(4,partial_exits=[{"exit_order_id":"prior"}]),option(5,realized_pnl=float("inf"))])
++    r=await server.performance_audit()
++    e=r["realized_evidence"]
++    assert e["equity_records_with_realized_pct"]==1
++    assert e["equity_sum_realized_pct"]==10 and e["equity_posted_cash_pnl"]==1
++    assert e["options_records_with_realized_dollars"]==1 and e["options_sum_realized_dollars"]==20
++    assert "GROSS_BEFORE_FEES" in e["options_basis"]
++    assert e["options_reported_realized_fields"]==4
++    assert "private-account" not in str(r)
++    for c in vars(db).values(): c.update_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_audit_rejects_cross_account_blend_and_conflicting_transaction_sides(monkeypatch):
++    db_for(monkeypatch,[equity(1),equity(2,accounting_account_key="other")],[])
++    e=(await server.performance_audit())["realized_evidence"]
++    assert e["equity_multiple_account_basis"] and e["equity_sum_realized_pct"] is None and e["equity_records_with_realized_pct"] is None
++    shared=[equity(1),equity(2,broker_exit_transaction_ids=["buy1"])]
++    out=rp.posted_trade_evidence(shared)
++    assert out["closed_with_pct"]==0 and out["sample_net_cash_pnl"] is None
++
++@pytest.mark.asyncio
++async def test_audit_rejects_duplicate_and_wrong_contract_or_time(monkeypatch):
++    rows=[option(1),option(2,entry_order_id="OB1"),option(3),option(4),option(5)]
++    rows[2]["exit_order"]["symbol"]="XYZ270115C00010000"
++    rows[3]["exit_filled_at"]="2026-12-01T12:00:00Z"
++    db_for(monkeypatch,[],rows)
++    e=(await server.performance_audit())["realized_evidence"]
++    assert e["options_records_with_realized_dollars"]==1
++    assert e["options_sum_realized_dollars"]==20
++
++@pytest.mark.asyncio
++async def test_audit_retained_window_reports_truncation(monkeypatch):
++    db_for(monkeypatch,[equity(1),equity(2)],[option(1),option(2)])
++    e=(await a.overview(limit=1))["realized_evidence"]
++    assert e["equity_truncated"] and e["options_truncated"]
++    assert e["equity_records_with_realized_pct"]==1 and e["options_records_with_realized_dollars"]==1
++
++def test_shared_sell_receipt_can_be_legitimate_fifo_allocation():
++    rows=[equity(i,broker_exit_transaction_ids=["shared"]) for i in range(2)]
++    result=rp.posted_trade_evidence(rows)
++    assert result["closed_with_pct"]==2 and result["sample_net_cash_pnl"]==2
+diff --git a/backend/tests/test_pm_risk_credit.py b/backend/tests/test_pm_risk_credit.py
+--- a/backend/tests/test_pm_risk_credit.py
++++ b/backend/tests/test_pm_risk_credit.py
+@@ -75,10 +75,13 @@
+ 
+ @pytest.mark.asyncio
+ async def test_existing_cached_model_analysis_is_not_rewritten(monkeypatch):
+-    model={"ticker":"ABC","signal_score":8,"thesis":"Original model evidence"}
++    current=candidate("ABC",risks()[1])
++    model={"ticker":"ABC","signal_score":8,"thesis":"Original model evidence",
++           "signal_score_basis":{"scope":"BATCH","ticker":"ABC",
++             "input_fingerprint":c._input_fingerprint("BATCH",current)}}
+     monkeypatch.setattr(c,"get_cached",AsyncMock(return_value={"analysis":model}))
+     monkeypatch.setattr(c,"_call_claude",AsyncMock(side_effect=AssertionError("No external call")))
+-    out=await c.analyze_batch([candidate("ABC",risks()[1])])
++    out=await c.analyze_batch([current])
+     assert out[0]["signal_score"]==8 and out[0]["cached"] is True
+ 
+ def test_merged_score_does_not_claim_original_fallback_as_source_of_specialist_score():
