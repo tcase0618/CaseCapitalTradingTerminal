@@ -1,0 +1,1707 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -1585,98 +1585,9 @@
+ 
+ @api.get("/scan/funnel/today")
+ async def scan_funnel_today():
+-    """Return a unique, day-scoped funnel across Core and specialist routing."""
+-    db = get_db()
+-    et = ZoneInfo("America/New_York")
+-    today = datetime.now(et).date()
+-    start = datetime.combine(today, datetime.min.time(), tzinfo=et).astimezone(timezone.utc).isoformat()
+-    end = datetime.combine(today + timedelta(days=1), datetime.min.time(), tzinfo=et).astimezone(timezone.utc).isoformat()
+-
+-    scans = await db.scan_results.find(
+-        {"finished_at": {"$gte": start, "$lt": end}},
+-        {"_id": 0, "finished_at": 1, "started_at": 1, "triggered_by": 1, "duration_sec": 1, "results": 1, "pre_filter_passed": 1},
+-    ).sort("finished_at", 1).to_list(100)
+-    strategy_history = await db.strategy_screeners_history.find(
+-        {"generated_at": {"$gte": start, "$lt": end}},
+-        {"_id": 0, "generated_at": 1, "scan_finished_at": 1, "candidates": 1, "summary": 1},
+-    ).sort("generated_at", 1).to_list(100)
+-    pm_history = await db.portfolio_manager_history.find(
+-        {"generated_at": {"$gte": start, "$lt": end}},
+-        {"_id": 0, "generated_at": 1, "scan_finished_at": 1, "recommendations": 1},
+-    ).sort("generated_at", 1).to_list(100)
+-
+-    def ticker(row: dict[str, Any]) -> str:
+-        return str(row.get("ticker") or row.get("symbol") or row.get("underlying") or "").replace("$", "").upper()
+-
+-    core_tickers = {ticker(row) for scan in scans for row in (scan.get("results") or []) if ticker(row)}
+-    strategy_by_ticker: dict[str, dict[str, Any]] = {}
+-    family_counts: dict[str, int] = {}
+-    for history in strategy_history:
+-        for row in history.get("candidates") or []:
+-            t = ticker(row)
+-            if not t:
+-                continue
+-            scanner = row.get("strategy_scanner") or {}
+-            family = str(scanner.get("family") or row.get("scanner_family") or "UNKNOWN").upper()
+-            family_counts[family] = family_counts.get(family, 0) + 1
+-            key = f"{t}:{scanner.get('screener_id') or row.get('source_scan') or family}"
+-            strategy_by_ticker[key] = {"ticker": t, "family": family}
+-
+-    pm_latest: dict[str, dict[str, Any]] = {}
+-    for history in pm_history:
+-        for row in history.get("recommendations") or []:
+-            t = ticker(row)
+-            if t:
+-                pm_latest[t] = row
+-    pm_counts = {"approved": 0, "watch": 0, "rejected": 0}
+-    for row in pm_latest.values():
+-        action = str(row.get("action") or "").upper()
+-        if action in {"ACCUMULATE", "STARTER"}:
+-            pm_counts["approved"] += 1
+-        elif action == "WATCH":
+-            pm_counts["watch"] += 1
+-        elif action == "REJECT":
+-            pm_counts["rejected"] += 1
+-
+-    execution_rows = await db.tf_trades.find(
+-        {"submitted_at": {"$gte": start, "$lt": end}},
+-        {"_id": 0, "ticker": 1, "instrument": 1, "status": 1, "order_id": 1},
+-    ).to_list(500)
+-    option_order_rows = await db.options_desk_orders.find(
+-        {"submitted_at": {"$gte": start, "$lt": end}},
+-        {"_id": 0, "ticker": 1, "symbol": 1, "status": 1, "order": 1},
+-    ).to_list(500)
+-    executed = len([row for row in execution_rows if row.get("order_id") or str(row.get("status") or "").upper() in {"OPEN", "SUBMITTED", "QUEUED"}])
+-    executed += len([row for row in option_order_rows if row.get("order") or str(row.get("status") or "").lower() in {"submitted", "auto_submitted", "filled"}])
+-    approved = pm_counts["approved"]
+-    gated = approved if approved and not execution_rows and not option_order_rows else len(execution_rows) + len(option_order_rows)
+-    scanned = len(core_tickers)
+-    strategy_tickers = {row["ticker"] for row in strategy_by_ticker.values()}
+-    routed = core_tickers | strategy_tickers
+-    rejected = pm_counts["rejected"]
+-    watch = pm_counts["watch"]
+-    return {
+-        "ok": True,
+-        "date_et": today.isoformat(),
+-        "scans": [{k: row.get(k) for k in ("finished_at", "started_at", "triggered_by", "duration_sec", "pre_filter_passed")} for row in scans],
+-        "counts": {
+-            "scanned": scanned,
+-            "core_scanned": scanned,
+-            "strategy_candidates": len(strategy_by_ticker),
+-            "strategy_tickers": len(strategy_tickers),
+-            "routed": len(routed),
+-            "pm_approved": approved,
+-            "pm_watch": watch,
+-            "pm_rejected": rejected,
+-            "gated": gated,
+-            "executed": executed,
+-            "unclassified": max(0, len(routed) - approved - watch - rejected),
+-        },
+-        "families": family_counts,
+-        "latest_scan_at": scans[-1].get("finished_at") if scans else None,
+-        "latest_pm_at": pm_history[-1].get("generated_at") if pm_history else None,
+-        "history_rows": {"core": len(scans), "strategy": len(strategy_history), "pm": len(pm_history)},
+-    }
++    """Passive, bounded retained-data diagnostic; no broker or provider calls."""
++    from services import daily_funnel
++    return await daily_funnel.read(get_db(), now=datetime.now(timezone.utc))
+ 
+ 
+ @api.get("/scan/early_finding")
+diff --git a/backend/services/daily_funnel.py b/backend/services/daily_funnel.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/daily_funnel.py
+@@ -0,0 +1,351 @@
++"""Retained daily diagnostic counts, not execution authority or a live broker view."""
++from __future__ import annotations
++
++import asyncio
++from collections import Counter, defaultdict
++from datetime import datetime, timedelta, timezone
++import math
++from zoneinfo import ZoneInfo
++
++ET = ZoneInfo("America/New_York")
++VERSION = "daily-retained-funnel-v2"
++_SOURCES = {
++    "core": ("scan_results", "finished_at", 100, ("finished_at", "started_at", "triggered_by", "duration_sec", "results", "pre_filter_passed", "cycle_id")),
++    "strategy": ("strategy_screeners_history", "generated_at", 100, ("generated_at", "scan_finished_at", "cycle_id", "candidates", "ok")),
++    "pm": ("portfolio_manager_history", "generated_at", 100, ("generated_at", "scan_finished_at", "recommendations", "summary")),
++    "gate": ("execution_gate_checks", "generated_at", 500, ("generated_at", "scope", "ticker", "ok", "decision", "blockers")),
++    "equity_orders": ("tf_trades", "submitted_at", 500, ("submitted_at", "ticker", "instrument", "status", "fill_status", "broker_base", "broker_imported", "client_order_id", "public_order_id", "order_id", "entry_fill_observation", "qty_total", "filled_avg_price")),
++    "option_orders": ("options_desk_orders", "submitted_at", 500, ("submitted_at", "order", "filled_order", "fill_synced", "client_order_id", "account_route", "status")),
++}
++
++
++def _time(value):
++    if not isinstance(value, str):
++        return None
++    try:
++        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return dt.astimezone(timezone.utc) if dt.tzinfo and dt.utcoffset() is not None else None
++    except (ValueError, TypeError, OverflowError):
++        return None
++
++
++def _mapping(value):
++    return value if isinstance(value, dict) else {}
++
++
++def _id(value):
++    return value if isinstance(value, str) and value and value.strip() == value else None
++
++
++def _ticker(row):
++    value = _mapping(row).get("ticker")
++    if not isinstance(value, str) or not value.strip():
++        return None
++    value = value.strip().upper()
++    return value if any(c.isalnum() for c in value) and all(c.isalnum() or c in ".-" for c in value) else None
++
++
++def _positive(value):
++    if isinstance(value, bool):
++        return None
++    try:
++        n = float(value)
++        return n if math.isfinite(n) and n > 0 else None
++    except (ValueError, TypeError, OverflowError):
++        return None
++
++
++async def _read(db, spec, start, end, now):
++    collection, clock, limit, fields = spec
++    try:
++        raw = await getattr(db, collection).find(
++            {clock: {"$gte": start.isoformat(), "$lt": end.isoformat()}},
++            {"_id": 0, **{k: 1 for k in fields}},
++        ).sort(clock, 1).to_list(limit + 1)
++        if not isinstance(raw, list):
++            return [], {"state": "UNAVAILABLE", "rows": None}
++    except Exception:
++        return [], {"state": "UNAVAILABLE", "rows": None}
++    truncated = len(raw) > limit
++    valid = []
++    for row in raw[:limit]:
++        t = _time(_mapping(row).get(clock))
++        if t is not None and start <= t < end and t <= now:
++            valid.append(row)
++    bad = len(raw[:limit]) - len(valid)
++    state = "TRUNCATED" if truncated else "PARTIAL_INVALID" if bad else "RETAINED_READ"
++    return valid, {"state": state, "rows": len(valid), "invalid_rows": bad, "limit": limit}
++
++
++def _latest(records, key, stamp, payload):
++    """Return latest per identity; same-clock contradictory records are unknown."""
++    prior = records.get(key)
++    if prior is None or stamp > prior[0]:
++        records[key] = (stamp, payload)
++    elif stamp == prior[0] and payload != prior[1]:
++        records[key] = (stamp, None)
++
++
++def _public_fill(row, now):
++    receipt = _mapping(row.get("entry_fill_observation"))
++    qty = _positive(receipt.get("cumulative_quantity"))
++    validated, sent = _time(receipt.get("validated_at")), _time(row.get("submitted_at"))
++    if (type(receipt.get("schema")) is not int or receipt.get("schema") != 1
++            or receipt.get("receipt_basis") not in ("DIRECT_ORDER", "DIRECT_ORDER_AFTER_CANCEL",
++                                                    "ORDER_SEARCH_FALLBACK", "PORTFOLIO_FALLBACK")
++            or qty is None or not sent or not validated or not sent <= validated <= now
++            or not _positive(row.get("filled_avg_price")) or _positive(row.get("qty_total")) != qty):
++        return "UNKNOWN"
++    status = receipt.get("receipt_status")
++    if status == "FILLED" and row.get("fill_status") == "FILLED":
++        return "FILLED"
++    if status in ("PARTIALLY_FILLED", "CANCELLED", "CANCELED", "EXPIRED", "REJECTED",
++                  "FAILED", "PENDING_CANCEL", "QUEUED_CANCELLED", "PENDING_REPLACE", "REPLACED") and row.get("fill_status") == "PARTIALLY_FILLED":
++        return "PARTIAL"
++    return "UNKNOWN"
++
++
++def _option_fill(row, now):
++    from .options_desk import _actual_option_fill
++    order = _mapping(row.get("order"))
++    # A raw initial broker order may already be filled. A later bound receipt
++    # is preferred, but local fill_synced/status alone supplies no quantities.
++    receipt = row.get("filled_order") if row.get("filled_order") is not None else order
++    if (not isinstance(receipt, dict)
++            or any(receipt.get(k) != order.get(k) for k in ("id", "symbol", "side", "client_order_id"))):
++        return "UNKNOWN"
++    result, qty, price = _actual_option_fill(receipt)
++    if result != "ACTUAL_FILL":
++        return "UNKNOWN"
++    status = str(receipt.get("status") or "").lower()
++    filled = _time(receipt.get("filled_at"))
++    sent = _time(order.get("submitted_at")) or _time(order.get("created_at")) or _time(row.get("submitted_at"))
++    if status == "filled" and sent and filled and sent <= filled <= now:
++        return "FILLED"
++    if status in ("partially_filled", "canceled", "cancelled", "expired"):
++        return "PARTIAL"
++    return "UNKNOWN"
++
++
++def _order_counts(equities, options, now):
++    """Distinct saved broker entry order IDs, never positions or status-only rows."""
++    from .options_desk import _parse_occ_symbol
++    records = {}
++    queued = unknown_rows = excluded = 0
++
++    def add(key, state, identity):
++        older = records.get(key)
++        if older is None:
++            records[key] = (state, identity)
++        elif older[1] != identity:
++            # A conflicting broker ID identity is not a proved submission.
++            records[key] = ("AMBIGUOUS", None)
++        elif older[0] != state:
++            # Same identity, conflicting saved fill states: submission known.
++            records[key] = ("UNKNOWN", identity)
++
++    for row in equities:
++        if row.get("broker_imported") is True:
++            excluded += 1
++            continue
++        order = _id(row.get("public_order_id")) if row.get("broker_base") == "public" else _id(row.get("order_id"))
++        if (row.get("status") == "QUEUED" or row.get("fill_status") == "QUEUED"
++                or (order and order.startswith("queued-"))):
++            queued += 1
++            continue
++        base = row.get("broker_base")
++        ticker = _ticker(row)
++        if not order or not ticker or not _id(row.get("client_order_id")) or row.get("instrument") != "EQUITY":
++            unknown_rows += 1
++            continue
++        if base == "public":
++            state = _public_fill(row, now)
++        elif base in ("https://paper-api.alpaca.markets", "https://api.alpaca.markets"):
++            # Legacy Alpaca equity persisted fallback local average prices;
++            # that row is a submission, not independently bound fill proof.
++            state = "UNKNOWN"
++        else:
++            unknown_rows += 1
++            continue
++        add(("EQUITY", base, order), state, (ticker, row.get("client_order_id")))
++
++    for row in options:
++        order = _mapping(row.get("order"))
++        if order.get("side") == "sell":
++            excluded += 1
++            continue
++        oid, symbol = _id(order.get("id")), _id(order.get("symbol"))
++        if not oid or not symbol or order.get("side") != "buy" or not _parse_occ_symbol(symbol):
++            unknown_rows += 1
++            continue
++        route = _mapping(row.get("account_route"))
++        base = route.get("base_url") if route.get("ok") is True else None
++        if (base not in ("https://paper-api.alpaca.markets", "https://api.alpaca.markets")
++                or ("paper_only" in route and route["paper_only"] is not (base == "https://paper-api.alpaca.markets"))):
++            unknown_rows += 1
++            continue
++        if row.get("client_order_id") is not None and row.get("client_order_id") != order.get("client_order_id"):
++            unknown_rows += 1
++            continue
++        add(("OPTION", base, oid), _option_fill(row, now), (symbol, row.get("client_order_id")))
++    states = Counter(state for state, _ in records.values())
++    unknown_rows += states["AMBIGUOUS"]
++    by_scope = {}
++    for (instrument, base, _), (state, _) in records.items():
++        label = "PUBLIC_EQUITY" if base == "public" else ("ALPACA_" + instrument + ("_PAPER" if "paper-api" in base else "_LIVE"))
++        stats = by_scope.setdefault(label, Counter())
++        stats[state] += 1
++    scope_counts = {key: {"submitted_orders": sum(v.values()) - v["AMBIGUOUS"], "filled_orders": v["FILLED"],
++                          "partial_fills": v["PARTIAL"], "fill_unknown_orders": v["UNKNOWN"], "ambiguous_order_ids": v["AMBIGUOUS"]}
++                    for key, v in by_scope.items()}
++    counts = {"submitted_orders": len(records) - states["AMBIGUOUS"], "filled_orders": states["FILLED"],
++            "partial_fills": states["PARTIAL"], "fill_unknown_orders": states["UNKNOWN"],
++            "queued_rows": queued, "unverified_order_rows": unknown_rows, "excluded_order_rows": excluded}
++    return counts, scope_counts
++
++
++async def read(db, *, now):
++    day = now.astimezone(ET).date()
++    start = datetime.combine(day, datetime.min.time(), tzinfo=ET).astimezone(timezone.utc)
++    end = datetime.combine(day + timedelta(days=1), datetime.min.time(), tzinfo=ET).astimezone(timezone.utc)
++    raw = await asyncio.gather(*(_read(db, spec, start, end, now) for spec in _SOURCES.values()))
++    rows, coverage = {}, {}
++    for key, (data, scope) in zip(_SOURCES, raw):
++        rows[key], coverage[key] = data, scope
++
++    for key, field in (("core", "results"), ("strategy", "candidates"), ("pm", "recommendations")):
++        malformed = sum(not isinstance(doc.get(field), list) or
++                        any(not _ticker(item) for item in doc[field]) for doc in rows[key])
++        if malformed:
++            coverage[key]["invalid_payloads"] = malformed
++            if coverage[key]["state"] == "RETAINED_READ":
++                coverage[key]["state"] = "PARTIAL_INVALID"
++    complete = lambda *keys: all(coverage[k]["state"] == "RETAINED_READ" for k in keys)
++    core_by_scan = defaultdict(set)
++    core_cycles = {}
++    core_results = {}
++    core_conflicts = set()
++    for scan in rows["core"]:
++        clock = _time(scan["finished_at"])
++        cycle = scan.get("cycle_id")
++        if clock in core_cycles and (core_cycles[clock] != cycle or core_results[clock] != scan.get("results")):
++            coverage["core"]["state"] = "PARTIAL_INVALID"
++            core_conflicts.add(clock)
++        core_cycles[clock] = cycle
++        core_results[clock] = scan.get("results")
++        for candidate in scan.get("results") if isinstance(scan.get("results"), list) else []:
++            ticker = _ticker(candidate)
++            if ticker:
++                core_by_scan[clock].add(ticker)
++        core_by_scan.setdefault(clock, set())
++    core = set().union(*core_by_scan.values()) if core_by_scan else set()
++    routable_by_scan = {key: set(value) for key, value in core_by_scan.items() if key not in core_conflicts}
++    strategy_names, strategy_keys = set(), set()
++    families = Counter()
++    unbound_strategy_rows = 0
++    for snapshot in rows["strategy"]:
++        source = _time(snapshot.get("scan_finished_at"))
++        core_cycle, strategy_cycle = core_cycles.get(source), snapshot.get("cycle_id")
++        bound = (source in routable_by_scan and source <= _time(snapshot["generated_at"])
++                 and snapshot.get("ok") is not False
++                 and not (core_cycle and strategy_cycle and core_cycle != strategy_cycle))
++        for candidate in snapshot.get("candidates") if isinstance(snapshot.get("candidates"), list) else []:
++            ticker = _ticker(candidate)
++            if not ticker:
++                continue
++            candidate = _mapping(candidate)
++            scanner = _mapping(candidate.get("strategy_scanner"))
++            family = str(scanner.get("family") or candidate.get("scanner_family") or "UNKNOWN").upper()
++            lane = str(scanner.get("screener_id") or candidate.get("source_scan") or family).lower()
++            key = (ticker, lane)
++            if key not in strategy_keys:
++                families[family] += 1
++            strategy_keys.add(key)
++            strategy_names.add(ticker)
++            if bound and candidate.get("pm_routable") is True and not candidate.get("read_only"):
++                routable_by_scan[source].add(ticker)
++            elif not bound:
++                unbound_strategy_rows += 1
++    routable = set().union(*routable_by_scan.values()) if routable_by_scan else set()
++    decisions = {}
++    unbound_pm_rows = 0
++    for snapshot in rows["pm"]:
++        source, generated = _time(snapshot.get("scan_finished_at")), _time(snapshot["generated_at"])
++        handoff = _mapping(_mapping(snapshot.get("summary")).get("qualification_handoff"))
++        source_receipt = handoff.get("core_scan_finished_at")
++        cycle_receipt = handoff.get("core_cycle_id")
++        core_cycle = core_cycles.get(source)
++        mismatch = ((source_receipt is not None and _time(source_receipt) != source)
++                    or (core_cycle and cycle_receipt and core_cycle != cycle_receipt))
++        for rec in snapshot.get("recommendations") if isinstance(snapshot.get("recommendations"), list) else []:
++            ticker = _ticker(rec)
++            if not ticker:
++                continue
++            if mismatch or source not in routable_by_scan or source > generated or ticker not in routable_by_scan[source]:
++                unbound_pm_rows += 1
++                continue
++            action = _mapping(rec).get("action")
++            if action in ("STARTER", "ACCUMULATE", "WATCH", "REJECT"):
++                _latest(decisions, ticker, generated, action)
++            else:
++                _latest(decisions, ticker, generated, None)
++    actions = Counter(action for _, action in decisions.values())
++    reviewed = sum(actions[k] for k in ("STARTER", "ACCUMULATE", "WATCH", "REJECT"))
++    gates = {}
++    for gate in rows["gate"]:
++        ticker, scope = _ticker(gate), gate.get("scope")
++        if not ticker or scope not in ("equity", "options"):
++            continue
++        decision, ok = gate.get("decision"), gate.get("ok")
++        state = ("ALLOWED" if ok is True and decision in ("PASS", "WATCH") and gate.get("blockers") == []
++                 else "BLOCKED" if ok is False and decision == "BLOCK" and isinstance(gate.get("blockers"), list) and gate["blockers"]
++                 else None)
++        _latest(gates, (ticker, scope), _time(gate["generated_at"]), state)
++    gate_states = Counter(state for _, state in gates.values())
++    gate_by_scope = {scope: dict(allowed=0, blocked=0, unknown=0) for scope in ("equity", "options")}
++    for (_, scope), (_, state) in gates.items():
++        gate_by_scope[scope][state.lower() if state else "unknown"] += 1
++    order_counts, order_by_scope = _order_counts(rows["equity_orders"], rows["option_orders"], now)
++    observed = {"core_scanned": len(core), "scanned": len(core),
++                "strategy_candidates": len(strategy_keys), "strategy_tickers": len(strategy_names),
++                "discovered": len(core | strategy_names), "routable_candidates": len(routable),
++                "pm_reviewed": reviewed, "pm_approved": actions["STARTER"] + actions["ACCUMULATE"],
++                "pm_watch": actions["WATCH"], "pm_rejected": actions["REJECT"],
++                "unclassified": len(routable) - reviewed,
++                "unbound_strategy_rows": unbound_strategy_rows, "unbound_pm_rows": unbound_pm_rows,
++                "gate_allowed": gate_states["ALLOWED"], "gate_blocked": gate_states["BLOCKED"], "gate_unknown": gate_states[None],
++                **order_counts}
++    counts = dict(observed)
++    for key in counts:
++        sources = (("core",) if key in ("scanned", "core_scanned")
++                   else ("strategy",) if key in ("strategy_candidates", "strategy_tickers")
++                   else ("core", "strategy") if key in ("discovered", "routable_candidates", "unbound_strategy_rows")
++                   else ("core", "strategy", "pm") if key.startswith("pm_") or key in ("unclassified", "unbound_pm_rows")
++                   else ("gate",) if key.startswith("gate_")
++                   else ("equity_orders", "option_orders"))
++        if not complete(*sources):
++            counts[key] = None
++    # The old labels falsely implied a single linked conversion denominator.
++    counts.update(routed=None, gated=None, executed=None)
++    latest_scan = max((_time(r["finished_at"]) for r in rows["core"]), default=None)
++    latest_bound_pm = max((clock for clock, action in decisions.values() if action is not None), default=None)
++    latest_history_pm = max((_time(r["generated_at"]) for r in rows["pm"]), default=None)
++    return {
++        # This is a structurally valid read even if coverage is partial; the
++        # display transport discards ok:false and would retain a stale day.
++        "ok": True, "coverage_complete": all(complete(k) for k in _SOURCES),
++        "status": "RETAINED_COMPLETE" if all(complete(k) for k in _SOURCES) else "RETAINED_PARTIAL",
++        "version": VERSION,
++        "scope": "RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION",
++        "date_et": day.isoformat(),
++        "counts": counts, "observed_counts": observed, "coverage": coverage,
++        "families": dict(families) if complete("strategy") else {},
++        "gate_by_scope": gate_by_scope if complete("gate") else None,
++        "order_by_scope": order_by_scope if complete("equity_orders", "option_orders") else None,
++        "order_identity_scope": "BROKER_BASE_AND_ORDER_ID_RETAINED_NAMESPACE_NOT_ACCOUNT_IDENTITY",
++        "scans": [{k: row.get(k) for k in ("finished_at", "started_at", "triggered_by", "duration_sec", "pre_filter_passed")} for row in rows["core"]],
++        "latest_scan_at": latest_scan.isoformat() if latest_scan else None,
++        "latest_pm_at": latest_bound_pm.isoformat() if latest_bound_pm else None,
++        "latest_retained_pm_history_at": latest_history_pm.isoformat() if latest_history_pm else None,
++        "history_rows": {k: v["rows"] for k, v in coverage.items()},
++    }
+diff --git a/backend/services/execution_funnel.py b/backend/services/execution_funnel.py
+--- a/backend/services/execution_funnel.py
++++ b/backend/services/execution_funnel.py
+@@ -2,7 +2,8 @@
+ 
+ This module is observability only. It translates outputs that already exist in
+ the PM, Public equity, and Alpaca options paths into a single terminal state
+-per PM recommendation. It deliberately does not alter routing or execution.
++per PM recommendation, with independently observed desk receipt outcomes.
++  It deliberately does not alter routing or execution.
+ """
+ from __future__ import annotations
+ 
+@@ -14,7 +15,7 @@
+ from .db import get_db, stamped
+ 
+ 
+-FUNNEL_VERSION = "execution-funnel-v1"
++FUNNEL_VERSION = "execution-funnel-v2"
+ _APPROVED = {"ACCUMULATE", "STARTER"}
+ 
+ 
+@@ -23,7 +24,7 @@
+ 
+ 
+ def _ticker(value: Any) -> str:
+-    return str((value or {}).get("ticker") or "").upper() if isinstance(value, dict) else ""
++    return value["ticker"].strip().upper() if isinstance(value, dict) and isinstance(value.get("ticker"), str) else ""
+ 
+ 
+ def _strategy_id(row: dict[str, Any]) -> str:
+@@ -32,21 +33,191 @@
+     return str(selected or row.get("source_scan") or row.get("strategy_id") or "CORE").strip().lower()
+ 
+ 
+-def _first_by_ticker(rows: Any) -> dict[str, dict[str, Any]]:
+-    result: dict[str, dict[str, Any]] = {}
++def _mapping(value):
++    return value if isinstance(value, dict) else {}
++
++
++def _rows_by_ticker(rows: Any, *, allow_flag=False) -> tuple[dict[str, list[dict[str, Any]]], int]:
++    """Retain every row; do not resolve ambiguity by arrival order."""
++    indexed = defaultdict(list)
++    malformed = 0
++    if rows is None or (allow_flag and isinstance(rows, bool)):
++        return {}, 0
+     if not isinstance(rows, list):
+-        return result
+-    for row in rows or []:
++        return {}, 1
++    for row in rows:
++        ticker = _ticker(row)
++        if ticker:
++            indexed[ticker].append(row)
++        else:
++            malformed += 1
++    return dict(indexed), malformed
++
++
++def _order_id(row):
++    value = row.get("order_id")
++    return value.strip() if isinstance(value, str) and value.strip() else None
++
++
++def _order_id_counts(submitted, blocked):
++    """Conflicting IDs are ambiguous even across different PM symbols."""
++    counts = Counter(order_id.lower() for row in submitted if isinstance(row, dict)
++                     and (order_id := _order_id(row))) if isinstance(submitted, list) else Counter()
++    for row in blocked if isinstance(blocked, list) else []:
+         if not isinstance(row, dict):
+             continue
+-        ticker = _ticker(row)
+-        if ticker and ticker not in result:
+-            result[ticker] = row
+-    return result
+-
+-
+-def _options_ticket_by_ticker(options_payload: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+-    return _first_by_ticker((options_payload or {}).get("candidates"))
++        ids = {_order_id(row)}
++        if row.get("placement_unknown") is True:
++            expected = row.get("expected_order_id")
++            if isinstance(expected, str) and expected.strip():
++                ids.add(expected.strip())
++        counts.update(order_id.lower() for order_id in ids if order_id)
++    return counts
++
++
++def _symbol(value):
++    return value.strip().upper() if isinstance(value, str) else ""
++
++
++def _ticket_symbol(ticket):
++    instrument = _mapping(ticket.get("instrument"))
++    labels = [_symbol(instrument[key]) for key in ("symbol", "contractSymbol") if instrument.get(key) not in (None, "")]
++    return labels[0] if labels and all(label == labels[0] and label for label in labels) else ""
++
++
++def _reason(row, default):
++    value = row.get("reason")
++    return value if isinstance(value, str) and value.strip() else default
++
++
++def _route_result(*, desk, expected, approved, duplicate_pm, submitted, blocked,
++                  tickets, execution, options_payload, cycle_id, order_id_counts):
++    """Translate source receipt evidence, never infer a fill or new authority."""
++    prefix = "EQUITY" if desk == "EQUITY" else "OPTIONS"
++    label = prefix.lower()
++    ticket = tickets[0] if len(tickets) == 1 else None
++    result = {
++        "intended": expected, "terminal_state": "ROUTE_NOT_INTENDED",
++        "terminal_reason": None, "broker_state": "NOT_ATTEMPTED",
++        "submission_receipt_observed": False, "order_id": None,
++        "submitted_records": submitted, "blocked_records": blocked,
++        "candidate_records": tickets,
++    }
++
++    def finish(state, broker, reason=None, order_id=None):
++        result.update(terminal_state=state, broker_state=broker,
++                      terminal_reason=reason, order_id=order_id,
++                      submission_receipt_observed=broker == "SUBMITTED")
++        return result
++
++    def unknown(reason, state=None):
++        return finish(state or f"{prefix}_OUTCOME_UNVERIFIED", "UNVERIFIED", reason)
++
++    if duplicate_pm and (expected or submitted or blocked):
++        return unknown("duplicate_pm_ticker_receipt_binding")
++    if not approved or not expected:
++        if submitted:
++            return unknown(f"{label}_submission_not_bound_to_intended_approved_route",
++                           f"{prefix}_UNEXPECTED_SUBMISSION_EVIDENCE")
++        if not approved and expected:
++            result["terminal_state"] = "PM_NOT_APPROVED"
++        return result
++    if len(submitted) > 1 or len(blocked) > 1 or (submitted and blocked):
++        return unknown(f"{label}_duplicate_or_conflicting_execution_records")
++    if desk == "OPTION" and len(tickets) > 1:
++        return unknown("options_duplicate_candidate_records")
++    if submitted:
++        receipt = submitted[0]
++        order_id = _order_id(receipt)
++        if not order_id:
++            return unknown(f"{label}_submission_missing_order_id")
++        if order_id_counts[order_id.lower()] != 1:
++            return unknown(f"{label}_submission_order_id_not_unique")
++        if execution.get("skipped") is True or ("placement_unknown" in receipt and receipt.get("placement_unknown") is not False):
++            return unknown(f"{label}_submission_conflicts_with_skip_or_unknown_placement")
++        if desk == "OPTION":
++            # The coordinated Options Desk producer emits cycle-bound tickets
++            # and a matching instrument/route on each submission receipt.
++            if (not ticket or options_payload.get("cycle_id") != cycle_id
++                    or ticket.get("cycle_id") != cycle_id
++                    or not isinstance(ticket.get("candidate_id"), str) or not ticket["candidate_id"].strip()):
++                return unknown("options_submission_candidate_scope_unverified")
++            if ticket.get("manual_fire_ready") is not True or ticket.get("blocked_reasons"):
++                return unknown("options_submission_conflicts_with_candidate_readiness")
++            route = str(ticket.get("route") or "").upper()
++            if (route not in {"OPTION", "BOTH"}
++                    or str(receipt.get("route") or "").upper() != route):
++                return unknown("options_submission_route_mismatch")
++            expected_symbol = _ticket_symbol(ticket)
++            if not expected_symbol or _symbol(receipt.get("symbol")) != expected_symbol:
++                return unknown("options_submission_instrument_mismatch")
++        return finish("ORDER_SUBMITTED", "SUBMITTED", order_id=order_id)
++
++    if blocked:
++        receipt = blocked[0]
++        if "order_id" in receipt and receipt.get("order_id") is not None:
++            return unknown(f"{label}_blocked_record_has_order_id")
++        if desk == "OPTION":
++            if (not ticket or options_payload.get("cycle_id") != cycle_id
++                    or ticket.get("cycle_id") != cycle_id
++                    or not isinstance(ticket.get("candidate_id"), str) or not ticket["candidate_id"].strip()):
++                return unknown("options_blocked_candidate_scope_unverified")
++            if receipt.get("symbol") and (not _ticket_symbol(ticket)
++                    or _symbol(receipt.get("symbol")) != _ticket_symbol(ticket)):
++                return unknown("options_blocked_instrument_mismatch")
++        if "placement_unknown" in receipt and receipt.get("placement_unknown") is not False:
++            return unknown(_reason(receipt, f"{label}_placement_unknown"),
++                           f"{prefix}_PLACEMENT_UNKNOWN")
++        return finish(f"{prefix}_BLOCKED", "NOT_SUBMITTED",
++                      _reason(receipt, "equity_execution_rejected" if desk == "EQUITY" else "options_execution_skipped"))
++
++    if desk == "OPTION" and ticket and ticket.get("blocked_reasons"):
++        reasons = ticket.get("blocked_reasons")
++        if not isinstance(reasons, list) or any(not isinstance(x, str) or not x.strip() for x in reasons):
++            return unknown("options_candidate_blockers_malformed")
++        # Explicit contradictory candidate scope is not current evidence.
++        if (ticket.get("cycle_id") is not None and ticket["cycle_id"] != cycle_id
++                or options_payload.get("cycle_id") is not None and options_payload["cycle_id"] != cycle_id):
++            return unknown("options_candidate_scope_mismatch")
++        broker = ("NOT_SUBMITTED" if ticket.get("cycle_id") == cycle_id
++                  and options_payload.get("cycle_id") == cycle_id else "UNVERIFIED")
++        return finish("OPTIONS_NOT_READY", broker, "; ".join(reasons))
++
++    # A list of skipped options rows is not a cycle-level skipped indicator.
++    if execution.get("skipped") is True:
++        if execution.get("executed" if desk == "EQUITY" else "submitted"):
++            return unknown(f"{label}_stage_skip_conflicts_with_submission_records")
++        return finish(f"{prefix}_EXECUTION_SKIPPED", "NOT_ATTEMPTED",
++                      _reason(execution, f"{label}_execution_skipped"))
++    if execution.get("reason") and not execution.get("executed" if desk == "EQUITY" else "submitted"):
++        return finish(f"{prefix}_EXECUTION_BLOCKED", "NOT_ATTEMPTED",
++                      _reason(execution, f"{label}_execution_blocked"))
++    if desk == "OPTION" and not ticket:
++        return unknown("options_desk_ticket_missing", "OPTIONS_TICKET_MISSING")
++    return unknown(_reason(execution, f"missing_{label}_execution_outcome"))
++
++
++def _terminal_outcome(action, outcomes):
++    expected = [result for result in outcomes.values() if result["intended"]]
++    if action not in _APPROVED:
++        if any(result["submitted_records"] for result in outcomes.values()):
++            return "PM_NOT_APPROVED", "pm_action_" + action.lower(), "UNVERIFIED"
++        return "PM_NOT_APPROVED", "pm_action_" + action.lower(), "NOT_ATTEMPTED"
++    if not expected:
++        return "INTENDED_ROUTE_UNVERIFIED", "ambiguous_options_candidate_route", "UNVERIFIED"
++    if len(expected) == 1:
++        result = expected[0]
++        return result["terminal_state"], result["terminal_reason"], result["broker_state"]
++    submitted = [r for r in expected if r["submission_receipt_observed"]]
++    if len(submitted) == len(expected):
++        return "ORDER_SUBMITTED", None, "SUBMITTED"
++    reasons = "; ".join(f"{desk.lower()}: {r['terminal_reason'] or r['terminal_state']}"
++                        for desk, r in outcomes.items() if r["intended"] and not r["submission_receipt_observed"])
++    if submitted:
++        return "PARTIAL_ROUTE_SUBMISSION", reasons, "SUBMITTED"
++    if any(r["broker_state"] == "UNVERIFIED" for r in expected):
++        return "BOTH_ROUTE_OUTCOMES_UNVERIFIED", reasons, "UNVERIFIED"
++    return "BOTH_ROUTES_NOT_SUBMITTED", reasons, "NOT_SUBMITTED"
+ 
+ 
+ def _route(row: dict[str, Any], ticket: dict[str, Any] | None) -> str:
+@@ -58,8 +229,9 @@
+     return "EQUITY"
+ 
+ 
+-def _event_id(cycle_id: str, ticker: str, strategy_id: str) -> str:
+-    raw = f"{cycle_id}|{ticker}|{strategy_id}".encode("utf-8")
++def _event_id(cycle_id: str, ticker: str, strategy_id: str, occurrence: int = 0) -> str:
++    suffix = f"|duplicate:{occurrence}" if occurrence else ""
++    raw = f"{cycle_id}|{ticker}|{strategy_id}{suffix}".encode("utf-8")
+     return hashlib.sha256(raw).hexdigest()[:32]
+ 
+ 
+@@ -74,13 +246,18 @@
+     discovery_rows: list[dict[str, Any]] | None = None,
+ ) -> dict[str, Any]:
+     """Create a terminal state for every PM decision in a frozen cycle."""
+-    equity_execution = equity_execution or {}
+-    options_execution = options_execution or {}
+-    equity_submitted = _first_by_ticker(equity_execution.get("executed"))
+-    equity_rejected = _first_by_ticker(equity_execution.get("rejected"))
+-    option_submitted = _first_by_ticker(options_execution.get("submitted"))
+-    option_skipped = _first_by_ticker(options_execution.get("skipped"))
+-    tickets = _options_ticket_by_ticker(options_payload)
++    equity_execution = _mapping(equity_execution)
++    options_execution = _mapping(options_execution)
++    options_payload = _mapping(options_payload)
++    equity_submitted, bad_equity_submitted = _rows_by_ticker(equity_execution.get("executed"))
++    equity_rejected, bad_equity_rejected = _rows_by_ticker(equity_execution.get("rejected"))
++    option_submitted, bad_option_submitted = _rows_by_ticker(options_execution.get("submitted"))
++    option_skipped, bad_option_skipped = _rows_by_ticker(options_execution.get("skipped"), allow_flag=True)
++    tickets, bad_tickets = _rows_by_ticker(options_payload.get("candidates"))
++    equity_ids = _order_id_counts(equity_execution.get("executed"), equity_execution.get("rejected"))
++    option_ids = _order_id_counts(options_execution.get("submitted"), options_execution.get("skipped"))
++    pm_tickers = Counter(ticker for row in pm_recommendations or [] if (ticker := _ticker(row)))
++    occurrences = Counter()
+     events: list[dict[str, Any]] = []
+     discovered: dict[str, set[str]] = defaultdict(set)
+     routable: dict[str, set[str]] = defaultdict(set)
+@@ -88,7 +265,7 @@
+         ticker = _ticker(row)
+         if not ticker:
+             continue
+-        scanner = row.get("strategy_scanner") or {}
++        scanner = _mapping(row.get("strategy_scanner"))
+         sid = str(scanner.get("screener_id") or _strategy_id(row)).strip().lower()
+         discovered[sid].add(ticker)
+         if row.get("pm_routable", sid == "core") and not row.get("read_only"):
+@@ -100,51 +277,37 @@
+             continue
+         action = str(row.get("action") or "WATCH").upper()
+         strategy_id = _strategy_id(row)
+-        ticket = tickets.get(ticker)
++        candidate_rows = tickets.get(ticker, [])
++        ticket = candidate_rows[0] if len(candidate_rows) == 1 else None
+         route = _route(row, ticket)
+-        state = "PM_NOT_APPROVED"
+-        reason = f"pm_action_{action.lower()}"
+-        broker_state = "NOT_ATTEMPTED"
+-
+-        if action in _APPROVED:
+-            state = "PM_APPROVED"
+-            reason = None
+-            if route in {"OPTION", "BOTH"}:
+-                if ticker in option_submitted:
+-                    state, broker_state = "ORDER_SUBMITTED", "SUBMITTED"
+-                elif ticker in option_skipped:
+-                    state, broker_state = "OPTIONS_BLOCKED", "NOT_SUBMITTED"
+-                    reason = option_skipped[ticker].get("reason") or "options_execution_skipped"
+-                elif ticket and ticket.get("blocked_reasons"):
+-                    state, broker_state = "OPTIONS_NOT_READY", "NOT_SUBMITTED"
+-                    reason = "; ".join(str(x) for x in ticket.get("blocked_reasons") or [])
+-                elif options_execution.get("skipped"):
+-                    state, broker_state = "OPTIONS_EXECUTION_SKIPPED", "NOT_ATTEMPTED"
+-                    reason = options_execution.get("reason") or "options_execution_skipped"
+-                elif options_execution.get("reason") and not options_execution.get("submitted"):
+-                    state, broker_state = "OPTIONS_EXECUTION_BLOCKED", "NOT_ATTEMPTED"
+-                    reason = options_execution.get("reason")
+-                elif not ticket:
+-                    state, broker_state = "OPTIONS_TICKET_MISSING", "NOT_ATTEMPTED"
+-                    reason = "options_desk_ticket_missing"
+-            else:
+-                if ticker in equity_submitted:
+-                    state, broker_state = "ORDER_SUBMITTED", "SUBMITTED"
+-                elif ticker in equity_rejected:
+-                    state, broker_state = "EQUITY_BLOCKED", "NOT_SUBMITTED"
+-                    reason = equity_rejected[ticker].get("reason") or "equity_execution_rejected"
+-                elif equity_execution.get("skipped"):
+-                    state, broker_state = "EQUITY_EXECUTION_SKIPPED", "NOT_ATTEMPTED"
+-                    reason = equity_execution.get("reason") or "equity_execution_skipped"
+-                elif equity_execution.get("reason") and not equity_execution.get("executed"):
+-                    state, broker_state = "EQUITY_EXECUTION_BLOCKED", "NOT_ATTEMPTED"
+-                    reason = equity_execution.get("reason")
+-                else:
+-                    state, broker_state = "EQUITY_NOT_ATTEMPTED", "NOT_ATTEMPTED"
+-                    reason = "missing_equity_execution_outcome"
++        explicit_route = str(row.get("route") or row.get("preferred_route") or "").upper()
++        if explicit_route not in {"EQUITY", "OPTION", "BOTH"} and len(candidate_rows) > 1:
++            route = "UNVERIFIED"
++        approved = action in _APPROVED
++        duplicate_pm = pm_tickers[ticker] > 1
++        outcomes = {
++            "EQUITY": _route_result(
++                desk="EQUITY", expected=route in {"EQUITY", "BOTH"}, approved=approved,
++                duplicate_pm=duplicate_pm, submitted=equity_submitted.get(ticker, []),
++                blocked=equity_rejected.get(ticker, []), tickets=[], execution=equity_execution,
++                options_payload={}, cycle_id=cycle_id, order_id_counts=equity_ids),
++            "OPTION": _route_result(
++                desk="OPTION", expected=route in {"OPTION", "BOTH"}, approved=approved,
++                duplicate_pm=duplicate_pm, submitted=option_submitted.get(ticker, []),
++                blocked=option_skipped.get(ticker, []), tickets=candidate_rows, execution=options_execution,
++                options_payload=options_payload, cycle_id=cycle_id, order_id_counts=option_ids),
++        }
++        state, reason, broker_state = _terminal_outcome(action, outcomes)
++        key = (ticker, strategy_id)
++        occurrence = occurrences[key]
++        occurrences[key] += 1
++
++        def single_record(result):
++            records = result["submitted_records"] + result["blocked_records"]
++            return records[0] if len(records) == 1 else None
+ 
+         event = stamped({
+-            "event_id": _event_id(cycle_id, ticker, strategy_id),
++            "event_id": _event_id(cycle_id, ticker, strategy_id, occurrence),
+             "cycle_id": cycle_id,
+             "observed_at": observed_at or _now(),
+             "version": FUNNEL_VERSION,
+@@ -162,9 +325,12 @@
+             "terminal_state": state,
+             "terminal_reason": reason,
+             "broker_state": broker_state,
+-            "equity_result": equity_submitted.get(ticker) or equity_rejected.get(ticker),
++            "equity_result": single_record(outcomes["EQUITY"]),
+             "options_ticket": ticket,
+-            "options_result": option_submitted.get(ticker) or option_skipped.get(ticker),
++            "options_result": single_record(outcomes["OPTION"]),
++            "route_outcomes": outcomes,
++            "submission_basis": "source_receipt_bound_to_cycle_route_not_fill",
++            "duplicate_pm_ticker": duplicate_pm,
+             "execution_effect": "none",
+         })
+         events.append(event)
+@@ -185,6 +351,38 @@
+             if event["terminal_reason"]:
+                 reason = event["terminal_reason"]
+                 stats["blockers"][reason] = stats["blockers"].get(reason, 0) + 1
++    route_state_counts = {desk: dict(Counter(event["route_outcomes"][desk]["terminal_state"]
++                                           for event in events if event["pm_action"] in _APPROVED
++                                           and event["route_outcomes"][desk]["intended"]))
++                          for desk in ("EQUITY", "OPTION")}
++    route_submission_counts = {desk: sum(event["route_outcomes"][desk]["submission_receipt_observed"]
++                                         for event in events) for desk in ("EQUITY", "OPTION")}
++    evidence_anomalies = {
++        "duplicate_pm_tickers": sorted(ticker for ticker, count in pm_tickers.items() if count > 1),
++        "unbound_tickers": sorted((set(equity_submitted) | set(equity_rejected) | set(option_submitted)
++                                  | set(option_skipped)) - pm_tickers.keys()),
++        # Retain raw orphan/global/malformed rows rather than invent a PM
++        # owner for a broker receipt. They do not enter verified counts.
++        "unbound_records": {
++            name: [row for row in rows if _ticker(row) not in pm_tickers] if isinstance(rows, list) else []
++            for name, rows in (
++                ("equity_submitted", equity_execution.get("executed")),
++                ("equity_rejected", equity_execution.get("rejected")),
++                ("options_submitted", options_execution.get("submitted")),
++                ("options_skipped", options_execution.get("skipped")),
++            )
++        },
++        "unexpected_submission_evidence": {
++            desk: sum(bool(event["route_outcomes"][desk]["submitted_records"])
++                      and (event["pm_action"] not in _APPROVED or not event["route_outcomes"][desk]["intended"])
++                      for event in events) for desk in ("EQUITY", "OPTION")
++        },
++        "rows_without_ticker_or_invalid_shape": {
++            "equity_submitted": bad_equity_submitted, "equity_rejected": bad_equity_rejected,
++            "options_submitted": bad_option_submitted, "options_skipped": bad_option_skipped,
++            "options_candidates": bad_tickets,
++        },
++    }
+     return {
+         "version": FUNNEL_VERSION,
+         "cycle_id": cycle_id,
+@@ -195,6 +393,11 @@
+             "state_counts": dict(state_counts),
+             "reason_counts": dict(reason_counts),
+             "by_strategy": by_strategy,
++            "route_state_counts": route_state_counts,
++            "route_submission_counts": route_submission_counts,
++            "submitted_pm_decisions": sum(event["broker_state"] == "SUBMITTED" for event in events),
++            "submission_basis": "source_receipt_bound_to_cycle_route_not_fill",
++            "evidence_anomalies": evidence_anomalies,
+         },
+         "events": events,
+     }
+@@ -225,6 +428,19 @@
+         "version": FUNNEL_VERSION,
+         "summary": {
+             "events": len(events),
++            "legacy_event_count": sum(event.get("version") != FUNNEL_VERSION for event in events),
++            "legacy_state_counts": dict(Counter(str(event.get("terminal_state") or "UNKNOWN")
++                                                 for event in events if event.get("version") != FUNNEL_VERSION)),
++            "v2_state_counts": dict(Counter(str(event.get("terminal_state") or "UNKNOWN")
++                                             for event in events if event.get("version") == FUNNEL_VERSION)),
++            "state_counts_basis": "stored_terminal_states_including_legacy",
++            "route_submission_counts": {
++                desk: sum(event.get("version") == FUNNEL_VERSION
++                          and _mapping(_mapping(event.get("route_outcomes")).get(desk)).get("submission_receipt_observed") is True
++                          for event in events)
++                for desk in ("EQUITY", "OPTION")
++            },
++            "submission_basis": "v2_source_receipt_bound_to_cycle_route_not_fill",
+             "state_counts": dict(Counter(str(event.get("terminal_state") or "UNKNOWN") for event in events)),
+             "reason_counts": dict(Counter(str(event.get("terminal_reason")) for event in events if event.get("terminal_reason"))),
+         },
+diff --git a/backend/services/strategy_lifecycle.py b/backend/services/strategy_lifecycle.py
+--- a/backend/services/strategy_lifecycle.py
++++ b/backend/services/strategy_lifecycle.py
+@@ -197,9 +197,15 @@
+     }
+ 
+ 
+-def plan_for(row: dict[str, Any], *, action: str, regime: dict[str, Any] | None = None) -> dict[str, Any]:
+-    """Describe policy and stop basis without changing approval or execution."""
+-    strategy_id, identity_source, identities = _identity(row)
++def _contract_identity(row: dict[str, Any], base_identity: tuple[str | None, str, list[str]] | None = None) -> tuple[str | None, str, list[str], str]:
++    """Resolve current independent source and registry status without building a plan.
++
++    Cap-only callers still re-read the supplied row and dynamic registry. They
++    must not trust a cached lifecycle preview or a caller-supplied plan status.
++    """
++    strategy_id, identity_source, identities = _identity(row) if base_identity is None else base_identity
++    if base_identity is not None:
++        identities = list(identities)
+     # A pooled PM row may contain multiple strategies even if its display
+     # source happens to be one of them. Do not present that lane as the
+     # resolved holding policy. Independent evaluations receive their own row.
+@@ -219,20 +225,30 @@
+     if len(identities) > 1:
+         identity_source = "AMBIGUOUS_POOLED_SOURCES" if source_rows or retained_sources else "CONFLICTING_IDENTITY"
+ 
+-    cautions: list[str] = []
+     if identity_source in {"AMBIGUOUS_POOLED_SOURCES", "CONFLICTING_IDENTITY"}:
+         contract_status = "AMBIGUOUS_IDENTITY"
++    elif strategy_id in RESEARCH_ONLY_IDS:
++        contract_status = "RESEARCH_ONLY"
++    elif strategy_id not in CONTRACTS:
++        contract_status = "UNSPECIFIED"
++    else:
++        contract_status = "EXPLICIT_CONTRACT"
++    return strategy_id, identity_source, identities, contract_status
++
++
++def plan_for(row: dict[str, Any], *, action: str, regime: dict[str, Any] | None = None) -> dict[str, Any]:
++    """Describe policy and stop basis without changing approval or execution."""
++    strategy_id, identity_source, identities, contract_status = _contract_identity(row)
++    cautions: list[str] = []
++    if contract_status == "AMBIGUOUS_IDENTITY":
+         contract = _empty_contract("UNSPECIFIED")
+         cautions.append("strategy_horizon_requires_independent_source_identity")
+-    elif strategy_id in RESEARCH_ONLY_IDS:
+-        contract_status = "RESEARCH_ONLY"
++    elif contract_status == "RESEARCH_ONLY":
+         contract = _empty_contract("RESEARCH_ONLY")
+-    elif strategy_id not in CONTRACTS:
+-        contract_status = "UNSPECIFIED"
++    elif contract_status == "UNSPECIFIED":
+         contract = _empty_contract("UNSPECIFIED")
+         cautions.append("no_strategy_specific_lifecycle_contract")
+     else:
+-        contract_status = "EXPLICIT_CONTRACT"
+         contract = deepcopy(CONTRACTS[strategy_id])
+ 
+     scanner = row.get("strategy_scanner") if isinstance(row.get("strategy_scanner"), dict) else {}
+@@ -282,19 +298,37 @@
+     }
+ 
+ 
++def _cap_contract_status(row: dict[str, Any], identity: tuple[str | None, str, list[str]]) -> str:
++    """Avoid materializing a valid contract just to check its source status.
++
++    The dynamic registry normally contains plain dicts with integer/None caps.
++    An unexpected registry shape uses the incumbent plan path, preserving its
++    exact behavior instead of interpreting a malformed contract as a hold.
++    """
++    status = _contract_identity(row, identity)[3]
++    if status == "EXPLICIT_CONTRACT":
++        known = CONTRACTS[identity[0]]
++        if (type(known) is not dict or "max_hold_trading_days" not in known
++                or (known["max_hold_trading_days"] is not None and type(known["max_hold_trading_days"]) is not int)):
++            return plan_for(row, action="WATCH")["contract_status"]
++    return status
++
++
+ def native_lottery_sensitivity_days(row: dict[str, Any]) -> int | None:
+     """Return exact registered Lottery cap solely for model sensitivity."""
+-    strategy_id, source, _ = _identity(row)
++    identity = _identity(row)
++    strategy_id, source, _ = identity
+     contract = CONTRACTS.get(strategy_id)
+     if source != "EXPLICIT_IDENTITY" or not contract or not strategy_id.startswith("lottery_"):
+         return None
+-    plan = plan_for(row, action="WATCH")
+-    return plan["max_hold_trading_days"] if plan["contract_status"] == "EXPLICIT_CONTRACT" else None
++    contract_status = _cap_contract_status(row, identity)
++    return CONTRACTS[strategy_id]["max_hold_trading_days"] if contract_status == "EXPLICIT_CONTRACT" else None
+ 
+ 
+ def verified_max_hold(row: dict[str, Any], submitted_plan: dict[str, Any]) -> int | None:
+     """A retained plan is evidence only: never validate expiry on fallback days."""
+-    strategy_id, identity_source, _ = _identity(row)
++    identity = _identity(row)
++    strategy_id, identity_source, _ = identity
+     # Frozen PM rows may have no remaining source rows. A newly computed
+     # plan explicitly reports ambiguity; older rows with a pooled source
+     # cannot be reconstructed without independent entry-strategy evidence.
+@@ -308,7 +342,7 @@
+             sid for value in sources if (sid := _normalized_id(value)) is not None
+         }) > 1:
+             return None
+-    if identity_source == "CONFLICTING_IDENTITY" or plan_for(row, action="WATCH")["contract_status"] != "EXPLICIT_CONTRACT":
++    if identity_source == "CONFLICTING_IDENTITY" or _cap_contract_status(row, identity) != "EXPLICIT_CONTRACT":
+         return None
+     known = CONTRACTS.get(strategy_id)
+     scanner = row.get("strategy_scanner") if isinstance(row.get("strategy_scanner"), dict) else {}
+diff --git a/backend/tests/test_daily_funnel_j101.py b/backend/tests/test_daily_funnel_j101.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_daily_funnel_j101.py
+@@ -0,0 +1,158 @@
++"""Actual passive endpoint, synthetic retained records only."""
++from copy import deepcopy
++from datetime import datetime, timezone
++from types import SimpleNamespace
++import pytest
++import server
++
++NOW = datetime(2026,12,30,16,tzinfo=timezone.utc)
++S = "2026-12-30T13:00:00+00:00"
++T = "2026-12-30T14:00:00+00:00"
++U = "2026-12-30T15:00:00+00:00"
++
++
++class Fixed(datetime):
++    @classmethod
++    def now(cls,tz=None):
++        return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
++
++
++class DB:
++    def __init__(self, records):
++        self.records=records
++        self.reads=[]
++    def __getattr__(self,name):
++        if name not in self.records: raise AttributeError(name)
++        def find(query, projection):
++            self.reads.append((name, query, projection))
++            rows=self.records[name]
++            if isinstance(rows,Exception):raise rows
++            class Cursor:
++                def sort(self,*args):return self
++                async def to_list(self,n):return [deepcopy(r) for r in rows[:n]]
++            return Cursor()
++        return SimpleNamespace(find=find)
++
++
++def records():
++    eq=dict(ticker="A",instrument="EQUITY",broker_base="public",public_order_id="p1",
++            submitted_at=T,status="OPEN",fill_status="FILLED",client_order_id="tf-1",
++            filled_avg_price=10,qty_total=2,entry_fill_observation={"schema":1,"receipt_basis":"DIRECT_ORDER",
++            "validated_at":U,"receipt_status":"FILLED","cumulative_quantity":2})
++    o=dict(id="o1",symbol="A270115C00010000",side="buy",status="filled",qty="1",
++           filled_qty="1",filled_avg_price="1.5",filled_at=U,client_order_id="opt-1")
++    option=dict(submitted_at=T,account_route={"ok":True,"base_url":"https://paper-api.alpaca.markets"},
++                order=o,client_order_id="opt-1",status="auto_submitted")
++    return {
++        "scan_results":[{"finished_at":S,"results":[{"ticker":"A"},{"ticker":"B"}]}],
++        "strategy_screeners_history":[
++            {"scan_finished_at":S,"generated_at":T,"candidates":[{"ticker":"C","pm_routable":True,"strategy_scanner":{"family":"LOTTERY","screener_id":"x"}},{"ticker":"D","pm_routable":True,"read_only":True}]},
++            {"scan_finished_at":"2026-12-29T13:00:00+00:00","generated_at":T,"candidates":[{"ticker":"E","pm_routable":True}]}],
++        "portfolio_manager_history":[
++            {"scan_finished_at":S,"generated_at":T,"recommendations":[{"ticker":"A","action":"STARTER"},{"ticker":"B","action":"WATCH"},{"ticker":"C","action":"REJECT"},{"ticker":"D","action":"ACCUMULATE"}]},
++            {"scan_finished_at":"2026-12-29T13:00:00+00:00","generated_at":U,"recommendations":[{"ticker":"A","action":"REJECT"}]}],
++        "execution_gate_checks":[{"generated_at":T,"ticker":"A","scope":"equity","ok":True,"decision":"PASS","blockers":[]},
++            {"generated_at":T,"ticker":"C","scope":"options","ok":False,"decision":"BLOCK","blockers":["risk"]},
++            {"generated_at":T,"ticker":"B","scope":"equity","ok":True,"decision":"PASS","blockers":["contradiction"]},
++            {"generated_at":T,"scope":"equity","ok":True,"decision":"PASS","blockers":[]}],
++        "tf_trades":[eq,deepcopy(eq),dict(eq,ticker="C",public_order_id="p2",fill_status="PENDING",entry_fill_observation=None,qty_total=0),
++            dict(eq,ticker="B",public_order_id=None),dict(eq,ticker="Q",public_order_id="queued-fake",status="QUEUED"),
++            dict(eq,ticker="IMPORTED",broker_imported=True,public_order_id=None)],
++        "options_desk_orders":[option,dict(option,order=dict(o,id="o2",filled_qty=None)),dict(option,order=dict(o,id="exit",side="sell"))],
++    }
++
++
++async def call(monkeypatch, data):
++    db=DB(data)
++    monkeypatch.setattr(server,"get_db",lambda:db)
++    monkeypatch.setattr(server,"datetime",Fixed)
++    r=await server.scan_funnel_today()
++    return r
++
++
++@pytest.mark.asyncio
++async def test_real_route_mixed_discovery_linked_review_and_distinct_receipts(monkeypatch):
++    data=records()
++    before=deepcopy(data)
++    result=await call(monkeypatch,data)
++    assert data==before and result["version"]=="daily-retained-funnel-v2"
++    c=result["counts"]
++    assert (c["discovered"],c["routable_candidates"],c["pm_reviewed"])==(5,3,3)
++    assert (c["pm_approved"],c["pm_watch"],c["pm_rejected"],c["unbound_pm_rows"])==(1,1,1,2)
++    assert (c["gate_allowed"],c["gate_blocked"],c["gate_unknown"])==(1,1,1)
++    assert (c["submitted_orders"],c["filled_orders"],c["fill_unknown_orders"])==(4,2,2)
++    assert (c["queued_rows"],c["unverified_order_rows"],c["excluded_order_rows"])==(1,1,2)
++    assert all(c[k] is None for k in ("routed","gated","executed"))
++    assert result["latest_pm_at"]==T and result["latest_retained_pm_history_at"]==U
++    assert result["gate_by_scope"] == {"equity":{"allowed":1,"blocked":0,"unknown":1},
++                                       "options":{"allowed":0,"blocked":1,"unknown":0}}
++    assert result["order_by_scope"]["PUBLIC_EQUITY"]["filled_orders"]==1
++    assert result["order_by_scope"]["ALPACA_OPTION_PAPER"]["filled_orders"]==1
++
++
++@pytest.mark.asyncio
++async def test_no_order_or_gate_receipt_never_infers_approval(monkeypatch):
++    data=records()
++    data["tf_trades"]=data["options_desk_orders"]=data["execution_gate_checks"]=[]
++    r=await call(monkeypatch,data)
++    c=r["counts"]
++    assert c["pm_approved"]==1 and c["gate_allowed"]==0 and c["submitted_orders"]==0 and c["filled_orders"]==0
++    assert c["gated"] is None and c["executed"] is None
++
++
++@pytest.mark.asyncio
++async def test_truncated_or_failed_source_not_complete_total(monkeypatch):
++    data=records()
++    data["strategy_screeners_history"] *= 60
++    data["execution_gate_checks"]=RuntimeError("offline mock outage")
++    r=await call(monkeypatch,data)
++    assert r["ok"] and not r["coverage_complete"] and r["coverage"]["strategy"]["state"]=="TRUNCATED"
++    assert r["coverage"]["gate"]["state"]=="UNAVAILABLE"
++    for k in ("discovered","routable_candidates","pm_approved","gate_allowed"):
++        assert r["counts"][k] is None
++    assert r["counts"]["core_scanned"]==2 and r["counts"]["filled_orders"]==2
++    assert r["observed_counts"]["discovered"]==5
++
++
++@pytest.mark.asyncio
++async def test_same_clock_conflicting_pm_and_order_duplicate_not_confirmed(monkeypatch):
++    data=records()
++    data["portfolio_manager_history"].append({"scan_finished_at":S,"generated_at":T,
++                                              "recommendations":[{"ticker":"A","action":"REJECT"}]})
++    data["tf_trades"].append(dict(data["tf_trades"][0],fill_status="PENDING"))
++    r=await call(monkeypatch,data)
++    assert r["counts"]["pm_approved"]==0 and r["counts"]["unclassified"]==1
++    assert r["counts"]["filled_orders"]==1 and r["counts"]["fill_unknown_orders"]==3
++
++
++@pytest.mark.asyncio
++async def test_cycle_receipt_mismatch_is_not_a_routable_or_reviewed_row(monkeypatch):
++    data=records()
++    data["scan_results"][0]["cycle_id"]="cycle-1"
++    data["strategy_screeners_history"][0]["cycle_id"]="cycle-other"
++    data["portfolio_manager_history"][0]["summary"]={"qualification_handoff":{"core_cycle_id":"cycle-other","core_scan_finished_at":S}}
++    r=await call(monkeypatch,data)
++    assert r["counts"]["discovered"]==5 and r["counts"]["routable_candidates"]==2
++    assert r["counts"]["pm_reviewed"]==0 and r["counts"]["unbound_pm_rows"]==5
++
++
++@pytest.mark.asyncio
++async def test_malformed_collection_and_conflicting_order_identity_do_not_look_complete(monkeypatch):
++    data=records()
++    data["strategy_screeners_history"].append({"generated_at":T,"scan_finished_at":S,"candidates":{}})
++    data["tf_trades"].append(dict(data["tf_trades"][0],ticker="OTHER"))
++    r=await call(monkeypatch,data)
++    assert r["coverage"]["strategy"]["state"]=="PARTIAL_INVALID" and r["counts"]["discovered"] is None
++    assert r["counts"]["submitted_orders"]==3 and r["counts"]["filled_orders"]==1
++    assert r["counts"]["unverified_order_rows"]==2
++
++
++@pytest.mark.asyncio
++async def test_conflicting_core_receipts_not_authoritative_union(monkeypatch):
++    data=records()
++    data["scan_results"][0]["cycle_id"]="1"
++    data["scan_results"].append({"finished_at":S,"cycle_id":"1","results":[{"ticker":"OTHER"}]})
++    r=await call(monkeypatch,data)
++    assert r["coverage"]["core"]["state"]=="PARTIAL_INVALID"
++    assert r["counts"]["core_scanned"] is None and r["counts"]["pm_reviewed"] is None
++    assert r["observed_counts"]["core_scanned"]==3 and r["observed_counts"]["pm_reviewed"]==0
+diff --git a/backend/tests/test_execution_funnel_j101.py b/backend/tests/test_execution_funnel_j101.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_execution_funnel_j101.py
+@@ -0,0 +1,216 @@
++"""Passive execution-receipt observability regressions; no broker calls."""
++from copy import deepcopy
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++
++from services import execution_funnel as f, terminal_cycle
++
++CYCLE = "offline-cycle"
++AT = "2026-12-21T15:00:00+00:00"
++
++
++def pm(ticker, route="BOTH", action="STARTER", **extra):
++    return {"ticker": ticker, "action": action, "route": route, "source_scan": "CORE",
++            "pm_score": 80, **extra}
++
++
++def ticket(ticker, route="BOTH", **extra):
++    return {"ticker": ticker, "route": route, "cycle_id": CYCLE,
++            "candidate_id": "opt-" + ticker, "instrument": {"symbol": ticker + "270115C00010000"},
++            "manual_fire_ready": True, "blocked_reasons": [], **extra}
++
++
++def opt_submit(ticker, route="BOTH", **extra):
++    return {"ticker": ticker, "symbol": ticker + "270115C00010000", "route": route,
++            "order_id": "alpaca-" + ticker, **extra}
++
++
++def build(rows, equity=None, options=None, candidates=None, **extra):
++    return f.build_cycle(cycle_id=CYCLE, pm_recommendations=rows,
++                         equity_execution=equity or {},
++                         options_execution=options or {},
++                         options_payload={"cycle_id": CYCLE, "candidates": candidates or []},
++                         observed_at=AT, **extra)
++
++
++def test_both_receipts_independent_and_counted_once_per_pm():
++    result = build([pm("BOTH"), pm("EQ"), pm("OPT")],
++        equity={"executed": [{"ticker": "BOTH", "order_id": "public-1"},
++                             {"ticker": "EQ", "order_id": "public-2"}],
++                "rejected": [{"ticker": "OPT", "reason": "public_symbol_halt_status_unverified"}]},
++        options={"submitted": [opt_submit("BOTH"), opt_submit("OPT")],
++                 "skipped": [{"ticker": "EQ", "reason": "auto_order_limit_reached"}]},
++        candidates=[ticket("BOTH"), ticket("EQ"), ticket("OPT")])
++    both, eq, opt = result["events"]
++    assert both["terminal_state"] == "ORDER_SUBMITTED"
++    assert eq["terminal_state"] == opt["terminal_state"] == "PARTIAL_ROUTE_SUBMISSION"
++    assert eq["route_outcomes"]["EQUITY"]["order_id"] == "public-2"
++    assert eq["route_outcomes"]["OPTION"]["terminal_reason"] == "auto_order_limit_reached"
++    assert opt["route_outcomes"]["EQUITY"]["terminal_reason"] == "public_symbol_halt_status_unverified"
++    assert opt["route_outcomes"]["OPTION"]["order_id"] == "alpaca-OPT"
++    assert result["summary"]["route_submission_counts"] == {"EQUITY": 2, "OPTION": 2}
++    assert result["summary"]["submitted_pm_decisions"] == 3
++    assert result["summary"]["by_strategy"]["core"]["submitted"] == 3
++    assert all(event["execution_effect"] == "none" for event in result["events"])
++    assert all(event["submission_basis"].endswith("not_fill") for event in result["events"])
++
++
++def test_unknown_public_placement_and_unrelated_options_skip_not_false_clearance():
++    result = build([pm("AAA"), pm("BBB", "OPTION")],
++        equity={"rejected": [{"ticker": "AAA", "reason": "public_submission_receipt_unverified",
++                              "placement_unknown": True, "expected_order_id": "maybe"}]},
++        options={"submitted": [], "skipped": [{"ticker": "OTHER", "reason": "auto_order_limit_reached"}]},
++        candidates=[ticket("AAA"), ticket("BBB", "OPTION")])
++    aaa, bbb = result["events"]
++    assert aaa["terminal_state"] == "BOTH_ROUTE_OUTCOMES_UNVERIFIED"
++    assert aaa["route_outcomes"]["EQUITY"]["terminal_state"] == "EQUITY_PLACEMENT_UNKNOWN"
++    assert aaa["route_outcomes"]["EQUITY"]["broker_state"] == "UNVERIFIED"
++    assert bbb["terminal_state"] == "OPTIONS_OUTCOME_UNVERIFIED"
++    assert bbb["terminal_reason"] == "missing_options_execution_outcome"
++    assert result["summary"]["route_submission_counts"] == {"EQUITY": 0, "OPTION": 0}
++    assert result["summary"]["evidence_anomalies"]["unbound_tickers"] == ["OTHER"]
++    assert result["summary"]["evidence_anomalies"]["unbound_records"]["options_skipped"] == [{"ticker": "OTHER", "reason": "auto_order_limit_reached"}]
++
++
++@pytest.mark.parametrize("order_id", [None, "", "  ", True, 12, {}])
++def test_ticker_only_or_malformed_equity_submission_is_unverified(order_id):
++    event = build([pm("AAA", "EQUITY")], equity={"executed": [{"ticker": "AAA", "order_id": order_id}]})["events"][0]
++    assert event["broker_state"] == "UNVERIFIED"
++    assert not event["route_outcomes"]["EQUITY"]["submission_receipt_observed"]
++    assert event["terminal_reason"] == "equity_submission_missing_order_id"
++
++
++def test_duplicate_conflicting_receipts_and_ids_keep_all_evidence():
++    rows = [pm("AAA", "EQUITY"), pm("BBB", "EQUITY"), pm("CCC", "EQUITY"), pm("DDD", "EQUITY")]
++    result = build(rows, equity={"executed": [{"ticker": "AAA", "order_id": "id-1"},
++        {"ticker": "AAA", "order_id": "id-2"}, {"ticker": "BBB", "order_id": "id-3"},
++        {"ticker": "CCC", "order_id": "id-4"}, {"ticker": "DDD", "order_id": "id-4"}],
++        "rejected": [{"ticker": "BBB", "reason": "quote stale"}]})
++    a, b, c, d = result["events"]
++    assert all(event["broker_state"] == "UNVERIFIED" for event in result["events"])
++    assert a["equity_result"] is None and len(a["route_outcomes"]["EQUITY"]["submitted_records"]) == 2
++    assert b["equity_result"] is None and b["route_outcomes"]["EQUITY"]["blocked_records"]
++    assert c["terminal_reason"] == d["terminal_reason"] == "equity_submission_order_id_not_unique"
++    assert result["summary"]["submitted_pm_decisions"] == 0
++
++
++def test_duplicate_pm_rows_unique_immutable_event_ids_no_false_attribution():
++    rows = [pm("AAA", "EQUITY"), pm("AAA", "EQUITY"), pm("AAA", "EQUITY", source_scan="OTHER")]
++    result = build(rows, equity={"executed": [{"ticker": "AAA", "order_id": "id-1"}]})
++    assert len({event["event_id"] for event in result["events"]}) == 3
++    assert all(event["duplicate_pm_ticker"] and event["broker_state"] == "UNVERIFIED" for event in result["events"])
++    assert result["summary"]["submitted_pm_decisions"] == 0
++    assert result["summary"]["evidence_anomalies"]["duplicate_pm_tickers"] == ["AAA"]
++    repeated = build(rows, equity={"executed": [{"ticker": "AAA", "order_id": "id-1"}]})
++    assert [e["event_id"] for e in result["events"]] == [e["event_id"] for e in repeated["events"]]
++
++
++@pytest.mark.parametrize("mutator,reason", [
++    (lambda t,s: t.update(cycle_id="old"), "options_submission_candidate_scope_unverified"),
++    (lambda t,s: t.update(manual_fire_ready=False), "options_submission_conflicts_with_candidate_readiness"),
++    (lambda t,s: t.update(blocked_reasons=["spread too wide"]), "options_submission_conflicts_with_candidate_readiness"),
++    (lambda t,s: s.update(symbol="WRONG"), "options_submission_instrument_mismatch"),
++    (lambda t,s: s.update(route="EQUITY"), "options_submission_route_mismatch"),
++    (lambda t,s: s.update(order_id=""), "options_submission_missing_order_id"),
++    (lambda t,s: t["instrument"].update(contractSymbol="OTHER"), "options_submission_instrument_mismatch"),
++])
++def test_options_submission_requires_exact_current_ticket_identity(mutator, reason):
++    t, s = ticket("AAA", "OPTION"), opt_submit("AAA", "OPTION")
++    mutator(t, s)
++    event = build([pm("AAA", "OPTION")], options={"submitted": [s]}, candidates=[t])["events"][0]
++    assert event["broker_state"] == "UNVERIFIED"
++    assert event["terminal_reason"] == reason
++    assert event["route_outcomes"]["OPTION"]["submitted_records"] == [s]
++
++
++def test_unexpected_submission_evidence_unapproved_and_other_route_not_counted():
++    result = build([pm("AAA", "EQUITY", action="WATCH"), pm("BBB", "EQUITY")],
++        equity={"executed": [{"ticker": "AAA", "order_id": "id"}]},
++        options={"submitted": [opt_submit("BBB", "OPTION")]}, candidates=[ticket("BBB", "OPTION")])
++    a, b = result["events"]
++    assert a["terminal_state"] == "PM_NOT_APPROVED" and a["broker_state"] == "UNVERIFIED"
++    assert a["route_outcomes"]["EQUITY"]["terminal_state"] == "EQUITY_UNEXPECTED_SUBMISSION_EVIDENCE"
++    assert b["route_outcomes"]["OPTION"]["terminal_state"] == "OPTIONS_UNEXPECTED_SUBMISSION_EVIDENCE"
++    assert result["summary"]["evidence_anomalies"]["unexpected_submission_evidence"] == {"EQUITY": 1, "OPTION": 1}
++    assert result["summary"]["submitted_pm_decisions"] == 0
++
++
++def test_known_two_desk_blockers_vs_unknown_and_actual_global_skip():
++    t = ticket("AAA", manual_fire_ready=False, blocked_reasons=["spread too wide"])
++    event = build([pm("AAA")], equity={"skipped": True, "reason": "public_live_equity_disabled"},
++                  options={"skipped": True, "reason": "disabled"}, candidates=[t])["events"][0]
++    assert event["terminal_state"] == "BOTH_ROUTES_NOT_SUBMITTED"
++    assert event["route_outcomes"]["EQUITY"]["terminal_state"] == "EQUITY_EXECUTION_SKIPPED"
++    assert event["route_outcomes"]["OPTION"]["terminal_state"] == "OPTIONS_NOT_READY"
++
++
++class MemoryCollection:
++    def __init__(self, rows=()):
++        self.rows = deepcopy(list(rows))
++
++    async def update_one(self, query, update, **kwargs):
++        for row in self.rows:
++            if all(row.get(k) == v for k, v in query.items()):
++                row.update(deepcopy(update.get("$set", {})))
++                return
++        self.rows.append({**query, **deepcopy(update.get("$setOnInsert", update.get("$set", {})))})
++
++    def find(self, *args):
++        return self
++
++    def sort(self, *args):
++        return self
++
++    async def to_list(self, limit):
++        return self.rows[:limit]
++
++
++@pytest.mark.asyncio
++async def test_actual_terminal_cycle_receipt_persistence_and_latest_legacy_context(monkeypatch):
++    legacy = {"event_id": "legacy", "version": "execution-funnel-v1",
++              "terminal_state": "ORDER_SUBMITTED", "broker_state": "SUBMITTED"}
++    db = SimpleNamespace(execution_funnel_events=MemoryCollection([legacy]), execution_funnel_cycles=MemoryCollection())
++    monkeypatch.setattr(f, "get_db", lambda: db)
++    payload = await terminal_cycle._persist_execution_funnel(
++        f, cycle_id=CYCLE, pm_recommendations=[pm("AAA"), pm("BBB", "EQUITY"), pm("BBB", "EQUITY")],
++        equity_execution={"executed": [{"ticker": "AAA", "order_id": "public-1"}, {"ticker": "BBB", "order_id": "public-2"}]},
++        options_payload={"cycle_id": CYCLE, "candidates": [ticket("AAA")]},
++        options_execution={"submitted": [opt_submit("AAA")]}, observed_at=AT, discovery_rows=[])
++    assert payload["summary"]["route_submission_counts"] == {"EQUITY": 1, "OPTION": 1}
++    assert payload["summary"]["pm_docket"] == 3
++    assert len(db.execution_funnel_events.rows) == 4
++    assert db.execution_funnel_cycles.rows[0]["summary"] == payload["summary"]
++    latest = await f.latest()
++    assert latest["summary"]["legacy_event_count"] == 1
++    assert latest["summary"]["route_submission_counts"] == {"EQUITY": 1, "OPTION": 1}
++    assert latest["summary"]["state_counts"]["ORDER_SUBMITTED"] == 2
++    assert latest["summary"]["state_counts_basis"] == "stored_terminal_states_including_legacy"
++
++
++def test_unknown_placement_expected_id_conflict_across_symbols_not_counted():
++    payload = build([pm("AAA", "EQUITY"), pm("BBB", "EQUITY")],
++        equity={"executed": [{"ticker": "AAA", "order_id": "same-id"}],
++                "rejected": [{"ticker": "BBB", "placement_unknown": True, "expected_order_id": "same-id",
++                              "reason": "public_submission_receipt_unverified"}]})
++    a, b = payload["events"]
++    assert a["terminal_reason"] == "equity_submission_order_id_not_unique"
++    assert b["terminal_state"] == "EQUITY_PLACEMENT_UNKNOWN"
++    assert payload["summary"]["route_submission_counts"]["EQUITY"] == 0
++
++
++def test_actual_candidate_symbol_fallback_and_missing_candidate_id():
++    candidate = ticket("AAA", "OPTION", instrument={"symbol": "", "contractSymbol": "AAA270115C00010000"})
++    result = build([pm("AAA", "OPTION")], options={"submitted": [opt_submit("AAA", "OPTION")]}, candidates=[candidate])
++    assert result["events"][0]["broker_state"] == "SUBMITTED"
++    candidate.pop("candidate_id")
++    result = build([pm("AAA", "OPTION")], options={"submitted": [opt_submit("AAA", "OPTION")]}, candidates=[candidate])
++    assert result["events"][0]["broker_state"] == "UNVERIFIED"
++
++
++def test_global_skip_conflicting_with_other_submission_not_not_attempted():
++    result = build([pm("AAA", "EQUITY"), pm("BBB", "EQUITY")],
++                   equity={"skipped": True, "executed": [{"ticker": "AAA", "order_id": "id"}]})
++    a, b = result["events"]
++    assert a["broker_state"] == b["broker_state"] == "UNVERIFIED"
++    assert b["terminal_reason"] == "equity_stage_skip_conflicts_with_submission_records"
+diff --git a/backend/tests/test_lifecycle_materialization_j101.py b/backend/tests/test_lifecycle_materialization_j101.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_lifecycle_materialization_j101.py
+@@ -0,0 +1,98 @@
++"""Offline actual caller regression: cap lookups validate fresh identity without full display plans."""
++from copy import deepcopy
++from unittest.mock import Mock
++import pytest
++from services import strategy_lifecycle as life, strategy_contracts
++import test_strategy_lifecycle_provenance as provenance
++
++
++def expanded_rows(n=84):
++    base=provenance.fixture_rows()
++    rows=[]
++    for i in range(n):
++        row=deepcopy(base[i%len(base)])
++        row['ticker']=f'SYN{i:03d}'
++        rows.append(row)
++    return rows
++
++@pytest.mark.asyncio
++async def test_actual_scanner_and_pm_materialize_only_required_plans(monkeypatch):
++    rows=expanded_rows()
++    monkeypatch.setattr(provenance,'fixture_rows',lambda:deepcopy(rows))
++    count=Mock(wraps=life.plan_for)
++    monkeypatch.setattr(life,'plan_for',count)
++    payload,calls,recs=await provenance.run_fixture(monkeypatch)
++    assert len(payload['candidates'])==84
++    assert len(calls)==len(recs)
++    assert all(c['hold_window_days']==30 for c in calls)
++    assert {c['research_hold_window_days'] for c in calls}=={None,1,2,3,5}
++    assert all(r['lifecycle_preview']['execution_effect']=='none' for r in payload['candidates'])
++    assert all(r['lifecycle_plan']['execution_effect']=='none' for r in recs)
++    assert count.call_count==len(payload['candidates'])+len(recs)
++
++
++def shadow_inputs(n=84, frozen=True):
++    sid='options_breakout_call';rows=[];tickets=[]
++    for i in range(n):
++        ticker=f'SYN{i:03d}'
++        row=provenance.shadow_row(sid,ticker=ticker)
++        if frozen:row['lifecycle_plan']=life.plan_for(row,action='STARTER')
++        rows.append(row)
++        tickets.append({'ticker':ticker,'instrument':{'symbol':ticker+'261217C00012000','type':'call','strike':12,'expiration_date':'2026-12-17'}})
++    return rows,{'candidates':tickets}
++
++async def actual_shadow(rows,tickets):
++    return await strategy_contracts.build_shadow_contracts(rows,cycle_id='fixture',observed_at='2026-09-17T14:00:00Z',options_payload=tickets,persist=False)
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('frozen',[True,False])
++async def test_actual_shadow_cap_lookup_does_not_materialize_extra_plan(monkeypatch,frozen):
++    rows,tickets=shadow_inputs(frozen=frozen)
++    count=Mock(wraps=life.plan_for)
++    monkeypatch.setattr(life,'plan_for',count)
++    result=await actual_shadow(rows,tickets)
++    assert result['summary']['total']==84
++    assert all(x['option_contract_assessment']['required_min_dte']==12 for x in result['contracts'])
++    assert all(x['option_contract_assessment']['execution_effect']=='none' for x in result['contracts'])
++    assert all(x['lifecycle']['contract_status']=='EXPLICIT_CONTRACT' for x in result['contracts'])
++    assert count.call_count==(0 if frozen else 84)
++
++@pytest.mark.asyncio
++async def test_retained_plan_and_raw_sources_are_revalidated_after_mutation(monkeypatch):
++    row={'source_scan':'lottery_red_green','risk_plan_source':'stop_engine','stop_model_hold_window_days':30,
++         'research_horizon_sensitivity':{'status':'MODEL_SENSITIVITY_ONLY','execution_effect':'none','native_horizon_calibrated':False,'hold_window_days':1,'nested':{'values':[1]}}}
++    plan=life.plan_for(row,action='WATCH');old=deepcopy(plan)
++    assert life.native_lottery_sensitivity_days(row)==1 and life.verified_max_hold(row,plan)==1
++    row['scanner_sources']=['lottery_red_green','CORE']
++    assert life.native_lottery_sensitivity_days(row) is None
++    assert life.verified_max_hold(row,plan) is None
++    row['entry_strategy']={'approved':True,'strategy_id':'lottery_red_green'}
++    assert life.native_lottery_sensitivity_days(row)==1 and life.verified_max_hold(row,plan)==1
++    assert plan==old
++    changed=deepcopy(life.CONTRACTS['lottery_red_green']);changed['max_hold_trading_days']=7
++    monkeypatch.setitem(life.CONTRACTS,'lottery_red_green',changed)
++    assert life.native_lottery_sensitivity_days(row)==7
++    assert life.verified_max_hold(row,plan) is None
++    fresh=life.plan_for(row,action='WATCH')
++    assert life.verified_max_hold(row,fresh)==7
++    assert fresh['native_horizon_model_sensitivity'] is None
++    assert plan==old
++
++
++@pytest.mark.parametrize('bad,error', [('2',TypeError),([],TypeError)])
++def test_malformed_registry_cap_keeps_incumbent_error_behavior(monkeypatch,bad,error):
++    row={'source_scan':'lottery_red_green'}
++    submitted=life.plan_for(row,action='WATCH')
++    changed=deepcopy(life.CONTRACTS['lottery_red_green']);changed['max_hold_trading_days']=bad
++    monkeypatch.setitem(life.CONTRACTS,'lottery_red_green',changed)
++    with pytest.raises(error):life.native_lottery_sensitivity_days(row)
++    with pytest.raises(error):life.verified_max_hold(row,submitted)
++
++@pytest.mark.parametrize('bad', [True,1.0])
++def test_legacy_noninteger_registry_shape_preserves_typed_incumbent_output(monkeypatch,bad):
++    row={'source_scan':'lottery_red_green'}
++    submitted=life.plan_for(row,action='WATCH')
++    changed=deepcopy(life.CONTRACTS['lottery_red_green']);changed['max_hold_trading_days']=bad
++    monkeypatch.setitem(life.CONTRACTS,'lottery_red_green',changed)
++    assert type(life.native_lottery_sensitivity_days(row)) is type(bad)
++    assert type(life.verified_max_hold(row,submitted)) is type(bad)
+diff --git a/frontend/src/components/CommandCenterLayout.test.jsx b/frontend/src/components/CommandCenterLayout.test.jsx
+--- a/frontend/src/components/CommandCenterLayout.test.jsx
++++ b/frontend/src/components/CommandCenterLayout.test.jsx
+@@ -8,22 +8,28 @@
+ 
+ const text = element => new DOMParser().parseFromString(renderToString(element), "text/html").body.textContent;
+ 
+-test("daily funnel never borrows latest-cycle counts for missing daily measurements", () => {
+-  const result = text(<ScanFunnel scanFunnel={{ counts: { executed: 0 } }} scan={{ results_count: 999 }} pmSummary={{ approved: 88, watch: 77, reject: 66 }} />);
+-  expect(result).toContain("SCANNED--");
++const funnel = counts => ({version:"daily-retained-funnel-v2",scope:"RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION",counts});
++test("daily funnel never borrows latest-cycle counts or uses prior ambiguous schema", () => {
++  const result = text(<ScanFunnel scanFunnel={{ counts: { executed: 0, gated: 12 } }} scan={{ results_count: 999 }} pmSummary={{ approved: 88, watch: 77, reject: 66 }} />);
++  expect(result).toContain("DISCOVERED--");
+   expect(result).toContain("PM APPROVED--");
+-  expect(result).toContain("EXECUTED0");
++  expect(result).toContain("CONFIRMED FULL FILLS--");
+   expect(result).not.toContain("999");
+ });
+-
++test("measured zero and unknown remain distinct, no fabricated conversion percentages", () => {
++  const result = text(<ScanFunnel scanFunnel={funnel({discovered:0,pm_approved:0,gate_allowed:null,filled_orders:0,submitted_orders:2,fill_unknown_orders:2})}/>);
++  expect(result).toContain("DISCOVERED0");
++  expect(result).toContain("GATE ALLOW RECEIPTS--");
++  expect(result).toContain("CONFIRMED FULL FILLS0");
++  expect(result).toContain("FILL UNKNOWN 2");
++});
+ test("invalid daily counts remain unknown and diagram widths stay bounded", () => {
+-  const html = renderToString(<ScanFunnel scanFunnel={{ counts: { scanned: -1, pm_approved: Infinity, pm_watch: 50, pm_rejected: 0, routed: 10 } }} />);
++  const html = renderToString(<ScanFunnel scanFunnel={funnel({ discovered:-1, pm_approved:Infinity, pm_watch:50, pm_rejected:0, routable_candidates:10, filled_orders:"4" })} />);
+   expect(html).not.toContain("NaN");
+   expect(html).not.toContain("Infinity");
+-  expect(html).toContain("width:100%");
+   expect(html).not.toContain("width:500%");
++  expect(text(<ScanFunnel scanFunnel={funnel({filled_orders:"4"})}/>)).toContain("CONFIRMED FULL FILLS--");
+ });
+-
+ test("missing position marks do not become fabricated portfolio totals", () => {
+   const result = text(<PositionHeat positions={[{ symbol: "TEST", qty: 1, market_value: null, unrealized_pl: undefined }]} />);
+   expect(result).toContain("FULL BOOK1 POS----");
+@@ -112,3 +118,14 @@
+     ordinary_candidate: 1, pilot_only: 2, research_only: 1, unknown: 1,
+   }})).toBe("admission split unknown");
+ });
++
++test("malformed scoped receipt fields cannot crash or fabricate a zero", () => {
++  const receipt = {...funnel({}), gate_by_scope:{equity:null,options:{allowed:0,blocked:"2"}},
++    order_by_scope:{PUBLIC_EQUITY:null, ALPACA_OPTION_PAPER:{submitted_orders:0,filled_orders:-1},unknown:{filled_orders:99}}};
++  const result=text(<ScanFunnel scanFunnel={receipt}/>);
++  expect(result).toContain("EQUITY GATE: -- ALLOWED");
++  expect(result).toContain("OPTIONS GATE: 0 ALLOWED / -- BLOCKED");
++  expect(result).toContain("PUBLIC_EQUITY: -- SUBMITTED / -- FULL FILLS");
++  expect(result).toContain("ALPACA_OPTION_PAPER: 0 SUBMITTED / -- FULL FILLS");
++  expect(result).not.toContain("99");
++});
+diff --git a/frontend/src/components/CommandCenterPage.jsx b/frontend/src/components/CommandCenterPage.jsx
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -558,56 +558,71 @@
+   );
+ }
+ 
+-export function ScanFunnel({ scan, scanFunnel, pmSummary, gateDecision, livePositions }) {
+-  if (!scanFunnel?.counts) return <div><div className="workspace-funnel-stats" style={funnelStats}>{["SCANNED", "PM APPROVED", "GATED", "EXECUTED"].map(label => <FunnelStat key={label} label={label} value="--" color={muted} />)}</div><Empty text="Daily terminal funnel not loaded." /></div>;
+-  const counts = scanFunnel?.counts || {};
+-  // Daily counts must not borrow latest-snapshot PM or holdings statistics.
+-  const count = key => {
+-    const value = finiteValue(counts[key]);
+-    return value != null && value >= 0 ? value : null;
+-  };
+-  const scanned = count("scanned");
++export function ScanFunnel({ scanFunnel }) {
++  const current = scanFunnel?.version === "daily-retained-funnel-v2" && scanFunnel?.scope === "RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION";
++  const counts = current ? scanFunnel?.counts || {} : {};
++  const measure = value => Number.isInteger(value) && value >= 0 ? value : null;
++  const count = key => measure(counts[key]);
++  const routed = count("routable_candidates");
++  const approved = count("pm_approved");
+   const watch = count("pm_watch");
+   const rejected = count("pm_rejected");
+-  const approved = count("pm_approved");
+-  const reviewed = knownSum(approved, watch, rejected);
+-  const routed = count("routed");
+-  const unclassified = count("unclassified") ?? (routed != null && reviewed != null && routed >= reviewed ? routed - reviewed : null);
+-  const gated = count("gated");
+-  const executed = count("executed");
++  const unclassified = count("unclassified");
+   const bars = [
+     ["Approved", approved, "#4ade80"],
+     ["Watch", watch, "#fbbf24"],
+     ["Rejected", rejected, "#f87171"],
+     ["Unclassified", unclassified, muted],
+   ];
++  const parts = [
++    ["DISCOVERED", "discovered", accent2],
++    ["ROUTABLE CANDIDATES", "routable_candidates", accent2],
++    ["PM REVIEWED", "pm_reviewed", accent2],
++    ["PM APPROVED", "pm_approved", accent2],
++    ["GATE ALLOW RECEIPTS", "gate_allowed", accent],
++    ["SUBMITTED ORDERS", "submitted_orders", accent],
++    ["CONFIRMED FULL FILLS", "filled_orders", "#4ade80"],
++  ];
+   return (
+     <div>
+       <div className="workspace-funnel-stats" style={funnelStats}>
+-        <FunnelStat label="SCANNED" value={scanned} color={accent2} />
+-        <FunnelStat label="PM APPROVED" value={approved} color={accent2} />
+-        <FunnelStat label="GATED" value={gated} color={accent} />
+-        <FunnelStat label="EXECUTED" value={executed} color="#4ade80" />
+-      </div>
+-      <div style={funnelWave} aria-hidden="true">
+-        {[8, 32, 62, 88].map((left, i) => <span key={left} style={{ ...funnelMarker, left: `${left}%`, background: i < 2 ? accent2 : i === 2 ? accent : "#4ade80" }} />)}
+-      </div>
++        {parts.map(([label, key, color]) => <FunnelStat key={key} label={label} value={count(key)} color={color} />)}
++      </div>
++      <div style={{ marginTop: 8, color: muted, fontSize: 9 }}>
++        Saved ET-day records {current && typeof scanFunnel?.date_et === "string" ? scanFunnel.date_et : "--"}. Discovery/PM: unique tickers; only bound PM history, not proven full conversion. Gate: latest ticker + scope observations (not cycle-linked). Orders/fills: distinct retained entry-order IDs by broker namespace, not account identity or live broker totals.
++      </div>
++      {!current && <Empty text="Daily retained funnel not loaded or older receipt schema." />}
+       <div style={rejectionTitle}>PM OUTCOME BREAKDOWN</div>
+       <div style={{ display: "grid", gap: 5 }}>
+-        {bars.map(([label, raw, color]) => {
+-          const value = raw;
+-          const pct = value != null && routed > 0 ? value / routed * 100 : null;
++        {bars.map(([label, value, color]) => {
++          const pct = value != null && routed > 0 && value <= routed ? value / routed * 100 : null;
+           return <BarRow key={label} label={label} value={value} pct={pct} color={color} />;
+         })}
+       </div>
+-      <div style={{ marginTop: 9, color: muted, fontSize: 8, letterSpacing: 0, display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 8 }}>
+-        <span>FULL TERMINAL ROUTED</span>
+-        <span style={{ color: accent2 }}>{routed ?? "--"} UNIQUE · {finiteValue(scanFunnel?.history_rows?.core) ?? "--"} CORE CYCLES</span>
+-      </div>
++      <div style={{ marginTop: 9, color: muted, fontSize: 8, letterSpacing: 0, display: "flex", flexWrap: "wrap", gap: 8 }}>
++        <span>GATE BLOCKS {count("gate_blocked") ?? "--"} · GATE UNKNOWN {count("gate_unknown") ?? "--"}</span>
++        <span>PARTIAL FILLS {count("partial_fills") ?? "--"} · FILL UNKNOWN {count("fill_unknown_orders") ?? "--"}</span>
++        <span>QUEUED {count("queued_rows") ?? "--"} · UNVERIFIED ORDER ROWS {count("unverified_order_rows") ?? "--"}</span>
++        <span>UNBOUND PM ROWS {count("unbound_pm_rows") ?? "--"}</span>
++      </div>
++      {current && scanFunnel?.gate_by_scope && <div style={{ marginTop: 6, color: muted, fontSize: 8 }}>
++        {["equity", "options"].map(scope => {
++          const value = scanFunnel.gate_by_scope?.[scope];
++          return `${scope.toUpperCase()} GATE: ${measure(value?.allowed) ?? "--"} ALLOWED / ${measure(value?.blocked) ?? "--"} BLOCKED / ${measure(value?.unknown) ?? "--"} UNKNOWN`;
++        }).join(" · ")}
++      </div>}
++      {current && scanFunnel?.order_by_scope && <div style={{ marginTop: 6, color: muted, fontSize: 8 }}>
++        {["PUBLIC_EQUITY", "ALPACA_EQUITY_PAPER", "ALPACA_EQUITY_LIVE", "ALPACA_OPTION_PAPER", "ALPACA_OPTION_LIVE"].filter(scope => Object.prototype.hasOwnProperty.call(scanFunnel.order_by_scope, scope)).map(scope => {
++          const value = scanFunnel.order_by_scope[scope];
++          return `${scope}: ${measure(value?.submitted_orders) ?? "--"} SUBMITTED / ${measure(value?.filled_orders) ?? "--"} FULL FILLS`;
++        }).join(" · ")}
++      </div>}
++      {current && Object.entries(scanFunnel?.coverage || {}).some(([, value]) => value?.state !== "RETAINED_READ") &&
++        <div style={{ marginTop: 6, color: "#fbbf24", fontSize: 9 }}>Incomplete retained coverage; unknown totals are shown as --.</div>}
+       <div style={{ marginTop: 6, color: muted, fontSize: 8, lineHeight: 1.7 }}>
+-        {Object.entries(scanFunnel?.families || {}).map(([family, value]) => `${family} ${value}`).join("  ·  ") || "STRATEGY HISTORY SYNCING"}
+-      </div>
+-      <div style={totalRejected}>TOTAL PM REJECTED <span>{rejected ?? "--"} ({rejected != null && routed > 0 ? (rejected / routed * 100).toFixed(1) : "--"}%)</span></div>
++        {current && Object.entries(scanFunnel?.families || {}).filter(([, value]) => measure(value) != null).map(([family, value]) => `${family} ${value}`).join("  ·  ") || "STRATEGY HISTORY UNAVAILABLE"}
++      </div>
++      <div style={totalRejected}>TOTAL PM REJECTED <span>{rejected ?? "--"} ({rejected != null && routed > 0 && rejected <= routed ? (rejected / routed * 100).toFixed(1) : "--"}%)</span></div>
+     </div>
+   );
+ }
+@@ -1017,16 +1032,6 @@
+ const livePill = { color: "#4ade80", fontSize: 9, letterSpacing: "0.10em", display: "inline-flex", alignItems: "center", gap: 5, fontWeight: 900 };
+ const tableHead = { color: muted, fontSize: 8, letterSpacing: "0.13em", fontWeight: 900 };
+ const funnelStats = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 90px), 1fr))", gap: 8 };
+-const funnelWave = {
+-  height: 62,
+-  margin: "8px 0 10px",
+-  position: "relative",
+-  borderTop: "1px solid rgba(125,247,222,0.22)",
+-  borderBottom: "1px solid rgba(215,189,104,0.16)",
+-  background: "linear-gradient(90deg, rgba(125,247,222,0.18), rgba(215,189,104,0.22), rgba(74,222,128,0.15))",
+-  clipPath: "polygon(0 20%, 18% 28%, 38% 30%, 58% 47%, 78% 40%, 100% 25%, 100% 78%, 78% 70%, 56% 63%, 35% 55%, 16% 46%, 0 44%)",
+-};
+-const funnelMarker = { position: "absolute", top: 0, bottom: 0, width: 2, boxShadow: "0 0 10px currentColor", opacity: 0.85 };
+ const rejectionTitle = { color: muted, fontSize: 9, letterSpacing: "0.12em", fontWeight: 900, margin: "8px 0" };
+ const barRow = { display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr)", gap: 8, alignItems: "center", fontSize: 10, overflowWrap: "anywhere" };
+ const barTrack = { height: 7, background: "rgba(255,255,255,0.06)", overflow: "hidden" };
+diff --git a/frontend/src/components/Workbench.test.jsx b/frontend/src/components/Workbench.test.jsx
+--- a/frontend/src/components/Workbench.test.jsx
++++ b/frontend/src/components/Workbench.test.jsx
+@@ -23,13 +23,13 @@
+ test("funnel never substitutes held positions or PM approvals for executed/gated counts", () => {
+   const html = render(<ScanFunnel scan={{ results: [] }} pmSummary={{ approved: 7 }} gateDecision="PASS" livePositions={holdings} />);
+   const doc = new DOMParser().parseFromString(html, "text/html");
+-  expect(doc.body.textContent).toContain("GATED--");
+-  expect(doc.body.textContent).toContain("EXECUTED--");
++  expect(doc.body.textContent).toContain("GATE ALLOW RECEIPTS--");
++  expect(doc.body.textContent).toContain("CONFIRMED FULL FILLS--");
+ });
+ 
+ test("funnel preserves measured zero executions", () => {
+-  const html = render(<ScanFunnel scanFunnel={{ counts: { executed: 0, gated: 0 } }} pmSummary={{}} livePositions={holdings} />);
+-  expect(new DOMParser().parseFromString(html, "text/html").body.textContent).toContain("EXECUTED0");
++  const html = render(<ScanFunnel scanFunnel={{ version:"daily-retained-funnel-v2", scope:"RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION", counts: { filled_orders: 0, gate_allowed: 0 } }} pmSummary={{}} livePositions={holdings} />);
++  expect(new DOMParser().parseFromString(html, "text/html").body.textContent).toContain("CONFIRMED FULL FILLS0");
+ });
+ 
+ test("full book totals include positions beyond the first page", () => {
