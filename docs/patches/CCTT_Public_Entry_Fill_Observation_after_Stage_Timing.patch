@@ -1,0 +1,261 @@
+diff --git a/backend/services/public_execution.py b/backend/services/public_execution.py
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -679,6 +679,54 @@
+         if fallback is not None:
+             return fallback
+         raise
++
++
++async def _read_entry_order_with_basis(client, order_id, fallback, fallback_basis, *, allow_fallback=True):
++    """Same exact order read/fallback, with its actual local evidence source."""
++    try:
++        return await client.get_order(order_id), "DIRECT_ORDER"
++    except Exception:
++        if allow_fallback and fallback.get(order_id) is not None:
++            return fallback[order_id], fallback_basis
++        raise
++
++
++def _entry_fill_observation(trade, order, status, quantity, *, validated_at, receipt_basis):
++    """Reporting only; positive cumulative quantity already passed receipt checks.
++
++    Keep local validation, order update, and broker execution clocks separate.
++    A historical fallback can be validated now without being a current receipt.
++    The existing operational filled_at field is deliberately not reinterpreted.
++    """
++    try:
++        broker_time, broker_basis = _receipt_fill_time(
++            order, trade.get("public_order_id"), quantity, observed_at=validated_at)
++    except (TypeError, ValueError, OverflowError, OSError):
++        broker_time, broker_basis = None, "UNVERIFIED"
++    try:
++        observed = _utc_datetime(validated_at)
++        update_values = [order[key] for key in ("lastModified", "updatedAt", "updated_at")
++                         if order.get(key) is not None]
++        parsed = [_utc_datetime(value) if isinstance(value, str) else None
++                  for value in update_values]
++        updated_at = (parsed[0].isoformat() if parsed and observed
++                      and all(t is not None and t <= observed and t == parsed[0] for t in parsed)
++                      else None)
++    except (TypeError, ValueError, OverflowError, OSError):
++        updated_at = None
++    return {
++        "schema": 1,
++        "receipt_basis": receipt_basis,
++        "validated_at": validated_at,
++        "order_updated_at": updated_at,
++        "broker_cumulative_fill_at": broker_time,
++        "broker_fill_time_basis": broker_basis,
++        "cumulative_quantity": quantity,
++        "receipt_status": status,
++        "prior_local_fill_known": (str(trade.get("fill_status") or "").upper()
++                                    in {"FILLED", "PARTIALLY_FILLED"}
++                                    or _num(trade.get("qty_total")) > 0),
++    }
+ 
+ 
+ def _qty(row: dict[str, Any]) -> float:
+@@ -4196,21 +4244,17 @@
+                     raise ValueError("public_entry_cancel_marker_mismatch")
+                 fallback = ({order_id: entry_orders[order_id.strip().upper()]}
+                             if order_id.strip().upper() in entry_orders else {})
+-                direct_cancel_check = False
+-                if stale_pending or cancel_requested:
+-                    # A pre-cancel search/portfolio snapshot is not authority
+-                    # for cancellation or proof that a cancel settled. A
+-                    # validated fallback may still identify an existing fill
+-                    # before our first cancel attempt.
+-                    try:
+-                        order = await client.get_order(order_id)
+-                        direct_cancel_check = True
+-                    except Exception:
+-                        if cancel_requested or order_id not in fallback:
+-                            raise
+-                        order = fallback[order_id]
+-                else:
+-                    order = await _get_order_with_portfolio_fallback(client, order_id, fallback)
++                fallback_basis = ("ORDER_SEARCH_FALLBACK"
++                                  if order_id.strip().upper() in
++                                  (broker_order_reconciliation.get("entry_fallback_search_keys") or {})
++                                  else "PORTFOLIO_FALLBACK")
++                # A pre-cancel search/portfolio snapshot is not authority
++                # for cancellation or proof that a cancel settled. Preserve
++                # the exact old direct-read and fallback permissions.
++                order, entry_receipt_basis = await _read_entry_order_with_basis(
++                    client, order_id, fallback, fallback_basis,
++                    allow_fallback=not cancel_requested)
++                direct_cancel_check = (stale_pending or cancel_requested) and entry_receipt_basis == "DIRECT_ORDER"
+                 status, filled_qty, filled_average = _entry_order_receipt(trade, order)
+                 if stale_pending and not direct_cancel_check and filled_qty == 0:
+                     raise ValueError("public_entry_cancel_requires_direct_observation")
+@@ -4243,7 +4287,9 @@
+                     except Exception:
+                         logger.warning("Public entry cancellation acknowledgement unavailable")
+                     order = await client.get_order(order_id)
++                    entry_receipt_basis = "DIRECT_ORDER_AFTER_CANCEL"
+                     status, filled_qty, filled_average = _entry_order_receipt(trade, order)
++                entry_receipt_validated_at = datetime.now(timezone.utc).isoformat()
+                 if status in _ENTRY_TRANSITIONAL or (cancel_requested and status in _ENTRY_WORKING):
+                     poll_errors += 1
+             except Exception:
+@@ -4254,6 +4300,15 @@
+             if status in {"FILLED", "PARTIALLY_FILLED"} or (status in _ENTRY_TERMINAL | _ENTRY_TRANSITIONAL and filled_qty > 0):
+                 fill_time = trade.get("filled_at") or order.get("updatedAt") or order.get("updated_at") or datetime.now(timezone.utc).isoformat()
+                 update = {"fill_status": "FILLED" if status == "FILLED" else "PARTIALLY_FILLED", "qty_total": filled_qty, "qty_remaining": filled_qty, "filled_avg_price": filled_average, "filled_at": fill_time, "last_order_status": status}
++                # The local validation timestamp is not broker fill time.
++                # Keep the first recorded observation for future latency
++                # audits; legacy positions may already have prior fills.
++                observation = _entry_fill_observation(
++                    trade, order, status, filled_qty,
++                    validated_at=entry_receipt_validated_at, receipt_basis=entry_receipt_basis)
++                update["entry_fill_observation"] = observation
++                if not isinstance(trade.get("entry_first_fill_observation"), dict):
++                    update["entry_first_fill_observation"] = observation
+                 # The portfolio snapshot was taken before this execution
+                 # receipt; a newly observed fill cannot be erased or enlarged
+                 # by that older same-symbol position snapshot.
+diff --git a/backend/tests/test_public_entry_fill_observation.py b/backend/tests/test_public_entry_fill_observation.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_public_entry_fill_observation.py
+@@ -0,0 +1,139 @@
++"""Only synthetic HTTP and DB; fill observation is not execution authority."""
++from datetime import datetime, timedelta, timezone
++from copy import deepcopy
++from unittest.mock import AsyncMock
++import httpx
++import pytest
++from services import public_execution as e, lottery
++from test_rebound_lifecycle_dry import Broker, setup
++
++NOW = "2026-12-29T15:00:20+00:00"
++EARLIER = "2026-12-29T15:00:05+00:00"
++UPDATE = "2026-12-29T15:00:15+00:00"
++
++
++@pytest.mark.parametrize("addition,time,basis", [
++    ({"updatedAt": UPDATE}, None, "UNVERIFIED"),
++    ({"lastModified": UPDATE, "updatedAt": EARLIER}, None, "UNVERIFIED"),
++    ({"filledAt": EARLIER, "updatedAt": UPDATE}, EARLIER, "BROKER_FILLED_AT"),
++    ({"trades":[{"quantity":"1","timestamp":EARLIER},{"quantity":"1","timestamp":UPDATE}]}, UPDATE, "BROKER_EXECUTIONS"),
++    ({"trades":[{"quantity":"1","timestamp":EARLIER}]}, None, "UNVERIFIED"),
++    ({"trades":[{"quantity":"1","timestamp":EARLIER,"tradeId":"dup"},
++                 {"quantity":"1","timestamp":UPDATE,"tradeId":"dup"}]}, None, "UNVERIFIED"),
++    ({"trades":[{"quantity":"2","timestamp":EARLIER,"orderId":"foreign"}]}, None, "UNVERIFIED"),
++    ({"filledAt":"2026-12-29T15:00:21+00:00"}, None, "UNVERIFIED"),
++    ({"filledAt":"0001-01-01T00:00:00+23:00","updatedAt":"0001-01-01T00:00:00+23:00"}, None, "UNVERIFIED"),
++])
++def test_separate_clock_evidence(addition,time,basis):
++    trade={"public_order_id":"id","fill_status":"PENDING"}
++    order={"orderId":"id",**addition}
++    o=e._entry_fill_observation(trade,order,"FILLED",2,
++        validated_at=NOW,receipt_basis="DIRECT_ORDER")
++    assert o["broker_cumulative_fill_at"]==time
++    assert o["broker_fill_time_basis"]==basis and o["validated_at"]==NOW
++    if addition.get("updatedAt")==UPDATE and "lastModified" not in addition:
++        assert o["order_updated_at"]==UPDATE
++    if "lastModified" in addition or addition.get("updatedAt","").startswith("0001"):
++        assert o["order_updated_at"] is None
++    assert not o["prior_local_fill_known"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("direct,cancel,expected",[
++    (True,False,"DIRECT_ORDER"),(False,False,"ORDER_SEARCH_FALLBACK"),
++    (False,True,None)])
++async def test_receipt_source_and_cancel_scope(direct,cancel,expected):
++    from types import SimpleNamespace
++    order={"orderId":"exact"}
++    c=SimpleNamespace(get_order=AsyncMock(return_value=order) if direct else AsyncMock(side_effect=RuntimeError("offline")))
++    if expected:
++        result,basis=await e._read_entry_order_with_basis(c,"exact",{"exact":order},"ORDER_SEARCH_FALLBACK",allow_fallback=not cancel)
++        assert result==order and basis==expected
++    else:
++        with pytest.raises(RuntimeError):
++            await e._read_entry_order_with_basis(c,"exact",{"exact":order},"ORDER_SEARCH_FALLBACK",allow_fallback=not cancel)
++    c.get_order.assert_awaited_once_with("exact")
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("source", ["direct","search","legacy","invalid"])
++async def test_actual_reconcile_entry_observation_preserves_existing_authority(monkeypatch,source):
++    original=Broker.handle
++    wanted=None
++    def handle(self,request):
++        if wanted and request.url.path.endswith("/order/v2/"+wanted) and source=="search":
++            self.wire.append({"method":request.method,"path":request.url.path,"body":{}})
++            return httpx.Response(500,json={"message":"synthetic transport unavailable"})
++        response=original(self,request)
++        return response
++    monkeypatch.setattr(Broker,"handle",handle)
++    broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
++    try:
++        submitted=await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle")
++        assert len(submitted["executed"])==1
++        trade=db.tf_trades.rows[0];wanted=trade["public_order_id"]
++        broker.fill(wanted)
++        exact=broker.orders[wanted]
++        actual=exact["trades"][0]["timestamp"]
++        update=(datetime.now(timezone.utc)-timedelta(seconds=1)).isoformat()
++        exact["updatedAt"]=update
++        if source=="legacy":
++            exact.pop("trades")
++        elif source=="invalid":
++            exact["orderId"]="wrong"
++        broker.allow_stops=True
++        ledger=AsyncMock()
++        monkeypatch.setattr(lottery,"record_filled_lottery_entry",ledger)
++        await e.reconcile()
++        if source=="invalid":
++            assert trade["fill_status"]=="PENDING"
++            assert "entry_fill_observation" not in trade
++            ledger.assert_not_awaited()
++            return
++        assert trade["fill_status"]=="FILLED"
++        o=trade["entry_fill_observation"]
++        assert trade["entry_first_fill_observation"]==o
++        assert o["receipt_basis"]==("ORDER_SEARCH_FALLBACK" if source=="search" else "DIRECT_ORDER")
++        assert o["order_updated_at"]==update
++        assert o["broker_cumulative_fill_at"]==(None if source=="legacy" else actual)
++        assert o["broker_fill_time_basis"]==("UNVERIFIED" if source=="legacy" else "BROKER_EXECUTIONS")
++        assert trade["filled_at"]==update  # operational field unchanged, not proof of trade time
++        assert not o["prior_local_fill_known"]
++        assert len([w for w in broker.wire if w["method"]=="POST" and w["path"].endswith("/order") and w["body"].get("orderSide")=="BUY"])==1
++        ledger.assert_awaited_once()
++    finally:
++        await http.aclose()
++
++
++@pytest.mark.asyncio
++async def test_partial_then_full_keeps_first_observation(monkeypatch):
++    broker,db,http,plan=await setup(monkeypatch,"lottery_serial_runner","CORE")
++    try:
++        assert (await e.execute_pm_equity(plan["recommendations"],cycle_id="dry-cycle"))["executed"]
++        trade=db.tf_trades.rows[0]
++        oid=trade["public_order_id"]
++        order=broker.orders[oid]
++        first_time=(datetime.now(timezone.utc)-timedelta(seconds=2)).isoformat()
++        order.update(status="PARTIALLY_FILLED",filledQuantity=1,averagePrice=2,
++                     trades=[{"quantity":"1","timestamp":first_time,"tradeId":"first"}])
++        broker.positions[broker.symbol]={"qty":1,"entry":2,"cost":2}
++        broker.allow_stops=True
++        ledger=AsyncMock()
++        monkeypatch.setattr(lottery,"record_filled_lottery_entry",ledger)
++        await e.reconcile()
++        first=deepcopy(trade["entry_first_fill_observation"])
++        assert first["broker_cumulative_fill_at"]==first_time and first["cumulative_quantity"]==1
++        second_time=datetime.now(timezone.utc).isoformat()
++        quantity=float(order.get("quantity") or float(order["amount"])/2)
++        order.update(status="FILLED",filledQuantity=quantity,averagePrice=2,
++                     trades=[{"quantity":"1","timestamp":first_time,"tradeId":"first"},
++                             {"quantity":str(quantity-1),"timestamp":second_time,"tradeId":"second"}])
++        broker.positions[broker.symbol]={"qty":quantity,"entry":2,"cost":quantity*2}
++        await e.reconcile()
++        assert trade["entry_first_fill_observation"]==first
++        last=trade["entry_fill_observation"]
++        assert last["broker_cumulative_fill_at"]==second_time and last["cumulative_quantity"]==quantity
++        assert last["prior_local_fill_known"]
++        ledger.assert_awaited_once()
++    finally:
++        await http.aclose()
