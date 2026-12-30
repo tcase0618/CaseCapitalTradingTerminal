@@ -1,0 +1,932 @@
+diff --git a/backend/services/data_quality.py b/backend/services/data_quality.py
+--- a/backend/services/data_quality.py
++++ b/backend/services/data_quality.py
+@@ -413,6 +413,9 @@
+             execution_scopes=scopes,
+         )
+         item_row["reported_provider_quality"] = quality if quality in {"LIVE","FALLBACK","OPTIONAL","UNCHECKED","DOWN","CONFIGURED","RESEARCH"} else None
++        activity = integration_svc.activity_receipt_view(item.get("activity_receipt"), _now())
++        if activity is not None:
++            item_row["activity_receipt"] = activity
+         rows.append(item_row)
+     await db.bot_state.update_one(
+         {"_id": "data_quality_integrations_cache"},
+@@ -1097,6 +1100,7 @@
+         return placeholder()
+     result["status"]="RETAINED"
+     result["cache_generated_at"]=ct.isoformat()
++    from .integration_status import activity_receipt_view
+     keys=Counter(x.get("key") for x in raw if isinstance(x,dict) and isinstance(x.get("key"),str))
+     bad=0
+     for x in raw:
+@@ -1118,6 +1122,9 @@
+                  reported_provider_quality=quality if quality in ("LIVE","FALLBACK","OPTIONAL","UNCHECKED","DOWN","CONFIGURED","RESEARCH") else None,
+                  cache_generated_at=ct.isoformat())
+         item["warnings"]=[w for w in (x.get("warnings") or []) if isinstance(w,str)] if isinstance(x.get("warnings"),list) else []
++        activity = activity_receipt_view(x.get("activity_receipt"), ct)
++        if activity is not None:
++            item["activity_receipt"] = activity
+         result["rows"].append(item)
+     if bad:
+         result["status"]="PARTIAL"
+diff --git a/backend/services/integration_status.py b/backend/services/integration_status.py
+--- a/backend/services/integration_status.py
++++ b/backend/services/integration_status.py
+@@ -3,6 +3,7 @@
+ 
+ import os
+ import asyncio
++import re
+ from datetime import datetime, timezone
+ from typing import Any
+ 
+@@ -38,11 +39,132 @@
+     return row
+ 
+ 
+-async def _last_activity(matchers: list[str]) -> str | None:
+-    db = get_db()
+-    q = {"$or": [{"message": {"$regex": m, "$options": "i"}} for m in matchers]}
+-    row = await db.activity_log.find_one(q, {"_id": 0}, sort=[("ts", -1)])
+-    return row.get("ts") if row else None
++_ACTIVITY_BASIS = "RETAINED_LITERAL_ACTIVITY_NOT_COMPLETION"
++_ACTIVITY_LEVELS = {"info", "warning", "warn", "error", "critical", "debug"}
++
++
++def _activity_stamp(value):
++    if not isinstance(value, str) or "T" not in value:
++        return None
++    try:
++        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return stamp if stamp.tzinfo is not None else None
++    except (ValueError, OverflowError):
++        return None
++
++
++def activity_receipt_view(raw, observed_at):
++    """Validate diagnostic evidence separately from authority/freshness."""
++    if not isinstance(raw, dict) or raw.get("basis") != _ACTIVITY_BASIS:
++        return None
++    status = raw.get("status")
++    if status not in ("MATCHED", "PARTIAL", "UNVERIFIED", "NO_MATCH", "UNAVAILABLE"):
++        return None
++    checked = _activity_stamp(raw.get("checked_at"))
++    if checked is None or checked > observed_at:
++        return None
++    activity_at = _activity_stamp(raw.get("at"))
++    invalid = raw.get("invalid_match_count")
++    ambiguous = raw.get("ambiguous_tie_count", 0)
++    if type(invalid) is not int or invalid < 0 or type(ambiguous) is not int or ambiguous < 0:
++        return None
++    if status in ("MATCHED", "PARTIAL"):
++        if (activity_at is None or activity_at > checked
++                or (status == "PARTIAL") != (invalid > 0 or ambiguous > 0)
++                or (ambiguous > 0 and raw.get("level") is not None)):
++            return None
++    elif raw.get("at") is not None or ambiguous or (status == "UNVERIFIED") != (invalid > 0):
++        return None
++    level = raw.get("level")
++    level = level if isinstance(level, str) and level in _ACTIVITY_LEVELS and activity_at else None
++    return {"basis": _ACTIVITY_BASIS, "status": status,
++            "checked_at": raw["checked_at"], "at": raw["at"] if activity_at else None,
++            "level": level, "invalid_match_count": invalid, "ambiguous_tie_count": ambiguous}
++
++
++async def diagnostic_activity_receipts(groups, *, collection=None, observed_at=None):
++    """Read matching log observations only, never a job/provider success.
++
++    One streaming cursor, fixed literal case-insensitive patterns with no
++    unsupported Mongo flags, no raw message or arbitrary metadata returned.
++    Compare aware instants rather than lexically sorting offset timestamps.
++    """
++    checked = observed_at or datetime.now(timezone.utc)
++    literals = {key: tuple(t for t in terms if isinstance(t, str) and t.strip())
++                for key, terms in groups.items()}
++    receipts = {key: {"basis": _ACTIVITY_BASIS, "status": "NO_MATCH",
++                      "checked_at": checked.isoformat(), "at": None, "level": None,
++                      "invalid_match_count": 0, "ambiguous_tie_count": 0} for key in groups}
++    patterns = {key: [re.compile(re.escape(t), re.I) for t in terms]
++                for key, terms in literals.items()}
++    unique = list(dict.fromkeys(t for terms in literals.values() for t in terms))
++    if not unique:
++        return receipts
++    query = {"$or": [{"message": {"$regex": "(?i)" + re.escape(t)}} for t in unique]}
++    best = {}
++    best_levels = {}
++    try:
++        if collection is None:
++            collection = get_db().activity_log
++        cursor = collection.find(query, {"_id": 0, "message": 1, "ts": 1, "level": 1})
++        stream = cursor.__aiter__()
++        try:
++            async for row in stream:
++                if not isinstance(row, dict):
++                    continue
++                message = row.get("message")
++                # The generic matcher stringifies malformed JSON values.
++                # Such a match may indicate incomplete coverage, not an event.
++                groups_matched = [key for key, probes in patterns.items()
++                                  if message is not None and any(p.search(str(message)) for p in probes)]
++                if not groups_matched:
++                    continue
++                stamp = _activity_stamp(row.get("ts"))
++                if not isinstance(message, str) or stamp is None or stamp > checked:
++                    for key in groups_matched:
++                        receipts[key]["invalid_match_count"] += 1
++                    continue
++                level = row.get("level")
++                level = level.lower() if isinstance(level, str) else None
++                level = level if level in _ACTIVITY_LEVELS else None
++                for key in groups_matched:
++                    if key not in best or stamp > best[key]:
++                        best[key] = stamp
++                        best_levels[key] = {level}
++                        receipts[key]["at"] = row["ts"]
++                        receipts[key]["level"] = level
++                        receipts[key]["ambiguous_tie_count"] = 0
++                    elif stamp == best[key]:
++                        # Offset-equivalent log timestamps identify the same
++                        # instant, not a reliable order of different levels.
++                        # Retain first raw clock; do not pick a favorable level.
++                        best_levels[key].add(level)
++                        if len(best_levels[key]) > 1:
++                            receipts[key]["level"] = None
++                            receipts[key]["ambiguous_tie_count"] = len(best_levels[key]) - 1
++        finally:
++            await stream.aclose()
++    except Exception:
++        # A partial read cannot establish latest anything. Do not let a
++        # diagnostic outage poison the independently completed provider probe.
++        for receipt in receipts.values():
++            receipt.update(status="UNAVAILABLE", at=None, level=None, invalid_match_count=0, ambiguous_tie_count=0)
++        return receipts
++    for receipt in receipts.values():
++        if receipt["at"] is not None:
++            receipt["status"] = "PARTIAL" if receipt["invalid_match_count"] or receipt["ambiguous_tie_count"] else "MATCHED"
++        elif receipt["invalid_match_count"]:
++            receipt["status"] = "UNVERIFIED"
++    return receipts
++
++
++async def _last_activity(matchers):
++    # Retain the private scalar helper for compatibility; the probe sends a
++    # group mapping so repeat X-Factor diagnostics share one bounded scan.
++    if isinstance(matchers, dict):
++        return await diagnostic_activity_receipts(matchers)
++    receipts = await diagnostic_activity_receipts({"activity": matchers})
++    return receipts["activity"]["at"]
+ 
+ 
+ async def _latest(collection: str, fields: list[str]) -> str | None:
+@@ -245,7 +367,6 @@
+     ))
+ 
+     sec_last = await _latest("sec_filings", ["accepted_at", "updated", "created_at"])
+-    sec_last = sec_last or await _last_activity(["EDGAR poll"])
+     sec_ok = await _ping(
+         "https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=8-K&output=atom",
+         headers={"User-Agent": "Case Capital Terminal research@casecapital.local"},
+@@ -280,8 +401,7 @@
+         "fda_pdufa",
+         "PDUFA Calendar",
+         True,
+-        last=await _latest("pharma_pdufa", ["evaluated_at", "created_at"])
+-             or await _last_activity(["Pharma scan"]),
++        last=await _latest("pharma_pdufa", ["evaluated_at", "created_at"]),
+         detail="curated seed currently labels rows as fallback_calendar",
+         quality="fallback",
+     ))
+@@ -291,7 +411,6 @@
+         "usaspending",
+         "USAspending.gov",
+         usaspending_ok,
+-        last=await _last_activity(["contract", "USAspending"]),
+         reason=None if usaspending_ok else "API probe failed",
+     ))
+ 
+@@ -300,7 +419,6 @@
+         "barchart",
+         "Barchart (Unusual Options)",
+         barchart_ok,
+-        last=await _last_activity(["X-Factor", "barchart"]),
+         reason=None if barchart_ok else "public page probe failed",
+     ))
+ 
+@@ -309,7 +427,6 @@
+         "reddit",
+         "Reddit Signals",
+         True,
+-        last=await _last_activity(["X-Factor"]),
+         detail="OAuth" if reddit_oauth else "Public RSS (rate-limited)",
+         quality="live" if reddit_oauth else "fallback",
+     ))
+@@ -319,7 +436,6 @@
+         "stocktwits",
+         "StockTwits API",
+         stocktwits_ok,
+-        last=await _last_activity(["X-Factor"]),
+         reason=None if stocktwits_ok else "public API probe failed",
+     ))
+ 
+@@ -327,7 +443,6 @@
+         "google_trends",
+         "Google Trends",
+         True,
+-        last=await _last_activity(["X-Factor"]),
+         detail="checked inside X-Factor scans",
+         quality="unchecked",
+     ))
+@@ -344,7 +459,6 @@
+         "yahoo_news",
+         "Yahoo Finance RSS / Trending",
+         yahoo_ok,
+-        last=await _last_activity(["X-Factor"]),
+         quality=yahoo_quality,
+         detail=f"rss={yahoo_rss_ok}, trending={yahoo_trending_ok}",
+         reason=None if yahoo_ok else "RSS and trending probes failed",
+@@ -369,6 +483,23 @@
+         reason=None if tg_ok else "getMe probe failed",
+     ))
+ 
++    # Diagnostically restore the old literal activity searches. Keep the
++    # provider's last data/probe field unchanged: cached QC uses it for age
++    # and score. A matching log never establishes provider success.
++    activity_groups = {
++        "usaspending": ["contract", "USAspending"],
++        "barchart": ["X-Factor", "barchart"],
++        "reddit": ["X-Factor"], "stocktwits": ["X-Factor"],
++        "google_trends": ["X-Factor"], "yahoo_news": ["X-Factor"],
++    }
++    for item in out:
++        if not item.get("last") and item["key"] in ("edgar", "fda_pdufa"):
++            activity_groups[item["key"]] = ["EDGAR poll"] if item["key"] == "edgar" else ["Pharma scan"]
++    diagnostic = await _last_activity(activity_groups) or {}
++    if isinstance(diagnostic, dict):
++        for item in out:
++            if item["key"] in diagnostic:
++                item["activity_receipt"] = diagnostic[item["key"]]
+     return out
+ 
+ 
+@@ -448,6 +579,7 @@
+                      "reported_provider_quality":item["reported_provider_quality"],
+                      "last":item["fetched_at"],"age_minutes":item["age_minutes"],
+                      "cache_generated_at":item["cache_generated_at"],
++                     **({"activity_receipt":item["activity_receipt"]} if "activity_receipt" in item else {}),
+                      "evidence_basis":("CONFIGURATION_ONLY" if key in _CONFIG_ONLY else
+                                        "STATIC_FALLBACK" if key in _STATIC_FALLBACK else
+                                        "ACTIVITY_TIMESTAMP_NOT_PROBE" if key in _ACTIVITY_TIME else
+diff --git a/backend/services/truth_review.py b/backend/services/truth_review.py
+--- a/backend/services/truth_review.py
++++ b/backend/services/truth_review.py
+@@ -403,18 +403,17 @@
+ 
+     db = get_db()
+     jobs = integration_status.scheduled_jobs()
++    groups = {job["id"]: [job["id"], job.get("name") or job["id"]] for job in jobs}
++    activity = await integration_status.diagnostic_activity_receipts(groups, collection=db.activity_log)
+     rows = []
+     for job in jobs:
+-        name = job.get("name") or job.get("id")
+-        terms = [job.get("id", ""), name]
+-        query = {"$or": [{"message": {"$regex": str(t), "$options": "i"}} for t in terms if t]}
+-        last = await db.activity_log.find_one(query, {"_id": 0}, sort=[("ts", -1)])
++        receipt = activity[job["id"]]
+         rows.append({
+             **job,
+-            "last_seen_at": (last or {}).get("ts"),
+-            "last_seen_freshness": _freshness((last or {}).get("ts")),
+-            "last_message": (last or {}).get("message"),
+-            "last_level": (last or {}).get("level"),
++            "last_seen_at": receipt["at"],
++            "last_seen_freshness": _freshness(receipt["at"]),
++            "last_level": receipt["level"],
++            "activity_receipt": receipt,
+         })
+     errors = await db.activity_log.find(
+         {"level": {"$in": ["error", "critical"]}},
+@@ -605,11 +604,32 @@
+     }
+     parts = {key:_display_fields(systems[key], schema) for key,schema in schemas.items()}
+     jobs = systems["scheduler"].get("jobs")
+-    parts["scheduler"] = {"jobs": [
+-        _display_fields(job, {"id":"text","name":"text","cron":"text","last_seen_at":"text",
+-                             "last_seen_freshness":{"label":"text","age_hours":"number"}})
+-        for job in jobs if isinstance(job, dict)
+-    ] if isinstance(jobs,list) else None}
++    from .integration_status import activity_receipt_view
++    displayed_jobs = []
++    for job in jobs if isinstance(jobs, list) else []:
++        if not isinstance(job, dict):
++            continue
++        display = _display_fields(job, {"id":"text","name":"text","cron":"text"})
++        activity = activity_receipt_view(job.get("activity_receipt"), stamp)
++        if activity is not None and activity["at"] == job.get("last_seen_at"):
++            display["activity_receipt"] = activity
++            display["last_seen_at"] = activity["at"]
++            # Recompute diagnostic age at the retained review time; never
++            # trust an arbitrary saved freshness label or claim completion.
++            if activity["at"] is None:
++                display["last_seen_freshness"] = {"label":"unknown","age_hours":None}
++            else:
++                observed = datetime.fromisoformat(activity["at"].replace("Z", "+00:00"))
++                hours = (stamp - observed).total_seconds() / 3600
++                display["last_seen_freshness"] = {"label":"fresh" if hours <= 4 else "watch" if hours <= 26 else "stale",
++                                                  "age_hours":round(hours, 2)}
++            display["last_level"] = activity["level"]
++        else:
++            display["last_seen_at"] = None
++            display["last_seen_freshness"] = {"label":"unknown","age_hours":None}
++            display["last_level"] = None
++        displayed_jobs.append(display)
++    parts["scheduler"] = {"jobs": displayed_jobs if isinstance(jobs,list) else None}
+     parts["qc"] = qc
+     receipt.update(status="SAVED_STALE" if age > 26 else "SAVED_FRESH",
+                    generated_at=raw["generated_at"], age_hours=round(age,2))
+diff --git a/backend/tests/test_diagnostic_activity_j103.py b/backend/tests/test_diagnostic_activity_j103.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_diagnostic_activity_j103.py
+@@ -0,0 +1,198 @@
++"""Diagnostic-only literal log receipts; preserve execution/QC semantics."""
++from contextlib import asynccontextmanager
++from contextvars import ContextVar
++from copy import deepcopy
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import json
++import pytest
++import server
++
++from services import integration_status as integration, data_quality, postgres_store as store, truth_review
++from test_probe_configuration_lifecycle import setup as probe_setup
++from test_truth_review_passive_display import saved
++
++NOW = datetime(2026,12,30,15,tzinfo=timezone.utc)
++AT = "2026-12-30T14:59:00Z"
++OLDER_OFFSET = "2026-12-30T17:00:00+03:00"
++
++
++class Wire:
++    """Real adapter compiler, matcher, cursors and projection, synthetic pages."""
++    def __init__(self, monkeypatch, docs, failure=None):
++        self.docs = sorted(deepcopy(docs))
++        self.query = ContextVar("activity_query")
++        self.calls = 0
++        self.held = 0
++        self.failure = failure
++        self.queries = []
++        compiler = store._sql_filter
++
++        def compile_query(query, params):
++            self.query.set(query)
++            self.queries.append(deepcopy(query))
++            return compiler(query,params)
++
++        monkeypatch.setattr(store,"_sql_filter",compile_query)
++        monkeypatch.setattr(store,"_pool",self)
++        monkeypatch.setattr(store,"init_schema",AsyncMock(return_value=True))
++
++    @asynccontextmanager
++    async def acquire(self):
++        self.held += 1
++        try:yield self
++        finally:self.held -= 1
++
++    async def fetch(self,sql,*params):
++        assert params[0]=="activity_log"
++        self.calls += 1
++        if self.calls == self.failure:raise RuntimeError("PRIVATE_DIAGNOSTIC_DB_ERROR")
++        query=self.query.get()
++        if sql.startswith("select doc_key, payload"):
++            assert sql.endswith(f"order by doc_key limit {store.READ_BATCH_SIZE}")
++            # Regex predicates have no exact SQL compiler support; stream
++            # all rows as real adapter would, then its Python matcher.
++            last=params[-1] if "doc_key >" in sql else None
++            return [{"doc_key":k,"payload":deepcopy(doc)} for k,doc in
++                    [(k,row) for k,row in self.docs if last is None or k>last][:store.READ_BATCH_SIZE]]
++        assert "order by payload" in sql
++        rows=[row for _,row in self.docs if store._matches(row,query)]
++        rows.sort(key=lambda row:row["ts"],reverse=True)
++        return [{"payload":deepcopy(row)} for row in rows[:params[-1]]]
++
++
++def docs():
++    return [
++        ("a",{"message":"MAIN SCAN complete PRIVATE_EARLIER","ts":OLDER_OFFSET,"level":"info"}),
++        ("b",{"message":"main scan skipped PRIVATE_LATER","ts":AT,"level":"warning"}),
++        ("c",{"message":"main scan future PRIVATE","ts":"2026-12-30T16:00:00Z","level":"info"}),
++        ("d",{"message":{"text":"Main Scan"},"ts":AT,"level":"info"}),
++        ("e",{"message":"EDGAR poll failed PRIVATE_ERROR","ts":AT,"level":"ERROR"}),
++        ("f",{"message":"edgar poll valid old","ts":"2026-12-30T13:00:00Z","level":"info"}),
++        ("g",{"message":"A+B(1) observed","ts":AT,"level":"debug"}),
++        ("h",{"message":"aaab1 newer false positive","ts":"2026-12-30T14:59:59Z","level":"info"}),
++        ("i",{"message":"broken time X-Factor","ts":"naive","level":"info"}),
++    ] + [(f"other-{i:04}",{"message":"unrelated private","ts":"2026-12-30T12:00:00Z","level":"info"}) for i in range(70)]
++
++
++@pytest.mark.asyncio
++async def test_real_adapter_literal_casefold_utc_order_missing_malformed_and_receipt(monkeypatch):
++    wire=Wire(monkeypatch,docs())
++    c=store.PostgresCollection("activity_log")
++    groups={"main":["Main Scan"],"edgar":["EDGAR poll"],"literal":["A+B(1)"],"none":["Missing"],"x":["X-Factor"]}
++    result=await integration.diagnostic_activity_receipts(groups,collection=c,observed_at=NOW)
++    assert result["main"]["at"]==AT and result["main"]["level"]=="warning"
++    assert result["main"]["status"]=="PARTIAL" and result["main"]["invalid_match_count"]==2
++    assert result["edgar"]["at"]==AT and result["edgar"]["level"]=="error"
++    assert result["literal"]["at"]==AT and result["literal"]["status"]=="MATCHED"
++    assert result["none"]["at"] is None and result["none"]["status"]=="NO_MATCH"
++    assert result["x"]["at"] is None and result["x"]["status"]=="UNVERIFIED"
++    assert "PRIVATE" not in str(result) and "completion" in result["main"]["basis"].lower()
++    assert all("$options" not in json.dumps(q) for q in wire.queries)
++    assert len(wire.queries)==1 and wire.calls==3 and wire.held==0
++    assert integration.activity_receipt_view(result["main"],NOW)==result["main"]
++    assert integration.activity_receipt_view(result["main"]|{"at":"2026-12-30T16:00:00Z"},NOW) is None
++
++
++@pytest.mark.asyncio
++async def test_equivalent_utc_ties_never_choose_a_conflicting_log_level(monkeypatch):
++    tie = "2026-12-30T17:59:00+03:00"
++    rows = [
++        ("a", {"message":"Tie A / superseded / same", "ts":tie, "level":"info"}),
++        ("b", {"message":"Tie A / superseded", "ts":AT, "level":"error"}),
++        ("c", {"message":"superseded", "ts":"2026-12-30T14:59:30Z", "level":"warning"}),
++        ("d", {"message":"same", "ts":AT, "level":"info"}),
++    ]
++    wire = Wire(monkeypatch, rows)
++    c = store.PostgresCollection("activity_log")
++    result = await integration.diagnostic_activity_receipts(
++        {"tie":["Tie A"], "newer":["superseded"], "same":["same"]},collection=c,observed_at=NOW)
++    assert result["tie"]["status"] == "PARTIAL" and result["tie"]["level"] is None
++    assert result["tie"]["at"] == tie and result["tie"]["ambiguous_tie_count"] == 1
++    assert result["tie"]["invalid_match_count"] == 0
++    assert integration.activity_receipt_view(result["tie"],NOW) == result["tie"]
++    assert integration.activity_receipt_view(result["tie"] | {"level":"info"},NOW) is None
++    assert result["newer"]["status"] == "MATCHED" and result["newer"]["level"] == "warning"
++    assert result["newer"]["ambiguous_tie_count"] == 0
++    assert result["same"]["status"] == "MATCHED" and result["same"]["level"] == "info"
++    assert wire.held == 0
++
++
++@pytest.mark.asyncio
++async def test_midstream_failure_invalidates_diagnostic_result_not_provider_state(monkeypatch):
++    wire=Wire(monkeypatch,docs(),failure=2)
++    c=store.PostgresCollection("activity_log")
++    result=await integration.diagnostic_activity_receipts({"scan":["Main Scan"]},collection=c,observed_at=NOW)
++    assert result["scan"]["status"]=="UNAVAILABLE" and result["scan"]["at"] is None
++    assert wire.held==0
++
++
++@pytest.mark.asyncio
++async def test_actual_scheduler_truth_and_passive_review_keep_activity_not_completion(monkeypatch):
++    wire=Wire(monkeypatch,docs())
++    c=store.PostgresCollection("activity_log")
++    monkeypatch.setattr(truth_review,"get_db",lambda:SimpleNamespace(activity_log=c))
++    monkeypatch.setattr(integration,"scheduled_jobs",lambda:[
++        {"id":"main_scans","name":"Main Scan","cron":"8:00"}, {"id":"not_seen","name":"Missing","cron":"9:00"}])
++    # Actual scheduler producer reads only retained log rows. Future time
++    # relative to this observed run is independently validated in helper test.
++    result=await truth_review._scheduler_truth()
++    assert result["jobs"][0]["activity_receipt"]["basis"]=="RETAINED_LITERAL_ACTIVITY_NOT_COMPLETION"
++    assert result["jobs"][0]["last_seen_at"] is not None
++    assert result["jobs"][1]["last_seen_at"] is None
++    assert "last_message" not in result["jobs"][0]
++    assert result["recent_errors"]==[] or isinstance(result["recent_errors"],list)
++    doc=saved(age=0)
++    doc["generated_at"]=datetime.now(timezone.utc).isoformat()
++    doc["systems"]["scheduler"]=result
++    before=deepcopy(doc)
++    db=SimpleNamespace(bot_state=SimpleNamespace(find_one=AsyncMock(return_value=doc),update_one=AsyncMock()))
++    monkeypatch.setattr(truth_review,"get_db",lambda:db)
++    response=await server.truth_review_overview()
++    job=response["systems"]["scheduler"]["jobs"][0]
++    assert job["activity_receipt"]["basis"]=="RETAINED_LITERAL_ACTIVITY_NOT_COMPLETION"
++    assert "PRIVATE" not in str(response)
++    assert doc==before
++    db.bot_state.update_one.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_actual_integration_producer_keeps_age_status_score_and_gate_unaffected(monkeypatch):
++    original=integration._last_activity
++    _,_,_,_,_,db=probe_setup(monkeypatch)
++    monkeypatch.setattr(integration,"_now_iso",lambda:NOW.isoformat())
++    monkeypatch.setattr(data_quality,"_now",lambda:NOW)
++    monkeypatch.setattr(data_quality,"_now_iso",lambda:NOW.isoformat())
++    baseline=await data_quality._integration_rows(force_probe=True)
++    wire=Wire(monkeypatch,docs())
++    c=store.PostgresCollection("activity_log")
++    monkeypatch.setattr(integration,"get_db",lambda:SimpleNamespace(activity_log=c))
++    async def fixed_activity(groups):
++        return await integration.diagnostic_activity_receipts(groups,collection=c,observed_at=NOW)
++    monkeypatch.setattr(integration,"_last_activity",fixed_activity)
++    updated=await data_quality._integration_rows(force_probe=True)
++    assert [{k:v for k,v in row.items() if k!="activity_receipt"} for row in updated]==baseline
++    edgar=next(row for row in updated if row["key"]=="integration:edgar")
++    assert edgar["fetched_at"] is None
++    assert edgar["activity_receipt"]["at"]==AT and edgar["activity_receipt"]["level"]=="error"
++    assert data_quality._cached_integration_row(edgar)["score"]==data_quality._cached_integration_row(next(row for row in baseline if row["key"]=="integration:edgar"))["score"]
++    payload=db.bot_state.update_one.await_args.args[1]["$set"]
++    db.bot_state.find_one.return_value=payload
++    passive=await server.admin_integration_status()
++    restored=next(row for row in passive["integrations"] if row["key"]=="edgar")
++    assert restored["last"] is None and restored["ok"] is None
++    assert restored["activity_receipt"]["at"]==AT and restored["activity_receipt"]["level"]=="error"
++    assert "PRIVATE" not in str(passive)
++    # Helper remains compatible with scalar private callers.
++    monkeypatch.setattr(integration,"_last_activity",original)
++    assert await integration._last_activity(["EDGAR poll"])==AT
++
++
++def test_invalid_retained_activity_cannot_qualify_provider_evidence():
++    raw={"basis":"RETAINED_LITERAL_ACTIVITY_NOT_COMPLETION","status":"MATCHED",
++         "at":AT,"checked_at":NOW.isoformat(),"invalid_match_count":0,"level":"error"}
++    for changed in ({"basis":"provider_success"},{"checked_at":"2026-12-31T12:00:00Z"},
++                    {"status":"MATCHED","at":None},{"invalid_match_count":False},
++                    {"status":"NO_MATCH","at":AT},{"status":"PARTIAL","invalid_match_count":0}):
++        assert integration.activity_receipt_view(raw|changed,NOW) is None
+diff --git a/frontend/src/components/CommandCenterPage.jsx b/frontend/src/components/CommandCenterPage.jsx
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -7,6 +7,7 @@
+ import { useEffect, useMemo, useRef, useState } from "react";
+ import { Download, Search, RefreshCw } from "lucide-react";
+ import useDisplayBatch from "../hooks/useDisplayBatch";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import { Link } from "react-router-dom";
+ import { API } from "../config";
+ import { toast } from "sonner";
+@@ -18,7 +19,7 @@
+ const { accent, accent2, dim, muted, labelLight, hairline, pageBg } = tokens;
+ 
+ function finiteValue(value) {
+-  if (value == null || typeof value === "boolean" || String(value).trim() === "") return null;
++  if (!(typeof value === "number" || (typeof value === "string" && value.trim()))) return null;
+   const number = Number(value);
+   return Number.isFinite(number) ? number : null;
+ }
+@@ -307,9 +308,24 @@
+   return { time: row?.ts || row?.created_at || row?.at, type, symbol, message, status };
+ }
+ 
++function scanProjection(previous, data, scope) {
++  const prior = previous.scope === scope && ["OBSERVED", "LAST_LOADED"].includes(previous.state) ? previous.rows : [];
++  // Batch scope reset publishes null; never retain a different transport's rows.
++  if (data == null) return { rows: [], state: "UNKNOWN", scope };
++  if (data.ok === false || !Array.isArray(data.results)) {
++    return { rows: prior, state: prior.length ? "LAST_LOADED" : "UNKNOWN", scope };
++  }
++  const rows = data.results.filter(row => row && typeof row === "object" && !Array.isArray(row)
++    && typeof row.ticker === "string" && row.ticker.trim());
++  const partial = rows.length !== data.results.length || rows.some(row => row.signals != null
++    && (!Array.isArray(row.signals) || row.signals.some(signal => typeof signal !== "string")));
++  if (partial && !rows.length && prior.length) return { rows: prior, state: "LAST_LOADED", scope };
++  return { rows, state: partial ? "PARTIAL" : "OBSERVED", scope };
++}
++
+ export default function CommandCenterPage() {
+   const [status, setStatus] = useState(null);
+-  const [scan, setScan] = useState(null);
++  const [scan, setScan] = useState({ rows: [], state: "UNKNOWN" });
+   const [scanFunnel, setScanFunnel] = useState(null);
+   const [admin, setAdmin] = useState(null);
+   const [manualIntegration, setManualIntegration] = useState(null);
+@@ -329,7 +345,7 @@
+   const [completed, setCompleted] = useState([]);
+   const [workspaceView, setWorkspaceView] = useState("overview");
+   const displayReads = useMemo(() => [
+-    ["/status", setStatus, "Terminal status"], ["/scan/latest", setScan, "Latest scan"],
++    ["/status", setStatus, "Terminal status"], ["/scan/latest", data => { const scope = displaySessionIdentity(); setScan(previous => scanProjection(previous, data, scope)); }, "Latest scan"],
+     ["/position_monitor/latest", setPositionMonitor, "Portfolio monitor"], ["/portfolio_manager/latest", setPm, "Portfolio Manager"],
+     ["/scan/funnel/today", setScanFunnel, "Today's scan funnel"], ["/admin/integration_status", setAdmin, "Integrations"],
+     ["/system/health", setHealth, "System health"], ["/execution_gate/overview", setExecutionGate, "Execution gate"],
+@@ -387,7 +403,7 @@
+   const gateDecision = gateView.label;
+   const gateColor = gateView.color;
+   const topSignals = useMemo(() => {
+-    const rows = [...(scan?.results || [])];
++    const rows = [...scan.rows];
+     rows.sort((a, b) => (finiteValue(b.signal_score) ?? -Infinity) - (finiteValue(a.signal_score) ?? -Infinity));
+     return rows.slice(0, 5);
+   }, [scan]);
+@@ -502,7 +518,7 @@
+         </OpsPanel>
+ 
+         <OpsPanel title="TOP SCANNER OUTPUT" action={<Link to="/scanner" style={tinyLink}>SCANNER</Link>}>
+-          <TopScanner rows={topSignals} />
++          <TopScanner rows={topSignals} state={readStates["/scan/latest"]?.error ? (topSignals.length ? "LAST_LOADED" : "UNKNOWN") : scan.state} />
+         </OpsPanel>
+ 
+         <OpsPanel title="SYSTEM STATE" action={<Link to="/settings" style={tinyLink}>SETTINGS</Link>}>
+@@ -889,14 +905,20 @@
+   );
+ }
+ 
+-function TopScanner({ rows }) {
+-  return !rows.length ? <Empty text="No latest scan rows. Run Full Signal Scan." /> : rows.map(r => (
++function TopScanner({ rows, state }) {
++  const message = state === "PARTIAL" ? "Latest scan rows incomplete; valid returned rows only."
++    : state === "LAST_LOADED" ? "Latest scan unavailable; showing last loaded rows."
++    : state === "UNKNOWN" ? "Latest scan rows unavailable." : null;
++  return <>
++    {message && <div role="status" style={{ color: muted }}>{message}</div>}
++    {!rows.length && state === "OBSERVED" && <Empty text="No latest scan rows. Run Full Signal Scan." />}
++    {rows.map(r => (
+     <Link key={r.ticker} to={`/ticker/${r.ticker}`} style={scannerRow}>
+       <span style={{ color: accent, fontWeight: 900 }}>${r.ticker}</span>
+       <span style={{ color: "#fff" }}>{finiteValue(r.signal_score) ?? "--"}/10</span>
+-      <span style={{ color: muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{(r.signals || []).slice(0, 3).join(" / ")}</span>
++      <span style={{ color: muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{Array.isArray(r.signals) ? r.signals.filter(signal => typeof signal === "string").slice(0, 3).join(" / ") : ""}</span>
+     </Link>
+-  ));
++  ))}</>;
+ }
+ 
+ function SystemState({ scannerState, pmState, tradeFloorState, pmSummary, health, backendRefresh }) {
+diff --git a/frontend/src/components/DiagnosticActivityReceipt.test.jsx b/frontend/src/components/DiagnosticActivityReceipt.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/DiagnosticActivityReceipt.test.jsx
+@@ -0,0 +1,30 @@
++import { integrationRowView } from "./IntegrationReceipt";
++const at="2026-12-30T14:59:00Z",checked="2026-12-30T15:00:00Z";
++const receipt={display_only:true,source:"bot_state.data_quality_integrations_cache",cache_generated_at:checked,observed_at:checked};
++const row={key:"edgar",display_only:true,status:"UNVERIFIED",last:null,cache_generated_at:checked,
++  activity_receipt:{basis:"RETAINED_LITERAL_ACTIVITY_NOT_COMPLETION",status:"MATCHED",at,checked_at:checked,level:"error",invalid_match_count:0}};
++test("matching activity is separate from actual provider quality and not success",()=>{
++  const view=integrationRowView(row,receipt);
++  expect(view.last).toBeNull();
++  expect(view.label).toContain("UNKNOWN");
++  expect(view.activityAt).toBe(at);
++  expect(view.detail).toContain("error");
++  expect(view.detail).toContain("not proof of success");
++});
++test.each([
++  {status:"MATCHED",at:null},{basis:"provider_success"},{checked_at:"2026-12-31T15:00:00Z"},
++  {status:"MATCHED",invalid_match_count:1},{status:"NO_MATCH",at},{invalid_match_count:false}
++])("malformed diagnostic does not promote activity %p",change=>{
++  const view=integrationRowView({...row,activity_receipt:{...row.activity_receipt,...change}},receipt);
++  expect(view.activityAt).toBeNull();
++  expect(view.activityStatus).toBeNull();
++  expect(view.label).toContain("UNKNOWN");
++});
++
++test("a conflicting same-instant activity does not present either log level",()=>{
++  const view=integrationRowView({...row,activity_receipt:{...row.activity_receipt,status:"PARTIAL",level:null,ambiguous_tie_count:1}},receipt);
++  expect(view.activityAt).toBe(at);
++  expect(view.activityLevel).toBeNull();
++  expect(view.activityStatus).toBe("PARTIAL");
++  expect(view.detail).toContain("partial coverage");
++});
+diff --git a/frontend/src/components/FrontendConnectivityAudit.test.jsx b/frontend/src/components/FrontendConnectivityAudit.test.jsx
+--- a/frontend/src/components/FrontendConnectivityAudit.test.jsx
++++ b/frontend/src/components/FrontendConnectivityAudit.test.jsx
+@@ -106,3 +106,38 @@
+   expect(toast.mock.calls.some(([s])=>String(s).includes("FULL SIGNAL SCAN FAILED"))).toBe(true);
+   await act(async()=>{root.unmount();await flush()});el.remove();jest.restoreAllMocks();
+ });
++
++test.each([{results:{}},{results:[null,{ticker:"TEST",signal_score:50}]}])("J102 inventory gap: malformed scan results %p must not crash Command Center",async(scan)=>{
++  mockPath="/"; axios.defaults.headers.common.Authorization="fixture-gap-"+serial++;
++  displayResource("/reset-command").dispose();
++  axios.get.mockImplementation(async(url)=>({data:url.includes("/scan/latest")?scan:(positive[new URL(url,"http://fixture.invalid").pathname.slice(4)]??{})}));
++  axios.post.mockReset();
++  const el=document.createElement("div");document.body.append(el);const root=createRoot(el);
++  const {default:CommandCenter}=await pages[0].load();
++  let exception=null;
++  try {await act(async()=>{root.render(<CommandCenter/>);await flush()});}
++  catch(e){exception=String(e)}
++  await act(async()=>{root.unmount();await flush()});el.remove();
++  expect(exception).toBeNull();
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("J102 inventory gap: warm malformed scan retains valid rows and partial response shows valid neighbours",async()=>{
++  mockPath="/"; axios.defaults.headers.common.Authorization="fixture-gap-"+serial++;
++  displayResource("/reset-command").dispose();
++  let scan={results:[{ticker:"KEEP",signal_score:50,signals:["Fixture"]}]};
++  axios.get.mockImplementation(async(url)=>({data:url.includes("/scan/latest")?scan:(positive[new URL(url,"http://fixture.invalid").pathname.slice(4)]??{})}));
++  const el=document.createElement("div");document.body.append(el);const root=createRoot(el);
++  const {default:CommandCenter}=await pages[0].load();
++  await act(async()=>{root.render(<CommandCenter/>);await flush()});
++  expect(el.textContent).toContain("$KEEP");
++  scan={results:{}};
++  await act(async()=>{await displayResource("/api/scan/latest").refresh(true,2);await flush()});
++  expect(el.textContent).toContain("$KEEP");
++  expect(el.textContent).toContain("Latest scan unavailable; showing last loaded rows.");
++  scan={results:[null,{ticker:"NEIGHBOR",signals:{toString:null,valueOf:null},signal_score:{toString:null,valueOf:null}}]};
++  await act(async()=>{await displayResource("/api/scan/latest").refresh(true,2);await flush()});
++  expect(el.textContent).toContain("$NEIGHBOR");
++  expect(el.textContent).toContain("Latest scan rows incomplete");
++  await act(async()=>{root.unmount();await flush()});el.remove();
++});
+diff --git a/frontend/src/components/IntegrationReceipt.jsx b/frontend/src/components/IntegrationReceipt.jsx
+--- a/frontend/src/components/IntegrationReceipt.jsx
++++ b/frontend/src/components/IntegrationReceipt.jsx
+@@ -25,10 +25,23 @@
+   const status=!timed||row.status==="UNVERIFIED"?"UNKNOWN":row.status==="SAVED"?"SAVED": "SAVED QC "+row.status;
+   const configured=configurationOnly.includes(row.key);
+   const label=(failed?"LAST LOADED · ":"")+status+(configured?" · CONFIGURATION ONLY":quality?" · "+quality:reported?" · QC "+reported:"");
++  const a=row.activity_receipt;
++  const matched=["MATCHED","PARTIAL"].includes(a?.status);
++  const tieCount=a?.ambiguous_tie_count??0;
++  const aValid=a?.basis==="RETAINED_LITERAL_ACTIVITY_NOT_COMPLETION" && ["MATCHED","PARTIAL","UNVERIFIED","NO_MATCH","UNAVAILABLE"].includes(a.status)
++    && Number.isInteger(a.invalid_match_count)&&a.invalid_match_count>=0&&Number.isInteger(tieCount)&&tieCount>=0
++    && (["PARTIAL","UNVERIFIED"].includes(a.status)===(a.invalid_match_count>0||tieCount>0))
++    && (!tieCount||(a.status==="PARTIAL"&&a.level==null))
++    && stamp(a.checked_at)&&stamp(row.cache_generated_at)&&stamp(receipt.cache_generated_at)&&stamp(receipt.observed_at)
++    && row.cache_generated_at===receipt.cache_generated_at&&Date.parse(a.checked_at)<=Date.parse(receipt.cache_generated_at)&&Date.parse(receipt.cache_generated_at)<=Date.parse(receipt.observed_at)
++    && (matched ? stamp(a.at)&&Date.parse(a.at)<=Date.parse(a.checked_at) : a.at==null);
++  const activityAt=aValid&&["MATCHED","PARTIAL"].includes(a.status)&&stamp(a.at)?a.at:null;
++  const activityLevel=activityAt&&["info","warning","warn","error","critical","debug"].includes(a.level)?a.level:null;
++  const activityDetail=aValid?(activityAt?" · Retained matching activity "+activityAt+(activityLevel?" ("+activityLevel+")":"")+(a.status==="PARTIAL"?" · partial coverage":"")+"; not proof of success":" · Matching activity "+a.status+"; not proof of success"):"";
+   const basis=configured?"Configuration observation, not a provider probe":
+     row.evidence_basis==="ACTIVITY_TIMESTAMP_NOT_PROBE"?"Saved source activity time, not probe time":"Retained QC evidence only; not a current provider probe";
+   return {label,color:row.status==="DOWN"&&timed?"#f87171":"#fbbf24",last:timed?row.last:null,
+-    detail:basis};
++    detail:basis+activityDetail,activityAt,activityLevel,activityStatus:aValid?a.status:null};
+ }
+ 
+ // Manual refresh remains explicit. Keep its returned summary separate from
+diff --git a/frontend/src/components/SettingsPage.jsx b/frontend/src/components/SettingsPage.jsx
+--- a/frontend/src/components/SettingsPage.jsx
++++ b/frontend/src/components/SettingsPage.jsx
+@@ -323,7 +323,10 @@
+                 padding:"6px 0",borderBottom:hairline,fontSize:10,gap:8,alignItems:"center"}}>
+                 <span style={{color:labelLight}}>{displayText(i.name)}</span>
+                 <span style={{color:view.color,fontWeight:700,fontSize:9}}>{view.label}</span>
+-                <span style={{color:dim,fontSize:9}}>{view.last ? view.last.slice(5,16) : "UNKNOWN"}</span>
++                <span style={{color:dim,fontSize:9}}>{view.last ? view.last.slice(5,16) : "UNKNOWN"}
++                  {view.activityAt && <div title="Retained matching activity; not proof of provider success">ACTIVITY {view.activityAt.slice(5,16)}{view.activityLevel ? " · "+view.activityLevel.toUpperCase() : ""}</div>}
++                  {!view.activityAt && view.activityStatus && <div>ACTIVITY {view.activityStatus}</div>}
++                </span>
+               </div>;
+             })}
+         </Card>
+diff --git a/frontend/src/components/TradeFloorPage.jsx b/frontend/src/components/TradeFloorPage.jsx
+--- a/frontend/src/components/TradeFloorPage.jsx
++++ b/frontend/src/components/TradeFloorPage.jsx
+@@ -1,13 +1,17 @@
+ import PublicProtection from "./PublicProtection";
+-import { useCallback, useEffect, useRef, useState } from "react";
++import { useCallback, useLayoutEffect, useRef, useState } from "react";
+ import axios from "axios";
+ import { API } from "../config";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ 
+ const { accent, accent2, dim, muted, labelLight, hairline, cardBg } = tokens;
+ const record = value => value && typeof value === "object" && !Array.isArray(value);
+ const rows = value => Array.isArray(value) ? value.filter(record) : [];
++const validIdentity = v => typeof v === "string" && Boolean(v.trim());
++const completeRows = (value, identity) => Array.isArray(value) && value.every(row => record(row) && validIdentity(row[identity]));
++const validResult = result => result.status === "fulfilled" && record(result.value.data) && result.value.data.ok !== false;
+ const texts = value => Array.isArray(value) ? value.filter(x => typeof x === "string") : [];
+ const num = value => (typeof value === "number" || (typeof value === "string" && value.trim())) && Number.isFinite(Number(value)) ? Number(value) : null;
+ const fixed = (value, digits = 2) => num(value) == null ? "-" : num(value).toFixed(digits);
+@@ -51,21 +55,32 @@
+     const request = path => axios.get(`${API}${path}`, { signal: controller.signal, timeout: 15000 });
+     const results = await Promise.allSettled([request("/trade_floor/account"), request("/trade_floor/positions"), request("/trade_floor/regime"), request("/trade_floor/history")]);
+     if (controller.signal.aborted) return;
+-    const malformed = results.some((result, i) => result.status === "fulfilled" && (!record(result.value.data) || (i === 1 && [result.value.data.db_positions, result.value.data.live_alpaca].some(value => !Array.isArray(value) || rows(value).length !== value.length)) || (i === 3 && (!Array.isArray(result.value.data.trades) || rows(result.value.data.trades).length !== result.value.data.trades.length))));
+-    setLoadError(malformed || results.some(result => result.status === "rejected"));
++    const valid = results.map(validResult);
++    const positionPayload = valid[1] ? results[1].value.data : null;
++    const historyPayload = valid[3] ? results[3].value.data : null;
++    valid[1] = Boolean(positionPayload && completeRows(positionPayload.db_positions, "ticker") && completeRows(positionPayload.live_alpaca, "symbol"));
++    valid[3] = Boolean(historyPayload && completeRows(historyPayload.trades, "ticker"));
++    setLoadError(valid.some(value => !value));
+     setLoading(false);
+-    if (results[0].status === "fulfilled") setAccount(results[0].value.data);
+-    if (results[1].status === "fulfilled") {
+-      const payload = results[1].value.data || {};
+-      setPositions(rows(payload.db_positions));
+-      setLiveAlpaca(rows(payload.live_alpaca));
+-      setPositionsReady(Array.isArray(payload.db_positions) && Array.isArray(payload.live_alpaca));
+-      setScanLog(payload.last_scan_log);
++    if (valid[0]) setAccount(results[0].value.data);
++    if (valid[1]) {
++      setPositions(positionPayload.db_positions);
++      setLiveAlpaca(positionPayload.live_alpaca);
++      setScanLog(positionPayload.last_scan_log);
+     }
+-    if (results[2].status === "fulfilled") setRegime(results[2].value.data);
+-    if (results[3].status === "fulfilled") { setHistory(rows(results[3].value.data?.trades)); setHistoryReady(Array.isArray(results[3].value.data?.trades)); }
++    setPositionsReady(valid[1]);
++    if (valid[2]) setRegime(results[2].value.data);
++    if (valid[3]) setHistory(historyPayload.trades);
++    setHistoryReady(valid[3]);
+   }, []);
+-  useEffect(() => { mountedRef.current = true; reload(); return () => { mountedRef.current = false; requestRef.current?.abort(); clearTimeout(reloadTimer.current); }; }, [reload]);
++  const session = displaySessionIdentity();
++  useLayoutEffect(() => {
++    // Prior rows are retained only during a same-scope refresh.
++    setAccount(null); setPositions([]); setLiveAlpaca([]); setScanLog(null);
++    setRegime(null); setHistory([]); setPositionsReady(false); setHistoryReady(false); setLoadError(false);
++    mountedRef.current = true; reload();
++    return () => { mountedRef.current = false; requestRef.current?.abort(); clearTimeout(reloadTimer.current); };
++  }, [reload, session]);
+   const scheduleReload = () => {
+     if (!mountedRef.current) return;
+     clearTimeout(reloadTimer.current);
+@@ -130,7 +145,7 @@
+   const pending = db.filter(p => p.fill_status === "PENDING");
+   return (
+     <>
+-      <Card title={`OPEN POSITIONS · ${positions.length}`}>
++      <Card title={`OPEN POSITIONS · ${available ? positions.length : "UNAVAILABLE"}`}>
+         {!positions.length ? <div style={{ color: muted, padding: 20 }}>{available ? "No positions returned by the legacy API." : "Legacy positions unavailable."}</div> : (
+           <div style={{ overflowX: "auto" }}><table style={{ width: "100%", minWidth: 700, borderCollapse: "collapse" }}>
+             <thead><tr>
+@@ -169,7 +184,7 @@
+           </table></div>
+         )}
+       </Card>
+-      <Card title={`PENDING ORDERS · ${pending.length}`}>
++      <Card title={`PENDING ORDERS · ${available ? pending.length : "UNAVAILABLE"}`}>
+         {!pending.length ? <div style={{ color: muted, padding: 20 }}>{available ? "No pending orders returned by the legacy API." : "Pending orders unavailable."}</div> : (
+           <div style={{ overflowX: "auto" }}><table style={{ width: "100%", minWidth: 650, borderCollapse: "collapse" }}>
+             <thead><tr>
+@@ -261,7 +276,7 @@
+         <Stat label="START" value={`$${startBal}`} sub="DISPLAY BASELINE" color={dim} />
+         <Stat label="CURRENT" value={money(cur)} sub="EQUITY" color={accent} accentBar />
+         <Stat label="RETURN" value={pctText(totalRet)} sub="VS $1000 BASELINE" color={pnlColor(totalRet)} />
+-        <Stat label="WIN RATE" value={winRate == null ? "-" : `${fixed(winRate * 100, 0)}%`} sub={`${wins}/${measured.length} MEASURED`} color={winRate == null ? muted : "#4ade80"} />
++        <Stat label="WIN RATE" value={winRate == null ? "-" : `${fixed(winRate * 100, 0)}%`} sub={available ? `${wins}/${measured.length} MEASURED` : "LAST LOADED / UNAVAILABLE"} color={winRate == null ? muted : "#4ade80"} />
+         <Stat label="TRADES" value={available ? history.length : "-"} sub="CLOSED" color={labelLight} />
+       </div>
+       <Card title="CLOSED TRADES · BY COMBO">
+diff --git a/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx b/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx
+--- a/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx
++++ b/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx
+@@ -103,3 +103,36 @@
+   expect(card.textContent).toContain("Coverage unverified");
+   expect(card.textContent).not.toContain("VERIFIED CLEAR");
+ });
++
++test.each([false,true])("J102 inventory gap: malformed legacy positions preserves warm last-good (softfail=%s)",async(softfail)=>{
++  let broken=false;
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/positions")?
++    broken?{...(softfail?{ok:false}:{}),db_positions:[null],live_alpaca:[null]}:{db_positions:[],live_alpaca:[{symbol:"TEST",qty:1,market_value:10}]}:
++    url.includes("/history")?{trades:[]}:{} }));
++  await act(async()=>{root.render(<TradeFloorPage/>);await flush()});
++  expect(container.textContent).toContain("LIVE POS1");
++  expect(container.querySelector('[data-testid="tf-close-TEST"]')).not.toBeNull();
++  broken=true;
++  await act(async()=>{window.dispatchEvent(new Event("case-capital:display-refresh"));await flush()});
++  expect(container.textContent).toContain("refresh incomplete");
++  expect(container.querySelector('[data-testid="tf-close-TEST"]')).not.toBeNull();
++  expect(container.textContent).not.toContain("LIVE POS0");
++});
++
++test.each([false,true])("J102 inventory gap: cold malformed positions/history never assert empty (softfail=%s)",async(softfail)=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/positions")?{...(softfail?{ok:false}:{}),db_positions:[null],live_alpaca:[null]}:url.includes("/history")?{...(softfail?{ok:false}:{}),trades:[null]}:{}}));
++  await act(async()=>{root.render(<TradeFloorPage/>);await flush()});
++  expect(container.textContent).toContain("Legacy positions unavailable.");
++  expect(container.textContent).not.toContain("LIVE POS0");
++  await click("JOURNAL");
++  expect(container.textContent).toContain("Journal history unavailable.");
++  expect(container.textContent).not.toContain("No journal entries returned.");
++});
++test("J102 inventory gap: valid empty positions/history remain observed",async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/positions")?{db_positions:[],live_alpaca:[]}:url.includes("/history")?{trades:[]}:{}}));
++  await act(async()=>{root.render(<TradeFloorPage/>);await flush()});
++  expect(container.textContent).toContain("LIVE POS0");
++  expect(container.textContent).toContain("No positions returned by the legacy API.");
++  await click("JOURNAL");
++  expect(container.textContent).toContain("No journal entries returned.");
++});
+diff --git a/frontend/src/components/TruthReviewPage.jsx b/frontend/src/components/TruthReviewPage.jsx
+--- a/frontend/src/components/TruthReviewPage.jsx
++++ b/frontend/src/components/TruthReviewPage.jsx
+@@ -293,17 +293,22 @@
+           </Card>
+ 
+           <Card title="SCHEDULER / PACKETS">
++            <div style={{color:muted,fontSize:10}}>Retained matching log activity only; not a verified job completion.</div>
+             <div style={rowStack}>
+-              {records(systems.scheduler?.jobs).slice(0, 8).map(job => (
+-                <div key={job.id} style={jobRow}>
++              {records(systems.scheduler?.jobs).slice(0, 8).map(job => {
++                const a=job.activity_receipt;
++                const activityKnown=a?.basis==="RETAINED_LITERAL_ACTIVITY_NOT_COMPLETION" && ["MATCHED","PARTIAL","UNVERIFIED","NO_MATCH","UNAVAILABLE"].includes(a.status);
++                const activityMatched=activityKnown&&["MATCHED","PARTIAL"].includes(a.status)&&a.at===job.last_seen_at && typeof a.at==="string"&&Number.isFinite(Date.parse(a.at));
++                const level=activityMatched&&["info","warning","warn","error","critical","debug"].includes(job.last_level)?job.last_level:null;
++                return <div key={job.id} style={jobRow}>
+                   <div>
+                     <div style={jobName}>{text(job.name)}</div>
+                     <div style={jobCron}>{text(job.cron)}</div>
+                   </div>
+-                  <div style={{ color: muted, fontWeight: 900 }}>{text(job.last_seen_freshness?.label || "unseen")}</div>
+-                  <div style={jobCron}>{shortStamp(job.last_seen_at)}</div>
+-                </div>
+-              ))}
++                  <div style={{ color: muted, fontWeight: 900 }}>{text(activityKnown?a.status:"UNVERIFIED")} · {text(activityMatched&&["fresh","watch","stale"].includes(job.last_seen_freshness?.label)?job.last_seen_freshness.label:"unseen")}{level ? " · "+text(level) : ""}</div>
++                  <div style={jobCron}>{shortStamp(activityMatched?job.last_seen_at:null)}</div>
++                </div>;
++              })}
+               <div style={{ height: 1, background: "rgba(255,255,255,0.06)" }} />
+               {records(packets).slice(0, 4).map(row => (
+                 <div key={`${row.week_of}-${row.generated_at}`} style={packetRow}>
