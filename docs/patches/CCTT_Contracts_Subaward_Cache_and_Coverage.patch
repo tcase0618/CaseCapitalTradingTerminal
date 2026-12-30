@@ -1,0 +1,970 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -2334,25 +2334,11 @@
+ 
+ @api.get("/contracts/sub_awards")
+ async def contracts_sub_awards(award_id: str):
+-    """Returns subcontractors under a prime award. Cached 24h per prime."""
+-    db = get_db()
+-    cached = await db.subaward_cache.find_one({"_id": award_id})
+-    if cached:
+-        try:
+-            age_hours = (datetime.now(timezone.utc) -
+-                          datetime.fromisoformat(cached["fetched_at"])).total_seconds() / 3600
+-        except Exception:
+-            age_hours = 9999
+-        if age_hours < 24:
+-            return {"sub_awards": cached["sub_awards"], "cached": True}
+-    rows = await usaspending.fetch_sub_awards(award_id)
+-    await db.subaward_cache.update_one(
+-        {"_id": award_id},
+-        {"$set": {"sub_awards": rows,
+-                   "fetched_at": datetime.now(timezone.utc).isoformat()}},
+-        upsert=True,
+-    )
+-    return {"sub_awards": rows, "cached": False}
++    """Observed or retained subcontractor rows; receipt is not a census."""
++    rows, receipt = await usaspending.display_subawards(award_id)
++    return {"sub_awards": rows, "cached": receipt["cache_status"] == "CACHED",
++            "sub_awards_receipt": {**receipt, "mapped_rows": sum(bool(row.get("ticker")) for row in rows) if receipt["status"] in ("OBSERVED", "PARTIAL") else None,
++                                   "display_rows": len(rows)}}
+ 
+ 
+ @api.get("/gov/intel")
+diff --git a/backend/services/usaspending.py b/backend/services/usaspending.py
+--- a/backend/services/usaspending.py
++++ b/backend/services/usaspending.py
+@@ -11,6 +11,9 @@
+ """
+ from __future__ import annotations
+ import asyncio
++import copy
++import hashlib
++import json
+ import logging
+ import math
+ import re
+@@ -759,6 +762,210 @@
+     return out
+ 
+ 
++_SUBAWARD_VERSION = "GOV_SUBAWARD_DISPLAY_V2"
++
++
++def _subaward_id(value):
++    if isinstance(value, str) and value and value == value.strip():
++        return value
++    if type(value) is int and value > 0:
++        return value
++    return None
++
++
++def _subaward_key(award_id):
++    # Namespace and type bind the exact endpoint parameter, never issuer,
++    # complete population, or the globally unique prime-award assertion.
++    return "subaward-v2:" + hashlib.sha256(json.dumps(award_id, separators=(",", ":")).encode()).hexdigest()
++
++
++def _subaward_receipt(award_id, status, *, reason=None, source_rows=None, invalid=0, duplicates=0):
++    return {"version": _SUBAWARD_VERSION, "source": "usaspending_subawards",
++            "requested_award_id": award_id, "status": status, "reason": reason,
++            "observed_at": datetime.now(timezone.utc).isoformat(),
++            "returned_source_rows": source_rows, "invalid_rows": invalid,
++            "duplicate_ids": duplicates, "mapped_rows": None,
++            "cache_status": "NOT_CACHED", "population_complete": False,
++            "research_only": True, "execution_effect": "none"}
++
++
++async def _fetch_display_subawards(award_id):
++    payload = {"award_id": award_id, "limit": 100, "page": 1, "sort": "amount", "order": "desc"}
++    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
++        data = await _post(client, "/subawards/", payload)
++    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
++        return [], _subaward_receipt(award_id, "UNAVAILABLE", reason="invalid_or_unavailable_response")
++    rows = data["results"]
++    out = []
++    invalid = duplicates = 0
++    seen = set()
++    for row in rows:
++        if not isinstance(row, dict):
++            invalid += 1
++            continue
++        recipient = row.get("recipient_name") or row.get("subawardee_name") or ""
++        if not isinstance(recipient, str) or not recipient.strip():
++            invalid += 1
++            continue
++        identity = _subaward_id(row.get("subaward_number") or row.get("internal_id") or row.get("id"))
++        raw = row.get("subaward_amount") if row.get("subaward_amount") is not None else row.get("amount")
++        amount = _display_award_amount(raw)
++        description = row.get("description") or ""
++        day = row.get("action_date") or row.get("subaward_date")
++        malformed = identity is None or amount is None or not isinstance(description, str) or (day is not None and not isinstance(day, str))
++        if malformed:
++            invalid += 1
++        if identity is not None:
++            # Different JSON representations of the same visible subaward
++            # identifier are ambiguous for amounts; do not cache either.
++            typed = str(identity)
++            if typed in seen:
++                duplicates += 1
++            seen.add(typed)
++        out.append({"sub_award_id": identity, "recipient": recipient, "ticker": name_to_ticker(recipient),
++                    "amount": amount, "description": description if isinstance(description, str) else "",
++                    "date": day if isinstance(day, str) else None})
++    status = "PARTIAL" if invalid or duplicates else "OBSERVED"
++    return out, _subaward_receipt(award_id, status, source_rows=len(rows), invalid=invalid, duplicates=duplicates,
++                                  reason="partial_or_duplicate_rows" if status == "PARTIAL" else None)
++
++
++def _subaward_cached_rows(rows):
++    # Validate the stored display shape. Legacy malformed members do not turn
++    # into favorable empty coverage. A positive retained subset is visible
++    # only as unverified fallback if the provider cannot be reached.
++    if not isinstance(rows, list):
++        return None
++    for row in rows:
++        if (not isinstance(row, dict) or not isinstance(row.get("recipient"), str)
++                or not row["recipient"].strip() or _subaward_id(row.get("sub_award_id")) is None
++                or row.get("ticker") != name_to_ticker(row["recipient"])
++                or _display_award_amount(row.get("amount")) is None
++                or not isinstance(row.get("description"), str)
++                or (row.get("date") is not None and not isinstance(row["date"], str))):
++            return None
++    if len({str(row["sub_award_id"]) for row in rows}) != len(rows):
++        return None
++    return rows
++
++
++def _subaward_cache_view(doc, award_id, *, allow_stale=False):
++    if not isinstance(doc, dict) or doc.get("_id") != _subaward_key(award_id):
++        return None
++    saved = doc.get("sub_awards_receipt")
++    rows = _subaward_cached_rows(doc.get("sub_awards"))
++    if (not isinstance(saved, dict) or rows is None or saved.get("version") != _SUBAWARD_VERSION
++            or saved.get("source") != "usaspending_subawards" or saved.get("status") != "OBSERVED"
++            or saved.get("population_complete") is not False or saved.get("research_only") is not True
++            or saved.get("execution_effect") != "none" or saved.get("invalid_rows") != 0
++            or saved.get("duplicate_ids") != 0 or _subaward_key(saved.get("requested_award_id")) != _subaward_key(award_id)
++            or type(saved.get("returned_source_rows")) is not int or saved["returned_source_rows"] != len(rows)):
++        return None
++    try:
++        stamp = datetime.fromisoformat(saved["observed_at"].replace("Z", "+00:00"))
++        cache_stamp = datetime.fromisoformat(doc["fetched_at"].replace("Z", "+00:00"))
++        now = datetime.now(timezone.utc)
++        if stamp.tzinfo is None or cache_stamp.tzinfo is None or stamp != cache_stamp:
++            return None
++        age = (now-stamp).total_seconds()
++        if age < 0 or (not allow_stale and age >= 86400):
++            return None
++    except (TypeError, ValueError, OverflowError, KeyError, AttributeError):
++        return None
++    return rows, {**saved, "cache_status": "STALE_UNVERIFIED" if age >= 86400 else "CACHED"}
++
++
++async def _subaward_cache_batch(collection, ids):
++    """Bounded exact string-key compiler. Read legacy fallback only by same
++    string endpoint ID; typed numeric requests never collide with old text keys.
++    An unavailable cache read is not a missing key and cannot launch a fetch.
++    """
++    found = {}
++    failed = set()
++    for start in range(0, len(ids), 32):
++        batch = ids[start:start+32]
++        keys = list(dict.fromkeys([_subaward_key(k) for k in batch] + [k for k in batch if isinstance(k, str)]))
++        try:
++            rows = await collection.find({"_id": {"$in": keys}}).to_list(len(keys)*2+1)
++            if not isinstance(rows, list) or len(rows) > len(keys)*2:
++                raise ValueError("Ambiguous cache scope")
++            by_key = defaultdict(list)
++            for row in rows:
++                if isinstance(row, dict) and isinstance(row.get("_id"), str) and row["_id"] in keys:
++                    by_key[row["_id"]].append(row)
++            found.update({key: docs[0] for key, docs in by_key.items() if len(docs) == 1})
++        except Exception:
++            # Preserve per-key failure isolation without turning a DB outage
++            # into uncontrolled provider fanout.
++            for award_id in batch:
++                key = _subaward_key(award_id)
++                try:
++                    local_keys = [key] + ([award_id] if isinstance(award_id, str) else [])
++                    rows = await collection.find({"_id": {"$in": local_keys}}).to_list(2*len(local_keys)+1)
++                    if not isinstance(rows, list) or len(rows) > 2*len(local_keys):
++                        raise ValueError("Ambiguous cache scope")
++                    for candidate in local_keys:
++                        matching = [r for r in rows if isinstance(r, dict) and r.get("_id") == candidate]
++                        if len(matching) == 1:
++                            found[candidate] = matching[0]
++                except Exception:
++                    failed.add(key)
++    return found, failed
++
++
++async def _display_subaward_group(collection, award_id, found, failed, sem):
++    key = _subaward_key(award_id)
++    if key in failed:
++        return [], _subaward_receipt(award_id, "UNAVAILABLE", reason="cache_read_failed")
++    current = found.get(key)
++    cached = _subaward_cache_view(current, award_id)
++    if cached is not None:
++        return cached
++    async with sem:
++        subs, receipt = await _fetch_display_subawards(award_id)
++    if receipt["status"] == "OBSERVED":
++        # Store full returned rows (including private names); the prime-list
++        # consumer filters public mapped rows. The standalone reader must not
++        # inherit an already-filtered cache from a different display view.
++        try:
++            await collection.update_one({"_id": key}, {"$set": {"sub_awards": subs,
++                "sub_awards_receipt": receipt, "fetched_at": receipt["observed_at"]}}, upsert=True)
++        except Exception:
++            receipt = {**receipt, "cache_status": "WRITE_FAILED"}
++    elif receipt["status"] == "UNAVAILABLE":
++        # Preserve a previous positive display subset only when explicitly
++        # unverified; never reuse an old empty/malformed response as success.
++        stale = _subaward_cache_view(current, award_id, allow_stale=True)
++        if stale is not None and stale[0]:
++            return stale[0], {**receipt,"cache_status": "STALE_UNVERIFIED", "retained_rows_unverified": len(stale[0]),
++                              "retained_observed_at": stale[1]["observed_at"]}
++        legacy = found.get(award_id) if isinstance(award_id, str) else None
++        if isinstance(legacy, dict) and legacy.get("_id") == award_id:
++            rows = _subaward_cached_rows(legacy.get("sub_awards"))
++            try:
++                stamp = datetime.fromisoformat(legacy["fetched_at"].replace("Z", "+00:00"))
++                if stamp.tzinfo is None or stamp > datetime.now(timezone.utc):
++                    rows = None
++            except (TypeError, ValueError, OverflowError, KeyError, AttributeError):
++                rows = None
++            if rows:
++                return rows, {**receipt,"cache_status": "LEGACY_UNVERIFIED", "retained_rows_unverified": len(rows),
++                              "retained_observed_at": legacy["fetched_at"]}
++    return subs, receipt
++
++
++async def display_subawards(award_id):
++    from .db import get_db
++    if _subaward_id(award_id) is None:
++        return [], _subaward_receipt(None, "NOT_REQUESTED", reason="invalid_award_id")
++    try:
++        collection = get_db().subaward_cache
++        found, failed = await _subaward_cache_batch(collection, [award_id])
++        return await _display_subaward_group(collection, award_id, found, failed, asyncio.Semaphore(6))
++    except Exception:
++        return [], _subaward_receipt(award_id, "UNAVAILABLE", reason="enrichment_failed")
++
++
+ async def list_prime_contracts(days: int = 90, min_amount: float = 1_000_000,
+                                  agency: str | None = None,
+                                  enrich_subs: bool = True, display_receipt: dict | None = None) -> list[dict[str, Any]]:
+@@ -828,47 +1035,66 @@
+             "sub_awards": [],
+         })
+     if display_receipt is not None:
++        invalid_prime_rows = sum(not isinstance(r, dict) or not isinstance(r.get("Recipient Name"), str) for r in rows)
+         display_receipt["mapped_rows"] = len(out) if valid_result else None
++        display_receipt["malformed_source_rows"] = invalid_prime_rows
++        if valid_result and invalid_prime_rows:
++            display_receipt["status"] = "PARTIAL"
+     if not enrich_subs or not out:
+         return out
+ 
+-    # Enrich each prime with subcontractors (bounded parallel)
++    # Group only identical endpoint arguments and matching prime scope. A
++    # repeated award_id across conflicting recipients/agencies cannot safely
++    # borrow a subaward list. Preserve every prime row and its source order.
+     from .db import get_db as _gdb
+-    db = _gdb()
+     sem = asyncio.Semaphore(6)
+-
+-    async def _enrich(prime: dict[str, Any]):
+-        award_id = prime.get("generated_internal_id") or prime.get("award_id")
+-        if not award_id:
+-            return
+-        # Check 24h cache first
+-        cached = await db.subaward_cache.find_one({"_id": award_id})
+-        if cached:
+-            try:
+-                age = (datetime.now(timezone.utc) -
+-                        datetime.fromisoformat(cached["fetched_at"]))\
+-                    .total_seconds() / 3600
+-                if age < 24:
+-                    # v5.0: also filter cached subs to public-only (handles legacy cache entries)
+-                    cached_subs = cached.get("sub_awards") or []
+-                    prime["sub_awards"] = [s for s in cached_subs if s.get("ticker")]
+-                    prime["sub_awards_coverage"] = "RETAINED_PUBLIC_MAPPED_ROWS_ONLY"
+-                    return
+-            except Exception:
+-                pass
+-        async with sem:
+-            subs = await fetch_sub_awards(award_id)
+-        # v5.0: only surface PUBLICLY TRADED subs (must have a mapped ticker)
++    groups = defaultdict(list)
++    for prime in out:
++        raw_id = prime.get("generated_internal_id") or prime.get("award_id")
++        award_id = _subaward_id(raw_id)
++        if award_id is None:
++            prime["sub_awards_receipt"] = _subaward_receipt(None, "NOT_REQUESTED", reason="invalid_award_id")
++            continue
++        groups[_subaward_key(award_id)].append((award_id, prime))
++    eligible = {}
++    for key, members in groups.items():
++        scopes = {(bool(prime.get("generated_internal_id")), str(prime.get("agency")), str(prime.get("recipient")))
++                  for _, prime in members}
++        if len(scopes) != 1:
++            for award_id, prime in members:
++                prime["sub_awards_receipt"] = _subaward_receipt(award_id, "NOT_REQUESTED", reason="ambiguous_prime_scope")
++        else:
++            eligible[key] = members
++    ids = [members[0][0] for members in eligible.values()]
++    try:
++        collection = _gdb().subaward_cache
++        found, failed = await _subaward_cache_batch(collection, ids)
++    except Exception:
++        collection, found, failed = None, {}, set(eligible)
++
++    async def enrich(members):
++        award_id = members[0][0]
++        try:
++            subs, receipt = await _display_subaward_group(collection, award_id, found, failed, sem)
++        except Exception:
++            subs, receipt = [], _subaward_receipt(award_id, "UNAVAILABLE", reason="enrichment_failed")
+         public_subs = [s for s in subs if s.get("ticker")]
+-        prime["sub_awards"] = public_subs
+-        prime["sub_awards_coverage"] = "PUBLIC_MAPPED_ROWS_ONLY"
+-        await db.subaward_cache.update_one(
+-            {"_id": award_id},
+-            {"$set": {"sub_awards": public_subs,
+-                       "fetched_at": datetime.now(timezone.utc).isoformat()}},
+-            upsert=True,
+-        )
+-
+-    await asyncio.gather(*[_enrich(p) for p in out], return_exceptions=True)
++        coverage = "UNKNOWN"
++        if receipt["status"] == "OBSERVED":
++            coverage = "RETAINED_PUBLIC_MAPPED_ROWS_ONLY" if receipt["cache_status"] == "CACHED" else "PUBLIC_MAPPED_ROWS_ONLY"
++        elif receipt["status"] == "PARTIAL":
++            coverage = "PARTIAL_PUBLIC_MAPPED_ROWS_ONLY"
++        elif receipt.get("retained_rows_unverified"):
++            coverage = "RETAINED_UNVERIFIED"
++        mapped = len(public_subs) if receipt["status"] in ("OBSERVED", "PARTIAL") else None
++        for _, prime in members:
++            prime["sub_awards"] = copy.deepcopy(public_subs)
++            prime["sub_awards_coverage"] = coverage
++            prime["sub_awards_receipt"] = {**receipt, "mapped_rows": mapped}
++
++    await asyncio.gather(*(enrich(members) for members in eligible.values()))
++    if display_receipt is not None:
++        display_receipt["subaward_groups_requested"] = len(eligible)
++        display_receipt["subaward_rows_observed"] = sum(p.get("sub_awards_receipt", {}).get("status") == "OBSERVED" for p in out)
++        display_receipt["subaward_rows_unverified"] = len(out)-display_receipt["subaward_rows_observed"]
+     return out
+-
+diff --git a/backend/tests/test_contracts_subaward_receipt_j106.py b/backend/tests/test_contracts_subaward_receipt_j106.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_contracts_subaward_receipt_j106.py
+@@ -0,0 +1,164 @@
++from contextlib import asynccontextmanager
++from contextvars import ContextVar
++from copy import deepcopy
++from datetime import datetime,timezone,timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import asyncio,json
++import httpx,pytest,server
++from services import usaspending as usa,postgres_store as store,db
++
++CLIENT=httpx.AsyncClient
++NOW=datetime.now(timezone.utc)
++def prime(id='A',**extra):
++    return {'generated_internal_id':id,'Award ID':id,'Recipient Name':'LOCKHEED MARTIN','Awarding Agency':'Defense','Award Amount':1000000,'Description':'fixture','Period of Performance Start Date':'2026-12-01',**extra}
++def sub(id='S',**extra):
++    return {'subaward_number':id,'recipient_name':'BOEING COMPANY','subaward_amount':100.,'description':'fixture','action_date':'2026-12-01',**extra}
++
++class Wire:
++    """Actual Postgres compiler, exact read windows, final matcher; fake SQL and cache writes."""
++    def __init__(self,monkeypatch,docs=None,fail=False):
++        self.docs=deepcopy(docs or {}); self.query=ContextVar('query'); self.reads=0; self.writes=0;self.fail=fail;self.delay=0
++        compile=store._sql_filter
++        def sql(query,params):self.query.set(query);return compile(query,params)
++        monkeypatch.setattr(store,'_sql_filter',sql);monkeypatch.setattr(store,'_pool',self);monkeypatch.setattr(store,'init_schema',AsyncMock(return_value=True))
++        async def write(collection,query,update,upsert=False):
++            assert collection.name=='subaward_cache' and upsert
++            self.writes+=1;self.docs[query['_id']]={'_id':query['_id'],**deepcopy(update['$set'])}
++        monkeypatch.setattr(store.PostgresCollection,'update_one',write)
++    @asynccontextmanager
++    async def acquire(self):yield self
++    async def fetch(self,sql,*params):
++        assert params[0]=='subaward_cache'
++        self.reads+=1
++        if self.delay: await asyncio.sleep(self.delay)
++        if self.fail:raise RuntimeError('PRIVATE_DB_FAILURE')
++        q=self.query.get(); rows=[deepcopy(r) for r in self.docs.values() if store._matches(r,q)]
++        if 'order by doc_key' in sql:
++            return [{'doc_key':str(row['_id']),'payload':row} for row in rows][:store.READ_BATCH_SIZE]
++        return [{'payload':r} for r in rows[:params[-1]]]
++
++class Provider:
++    def __init__(self,monkeypatch,primes,packets):
++        self.primes=primes;self.packets=packets;self.calls=[];self.active=0;self.high=0;self.delay=0
++        async def handle(req):
++            payload=json.loads(req.content); self.calls.append((req.url.path,payload))
++            if req.url.path.endswith('/search/spending_by_award/'):
++                return httpx.Response(200,json={'results':self.primes})
++            assert req.url.path.endswith('/subawards/')
++            assert payload['limit']==100 and payload['page']==1 and payload['sort']=='amount' and payload['order']=='desc'
++            self.active+=1;self.high=max(self.high,self.active)
++            try:
++                await asyncio.sleep(self.delay)
++                value=self.packets.get(payload['award_id'],{'results':[sub()]})
++                if value is None:return httpx.Response(503,json={'error':'PUBLIC_PROVIDER_UNAVAILABLE'})
++                return httpx.Response(200,json=value)
++            finally:self.active-=1
++        def client(**kwargs):assert kwargs['timeout']==usa.TIMEOUT;return CLIENT(transport=httpx.MockTransport(handle),timeout=usa.TIMEOUT)
++        monkeypatch.setattr(usa.httpx,'AsyncClient',client)
++
++async def setup(monkeypatch,primes,packets,cache=None,fail=False):
++    monkeypatch.setattr(server,'_auth_required',lambda:False)
++    wire=Wire(monkeypatch,cache,fail=fail);provider=Provider(monkeypatch,primes,packets)
++    d=SimpleNamespace(subaward_cache=store.PostgresCollection('subaward_cache'))
++    monkeypatch.setattr(db,'get_db',lambda:d);monkeypatch.setattr(server,'get_db',lambda:d)
++    return wire,provider
++
++async def route(path='/api/contracts'):
++    async with CLIENT(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url='http://test.invalid') as c:
++        r=await c.get(path)
++    assert r.status_code==200,r.text
++    return r.json()
++
++def receipt(row):
++    return row['sub_awards_receipt']
++
++@pytest.mark.asyncio
++async def test_duplicate_query_and_84_rows_preserved_cold_then_warm(monkeypatch):
++    primes=[prime(f'A{i%42:03}') for i in range(84)]
++    w,p=await setup(monkeypatch,primes,{})
++    a=await route(); assert len(a['contracts'])==84 and [x['generated_internal_id'] for x in a['contracts']]==[r['generated_internal_id'] for r in primes]
++    assert all(x['sub_awards']==[{'sub_award_id':'S','recipient':'BOEING COMPANY','ticker':'BA','amount':100.,'description':'fixture','date':'2026-12-01'}] for x in a['contracts'])
++    assert len(p.calls)==43 and p.high<=6 and w.writes==42
++    assert all(receipt(x)['status']=='OBSERVED' and receipt(x)['population_complete'] is False for x in a['contracts'])
++    before=w.reads; p.calls.clear(); b=await route(); assert len(p.calls)==1 and w.writes==42
++    assert w.reads-before<=3 and [r['sub_awards'] for r in a['contracts']]==[r['sub_awards'] for r in b['contracts']]
++    assert all(receipt(x)['cache_status']=='CACHED' for x in b['contracts'])
++
++@pytest.mark.asyncio
++async def test_failed_provider_is_not_cached_but_retries_genuine_empty_is_observed(monkeypatch):
++    w,p=await setup(monkeypatch,[prime('FAIL'),prime('EMPTY')],{'FAIL':None,'EMPTY':{'results':[]}})
++    a=await route(); rows={r['generated_internal_id']:r for r in a['contracts']}
++    assert receipt(rows['FAIL'])['status']=='UNAVAILABLE' and receipt(rows['FAIL'])['returned_source_rows'] is None
++    assert receipt(rows['EMPTY'])['status']=='OBSERVED' and receipt(rows['EMPTY'])['returned_source_rows']==0
++    assert w.writes==1
++    p.packets['FAIL']={'results':[sub()]};p.calls.clear();b=await route()
++    assert len(p.calls)==2 and b['contracts'][0]['sub_awards'] and w.writes==2
++
++@pytest.mark.asyncio
++async def test_standalone_failure_legacy_empty_cannot_poison_list_and_direct_full_rows(monkeypatch):
++    old={'_id':'A','fetched_at':NOW.isoformat(),'sub_awards':[]}
++    w,p=await setup(monkeypatch,[prime('A')],{'A':None},{'A':old})
++    a=await route('/api/contracts/sub_awards?award_id=A');assert receipt(a)['status']=='UNAVAILABLE' and not a['cached'] and w.writes==0
++    p.packets['A']={'results':[sub(),sub('P',recipient_name='PRIVATE FIXTURE')]}
++    b=await route();assert len(b['contracts'][0]['sub_awards'])==1 and w.writes==1
++    c=await route('/api/contracts/sub_awards?award_id=A');assert c['cached'] and len(c['sub_awards'])==2 and w.writes==1
++
++@pytest.mark.asyncio
++async def test_partial_malformed_and_duplicate_are_not_cached_or_fabricated_zero(monkeypatch):
++    w,p=await setup(monkeypatch,[prime('A')],{'A':{'results':[sub('V'),None,sub('V'),sub('N',subaward_amount=None),sub('M',subaward_amount='NaN')]}})
++    a=await route();r=a['contracts'][0];assert receipt(r)['status']=='PARTIAL' and w.writes==0
++    assert len(r['sub_awards'])==4 and [x['amount'] for x in r['sub_awards']]==[100.,100.,None,None]
++    assert receipt(r)['invalid_rows'] and receipt(r)['duplicate_ids']
++    p.calls.clear();await route();assert len(p.calls)==2 and w.writes==0
++
++@pytest.mark.asyncio
++async def test_legacy_positive_cache_is_unverified_not_claimed_fresh_on_failure(monkeypatch):
++    old={'_id':'A','fetched_at':NOW.isoformat(),'sub_awards':[{'sub_award_id':'S','recipient':'BOEING COMPANY','ticker':'BA','amount':100.,'description':'fixture','date':'2026-12-01'}]}
++    w,p=await setup(monkeypatch,[prime('A')],{'A':None},{'A':old})
++    d=await route();r=d['contracts'][0]; assert r['sub_awards']==old['sub_awards'] and receipt(r)['status']=='UNAVAILABLE' and receipt(r)['cache_status']=='LEGACY_UNVERIFIED'
++    assert not w.writes
++
++@pytest.mark.asyncio
++async def test_cache_read_failure_no_uncontrolled_provider_fanout(monkeypatch):
++    w,p=await setup(monkeypatch,[prime('A'),prime('B')],{},fail=True)
++    a=await route();assert len(p.calls)==1 and w.writes==0
++    assert all(receipt(r)['status']=='UNAVAILABLE' for r in a['contracts'])
++
++
++@pytest.mark.asyncio
++async def test_distinct_84_cold_payloads_preserved_and_warm_batch_read(monkeypatch):
++    ids=[f'A{i:03}' for i in range(84)]
++    w,p=await setup(monkeypatch,[prime(i) for i in ids],{})
++    first=await route(); assert len(first['contracts'])==84 and w.writes==84 and p.high<=6
++    assert [q['award_id'] for path,q in p.calls if path.endswith('/subawards/')]==ids
++    assert w.reads==3
++    p.calls.clear();before=w.reads;again=await route();assert w.reads-before==3 and len(p.calls)==1
++    assert [x['sub_awards'] for x in again['contracts']]==[x['sub_awards'] for x in first['contracts']]
++
++@pytest.mark.asyncio
++async def test_conflicting_prime_scope_not_assigned_shared_sublist(monkeypatch):
++    w,p=await setup(monkeypatch,[prime('COLLIDE'),prime('COLLIDE',**{'Recipient Name':'BOEING COMPANY'}),prime('OK')],{})
++    a=await route();assert len(a['contracts'])==3 and len(p.calls)==2
++    assert all(receipt(r)['status']=='NOT_REQUESTED' and receipt(r)['reason']=='ambiguous_prime_scope' for r in a['contracts'][:2])
++    assert receipt(a['contracts'][2])['status']=='OBSERVED'
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('case',['future','wrong_id','wrong_count','legacy_future'])
++async def test_bad_cache_binding_rechecks_and_never_displays_wrong_stale_data(monkeypatch,case):
++    stamp=(NOW+timedelta(days=2) if case in ('future','legacy_future') else NOW).isoformat()
++    rows=[{'sub_award_id':'S','recipient':'BOEING COMPANY','ticker':'BA','amount':100.,'description':'fixture','date':'2026-12-01'}]
++    key=usa._subaward_key('A')
++    rec=usa._subaward_receipt('WRONG' if case=='wrong_id' else 'A','OBSERVED',source_rows=3 if case=='wrong_count' else 1)
++    rec['observed_at']=stamp
++    cache={key:{'_id':key,'fetched_at':stamp,'sub_awards':rows,'sub_awards_receipt':rec}}
++    if case=='legacy_future':cache={'A':{'_id':'A','fetched_at':stamp,'sub_awards':rows}}
++    w,p=await setup(monkeypatch,[prime('A')],{'A':None},cache)
++    result=await route();r=result['contracts'][0]
++    assert receipt(r)['status']=='UNAVAILABLE' and r['sub_awards']==[] and w.writes==0 and len(p.calls)==2
++
++@pytest.mark.asyncio
++async def test_malformed_prime_response_not_successful_empty(monkeypatch):
++    w,p=await setup(monkeypatch,[None,{'Recipient Name':{'garbage':1}}],{})
++    response=await route();assert response['contracts']==[] and response['display_receipt']['status']=='PARTIAL'
++    assert response['display_receipt']['malformed_source_rows']==2 and len(p.calls)==1
+diff --git a/frontend/src/components/ContractsPage.jsx b/frontend/src/components/ContractsPage.jsx
+--- a/frontend/src/components/ContractsPage.jsx
++++ b/frontend/src/components/ContractsPage.jsx
+@@ -2,6 +2,7 @@
+ import axios from "axios";
+ import { API } from "../config";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
++import { subawardView, scopedSubawardCount } from "./SubawardReceipt";
+ import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import { Link, useNavigate } from "react-router-dom";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+@@ -34,7 +35,7 @@
+     const badSubs = (raw != null && !Array.isArray(raw)) || kids.some(value => value.malformed);
+     projected.sub_awards = kids;
+     projected.sub_awards_malformed = badSubs;
+-    partial = partial || badSubs;
++    // Child coverage is independent from the prime award amount/identity.
+   }
+   projected.malformed = partial;
+   return projected;
+@@ -108,8 +109,16 @@
+       if (r.data?.ok === false || !Array.isArray(r.data?.contracts) || r.data?.display_receipt?.status === "UNAVAILABLE") { setLoadError(true); return; }
+       setReceipt(r.data?.display_receipt || null);
+       const projected = r.data.contracts.filter(plainRow).map(row => projectContract(row));
+-      setMalformedRows(projected.length !== r.data.contracts.length || projected.some(row => row.malformed));
++      setMalformedRows(r.data?.display_receipt?.status === "PARTIAL" || projected.length !== r.data.contracts.length || projected.some(row => row.malformed));
+       setContracts(projected);
++      // Rebind a uniquely identified summary to the new receipt, never an
++      // arbitrary duplicate or an old snapshot after successful refresh.
++      setSummaryContract(previous=>{
++        const key=previous && awardKey(previous);
++        const matches=key ? projected.filter(row=>awardKey(row)===key) : [];
++        return matches.length===1?matches[0]:null;
++      });
++      setExpanded(null);setBattleContractId(null);
+     } catch {
+       if (!controller.signal.aborted) setLoadError(true);
+     } finally {
+@@ -135,15 +144,15 @@
+   }, [contracts, onlyWithSubs, tickerFilter, textFilter]);
+ 
+   const summary = useMemo(() => {
+-    const total = malformedRows ? null : scopedAwardTotal(filtered);
++    const total = malformedRows || loadError ? null : scopedAwardTotal(filtered);
+     const sorted = [...filtered].sort((a, b) => (b.amount || 0) - (a.amount || 0));
+     const agencies = Object.create(null);
+     const tickers = Object.create(null);
+-    let subCount = 0;
++    const subCount = scopedSubawardCount(filtered,malformedRows || loadError);
+     filtered.forEach(c => {
+       agencies[c.agency || "Unknown"] = (agencies[c.agency || "Unknown"] || 0) + (Number(c.amount) || 0);
+       tickers[c.ticker || "UNKNOWN"] = (tickers[c.ticker || "UNKNOWN"] || 0) + (Number(c.amount) || 0);
+-      subCount += (c.sub_awards || []).length;
++
+     });
+     return {
+       total,
+@@ -153,7 +162,7 @@
+       agencies: total == null ? [] : Object.entries(agencies).sort((a, b) => b[1] - a[1]).slice(0, 5),
+       tickers: Object.entries(tickers).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([ticker, amount]) => [ticker, total == null ? null : amount]),
+     };
+-  }, [filtered, malformedRows]);
++  }, [filtered, malformedRows, loadError]);
+ 
+   const drilldown = useMemo(() => {
+     const tickerRows = [...contracts].sort((a, b) => (b.amount || 0) - (a.amount || 0));
+@@ -163,7 +172,7 @@
+     const history = contracts
+       .filter(c => c.ticker === targetTicker)
+       .sort((a, b) => String(b.period_start || "").localeCompare(String(a.period_start || "")));
+-    const historyTotal = malformedRows ? null : scopedAwardTotal(history);
++    const historyTotal = malformedRows || loadError ? null : scopedAwardTotal(history);
+     const agencyMix = Object.create(null);
+     history.forEach(c => {
+       agencyMix[c.agency || "Unknown"] = (agencyMix[c.agency || "Unknown"] || 0) + (Number(c.amount) || 0);
+@@ -176,7 +185,7 @@
+       historyTotal,
+       agencyMix: historyTotal == null ? [] : Object.entries(agencyMix).sort((a, b) => b[1] - a[1]).slice(0, 4),
+     };
+-  }, [contracts, focusTicker, summary.top, malformedRows]);
++  }, [contracts, focusTicker, summary.top, malformedRows, loadError]);
+ 
+   return (
+     <CrtShell title="CONTRACTS - USASPENDING">
+@@ -189,9 +198,9 @@
+       </div>
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label="RETURNED AWARD VALUE" value={fmtMoney(summary.total)} sub="NOT INCREMENTAL" color={accent} accentBar />
+-        <Stat label="MAPPED ROWS" value={!malformedRows && (receipt?.status === "RETURNED_SCOPE_ONLY" || filtered.length) ? filtered.length : "UNKNOWN"} sub="UNVERIFIED TICKER MAP" color={accent2} />
++        <Stat label="MAPPED ROWS" value={!malformedRows && !loadError && (receipt?.status === "RETURNED_SCOPE_ONLY" || filtered.length) ? filtered.length : "UNKNOWN"} sub="UNVERIFIED TICKER MAP" color={accent2} />
+         <Stat label="MEGA AWARDS" value={summary.total == null ? "UNKNOWN" : summary.mega} sub=">= $1B" color="#4ade80" />
+-        <Stat label="SUB AWARDS" value={!malformedRows && filtered.length ? summary.subCount : "UNKNOWN"} sub="PUBLIC MAPPED ROWS ONLY" color="#fbbf24" />
++        <Stat label="SUB AWARDS" value={summary.subCount ?? "UNKNOWN"} sub="OBSERVED PUBLIC MAPPED ROWS ONLY" color="#fbbf24" />
+       </div>
+ 
+       <div style={commandGrid}>
+@@ -250,12 +259,13 @@
+             total={drilldown.historyTotal}
+             agencyMix={drilldown.agencyMix}
+             onTicker={setFocusTicker}
++            sourceFailed={loadError || malformedRows}
+           />
+         </Card>
+         <Card title="AGENCY DRILLDOWN" accentColor="#fbbf24">
+           <div style={agencyDrillGrid}>
+             {drilldown.agencyOptions.slice(0, 8).map(name => {
+-              const total = malformedRows ? null : scopedAwardTotal(contracts.filter(c => c.agency === name));
++              const total = malformedRows || loadError ? null : scopedAwardTotal(contracts.filter(c => c.agency === name));
+               return (
+                 <button key={name} type="button" onClick={() => setAgency(name)} style={agencyDrillButton(agency === name)}>
+                   <span>{truncate(name, 34)}</span>
+@@ -277,7 +287,7 @@
+           <FilterInput label="SEARCH" value={textFilter} placeholder="recipient, award id, description" onChange={setTextFilter} testid="contracts-search" />
+           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11, color: labelLight, letterSpacing: "0.12em", cursor: "pointer" }}>
+             <input type="checkbox" data-testid="contracts-only-with-subs" checked={onlyWithSubs} onChange={e => setOnlyWithSubs(e.target.checked)} />
+-            ONLY WITH SUBCONTRACTORS
++            ONLY WITH RETURNED SUB ROWS
+           </label>
+           <button type="button" onClick={() => {
+             setAgency("");
+@@ -308,9 +318,8 @@
+                 const open = expanded === id;
+                 const battleOpen = battleContractId === id;
+                 const subs = c.sub_awards || [];
+-                const publicSubs = subs.filter(s => s.ticker);
+-                const subTotal = !c.sub_awards_malformed && subs.length && subs.every(s => awardAmount(s.amount) != null) ? subs.reduce((sum, s) => sum + Number(s.amount), 0) : null;
+-                const hiddenSubs = Math.max(0, subs.length - publicSubs.length);
++                const subEvidence=subawardView(c,loadError);
++                const subTotal=subEvidence.total;
+                 return (
+                   <Fragment key={id}>
+                     <tr data-testid={`contract-${id}`} className="row-hover" style={{ borderTop: hairline, cursor: "pointer" }} onClick={() => {
+@@ -322,7 +331,7 @@
+                       <td style={{ ...td, color: accent, fontWeight: 700 }}>{c.ticker ? `$${c.ticker}` : "UNKNOWN"}</td>
+                       <td style={td}>
+                         <span style={badge("#fbbf24")}>RESEARCH</span>
+-                        {subs.length > 0 && <span style={{ marginLeft: 6, color: "#fbbf24", fontSize: 9, letterSpacing: "0.1em", fontWeight: 700 }}>- {subs.length} SUBS</span>}
++                        {subs.length > 0 && <span style={{ marginLeft: 6, color: "#fbbf24", fontSize: 9, letterSpacing: "0.1em", fontWeight: 700 }}>- {subs.length} DISPLAY ROWS</span>}
+                       </td>
+                       <td style={{ ...td, color: tierColor(c.amount), fontWeight: 700, fontSize: 14 }}>{fmtMoney(c.amount)}</td>
+                       <td style={{ ...td, fontSize: 11 }}>{c.agency}</td>
+@@ -341,9 +350,10 @@
+                             <div style={detailReadGrid}>
+                               <DetailMetric label="Prime Award" value={fmtMoney(c.amount)} />
+                               <DetailMetric label="Mapped Subaward Value" value={fmtMoney(subTotal)} />
+-                              <DetailMetric label="Public Subs" value={publicSubs.length} />
+-                              <DetailMetric label="Private/Hidden Subs" value={hiddenSubs} />
++                              <DetailMetric label="Public Subs" value={subEvidence.count ?? "UNKNOWN"} />
++                              <DetailMetric label="Returned Source Rows" value={subEvidence.returned ?? "UNKNOWN"} />
+                             </div>
++                            <div role="status">{subEvidence.label}{subEvidence.stamp ? ` · checked ${subEvidence.stamp}` : ""} · NOT A COMPLETE SUBAWARD POPULATION</div>
+                           </div>
+                           <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginBottom: battleOpen ? 16 : 0, flexWrap: "wrap" }}>
+                             <button
+@@ -369,12 +379,12 @@
+                           </div>
+                           {battleOpen && (
+                             <div style={{ marginBottom: 20 }}>
+-                              <MoneyFlowBattleCard contract={c} />
++                              <MoneyFlowBattleCard contract={c} sourceFailed={loadError} />
+                             </div>
+                           )}
+-                          <div style={panelTitle}>// SUBCONTRACTORS - {subs.length} ROWS</div>
++                          <div style={panelTitle}>// SUBCONTRACTORS - {subs.length} DISPLAY ROWS</div>
+                           {!subs.length ? (
+-                            <div style={{ color: muted, fontSize: 11 }}>No mapped public subaward rows available; coverage unknown.</div>
++                            <div style={{ color: muted, fontSize: 11 }}>{subEvidence.count===0 ? "No mapped public subaward rows in observed returned scope." : "No mapped public subaward rows available; coverage unknown."}</div>
+                           ) : (
+                             <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                               <thead>
+@@ -385,7 +395,7 @@
+                               </thead>
+                               <tbody>
+                                 {subs.slice().sort((a, b) => (b.amount || 0) - (a.amount || 0)).map((s, i) => {
+-                                  const pct = awardAmount(c.amount) > 0 && awardAmount(s.amount) != null ? (s.amount / c.amount * 100) : null;
++                                  const pct = subEvidence.count!=null && awardAmount(c.amount) > 0 && awardAmount(s.amount) != null ? (s.amount / c.amount * 100) : null;
+                                   return (
+                                     <tr key={`${s.recipient || "x"}-${s.amount || 0}-${i}`} style={{ borderTop: hairline }}>
+                                       <td style={td}>{s.recipient}</td>
+@@ -416,7 +426,7 @@
+         )}
+       </Card>
+       {summaryContract && (
+-        <ContractSummaryModal contract={summaryContract} onClose={() => setSummaryContract(null)} />
++        <ContractSummaryModal contract={summaryContract} sourceFailed={loadError} onClose={() => setSummaryContract(null)} />
+       )}
+     </CrtShell>
+   );
+@@ -442,10 +452,10 @@
+   );
+ }
+ 
+-function ContractorDossier({ ticker, rows, total, agencyMix, onTicker }) {
++function ContractorDossier({ ticker, rows, total, agencyMix, onTicker, sourceFailed }) {
+   if (!ticker) return <div style={{ color: muted, padding: 10 }}>No contractor focus loaded.</div>;
+   const latest = rows[0];
+-  const subCount = rows.reduce((sum, c) => sum + ((c.sub_awards || []).length), 0);
++  const subCount = scopedSubawardCount(rows,sourceFailed);
+   const biggest = rows.slice().sort((a, b) => (b.amount || 0) - (a.amount || 0))[0];
+   return (
+     <div>
+@@ -461,7 +471,7 @@
+       <div style={dossierMetrics}>
+         <DetailMetric label="Latest Period Start" value={latest?.period_start?.slice(0, 10) || "-"} />
+         <DetailMetric label="Largest Award" value={fmtMoney(biggest?.amount)} />
+-        <DetailMetric label="Subaward Rows" value={subCount} />
++        <DetailMetric label="Subaward Rows" value={subCount ?? "UNKNOWN"} />
+       </div>
+       <div style={dossierColumns}>
+         <div>
+@@ -486,13 +496,14 @@
+   );
+ }
+ 
+-function MoneyFlowBattleCard({ contract }) {
++function MoneyFlowBattleCard({ contract, sourceFailed }) {
+   const subs = (contract.sub_awards || []).slice().sort((a, b) => (b.amount || 0) - (a.amount || 0));
+   const publicSubs = subs.filter(s => s.ticker).slice(0, 6);
+-  const subTotal = !contract.sub_awards_malformed && subs.length && subs.every(s => awardAmount(s.amount) != null) ? subs.reduce((sum, s) => sum + Number(s.amount), 0) : null;
++  const evidence=subawardView(contract,sourceFailed);
++  const subTotal=evidence.total;
+   return (
+     <div style={battleGrid}>
+-      {subTotal == null ? <div role="status">Mapped subaward flow unavailable.</div> : <SankeyFlowChart contract={contract} publicSubs={publicSubs} subTotal={subTotal} />}
++      {!evidence.flow ? <div role="status">{evidence.count===0 ? "No mapped public subaward flow in observed returned scope." : "Mapped subaward flow unavailable."}</div> : <SankeyFlowChart contract={contract} publicSubs={publicSubs} subTotal={subTotal} />}
+     </div>
+   );
+ }
+@@ -506,10 +517,10 @@
+   );
+ }
+ 
+-function ContractSummaryModal({ contract, onClose }) {
++function ContractSummaryModal({ contract, onClose, sourceFailed }) {
+   const subs = contract.sub_awards || [];
+-  const publicSubs = subs.filter(s => s.ticker);
+-  const subTotal = !contract.sub_awards_malformed && subs.length && subs.every(s => awardAmount(s.amount) != null) ? subs.reduce((sum, s) => sum + Number(s.amount), 0) : null;
++  const evidence=subawardView(contract,sourceFailed);
++  const subTotal=evidence.total;
+   return (
+     <div style={modalBackdrop} onClick={onClose}>
+       <div style={modalPanel} onClick={e => e.stopPropagation()}>
+@@ -525,8 +536,10 @@
+           <SmallLine k="Agency" v={contract.agency || "-"} />
+           <SmallLine k="Prime Award" v={fmtMoney(contract.amount)} />
+           <SmallLine k="Mapped Subaward Value" v={fmtMoney(subTotal)} />
+-          <SmallLine k="Public Subs" v={publicSubs.length} />
+-          <SmallLine k="Total Subs" v={subs.length} />
++          <SmallLine k="Public Subs" v={evidence.count ?? "UNKNOWN"} />
++          <SmallLine k="Returned Source Rows" v={evidence.returned ?? "UNKNOWN"} />
++          <SmallLine k="Coverage" v={evidence.label} />
++          <SmallLine k="Source Check" v={evidence.stamp || "UNKNOWN"} />
+           <SmallLine k="Award ID" v={contract.award_id || "-"} />
+           <SmallLine k="Period" v={`${contract.period_start || "-"} -> ${contract.period_end || "-"}`} />
+         </div>
+@@ -542,7 +555,7 @@
+               <strong>{fmtMoney(s.amount)}</strong>
+             </div>
+           ))}
+-          {!subs.length && <div style={{ color: muted, fontSize: 12 }}>No mapped public subaward rows available; coverage unknown.</div>}
++          {!subs.length && <div style={{ color: muted, fontSize: 12 }}>{evidence.count===0 ? "No mapped public subaward rows in observed returned scope." : "No mapped public subaward rows available; coverage unknown."}</div>}
+         </div>
+       </div>
+     </div>
+diff --git a/frontend/src/components/ResearchDisplay.test.jsx b/frontend/src/components/ResearchDisplay.test.jsx
+--- a/frontend/src/components/ResearchDisplay.test.jsx
++++ b/frontend/src/components/ResearchDisplay.test.jsx
+@@ -260,3 +260,110 @@
+   expect(container.textContent).toContain("constructor");
+   expect(container.textContent).not.toContain("[object Object]");
+ });
++
++const subReceipt=(id,status,count,overrides={})=>({version:"GOV_SUBAWARD_DISPLAY_V2",source:"usaspending_subawards",requested_award_id:id,status,observed_at:new Date().toISOString(),returned_source_rows:status==="OBSERVED"||status==="PARTIAL"?count:null,invalid_rows:0,duplicate_ids:0,mapped_rows:status==="OBSERVED"||status==="PARTIAL"?count:null,cache_status:"NOT_CACHED",population_complete:false,research_only:true,execution_effect:"none",...overrides});
++const primeRow=(overrides={})=>({ticker:"KEEP",generated_internal_id:"prime",recipient:"Prime",agency:"Test",amount:1000000,sub_awards:[],...overrides});
++const child=(id="one")=>({sub_award_id:id,ticker:"SUB",recipient:"Subcontractor",amount:10,description:"",date:"2026-12-30"});
++const primePayload=rows=>({display_receipt:{version:"GOV_AWARD_DISPLAY_V1",status:"RETURNED_SCOPE_ONLY",mapped_rows:rows.length},contracts:rows});
++const openPrime=async()=>{await act(async()=>{container.querySelector('[data-testid="contract-prime-0"]').click();await flush()});};
++const buttonText=async text=>{await act(async()=>{[...container.querySelectorAll("button")].find(b=>b.textContent.includes(text)).click();await flush()});};
++test.each([undefined,subReceipt("prime","UNAVAILABLE",null),subReceipt("prime","NOT_REQUESTED",null)])("J106 missing/unavailable subaward receipt never becomes zero: %p",async receipt=>{
++  axios.get.mockResolvedValue({data:primePayload([primeRow({sub_awards_receipt:receipt})])});
++  await act(async()=>{root.render(<ContractsPage/>);await flush()});
++  expect(container.textContent).toContain("SUB AWARDSUNKNOWN");
++  await openPrime();
++  expect(container.textContent).toContain("Mapped Subaward ValueUNKNOWN");
++  expect(container.textContent).toContain("Public SubsUNKNOWN");
++});
++test("J106 partial duplicate subaward receipt preserves rows but no aggregate or Sankey",async()=>{
++  const subs=[child("one"),child("one")];
++  axios.get.mockResolvedValue({data:primePayload([primeRow({sub_awards:subs,sub_awards_receipt:subReceipt("prime","PARTIAL",2,{duplicate_ids:1}),sub_awards_coverage:"PARTIAL_PUBLIC_MAPPED_ROWS_ONLY"})])});
++  await act(async()=>{root.render(<ContractsPage/>);await flush()});await openPrime();
++  expect(container.textContent).toContain("SUB AWARDSUNKNOWN");
++  expect(container.textContent).toContain("Mapped Subaward ValueUNKNOWN");
++  expect(container.textContent).toContain("SUB");
++  await buttonText("BATTLE CARD");
++  expect(container.textContent).toContain("Mapped subaward flow unavailable");
++});
++test("J106 exact observed zero is zero mapped returned subset, never no awards census",async()=>{
++  axios.get.mockResolvedValue({data:primePayload([primeRow({sub_awards_receipt:subReceipt("prime","OBSERVED",0,{returned_source_rows:2}),sub_awards_coverage:"PUBLIC_MAPPED_ROWS_ONLY"})])});
++  await act(async()=>{root.render(<ContractsPage/>);await flush()});await openPrime();
++  expect(container.textContent).toContain("SUB AWARDS0");
++  expect(container.textContent).toContain("No mapped public subaward rows in observed returned scope");
++  expect(container.textContent).toContain("Mapped Subaward Value$0");
++});
++test("J106 duplicate prime mappings must not multiply the same mapped subaward count",async()=>{
++  const p=primeRow({sub_awards:[child()],sub_awards_receipt:subReceipt("prime","OBSERVED",1),sub_awards_coverage:"PUBLIC_MAPPED_ROWS_ONLY"});
++  axios.get.mockResolvedValue({data:primePayload([p,{...p,ticker:"KEEP2"}])});
++  await act(async()=>{root.render(<ContractsPage/>);await flush()});
++  expect(container.querySelectorAll('[data-testid^="contract-"]').length).toBe(2);
++  expect(container.textContent).toContain("SUB AWARDSUNKNOWN");
++});
++test("J106 mismatched typed award id cannot donate a mapped count",async()=>{
++  axios.get.mockResolvedValue({data:primePayload([primeRow({sub_awards:[child()],sub_awards_receipt:subReceipt("wrong","OBSERVED",1),sub_awards_coverage:"PUBLIC_MAPPED_ROWS_ONLY"})])});
++  await act(async()=>{root.render(<ContractsPage/>);await flush()});await openPrime();
++  expect(container.textContent).toContain("SUB AWARDSUNKNOWN");
++  expect(container.textContent).toContain("Mapped Subaward ValueUNKNOWN");
++  expect(container.textContent).toContain("SUB");
++});
++test("J106 warm source unavailable retains valid mapped row but unknown current totals",async()=>{
++  const p=primeRow({sub_awards:[child()],sub_awards_receipt:subReceipt("prime","OBSERVED",1),sub_awards_coverage:"PUBLIC_MAPPED_ROWS_ONLY"});
++  axios.get.mockResolvedValue({data:primePayload([p])});
++  await act(async()=>{root.render(<ContractsPage/>);await flush()});await openPrime();
++  expect(container.textContent).toContain("SUB AWARDS1");
++  axios.get.mockResolvedValue({data:{display_receipt:{status:"UNAVAILABLE"},contracts:[]}});
++  await clickApply();
++  expect(container.textContent).toContain("SUB AWARDSUNKNOWN");
++  expect(container.textContent).toContain("Mapped Subaward ValueUNKNOWN");
++  expect(container.textContent).toContain("SUB");
++});
++async function clickApply(){await act(async()=>{container.querySelector('[data-testid="contracts-apply"]').click();await flush()});}
++
++test("J106 observed cached subset is measured and explicitly cached; stale fallback shows rows without count",async()=>{
++  const p=primeRow({sub_awards:[child()],sub_awards_receipt:subReceipt("prime","OBSERVED",1,{cache_status:"CACHED",returned_source_rows:3}),sub_awards_coverage:"RETAINED_PUBLIC_MAPPED_ROWS_ONLY"});
++  axios.get.mockResolvedValue({data:primePayload([p])});
++  await act(async()=>{root.render(<ContractsPage/>);await flush()});await openPrime();
++  expect(container.textContent).toContain("SUB AWARDS1");
++  expect(container.textContent).toContain("CACHED OBSERVED PUBLIC MAPPED SCOPE");
++  expect(container.textContent).toContain("Returned Source Rows3");
++  const stale={...p,sub_awards_receipt:subReceipt("prime","UNAVAILABLE",null,{cache_status:"STALE_UNVERIFIED",retained_rows_unverified:1,retained_observed_at:"2026-12-28T12:00:00Z"}),sub_awards_coverage:"RETAINED_UNVERIFIED"};
++  axios.get.mockResolvedValue({data:primePayload([stale])});await clickApply();await openPrime();
++  expect(container.textContent).toContain("SUB AWARDSUNKNOWN");
++  expect(container.textContent).toContain("RETAINED UNVERIFIED");
++  expect(container.textContent).toContain("SUB");
++});
++test("J106 contradictory observed duplicate typed sub IDs remain unverified",async()=>{
++  const p=primeRow({sub_awards:[child(1),child("1")],sub_awards_receipt:subReceipt("prime","OBSERVED",2),sub_awards_coverage:"PUBLIC_MAPPED_ROWS_ONLY"});
++  axios.get.mockResolvedValue({data:primePayload([p])});
++  await act(async()=>{root.render(<ContractsPage/>);await flush()});await openPrime();
++  expect(container.textContent).toContain("SUB AWARDSUNKNOWN");
++  expect(container.textContent).toContain("MALFORMED RECEIPT");
++});
++test("J106 partial prime source hides broad aggregate but valid per-prime subaward remains observed",async()=>{
++  const p=primeRow({sub_awards:[child()],sub_awards_receipt:subReceipt("prime","OBSERVED",1),sub_awards_coverage:"PUBLIC_MAPPED_ROWS_ONLY"});
++  axios.get.mockResolvedValue({data:{...primePayload([p]),display_receipt:{version:"GOV_AWARD_DISPLAY_V1",status:"PARTIAL",mapped_rows:1}}});
++  await act(async()=>{root.render(<ContractsPage/>);await flush()});await openPrime();
++  expect(container.textContent).toContain("RETURNED AWARD VALUEUNKNOWN");
++  expect(container.textContent).toContain("SUB AWARDSUNKNOWN");
++  expect(container.textContent).toContain("Public Subs1");
++});
++test("J106 open summary rebinds exact new receipt instead of presenting old observed amount",async()=>{
++  const p=primeRow({sub_awards:[child()],sub_awards_receipt:subReceipt("prime","OBSERVED",1),sub_awards_coverage:"PUBLIC_MAPPED_ROWS_ONLY"});
++  axios.get.mockResolvedValue({data:primePayload([p])});
++  await act(async()=>{root.render(<ContractsPage/>);await flush()});await openPrime();await buttonText("SUMMARY");
++  expect(container.textContent).toContain("CONTRACT SUMMARY");
++  expect(container.textContent).toContain("Mapped Subaward Value$10");
++  axios.get.mockResolvedValue({data:primePayload([{...p,sub_awards_receipt:subReceipt("prime","PARTIAL",1,{invalid_rows:1}),sub_awards_coverage:"PARTIAL_PUBLIC_MAPPED_ROWS_ONLY"}])});
++  await clickApply();
++  expect(container.textContent).toContain("CONTRACT SUMMARY");
++  expect(container.textContent).toContain("Mapped Subaward ValueUNKNOWN");
++  expect(container.textContent).not.toContain("Mapped Subaward Value$10");
++});
++
++test.each([{date:{bad:"date"}},{description:null}])("J106 claimed observed row with malformed nested field %p remains unknown",async malformed=>{
++  const p=primeRow({sub_awards:[{...child(),...malformed}],sub_awards_receipt:subReceipt("prime","OBSERVED",1),sub_awards_coverage:"PUBLIC_MAPPED_ROWS_ONLY"});
++  axios.get.mockResolvedValue({data:primePayload([p])});
++  await act(async()=>{root.render(<ContractsPage/>);await flush()});await openPrime();
++  expect(container.textContent).toContain("SUB AWARDSUNKNOWN");
++  expect(container.textContent).toContain("MALFORMED RECEIPT");
++});
+diff --git a/frontend/src/components/SubawardReceipt.js b/frontend/src/components/SubawardReceipt.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/SubawardReceipt.js
+@@ -0,0 +1,57 @@
++import { canonicalUtcReceiptClock } from "./UtcReceiptClock";
++
++// Only the exact returned public-mapped subset is measured. The source is
++// intentionally not the entire subcontractor population or incremental flow.
++const validId=value=>typeof value==="string"?!!value && value===value.trim():Number.isSafeInteger(value)&&value>0;
++const count=value=>Number.isSafeInteger(value)&&value>=0;
++const amount=value=>typeof value==="number"&&Number.isFinite(value)?value:null;
++const queryId=prime=>prime?.generated_internal_id || prime?.award_id;
++export function subawardView(prime,sourceFailed=false) {
++  const unknown=(label="UNVERIFIED",stamp=null)=>({count:null,total:null,returned:null,flow:false,label,stamp});
++  const receipt=prime?.sub_awards_receipt;
++  if (sourceFailed) return unknown("LAST LOADED · CURRENT COVERAGE UNKNOWN");
++  if (receipt?.version!=="GOV_SUBAWARD_DISPLAY_V2" || receipt.source!=="usaspending_subawards" ||
++      receipt.population_complete!==false || receipt.research_only!==true || receipt.execution_effect!=="none") return unknown();
++  const requested=queryId(prime);
++  const stamp=canonicalUtcReceiptClock(receipt.observed_at);
++  if (!stamp) return unknown();
++  if (!validId(requested)) return receipt.status==="NOT_REQUESTED" && receipt.requested_award_id===null ? unknown("NOT_REQUESTED",stamp) : unknown();
++  if (receipt.requested_award_id!==requested) return unknown();
++  if (receipt.status!=="OBSERVED") {
++    const retained=canonicalUtcReceiptClock(receipt.retained_observed_at);
++    const label=receipt.cache_status==="STALE_UNVERIFIED" || receipt.cache_status==="LEGACY_UNVERIFIED" ? "RETAINED UNVERIFIED" :
++      ["PARTIAL","UNAVAILABLE","NOT_REQUESTED"].includes(receipt.status)?receipt.status:"UNVERIFIED";
++    return unknown(label,retained||stamp);
++  }
++  const rows=prime.sub_awards;
++  const cached=receipt.cache_status==="CACHED";
++  if (!["CACHED","NOT_CACHED","WRITE_FAILED"].includes(receipt.cache_status) ||
++      prime.sub_awards_coverage!==(cached?"RETAINED_PUBLIC_MAPPED_ROWS_ONLY":"PUBLIC_MAPPED_ROWS_ONLY") ||
++      prime.sub_awards_malformed || !Array.isArray(rows) ||
++      !count(receipt.returned_source_rows) || !count(receipt.mapped_rows) ||
++      receipt.mapped_rows!==rows.length || receipt.returned_source_rows<rows.length ||
++      receipt.invalid_rows!==0 || receipt.duplicate_ids!==0 ||
++      !rows.every(row=>row && typeof row==="object" && validId(row.sub_award_id) &&
++        typeof row.ticker==="string" && !!row.ticker.trim() &&
++        typeof row.recipient==="string" && !!row.recipient.trim() && typeof row.description==="string" &&
++        (row.date==null || typeof row.date==="string") && !row.malformed && amount(row.amount)!=null) ||
++      new Set(rows.map(row=>String(row.sub_award_id))).size!==rows.length) return unknown("MALFORMED RECEIPT",stamp);
++  const total=rows.reduce((sum,row)=>sum+row.amount,0);
++  return {count:rows.length,total:Number.isFinite(total)?total:null,returned:receipt.returned_source_rows,
++    flow:Number.isFinite(total)&&rows.length>0&&rows.every(row=>row.amount>=0),
++    label:cached?"CACHED OBSERVED PUBLIC MAPPED SCOPE":"OBSERVED PUBLIC MAPPED SCOPE",stamp};
++}
++
++// Don't double count repeated prime endpoint arguments or infer coverage from
++// any missing/partial/stale individual receipt. Valid rows remain available.
++export function scopedSubawardCount(primes,unavailable=false) {
++  if (unavailable || !primes.length) return null;
++  const seen=new Set();
++  let result=0;
++  for (const prime of primes) {
++    const id=queryId(prime), view=subawardView(prime);
++    if (!validId(id) || seen.has(String(id)) || view.count==null) return null;
++    seen.add(String(id));result+=view.count;
++  }
++  return Number.isSafeInteger(result)?result:null;
++}
