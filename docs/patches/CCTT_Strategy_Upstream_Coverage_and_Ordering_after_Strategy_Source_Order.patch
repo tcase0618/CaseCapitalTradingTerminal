@@ -1,0 +1,1043 @@
+diff --git a/backend/services/finviz_discovery.py b/backend/services/finviz_discovery.py
+--- a/backend/services/finviz_discovery.py
++++ b/backend/services/finviz_discovery.py
+@@ -199,3 +199,72 @@
+         for symbol in state.keys() - present:
+             state[symbol] = {**state[symbol], "active": False}
+     return state, events
++
++
++class BoundedScreenRead(list):
++    """Local page coverage, not market-data freshness or trading authority.
++
++    Explicit matched terminal evidence can close a screen. A cap only proves
++    the requested prefix; an ordinary short or empty HTML page cannot.
++    """
++    def __init__(self, query, limit):
++        super().__init__()
++        self.query = query
++        self.limit = limit
++        self.pages = []
++        self.attempted = 0
++        self.failure = None
++
++    def page(self, response, soup, offset):
++        try:
++            actual = urlsplit(str(getattr(response, "url", "")))
++            expected = urlsplit(self.query)
++            params = parse_qs(actual.query)
++            params.pop("cc_refresh", None)
++            matched = (actual[:3] == expected[:3] and params.pop("r", []) == [str(offset)]
++                       and params == parse_qs(expected.query))
++            terminal = soup.select_one('[data-pagination-exhausted="true"]')
++            empty = bool(terminal and terminal.get("data-row-count") == "0"
++                         and not soup.select_one(".fv-table_row, tr.styled-row, .screener-link-primary, a[href*='?t=']"))
++        except Exception:
++            # Receipt extraction must not erase otherwise parsed discovery.
++            matched = empty = False
++        self.pages.append({"offset": offset, "matched": matched, "terminal_empty": empty, "rows": None})
++        return self.pages[-1]
++
++    def finish(self, rows):
++        self[:] = rows
++        return self
++
++    @property
++    def coverage(self):
++        pages = self.pages
++        prefix = 0
++        complete = None
++        for i, page in enumerate(pages):
++            if (not page["matched"] or page["offset"] != 1 + 20*i
++                    or type(page["rows"]) is not int):
++                break
++            count = page["rows"]
++            if page["terminal_empty"] and count == 0:
++                complete = "EXPLICIT_TERMINAL"
++                break
++            prefix += count
++            if prefix >= self.limit and len(self) >= self.limit:
++                complete = "REQUESTED_LIMIT"
++                break
++            if count != 20:
++                break
++        # No claim of full upstream coverage on a capped result.
++        if complete == "EXPLICIT_TERMINAL" and len(self) > prefix:
++            complete = None
++        if self.failure:
++            status = "PARTIAL" if self else "FAILED"
++        elif complete:
++            status = "OBSERVED" if self else "VERIFIED_EMPTY"
++        else:
++            status = "OBSERVED_COVERAGE_UNKNOWN" if self else "EMPTY_UNVERIFIED"
++        return {"status": status, "rows": len(self), "basis": "FINVIZ_BOUNDED_LOCAL_PAGES",
++                "requested_limit": self.limit, "attempted_pages": self.attempted,
++                "returned_pages": len(pages), "matched_pages": sum(p["matched"] for p in pages),
++                "coverage_end": complete, "page_failure": self.failure}
+diff --git a/backend/services/lottery.py b/backend/services/lottery.py
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -641,10 +641,13 @@
+         "Cache-Control": "no-cache, no-store, max-age=0",
+         "Pragma": "no-cache",
+     }
++    from .finviz_discovery import BoundedScreenRead
++    coverage = BoundedScreenRead(url, limit)
+     try:
+         from bs4 import BeautifulSoup
+     except Exception:
+-        return []
++        coverage.failure = "PARSER_UNAVAILABLE"
++        return coverage
+ 
+     try:
+         from .finviz_discovery import ScreenRows
+@@ -654,12 +657,15 @@
+             page_keys: set[tuple[str, ...]] = set()
+             for page_start in range(1, limit + 1, 20):
+                 page_url = f"{url}&r={page_start}&cc_refresh={cache_buster}"
++                coverage.attempted += 1
+                 response = await fetch_page(client, page_url)
+                 if response.status_code != 200:
++                    coverage.failure = "HTTP_FAILURE"
+                     break
+                 soup = BeautifulSoup(response.text, 'html.parser')
+                 keys = tuple(row['ticker'] for row in grid_rows(soup, source))
+                 if keys and keys in page_keys:
++                    coverage.failure = 'REPEATED_PAGE'
+                     logger.warning('Finviz discovery repeated a page: source=%s offset=%s', source, page_start)
+                     break
+                 if keys:
+@@ -670,7 +676,8 @@
+                     meta = receipts.observe(response, soup, page_start)
+                 except Exception:
+                     meta = {}  # metadata failure must not erase discovery rows
+-                pages.append((response.text, meta))
++                page_receipt = coverage.page(response, soup, page_start)
++                pages.append((response.text, meta, page_receipt))
+                 if page_start > 1 and not any(marker in response.text for marker in ("screener-link-primary", "quote.ashx", 'data-row-key')):
+                     break
+         seen: set[str] = set()
+@@ -683,7 +690,8 @@
+                     and meta.get("discovery_provider_at") and meta.get("discovery_session")):
+                 parsed["serial_wave_receipt"] = {**meta, "ticker": parsed["ticker"], "source": source, "relative_volume": volume}
+             return parsed
+-        for html, meta in pages:
++        for html, meta, page_receipt in pages:
++            count_before = len(rows)
+             soup = BeautifulSoup(html, "html.parser")
+             for parsed in grid_rows(soup, source):
+                 ticker = parsed['ticker']
+@@ -692,7 +700,8 @@
+                 seen.add(ticker)
+                 rows.append(bind_wave(parsed, meta))
+                 if len(rows) >= limit:
+-                    return rows
++                    page_receipt["rows"] = len(rows) - count_before
++                    return coverage.finish(rows)
+             for table_row in soup.select("table.screener_table tr, table#screener-table tr, tr.styled-row"):
+                 cells = [cell.get_text(" ", strip=True) for cell in table_row.find_all("td")]
+                 table = table_row.find_parent("table")
+@@ -704,7 +713,8 @@
+                 seen.add(parsed["ticker"])
+                 rows.append(bind_wave(parsed, meta))
+                 if len(rows) >= limit:
+-                    return rows
++                    page_receipt["rows"] = len(rows) - count_before
++                    return coverage.finish(rows)
+             for anchor in soup.find_all("a", href=True):
+                 href = anchor.get("href") or ""
+                 parsed = httpx.URL(href)
+@@ -729,11 +739,14 @@
+                     "finviz_parse_mode": "ticker_only_fallback",
+                 })
+                 if len(rows) >= limit:
+-                    return rows
+-        return rows
++                    page_receipt["rows"] = len(rows) - count_before
++                    return coverage.finish(rows)
++            page_receipt["rows"] = len(rows) - count_before
++        return coverage.finish(rows)
+     except Exception as exc:
+         logger.warning("Lottery League %s failed: %s", source, exc)
+-        return []
++        coverage.failure = "READ_OR_PARSE_FAILURE"
++        return coverage.finish([])
+ 
+ 
+ async def _finviz_candidates() -> list[dict[str, Any]]:
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -435,6 +435,37 @@
+         return float(value or 0)
+     except (TypeError, ValueError):
+         return 0.0
++
++
++def _strategy_source_clock(record):
++    value = record.get("scan_finished_at")
++    try:
++        if not isinstance(value, str):
++            return None
++        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        if at.tzinfo is None:
++            return None
++        at = at.astimezone(timezone.utc)
++        generated = record.get("generated_at")
++        if isinstance(generated, str):
++            completed = datetime.fromisoformat(generated.replace("Z", "+00:00"))
++            if completed.tzinfo is None or (at - completed).total_seconds() > 2:
++                return None
++        return at
++    except (ValueError, OverflowError):
++        return None
++
++
++def _strategy_projection_newer(incoming, current):
++    """Chronological scan clock first, database generation for equal scope."""
++    if not isinstance(current, dict):
++        return False
++    new_at, old_at = _strategy_source_clock(incoming), _strategy_source_clock(current)
++    if new_at != old_at:
++        return new_at is not None and (old_at is None or new_at > old_at)
++    old_gen = current.get("qualification_generation", 0)
++    new_gen = incoming.get("qualification_generation")
++    return type(new_gen) is int and type(old_gen) is int and new_gen > old_gen
+ 
+ 
+ class PostgresCollection:
+@@ -710,6 +741,114 @@
+         except Exception as exc:
+             _last_error = str(exc)[:500]
+             raise RuntimeError(_last_error) from exc
++
++    async def begin_strategy_generation(self) -> int:
++        """Allocate a database-ordered attempt before reading qualification inputs."""
++        if self.name != "strategy_screeners":
++            raise ValueError("Invalid strategy generation collection")
++        if not await init_schema() or _pool is None:
++            raise RuntimeError("Strategy generation storage unavailable")
++        async with _pool.acquire() as conn:
++            generation = await conn.fetchval("""
++                insert into cc_collection_snapshots(collection, doc_key, payload, updated_at)
++                values('strategy_screeners_generation_state','counter','{"generation":1}'::jsonb,now())
++                on conflict(collection,doc_key) do update
++                set payload=jsonb_build_object('generation',
++                    (cc_collection_snapshots.payload->>'generation')::bigint + 1),
++                    updated_at=now()
++                returning (payload->>'generation')::bigint
++                """)
++        if type(generation) is not int or generation < 1:
++            raise RuntimeError("Strategy generation was not allocated")
++        return generation
++
++    async def finish_strategy_generation(self, payload: dict[str, Any], generation: int) -> dict[str, bool]:
++        """Serialize the retained display/history projection, never the live handoff.
++
++        Keep one history row per source scan, plus immutable attempted-run events.
++        A late worker cannot replace a newer scan or a newer attempt of that scan.
++        """
++        if self.name != "strategy_screeners" or type(generation) is not int or generation < 1:
++            raise ValueError("Invalid strategy generation")
++        if not await init_schema() or _pool is None:
++            raise RuntimeError("Strategy generation storage unavailable")
++        packet = {**payload, "qualification_generation": generation}
++        source_at = _strategy_source_clock(packet)
++        packet["qualification_scan_scope"] = "OBSERVED" if source_at else "UNVERIFIED"
++        history_key = f"strategy:{source_at.isoformat() if source_at else 'unknown:'+str(generation)}"
++        async with _pool.acquire() as conn, conn.transaction():
++            # The counter row exists before qualification; locking it serializes
++            # concurrent publishing even when the latest/history row is absent.
++            counter = await conn.fetchval("""
++                select (payload->>'generation')::bigint from cc_collection_snapshots
++                where collection='strategy_screeners_generation_state' and doc_key='counter'
++                for update
++                """)
++            if type(counter) is not int or counter < generation:
++                raise RuntimeError("Strategy generation state unavailable")
++            async def project(collection, key, record, aliases=()):
++                nonlocal history_key
++                current = await conn.fetchval("""
++                    select payload from cc_collection_snapshots where collection=$1 and doc_key=$2
++                    for update
++                    """, collection, key)
++                if current is None and aliases:
++                    # Reuse the original raw ISO key or UTC-Z spelling on old
++                    # snapshots. Never create another row for an equivalent
++                    # observed source scan if a legacy alias already exists.
++                    for alias in aliases:
++                        if alias == key:
++                            continue
++                        old = await conn.fetchval("""
++                            select payload from cc_collection_snapshots where collection=$1 and doc_key=$2
++                            for update
++                            """, collection, alias)
++                        if old is not None:
++                            found = json.loads(old) if isinstance(old, str) else old
++                            if isinstance(found, dict) and _strategy_source_clock(found) == source_at:
++                                current, key = old, alias
++                                history_key = alias
++                                record = {**record, "_id": alias, "history_key": alias}
++                                break
++                if isinstance(current, str):
++                    current = json.loads(current)
++                if current is not None and not _strategy_projection_newer(record, current):
++                    return False
++                status = await conn.execute("""
++                    insert into cc_collection_snapshots(collection,doc_key,payload,updated_at)
++                    values($1,$2,$3::jsonb,now())
++                    on conflict(collection,doc_key) do update
++                    set payload=excluded.payload,updated_at=excluded.updated_at
++                    """, collection, key, json.dumps(normalize_json(record), default=_json_default))
++                if status != "INSERT 0 1":
++                    raise RuntimeError("Strategy projection was not acknowledged")
++                return True
++
++            latest = await project("strategy_screeners", "latest", {**packet, "_id": "latest"})
++            # Unknown source clocks remain in the attempt receipt only, not a
++            # per-scan research denominator or fake historical scan.
++            aliases = tuple(dict.fromkeys((
++                f"strategy:{packet.get('scan_finished_at')}",
++                f"strategy:{source_at.isoformat().replace('+00:00', 'Z')}" if source_at else history_key,
++            )))
++            history = await project("strategy_screeners_history", history_key,
++                                    {**packet, "_id": history_key, "history_key": history_key},
++                                    aliases=aliases) if source_at else False
++            # Bounded exact-attempt evidence avoids a second copy of all
++            # candidates in cc_events (per-scan history retains full rows).
++            canonical = json.dumps(normalize_json(packet), sort_keys=True, separators=(",", ":"), default=_json_default)
++            event = {k: packet.get(k) for k in ("version", "generated_at", "scan_finished_at",
++                        "qualification_generation", "qualification_scan_scope")}
++            event.update(history_key=history_key, retained_latest=latest, retained_history=history,
++                         candidate_count=len(packet.get("candidates") or []),
++                         payload_sha256=hashlib.sha256(canonical.encode("utf-8")).hexdigest())
++            await conn.execute("""
++                insert into cc_events(collection,natural_key,event_type,source,occurred_at,payload)
++                values($1,$2,$3,$4,$5,$6::jsonb)
++                """, "strategy_screeners_attempts", f"{history_key}:attempt:{generation}",
++                "qualification_attempt", "case-capital", occurred_at(event),
++                json.dumps(normalize_json(event), default=_json_default))
++        return {"latest": latest, "history": history}
+ 
+     async def begin_combo_generation(self, packet: dict[str, Any]) -> None:
+         """Commit the pending receipt before any source reads. Last committed
+diff --git a/backend/services/qualification_source_health.py b/backend/services/qualification_source_health.py
+--- a/backend/services/qualification_source_health.py
++++ b/backend/services/qualification_source_health.py
+@@ -34,10 +34,10 @@
+         "OBSERVED" if rows else "VERIFIED_EMPTY")
+     observe(name, status, len(rows), basis=basis)
+ 
+-def counts(name, observed, expected):
++def counts(name, observed, expected, **details):
+     status = ("NOT_APPLICABLE" if not expected else "OBSERVED" if observed == expected
+               else "PARTIAL" if observed else "UNAVAILABLE")
+-    observe(name, status, observed, expected_rows=expected)
++    observe(name, status, observed, expected_rows=expected, **details)
+ 
+ def earnings(payload):
+     groups = payload.get("by_day") if isinstance(payload, dict) else None
+diff --git a/backend/services/scrapers.py b/backend/services/scrapers.py
+--- a/backend/services/scrapers.py
++++ b/backend/services/scrapers.py
+@@ -182,6 +182,8 @@
+         "https://finviz.com/screener.ashx?"
+         "v=131&f=sh_short_o10,sh_avgvol_o100&o=-shortinterestshare"
+     )
++    from .finviz_discovery import BoundedScreenRead
++    coverage = BoundedScreenRead(base, limit)
+     out: list[dict[str, Any]] = []
+     seen: set[str] = set()
+     membership_bound = {"operator": ">", "value": 10.0, "source_filter": "sh_short_o10"}
+@@ -192,6 +194,7 @@
+             for page_start in range(1, limit + 1, 20):
+                 url = f"{base}&r={page_start}&cc_refresh={refresh}"
+                 # 1 retry on transient failure
++                coverage.attempted += 1
+                 resp_text = None
+                 for attempt in range(2):
+                     try:
+@@ -203,13 +206,18 @@
+                         pass
+                     await asyncio.sleep(0.4)
+                 if not resp_text:
++                    coverage.failure = "HTTP_OR_READ_FAILURE"
+                     break
+                 soup = _soup(resp_text)
++                page_receipt = coverage.page(r, soup, page_start)
++                count_before = len(seen)
+                 added = 0
++                repeated_grid = False
+                 for row in grid_rows(soup, 'FINVIZ_HIGH_SHORT'):
+                     t = row['ticker']
+                     short_pct = row.get('short_float_pct')
+                     if t in seen:
++                        repeated_grid = True
+                         continue
+                     seen.add(t)
+                     if (short_pct is None and min_pct > 10.0) or (short_pct is not None and short_pct < min_pct):
+@@ -218,7 +226,8 @@
+                     out.append(row)
+                     added += 1
+                     if len(out) >= limit:
+-                        return out
++                        page_receipt["rows"] = len(seen) - count_before
++                        return coverage.finish(out)
+                 for a in soup.find_all("a", href=True):
+                     t = _finviz_anchor_ticker(a)
+                     if not t or t in seen:
+@@ -276,15 +285,20 @@
+                     })
+                     added += 1
+                     if len(out) >= limit:
+-                        return out
++                        page_receipt["rows"] = len(seen) - count_before
++                        return coverage.finish(out)
++                page_receipt["rows"] = len(seen) - count_before
+                 if added == 0 and page_start > 1:
+-                    # added==0 on a non-first page means we've exhausted results
++                    # A duplicate grid is not exhaustion proof.
++                    if repeated_grid and page_receipt["rows"] == 0:
++                        coverage.failure = "REPEATED_PAGE"
+                     break
+                 await asyncio.sleep(0.25)
+     except Exception as e:
+         logger.warning("Finviz scrape failed: %s", e)
+-        return []
+-    return out
++        coverage.failure = "READ_OR_PARSE_FAILURE"
++        return coverage.finish([])
++    return coverage.finish(out)
+ 
+ 
+ # ---------- Yahoo Finance: upcoming earnings ----------
+diff --git a/backend/services/sec_filings.py b/backend/services/sec_filings.py
+--- a/backend/services/sec_filings.py
++++ b/backend/services/sec_filings.py
+@@ -412,6 +412,71 @@
+     return rows
+ 
+ 
++def _scope_timestamp(value: Any) -> datetime | None:
++    if not isinstance(value, str):
++        return None
++    try:
++        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
++    except (ValueError, OverflowError):
++        return None
++
++
++def retained_filing_scope(row: dict[str, Any], *, observed_at: datetime, days: int) -> dict[str, Any]:
++    """Distinguish local retention, feed freshness and primary acceptance.
++
++    The query filters created_at, not SEC publication time. A recent insert
++    of an old entry must not be described as a recent filing.
++    """
++    cutoff = observed_at - timedelta(days=days)
++    def window(value):
++        dt = _scope_timestamp(value)
++        return ("UNKNOWN" if dt is None else "FUTURE" if dt > observed_at else
++                "OUTSIDE_WINDOW" if dt < cutoff else "WITHIN_WINDOW")
++    created = window(row.get("created_at"))
++    feed = window(row.get("feed_updated_at", row.get("updated")))
++    accepted = window(row.get("accepted_at")) if (
++        row.get("acceptance_status") == "VERIFIED_PRIMARY_ACCEPTANCE"
++        and row.get("issuer_cik")) else "UNKNOWN"
++    return {"retention_window": created, "feed_update_window": feed,
++            "primary_acceptance_window": accepted,
++            "freshness_basis": "RETAINED_LOCAL_AND_FEED_CLOCKS_NOT_UPSTREAM_COVERAGE"}
++
++
++def retained_scope_receipt(rows: Any, *, days: int, observed_at: datetime,
++                           qualifier_limit: int = 120) -> tuple[str, dict[str, Any], list[dict | None]]:
++    """Report what the retained list actually proves, with no new reads."""
++    if not isinstance(rows, list):
++        return "MALFORMED", {"rows": None}, []
++    # Keep source positions (including malformed rows) so the original top
++    # 120 qualification cap is not silently expanded during recovery.
++    scopes = [retained_filing_scope(r, observed_at=observed_at, days=days)
++              if isinstance(r, dict) else None for r in rows]
++    malformed = sum(s is None for s in scopes)
++    def count(key, value):
++        return sum(s is not None and s[key] == value for s in scopes)
++    count_rows = len(rows)
++    fresh = sum(s is not None and s["retention_window"] == s["feed_update_window"] == "WITHIN_WINDOW" for s in scopes)
++    # The current-filings feed and 500-row storage result are bounded, not a
++    # seven-day census. Zero rows only proves the local read returned none.
++    state = ("EMPTY_UNVERIFIED" if not count_rows else "OBSERVED_COVERAGE_UNKNOWN"
++             if fresh == count_rows else "MALFORMED" if malformed == count_rows else "PARTIAL")
++    return state, {"rows": count_rows - malformed, "returned_rows": count_rows,
++                   "malformed_rows": malformed, "window_days": days,
++                   "window_asof": observed_at.isoformat(), "local_query_clock": "CREATED_AT",
++                   "feed_clock": "ATOM_UPDATED_NOT_PRIMARY_ACCEPTANCE",
++                   "local_empty": count_rows == 0, "upstream_coverage": "UNKNOWN",
++                   "storage_limit": 500, "storage_limit_reached": count_rows >= 500,
++                   "qualifier_limit": qualifier_limit,
++                   "qualifier_limit_reached": count_rows > qualifier_limit,
++                   "within_local_and_feed_window": fresh,
++                   "feed_stale_rows": count("feed_update_window", "OUTSIDE_WINDOW"),
++                   "feed_future_rows": count("feed_update_window", "FUTURE"),
++                   "feed_unknown_rows": count("feed_update_window", "UNKNOWN"),
++                   "local_window_unverified_rows": count_rows - count("retention_window", "WITHIN_WINDOW"),
++                   "verified_primary_within_window": count("primary_acceptance_window", "WITHIN_WINDOW")}, scopes
++
++
+ RISK_LANGUAGE = [
+     "going concern", "material weakness", "substantial doubt", "liquidity",
+     "default", "restatement", "impairment", "bankruptcy", "delisting",
+diff --git a/backend/services/strategy_screeners.py b/backend/services/strategy_screeners.py
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -495,6 +495,15 @@
+         return copy.deepcopy(self.rows)
+ 
+ 
++def _record_finviz_scope(source, rows):
++    from .finviz_discovery import BoundedScreenRead
++    if isinstance(rows, BoundedScreenRead):
++        coverage = rows.coverage
++        source_health.observe(source, **coverage)
++    else:
++        source_health.list_result(source, rows, basis="FINVIZ_SCREEN", ambiguous=True)
++
++
+ async def _independent_options_rows(limit: int = 55, *, calendar_read: _CalendarRead | None = None) -> list[dict[str, Any]]:
+     """Build option strategy candidates from option-specific discovery sources.
+ 
+@@ -554,7 +563,7 @@
+         async def fetch_option_screen(source: str, spec: dict[str, Any]) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+             try:
+                 rows = await lottery._fetch_finviz_url(spec["url"], source, limit=70)
+-                source_health.list_result(source, rows, basis="FINVIZ_SCREEN", ambiguous=True)
++                _record_finviz_scope(source, rows)
+                 return source, spec, rows
+             except Exception:
+                 source_health.fail(source)
+@@ -592,7 +601,7 @@
+         from . import scrapers
+ 
+         high_short = await scrapers.fetch_finviz_high_short_interest(min_pct=10.0, limit=35)
+-        source_health.list_result("options_finviz_high_short", high_short, basis="FINVIZ_SCREEN", ambiguous=True)
++        _record_finviz_scope("options_finviz_high_short", high_short)
+         for row in high_short:
+             short_pct = _num(row.get("short_float_pct"), 10)
+             add(
+@@ -703,12 +712,18 @@
+     # waterfall here so PM sees a real contract when available; the Options
+     # Desk still performs its separate Alpaca execution-grade refresh later.
+     contract_semaphore = asyncio.Semaphore(6)
++    contract_attempts = 0
++    contract_skipped_stale = 0
++    contract_skipped_ambiguous = 0
+ 
+     async def enrich_contract(row: dict[str, Any]) -> dict[str, Any]:
++        nonlocal contract_attempts, contract_skipped_stale, contract_skipped_ambiguous
+         if row.get("pharma_event_scope") == "AMBIGUOUS_MULTIPLE_EVENTS":
++            contract_skipped_ambiguous += 1
+             row.update(contract_readiness="BLOCKED_AMBIGUOUS_EVENT", contract=None, options_analysis=None)
+             return row
+         if not _native_option_mark_fresh(row, _now()):
++            contract_skipped_stale += 1
+             _mark_stale(row)
+             return row
+         try:
+@@ -719,8 +734,10 @@
+                 # the same freshness budget; never make a chain pull from an
+                 # expired observation.
+                 if not _native_option_mark_fresh(row, _now()):
++                    contract_skipped_stale += 1
+                     _mark_stale(row)
+                     return row
++                contract_attempts += 1
+                 analysis = await options_engine.analyze_ticker(
+                     {**row, "strategy_lane": row["selected_option_lane"]},
+                     budget=100.0,
+@@ -740,7 +757,14 @@
+         return row
+ 
+     rows = list(await asyncio.gather(*(enrich_contract(row) for row in rows)))
+-    source_health.counts("options_contracts", sum(r.get("contract_readiness") == "RESEARCH_CONTRACT_SELECTED" for r in rows), len(rows))
++    # Record deliberate skips separately from chain attempts. Successful
++    # research responses are not executable contract proof.
++    contract_selected = sum(r.get("contract_readiness") == "RESEARCH_CONTRACT_SELECTED" for r in rows)
++    source_health.counts("options_contracts", contract_selected, len(rows),
++                         attempted_rows=contract_attempts,
++                         skipped_stale_rows=contract_skipped_stale,
++                         skipped_ambiguous_rows=contract_skipped_ambiguous,
++                         attempted_without_selection=contract_attempts - contract_selected)
+ 
+     out: list[dict[str, Any]] = []
+     for row in rows:
+@@ -923,18 +947,24 @@
+ 
+         rows = await sec_filings.recent_filings(
+             days=7, **({"scan_snapshot": scan_snapshot} if scan_snapshot is not None else {}))
+-        source_health.list_result("sec_filings", rows, basis="RETAINED_SEVEN_DAY_FILINGS")
++        status, receipt, scopes = sec_filings.retained_scope_receipt(
++            rows, days=7, observed_at=_now())
++        source_health.observe("sec_filings", status, basis="LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS", **receipt)
++        if status == "MALFORMED":
++            rows = []
+     except Exception:
+         source_health.fail("sec_filings")
+-        rows = []
++        rows, scopes = [], []
+     out: list[dict[str, Any]] = []
+-    for row in rows[:120]:
++    for row, scope in zip(rows[:120], scopes):
++        if scope is None:
++            continue
+         ticker = _ticker(row.get("ticker"))
+         if not ticker:
+             continue
+         bias = _sec_bias(row)
+         bearish = bias == "BEARISH"
+-        out.append(_base_row(
++        candidate = _base_row(
+             row=row,
+             screener_id="sec_filings",
+             family="SEC",
+@@ -950,7 +980,9 @@
+                     else []
+                 ),
+             ],
+-        ))
++        )
++        candidate["sec_retained_scope"] = scope
++        out.append(candidate)
+     return out
+ 
+ 
+@@ -1106,6 +1138,8 @@
+     lottery_result: dict[str, Any] | None = None,
+     pharma_result: dict[str, Any] | None = None,
+ ) -> dict[str, Any]:
++    db = get_db()
++    generation = await db.strategy_screeners.begin_strategy_generation() if persist else None
+     started_clock = time.monotonic()
+     stage_clock = started_clock
+     stage_timings = {}
+@@ -1116,10 +1150,10 @@
+                                **({"rows": count} if count is not None else {})}
+         stage_clock = now
+ 
+-    db = get_db()
+     if scan is None:
+         scan = await db.scan_results.find_one({}, {"_id": 0}, sort=[("finished_at", -1)])
+     scan = scan or {}
++    scan_finished_at = scan.get("finished_at")
+     scan_rows = scan.get("results") or []
+     from . import sec_filings
+     frozen_sec_scan = sec_filings.narrative_scan_snapshot(scan)
+@@ -1178,12 +1212,18 @@
+     stop_context = stop_engine.StopEvidenceContext()
+     stop_model_hold_days = 30  # legacy coefficient input; not an exit policy
+ 
++    stop_counts = {"attempted": 0, "completed": 0, "failed": 0,
++                   "skipped_read_only_or_ineligible": 0, "skipped_missing_price": 0,
++                   "skipped_expired_at_queue": 0}
++
+     async def enrich_stop(row: dict[str, Any]) -> dict[str, Any]:
+         _revalidate_native_option(row, _now())
+         scanner = row.get("strategy_scanner") or {}
+         if not row.get("pm_routable"):
++            stop_counts["skipped_read_only_or_ineligible"] += 1
+             return row
+         if not row.get("price"):
++            stop_counts["skipped_missing_price"] += 1
+             row["pm_routable"] = False
+             row["strategy_scanner"]["pm_routable"] = False
+             row["strategy_scanner"]["notes"] = [
+@@ -1194,7 +1234,9 @@
+         async with semaphore:
+             _revalidate_native_option(row, _now())
+             if not row.get("pm_routable"):
++                stop_counts["skipped_expired_at_queue"] += 1
+                 return row
++            stop_counts["attempted"] += 1
+             try:
+                 calc = await stop_engine.compute_stop(
+                     ticker=str(row.get("ticker") or ""),
+@@ -1207,10 +1249,12 @@
+                     context=stop_context,
+                 )
+             except Exception as exc:
++                stop_counts["failed"] += 1
+                 row["pm_routable"] = False
+                 row["strategy_scanner"]["pm_routable"] = False
+                 row["strategy_scanner"]["notes"] = [*(row["strategy_scanner"].get("notes") or []), f"Stop computation unavailable: {exc.__class__.__name__}."]
+                 return row
++        stop_counts["completed"] += 1
+         row["stop_loss"] = calc["stop_price"]
+         row["current_stop"] = calc["stop_price"]
+         row["stop_pct"] = calc["stop_pct"]
+@@ -1226,17 +1270,26 @@
+ 
+     rows = list(await asyncio.gather(*(enrich_stop(row) for row in rows)))
+     measured("stop_enrichment", len(rows))
++    stage_timings["stop_enrichment"].update(stop_counts)
+     handoff_clock = _now()
+     for row in rows:
+         _revalidate_native_option(row, handoff_clock)
+         # Scanner previews do not confer PM approval or execution authority.
+         row["lifecycle_preview"] = strategy_lifecycle.plan_for(row, action="WATCH")
+     measured("lifecycle_preview", len(rows))
++    # These are final native quote states after all preceding stages, not
++    # provider availability or PM approval counts.
++    native = [r for r in rows if "underlying_mark_receipt" in r]
++    stage_timings["lifecycle_preview"]["native_option_marks"] = {
++        "rows": len(native),
++        "fresh": sum(_quote_is_fresh(r.get("quote_age_seconds")) and not r.get("stale_data_reason") for r in native),
++        "stale_or_unverified": sum(r.get("stale_data_reason") == "underlying_quote_stale_or_unverifiable" for r in native),
++    }
+     payload = stamped({
+         "ok": True,
+         "version": SCREENER_VERSION,
+         "generated_at": _now().isoformat(),
+-        "scan_finished_at": scan.get("finished_at"),
++        "scan_finished_at": scan_finished_at,
+         "summary": _summary(rows),
+         "qualification_timing": {
+             "scope": "LOCAL_STRATEGY_QUALIFICATION_BEFORE_PERSISTENCE_NOT_PM_OR_FILL",
+@@ -1249,13 +1302,7 @@
+     })
+     if persist:
+         stored_payload = {k: v for k, v in payload.items() if k != "_id"}
+-        await db.strategy_screeners.update_one({"_id": "latest"}, {"$set": stored_payload}, upsert=True)
+-        history_key = f"strategy:{scan.get('finished_at') or payload['generated_at']}"
+-        await db.strategy_screeners_history.update_one(
+-            {"_id": history_key},
+-            {"$set": {**stored_payload, "history_key": history_key}},
+-            upsert=True,
+-        )
++        await db.strategy_screeners.finish_strategy_generation(stored_payload, generation)
+     payload.pop("_id", None)
+     return payload
+ 
+diff --git a/backend/tests/test_finviz_scope_j89.py b/backend/tests/test_finviz_scope_j89.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_finviz_scope_j89.py
+@@ -0,0 +1,54 @@
++from types import SimpleNamespace
++from urllib.parse import parse_qs,urlsplit
++import pytest
++from services import lottery,scrapers,qualification_source_health as health,strategy_screeners as ss
++
++URL="https://finviz.com/screener.ashx?v=111"
++EMPTY='<div data-pagination-exhausted="true" data-row-count="0"></div>'
++def grid(ticker):
++    return f'<div class="fv-table_row" data-row-key="{ticker}"><span data-column-id="price">10.00</span><span data-column-id="shortInterestShare">25%</span></div>'
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("scenario,expected,rows,calls",[
++    ("limit","OBSERVED",1,1),("terminal","VERIFIED_EMPTY",0,1),
++    ("ordinary_empty","EMPTY_UNVERIFIED",0,1),("wrong_query","OBSERVED_COVERAGE_UNKNOWN",1,1),
++    ("failed","FAILED",0,1),("partial","PARTIAL",1,2),("repeated","PARTIAL",1,2),
++])
++async def test_option_page_coverage(monkeypatch,scenario,expected,rows,calls):
++    seen=[]
++    async def page(_client,url):
++        seen.append(url)
++        if scenario=="failed" or (scenario=="partial" and len(seen)==2):
++            return SimpleNamespace(status_code=503,text="",url=url)
++        if scenario=="terminal": body=EMPTY
++        elif scenario=="ordinary_empty": body="<html>Nothing here</html>"
++        else: body=grid("AAA")
++        if scenario=="wrong_query": url=url.replace("v=111","v=999")
++        return SimpleNamespace(status_code=200,text=body,url=url)
++    monkeypatch.setattr(lottery,"fetch_page",page)
++    limit=40 if scenario in {"partial","repeated"} else 1
++    @health.scoped
++    async def run():
++        result=await lottery._fetch_finviz_url(URL,"fixture",limit=limit)
++        ss._record_finviz_scope("fixture",result)
++        return result,health.snapshot(["fixture"],True)["sources"]["fixture"]
++    result,receipt=await run()
++    assert len(seen)==calls and len(result)==rows
++    assert receipt["status"]==expected
++    assert receipt["requested_limit"]==limit
++    assert receipt["attempted_pages"]==calls
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("scenario,expected,rows,calls",[("terminal","VERIFIED_EMPTY",0,1),("limit","OBSERVED",1,1),("ordinary_empty","EMPTY_UNVERIFIED",0,1),("failed","FAILED",0,2)])
++async def test_short_interest_scope(monkeypatch,scenario,expected,rows,calls):
++    seen=[]
++    async def page(_client,url):
++        seen.append(url)
++        return SimpleNamespace(status_code=503 if scenario=="failed" else 200,
++                               text=EMPTY if scenario=="terminal" else "<html/>" if scenario=="ordinary_empty" else grid("AAA"),url=url)
++    async def sleep(*args): pass
++    monkeypatch.setattr(scrapers,"fetch_page",page)
++    monkeypatch.setattr(scrapers.asyncio,"sleep",sleep)
++    result=await scrapers.fetch_finviz_high_short_interest(limit=1)
++    assert len(seen)==calls and len(result)==rows
++    assert result.coverage["status"]==expected
+diff --git a/backend/tests/test_sec_qualification_cycle_snapshot.py b/backend/tests/test_sec_qualification_cycle_snapshot.py
+--- a/backend/tests/test_sec_qualification_cycle_snapshot.py
++++ b/backend/tests/test_sec_qualification_cycle_snapshot.py
+@@ -33,7 +33,7 @@
+                        "form":"8-K","created_at":selected["finished_at"]} for i in range(count)]
+         self.sec_filings=SimpleNamespace(find=self.find)
+         self.scan_results=SimpleNamespace(find_one=self.latest)
+-        self.strategy_screeners=SimpleNamespace(update_one=AsyncMock())
++        self.strategy_screeners=SimpleNamespace(begin_strategy_generation=AsyncMock(return_value=1),finish_strategy_generation=AsyncMock())
+         self.strategy_screeners_history=SimpleNamespace(update_one=AsyncMock())
+     def find(self, query, projection):
+         assert set(query)=={"created_at"} and projection=={"_id":0}
+@@ -68,8 +68,8 @@
+         assert raw["narrative_lock_scan_basis"]=="QUALIFICATION_CORE_SNAPSHOT"
+         assert raw["narrative_lock_scan_finished_at"]==selected["finished_at"]
+         assert {k:v for k,v in raw.items() if not k.startswith("narrative_lock_scan_")}==expected[r["ticker"]]
+-    db.strategy_screeners.update_one.assert_awaited_once()
+-    db.strategy_screeners_history.update_one.assert_awaited_once()
++    db.strategy_screeners.begin_strategy_generation.assert_awaited_once()
++    db.strategy_screeners.finish_strategy_generation.assert_awaited_once()
+ 
+ @pytest.mark.asyncio
+ async def test_concurrent_newer_scan_and_caller_mutation_do_not_rebind(monkeypatch):
+diff --git a/backend/tests/test_sec_retained_scope_j89.py b/backend/tests/test_sec_retained_scope_j89.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_sec_retained_scope_j89.py
+@@ -0,0 +1,76 @@
++from datetime import datetime, timezone, timedelta
++from unittest.mock import AsyncMock
++import pytest
++from services import sec_filings as sec, strategy_screeners as sc
++from services import qualification_source_health as h
++
++NOW=datetime(2026,12,30,13,tzinfo=timezone.utc)
++def row(i=0, **kw):
++    return {"ticker": f"T{i}", "created_at":NOW.isoformat(),
++            "feed_updated_at":(NOW-timedelta(days=1)).isoformat(), "form":"8-K",
++            "significance":75, **kw}
++
++@pytest.mark.parametrize("rows,status", [
++    ([], "EMPTY_UNVERIFIED"),
++    ([row()], "OBSERVED_COVERAGE_UNKNOWN"),
++    ([row(feed_updated_at=None)], "PARTIAL"),
++    ([row(feed_updated_at="2026-12-01T12:00:00Z")], "PARTIAL"),
++    ([row(feed_updated_at="2026-12-30T14:00:00Z")], "PARTIAL"),
++    ([row(created_at="2026-12-30T13:00:00")], "PARTIAL"),
++    ([None], "MALFORMED"),
++])
++def test_receipt(rows,status):
++    actual,m,scopes=sec.retained_scope_receipt(rows,days=7,observed_at=NOW)
++    assert actual==status
++    if status=="MALFORMED": assert m["rows"]==0 and m["malformed_rows"]==len(rows); return
++    assert m["upstream_coverage"]=="UNKNOWN"
++    assert m["rows"]==len(rows)
++    assert len(scopes)==len(rows)
++    assert m["verified_primary_within_window"]==0
++
++def test_cap_and_primary_time_separate():
++    rows=[row(i) for i in range(500)]
++    rows[0].update(accepted_at=NOW.isoformat(),issuer_cik="001",acceptance_status="VERIFIED_PRIMARY_ACCEPTANCE")
++    rows[1].update(accepted_at=NOW.isoformat(),issuer_cik="001")
++    status,m,scopes=sec.retained_scope_receipt(rows,days=7,observed_at=NOW)
++    assert status=="OBSERVED_COVERAGE_UNKNOWN" and m["storage_limit_reached"] and m["qualifier_limit_reached"]
++    assert m["verified_primary_within_window"]==1
++    assert scopes[0]["primary_acceptance_window"]=="WITHIN_WINDOW"
++    assert scopes[1]["primary_acceptance_window"]=="UNKNOWN"
++
++@pytest.mark.asyncio
++async def test_read_only_discovery_and_scores_unchanged(monkeypatch):
++    rows=[row(i) for i in range(130)]
++    rows[0]["feed_updated_at"]="2026-12-01T12:00:00Z"
++    rows[1]["feed_updated_at"]=None
++    fake=AsyncMock(return_value=rows)
++    monkeypatch.setattr(sec,"recent_filings",fake)
++    monkeypatch.setattr(sc,"_now",lambda:NOW)
++    @h.scoped
++    async def run():
++        candidates=await sc._sec_rows()
++        return candidates,h.snapshot([],False)["sources"]["sec_filings"]
++    candidates,receipt=await run()
++    assert len(candidates)==120
++    assert [r["ticker"] for r in candidates]==[r["ticker"] for r in rows[:120]]
++    assert all(r["read_only"] and not r["pm_routable"] for r in candidates)
++    assert candidates[0]["sec_retained_scope"]["feed_update_window"]=="OUTSIDE_WINDOW"
++    assert candidates[1]["sec_retained_scope"]["feed_update_window"]=="UNKNOWN"
++    assert len({r["strategy_scanner"]["native_score"] for r in candidates})==1
++    assert receipt["feed_stale_rows"]==1 and receipt["feed_unknown_rows"]==1
++    assert receipt["rows"]==130 and receipt["qualifier_limit_reached"] is True
++    fake.assert_awaited_once_with(days=7)
++
++@pytest.mark.asyncio
++async def test_malformed_mixed_rows_preserve_valid_original_window(monkeypatch):
++    rows=[None,*[row(i) for i in range(120)]]
++    monkeypatch.setattr(sec,"recent_filings",AsyncMock(return_value=rows))
++    monkeypatch.setattr(sc,"_now",lambda:NOW)
++    @h.scoped
++    async def run():
++        candidates=await sc._sec_rows()
++        return candidates,h.snapshot([],False)["sources"]["sec_filings"]
++    candidates,receipt=await run()
++    assert len(candidates)==119 and candidates[-1]["ticker"]=="T118"
++    assert receipt["malformed_rows"]==1 and receipt["rows"]==120
++    assert receipt["status"]=="PARTIAL" and receipt["returned_rows"]==121
+diff --git a/backend/tests/test_strategy_option_quote_receipt.py b/backend/tests/test_strategy_option_quote_receipt.py
+--- a/backend/tests/test_strategy_option_quote_receipt.py
++++ b/backend/tests/test_strategy_option_quote_receipt.py
+@@ -92,4 +92,11 @@
+     assert calc.await_count==1
+     assert len(p["candidates"])==12 and p["summary"]["pm_routable"]==0
+     assert all(r["read_only"] and r["price_age_seconds"]==91 for r in p["candidates"])
+-    assert p["qualification_timing"]["stages"]["stop_enrichment"]["rows"]==12
++    timing=p["qualification_timing"]
++    assert timing["stages"]["stop_enrichment"]["rows"]==12
++    assert timing["stages"]["stop_enrichment"]["attempted"]==1
++    assert timing["stages"]["stop_enrichment"]["completed"]==1
++    assert timing["stages"]["stop_enrichment"]["skipped_read_only_or_ineligible"]+timing["stages"]["stop_enrichment"]["skipped_expired_at_queue"]==11
++    assert timing["stages"]["lifecycle_preview"]["native_option_marks"]=={"rows":12,"fresh":0,"stale_or_unverified":12}
++    contract=timing["source_health"]["sources"]["options_contracts"]
++    assert contract["attempted_rows"]==12 and contract["attempted_without_selection"]==0
+diff --git a/backend/tests/test_strategy_snapshot_generation_j89.py b/backend/tests/test_strategy_snapshot_generation_j89.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_strategy_snapshot_generation_j89.py
+@@ -0,0 +1,107 @@
++from contextlib import asynccontextmanager
++from datetime import datetime, timezone
++import asyncio
++import json
++import pytest
++from services import postgres_store as pg
++
++class Storage:
++    def __init__(self):
++        self.counter = 0
++        self.docs = {}
++        self.events = []
++        self.lock = asyncio.Lock()
++        self.ops = 0
++    @asynccontextmanager
++    async def acquire(self):
++        yield self
++    @asynccontextmanager
++    async def transaction(self):
++        async with self.lock:
++            yield
++    async def fetchval(self, sql, *args):
++        self.ops += 1
++        if "returning (payload->>'generation')" in sql:
++            async with self.lock:
++                self.counter += 1
++                return self.counter
++        if "strategy_screeners_generation_state" in sql:
++            assert "for update" in sql.lower()
++            return self.counter
++        assert "for update" in sql.lower()
++        return self.docs.get(tuple(args))
++    async def execute(self, sql, *args):
++        self.ops += 1
++        if "insert into cc_events" in sql:
++            self.events.append(json.loads(args[-1]))
++        else:
++            self.docs[tuple(args[:2])] = json.loads(args[2])
++        return "INSERT 0 1"
++
++def record(timestamp, label):
++    return {"scan_finished_at":timestamp,"generated_at":"2026-12-30T15:01:00+00:00",
++            "summary":{"id":label},"candidates":[{"ticker":label}]}
++
++@pytest.fixture
++def setup(monkeypatch):
++    store=Storage()
++    async def ready(): return True
++    monkeypatch.setattr(pg,"init_schema",ready)
++    monkeypatch.setattr(pg,"_pool",store)
++    return store, pg.PostgresCollection("strategy_screeners")
++
++@pytest.mark.asyncio
++async def test_out_of_order_finishes_preserve_latest_and_history(setup):
++    store,c=setup
++    old=await c.begin_strategy_generation()
++    new=await c.begin_strategy_generation()
++    newer=record("2026-12-30T15:00:00Z","NEW")
++    older=record("2026-12-30T14:00:00+00:00","OLD")
++    assert await c.finish_strategy_generation(newer,new)=={"latest":True,"history":True}
++    assert await c.finish_strategy_generation(older,old)=={"latest":False,"history":True}
++    assert store.docs["strategy_screeners","latest"]["summary"]["id"]=="NEW"
++    assert len(store.events)==2 and all("qualification_generation" in row for row in store.events)
++    assert older["summary"]["id"]=="OLD" and "qualification_generation" not in older
++
++@pytest.mark.asyncio
++async def test_same_scan_with_different_timestamp_representation_and_older_worker(setup):
++    store,c=setup
++    old=await c.begin_strategy_generation()
++    new=await c.begin_strategy_generation()
++    await c.finish_strategy_generation(record("2026-12-30T15:00:00Z","NEW"),new)
++    outcome=await c.finish_strategy_generation(record("2026-12-30T10:00:00-05:00","OLD"),old)
++    assert outcome=={"latest":False,"history":False}
++    assert len(store.docs)==2 and len(store.events)==2
++    assert store.events[-1]["retained_latest"] is False
++
++@pytest.mark.asyncio
++async def test_older_or_unknown_scan_later_begin_does_not_override_known(setup):
++    store,c=setup
++    g=await c.begin_strategy_generation()
++    await c.finish_strategy_generation(record("2026-12-30T15:00:00Z","NEW"),g)
++    for clock in ["2026-12-30T14:00:00Z","bad",None,"2026-12-31T15:00:00","2026-12-31T15:00:00Z"]:
++        g=await c.begin_strategy_generation()
++        assert not (await c.finish_strategy_generation(record(clock,"OLD"),g))["latest"]
++    assert store.docs["strategy_screeners","latest"]["summary"]["id"]=="NEW"
++    assert len(store.events)==6
++
++@pytest.mark.asyncio
++async def test_legacy_latest_timestamp_preserved_when_older_scan_finishes(setup):
++    store,c=setup
++    store.docs["strategy_screeners","latest"]=record("2026-12-30T15:00:00Z","LEGACY")
++    g=await c.begin_strategy_generation()
++    assert not (await c.finish_strategy_generation(record("2026-12-30T14:00:00Z","OLD"),g))["latest"]
++    g=await c.begin_strategy_generation()
++    assert (await c.finish_strategy_generation(record("2026-12-30T15:00:00Z","NEW"),g))["latest"]
++
++@pytest.mark.asyncio
++async def test_legacy_history_alias_reused_and_event_is_compact(setup):
++    store,c=setup
++    legacy_key="strategy:2026-12-30T15:00:00Z"
++    store.docs["strategy_screeners_history",legacy_key]=record("2026-12-30T15:00:00Z","LEGACY")
++    g=await c.begin_strategy_generation()
++    await c.finish_strategy_generation(record("2026-12-30T15:00:00+00:00","NEW"),g)
++    assert len(store.docs)==2
++    assert store.docs["strategy_screeners_history",legacy_key]["summary"]["id"]=="NEW"
++    assert "candidates" not in store.events[0] and "summary" not in store.events[0]
++    assert store.events[0]["candidate_count"]==1 and len(store.events[0]["payload_sha256"])==64
+diff --git a/backend/tests/test_strategy_source_health_j88.py b/backend/tests/test_strategy_source_health_j88.py
+--- a/backend/tests/test_strategy_source_health_j88.py
++++ b/backend/tests/test_strategy_source_health_j88.py
+@@ -49,7 +49,8 @@
+     assert r["options_pharma_calendar"]["status"] == "VERIFIED_EMPTY"
+     assert r["pharma_calendar"]["basis"] == "RETAINED_90_DAY_CALENDAR"
+     assert r["pharma_calendar"]["status"] == "VERIFIED_EMPTY"
+-    assert r["sec_filings"]["status"] == "VERIFIED_EMPTY"
++    assert r["sec_filings"]["status"] == "EMPTY_UNVERIFIED"
++    assert r["sec_filings"]["local_empty"] is True
+     assert r["earnings_calendar"]["status"] == "UNAVAILABLE"
+     assert r["options_contracts"]["status"] == "NOT_APPLICABLE"
+     assert r["options_yahoo_trending"]["rows"] is None
+diff --git a/backend/tests/test_strategy_stop_cycle_context.py b/backend/tests/test_strategy_stop_cycle_context.py
+--- a/backend/tests/test_strategy_stop_cycle_context.py
++++ b/backend/tests/test_strategy_stop_cycle_context.py
+@@ -66,6 +66,8 @@
+     assert next(r for r in result["candidates"] if r["ticker"]=="NOPRICE")["pm_routable"] is False
+     assert all(r["stop_breakdown"]["realized_vol_30d"] is None for r in result["candidates"] if r["ticker"]=="S00")
+     assert counts=={"coeff":1,"vol":24}
++    stage=result["qualification_timing"]["stages"]["stop_enrichment"]
++    assert (stage["attempted"], stage["completed"], stage["failed"], stage["skipped_read_only_or_ineligible"], stage["skipped_missing_price"])==(48,48,0,1,1)
+ 
+ 
+ async def test_context_is_fresh_each_cycle_and_standalone_calls_unchanged(monkeypatch):
+@@ -87,6 +89,8 @@
+     assert result["summary"]["pm_routable"]==0
+     assert len(result["candidates"])==50
+     assert counts=={"coeff":1,"vol":0}
++    stage=result["qualification_timing"]["stages"]["stop_enrichment"]
++    assert (stage["attempted"],stage["completed"],stage["failed"])==(48,0,48)
+     assert all(any("Stop computation unavailable" in n for n in r["strategy_scanner"]["notes"]) for r in result["candidates"] if r["ticker"].startswith("S"))
+ 
+ 
