@@ -1,0 +1,1058 @@
+diff --git a/backend/services/combo_generation.py b/backend/services/combo_generation.py
+--- a/backend/services/combo_generation.py
++++ b/backend/services/combo_generation.py
+@@ -1,5 +1,7 @@
+ """Atomic bounded display generations; legacy rows are never deleted or reused."""
+-from datetime import datetime, timezone
++from datetime import datetime, timezone, timedelta
++from contextvars import ContextVar
++from uuid import uuid4
+ from functools import wraps
+ import hashlib
+ import json
+@@ -8,6 +10,7 @@
+ from .db import stamped
+ 
+ KEY = "_complete_combo_generation_v1"
++_ATTEMPT = ContextVar("combo_generation_attempt", default=None)
+ 
+ 
+ def _key(scope):
+@@ -23,15 +26,30 @@
+     return hashlib.sha256(raw.encode()).hexdigest()
+ 
+ 
++def _now():
++    return datetime.now(timezone.utc)
++
++
++def _timestamp(raw):
++    ts = datetime.fromisoformat(raw)
++    if ts.tzinfo is None:
++        raise ValueError("missing timezone")
++    return ts
++
++
+ async def publish(collection, rows, *, scope, limit, sort_key, coverage, complete=True):
+-    # One bounded packet avoids exposing a mixture of individually updated rows.
++    attempt = _ATTEMPT.get()
++    if attempt is None or attempt["scope"] != scope:
++        raise ComboUnavailable("No matching combination generation attempt")
+     visible = sorted(rows, key=lambda r: r[sort_key], reverse=True)[:limit] if complete else []
+-    packet = stamped({"attribution_policy": ATTRIBUTION_POLICY, "scope": scope,
++    packet = stamped({**attempt, "attribution_policy": ATTRIBUTION_POLICY,
+                       "status": "COMPLETE_BOUNDED" if complete else "UNAVAILABLE",
+                       "coverage": coverage, "total": len(rows) if complete else None,
+                       "display_limit": limit, "rows": visible, "digest": _digest(visible),
+-                      "completed_at": datetime.now(timezone.utc).isoformat()})
+-    await collection.update_one({"_id": _key(scope)}, {"$set": packet}, upsert=True)
++                      "completed_at": _now().isoformat()})
++    # No extra read or retry. The CAS predicate is evaluated by storage against
++    # the committed pending generation, including across different workers.
++    await collection.finish_combo_generation(packet)
+     return len(rows)
+ 
+ 
+@@ -45,29 +63,68 @@
+                  and isinstance(rows, list) and len(rows) == min(total, limit)
+                  and isinstance(packet.get("coverage"), dict)
+                  and packet["digest"] == _digest(rows)
+-                 and datetime.fromisoformat(packet["completed_at"]).tzinfo is not None
++                 and isinstance(packet.get("generation_id"), str) and len(packet["generation_id"]) == 32
++                 and _timestamp(packet["started_at"]) <= _timestamp(packet["completed_at"]) <= _now() + timedelta(seconds=2)
++                 and _coverage_valid(scope, packet["coverage"])
+                  and all(isinstance(row, dict) and row.get("attribution_policy") == ATTRIBUTION_POLICY for row in rows))
+     except (TypeError, KeyError, ValueError):
+         valid = False
+     if not valid:
+         raise ComboUnavailable("Combination generation receipt invalid")
+-    return [{**row, "generation_completed_at": packet["completed_at"],
++    return [{**row, "generation_started_at": packet["started_at"], "generation_completed_at": packet["completed_at"],
+              "generation_scope": scope, "generation_coverage": packet["coverage"]} for row in rows], total
+ 
+ 
++def _coverage_valid(scope, coverage):
++    # A bounded source window is not proof of full-population coverage.
++    def count(k):
++        v = coverage.get(k)
++        return type(v) is int and v >= 0
++    if scope == "signal":
++        keys = ("live", "30d", "source_live_rows", "missing_combo_marks", "source_limit")
++        if not all(count(k) for k in keys):
++            return False
++        return (coverage["source_limit"] == 5000
++                and coverage["live"] <= coverage["source_live_rows"] <= 5000
++                and coverage["30d"] <= 5000 and coverage["missing_combo_marks"] == 0
++                and coverage.get("source_limit_reached") is
++                (coverage["source_live_rows"] == 5000 or coverage["30d"] == 5000))
++    if not count("closed_trades"):
++        return False
++    if coverage.get("reason") == "below_recalibration_threshold":
++        return coverage["closed_trades"] < 5
++    return (count("observed") and coverage.get("source_limit") == 1000
++            and coverage["observed"] <= 1000
++            and coverage.get("source_limit_reached") is (coverage["observed"] == 1000))
++
++
+ def invalidate_on_failure(collection_name, db_getter, scope_getter, limit, sort_key):
+-    """The caller still sees the original error; never turn outages into empty results."""
++    """Mark the newest attempt pending before its first source query.
++
++    A failed begin cannot establish a new receipt; a retained receipt is only
++    evidence of its own recorded source window, not of later refresh success.
++    """
+     def decorate(fn):
+         @wraps(fn)
+         async def wrapped(*args, **kwargs):
++            collection = getattr(db_getter(), collection_name)
++            scope = scope_getter()
++            attempt = {"_id": _key(scope), "scope": scope,
++                       "generation_id": uuid4().hex, "started_at": _now().isoformat()}
++            await collection.begin_combo_generation(stamped({**attempt,
++                "attribution_policy": ATTRIBUTION_POLICY, "status": "PENDING",
++                "coverage": {"reason": "refresh_in_progress"}, "display_limit": limit}))
++            token = _ATTEMPT.set(attempt)
+             try:
+                 return await fn(*args, **kwargs)
+-            except Exception:
++            except BaseException:
+                 try:
+-                    await publish(getattr(db_getter(), collection_name), [], scope=scope_getter(),
++                    await publish(collection, [], scope=scope,
+                                   limit=limit, sort_key=sort_key, coverage={"reason": "refresh_failed"}, complete=False)
+-                except Exception:
+-                    pass  # storage outage means no successful new receipt
++                except BaseException:
++                    pass  # Pending receipt stays unavailable if finish fails
+                 raise
++            finally:
++                _ATTEMPT.reset(token)
+         return wrapped
+     return decorate
+diff --git a/backend/services/learning_engine.py b/backend/services/learning_engine.py
+--- a/backend/services/learning_engine.py
++++ b/backend/services/learning_engine.py
+@@ -60,6 +60,7 @@
+ 
+ class _LiveTrades(list):
+     missing_combo_marks = 0
++    source_live_rows = 0
+ 
+ 
+ async def _collect_live_trades() -> list[dict[str, Any]]:
+@@ -77,6 +78,7 @@
+     now = datetime.now(timezone.utc).date()
+ 
+     trades = _LiveTrades()
++    trades.source_live_rows = len(rows)
+     for r in rows:
+         t = r.get("ticker")
+         entry = r.get("first_seen_price")
+@@ -177,7 +179,9 @@
+     missing = getattr(live, "missing_combo_marks", 0)
+     return await combo_generation.publish(db.combo_stats, rows, scope="signal", limit=100,
+         sort_key="avg_return_30d", coverage={"live": len(live), "30d": len(perf),
+-        "missing_combo_marks": missing, "source_limit": 5000}, complete=missing == 0)
++        "missing_combo_marks": missing, "source_limit": 5000,
++        "source_live_rows": getattr(live, "source_live_rows", len(live)),
++        "source_limit_reached": getattr(live, "source_live_rows", len(live)) >= 5000 or len(perf) >= 5000}, complete=missing == 0)
+ 
+ 
+ @combo_generation.invalidate_on_failure("combo_stats", lambda: get_db(), lambda: "signal", 100, "avg_return_30d")
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -710,6 +710,40 @@
+         except Exception as exc:
+             _last_error = str(exc)[:500]
+             raise RuntimeError(_last_error) from exc
++
++    async def begin_combo_generation(self, packet: dict[str, Any]) -> None:
++        """Commit the pending receipt before any source reads. Last committed
++        begin wins, irrespective of worker wall-clock or completion order."""
++        if self.name not in {"combo_stats", "tf_combo_stats"}:
++            raise ValueError("Invalid combination generation collection")
++        if not await init_schema() or _pool is None:
++            raise RuntimeError("Combination generation storage unavailable")
++        async with _pool.acquire() as conn:
++            await conn.execute(
++                """
++                insert into cc_collection_snapshots(collection, doc_key, payload, updated_at)
++                values($1, $2, $3::jsonb, now())
++                on conflict(collection, doc_key) do update
++                set payload=excluded.payload, updated_at=now()
++                """,
++                self.name, doc_key(self.name, packet), json.dumps(normalize_json(packet)),
++            )
++
++    async def finish_combo_generation(self, packet: dict[str, Any]) -> bool:
++        """Atomic CAS: a superseded attempt cannot replace the newest receipt."""
++        if self.name not in {"combo_stats", "tf_combo_stats"}:
++            raise ValueError("Invalid combination generation collection")
++        if not await init_schema() or _pool is None:
++            raise RuntimeError("Combination generation storage unavailable")
++        async with _pool.acquire() as conn:
++            result = await conn.execute(
++                """
++                update cc_collection_snapshots set payload=$3::jsonb, updated_at=now()
++                where collection=$1 and doc_key=$2 and payload->>'generation_id'=$4
++                """,
++                self.name, doc_key(self.name, packet), json.dumps(normalize_json(packet)), packet["generation_id"],
++            )
++        return result == "UPDATE 1"
+ 
+     async def insert_many(self, docs: Iterable[dict[str, Any]]) -> PostgresResult:
+         ids = []
+diff --git a/backend/services/qualification_source_health.py b/backend/services/qualification_source_health.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/qualification_source_health.py
+@@ -0,0 +1,88 @@
++"""Local observations, not provider health probes or execution qualification."""
++from contextvars import ContextVar
++from datetime import datetime, timezone
++from functools import wraps
++
++_RECEIPTS = ContextVar("qualification_source_receipts", default=None)
++
++def scoped(fn):
++    @wraps(fn)
++    async def wrapped(*args, **kwargs):
++        token = _RECEIPTS.set({})
++        try:
++            return await fn(*args, **kwargs)
++        finally:
++            _RECEIPTS.reset(token)
++    return wrapped
++
++def observe(name, status, rows=None, **details):
++    receipts = _RECEIPTS.get()
++    if receipts is not None:
++        receipts[name] = {"status": status, "rows": rows,
++                          "observed_at": datetime.now(timezone.utc).isoformat(), **details}
++
++def fail(name):
++    observe(name, "FAILED")
++
++def list_result(name, rows, *, basis, ambiguous=False):
++    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
++        observe(name, "MALFORMED", basis=basis)
++        return
++    # These Finviz helpers intentionally collapse failures into [] and partial
++    # page sets. Their return type cannot prove an empty or complete screen.
++    status = ("OBSERVED_COVERAGE_UNKNOWN" if rows else "EMPTY_UNVERIFIED") if ambiguous else (
++        "OBSERVED" if rows else "VERIFIED_EMPTY")
++    observe(name, status, len(rows), basis=basis)
++
++def counts(name, observed, expected):
++    status = ("NOT_APPLICABLE" if not expected else "OBSERVED" if observed == expected
++              else "PARTIAL" if observed else "UNAVAILABLE")
++    observe(name, status, observed, expected_rows=expected)
++
++def earnings(payload):
++    groups = payload.get("by_day") if isinstance(payload, dict) else None
++    if not isinstance(groups, dict) or any(not isinstance(rows, list) or any(
++            not isinstance(row, dict) for row in rows) for rows in groups.values()):
++        observe("earnings_calendar", "MALFORMED")
++        return
++    count = sum(len(rows) for rows in groups.values())
++    cache = payload.get("cache_status")
++    coverage = payload.get("requested_week_coverage")
++    providers = coverage.get("providers") if isinstance(coverage, dict) else None
++    # Fixed allowlist and bounded weekly slots; missing/failed are not empty.
++    slots = []
++    if isinstance(providers, dict):
++        for provider in ("Nasdaq", "FMP", "Alpha Vantage"):
++            days = providers.get(provider)
++            if isinstance(days, dict):
++                slots.extend(list(days.values())[:5])
++    observed = sum(value == "observed" for value in slots)
++    failed = sum(value == "failed" for value in slots)
++    stale = cache in ("STALE", "STALE_REFRESHING", "LEGACY_CALENDAR_ONLY_REFRESHING")
++    if cache == "EMPTY_TIMEOUT":
++        status = "UNAVAILABLE"
++    elif stale or payload.get("refresh_error") or payload.get("calendar_limited"):
++        status = "PARTIAL" if count else "EMPTY_UNVERIFIED"
++    elif observed == 15 and count:
++        status = "OBSERVED"
++    else:
++        status = "PARTIAL" if count else "EMPTY_UNVERIFIED"
++    observe("earnings_calendar", status, count, basis="REQUESTED_WEEK_CALENDAR",
++            observed_provider_days=observed, failed_provider_days=failed,
++            expected_provider_days=15, stale_retained=stale)
++
++def snapshot(option_screens, enabled):
++    receipts = _RECEIPTS.get() or {}
++    options = (*option_screens, "options_finviz_high_short", "options_yahoo_trending",
++               "options_pharma_calendar", "options_underlying_marks", "options_contracts")
++    expected = (*options, "pharma_calendar", "pharma_marks", "earnings_calendar", "sec_filings")
++    result = {source: receipts.get(source, {"status": "NOT_ATTEMPTED" if enabled or source not in options
++                                          else "DISABLED", "rows": None, "observed_at": None})
++              for source in expected}
++    active = [r["status"] for r in result.values() if r["status"] not in ("DISABLED", "NOT_APPLICABLE")]
++    complete = {"OBSERVED", "VERIFIED_EMPTY"}
++    status = ("OBSERVED" if active and all(s in complete for s in active) else
++              "PARTIAL" if any(s in complete or s in ("PARTIAL", "OBSERVED_COVERAGE_UNKNOWN") for s in active)
++              else "UNAVAILABLE")
++    return {"scope": "LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY",
++            "status": status, "sources": result}
+diff --git a/backend/services/schedule_control.py b/backend/services/schedule_control.py
+--- a/backend/services/schedule_control.py
++++ b/backend/services/schedule_control.py
+@@ -289,6 +289,62 @@
+     }
+ 
+ 
++def _strategy_source_evidence(doc: dict[str, Any]) -> dict[str, Any]:
++    """Project the retained local attempt, without changing watchdog cadence."""
++    timing = doc.get("qualification_timing")
++    health = timing.get("source_health") if isinstance(timing, dict) else None
++    sources = health.get("sources") if isinstance(health, dict) else None
++    scope = "LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY"
++    expected = {
++        "options_momentum_underlying_finviz", "options_breakout_underlying_finviz",
++        "options_liquid_largecap_leaps_finviz", "options_finviz_high_short",
++        "options_yahoo_trending", "options_pharma_calendar", "options_underlying_marks",
++        "options_contracts", "pharma_calendar", "pharma_marks", "earnings_calendar", "sec_filings",
++    }
++    result = {"state": "UNVERIFIED", "scope": scope, "observed_sources": None,
++              "active_sources": None, "detail": "Specialist source coverage unverified; no scoped receipt."}
++    if not isinstance(sources, dict) or set(sources) != expected or health.get("scope") != scope:
++        return result
++    good = {"OBSERVED", "VERIFIED_EMPTY"}
++    limited = {"PARTIAL", "OBSERVED_COVERAGE_UNKNOWN", "EMPTY_UNVERIFIED", "UNAVAILABLE",
++               "FAILED", "MALFORMED", "NOT_ATTEMPTED"}
++    active = []
++    for key, receipt in sources.items():
++        if not isinstance(receipt, dict):
++            return result
++        status = receipt.get("status")
++        if not isinstance(status, str):
++            return result
++        if status == "DISABLED":
++            if not key.startswith("options_") or timing.get("options_native_enabled") is not False:
++                return result
++            continue
++        if status == "NOT_APPLICABLE":
++            if key not in {"options_underlying_marks", "options_contracts", "pharma_marks"} or receipt.get("expected_rows") != 0:
++                return result
++            continue
++        if status not in good | limited:
++            return result
++        rows = receipt.get("rows")
++        if status in good:
++            if type(rows) is not int or rows < 0 or (status == "VERIFIED_EMPTY" and rows != 0):
++                return result
++            at = _parse_dt(receipt.get("observed_at"))
++            generated = _parse_dt(doc.get("generated_at"))
++            if not at or not generated or (at - generated).total_seconds() > 2 or (generated - at).total_seconds() > 3600:
++                return result
++        active.append(status)
++    observed = sum(status in good for status in active)
++    state = ("OBSERVED" if active and observed == len(active) else
++             "PARTIAL" if any(status in good | {"PARTIAL", "OBSERVED_COVERAGE_UNKNOWN"} for status in active)
++             else "UNAVAILABLE")
++    if health.get("status") != state:
++        return result
++    return {**result, "state": "VERIFIED_RETURNED_SCOPE" if state == "OBSERVED" else "UNVERIFIED",
++            "observed_sources": observed, "active_sources": len(active),
++            "detail": f"{observed}/{len(active)} specialist reads observed; {state.lower()} local scope, not PM approval."}
++
++
+ async def rows() -> list[dict[str, Any]]:
+     market_day, market_reason = await _market_day_now()
+     latest_scan_at = await _latest_scan_finished_at()
+@@ -308,6 +364,10 @@
+         stale = status in {"STALE", "MISSING", "DOWN"}
+         evidence = describe_options_risk(doc) if src.key == "options_risk" else None
+         diagnostic = {"evidence": evidence, "display_status": risk_display_status(status, evidence)} if evidence else {}
++        if src.key == "strategy_screeners":
++            evidence = _strategy_source_evidence(doc)
++            diagnostic = {"evidence": evidence, "display_status": "UNVERIFIED"
++                          if status == "LIVE" and evidence["state"] != "VERIFIED_RETURNED_SCOPE" else status}
+         if src.key == "georisk":
+             from . import georisk
+             evidence = georisk.describe_snapshot(doc)
+diff --git a/backend/services/strategy_screeners.py b/backend/services/strategy_screeners.py
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -15,6 +15,7 @@
+ 
+ from .db import get_db, stamped
+ from .finviz_discovery import merge_observations
++from . import qualification_source_health as source_health
+ from . import strategy_ideology, signal_labels, lottery_risk_evidence, pm_numeric_evidence as pne
+ 
+ SCREENER_VERSION = "strategy-screeners-v1.1-options-badges"
+@@ -502,6 +503,7 @@
+     """
+     by_ticker: dict[str, dict[str, Any]] = {}
+     lane_rows: dict[str, dict[str, dict[str, Any]]] = {}
++    calendar_events: dict[str, list[dict[str, Any]]] = {}
+ 
+     def add(
+         ticker: Any,
+@@ -523,6 +525,12 @@
+         all_rows = lane_rows.setdefault(t, {})
+         existing = all_rows.get(identity) or {"ticker": t, "signals": [], "evidence_signals": [], "sources": []}
+         merged_signals = list(dict.fromkeys([*signal_labels.labels(existing.get("evidence_signals")), *signal_labels.labels(signals)]))
++        # Event observations are individual packets, not fields that can be
++        # pooled across drugs or dates. Select a whole row even for repeats.
++        if lane == "EVENT_DEFINED_RISK" and identity in all_rows:
++            if float(score or 0) <= _num(existing.get("score"), 0):
++                return
++            existing = {"ticker": t, "signals": [], "evidence_signals": [], "sources": []}
+         all_rows[identity] = {
+             **merge_observations(existing, row or {}),
+             "ticker": t,
+@@ -544,8 +552,13 @@
+         from . import lottery
+ 
+         async def fetch_option_screen(source: str, spec: dict[str, Any]) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
+-            rows = await lottery._fetch_finviz_url(spec["url"], source, limit=70)
+-            return source, spec, rows
++            try:
++                rows = await lottery._fetch_finviz_url(spec["url"], source, limit=70)
++                source_health.list_result(source, rows, basis="FINVIZ_SCREEN", ambiguous=True)
++                return source, spec, rows
++            except Exception:
++                source_health.fail(source)
++                raise
+ 
+         tasks = [fetch_option_screen(source, spec) for source, spec in OPTIONS_FINVIZ_STRATEGY_SCREENS.items()]
+         for result in await asyncio.gather(*tasks, return_exceptions=True):
+@@ -579,6 +592,7 @@
+         from . import scrapers
+ 
+         high_short = await scrapers.fetch_finviz_high_short_interest(min_pct=10.0, limit=35)
++        source_health.list_result("options_finviz_high_short", high_short, basis="FINVIZ_SCREEN", ambiguous=True)
+         for row in high_short:
+             short_pct = _num(row.get("short_float_pct"), 10)
+             add(
+@@ -591,12 +605,17 @@
+                 screener_id="options_squeeze_call",
+             )
+     except Exception:
+-        pass
++        source_health.fail("options_finviz_high_short")
+ 
+     try:
+         from . import x_factor
+ 
+-        trending = sorted((await x_factor.yahoo_trending_set()) or set())
++        trending_result = await x_factor.yahoo_trending_set()
++        source_health.observe("options_yahoo_trending", ("OBSERVED" if trending_result else "VERIFIED_EMPTY")
++                              if isinstance(trending_result, set) else "UNAVAILABLE",
++                              len(trending_result) if isinstance(trending_result, set) else None,
++                              basis="YAHOO_RETURNED_SET")
++        trending = sorted(trending_result or set())
+         for ticker in trending[:25]:
+             add(
+                 ticker,
+@@ -607,13 +626,19 @@
+                 screener_id="options_tactical_momentum_call",
+             )
+     except Exception:
+-        pass
++        source_health.fail("options_yahoo_trending")
+ 
+     try:
+         from . import pharma
+ 
+         payload = await calendar_read.get() if calendar_read is not None else await pharma.get_pdufa_within_days(days=90)
+         rows = payload if isinstance(payload, list) else payload.get("results") or []
++        source_health.list_result("options_pharma_calendar", payload if isinstance(payload, list) else payload.get("results"), basis="RETAINED_90_DAY_CALENDAR")
++        # The discovery cap remains 25 source rows. Check for other events
++        # anywhere in this already-retained calendar before routing a ticker.
++        for event in rows:
++            if isinstance(event, dict) and _ticker(event.get("ticker")):
++                calendar_events.setdefault(_ticker(event["ticker"]), []).append(event)
+         for row in rows[:25]:
+             add(
+                 row.get("ticker"),
+@@ -625,7 +650,7 @@
+                 screener_id="options_event_defined_risk",
+             )
+     except Exception:
+-        pass
++        source_health.fail("options_pharma_calendar")
+ 
+     ranked = sorted(by_ticker.values(), key=lambda row: (-_num(row.get("score")), str(row["ticker"])))[:limit]
+     rows = []
+@@ -635,8 +660,12 @@
+         # and one contract analysis per ticker. Do not import evidence from
+         # a different lane to make that selected lane look stronger.
+         selected = next((value for value in views.values() if value["selected_option_lane"] == "EVENT_DEFINED_RISK"), next(iter(views.values())))
++        events = calendar_events.get(discovery["ticker"], []) if selected["selected_option_lane"] == "EVENT_DEFINED_RISK" else []
++        ambiguous_events = _event_count(events) > 1
+         rows.append({
+             **selected,
++            **({"pharma_event_observations": events,
++                "pharma_event_scope": "AMBIGUOUS_MULTIPLE_EVENTS" if ambiguous_events else "SINGLE_OBSERVATION"} if events else {}),
+             "option_lanes": discovery["option_lanes"],
+             "option_screeners": discovery["option_screeners"],
+             "option_discovery_sources": discovery["sources"],
+@@ -668,12 +697,17 @@
+     except Exception:
+         pass
+ 
++    source_health.counts("options_underlying_marks", sum(r["underlying_mark_receipt"]["status"] == "OBSERVED" for r in rows), len(rows))
++
+     # Contract evidence belongs before PM scoring.  Use Public's research
+     # waterfall here so PM sees a real contract when available; the Options
+     # Desk still performs its separate Alpaca execution-grade refresh later.
+     contract_semaphore = asyncio.Semaphore(6)
+ 
+     async def enrich_contract(row: dict[str, Any]) -> dict[str, Any]:
++        if row.get("pharma_event_scope") == "AMBIGUOUS_MULTIPLE_EVENTS":
++            row.update(contract_readiness="BLOCKED_AMBIGUOUS_EVENT", contract=None, options_analysis=None)
++            return row
+         if not _native_option_mark_fresh(row, _now()):
+             _mark_stale(row)
+             return row
+@@ -706,6 +740,7 @@
+         return row
+ 
+     rows = list(await asyncio.gather(*(enrich_contract(row) for row in rows)))
++    source_health.counts("options_contracts", sum(r.get("contract_readiness") == "RESEARCH_CONTRACT_SELECTED" for r in rows), len(rows))
+ 
+     out: list[dict[str, Any]] = []
+     for row in rows:
+@@ -774,6 +809,9 @@
+                 f"Underlying quote stale or unverifiable; PM blocked until refreshed (>{_quote_age_limit_seconds()}s).",
+             ]
+             built["stale_data_reason"] = "underlying_quote_stale_or_unverifiable"
++        if row.get("pharma_event_scope") == "AMBIGUOUS_MULTIPLE_EVENTS":
++            _block_ambiguous_event(built)
++            built["options"]["contract_readiness"] = "BLOCKED_AMBIGUOUS_EVENT"
+         if conflicting_direction or conflicting_ticker:
+             built["pm_routable"] = False
+             built["read_only"] = True
+@@ -797,11 +835,15 @@
+ 
+         payload = pharma_result if pharma_result is not None else (await calendar_read.get() if calendar_read is not None else await pharma.get_pdufa_within_days(days=90))
+         rows = payload if isinstance(payload, list) else payload.get("results") or []
++        received = payload if isinstance(payload, list) else payload.get("results")
++        source_health.list_result("pharma_calendar", received, basis="ATTACHED_CYCLE" if pharma_result is not None else "RETAINED_90_DAY_CALENDAR", ambiguous=pharma_result is not None)
+     except Exception:
++        source_health.fail("pharma_calendar")
+         rows = []
+     from . import discovery_evidence
+     rows = [dict(row) for row in rows]
+     await discovery_evidence.refresh_marks(rows)
++    source_health.counts("pharma_marks", sum(r.get("mark_refresh_status") == "VERIFIED_PUBLIC_MARK" for r in rows), len(rows))
+     for row in rows:
+         if row.get("mark_refresh_status") != "VERIFIED_PUBLIC_MARK":
+             row["unverified_calendar_mark"] = row.get("price") or row.get("current_price") or row.get("last")
+@@ -837,6 +879,7 @@
+         from . import earnings_engine
+ 
+         payload = await earnings_engine.current_week_cached(scan_tickers=scan_tickers)
++        source_health.earnings(payload)
+         for day_rows in (payload.get("by_day") or {}).values():
+             for row in day_rows or []:
+                 ticker = _ticker(row.get("ticker"))
+@@ -852,7 +895,7 @@
+                         notes=["Earnings scanner is research-only and tracked outside PM routing."],
+                     ))
+     except Exception:
+-        pass
++        source_health.fail("earnings_calendar")
+     for row in scan_rows:
+         if row.get("earnings_this_week") or row.get("earnings_summary"):
+             out.append(_base_row(
+@@ -880,7 +923,9 @@
+ 
+         rows = await sec_filings.recent_filings(
+             days=7, **({"scan_snapshot": scan_snapshot} if scan_snapshot is not None else {}))
++        source_health.list_result("sec_filings", rows, basis="RETAINED_SEVEN_DAY_FILINGS")
+     except Exception:
++        source_health.fail("sec_filings")
+         rows = []
+     out: list[dict[str, Any]] = []
+     for row in rows[:120]:
+@@ -909,17 +954,70 @@
+     return out
+ 
+ 
++def _calendar_event_identity(row):
++    from .pharma_event_identity import event_key
++    key = event_key(row)
++    # Conflicting explicit identity cannot be accepted as the derived one.
++    if row.get("pharma_event_key") not in (None, key):
++        return None
++    return key
++
++
++def _event_count(rows):
++    keys = set()
++    unknown = 0
++    for row in rows:
++        key = _calendar_event_identity(row)
++        if key is None:
++            unknown += 1
++        else:
++            keys.add(key)
++    return len(keys) + unknown
++
++
++def _block_ambiguous_event(row):
++    row.update(pm_routable=False, read_only=True, pharma_event_scope="AMBIGUOUS_MULTIPLE_EVENTS")
++    scanner = dict(row.get("strategy_scanner") or {})
++    scanner.update(pm_routable=False, read_only=True)
++    scanner["notes"] = [*(scanner.get("notes") or []),
++                        "Multiple distinct or unbound FDA events; research only, no pooled event routing."]
++    row["strategy_scanner"] = scanner
++
++
+ def _dedupe(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+-    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+-    for row in rows:
++    by_key: dict[tuple, dict[str, Any]] = {}
++    pharma_keys: dict[str, set[tuple]] = {}
++    event_lane_keys: dict[str, set[tuple]] = {}
++    known_events: dict[str, set[str]] = {}
++    for ordinal, row in enumerate(rows):
+         ticker = _ticker(row.get("ticker"))
+         screener_id = str((row.get("strategy_scanner") or {}).get("screener_id") or row.get("source_scan") or "")
+         if not ticker or not screener_id:
+             continue
+         key = (ticker, screener_id)
++        if screener_id == "pharma_calendar":
++            event = _calendar_event_identity(row.get("raw_source") or row)
++            # Unbound rows cannot be asserted to describe the same event.
++            key += (event if event is not None else ordinal,)
++            pharma_keys.setdefault(ticker, set()).add(key)
++        if screener_id in {"pharma_calendar", "options_event_defined_risk"}:
++            event_lane_keys.setdefault(ticker, set()).add(key)
++            source = row.get("raw_source") or row
++            for event_row in source.get("pharma_event_observations") or [source]:
++                event = _calendar_event_identity(event_row)
++                if event is not None:
++                    known_events.setdefault(ticker, set()).add(event)
+         existing = by_key.get(key)
+         if not existing or _num((row.get("strategy_scanner") or {}).get("native_score"), 0) > _num((existing.get("strategy_scanner") or {}).get("native_score"), 0):
+             by_key[key] = row
++    for ticker, keys in event_lane_keys.items():
++        if (len(pharma_keys.get(ticker, ())) > 1
++                or len(known_events.get(ticker, ())) > 1
++                or any(by_key[key].get("pharma_event_scope") == "AMBIGUOUS_MULTIPLE_EVENTS" for key in keys)):
++            for key in keys:
++                if by_key[key].get("pharma_event_scope") != "AMBIGUOUS_MULTIPLE_EVENTS":
++                    by_key[key] = dict(by_key[key])
++                    _block_ambiguous_event(by_key[key])
+     return sorted(by_key.values(), key=lambda r: (_ticker(r.get("ticker")), str(r.get("source_scan") or "")))
+ 
+ 
+@@ -999,6 +1097,7 @@
+     }
+ 
+ 
++@source_health.scoped
+ async def run_all(
+     scan: dict[str, Any] | None = None,
+     *,
+@@ -1144,6 +1243,7 @@
+             "elapsed_ms": round((time.monotonic() - started_clock) * 1000, 3),
+             "stages": stage_timings,
+             "options_native_enabled": include_options_native,
++            "source_health": source_health.snapshot(OPTIONS_FINVIZ_STRATEGY_SCREENS, include_options_native),
+         },
+         "candidates": rows,
+     })
+diff --git a/backend/services/trade_floor_learning.py b/backend/services/trade_floor_learning.py
+--- a/backend/services/trade_floor_learning.py
++++ b/backend/services/trade_floor_learning.py
+@@ -273,7 +273,8 @@
+                 "avg_return_pct": round(avg, 2),
+             })
+     await combo_generation.publish(db.tf_combo_stats, generation, scope=_broker_base(), limit=200,
+-        sort_key="wins", coverage={"closed_trades": n, "observed": len(trades), "source_limit": 1000})
++        sort_key="wins", coverage={"closed_trades": n, "observed": len(trades), "source_limit": 1000,
++        "source_limit_reached": len(trades) >= 1000})
+ 
+     # Sample phases qualify proposals only; active documents remain untouched.
+     weights_doc = await db.tf_weights.find_one({"_id": "current"}) or {}
+diff --git a/backend/tests/test_learning_shadow.py b/backend/tests/test_learning_shadow.py
+--- a/backend/tests/test_learning_shadow.py
++++ b/backend/tests/test_learning_shadow.py
+@@ -52,6 +52,18 @@
+     async def insert_many(self, docs):
+         for doc in docs:
+             await self.insert_one(doc)
++
++    async def begin_combo_generation(self, packet):
++        await self.update_one({"_id": packet["_id"]}, {"$set": packet}, upsert=True)
++
++    async def finish_combo_generation(self, packet):
++        row = next((r for r in self.rows if r.get("_id") == packet["_id"]), None)
++        if row is None or row.get("generation_id") != packet["generation_id"]:
++            return False
++        row.clear()
++        row.update(deepcopy(packet))
++        self.writes.append("generation_finish")
++        return True
+ 
+     async def update_one(self, query, update, upsert=False):
+         assert not self.read_only, "unexpected write to active state"
+@@ -294,3 +306,56 @@
+     fake_db.combo_stats.rows[-1]["rows"].pop()
+     with pytest.raises(combo_generation.ComboUnavailable):
+         asyncio.run(engine.current_combo_stats())
++
++
++@pytest.mark.parametrize("older_fails", [False, True])
++def test_newer_generation_wins_over_late_completion_or_failure(fake_db, monkeypatch, older_fails):
++    from services import combo_generation
++    add_samples(fake_db, 12, matured=True)
++    async def race():
++        old_started = asyncio.Event()
++        release_old = asyncio.Event()
++        calls = 0
++        original = engine._collect_live_trades
++        async def overlapping():
++            nonlocal calls
++            calls += 1
++            if calls == 1:
++                old_started.set()
++                await release_old.wait()
++                if older_fails:
++                    raise RuntimeError("older source failed")
++            return await original()
++        monkeypatch.setattr(engine, "_collect_live_trades", overlapping)
++        old = asyncio.create_task(engine.refresh_combo_stats_live())
++        await old_started.wait()
++        with pytest.raises(combo_generation.ComboUnavailable):
++            await engine.current_combo_stats()
++        await engine.refresh_combo_stats_live()
++        newest = deepcopy(fake_db.combo_stats.rows[-1])
++        release_old.set()
++        if older_fails:
++            with pytest.raises(RuntimeError):
++                await old
++        else:
++            await old
++        assert fake_db.combo_stats.rows[-1] == newest
++        assert len(await engine.current_combo_stats()) == 2
++    asyncio.run(race())
++
++
++def test_failed_finish_keeps_pending_and_missing_clock_is_unavailable(fake_db, monkeypatch):
++    from services import combo_generation
++    add_samples(fake_db, 12, matured=True)
++    asyncio.run(engine.refresh_combo_stats_live())
++    fake_db.combo_stats.rows[-1]["started_at"] = "2099-01-01T00:00:00+00:00"
++    with pytest.raises(combo_generation.ComboUnavailable):
++        asyncio.run(engine.current_combo_stats())
++    async def failed_finish(packet):
++        raise RuntimeError("storage unavailable")
++    monkeypatch.setattr(fake_db.combo_stats, "finish_combo_generation", failed_finish)
++    with pytest.raises(RuntimeError):
++        asyncio.run(engine.refresh_combo_stats_live())
++    assert fake_db.combo_stats.rows[-1]["status"] == "PENDING"
++    with pytest.raises(combo_generation.ComboUnavailable):
++        asyncio.run(engine.current_combo_stats())
+diff --git a/backend/tests/test_specialist_scheduler_projection.py b/backend/tests/test_specialist_scheduler_projection.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_specialist_scheduler_projection.py
+@@ -0,0 +1,38 @@
++from datetime import datetime, timezone
++from unittest.mock import AsyncMock
++import pytest
++from services import schedule_control as sc
++
++def packet(status="OBSERVED"):
++    now = datetime.now(timezone.utc).isoformat()
++    keys = ("options_momentum_underlying_finviz", "options_breakout_underlying_finviz",
++            "options_liquid_largecap_leaps_finviz", "options_finviz_high_short",
++            "options_yahoo_trending", "options_pharma_calendar", "options_underlying_marks",
++            "options_contracts", "pharma_calendar", "pharma_marks", "earnings_calendar", "sec_filings")
++    sources = {k: {"status":"OBSERVED","rows":1,"observed_at":now} for k in keys}
++    if status == "PARTIAL":
++        sources["earnings_calendar"] = {"status":"FAILED","rows":None,"observed_at":now}
++    return {"generated_at":now,"scan_finished_at":now,"qualification_timing":{
++        "options_native_enabled":True,"source_health":{
++        "scope":"LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY",
++        "status":status,"sources":sources}}}
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("mode,display", [("OBSERVED","LIVE"),("PARTIAL","UNVERIFIED"),("LEGACY","UNVERIFIED"),("FORGED","UNVERIFIED"),("BAD_COUNT","UNVERIFIED")])
++async def test_specialist_retained_receipt_does_not_change_cadence(monkeypatch,mode,display):
++    record=packet("PARTIAL" if mode in {"PARTIAL","FORGED"} else "OBSERVED")
++    if mode=="LEGACY":
++        record.pop("qualification_timing")
++    if mode=="FORGED":
++        record["qualification_timing"]["source_health"]["status"]="OBSERVED"
++    if mode=="BAD_COUNT":
++        record["qualification_timing"]["source_health"]["sources"]["earnings_calendar"]["rows"]=True
++    monkeypatch.setattr(sc,"_market_day_now",AsyncMock(return_value=(True,"test")))
++    monkeypatch.setattr(sc,"_latest_scan_finished_at",AsyncMock(return_value=record["scan_finished_at"]))
++    read=AsyncMock(return_value=record)
++    monkeypatch.setattr(sc,"_latest_doc",read)
++    row=next(r for r in await sc.rows() if r["key"]=="strategy_screeners")
++    assert row["status"]=="LIVE" and row["display_status"]==display
++    assert not row["stale"] and not row["critical"] and row["execution_scopes"]==[]
++    assert read.await_count==len(sc.SOURCES)
++    assert row["evidence"]["state"]==("VERIFIED_RETURNED_SCOPE" if display=="LIVE" else "UNVERIFIED")
+diff --git a/backend/tests/test_strategy_pharma_event_scope.py b/backend/tests/test_strategy_pharma_event_scope.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_strategy_pharma_event_scope.py
+@@ -0,0 +1,91 @@
++from datetime import datetime, timezone
++from unittest.mock import AsyncMock
++import pytest
++from services import strategy_screeners as ss, lottery, scrapers, x_factor, pharma, pricer, options_engine
++from services.pharma_event_identity import event_key
++
++def event(ticker="SYN", drug="A", day="2027-01-20", score=75, **extra):
++    row = {"ticker":ticker,"drug":drug,"pdufa_date":day,"binary_event_score":score,**extra}
++    row["pharma_event_key"]=event_key(row)
++    return row
++
++def built(row, lane="pharma_calendar"):
++    return ss._base_row(row=row, screener_id=lane,family="PHARMA",lane="FDA_CALENDAR",score=row["binary_event_score"])
++
++def test_pharma_dedup_retains_drug_and_date_separate_and_blocks_every_ambiguous_row():
++    rows=[built(event()),built(event(drug="B",score=60)),built(event(day="2027-02-20",score=70)),
++          built(event(score=80)),built(event(ticker="SINGLE",score=62))]
++    result=ss._dedupe(rows)
++    multiple=[r for r in result if r["ticker"]=="SYN"]
++    assert len(multiple)==3
++    assert {r["strategy_scanner"]["native_score"] for r in multiple}=={80,70,60}
++    assert all(r["read_only"] and not r["pm_routable"] for r in multiple)
++    assert all(r["strategy_scanner"]["read_only"] and not r["strategy_scanner"]["pm_routable"] for r in multiple)
++    assert next(r for r in result if r["ticker"]=="SINGLE")==rows[-1]
++    assert all(r["pm_routable"] for r in rows)
++
++def test_unknown_event_rows_do_not_collapse():
++    a=event(); a["pharma_event_key"]="wrong"
++    b=event()
++    result=ss._dedupe([built(a),built(b)])
++    assert len(result)==2 and all(r["read_only"] for r in result)
++
++def test_other_strategy_is_not_blocked_by_pharma_ambiguity():
++    r=event()
++    other=ss._base_row(row=r,screener_id="lottery_red_green",family="LOTTERY",lane="RED_GREEN",score=75)
++    result=ss._dedupe([built(r),built(event(drug="B")),other])
++    assert next(r for r in result if r["source_scan"]=="lottery_red_green")==other
++
++def test_known_events_from_independent_calendar_views_block_both_event_lanes_only():
++    a=built(event())
++    b=built(event(drug="B"), "options_event_defined_risk")
++    result=ss._dedupe([a,b])
++    assert len(result)==2 and all(r["read_only"] for r in result)
++
++def install(monkeypatch, rows):
++    now=datetime(2026,12,30,15,0,tzinfo=timezone.utc)
++    monkeypatch.setattr(ss,"_now",lambda:now)
++    monkeypatch.setattr(lottery,"_fetch_finviz_url",AsyncMock(return_value=[]))
++    monkeypatch.setattr(scrapers,"fetch_finviz_high_short_interest",AsyncMock(return_value=[]))
++    monkeypatch.setattr(x_factor,"yahoo_trending_set",AsyncMock(return_value=set()))
++    monkeypatch.setattr(pharma,"get_pdufa_within_days",AsyncMock(return_value=rows))
++    async def prices(tickers,**kwargs):
++        return {t:{"ticker":t,"price":10,"source":"public_quote","provider_ts":now.isoformat(),
++                   "age_seconds":0,"fresh":True,"delayed":False} for t in tickers}
++    monkeypatch.setattr(pricer,"batch_live_price_meta",prices)
++    async def analyze(row,**kwargs):
++        return {"ticker":row["ticker"],"direction":"BULL","contract":{"type":"C","symbol":"SYNTH"}}
++    mock=AsyncMock(side_effect=analyze)
++    monkeypatch.setattr(options_engine,"analyze_ticker",mock)
++    return mock
++
++@pytest.mark.asyncio
++async def test_options_multi_event_keeps_atomic_packet_and_no_contract_pull(monkeypatch):
++    source=[event(score=90,stop_loss=8),event(drug="B",score=70,target=20)]
++    analyze=install(monkeypatch,source)
++    row,=await ss._independent_options_rows()
++    assert row["raw_source"]["drug"]=="A" and row["raw_source"]["score"]==90
++    assert "target" not in row["raw_source"]
++    assert row["raw_source"]["pharma_event_observations"]==source
++    assert row["read_only"] and not row["pm_routable"]
++    assert row["options"]["contract_readiness"]=="BLOCKED_AMBIGUOUS_EVENT"
++    analyze.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_calendar_cap_does_not_hide_second_event(monkeypatch):
++    source=[event()]+[event(ticker=f"S{i:02}") for i in range(24)]+[event(drug="B")]
++    analyze=install(monkeypatch,source)
++    rows=await ss._independent_options_rows()
++    assert len(rows)==25
++    row=next(r for r in rows if r["ticker"]=="SYN")
++    assert row["read_only"] and len(row["raw_source"]["pharma_event_observations"])==2
++    assert analyze.await_count==24
++    assert all(r["pm_routable"] for r in rows if r["ticker"]!="SYN")
++
++@pytest.mark.asyncio
++async def test_options_same_exact_event_does_not_create_ambiguity(monkeypatch):
++    analyze=install(monkeypatch,[event(score=62),event(score=75)])
++    row,=await ss._independent_options_rows()
++    assert row["pm_routable"] and row["strategy_scanner"]["native_score"]==75
++    assert row["raw_source"]["binary_event_score"]==75
++    analyze.assert_awaited_once()
+diff --git a/backend/tests/test_strategy_source_health_j88.py b/backend/tests/test_strategy_source_health_j88.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_strategy_source_health_j88.py
+@@ -0,0 +1,81 @@
++import asyncio
++from services import strategy_screeners as s
++from services import lottery, scrapers, x_factor, pharma, earnings_engine, discovery_evidence, sec_filings, pricer
++
++def test_source_receipts_mixed_and_retained_scope(monkeypatch):
++    calls = []
++    async def finviz(url, source, limit):
++        calls.append(source)
++        if "breakout" in source:
++            raise RuntimeError("provider failure")
++        return []
++    async def high_short(**kwargs):
++        calls.append("high_short")
++        return []
++    async def trending():
++        calls.append("yahoo")
++        return None
++    async def calendar(**kwargs):
++        calls.append("calendar")
++        return []
++    async def earnings(**kwargs):
++        return {"by_day": {}, "cache_status": "EMPTY_TIMEOUT"}
++    async def sec(**kwargs):
++        return []
++    async def prices(*a, **kw):
++        return {}
++    async def noop(*args, **kwargs):
++        return []
++    monkeypatch.setattr(lottery, "_fetch_finviz_url", finviz)
++    monkeypatch.setattr(scrapers, "fetch_finviz_high_short_interest", high_short)
++    monkeypatch.setattr(x_factor, "yahoo_trending_set", trending)
++    monkeypatch.setattr(pharma, "get_pdufa_within_days", calendar)
++    monkeypatch.setattr(earnings_engine, "current_week_cached", earnings)
++    monkeypatch.setattr(sec_filings, "recent_filings", sec)
++    monkeypatch.setattr(pricer, "batch_live_price_meta", prices)
++    monkeypatch.setattr(discovery_evidence, "refresh_marks", noop)
++    monkeypatch.setattr(discovery_evidence, "enrich", noop)
++    monkeypatch.setattr(s, "get_db", lambda: object())
++    monkeypatch.setattr(s, "_lottery_learned_config", lambda: asyncio.sleep(0, result=None))
++    result = asyncio.run(s.run_all({"results": []}, lottery_result={"candidates": []}))
++    assert result["candidates"] == []
++    assert calls.count("calendar") == 1
++    h = result["qualification_timing"]["source_health"]
++    r = h["sources"]
++    assert h["status"] == "PARTIAL"
++    assert r["options_breakout_underlying_finviz"]["status"] == "FAILED"
++    assert r["options_momentum_underlying_finviz"]["status"] == "EMPTY_UNVERIFIED"
++    assert r["options_yahoo_trending"]["status"] == "UNAVAILABLE"
++    assert r["options_pharma_calendar"]["status"] == "VERIFIED_EMPTY"
++    assert r["pharma_calendar"]["basis"] == "RETAINED_90_DAY_CALENDAR"
++    assert r["pharma_calendar"]["status"] == "VERIFIED_EMPTY"
++    assert r["sec_filings"]["status"] == "VERIFIED_EMPTY"
++    assert r["earnings_calendar"]["status"] == "UNAVAILABLE"
++    assert r["options_contracts"]["status"] == "NOT_APPLICABLE"
++    assert r["options_yahoo_trending"]["rows"] is None
++    assert r["options_pharma_calendar"]["rows"] == 0
++
++def test_concurrent_context_does_not_mix_and_resets():
++    from services import qualification_source_health as h
++    @h.scoped
++    async def run(k, delay):
++        h.observe("sec_filings", k, 1)
++        await asyncio.sleep(delay)
++        return h.snapshot([], False)
++    async def both():
++        return await asyncio.gather(run("FAILED", 0.01), run("OBSERVED", 0))
++    a, b = asyncio.run(both())
++    assert a["sources"]["sec_filings"]["status"] == "FAILED"
++    assert b["sources"]["sec_filings"]["status"] == "OBSERVED"
++    assert a["sources"]["options_contracts"]["status"] == "DISABLED"
++    assert h.snapshot([], False)["sources"]["sec_filings"]["status"] == "NOT_ATTEMPTED"
++
++def test_earnings_stale_and_coverage():
++    from services import qualification_source_health as h
++    @h.scoped
++    async def run():
++        h.earnings({"by_day": {"Monday": [{"ticker": "A"}]}, "cache_status": "STALE"})
++        return h.snapshot([], False)
++    r = asyncio.run(run())["sources"]["earnings_calendar"]
++    assert r["status"] == "PARTIAL" and r["stale_retained"] and r["rows"] == 1
++    assert r["observed_provider_days"] == 0
+diff --git a/backend/tests/test_weekly_learning_shadow.py b/backend/tests/test_weekly_learning_shadow.py
+--- a/backend/tests/test_weekly_learning_shadow.py
++++ b/backend/tests/test_weekly_learning_shadow.py
+@@ -71,6 +71,18 @@
+         assert not self.active, "active config insertion forbidden"
+         self.rows.append(deepcopy(doc))
+         self.writes.append("insert")
++
++    async def begin_combo_generation(self, packet):
++        await self.update_one({"_id": packet["_id"]}, {"$set": packet}, upsert=True)
++
++    async def finish_combo_generation(self, packet):
++        row = next((r for r in self.rows if r.get("_id") == packet["_id"]), None)
++        if row is None or row.get("generation_id") != packet["generation_id"]:
++            return False
++        row.clear()
++        row.update(deepcopy(packet))
++        self.writes.append("generation_finish")
++        return True
+ 
+     async def update_one(self, query, update, upsert=False):
+         assert not self.append_only, "reports must be append-only"
+diff --git a/frontend/src/components/FrontendEvidenceReceipts.test.jsx b/frontend/src/components/FrontendEvidenceReceipts.test.jsx
+--- a/frontend/src/components/FrontendEvidenceReceipts.test.jsx
++++ b/frontend/src/components/FrontendEvidenceReceipts.test.jsx
+@@ -207,3 +207,17 @@
+  expect(container.textContent).toContain("90.0 / 100");
+  expect(container.querySelector('[data-testid="truth-metric-QC GATE"]').textContent).toContain("UNVERIFIED");
+ });
++
++test("scheduler specialist attempt with incomplete source coverage is not counted live",async()=>{
++  fixtures["/scheduler/overview"]={ok:true,rows:[{key:"strategy_screeners",label:"Strategy Scanner Fan-Out",
++    status:"LIVE",display_status:"UNVERIFIED",stale:false,critical:false,
++    evidence:{state:"UNVERIFIED",detail:"11/12 specialist reads observed; partial local scope, not PM approval."}}],
++    jobs:[],summary:{sources:1,live:1,standby:0,stale:0,critical_stale:0}};
++  await render(QualityPage);await click("SCHEDULER");
++  expect(container.textContent).toContain("EVIDENCE UNVERIFIED");
++  expect(container.textContent).toContain("No stale scheduler sources returned.");
++  const row=[...container.querySelectorAll("tr")].find(r=>r.textContent.includes("Strategy Scanner Fan-Out"));
++  expect(row.textContent).toContain("UNVERIFIED");
++  expect(row.textContent).toContain("11/12 specialist reads observed");
++  expect(axios.post).not.toHaveBeenCalled();
++});
+diff --git a/frontend/src/components/QualityPage.jsx b/frontend/src/components/QualityPage.jsx
+--- a/frontend/src/components/QualityPage.jsx
++++ b/frontend/src/components/QualityPage.jsx
+@@ -482,8 +482,15 @@
+   const summary = scheduler?.summary || {};
+   const last = scheduler?.last_watchdog || {};
+   const staleRows = rows.filter(r => r.stale);
+-  const evidenceUnknown=rows.some(optionsRiskUnverified);
+-  const evidenceLive=Array.isArray(scheduler?.rows)?rows.filter(r=>riskEvidenceStatus(r)==="LIVE").length:null;
++  const specialistUnknown = row => row.key === "strategy_screeners" &&
++    row.evidence?.state !== "VERIFIED_RETURNED_SCOPE";
++  const schedulerStatus = row => specialistUnknown(row) && row.status === "LIVE"
++    ? "UNVERIFIED" : riskEvidenceStatus(row);
++  const schedulerDetail = row => row.key === "strategy_screeners"
++    ? (typeof row.evidence?.detail === "string" ? row.evidence.detail : "Specialist source coverage unverified; no scoped receipt.")
++    : riskEvidenceDetail(row);
++  const evidenceUnknown=rows.some(row=>optionsRiskUnverified(row)||specialistUnknown(row));
++  const evidenceLive=Array.isArray(scheduler?.rows)?rows.filter(r=>schedulerStatus(r)==="LIVE").length:null;
+   return (
+     <div style={{ display: "grid", gap: 18 }}>
+       <DataConfidenceStrip
+@@ -545,12 +552,12 @@
+                 <tr key={row.key} style={{ borderTop: hairline }}>
+                   <Td strong>{row.label}</Td>
+                   <Td muted>{row.domain}</Td>
+-                  <Td><Badge status={riskEvidenceStatus(row)} /></Td>
++                  <Td><Badge status={schedulerStatus(row)} /></Td>
+                   <Td>{fmtAge(row.age_minutes)}</Td>
+                   <Td>{fmtAge(row.max_age_minutes)}</Td>
+                   <Td color={row.critical ? (row.stale ? "#ef4444" : optionsRiskUnverified(row)?"#fbbf24":"#4ade80") : muted}>{row.critical ? (row.stale ? "IMPACT" : optionsRiskUnverified(row)?"UNVERIFIED":"CLEAR") : "DISPLAY"}</Td>
+                   <Td color={accent}>{String(row.repair || "-").replaceAll("_", " ").toUpperCase()}</Td>
+-                  <Td muted>{[row.cadence,riskEvidenceDetail(row)].filter(Boolean).join(" / ")}</Td>
++                  <Td muted>{[row.cadence,schedulerDetail(row)].filter(Boolean).join(" / ")}</Td>
+                 </tr>
+               ))}
+             </tbody>
