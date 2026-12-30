@@ -1,0 +1,702 @@
+diff --git a/frontend/src/components/LearningHistoryChart.jsx b/frontend/src/components/LearningHistoryChart.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/LearningHistoryChart.jsx
+@@ -0,0 +1,35 @@
++import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid, Legend } from "recharts";
++import { tokens } from "./CrtShell";
++
++const { accent } = tokens;
++const STROKES = ["#c8a84b", "#5eead4", "#f87171", "#a78bfa", "#fb923c", "#4ade80",
++                  "#60a5fa", "#fbbf24", "#f472b6", "#34d399", "#e879f9", "#facc15"];
++
++// Presentation only: retained-history normalization and receipt checks remain in LearningPage.
++export default function LearningHistoryChart({ data, series, keys }) {
++  return (
++    <ResponsiveContainer>
++      <LineChart data={data} margin={{ top: 10, right: 14, left: 0, bottom: 0 }}>
++        <CartesianGrid strokeDasharray="2 4" stroke="rgba(255,255,255,0.04)" vertical={false} />
++        <XAxis dataKey="ts" stroke="#374151" tickFormatter={ts=>ts.slice(5,16).replace("T"," ")}
++          tick={{ fill: "#4a5568", fontSize: 10, fontFamily: "Courier New" }}
++          tickLine={false} axisLine={{ stroke: "rgba(255,255,255,0.05)" }}
++          interval="preserveStartEnd" minTickGap={50} />
++        <YAxis stroke="#374151"
++          tick={{ fill: "#4a5568", fontSize: 10, fontFamily: "Courier New" }}
++          tickLine={false} axisLine={{ stroke: "rgba(255,255,255,0.05)" }}
++          width={50} />
++        <Tooltip contentStyle={{
++          background: "#0c0c12", border: `0.5px solid ${accent}66`,
++          fontSize: 11, fontFamily: "Courier New", color: "#e5e7eb",
++        }} />
++        <Legend wrapperStyle={{ fontSize: 10, fontFamily: "Courier New", letterSpacing: "0.1em" }} />
++        {keys.map((k, i) => (
++          <Line key={k} type="monotone" name={k} dataKey={series[k]}
++            stroke={STROKES[i % STROKES.length]} strokeWidth={1.5}
++            dot={data.length<=200 ? { r: 2 } : false} activeDot={{ r: 4 }} connectNulls />
++        ))}
++      </LineChart>
++    </ResponsiveContainer>
++  );
++}
+diff --git a/frontend/src/components/LearningHistoryChart.test.jsx b/frontend/src/components/LearningHistoryChart.test.jsx
+--- a/frontend/src/components/LearningHistoryChart.test.jsx
++++ b/frontend/src/components/LearningHistoryChart.test.jsx
+@@ -1,35 +1,79 @@
+-import React from "react";
+-import { renderToString } from "react-dom/server.node";
++import React, { act } from "react";
++import { createRoot } from "react-dom/client";
+ import LearningPage from "./LearningPage";
+ import useDisplayResource from "../hooks/useDisplayResource";
++import axios from "axios";
+ 
++const mockLoadChart = jest.fn();
++jest.mock("./learningHistoryChartLoader",()=>({loadLearningHistoryChart:()=>mockLoadChart()}));
+ jest.mock("../hooks/useDisplayResource",()=>({__esModule:true,default:jest.fn()}));
+-jest.mock("./CrtShell",()=>({tokens:{accent:"#aaa",muted:"#777",labelLight:"#ddd"},CrtShell:({children})=><main>{children}</main>,Card:({title,children})=><section><h2>{title}</h2>{children}</section>,Stat:({label,value})=><div>{label}{value}</div>}));
++jest.mock("./CrtShell",()=>({tokens:{accent:"#aaa",muted:"#777",labelLight:"#ddd"},CrtShell:({children,headerRight})=><main>{headerRight}{children}</main>,Card:({title,children,action})=><section><h2>{title}</h2>{action}{children}</section>,Stat:({label,value})=><div>{label}{value}</div>}));
+ jest.mock("./StrategyEvidencePanel",()=>()=>null);
+ jest.mock("sonner",()=>({toast:jest.fn()}));
++jest.mock("axios",()=>({post:jest.fn()}));
+ jest.mock("recharts",()=>({
+  ResponsiveContainer:({children})=><div>{children}</div>,
+- LineChart:({data,children})=><div data-chart={JSON.stringify(data)}>{children}</div>,
+- Line:({dataKey,name})=><div data-line={dataKey} data-label={name}/>,
+- XAxis:()=>null,YAxis:()=>null,Tooltip:()=>null,ReferenceLine:()=>null,CartesianGrid:()=>null,Legend:()=>null
++ LineChart:({data,margin,children})=><div data-chart={JSON.stringify(data)} data-margin={JSON.stringify(margin)}>{children}</div>,
++ Line:({dataKey,name,stroke,dot,connectNulls})=><div data-line={dataKey} data-label={name} data-stroke={stroke} data-dot={JSON.stringify(dot)} data-connect={String(connectNulls)}/>,
++ XAxis:({dataKey,tickFormatter})=><div data-x={dataKey} data-tick={tickFormatter("2026-12-30T12:00:01.000000Z")}/>,YAxis:({width})=><div data-y={width}/>,Tooltip:()=>null,CartesianGrid:()=>null,Legend:()=>null
+ }));
+ 
+-test("actual Learning chart receives every valid intraday observation without fake keys",()=>{
+- const history=[
++const cohort=[
+   {ts:"2026-12-30T12:00:01Z",weight_key:"signal:A",new_value:1},
+   {ts:"2026-12-30T12:00:02Z",weight_key:"signal:A",new_value:2},
+   {ts:"2026-12-30T12:00:02Z",weight_key:"ts",new_value:3},
+   {ts:"invalid",weight_key:"signal:B",new_value:99}
+- ];
+- useDisplayResource.mockImplementation(url=>({data:url.includes("weight_history")?history:url.includes("/status")?{weights:[],last_run:null}:url.includes("/preview")?{rows:[],would_change_count:0,would_run:false,min_required:10,trades_available:0}:[],error:null,refresh:jest.fn()}));
+- const html=renderToString(<LearningPage/>);
+- const doc=new DOMParser().parseFromString(html,"text/html");
+- const values=JSON.parse(doc.querySelector("[data-chart]").getAttribute("data-chart"));
+- expect(values.map(v=>v.ts)).toEqual(["2026-12-30T12:00:01.000000Z","2026-12-30T12:00:02.000000Z"]);
+- const lines=[...doc.querySelectorAll("[data-line]")];
+- const key=lines.find(e=>e.getAttribute("data-label")==="signal:A").getAttribute("data-line");
+- expect(values.map(v=>v[key])).toEqual([1,2]);
+- expect(html).toContain("3 VALID RETAINED OBSERVATIONS");
+- expect(html).toContain("1<!-- --> invalid/conflicting rows");
+- expect(lines.some(e=>e.getAttribute("data-label")==="signal:B")).toBe(false);
++];
++
++// Test lifecycle in one mounted page because React.lazy memoizes resolved/rejected imports.
++test("actual Learning page does not load empty/failed history; cards remain visible while valid chart loads and receives unchanged series",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;
++ const container=document.createElement("div");document.body.appendChild(container);
++ const root=createRoot(container);let history=[],readError=null,resolveChart;
++ mockLoadChart.mockImplementation(()=>new Promise(resolve=>{resolveChart=resolve;}));
++ useDisplayResource.mockImplementation(url=>({data:url.includes("weight_history")?history:url.includes("/status")?{weights:[],last_run:null}:url.includes("/preview")?{rows:[],would_change_count:0,would_run:false,min_required:10,trades_available:0}:[],error:url.includes("weight_history")?readError:null,refresh:jest.fn()}));
++ try {
++   await act(async()=>root.render(<LearningPage/>));
++   expect(container.textContent).toContain("No weight history in retained response.");
++   expect(mockLoadChart).not.toHaveBeenCalled();
++   expect(container.querySelector("[data-chart]")).toBeNull();
++   history=null;readError=new Error("offline");
++   await act(async()=>root.render(<LearningPage/>));
++   expect(container.textContent).toContain("History unavailable or unverified.");
++   expect(mockLoadChart).not.toHaveBeenCalled();
++   history=[{ts:"bad",weight_key:"bad",new_value:1}];readError=null;
++   await act(async()=>root.render(<LearningPage/>));
++   expect(container.textContent).toContain("History unavailable or unverified.");
++   expect(mockLoadChart).not.toHaveBeenCalled();
++   history=cohort;
++   await act(async()=>root.render(<LearningPage/>));
++   expect(mockLoadChart).toHaveBeenCalledTimes(1);
++   expect(container.textContent).toContain("Loading history chart…");
++   expect(container.textContent).toContain("ACTIVE SIGNAL WEIGHTS — SAVED SCANNER VALUES");
++   expect(container.textContent).toContain("3 VALID RETAINED OBSERVATIONS");
++   expect(container.querySelector('[data-testid="run-learning-btn"]')).not.toBeNull();
++   expect([...container.querySelectorAll("div")].some(e=>e.style.height==="320px")).toBe(true);
++   const chartModule=await import("./LearningHistoryChart");
++   await act(async()=>resolveChart(chartModule));
++   const chart=container.querySelector("[data-chart]");
++   const values=JSON.parse(chart.getAttribute("data-chart"));
++   expect(values.map(v=>v.ts)).toEqual(["2026-12-30T12:00:01.000000Z","2026-12-30T12:00:02.000000Z"]);
++   const lines=[...container.querySelectorAll("[data-line]")];
++   const key=lines.find(e=>e.getAttribute("data-label")==="signal:A").getAttribute("data-line");
++   expect(values.map(v=>v[key])).toEqual([1,2]);
++   expect(container.textContent).toContain("1 invalid/conflicting rows");
++   expect(lines.some(e=>e.getAttribute("data-label")==="signal:B")).toBe(false);
++   expect(lines.map(e=>e.dataset.stroke)).toEqual(["#c8a84b","#5eead4"]);
++   expect(lines.every(e=>e.dataset.dot==='{"r":2}'&&e.dataset.connect==='true')).toBe(true);
++   expect(container.querySelector("[data-x]").dataset.tick).toEqual("12-30 12:00");
++   expect(container.querySelector("[data-y]").dataset.y).toEqual("50");
++   expect(JSON.parse(chart.dataset.margin)).toEqual({top:10,right:14,left:0,bottom:0});
++   await act(async()=>{const select=container.querySelector('[data-testid="signal-filter"]');select.value="ts";select.dispatchEvent(new Event("change",{bubbles:true}));});
++   expect([...container.querySelectorAll('[data-line]')].map(e=>e.dataset.label)).toEqual(["ts"]);
++   expect(container.querySelector('[data-line]').dataset.stroke).toEqual("#c8a84b");
++   expect(mockLoadChart).toHaveBeenCalledTimes(1);
++   expect(new Set(useDisplayResource.mock.calls.map(([url])=>url)).size).toBe(5);
++   expect(useDisplayResource.mock.calls.every(([,period])=>period===60000)).toBe(true);
++   expect(axios.post).not.toHaveBeenCalled();
++ }finally{await act(async()=>root.unmount());container.remove();}
+ });
+diff --git a/frontend/src/components/LearningHistoryChartFailure.test.jsx b/frontend/src/components/LearningHistoryChartFailure.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/LearningHistoryChartFailure.test.jsx
+@@ -0,0 +1,34 @@
++import React,{act} from "react";
++import { createRoot } from "react-dom/client";
++import LearningPage from "./LearningPage";
++import useDisplayResource from "../hooks/useDisplayResource";
++import axios from "axios";
++
++const mockLoadChart=jest.fn();
++jest.mock("./learningHistoryChartLoader",()=>({loadLearningHistoryChart:()=>mockLoadChart()}));
++jest.mock("../hooks/useDisplayResource",()=>({__esModule:true,default:jest.fn()}));
++jest.mock("./CrtShell",()=>({tokens:{accent:"#aaa",muted:"#777",labelLight:"#ddd"},CrtShell:({children,headerRight})=><main>{headerRight}{children}</main>,Card:({title,children,action})=><section><h2>{title}</h2>{action}{children}</section>,Stat:({label,value})=><div>{label}{value}</div>}));
++jest.mock("./StrategyEvidencePanel",()=>()=>null);
++jest.mock("sonner",()=>({toast:jest.fn()}));
++jest.mock("axios",()=>({post:jest.fn()}));
++
++test("failed chart import remains local and never fabricates missing or zero history",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;
++ const container=document.createElement("div");document.body.appendChild(container);
++ const error=new Error("fixture: missing chart chunk"); const caught=jest.fn();
++ const root=createRoot(container,{onCaughtError:caught});
++ mockLoadChart.mockImplementation(()=>Promise.reject(error));
++ useDisplayResource.mockImplementation(url=>({data:url.includes("weight_history")?[{ts:"2026-12-30T12:00:00Z",weight_key:"signal:A",new_value:4}]:url.includes("/status")?{weights:[],last_run:null}:url.includes("/preview")?{rows:[],would_change_count:0,would_run:false,min_required:10,trades_available:0}:[],error:null,refresh:jest.fn()}));
++ try{
++   await act(async()=>root.render(<LearningPage/>));
++   expect(container.textContent).toContain("History chart unavailable. Retained evidence remains visible.");
++   expect(container.textContent).toContain("1 VALID RETAINED OBSERVATIONS");
++   expect(container.textContent).toContain("ACTIVE SIGNAL WEIGHTS — SAVED SCANNER VALUES");
++   expect(container.textContent).not.toContain("No weight history in retained response.");
++   expect(container.querySelector('[data-testid="run-learning-btn"]')).not.toBeNull();
++   expect(container.querySelector('[data-testid="reset-weights-btn"]')).not.toBeNull();
++   expect(mockLoadChart).toHaveBeenCalledTimes(1);
++   expect(caught).toHaveBeenCalledWith(error, expect.any(Object));
++   expect(axios.post).not.toHaveBeenCalled();
++ }finally{await act(async()=>root.unmount());container.remove();}
++});
+diff --git a/frontend/src/components/LearningHistoryChartSlot.jsx b/frontend/src/components/LearningHistoryChartSlot.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/LearningHistoryChartSlot.jsx
+@@ -0,0 +1,26 @@
++import { Component, lazy, Suspense } from "react";
++import { loadLearningHistoryChart } from "./learningHistoryChartLoader";
++import { tokens } from "./CrtShell";
++
++const Chart = lazy(loadLearningHistoryChart);
++const messageStyle = { color: tokens.muted, fontSize: 13, padding: "12px 8px" };
++
++// Chunk failures should not remove the retained evidence, tables or the rest of the workspace.
++class ChartLoadBoundary extends Component {
++  state = { failed: false };
++  static getDerivedStateFromError() { return { failed: true }; }
++  render() {
++    if (this.state.failed) return <div role="status" style={messageStyle}>History chart unavailable. Retained evidence remains visible. Reload the page to retry the chart.</div>;
++    return this.props.children;
++  }
++}
++
++export default function LearningHistoryChartSlot({ data, series, keys }) {
++  return <div style={{ width: "100%", height: 320, marginLeft: -8 }}>
++    <ChartLoadBoundary>
++      <Suspense fallback={<div role="status" style={messageStyle}>Loading history chart…<div aria-hidden="true" style={{ height: 250, marginTop: 8, background: tokens.cardBg, borderTop: tokens.hairline }} /></div>}>
++        <Chart data={data} series={series} keys={keys} />
++      </Suspense>
++    </ChartLoadBoundary>
++  </div>;
++}
+diff --git a/frontend/src/components/LearningPage.jsx b/frontend/src/components/LearningPage.jsx
+--- a/frontend/src/components/LearningPage.jsx
++++ b/frontend/src/components/LearningPage.jsx
+@@ -3,16 +3,13 @@
+ import { guardedPost } from "./guardedPost";
+ import { API } from "../config";
+ import { toast } from "sonner";
+-import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, ReferenceLine, CartesianGrid, Legend } from "recharts";
++import LearningHistoryChartSlot from "./LearningHistoryChartSlot";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ import StrategyEvidencePanel from "./StrategyEvidencePanel";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import { displayList, weightHistory, finite, count, fraction, text, percent, rate, decimal } from "./LearningDisplayEvidence";
+ 
+ const { accent, dim, muted, labelLight, hairline } = tokens;
+-
+-const STROKES = ["#c8a84b", "#5eead4", "#f87171", "#a78bfa", "#fb923c", "#4ade80",
+-                  "#60a5fa", "#fbbf24", "#f472b6", "#34d399", "#e879f9", "#facc15"];
+ 
+ export default function LearningPage() {
+   const statusRead = useDisplayResource(`${API}/learning/status`, 60000);
+@@ -182,31 +179,7 @@
+             {historyRead.loading ? "Loading retained history… " : !historyChart.available || historyChart.rejected>0 ? "History unavailable or unverified. " : "No weight history in retained response. "}Shadow proposals do not change active weights.
+           </div>
+         ) : (
+-          <div style={{ width: "100%", height: 320, marginLeft: -8 }}>
+-            <ResponsiveContainer>
+-              <LineChart data={historyChart.data} margin={{ top: 10, right: 14, left: 0, bottom: 0 }}>
+-                <CartesianGrid strokeDasharray="2 4" stroke="rgba(255,255,255,0.04)" vertical={false} />
+-                <XAxis dataKey="ts" stroke="#374151" tickFormatter={ts=>ts.slice(5,16).replace("T"," ")}
+-                  tick={{ fill: "#4a5568", fontSize: 10, fontFamily: "Courier New" }}
+-                  tickLine={false} axisLine={{ stroke: "rgba(255,255,255,0.05)" }}
+-                  interval="preserveStartEnd" minTickGap={50} />
+-                <YAxis stroke="#374151"
+-                  tick={{ fill: "#4a5568", fontSize: 10, fontFamily: "Courier New" }}
+-                  tickLine={false} axisLine={{ stroke: "rgba(255,255,255,0.05)" }}
+-                  width={50} />
+-                <Tooltip contentStyle={{
+-                  background: "#0c0c12", border: `0.5px solid ${accent}66`,
+-                  fontSize: 11, fontFamily: "Courier New", color: "#e5e7eb",
+-                }} />
+-                <Legend wrapperStyle={{ fontSize: 10, fontFamily: "Courier New", letterSpacing: "0.1em" }} />
+-                {chartKeys.map((k, i) => (
+-                  <Line key={k} type="monotone" name={k} dataKey={historyChart.series[k]}
+-                    stroke={STROKES[i % STROKES.length]} strokeWidth={1.5}
+-                    dot={historyChart.data.length<=200 ? { r: 2 } : false} activeDot={{ r: 4 }} connectNulls />
+-                ))}
+-              </LineChart>
+-            </ResponsiveContainer>
+-          </div>
++          <LearningHistoryChartSlot data={historyChart.data} series={historyChart.series} keys={chartKeys} />
+         )}
+       </Card>
+ 
+diff --git a/frontend/src/components/SECPage.jsx b/frontend/src/components/SECPage.jsx
+--- a/frontend/src/components/SECPage.jsx
++++ b/frontend/src/components/SECPage.jsx
+@@ -1,70 +1,93 @@
+ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import axios from "axios";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import { API } from "../config";
+ import { Link } from "react-router-dom";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ 
+ const { accent, accent2, dim, muted, labelLight, hairline, cardBg } = tokens;
+ 
+-const FORM_COLORS = {
++const FORM_COLORS = Object.assign(Object.create(null), {
+   "SC 13D": "#f87171",
+   "SC 13G": "#fbbf24",
+   "8-K": accent2,
+   "Form 4": "#4ade80",
+   "13F-HR": labelLight,
+-};
++});
+ 
+ export default function SECPage() {
+   const [form, setForm] = useState("");
+   const [days, setDays] = useState(7);
+   const [expanded, setExpanded] = useState(null);
+   const [polling, setPolling] = useState(false);
+-  const [battleCards, setBattleCards] = useState({});
++  const [battleReceipt, setBattleReceipt] = useState(null);
+   const [battleLoading, setBattleLoading] = useState(null);
+   const [pollError, setPollError] = useState("");
+   const battleRequest = useRef(null);
++  const pollRequest = useRef(null);
++  const session = displaySessionIdentity();
+   const p = new URLSearchParams({ days });
+   if (form) p.append("form", form);
+-  const { data, error, loading, refresh: load } = useDisplayResource(`${API}/sec/filings?${p}`, 60000);
+-  const filings = useMemo(() => objectRows(data?.filings).map(f => ({
+-    ...f, bias: "NEUTRAL", tradability_pct: null, expected_effect_pct: null,
+-    narrative_lock_badge: false, activist: null,
+-    accepted_at: f.acceptance_status === "VERIFIED_PRIMARY_ACCEPTANCE" ? f.accepted_at : null,
+-    filing_date: f.acceptance_status === "VERIFIED_PRIMARY_ACCEPTANCE" ? f.filing_date : null,
+-  })), [data]);
+-  const incomplete = data != null && (!Array.isArray(data.filings) || filings.length !== data.filings.length);
+-  useEffect(() => { setExpanded(null); }, [form, days, data]);
+-  useEffect(() => () => battleRequest.current?.abort(), []);
++  const { data, error, loading, refresh: load, refreshAfterMutation } = useDisplayResource(`${API}/sec/filings?${p}`, 60000);
++  const projected = useMemo(() => projectFilings(data?.filings, form), [data, form]);
++  const filings = projected.rows;
++  const incomplete = data != null && (projected.partial || (data.count != null && (!Number.isInteger(data.count) || data.count !== data.filings?.length)));
++  const observed = data != null && Array.isArray(data.filings) && !incomplete;
++  const selection = useRef(null);
++  const clearBattle = () => {
++    battleRequest.current?.abort();
++    battleRequest.current = null;
++    setBattleReceipt(null);
++    setBattleLoading(null);
++  };
++  useEffect(() => {
++    selection.current = null;
++    setExpanded(null);
++    clearBattle();
++  }, [form, days, data, session]);
++  useEffect(() => { pollRequest.current = null; setPolling(false); setPollError(""); }, [session]);
++  useEffect(() => () => { battleRequest.current?.abort(); pollRequest.current = null; }, []);
++  const toggleRow = (i, open) => {
++    selection.current = open ? null : i;
++    clearBattle();
++    setExpanded(open ? null : {index:i, data, form, days, session});
++  };
+ 
+   const triggerPoll = async () => {
++    if (pollRequest.current) return;
++    const visit = {};
++    pollRequest.current = visit;
+     setPolling(true);
+     setPollError("");
+     try {
+-      await axios.post(`${API}/sec/poll`);
+-      load();
++      const r = await axios.post(`${API}/sec/poll`);
++      if (pollRequest.current !== visit || displaySessionIdentity() !== session) return;
++      if (r?.data?.ok !== true) throw new Error("Poll unconfirmed");
++      await (refreshAfterMutation || load)();
+     } catch {
+-      setPollError("EDGAR poll failed. Filing display has not been refreshed.");
++      if (pollRequest.current === visit && displaySessionIdentity() === session) setPollError("EDGAR poll failed. Filing display has not been refreshed.");
+     } finally {
+-      setPolling(false);
++      if (pollRequest.current === visit) { pollRequest.current = null; setPolling(false); }
+     }
+   };
+ 
+-  const loadBattleCard = async (ticker) => {
+-    const t = String(ticker || "").toUpperCase();
+-    if (!t) return;
+-    if (battleCards[t] && !battleCards[t].error) return;
++  const loadBattleCard = async (ticker, index) => {
++    const t = normalizedTicker(ticker);
++    if (!t || selection.current !== index || (battleReceipt?.index === index && !battleReceipt.data.error)) return;
+     battleRequest.current?.abort();
+     const controller = new AbortController();
+     battleRequest.current = controller;
+     setBattleLoading(t);
++    const current = () => !controller.signal.aborted && battleRequest.current === controller
++      && selection.current === index && displaySessionIdentity() === session;
+     try {
+       const r = await axios.get(`${API}/sec/battle_card/${encodeURIComponent(t)}`, { signal: controller.signal });
+-      if (!controller.signal.aborted) setBattleCards(prev => ({ ...prev, [t]: r.data && typeof r.data === "object" && !Array.isArray(r.data) ? r.data : { error: "Battle card unavailable" } }));
++      if (current()) setBattleReceipt({index, session, data: projectBattle(r?.data, t)});
+     } catch {
+-      if (!controller.signal.aborted) setBattleCards(prev => ({ ...prev, [t]: { ticker: t, error: "Battle card unavailable" } }));
++      if (current()) setBattleReceipt({index, session, data: { error: "Battle card unavailable" }});
+     } finally {
+-      if (!controller.signal.aborted) setBattleLoading(null);
++      if (current()) setBattleLoading(null);
+     }
+   };
+ 
+@@ -110,13 +133,13 @@
+     >
+       {(loading || error || incomplete || pollError) && <div role={error || incomplete || pollError ? "alert" : "status"} style={{ color: "#fbbf24", marginBottom: 12 }}>{pollError || (error ? "SEC filings unavailable. Retained filings may be stale." : incomplete ? "SEC response is incomplete; only valid filings are shown." : "Loading SEC filings...")}</div>}
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+-        <Stat label={`FILINGS - ${days}D`} value={Array.isArray(data?.filings) ? filings.length : "-"} sub="PUBLIC TICKERS" color={accent} accentBar />
++        <Stat label={`FILINGS - ${days}D`} value={observed ? filings.length : "-"} sub="PUBLIC TICKERS" color={accent} accentBar />
+         <Stat label="VERIFIED DIRECTION" value="UNKNOWN" sub="BODY NOT VERIFIED" color="#fbbf24" />
+         <Stat label="ACTIVIST INTENT" value="UNKNOWN" sub="BODY NOT VERIFIED" color="#f87171" />
+-        <Stat label="8-K ITEM WATCH" value={Array.isArray(data?.filings) ? summary.material8k : "-"} sub="ITEM REPORTED" color={accent2} />
+-        <Stat label="FORM 4" value={Array.isArray(data?.filings) ? summary.form4 : "-"} sub="INSIDER TAPE" color="#4ade80" />
++        <Stat label="8-K ITEM WATCH" value={observed ? summary.material8k : "-"} sub="ITEM REPORTED" color={accent2} />
++        <Stat label="FORM 4" value={observed ? summary.form4 : "-"} sub="INSIDER TAPE" color="#4ade80" />
+         <Stat label="FRESHEST EDGAR" value={formatAge(summary.freshest?.ageHours)} sub="ACCEPTED AGE" color={freshnessColor(summary.freshest?.ageHours)} />
+-        <Stat label="SEC SOURCE" value={error ? "STALE" : loading ? "PENDING" : incomplete ? "PARTIAL" : "STORED"} sub="EDGAR ATOM" color={error || incomplete ? "#fbbf24" : labelLight} />
++        <Stat label="SEC SOURCE" value={error ? (data == null ? "UNAVAILABLE" : "STALE") : loading ? "PENDING" : incomplete ? "PARTIAL" : "STORED"} sub="RETAINED EDGAR ATOM" color={error || incomplete ? "#fbbf24" : labelLight} />
+       </div>
+ 
+       <div style={commandGrid}>
+@@ -156,9 +179,9 @@
+             <div style={eyebrow}>TIME-SENSITIVE RELIABILITY</div>
+             <div style={freshMetricGrid}>
+               <FreshMetric label="FRESHEST ACCEPTED" value={formatAge(summary.freshest?.ageHours)} color={freshnessColor(summary.freshest?.ageHours)} />
+-              <FreshMetric label="<= 24 HOURS" value={summary.fresh24} color="#4ade80" />
+-              <FreshMetric label="<= 72 HOURS" value={summary.fresh72} color="#fbbf24" />
+-              <FreshMetric label="UNKNOWN AGE" value={summary.unknownAge} color={summary.unknownAge ? "#f87171" : labelLight} />
++              <FreshMetric label="<= 24 HOURS" value={observed ? summary.fresh24 : "-"} color="#4ade80" />
++              <FreshMetric label="<= 72 HOURS" value={observed ? summary.fresh72 : "-"} color="#fbbf24" />
++              <FreshMetric label="UNKNOWN AGE" value={observed ? summary.unknownAge : "-"} color={summary.unknownAge ? "#f87171" : labelLight} />
+             </div>
+             <div style={sourceLine}>
+               <span>PRIMARY SOURCE</span>
+@@ -169,7 +192,7 @@
+           <div style={urgentPanel}>
+             <div style={eyebrow}>RECENT FILING CONTEXT</div>
+             {summary.urgent.length ? summary.urgent.map((f, i) => (
+-              <Link to={`/ticker/${f.ticker}`} key={`${f.ticker}-${f.form}-${f.accepted_at || i}`} style={urgentRow}>
++              <Link to={`/ticker/${f.ticker}`} key={`${f.ticker}-${f.form}-${i}`} style={urgentRow}>
+                 <span style={{ color: accent, fontWeight: 900 }}>${f.ticker}</span>
+                 <span style={badge(FORM_COLORS[f.form] || labelLight)}>{f.form || "FILING"}</span>
+                 <span style={{ color: freshnessColor(f.ageHours), fontWeight: 800 }}>{formatAge(f.ageHours)}</span>
+@@ -188,9 +211,9 @@
+           <Select label="DAYS" value={days} onChange={v => setDays(Number(v))}
+             opts={[[1, "1D"], [3, "3D"], [7, "7D"], [14, "14D"]]} />
+           <div style={biasStrip}>
+-            <span style={badge("#4ade80")}>{summary.bullish} BULLISH</span>
+-            <span style={badge("#f87171")}>{summary.bearish} BEARISH</span>
+-            <span style={badge(labelLight)}>{filings.length - summary.bullish - summary.bearish} OTHER / UNKNOWN</span>
++            <span style={badge("#4ade80")}>{observed ? summary.bullish : "-"} BULLISH</span>
++            <span style={badge("#f87171")}>{observed ? summary.bearish : "-"} BEARISH</span>
++            <span style={badge(labelLight)}>{observed ? filings.length - summary.bullish - summary.bearish : "-"} OTHER / UNKNOWN</span>
+           </div>
+         </div>
+       </Card>
+@@ -208,10 +231,10 @@
+             </thead>
+             <tbody>
+               {filings.map((f, i) => {
+-                const open = expanded === i;
++                const open = expanded?.index === i && expanded.data === data && expanded.form === form && expanded.days === days && expanded.session === session;
+                 return (
+-                  <Fragment key={`${f.ticker}-${f.form}-${f.accepted_at || f.updated || i}`}>
+-                    <tr className="row-hover" tabIndex={0} aria-expanded={open} onKeyDown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setExpanded(open ? null : i); } }} style={{ borderTop: hairline, cursor: "pointer" }} onClick={() => setExpanded(open ? null : i)} data-testid={`sec-${f.ticker}`}>
++                  <Fragment key={`${f.ticker}-${f.form}-${i}`}>
++                    <tr className="row-hover" tabIndex={0} aria-expanded={open} onKeyDown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleRow(i, open); } }} style={{ borderTop: hairline, cursor: "pointer" }} onClick={() => toggleRow(i, open)} data-testid={`sec-${f.ticker}`}>
+                       <td style={{ ...td, color: accent, fontWeight: 700 }}>${f.ticker}</td>
+                       <td style={td}>
+                         <span style={badge(FORM_COLORS[f.form] || labelLight)}>{f.form}</span>
+@@ -243,14 +266,14 @@
+                             <button
+                               type="button"
+                               disabled={battleLoading === String(f.ticker || "").toUpperCase()}
+-                              onClick={() => loadBattleCard(f.ticker)}
++                              onClick={() => loadBattleCard(f.ticker, i)}
+                               style={buttonStyle("#fbbf24")}
+                             >
+                               [ {battleLoading === String(f.ticker || "").toUpperCase() ? "LOADING..." : "SEC BATTLE CARD"} ]
+                             </button>
+                           </div>
+-                          {battleCards[String(f.ticker || "").toUpperCase()] && (
+-                            <SECBattleCard data={battleCards[String(f.ticker || "").toUpperCase()]} />
++                          {battleReceipt?.index === i && battleReceipt.session === session && (
++                            <SECBattleCard data={battleReceipt.data} />
+                           )}
+                         </td>
+                       </tr>
+@@ -337,7 +360,7 @@
+   const entity = edgar.entity || {};
+   const fundamentals = edgar.fundamentals || {};
+   const edgarFilings = objectRows(edgar.latest_filings);
+-  const partial = [data.history, data.risk_language, edgar.latest_filings].some(rows => !Array.isArray(rows) || objectRows(rows).length !== rows.length);
++  const partial = data.partial;
+   return (
+     <div style={battleCard}>
+       {partial && <div role="alert" style={{ color: "#fbbf24", marginBottom: 10 }}>Battle card is incomplete; missing sections are unavailable, not clean results.</div>}
+@@ -352,7 +375,7 @@
+           <MiniMetric label="AVG 1M" value={pct(reaction.avg_30d_pct)} color={reactionColor(reaction.avg_30d_pct)} />
+           <MiniMetric label="W/L" value={`${metric(reaction.wins)}/${metric(reaction.losses)}`} color="#fbbf24" />
+           <MiniMetric label="INSIDER CLUSTER" value={cluster.active == null ? "UNKNOWN" : cluster.active ? "ACTIVE" : "QUIET"} color={cluster.active ? "#4ade80" : dim} />
+-          <MiniMetric label="EDGARTOOLS" value={edgar.ok ? "LIVE" : "FALLBACK"} color={edgar.ok ? "#4ade80" : "#fbbf24"} />
++          <MiniMetric label="EDGARTOOLS" value={edgar.ok === true ? (edgar.cache === "hit" ? "CACHED" : "SNAPSHOT") : edgar.ok === false ? "FALLBACK" : "UNKNOWN"} color={edgar.ok ? "#4ade80" : "#fbbf24"} />
+         </div>
+       </div>
+ 
+@@ -380,7 +403,7 @@
+                 );
+               })}
+               {!history.length && (
+-                <tr><td colSpan={6} style={{ ...td, color: muted }}>{Array.isArray(data.history) ? "No company filing history stored yet." : "Company filing history unavailable."}</td></tr>
++                <tr><td colSpan={6} style={{ ...td, color: muted }}>{data.historyObserved ? "No company filing history stored yet." : "Company filing history unavailable."}</td></tr>
+               )}
+             </tbody>
+           </table>
+@@ -390,6 +413,7 @@
+           <div style={panelTitle}>// EDGARTOOLS COMPANY FILE</div>
+           <SmallLine k="Company" v={edgar.company || data.company || "-"} />
+           <SmallLine k="CIK" v={edgar.cik || "-"} />
++          <SmallLine k="Observed" v={edgar.fetched_at || "-"} />
+           <SmallLine k="Industry" v={entity.industry || "-"} />
+           <SmallLine k="SIC" v={entity.sic || "-"} />
+           <SmallLine k="Filer" v={entity.filer_category || "-"} />
+@@ -438,7 +462,7 @@
+               </div>
+             </div>
+           )) : (
+-            <div style={{ color: muted, fontSize: 12, lineHeight: 1.5 }}>{Array.isArray(data.risk_language) ? "No high-risk language matched in stored title/summary text." : "Risk language data unavailable."}</div>
++            <div style={{ color: muted, fontSize: 12, lineHeight: 1.5 }}>{data.riskObserved ? "No high-risk language matched in stored title/summary text." : "Risk language data unavailable."}</div>
+           )}
+         </div>
+       </div>
+@@ -560,4 +584,74 @@
+ function textRows(value) { return Array.isArray(value) ? value.filter(item => typeof item === "string") : []; }
+ function validNumber(value) { return (typeof value === "number" || (typeof value === "string" && value.trim() !== "")) && Number.isFinite(Number(value)); }
+ function metric(value, suffix = "") { return validNumber(value) ? `${value}${suffix}` : "-"; }
+-function safeLink(value) { try { return ["http:", "https:"].includes(new URL(value).protocol); } catch { return false; } }
++function safeLink(value) { try { return typeof value === "string" && ["http:", "https:"].includes(new URL(value).protocol); } catch { return false; } }
++
++
++function validAccepted(value) {
++  if(typeof value!=="string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(value)) return false;
++  const ms=Date.parse(value),day=Date.parse(value.slice(0,10)+"T00:00:00Z");
++  return Number.isFinite(ms)&&ms<=Date.now()&&Number.isFinite(day)&&new Date(day).toISOString().slice(0,10)===value.slice(0,10);
++}
++function record(value) { return value && typeof value === "object" && !Array.isArray(value); }
++function normalizedTicker(value) { return typeof value === "string" && /^[A-Z0-9][A-Z0-9.-]{0,15}$/i.test(value.trim()) ? value.trim().toUpperCase() : null; }
++function scopedProjection() {
++  let faults = 0;
++  const bad = () => { faults++; return null; };
++  const text = v => v == null ? null : typeof v === "string" ? v : bad();
++  const num = v => v == null ? null : validNumber(v) ? v : bad();
++  const bool = v => v == null ? null : typeof v === "boolean" ? v : bad();
++  const obj = v => record(v) ? v : (v == null ? null : bad()) || {};
++  const strings = v => v == null ? [] : Array.isArray(v) ? v.filter(x => typeof x === "string" || (bad(),false)) : (bad(), []);
++  const rows = (v, transform) => Array.isArray(v) ? v.map(item => record(item) ? transform(item) : bad()).filter(Boolean) : (bad(), []);
++  const fields = (r, names, convert=text) => Object.fromEntries(names.map(k=>[k,convert(r[k])]));
++  return { bad, text, num, bool, obj, strings, rows, fields, partial:()=>faults>0, faults:()=>faults };
++}
++function projectFilings(raw, form) {
++  const p=scopedProjection();
++  const rows=p.rows(raw, f => {
++    if (!normalizedTicker(f.ticker) || (form && f.form !== form)) return p.bad();
++    const accepted = f.acceptance_status === "VERIFIED_PRIMARY_ACCEPTANCE" && validAccepted(f.accepted_at);
++    if (f.acceptance_status === "VERIFIED_PRIMARY_ACCEPTANCE" && !accepted) p.bad();
++    return {...p.fields(f,["form","company","title","summary","assessment_summary","source","issuer_status","accession","feed_updated_at","updated","link"]),ticker:f.ticker.trim(),
++      ...p.fields(f,["significance","narrative_lock_score"],p.num),
++      items:p.strings(f.items),concurrent_signals:p.strings(f.concurrent_signals),bias:"NEUTRAL",tradability_pct:null,expected_effect_pct:null,narrative_lock_badge:false,activist:null,
++      acceptance_status:accepted ? "VERIFIED_PRIMARY_ACCEPTANCE" : "UNVERIFIED", accepted_at:accepted ? f.accepted_at : null,filing_date:accepted ? p.text(f.filing_date) : null};
++  });
++  return {rows,partial:p.partial()};
++}
++function projectBattle(raw, ticker) {
++  if (!record(raw) || raw.error || normalizedTicker(raw.ticker) !== ticker) return {error:"Battle card unavailable (issuer receipt unverified)"};
++  const p=scopedProjection();
++  const scoped = r => normalizedTicker(r.ticker) === ticker;
++  const historyStart=p.faults();
++  const history = p.rows(raw.history, h=>{
++    if (!scoped(h)) return p.bad();
++    const v=p.obj(h.reaction_30d);
++    const accepted = h.acceptance_status === "VERIFIED_PRIMARY_ACCEPTANCE" && validAccepted(h.accepted_at);
++    const reaction = v.status==="complete" && accepted ? p.num(v.reaction_pct) : null;
++    if (v.status==="complete" && reaction==null) p.bad();
++    return {...p.fields(h,["form","filing_date","accession"]),acceptance_status:accepted ? "VERIFIED_PRIMARY_ACCEPTANCE":"UNVERIFIED",accepted_at:accepted?h.accepted_at:null,bias:"NEUTRAL",reaction_30d:{...p.fields(v,["status","label"]), reaction_pct:reaction,
++      ...(v.status==="complete" && reaction==null ? {status:"unavailable",label:"UNVERIFIED"} : {})}};
++  });
++  const historyObserved = Array.isArray(raw.history) && history.length === raw.history.length && p.faults()===historyStart;
++  const riskStart=p.faults();
++  const risks = p.rows(raw.risk_language,r=>scoped(r)?{...p.fields(r,["form","filing_date"]),terms:p.strings(r.terms)}:p.bad());
++  const riskObserved = Array.isArray(raw.risk_language) && risks.length === raw.risk_language.length && p.faults()===riskStart;
++  const e = p.obj(raw.edgartools);
++  const bound = scoped(e);
++  if (!bound) p.bad();
++  const entity=p.obj(bound?e.entity:null),fundamentals=p.obj(bound?e.fundamentals:null);
++  const edgartools = bound ? {...p.fields(e,["company","reason","cache","fetched_at"]),...p.fields(e,["cik"],v=>p.text(typeof v==="number"?String(v):v)),ok:p.bool(e.ok),
++    entity:{...p.fields(entity,["industry","sic","filer_category","fiscal_year_end"],v=>p.text(typeof v==="number"?String(v):v)),flags:p.strings(entity.flags)},
++    fundamentals:{...p.fields(fundamentals,["public_float","shares_outstanding"],p.num),ttm_revenue:{value:p.num(p.obj(fundamentals.ttm_revenue).value)},ttm_net_income:{value:p.num(p.obj(fundamentals.ttm_net_income).value)}},
++    latest_filings:p.rows(e.latest_filings,f=>p.fields(f,["form","filing_date","description","accession"]))} : {};
++  const cluster=p.obj(raw.insider_cluster),r=p.obj(raw.reaction_summary);
++  const filingCount=typeof raw.filing_count==="number"&&Number.isInteger(raw.filing_count)&&raw.filing_count>=0&&historyObserved&&raw.filing_count===history.length?raw.filing_count:p.bad();
++  const complete = history.filter(h=>h.reaction_30d.status==="complete" && h.reaction_30d.reaction_pct!=null).map(h=>Number(h.reaction_30d.reaction_pct));
++  const mean = complete.length ? complete.reduce((a,b)=>a+b,0)/complete.length : null;
++  const countsMatch = r.complete_count===complete.length && r.wins===complete.filter(v=>v>0).length && r.losses===complete.filter(v=>v<0).length;
++  const meanMatches = mean===null ? r.avg_30d_pct===null : validNumber(r.avg_30d_pct) && Math.abs(mean-Number(r.avg_30d_pct))<=0.005001;
++  const reaction_summary=historyObserved&&filingCount!=null&&countsMatch&&meanMatches?p.fields(r,["avg_30d_pct","wins","losses"],p.num):(p.bad(),{});
++
++  return {ticker,company:bound?p.text(raw.company):null,filing_count:filingCount,history,risk_language:risks,edgartools,insider_cluster:{...p.fields(cluster,["window","read"]),active:p.bool(cluster.active),recent_form4_count:p.num(cluster.recent_form4_count)},reaction_summary,historyObserved,riskObserved,partial:p.partial()};
++}
+diff --git a/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx b/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx
+--- a/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx
++++ b/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx
+@@ -46,7 +46,7 @@
+ 
+ test("SEC detail guards nested arrays and displays missing metrics without zeros", async () => {
+   snapshot = { ...snapshot, loading: false, data: { filings: [null, { ticker: "abc", form: "8-K", concurrent_signals: {}, accepted_at: 17 }] } };
+-  axios.get.mockResolvedValue({ data: { ticker: "ABC", history: [null, { form: "8-K", reaction_30d: {} }], risk_language: [null, { form: "8-K", terms: {} }], edgartools: { entity: { flags: [null, "issuer"] }, latest_filings: {} } } });
++  axios.get.mockResolvedValue({ data: { ticker: "ABC", history: [null, { form: "8-K", reaction_30d: {} }], risk_language: [null, { form: "8-K", terms: {} }], edgartools: { ticker:"ABC", entity: { flags: [null, "issuer"] }, latest_filings: {} } } });
+   await mount(SECPage);
+   await click(host.querySelector('[data-testid="sec-abc"]'));
+   expect(host.textContent).toContain("EXPECTED EFFECT");
+@@ -284,3 +284,88 @@
+  expect(host.textContent).not.toContain("DISPLAYED FALLBACK WEEK");
+  expect(host.textContent).not.toContain("DISPLAYED WEEK UNVERIFIED");
+ });
++
++const secFiling=(ticker="ABC",overrides={})=>({ticker,form:"8-K",company:ticker+" INC",title:ticker+" TITLE",...overrides});
++const secCard=(ticker="ABC",overrides={})=>({ticker,company:ticker+" CARD",filing_count:0,history:[],risk_language:[],reaction_summary:{complete_count:0,avg_30d_pct:null,wins:0,losses:0},insider_cluster:{active:null},edgartools:{ticker,ok:false,latest_filings:[]},...overrides});
++const secSelect=async ticker=>click(host.querySelector('[data-testid="sec-'+ticker+'"]'));
++test("J109 wrong ticker battle receipt cannot attach and valid retry remains available",async()=>{
++ snapshot={...snapshot,loading:false,data:{filings:[secFiling()]}};
++ axios.get.mockResolvedValueOnce({data:secCard("XYZ")}).mockResolvedValueOnce({data:secCard()});
++ await mount(SECPage);await secSelect("ABC");await click(button("SEC BATTLE CARD"));
++ expect(host.textContent).not.toContain("XYZ CARD");
++ expect(host.textContent).toContain("Battle card unavailable");
++ await click(button("SEC BATTLE CARD"));
++ expect(host.textContent).toContain("ABC CARD");
++ expect(axios.get).toHaveBeenCalledTimes(2);
++});
++test("J109 late old battle receipt cannot attach on A-B-A row visit",async()=>{
++ snapshot={...snapshot,loading:false,data:{filings:[secFiling(),secFiling("XYZ")]}};
++ const old=deferred();axios.get.mockReturnValueOnce(old.promise).mockResolvedValueOnce({data:secCard()});
++ await mount(SECPage);await secSelect("ABC");await click(button("SEC BATTLE CARD"));
++ const signal=axios.get.mock.calls[0][1].signal;
++ await secSelect("XYZ");await secSelect("ABC");
++ await act(async()=>old.resolve({data:secCard("ABC",{company:"OLD CARD"})}));
++ expect(signal.aborted).toBe(true);expect(host.textContent).not.toContain("OLD CARD");
++ await click(button("SEC BATTLE CARD"));expect(host.textContent).toContain("ABC CARD");
++});
++test("J109 malformed issuer/title/score rows keep valid neighboring filing",async()=>{
++ snapshot={...snapshot,loading:false,data:{filings:[secFiling("GOOD"),secFiling("MAL",{company:{bad:1},title:{bad:2},narrative_lock_score:{bad:3},link:{bad:4}}),secFiling({bad:5})]}};
++ await mount(SECPage);
++ expect(host.querySelector('[data-testid="sec-GOOD"]')).not.toBeNull();
++ expect(host.querySelector('[data-testid="sec-MAL"]')).not.toBeNull();
++ expect(host.textContent).toContain("SEC response is incomplete");
++ await secSelect("MAL");
++ expect(host.textContent).not.toContain("[object Object]");
++});
++test("J109 wrong nested battle scopes and malformed fields never masquerade as requested issuer",async()=>{
++ snapshot={...snapshot,loading:false,data:{filings:[secFiling()]}};
++ axios.get.mockResolvedValue({data:secCard("ABC",{filing_count:2,history:[{ticker:"ABC",form:"8-K",accession:"VALID",reaction_30d:{status:"unavailable"}},{ticker:"XYZ",form:"8-K",accession:"WRONG",reaction_30d:{status:"complete",reaction_pct:90}}],edgartools:{ticker:"XYZ",ok:true,company:"WRONG ISSUER",latest_filings:[]},insider_cluster:{active:"false"}})});
++ await mount(SECPage);await secSelect("ABC");await click(button("SEC BATTLE CARD"));
++ expect(host.textContent).toContain("VALID");
++ expect(host.textContent).toContain("Battle card is incomplete");
++ expect(host.textContent).not.toContain("WRONG ISSUER");
++ expect(host.textContent).not.toContain("WRONG");
++ expect(host.textContent).not.toContain("CLUSTER DETECTED");
++});
++test("J109 failed EDGAR health receipt does not acknowledge success or refresh",async()=>{
++ snapshot={...snapshot,loading:false,data:{filings:[secFiling()]}};
++ axios.post.mockResolvedValue({data:{ok:false,fetched:0,inserted:0,authority:"RESEARCH_ONLY"}});
++ await mount(SECPage);await click(button("POLL EDGAR"));
++ expect(host.textContent).toContain("EDGAR poll failed");
++ expect(refresh).not.toHaveBeenCalled();
++});
++test("J109 malformed battle history fields preserve valid neighbors and unknown metrics",async()=>{
++ snapshot={...snapshot,loading:false,data:{filings:[secFiling()]}};
++ axios.get.mockResolvedValue({data:secCard("ABC",{filing_count:2,history:[{ticker:"ABC",form:"8-K",accession:"VALID",reaction_30d:{status:"unavailable"}},{ticker:"ABC",form:{bad:1},accession:{bad:2},reaction_30d:{status:{bad:3},label:{bad:4}}}],risk_language:[{ticker:"ABC",form:{bad:5},filing_date:{bad:6},terms:[]}],edgartools:{ticker:"ABC",ok:false,reason:{bad:7},entity:{industry:{bad:8}},latest_filings:[{form:{bad:9}}]}})});
++ await mount(SECPage);await secSelect("ABC");await click(button("SEC BATTLE CARD"));
++ expect(host.textContent).toContain("VALID");
++ expect(host.textContent).toContain("Battle card is incomplete");
++ expect(host.textContent).not.toContain("[object Object]");
++});
++test("J109 verified valid reaction and cached company evidence stay displayed with exact received totals",async()=>{
++ const accepted_at="2025-01-03T12:00:00Z";
++ snapshot={...snapshot,loading:false,data:{count:1,filings:[secFiling("ABC",{acceptance_status:"VERIFIED_PRIMARY_ACCEPTANCE",accepted_at})]}};
++ axios.get.mockResolvedValue({data:secCard("ABC",{filing_count:1,history:[{ticker:"ABC",form:"8-K",accession:"VALID",acceptance_status:"VERIFIED_PRIMARY_ACCEPTANCE",accepted_at,reaction_30d:{status:"complete",reaction_pct:5,label:"BULLISH"}}],reaction_summary:{complete_count:1,wins:1,losses:0,avg_30d_pct:5},edgartools:{ticker:"ABC",ok:true,company:"ABC INC",cache:"hit",fetched_at:accepted_at,latest_filings:[]}})});
++ await mount(SECPage);await secSelect("ABC");await click(button("SEC BATTLE CARD"));
++ expect(host.textContent).toContain("AVG 1M+5.00%");expect(host.textContent).toContain("W/L1/0");expect(host.textContent).toContain("EDGARTOOLSCACHED");
++ expect(host.textContent).not.toContain("Battle card is incomplete");expect(axios.get).toHaveBeenCalledTimes(1);
++});
++test("J109 missing/invalid clock is not counted as verified freshness; failed empty is not zero",async()=>{
++ snapshot={...snapshot,loading:false,data:{filings:[secFiling("ABC",{acceptance_status:"VERIFIED_PRIMARY_ACCEPTANCE",accepted_at:"2025-02-31T10:00:00Z"})]}};
++ await mount(SECPage);await secSelect("ABC");expect(host.textContent).toContain("ACCEPTEDUNVERIFIED");expect(host.textContent).toContain("SEC response is incomplete");
++ snapshot={...snapshot,data:null,error:new Error("offline")};await mount(SECPage);
++ expect(host.textContent).toContain("SEC SOURCE: UNAVAILABLE");
++ expect(host.textContent).toContain("FILINGS - 7D: -");
++ expect(host.textContent).toContain("<= 24 HOURS-");
++});
++test("J109 account/session changes abort in-flight battle card before any old evidence can render",async()=>{
++ snapshot={...snapshot,loading:false,data:{filings:[secFiling()]}};
++ const prior=deferred();axios.get.mockReturnValue(prior.promise);
++ await mount(SECPage);await secSelect("ABC");await click(button("SEC BATTLE CARD"));
++ const signal=axios.get.mock.calls[0][1].signal;
++ sessionStorage.setItem("case_capital_terminal_session_v1","new-test-session");
++ try {
++   await mount(SECPage);await act(async()=>prior.resolve({data:secCard("ABC",{company:"OLD SESSION"})}));
++   expect(signal.aborted).toBe(true);expect(host.textContent).not.toContain("OLD SESSION");
++ } finally { sessionStorage.removeItem("case_capital_terminal_session_v1"); }
++});
+diff --git a/frontend/src/components/learningHistoryChartLoader.js b/frontend/src/components/learningHistoryChartLoader.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/learningHistoryChartLoader.js
+@@ -0,0 +1,3 @@
++export function loadLearningHistoryChart() {
++  return import("./LearningHistoryChart");
++}
