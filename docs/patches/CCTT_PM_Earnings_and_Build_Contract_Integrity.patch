@@ -1,0 +1,695 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -50,8 +50,8 @@
+ ```powershell
+ cd frontend
+ Copy-Item .env.example .env
+-yarn install
+-yarn start
++npm ci --legacy-peer-deps
++npm start
+ ```
+ 
+ For local frontend development, `frontend/.env` should contain:
+diff --git a/deploy/vps/README.md b/deploy/vps/README.md
+--- a/deploy/vps/README.md
++++ b/deploy/vps/README.md
+@@ -84,7 +84,7 @@
+ .venv/bin/python readiness_check.py
+ 
+ cd /opt/case-capital/stock-intel/frontend
+-npm install --legacy-peer-deps
++npm ci --legacy-peer-deps
+ npm run build
+ sudo systemctl restart nginx
+ 
+diff --git a/deploy/vps/bootstrap-ubuntu-24.sh b/deploy/vps/bootstrap-ubuntu-24.sh
+--- a/deploy/vps/bootstrap-ubuntu-24.sh
++++ b/deploy/vps/bootstrap-ubuntu-24.sh
+@@ -38,7 +38,7 @@
+ fi
+ 
+ sudo -u "${APP_USER}" bash -lc "cd '${APP_DIR}/backend' && python3.12 -m venv .venv && . .venv/bin/activate && pip install --upgrade pip && pip install -r requirements.txt"
+-sudo -u "${APP_USER}" bash -lc "cd '${APP_DIR}/frontend' && npm ci && REACT_APP_BACKEND_URL= npm run build"
++sudo -u "${APP_USER}" bash -lc "cd '${APP_DIR}/frontend' && npm ci --legacy-peer-deps && REACT_APP_BACKEND_URL= npm run build"
+ 
+ cp "${APP_DIR}/deploy/vps/case-capital-terminal.service" /etc/systemd/system/case-capital-terminal.service
+ install -d -o "${APP_USER}" -g "${APP_USER}" -m 700 /opt/case-capital/backups/postgres
+diff --git a/frontend/Dockerfile b/frontend/Dockerfile
+--- a/frontend/Dockerfile
++++ b/frontend/Dockerfile
+@@ -5,11 +5,12 @@
+ ARG REACT_APP_BACKEND_URL=""
+ ENV REACT_APP_BACKEND_URL=${REACT_APP_BACKEND_URL}
+ 
+-COPY package.json ./
+-RUN corepack enable && yarn install --non-interactive
++COPY package.json package-lock.json ./
++# Match CI and the committed npm lock; legacy peer mode is required by the current dependency graph.
++RUN npm ci --legacy-peer-deps
+ 
+ COPY . .
+-RUN yarn build
++RUN npm run build
+ 
+ FROM nginx:1.27-alpine
+ 
+diff --git a/frontend/README.md b/frontend/README.md
+--- a/frontend/README.md
++++ b/frontend/README.md
+@@ -1,6 +1,10 @@
+ # Getting Started with Create React App
+ 
+ This project was bootstrapped with [Create React App](https://github.com/facebook/create-react-app).
++
++## Install dependencies
++
++Use Node.js 22 and `npm ci --legacy-peer-deps` from this directory, matching CI and Docker. The committed `package-lock.json` determines the dependency graph; do not regenerate it as part of a build. Legacy peer mode remains necessary while the current older peer requirements are reconciled.
+ 
+ ## Available Scripts
+ 
+diff --git a/frontend/package.json b/frontend/package.json
+--- a/frontend/package.json
++++ b/frontend/package.json
+@@ -91,6 +91,5 @@
+     "globals": "15.15.0",
+     "postcss": "^8.4.49",
+     "tailwindcss": "^3.4.17"
+-  },
+-  "packageManager": "yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e"
++  }
+ }
+diff --git a/frontend/src/components/EarningsActionReceipt.js b/frontend/src/components/EarningsActionReceipt.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/EarningsActionReceipt.js
+@@ -0,0 +1,44 @@
++import { canonicalUtcReceiptClock,browserUtcReceiptClock } from "./UtcReceiptClock";
++const count=n=>Number.isSafeInteger(n)&&n>=0;
++const dateString=d=>typeof d==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(d)&&canonicalUtcReceiptClock(d+"T00:00:00Z");
++const addDays=(day,n)=>new Date(Date.parse(day+"T00:00:00Z")+86400000*n).toISOString().slice(0,10);
++// Backend uses UTC calendar dates, rolling weekends to next Monday.
++export function requestedEarningsWeek(offset,now=Date.now()){
++  if(!Number.isSafeInteger(offset)||!Number.isFinite(now))return null;
++  const date=new Date(now);date.setUTCHours(0,0,0,0);
++  const weekday=(date.getUTCDay()+6)%7;
++  date.setUTCDate(date.getUTCDate()-weekday+(weekday>=5?7:0)+7*offset);
++  return Number.isFinite(date.getTime())?date.toISOString().slice(0,10):null;
++}
++export function earningsWeekScope(data,requested){
++  if(!requested || !dateString(data?.week_of)||!dateString(data?.week_end)||data.week_end!==addDays(data.week_of,4))return "UNVERIFIED";
++  if(data.week_of===requested)return "REQUESTED";
++  // Server may fall forward by one week when requested source rows absent.
++  return data.week_of===addDays(requested,7)?"FALLBACK":"UNVERIFIED";
++}
++export function earningsPmReceiptValid(receipt,{offset,requested,displayed,attempt}){
++  if(receipt?.ok!==true||receipt.week_offset!==offset||receipt.min_score!==58||
++      receipt.decision_scope!=="RESEARCH_ONLY"||receipt.authority!=="PM_DISCRETION_NO_EARNINGS_EXECUTION"||
++      !["CURRENT_SNAPSHOT","SNAPSHOT_UNVERIFIED_OR_STALE"].includes(receipt.snapshot_status)||
++      !dateString(receipt.week_of)||!requested||
++      ![requested,addDays(requested,7)].includes(receipt.week_of)||
++      displayed && receipt.week_of!==displayed||
++      receipt.week_of!==requested&&receipt.snapshot_status==="CURRENT_SNAPSHOT"||
++      !canonicalUtcReceiptClock(receipt.generated_at)||canonicalUtcReceiptClock(receipt.generated_at)<browserUtcReceiptClock(attempt)||
++      !["eligible","routed","calendar_discovery_count","not_routed_count"].every(k=>count(receipt[k]))||
++      receipt.eligible!==receipt.routed||receipt.calendar_discovery_count!==receipt.eligible+receipt.not_routed_count||
++      !Array.isArray(receipt.decisions)||receipt.decisions.length!==receipt.routed||
++      !Array.isArray(receipt.not_routed)||receipt.not_routed.length!==receipt.not_routed_count)return false;
++  const friday=addDays(receipt.week_of,4);
++  const validDecision=row=>row?.week_of===receipt.week_of&&row.decision_scope==="RESEARCH_ONLY"&&
++    row.authority==="PM_DISCRETION_NO_EARNINGS_EXECUTION"&&row.pm_decision?.action==="WATCH"&&row.pm_decision.execution_allowed===false&&
++    typeof row.ticker==="string"&&!!row.ticker.trim()&&dateString(row.earnings_date)&&row.earnings_date>=receipt.week_of&&row.earnings_date<=friday;
++  return receipt.decisions.every(validDecision)&&
++    new Set(receipt.decisions.map(row=>JSON.stringify([row.ticker.trim().toUpperCase(),row.earnings_date]))).size===receipt.decisions.length&&
++    receipt.not_routed.every(row=>row?.decision_scope==="RESEARCH_ONLY"&&row.execution_allowed===false);
++}
++export function earningsDispatchReceiptValid(receipt){
++  // Existing backend has delivery counts but does not echo absolute week.
++  return receipt?.ok===true&&receipt.messages_built===1&&receipt.messages_sent===1&&
++    Array.isArray(receipt.char_counts)&&receipt.char_counts.length===1&&Number.isSafeInteger(receipt.char_counts[0])&&receipt.char_counts[0]>0&&count(receipt.divergence_count);
++}
+diff --git a/frontend/src/components/EarningsPage.jsx b/frontend/src/components/EarningsPage.jsx
+--- a/frontend/src/components/EarningsPage.jsx
++++ b/frontend/src/components/EarningsPage.jsx
+@@ -3,6 +3,8 @@
+ import axios from "axios";
+ import { API } from "../config";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
++import { requestedEarningsWeek, earningsWeekScope, earningsPmReceiptValid, earningsDispatchReceiptValid } from "./EarningsActionReceipt";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ 
+ const { accent, accent2, dim, muted, labelLight, hairline } = tokens;
+@@ -48,8 +50,13 @@
+   const [error, setError] = useState("");
+   const [refreshVersion, setRefreshVersion] = useState(0);
+   useDisplayRefresh(() => setRefreshVersion(value => value + 1));
+-  const weekRef = useRef(weekOffset);
+-  weekRef.current = weekOffset;
++  const session=displaySessionIdentity();
++  const requested=requestedEarningsWeek(weekOffset);
++  const visitKey=`${session}|${requested}|${weekOffset}|${refreshVersion}`;
++  const visitRef=useRef({key:visitKey,sequence:0});
++  if(visitRef.current.key!==visitKey)visitRef.current={key:visitKey,sequence:visitRef.current.sequence+1};
++  const routePending=useRef(false),dispatchPending=useRef(false);
++  const displayedScope=earningsWeekScope(data,requested);
+ 
+   useEffect(() => {
+     let cancelled = false;
+@@ -63,7 +70,7 @@
+     // This GET may persist/enrich snapshots. Keep the existing week-change cadence.
+     axios.get(`${API}/v32/earnings_week`, { params: { week_offset: weekOffset }, signal: controller.signal, timeout: 20000 }).then(r => {
+       if (!cancelled) {
+-        if (!r.data || typeof r.data !== "object" || Array.isArray(r.data)) setError("Earnings response unavailable.");
++        if (!r.data || r.data.ok===false || typeof r.data !== "object" || Array.isArray(r.data)) setError("Earnings response unavailable.");
+         else setData(r.data);
+         setLoading(false);
+       }
+@@ -71,7 +78,7 @@
+       if (!cancelled) { setLoading(false); setError("Earnings unavailable for the selected week."); }
+     });
+     return () => { cancelled = true; controller.abort(); };
+-  }, [weekOffset, refreshVersion]);
++  }, [weekOffset, refreshVersion, session]);
+ 
+   useEffect(() => {
+     let cancelled = false;
+@@ -82,7 +89,7 @@
+       if (!cancelled) setLseHealth({ unavailable: true });
+     });
+     return () => { cancelled = true; controller.abort(); };
+-  }, []);
++  }, [session]);
+ 
+   const byDay = useMemo(() => Object.fromEntries(DAYS.map(day => [day, objectRows(data?.by_day?.[day])])), [data]);
+   const allRows = useMemo(() => Object.values(byDay).flat(), [byDay]);
+@@ -90,7 +97,7 @@
+   const incomplete = data != null && (!data.by_day || typeof data.by_day !== "object" || Array.isArray(data.by_day) || DAYS.some(day => data.by_day[day] != null && (!Array.isArray(data.by_day[day]) || objectRows(data.by_day[day]).length !== data.by_day[day].length)) || !validNumber(data.total) || !Array.isArray(data.earnings_divergences) || objectRows(data.earnings_divergences).length !== data.earnings_divergences.length);
+   const sourceCounts = data?.calendar_source_counts || {};
+   const sourceSummary = Object.entries(sourceCounts)
+-    .filter(([, count]) => Number(count) > 0)
++    .filter(([, count]) => validNumber(count) && Number(count) > 0)
+     .map(([source, count]) => `${shortSource(source)} ${count}`)
+     .join(" | ");
+   const sourceSummaryWithLse = [lseHealth?.ok === true ? "LSE LIVE" : lseHealth?.ok === false ? "LSE DEGRADED" : "LSE UNVERIFIED", sourceSummary].filter(Boolean).join(" | ");
+@@ -110,28 +117,37 @@
+     .filter(r => isPastDate(r.earnings_date))
+     .sort((a, b) => Math.abs(b.post_earnings_reaction?.reaction_pct || 0) - Math.abs(a.post_earnings_reaction?.reaction_pct || 0));
+   const sendDivergences = async () => {
+-    setDispatching(true);
+-    setDispatchStatus("");
++    if(dispatchPending.current)return;
++    dispatchPending.current=true;
++    const visit=visitRef.current;
++    setDispatching(true);setDispatchStatus("");
+     try {
+-      const res = await axios.post(`${API}/v32/earnings_divergences/dispatch`, null, { params: { week_offset: weekOffset } });
+-      if (weekRef.current === weekOffset) setDispatchStatus(res.data?.ok ? `SENT ${res.data.divergence_count ?? "-"}` : "SEND FAILED");
++      const res = await axios.post(API+"/v32/earnings_divergences/dispatch", null, { params: { week_offset: weekOffset } });
++      if (visitRef.current===visit && session===displaySessionIdentity()) setDispatchStatus(earningsDispatchReceiptValid(res.data)
++        ? "SENT "+res.data.divergence_count+" · ABSOLUTE WEEK NOT ECHOED" : "SEND NOT CONFIRMED");
+     } catch {
+-      if (weekRef.current === weekOffset) setDispatchStatus("SEND FAILED");
++      if (visitRef.current===visit && session===displaySessionIdentity()) setDispatchStatus("SEND NOT CONFIRMED");
+     } finally {
+-      setDispatching(false);
++      dispatchPending.current=false;setDispatching(false);
+     }
+   };
+ 
+   const routeToPm = async () => {
+-    setRouting(true);
+-    setRouteStatus("");
++    if(routePending.current)return;
++    routePending.current=true;
++    const visit=visitRef.current, attempt=Date.now();
++    const displayed=displayedScope==="UNVERIFIED"?null:data?.week_of;
++    setRouting(true);setRouteStatus("");
+     try {
+-      const res = await axios.post(`${API}/v32/earnings_pm/route`, null, { params: { week_offset: weekOffset, min_score: 58 } });
+-      if (weekRef.current === weekOffset) setRouteStatus(res.data?.ok ? (res.data.decision_scope === "RESEARCH_ONLY" ? `RESEARCH REVIEW ${res.data.routed ?? "-"} · NO BUY AUTHORITY` : `PM ROUTED ${res.data.routed ?? "-"} · SCOPE UNVERIFIED`) : "PM ROUTE FAILED");
++      const res = await axios.post(API+"/v32/earnings_pm/route", null, { params: { week_offset: weekOffset, min_score: 58 } });
++      if (visitRef.current===visit && session===displaySessionIdentity()) {
++        const valid=earningsPmReceiptValid(res.data,{offset:weekOffset,requested,displayed,attempt});
++        setRouteStatus(valid ? "RESEARCH REVIEW "+res.data.routed+" · "+res.data.week_of+" · NO BUY AUTHORITY"+(res.data.snapshot_status==="CURRENT_SNAPSHOT"?"":" · SNAPSHOT UNVERIFIED") : "PM ROUTE NOT CONFIRMED");
++      }
+     } catch {
+-      if (weekRef.current === weekOffset) setRouteStatus("PM ROUTE FAILED");
++      if (visitRef.current===visit && session===displaySessionIdentity()) setRouteStatus("PM ROUTE NOT CONFIRMED");
+     } finally {
+-      setRouting(false);
++      routePending.current=false;setRouting(false);
+     }
+   };
+ 
+@@ -145,8 +161,9 @@
+         <div style={{ textAlign: "center" }}>
+           <div style={{ color: dim, fontSize: 10, letterSpacing: "0.16em" }}>EARNINGS WEEK</div>
+           <div style={{ color: accent, fontSize: 18, fontWeight: 900 }}>
+-            {data?.week_of || "-"} TO {data?.week_end || "-"}
++            {typeof data?.week_of==="string"?data.week_of:"-"} TO {typeof data?.week_end==="string"?data.week_end:"-"}
+           </div>
++          {data && displayedScope!=="REQUESTED" && <div role="status" style={{color:muted,fontSize:10}}>{displayedScope==="FALLBACK"?"DISPLAYED FALLBACK WEEK":"DISPLAYED WEEK UNVERIFIED"} · REQUESTED {requested || "UNKNOWN"}</div>}
+         </div>
+         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+           <button style={weekButton} onClick={routeToPm} disabled={routing}>
+@@ -293,7 +310,7 @@
+                 {dispatching ? "SENDING" : "SEND TO TELEGRAM"}
+               </button>
+             </div>
+-            {dispatchStatus && <div style={{ color: dispatchStatus.includes("FAILED") ? "#f87171" : "#4ade80", fontSize: 11, marginBottom: 8 }}>{dispatchStatus}</div>}
++            {dispatchStatus && <div style={{ color: dispatchStatus.includes("NOT CONFIRMED") ? "#f87171" : "#4ade80", fontSize: 11, marginBottom: 8 }}>{dispatchStatus}</div>}
+             {divergences.length === 0 ? (
+               <div style={{ color: muted, fontSize: 13 }}>{!Array.isArray(data?.earnings_divergences) || loading || error ? "Divergence data unavailable." : "No active divergences in this selected week."}</div>
+             ) : divergences.map(r => {
+diff --git a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+--- a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
++++ b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+@@ -220,3 +220,90 @@
+   expect(container.textContent).toContain("-3.00% 30d");
+   expect(axios.post).not.toHaveBeenCalled();
+ });
++
++const deferred = () => { let resolve, reject; const promise = new Promise((r,j)=>{resolve=r;reject=j;}); return {promise,resolve,reject}; };
++const pmReceipt = (ticker, mode = "AUTO", basis = 1000, source = "public") => ({
++  requested_mode: mode, mode: mode === "AUTO" ? "BALANCED" : mode,
++  summary: { equity_basis: basis, equity_source: source, mode: mode === "AUTO" ? "BALANCED" : mode, accumulate: 0, starter: 1, planned_risk: 3, planned_deployment: 60 },
++  recommendations: [{ ticker, action: "STARTER", reasons: [], cautions: [] }], exposure: {},
++});
++const planRoute = url => url.endsWith("/portfolio_manager/latest");
++
++test("new PM mode displays no prior-scope recommendation while pending or after failure, then recovers without mutating settings", async () => {
++  const pending = deferred();
++  let calls = 0;
++  axios.get.mockImplementation((url, config) => planRoute(url) ?
++    (++calls === 1 ? Promise.resolve({data:pmReceipt("AUTO_ONLY")}) : calls === 2 ? pending.promise : Promise.resolve({data:pmReceipt("RISK_ONLY", "RISK_OFF")})) :
++    Promise.resolve({data:fixture(url)}));
++  await mount(); await click("EQUITIES");
++  expect(container.textContent).toContain("AUTO_ONLY");
++  await change(container.querySelector('[aria-label="PM mode"]'), "RISK_OFF");
++  expect(container.textContent).not.toContain("AUTO_ONLY");
++  expect(container.textContent).toContain("PM PLAN REQUEST PENDING");
++  await act(async()=>{pending.reject(new Error("new mode offline"));await flush()});
++  expect(container.textContent).not.toContain("AUTO_ONLY");
++  expect(container.textContent).toContain("PM PLAN UNAVAILABLE FOR SELECTED SCOPE");
++  await click("REPRICE PLAN");
++  expect(container.textContent).toContain("RISK_ONLY");
++  expect(container.textContent).not.toContain("AUTO_ONLY");
++  expect(axios.get.mock.calls.filter(([u])=>planRoute(u)).map(([,c])=>c.params)).toEqual([{mode:"AUTO"},{mode:"RISK_OFF"},{mode:"RISK_OFF"}]);
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("PM manual equity request validates returned manual basis, withholds other-scope response and total", async () => {
++  let result = pmReceipt("AUTO_ONLY");
++  axios.get.mockImplementation(url=>Promise.resolve({data:planRoute(url)?result:fixture(url)}));
++  await mount(); await click("EQUITIES");
++  result = pmReceipt("WRONG_EQUITY", "AUTO", 1000, "manual");
++  const input = container.querySelector('[aria-label="Equity override"]');
++  await act(async()=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(input,"2500");input.dispatchEvent(new Event("input",{bubbles:true})); await flush();});
++  expect(container.textContent).not.toContain("AUTO_ONLY");
++  expect(container.textContent).not.toContain("WRONG_EQUITY");
++  expect(container.textContent).toContain("PM PLAN UNAVAILABLE FOR SELECTED SCOPE");
++  expect(axios.get.mock.calls.filter(([u])=>planRoute(u)).at(-1)[1].params).toEqual({mode:"AUTO",equity:2500});
++  await click("TOTAL");
++  expect(container.textContent).toContain("TOTAL FUND CAPITAL: --");
++  result = pmReceipt("MANUAL_ONLY", "AUTO", 2500, "manual");
++  await click("REPRICE PLAN");
++  await click("EQUITIES"); expect(container.textContent).toContain("MANUAL_ONLY"); expect(container.textContent).not.toContain("WRONG_EQUITY");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("out-of-order failure from superseded PM plan request cannot replace new scope read status", async () => {
++  const initial = deferred(); let count = 0;
++  axios.get.mockImplementation(url=>planRoute(url)?
++    (++count===1?initial.promise:Promise.resolve({data:pmReceipt("NEW_SCOPE","RISK_OFF")})):
++    Promise.resolve({data:fixture(url)}));
++  await mount(); await click("EQUITIES");
++  await change(container.querySelector('[aria-label="PM mode"]'),"RISK_OFF");
++  expect(container.textContent).toContain("NEW_SCOPE");
++  await act(async()=>{initial.reject(new Error("old scope late failure"));await flush()});
++  expect(container.textContent).toContain("NEW_SCOPE");
++  const alerts=[...container.querySelectorAll('[role="alert"]')].map(e=>e.textContent).join(" ");
++  expect(alerts).not.toContain("portfolio_manager/latest");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("explicit mismatched PM requested mode is rejected and compatible same-scope data retained", async () => {
++  let result = pmReceipt("AUTO_ONLY");
++  axios.get.mockImplementation(url=>Promise.resolve({data:planRoute(url)?result:fixture(url)}));
++  await mount();await click("EQUITIES");
++  result=pmReceipt("WRONG_SCOPE","AGGRESSIVE");
++  await click("REPRICE PLAN");
++  expect(container.textContent).toContain("AUTO_ONLY");
++  expect(container.textContent).not.toContain("WRONG_SCOPE");
++  expect(container.textContent).toContain("Display unavailable: portfolio_manager/latest");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("matching scan identity alone cannot substitute an explicit manual PM packet into default AUTO view", async () => {
++  let packet = {};
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith("/scan/latest")?packet:planRoute(url)?pmReceipt("AUTO_ONLY"):fixture(url)}));
++  await mount();await click("EQUITIES");
++  const finished="2026-10-08T15:00:00Z";
++  packet={finished_at:finished,pm_payload:{...pmReceipt("WRONG_PACKET","AUTO",2000,"manual"),scan_finished_at:finished}};
++  await advance(30000);
++  expect(container.textContent).not.toContain("WRONG_PACKET");
++  expect(container.textContent).toContain("AUTO_ONLY");
++  expect(axios.post).not.toHaveBeenCalled();
++});
+diff --git a/frontend/src/components/PortfolioManagerPage.jsx b/frontend/src/components/PortfolioManagerPage.jsx
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -7,6 +7,7 @@
+ import axios from "axios";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import { API } from "../config";
+ import { CartesianGrid, Cell, Line, LineChart, Pie, PieChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+@@ -27,10 +28,36 @@
+ 
+ const PIE_COLORS = ["#c8a84b", "#5eead4", "#4ade80", "#fbbf24", "#f87171", "#a78bfa", "#60a5fa", "#f472b6"];
+ 
++// Returned manual plans must bind the explicit request and its rounded
++// account basis. Only the default AUTO/no-override view accepts older
++// retained responses lacking requested_mode; it never accepts a known manual
++// basis. This distinguishes display scope, not execution authority.
++function pmPlanMatchesScope(data, mode, override) {
++  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
++  const requested = data.requested_mode;
++  const isDefault = mode === "AUTO" && override === null;
++  if (requested == null) { if (!isDefault) return false; }
++  else if (requested !== mode) return false;
++  if (mode !== "AUTO" && ((data.mode != null && data.mode !== mode) || (data.summary?.mode != null && data.summary.mode !== mode))) return false;
++  const source = data.summary?.equity_source;
++  if (override === null) return source !== "manual";
++  const basis = pmNumber(data.summary?.equity_basis);
++  // The server reports round(equity, 2); both half-cent rounding directions
++  // are accepted, but a different returned value is not a matching receipt.
++  return source === "manual" && Number.isFinite(basis) && basis > 0 && Math.abs(basis - override) <= 0.0050000001;
++}
++
+ export default function PortfolioManagerPage() {
+-  const [plan, setPlan] = useState(null);
++  const [planReceipt, setPlanReceipt] = useState(null);
+   const [equity, setEquity] = useState("");
+   const [mode, setMode] = useState("AUTO");
++  const override = equity.trim() === "" ? null : Number(equity);
++  const validOverride = override === null || (Number.isFinite(override) && override > 0);
++  const sessionIdentity = displaySessionIdentity();
++  const planScope = validOverride ? JSON.stringify([sessionIdentity, mode, override]) : null;
++  const scopeRef = useRef(planScope);
++  scopeRef.current = planScope;
++  const plan = planScope !== null && planReceipt?.scope === planScope ? planReceipt.data : null;
+   const [filter, setFilter] = useState("ACTIVE");
+   const [subtab, setSubtab] = useState("FUND");
+   const [fundTab, setFundTab] = useState("TOTAL");
+@@ -71,24 +98,26 @@
+   useEffect(() => {
+     const scan = persistedScan.data;
+     const pm = scan?.pm_payload;
+-    if (mode === "AUTO" && equity === "" && pm && typeof scan.finished_at === "string" && scan.finished_at && pm.scan_finished_at === scan.finished_at) {
+-      setPlan(pm);
++    if (mode === "AUTO" && override === null && planScope && pm && typeof scan.finished_at === "string" && scan.finished_at && pm.scan_finished_at === scan.finished_at && pmPlanMatchesScope(pm, mode, override)) {
++      setPlanReceipt({ scope: planScope, data: pm });
+     }
+-  }, [persistedScan.data, mode, equity]);
++  }, [persistedScan.data, mode, override, planScope]);
+   const backtestAttempted = useRef(false);
+   const calendarAttempted = useRef(false);
+   const readGet = useCallback(async (url, options = {}) => {
++    const { publish = () => true, validate = () => true, ...transportOptions } = options;
+     const controller = new AbortController();
+     controllers.current.add(controller);
+     const source = url.split("/").slice(-2).join("/");
+     try {
+-      const response = await axios.get(url, { timeout: 20000, ...options, signal: controller.signal });
++      const response = await axios.get(url, { timeout: 20000, ...transportOptions, signal: controller.signal });
+       if (controller.signal.aborted) throw new Error("Display read cancelled");
+       if (response.data == null || response.data.error) throw new Error(response.data?.error || "Empty response");
+-      setReadErrors(previous => ({ ...previous, [source]: null }));
++      if (!validate(response.data)) throw new Error("PM plan receipt does not match the requested mode or equity scope");
++      if (publish()) setReadErrors(previous => ({ ...previous, [source]: null }));
+       return response;
+     } catch (error) {
+-      if (!controller.signal.aborted) setReadErrors(previous => ({ ...previous, [source]: error.message || "Unavailable" }));
++      if (!controller.signal.aborted && publish()) setReadErrors(previous => ({ ...previous, [source]: error.message || "Unavailable" }));
+       throw error;
+     } finally {
+       controllers.current.delete(controller);
+@@ -101,20 +130,26 @@
+ 
+   const load = useCallback(async () => {
+     const requestId = ++planSequence.current;
++    const publish = () => requestId === planSequence.current && scopeRef.current === planScope && displaySessionIdentity() === sessionIdentity;
++    // Errors from the previous selected scope must not imply failure of the
++    // newly requested scope. Same-scope retained data is still available.
++    setReadErrors(previous => previous["portfolio_manager/latest"] == null ? previous : { ...previous, "portfolio_manager/latest": null });
++    if (planScope === null) { setLoading(false); return; }
+     setLoading(true);
+     try {
+       const params = { mode };
+-      if (equity !== "" && Number(equity) > 0) params.equity = Number(equity);
++      if (override !== null) params.equity = override;
+       const r = await readGet(`${API}/portfolio_manager/latest`, {
+-        params,
++        params, publish, validate: data => pmPlanMatchesScope(data, mode, override),
+       });
+-      if (requestId === planSequence.current) setPlan(r.data);
++      if (publish()) setPlanReceipt({ scope: planScope, data: r.data });
+     } catch {
+-      // readGet reports failures without replacing the last successful plan.
++      // readGet reports failures without replacing the last successful
++      // compatible plan; unrelated scope receipts remain undisplayed.
+     } finally {
+-      if (requestId === planSequence.current) setLoading(false);
++      if (publish()) setLoading(false);
+     }
+-  }, [equity, mode, readGet]);
++  }, [override, mode, planScope, sessionIdentity, readGet]);
+ 
+   useEffect(() => { load(); }, [load]);
+   useDisplayRefresh(load);
+@@ -264,6 +299,10 @@
+       {Object.values(readErrors).some(Boolean) && <div role="alert" style={{ color: "#f87171", padding: 12, border: hairline, marginBottom: 16 }}>
+         Display unavailable: {Object.entries(readErrors).filter(([, value]) => value).map(([source]) => source).join(", ")}. Last successful data retained where available.
+       </div>}
++      {!plan && <div role="status" style={{ color: muted, marginBottom: 10 }}>
++        {planScope === null ? "PM PLAN UNAVAILABLE FOR SELECTED SCOPE · Enter a positive finite equity override or leave blank."
++          : loading ? "PM PLAN REQUEST PENDING" : "PM PLAN UNAVAILABLE FOR SELECTED SCOPE"}
++      </div>}
+       <div style={{
+         padding: "14px 18px", border: `0.5px solid ${accent2}`,
+         background: `${accent2}10`, color: accent2, fontSize: 11,
+@@ -396,6 +435,7 @@
+     optionsPositions,
+     optionsOrders,
+     summary,
++    planAvailable: !!plan,
+     health,
+     optionsAccount,
+   };
+@@ -569,7 +609,7 @@
+     <>
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label="TOTAL FUND CAPITAL" value={pmMoney(totalCapital)} sub="EQUITIES + OPTIONS" color={accent} accentBar />
+-        <Stat label="EQUITIES FUND" value={pmMoney(data.equityBasis)} sub={`${data.summary?.accumulate || 0} ACC / ${data.summary?.starter || 0} START`} color={accent2} />
++        <Stat label="EQUITIES FUND" value={pmMoney(data.equityBasis)} sub={data.planAvailable ? `${data.summary?.accumulate ?? "UNKNOWN"} ACC / ${data.summary?.starter ?? "UNKNOWN"} START` : "PM PLAN UNAVAILABLE"} color={accent2} />
+         <Stat label="OPTIONS FUND" value={pmMoney(data.optionEquity)} sub={`${optionSummary.ready ?? "UNKNOWN"} READY / ${optionSummary.total ?? "UNKNOWN"} CAND`} color={accent} />
+         <Stat label="TOTAL PLANNED RISK" value={pmMoney(totalRisk)} sub={`${fmtPct(riskPct)} OF CAPITAL`} color="#fbbf24" />
+         <Stat label="OPTIONS ROUTED" value={optionSummary.option != null && optionSummary.both != null ? optionSummary.option + optionSummary.both : "UNKNOWN"} sub={`${optionSummary.both ?? "UNKNOWN"} BOTH`} color="#4ade80" />
+@@ -595,8 +635,8 @@
+ 
+         <Card title="TOTAL PM ROUTING" accentColor={accent2}>
+           {data.optionSnapshot?.display_only && <div role="status">RETAINED OPTIONS QUEUE · {data.optionSnapshot.status} · Not current execution approval.</div>}
+-          <PlanRow k="EQUITY ACCUMULATE" v={data.summary?.accumulate || 0} color="#4ade80" />
+-          <PlanRow k="EQUITY STARTERS" v={data.summary?.starter || 0} color={accent2} />
++          <PlanRow k="EQUITY ACCUMULATE" v={data.summary?.accumulate ?? "UNKNOWN"} color="#4ade80" />
++          <PlanRow k="EQUITY STARTERS" v={data.summary?.starter ?? "UNKNOWN"} color={accent2} />
+           <PlanRow k="OPTIONS ONLY" v={optionSummary.option ?? "UNKNOWN"} color={accent} />
+           <PlanRow k="BOTH DESKS" v={optionSummary.both ?? "UNKNOWN"} color="#4ade80" />
+           <PlanRow k="OPTIONS READY" v={optionSummary.ready ?? "UNKNOWN"} color="#fbbf24" />
+@@ -619,13 +659,13 @@
+   return (
+     <>
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+-        <Stat label="EQUITY BASIS" value={`$${Math.round(summary.equity_basis || 0)}`} sub={String(summary.equity_source || "UNKNOWN").toUpperCase()} color={accent} accentBar />
++        <Stat label="EQUITY BASIS" value={plan && Number.isFinite(pmNumber(summary.equity_basis)) ? `$${Math.round(pmNumber(summary.equity_basis))}` : "--"} sub={String(summary.equity_source || "UNKNOWN").toUpperCase()} color={accent} accentBar />
+         <Stat label="PM MODE" value={summary.mode || plan?.mode || "—"} sub={`REGIME ${String(regime.status || "UNKNOWN").toUpperCase()}`} color={regime.status === "red" || regime.status === "doomsday" ? "#f87171" : regime.status === "yellow" || regime.status === "downtrend" ? "#fbbf24" : accent2} />
+-        <Stat label="RULESET" value={plan?.ruleset?.name || "DEFAULT"} sub={plan?.ruleset?.ruleset_id || "PM"} color={accent} />
+-        <Stat label="ACCUMULATE" value={summary.accumulate || 0} sub="FULL RULE PASS" color="#4ade80" />
+-        <Stat label="STARTERS" value={summary.starter || 0} sub="PARTIAL SIZE" color={accent2} />
+-        <Stat label="PLANNED DEPLOY" value={`$${Math.round(summary.planned_deployment || 0)}`} sub="NOT ORDERS" color={labelLight} />
+-        <Stat label="PLANNED RISK" value={`$${Math.round(summary.planned_risk || 0)}`} sub="STOP-BASED" color="#fbbf24" />
++        <Stat label="RULESET" value={plan ? plan.ruleset?.name || "DEFAULT" : "—"} sub={plan ? plan.ruleset?.ruleset_id || "PM" : "UNKNOWN"} color={accent} />
++        <Stat label="ACCUMULATE" value={summary.accumulate ?? "UNKNOWN"} sub="FULL RULE PASS" color="#4ade80" />
++        <Stat label="STARTERS" value={summary.starter ?? "UNKNOWN"} sub="PARTIAL SIZE" color={accent2} />
++        <Stat label="PLANNED DEPLOY" value={plan && Number.isFinite(pmNumber(summary.planned_deployment)) ? `$${Math.round(pmNumber(summary.planned_deployment))}` : "--"} sub="NOT ORDERS" color={labelLight} />
++        <Stat label="PLANNED RISK" value={plan && Number.isFinite(pmNumber(summary.planned_risk)) ? `$${Math.round(pmNumber(summary.planned_risk))}` : "--"} sub="STOP-BASED" color="#fbbf24" />
+       </div>
+ 
+       <Card title="PM ROUTING SUMMARY - EQUITY VS OPTIONS" accentColor={accent2}>
+@@ -664,7 +704,7 @@
+               />
+             ))
+           ) : (
+-            <div style={{ color: muted, padding: 20 }}>No active exposure to shock.</div>
++            <div style={{ color: muted, padding: 20 }}>{plan ? "No active exposure to shock." : "PM exposure unavailable."}</div>
+           )}
+         </Card>
+       </div>
+diff --git a/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx b/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx
+--- a/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx
++++ b/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx
+@@ -24,7 +24,7 @@
+   snapshot = { data: null, error: null, loading: true, refreshing: false, refresh };
+   useDisplayResource.mockImplementation(() => snapshot);
+   axios.get.mockResolvedValue({ data: { by_day: {}, total: 0, earnings_divergences: [], ok: true } });
+-  axios.post.mockResolvedValue({ data: { ok: true, routed: 2, divergence_count: 3 } });
++  axios.post.mockImplementation(url=>Promise.resolve({data:url.includes("earnings_pm")?earningsPmReceipt(0):{ok:true,messages_built:1,messages_sent:1,char_counts:[50],divergence_count:3}}));
+   host = document.createElement("div");
+   document.body.appendChild(host);
+   root = createRoot(host);
+@@ -151,7 +151,7 @@
+   await click(button("SEND TO TELEGRAM"));
+   expect(axios.post).toHaveBeenCalledWith(expect.stringContaining("/v32/earnings_pm/route"), null, { params: { week_offset: 0, min_score: 58 } });
+   expect(axios.post).toHaveBeenCalledWith(expect.stringContaining("/v32/earnings_divergences/dispatch"), null, { params: { week_offset: 0 } });
+-  expect(host.textContent).toContain("PM ROUTED 2");
++  expect(host.textContent).toContain("RESEARCH REVIEW 2");
+   expect(host.textContent).toContain("SENT 3");
+ });
+ 
+@@ -206,9 +206,81 @@
+ });
+ 
+ test("earnings PM research response is visibly not buy authority", async () => {
+-  axios.post.mockResolvedValue({ data: { ok: true, routed: 2, decision_scope: "RESEARCH_ONLY" } });
++  axios.post.mockImplementation(()=>Promise.resolve({data:earningsPmReceipt(0,2)}));
+   await mount(EarningsPage);
+   await click(button("ROUTE TO PM"));
+   expect(host.textContent).toContain("RESEARCH REVIEW 2");
+   expect(host.textContent).toContain("NO BUY AUTHORITY");
+ });
++
++const utcTargetWeek=(offset=0)=>{
++ const d=new Date();d.setUTCHours(0,0,0,0);const dow=(d.getUTCDay()+6)%7;
++ d.setUTCDate(d.getUTCDate()-dow+(dow>=5?7:0)+7*offset);return d.toISOString().slice(0,10);
++};
++const friday=week=>new Date(Date.parse(week+"T00:00:00Z")+4*86400000).toISOString().slice(0,10);
++const earningsBoard=(offset=0,overrides={})=>({ok:true,week_of:utcTargetWeek(offset),week_end:friday(utcTargetWeek(offset)),week_offset:offset,by_day:{},total:0,earnings_divergences:[],...overrides});
++const earningsPmReceipt=(offset=0,count=2,overrides={})=>{
++ const week=utcTargetWeek(offset);
++ return {ok:true,week_of:week,week_offset:offset,eligible:count,routed:count,decision_scope:"RESEARCH_ONLY",snapshot_status:"CURRENT_SNAPSHOT",calendar_discovery_count:count,not_routed_count:0,not_routed:[],min_score:58,authority:"PM_DISCRETION_NO_EARNINGS_EXECUTION",generated_at:new Date().toISOString(),decisions:Array.from({length:count},(_,i)=>({ticker:"T"+i,earnings_date:week,week_of:week,authority:"PM_DISCRETION_NO_EARNINGS_EXECUTION",decision_scope:"RESEARCH_ONLY",pm_decision:{action:"WATCH",execution_allowed:false}})),...overrides};
++};
++const boardGet=()=>axios.get.mockImplementation((url,config)=>Promise.resolve({data:url.includes("health")?{}:earningsBoard(config?.params?.week_offset||0)}));
++test.each([{ok:true,routed:2},earningsPmReceipt(1),earningsPmReceipt(0,2,{routed:3}),earningsPmReceipt(0,2,{authority:"LIVE"})])("J108 wrong-scope or contradictory earnings PM receipt never claims review %p",async response=>{
++ boardGet();axios.post.mockResolvedValue({data:response});
++ await mount(EarningsPage);await click(button("ROUTE TO PM"));
++ expect(host.textContent).toContain("PM ROUTE NOT CONFIRMED");
++ expect(host.textContent).not.toContain("PM ROUTED");
++ expect(host.textContent).not.toContain("RESEARCH REVIEW");
++ expect(axios.post).toHaveBeenCalledTimes(1);
++});
++test("J108 same-offset return A-B-A does not attach old action receipt to new visit",async()=>{
++ boardGet();const response=deferred();axios.post.mockReturnValue(response.promise);
++ await mount(EarningsPage);await click(button("ROUTE TO PM"));await click(button("NEXT WEEK"));await click(button("CURRENT"));
++ await act(async()=>response.resolve({data:earningsPmReceipt(0,7)}));
++ expect(host.textContent).not.toContain("RESEARCH REVIEW 7");
++ expect(host.textContent).toContain("NOT ROUTED");
++});
++test("J108 actual Telegram dispatch cannot claim sent without delivery count",async()=>{
++ boardGet();axios.post.mockResolvedValue({data:{ok:true,divergence_count:3,messages_built:1,messages_sent:0,char_counts:[50]}});
++ await mount(EarningsPage);await click(button("SEND TO TELEGRAM"));
++ expect(host.textContent).toContain("SEND NOT CONFIRMED");expect(host.textContent).not.toContain("SENT 3");
++});
++test("J108 explicit read outage cannot produce zero tradeable rows",async()=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("health")?{}:{ok:false,by_day:{},total:0,earnings_divergences:[]}}));
++ await mount(EarningsPage);
++ expect(host.textContent).toContain("Earnings response unavailable");
++ expect(host.querySelector('[data-stat="TRADEABLE"]').textContent).toBe("TRADEABLE: -");
++});
++test("J108 displayed fallback week labeled separately from requested week",async()=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("health")?{}:earningsBoard(1,{week_offset:0})}));
++ await mount(EarningsPage);
++ expect(host.textContent).toContain("DISPLAYED FALLBACK WEEK");
++ expect(host.textContent).toContain("REQUESTED "+utcTargetWeek(0));
++});
++
++test("J108 exact fallback research receipt states actual returned week and unverified snapshot",async()=>{
++ const week=utcTargetWeek(1);
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("health")?{}:earningsBoard(1,{week_offset:0})}));
++ axios.post.mockImplementation(()=>{const receipt=earningsPmReceipt(0,1);return Promise.resolve({data:{...receipt,week_of:week,snapshot_status:"SNAPSHOT_UNVERIFIED_OR_STALE",decisions:receipt.decisions.map(row=>({...row,week_of:week,earnings_date:week}))}});});
++ await mount(EarningsPage);await click(button("ROUTE TO PM"));
++ expect(host.textContent).toContain("DISPLAYED FALLBACK WEEK");
++ expect(host.textContent).toContain("RESEARCH REVIEW 1 · "+week);
++ expect(host.textContent).toContain("NO BUY AUTHORITY · SNAPSHOT UNVERIFIED");
++});
++test.each(["unsafe_action","duplicate_decision","old_receipt"])("J108 malformed nested or stale earnings route receipt %s is unconfirmed",async kind=>{
++ boardGet();
++ axios.post.mockImplementation(()=>{
++  const receipt=earningsPmReceipt(0,2);
++  if(kind==="unsafe_action")receipt.decisions[0].pm_decision.execution_allowed=true;
++  if(kind==="duplicate_decision")receipt.decisions[1]={...receipt.decisions[0]};
++  if(kind==="old_receipt")receipt.generated_at="2026-01-01T00:00:00Z";
++  return Promise.resolve({data:receipt});
++ });
++ await mount(EarningsPage);await click(button("ROUTE TO PM"));
++ expect(host.textContent).toContain("PM ROUTE NOT CONFIRMED");
++});
++test("J108 cached week offset from earlier visit does not invalidate matching absolute displayed period",async()=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("health")?{}:earningsBoard(0,{week_offset:1})}));
++ await mount(EarningsPage);
++ expect(host.textContent).not.toContain("DISPLAYED FALLBACK WEEK");
++ expect(host.textContent).not.toContain("DISPLAYED WEEK UNVERIFIED");
++});
+diff --git a/tests/test_frontend_build_lock_contract.py b/tests/test_frontend_build_lock_contract.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_frontend_build_lock_contract.py
+@@ -0,0 +1,44 @@
++"""Read-only consistency contract for frontend install paths; no installs/deployments."""
++import json
++import re
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++FRONTEND = ROOT / 'frontend'
++INSTALL = 'npm ci --legacy-peer-deps'
++
++
++def test_manifest_matches_committed_npm_lock():
++    package = json.loads((FRONTEND / 'package.json').read_text())
++    lock = json.loads((FRONTEND / 'package-lock.json').read_text())
++    assert lock['lockfileVersion'] == 3
++    assert lock['packages']['']['dependencies'] == package['dependencies']
++    assert lock['packages']['']['devDependencies'] == package['devDependencies']
++    assert not (FRONTEND / 'yarn.lock').exists()
++    assert package.get('packageManager', 'npm').split('@')[0] == 'npm'
++
++
++def test_docker_installs_exact_lock_before_copying_application():
++    docker = (FRONTEND / 'Dockerfile').read_text()
++    copy = re.search(r'^COPY\s+package\.json\s+package-lock\.json\s+\./\s*$', docker, re.M)
++    install = re.search(r'^RUN\s+' + re.escape(INSTALL) + r'\s*$', docker, re.M)
++    source = re.search(r'^COPY\s+\.\s+\.\s*$', docker, re.M)
++    assert copy and install and source and copy.start() < install.start() < source.start()
++    assert 'RUN npm run build' in docker
++    assert not re.search(r'\byarn\b|\bnpm install\b', docker)
++    assert 'COPY --from=build /app/frontend/build /usr/share/nginx/html' in docker
++    assert 'FROM node:22-alpine AS build' in docker
++
++
++def test_ci_vps_bootstrap_and_active_development_docs_use_same_install_mode():
++    ci = (ROOT / '.github/workflows/ci.yml').read_text()
++    bootstrap = (ROOT / 'deploy/vps/bootstrap-ubuntu-24.sh').read_text()
++    local = (ROOT / 'README.md').read_text()
++    frontend = (FRONTEND / 'README.md').read_text()
++    vps = (ROOT / 'deploy/vps/README.md').read_text()
++    assert f'- run: {INSTALL}' in ci and 'cache-dependency-path: frontend/package-lock.json' in ci
++    assert f'frontend\' && {INSTALL} && REACT_APP_BACKEND_URL= npm run build' in bootstrap
++    assert f'{INSTALL}\nnpm start' in local
++    assert INSTALL in frontend
++    assert f'{INSTALL}\nnpm run build' in vps
++    assert not re.search(r'\byarn install\b|\bnpm install --legacy-peer-deps\b', local + frontend + vps)
