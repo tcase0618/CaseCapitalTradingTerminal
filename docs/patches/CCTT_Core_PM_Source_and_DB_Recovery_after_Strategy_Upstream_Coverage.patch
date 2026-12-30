@@ -1,0 +1,950 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -935,9 +935,10 @@
+     try:
+         from services import candidate_ledger, lottery, strategy_screeners
+ 
+-        await lottery.run_dedicated_lottery_scan(triggered_by="admin_dashboard_cycle")
+-        await strategy_screeners.run_all(scan=scan, persist=True)
+-        await candidate_ledger.build_from_scan(scan=scan, include_external=True, persist=True)
++        lottery_result = await lottery.run_dedicated_lottery_scan(triggered_by="admin_dashboard_cycle")
++        strategy_payload = await strategy_screeners.run_all(scan=scan, persist=True, lottery_result=lottery_result)
++        await candidate_ledger.build_from_scan(scan=scan, include_external=True, persist=True,
++                                               strategy_payload=strategy_payload)
+     except Exception as exc:
+         scan["strategy_screener_error"] = str(exc)
+     if os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get("TELEGRAM_CHAT_ID"):
+@@ -1679,13 +1680,20 @@
+ 
+ 
+ @api.get("/scan/candidate_ledger")
+-async def scan_candidate_ledger(rebuild: bool = True):
++async def scan_candidate_ledger(rebuild: bool = False):
+     from services import candidate_ledger
+     return await candidate_ledger.latest(rebuild=rebuild)
+ 
+ 
+ @api.get("/scan/strategy_screeners")
+-async def scan_strategy_screeners(persist: bool = True):
++async def scan_strategy_screeners(persist: bool | None = None):
++    # Normal display is a retained read. Explicit legacy research requests
++    # retain their documented behavior; no implicit provider calls on cache miss.
++    if persist is None:
++        doc = await get_db().strategy_screeners.find_one({"_id": "latest"}, {"_id": 0})
++        if isinstance(doc, dict) and isinstance(doc.get("candidates"), list):
++            return doc
++        return {"ok": False, "status": "RETAINED_STRATEGY_UNAVAILABLE", "candidates": [], "summary": None}
+     from services import strategy_screeners
+     scan = await scanner.latest_scan()
+     return await strategy_screeners.run_all(scan=scan, persist=persist)
+@@ -1715,16 +1723,17 @@
+         "candidates": options_rows,
+         "cache_generated_at": max((str(row.get("generated_at") or row.get("created_at") or "") for row in options_rows), default=None),
+     }
+-    screeners_payload = cached_screeners or {}
+-    # A missing persisted specialist artifact is the only case that falls back
+-    # to a synchronous build. Normal scheduler runs always persist these docs.
+-    if not cached_screeners:
+-        screeners_payload = await strategy_screeners.run_all(scan=scan, persist=True)
++    screeners_available = isinstance(cached_screeners, dict) and isinstance(cached_screeners.get("candidates"), list)
++    screeners_payload = cached_screeners if screeners_available else {}
++    ledger_available = isinstance(ledger, dict) and ledger.get("status") != "RETAINED_LEDGER_UNAVAILABLE" and isinstance(ledger.get("candidates"), list)
++    lottery_available = isinstance(lottery_doc, dict) and isinstance(lottery_doc.get("candidates"), list)
++    # An empty collection of independently stored contracts is not a verified
++    # completed Options scan. Keep positive observations, mark missing scope.
+     cache_states = {
+-        "lottery": "CACHED",
+-        "options": "CACHED" if option_docs else "EMPTY",
+-        "strategy_screeners": "CACHED" if cached_screeners else "REFRESHED_ON_READ",
+-        "ledger": "CACHED" if ledger else "EMPTY",
++        "lottery": "CACHED" if lottery_available else "UNAVAILABLE",
++        "options": "CACHED" if option_docs else "UNAVAILABLE",
++        "strategy_screeners": "CACHED" if screeners_available else "UNAVAILABLE",
++        "ledger": "CACHED" if ledger_available else "UNAVAILABLE",
+     }
+     tab_rows = {
+         "core": (scan or {}).get("results") or [],
+@@ -1746,7 +1755,7 @@
+         tab_rows["options"] = options_strategy_rows
+     if pharma_strategy_rows:
+         tab_rows["pharma"] = pharma_strategy_rows
+-    pharma_error = None
++    pharma_error = None if screeners_available else "Specialist snapshot unavailable"
+ 
+     def _ticker_from_row(row):
+         if not isinstance(row, dict):
+@@ -1824,11 +1833,32 @@
+         "strategy_screeners": _ticker_set(tab_rows["strategy_screeners"]),
+         "court": set(),
+     }
++    available = {"core": isinstance((scan or {}).get("results"), list),
++                 "docket": ledger_available, "lottery": lottery_available,
++                 "options": bool(option_docs) or bool(options_strategy_rows),
++                 "pharma": screeners_available, "earnings": isinstance((scan or {}).get("earnings_week"), dict),
++                 "strategy_screeners": screeners_available, "court": False}
++    # Originating lanes must be comparable, not substituted with Core or
++    # inferred from a different artifact type/cadence. Older specialty rows
++    # stay visible, but cannot establish novelty against the prior Core scan.
++    previous_ledger = (previous or {}).get("candidate_ledger")
++    current_at = (scan or {}).get("finished_at")
++    prior_at = (previous or {}).get("finished_at")
++    comparable = {
++        "core": bool(current_at and prior_at and isinstance((previous or {}).get("results"), list)),
++        "docket": bool(current_at and prior_at and isinstance(previous_ledger, dict)
++                       and isinstance(previous_ledger.get("candidates"), list)
++                       and previous_ledger.get("scan_finished_at") == prior_at
++                       and (ledger or {}).get("scan_finished_at") == current_at),
++        "earnings": bool(current_at and prior_at and isinstance((previous or {}).get("earnings_week"), dict)),
++    }
++    # Prior docket can be legitimately empty; don't substitute Core for it.
++    previous_tab_sets["docket"] = _ticker_set(previous_docket)
+     new_since_previous = {
+         key: {
+-            "count": len(sorted(tickers - previous_tab_sets.get(key, set()))),
+-            "tickers": sorted(tickers - previous_tab_sets.get(key, set()))[:18],
+-            "total": len(tickers),
++            "count": len(tickers - previous_tab_sets.get(key, set())) if available[key] and comparable.get(key) else None,
++            "tickers": sorted(tickers - previous_tab_sets.get(key, set()))[:18] if available[key] and comparable.get(key) else [],
++            "total": len(tickers) if available[key] else None,
+             "previous_scan_at": (previous or {}).get("finished_at"),
+         }
+         for key, tickers in tab_sets.items()
+@@ -1846,9 +1876,10 @@
+             "strategy_scan_at": (screeners_payload or {}).get("scan_finished_at"),
+         },
+         "errors": {
+-            "lottery": str(lottery_board) if isinstance(lottery_board, Exception) else None,
+-            "options": str(options_payload) if isinstance(options_payload, Exception) else None,
+-            "strategy_screeners": str(screeners_payload) if isinstance(screeners_payload, Exception) else None,
++            "docket": None if ledger_available else "Retained candidate ledger unavailable",
++            "lottery": None if lottery_available else "Retained Lottery snapshot unavailable",
++            "options": None if available["options"] else "Retained Options snapshot unavailable",
++            "strategy_screeners": None if screeners_available else "Retained specialist snapshot unavailable",
+             "case_court": None,
+             "pharma": pharma_error,
+         },
+diff --git a/backend/services/candidate_ledger.py b/backend/services/candidate_ledger.py
+--- a/backend/services/candidate_ledger.py
++++ b/backend/services/candidate_ledger.py
+@@ -341,6 +341,7 @@
+         return await build_from_scan(include_external=True, persist=True)
+     db = get_db()
+     doc = await db.candidate_ledgers.find_one({"_id": "latest"}, {"_id": 0})
+-    if doc:
++    if isinstance(doc, dict) and isinstance(doc.get("candidates"), list):
+         return doc
+-    return await build_from_scan(include_external=True, persist=True)
++    return {"ok": False, "status": "RETAINED_LEDGER_UNAVAILABLE",
++            "scan_finished_at": None, "summary": None, "candidates": []}
+diff --git a/backend/services/db.py b/backend/services/db.py
+--- a/backend/services/db.py
++++ b/backend/services/db.py
+@@ -10,6 +10,14 @@
+ 
+ def database_failure_reason(exc: Exception) -> str:
+     """Public-safe categories only; exception messages can contain credentials."""
++    # Pool/schema initialization exposes only a fixed safe category because
++    # raw connection exceptions can contain DSNs and credentials.
++    if type(exc) is RuntimeError and len(exc.args) == 1 and isinstance(exc.args[0], str) and exc.args[0] in {
++        "database_timeout", "database_authentication_failed", "database_connection_failed",
++        "database_capacity_unavailable", "database_schema_unavailable", "database_read_failed",
++        "database_unavailable",
++    }:
++        return exc.args[0]
+     if isinstance(exc, TimeoutError):
+         return "database_timeout"
+     sqlstate = str(getattr(exc, "sqlstate", "") or "")
+diff --git a/backend/services/lottery.py b/backend/services/lottery.py
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -988,13 +988,25 @@
+     return {"ok": True, "count": len(candidates), "candidates": candidates, "scan": {k: v for k, v in doc.items() if k != "_id"}}
+ 
+ 
+-async def latest_dedicated_lottery() -> list[dict[str, Any]]:
++async def latest_dedicated_lottery(*, with_receipt: bool = False):
++    """Preserve the existing list API; optionally retain the exact read clock."""
+     db = get_db()
+     doc = await db.ll_scans.find_one({"_id": "current"}, {"_id": 0})
+-    if doc:
+-        return [annotate_lottery_candidate(row) for row in (doc.get("candidates") or [])]
+-    legacy = await db.lottery_dedicated_scan.find_one({"_id": "current"}, {"_id": 0})
+-    return [annotate_lottery_candidate(row) for row in (legacy.get("candidates", []) if legacy else [])]
++    basis = "RETAINED_CURRENT"
++    if not doc:
++        doc = await db.lottery_dedicated_scan.find_one({"_id": "current"}, {"_id": 0})
++        basis = "RETAINED_LEGACY"
++    raw = (doc or {}).get("candidates")
++    rows = [annotate_lottery_candidate(row) for row in (raw or [])]
++    if not with_receipt:
++        return rows
++    return rows, {
++        "basis": basis,
++        "retained_available": bool(doc),
++        "scan_id": (doc or {}).get("scan_id"),
++        "scanned_at": (doc or {}).get("scanned_at"),
++        "returned_count": len(raw) if isinstance(raw, list) else None,
++    }
+ 
+ 
+ async def evaluate_for_scan(scan_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+diff --git a/backend/services/options_desk.py b/backend/services/options_desk.py
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -1308,6 +1308,9 @@
+         # different universe, account basis, or strategy merge.
+         strategy_payload = (scan or {}).get("strategy_payload") or {}
+         rows = strategy_payload.get("candidates") or strategy_payload.get("rows") or []
++        lineage = portfolio_manager._qualification_source_receipt(scan, strategy_payload, "ATTACHED_SCAN", len(rows))
++        if lineage["excluded_rows"]:
++            rows = []
+         pm_rows = pm_recommendations or []
+         row_by_ticker = {
+             str(row.get("ticker") or "").upper(): row
+diff --git a/backend/services/portfolio_manager.py b/backend/services/portfolio_manager.py
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -1277,6 +1277,48 @@
+             await asyncio.gather(*pending, return_exceptions=True)
+ 
+ 
++def _qualification_source_receipt(scan, payload, origin, row_count):
++    """Bind the specialist handoff to the source scan, not qualifier completion.
++
++    Legacy packets missing a source clock retain prior behavior, explicitly
++    unverified; an observed mismatch or malformed explicit clock is never
++    allowed to donate a specialist score to a different Core scan.
++    """
++    def parse(value):
++        if not isinstance(value, str):
++            return None
++        try:
++            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
++            return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
++        except (ValueError, OverflowError):
++            return None
++
++    core_at = (scan or {}).get("finished_at")
++    specialist_at = payload.get("scan_finished_at")
++    core_cycle = (scan or {}).get("cycle_id")
++    specialist_cycle = payload.get("cycle_id")
++    core_clock, specialist_clock = parse(core_at), parse(specialist_at)
++    if payload.get("ok") is False:
++        state = "SOURCE_UNAVAILABLE"
++    elif core_cycle and specialist_cycle and core_cycle != specialist_cycle:
++        state = "CYCLE_MISMATCH"
++    elif (core_at is not None and core_clock is None) or (specialist_at is not None and specialist_clock is None):
++        state = "INVALID_SOURCE_CLOCK"
++    elif core_clock is None or specialist_clock is None:
++        state = "UNVERIFIED_LEGACY_SCOPE"
++    elif core_clock != specialist_clock:
++        state = "SCAN_MISMATCH"
++    else:
++        state = "MATCHED_SOURCE_SCAN"
++    excluded = state not in {"UNVERIFIED_LEGACY_SCOPE", "MATCHED_SOURCE_SCAN"}
++    return {"scope": "QUALIFICATION_HANDOFF_NOT_PM_APPROVAL", "state": state,
++            "origin": origin, "core_scan_finished_at": core_at, "strategy_scan_finished_at": specialist_at,
++            "core_cycle_id": core_cycle, "strategy_cycle_id": specialist_cycle,
++            "qualification_generated_at": payload.get("generated_at"),
++            "provided_rows": row_count, "handed_off_rows": 0 if excluded else row_count,
++            "excluded_rows": row_count if excluded else 0}
++
++
+ async def latest_portfolio_plan(
+     equity: float | None = None,
+     mode: str = "AUTO",
+@@ -1292,8 +1334,10 @@
+         scan = await db.scan_results.find_one({}, {"_id": 0}, sort=[("finished_at", -1)])
+     core_rows = (scan or {}).get("results") or []
+     strategy_rows: list[dict[str, Any]] = []
++    qualification_origin = "EXPLICIT" if strategy_payload is not None else "QUALIFICATION_CALL"
+     try:
+         if strategy_payload is None and isinstance((scan or {}).get("strategy_payload"), dict):
++            qualification_origin = "ATTACHED_SCAN"
+             attached = scan["strategy_payload"]
+             strategy_payload = {
+                 **attached,
+@@ -1315,6 +1359,11 @@
+             "error": str(exc),
+             "summary": {"pm_rows": 0, "case_court_active_routing": False, "sec_bearish_veto_enabled": False},
+         }
++    qualification_receipt = _qualification_source_receipt(scan, strategy_payload, qualification_origin, len(strategy_rows))
++    if qualification_receipt["excluded_rows"]:
++        # The original packet remains available for research; do not fetch a
++        # second universe or let its rows alter this Core cycle's decisions.
++        strategy_rows = []
+     from . import catalyst_runner_setup
+     admitted_rebound_rows = set()
+     rows = _merge_strategy_rows(core_rows, strategy_rows, admitted_rebound_rows=admitted_rebound_rows)
+@@ -1360,6 +1409,7 @@
+         if isinstance(row.get("entry_reprice_contract"), dict):
+             row["entry_reprice_contract"]["frozen_at"] = frozen_at
+     summary = _summary(recommendations, equity_basis, active_mode, equity_source, regime)
++    summary["qualification_handoff"] = qualification_receipt
+     summary["equity_execution_book"] = {
+         "broker": equity_book.get("broker"),
+         "cash_buying_power": equity_book.get("cash_buying_power"),
+@@ -1436,6 +1486,7 @@
+             "sec_bearish_veto_enabled": False,
+         },
+         "strategy_screeners": strategy_payload.get("summary") or {},
++        "qualification_handoff": qualification_receipt,
+         "opportunity_cost": opportunity_cost,
+         "equity_execution_book": summary["equity_execution_book"],
+         "exposure": _exposure(recommendations),
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -24,6 +24,7 @@
+ _pool: Any | None = None
+ _last_error: str | None = None
+ _schema_ready = False
++_schema_initialization: asyncio.Task | None = None
+ _MISSING = object()
+ READ_BATCH_SIZE = 32
+ _read_stats = {"reads": 0, "streamed_reads": 0, "sql_filtered_reads": 0, "fallback_reads": 0, "rows_examined": 0}
+@@ -1252,6 +1253,7 @@
+ async def init_pool() -> bool:
+     global _pool, _last_error, _schema_ready
+     if not enabled():
++        _last_error = "database_unavailable"
+         return False
+     if _pool is not None:
+         # asyncpg pools are bound to the event loop that created them. Test
+@@ -1263,17 +1265,17 @@
+             if pool_loop is current_loop and not current_loop.is_closed():
+                 return True
+             if pool_loop is not None and not pool_loop.is_closed() and pool_loop is not current_loop:
+-                _last_error = "Postgres pool belongs to another event loop"
++                _last_error = "database_unavailable"
+                 return False
+             _pool = None
+             _schema_ready = False
+         except RuntimeError:
+             return False
+     if asyncpg is None:
+-        _last_error = "asyncpg is not installed"
++        _last_error = "database_unavailable"
+         return False
+     if not dsn():
+-        _last_error = "POSTGRES_DSN is empty"
++        _last_error = "database_unavailable"
+         return False
+     try:
+         # The terminal runs on a memory-constrained VPS and stores wide JSONB
+@@ -1285,7 +1287,8 @@
+         _last_error = None
+         return True
+     except Exception as exc:
+-        _last_error = str(exc)[:500]
++        from .db import database_failure_reason
++        _last_error = database_failure_reason(exc)
+         _pool = None
+         return False
+ 
+@@ -1296,9 +1299,30 @@
+ 
+ 
+ async def init_schema() -> bool:
++    """Share one in-flight initialization in this event loop.
++
++    A watchdog/display timeout must not cancel another reader's initialization.
++    Never expose an unready pool or create parallel connection pools.
++    """
++    global _schema_initialization, _last_error
++    loop = asyncio.get_running_loop()
++    if not enabled():
++        _last_error = "database_unavailable"
++        return False
++    if _schema_ready and _pool is not None and getattr(_pool, "_loop", None) is loop:
++        return True
++    pending = _schema_initialization
++    if pending is not None and not pending.done() and not pending.get_loop().is_closed():
++        if pending.get_loop() is not loop:
++            _last_error = "database_unavailable"
++            return False
++    else:
++        pending = _schema_initialization = loop.create_task(_initialize_schema())
++    return await asyncio.shield(pending)
++
++
++async def _initialize_schema() -> bool:
+     global _schema_ready, _last_error
+-    if _schema_ready:
+-        return True
+     if not await init_pool():
+         return False
+     assert _pool is not None
+@@ -1344,12 +1368,20 @@
+         _last_error = None
+         return True
+     except Exception as exc:
+-        _last_error = str(exc)[:500]
++        from .db import database_failure_reason
++        _last_error = database_failure_reason(exc)
+         return False
+ 
+ 
+ async def close_pool() -> None:
+-    global _pool, _schema_ready
++    global _pool, _schema_ready, _schema_initialization
++    pending = _schema_initialization
++    if pending is not None and not pending.done():
++        if pending.get_loop() is not asyncio.get_running_loop():
++            raise RuntimeError("database_unavailable")
++        pending.cancel()
++        await asyncio.gather(pending, return_exceptions=True)
++    _schema_initialization = None
+     if _pool is not None:
+         await _pool.close()
+     _pool = None
+diff --git a/backend/services/strategy_screeners.py b/backend/services/strategy_screeners.py
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -1129,6 +1129,64 @@
+     }
+ 
+ 
++def _qualification_clock(value, observed_at):
++    """Diagnostic only: no inferred provider freshness or PM authority."""
++    if not isinstance(value, str):
++        return None
++    try:
++        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        if parsed.tzinfo is None or (parsed-observed_at).total_seconds() > 2:
++            return None
++        return parsed.astimezone(timezone.utc)
++    except (ValueError, OverflowError):
++        return None
++
++
++def _core_lottery_receipt(scan, basis, packet, rows, now):
++    core_at = _qualification_clock(scan.get("finished_at"), now)
++    core_rows = scan.get("results")
++    core_valid = isinstance(core_rows, list) and all(isinstance(row, dict) for row in core_rows)
++    info = packet.get("scan") if isinstance(packet.get("scan"), dict) else packet
++    lottery_at = _qualification_clock(info.get("scanned_at"), now)
++    count = packet.get("count", info.get("returned_count"))
++    row_count = len(rows)
++    count_matches = type(count) is int and count == row_count
++    raw = packet.get("candidates")
++    valid = isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
++    if basis == "RETAINED_READ_FAILED":
++        state = "FAILED"
++    elif basis.startswith("RETAINED"):
++        if not packet.get("retained_available"):
++            state = "UNAVAILABLE"
++        elif not valid or not count_matches:
++            state = "UNVERIFIED"
++        else:
++            state = "RETAINED_NOT_CYCLE_BOUND"
++    elif packet.get("ok") is False:
++        state = "FAILED"
++    elif valid and isinstance(raw, list) and count_matches and packet.get("ok") is True and lottery_at:
++        state = "OBSERVED_ATTACHED_SCOPE"
++    else:
++        state = "UNVERIFIED"
++    return {
++        "scope": "LOCAL_QUALIFICATION_INPUT_NOT_PROVIDER_FRESHNESS_OR_PM_AUTHORITY",
++        "core": {
++            "scan_finished_at": core_at.isoformat() if core_at else None,
++            "row_count": len(core_rows) if core_valid else None,
++            "status": "OBSERVED_LOCAL_SCOPE" if core_valid and core_at else "UNVERIFIED",
++        },
++        "lottery": {
++            "basis": basis, "status": state,
++            "scan_id": info.get("scan_id") if isinstance(info.get("scan_id"), str) else None,
++            "scanned_at": lottery_at.isoformat() if lottery_at else None,
++            "age_seconds": round(max(0, (now-lottery_at).total_seconds()), 3) if lottery_at else None,
++            "relative_to_core_seconds": round((lottery_at-core_at).total_seconds(), 3) if core_at and lottery_at else None,
++            "returned_rows": row_count if valid and state not in {"FAILED", "UNAVAILABLE"} else None,
++            "declared_count_matches": count_matches if type(count) is int else None,
++        },
++    }
++
++
+ @source_health.scoped
+ async def run_all(
+     scan: dict[str, Any] | None = None,
+@@ -1162,19 +1220,29 @@
+     # `current` document here allowed a concurrent scheduler run to replace a
+     # fresh Lottery result before PM routing consumed it.
+     attached_lottery = lottery_result
++    basis = "EXPLICIT_ARGUMENT"
+     if attached_lottery is None and isinstance(scan.get("lottery_result"), dict):
+-        attached_lottery = scan.get("lottery_result")
++        attached_lottery = scan["lottery_result"]
++        basis = "ATTACHED_SCAN"
++    receipt_packet = {}
+     if isinstance(attached_lottery, dict):
+         lottery_rows = attached_lottery.get("candidates") or []
++        receipt_packet = attached_lottery
+     else:
+         try:
+             from . import lottery
+ 
+-            lottery_rows = await lottery.latest_dedicated_lottery()
++            lottery_rows, receipt_packet = await lottery.latest_dedicated_lottery(with_receipt=True)
++            basis = receipt_packet["basis"]
+         except Exception:
+             lottery_rows = []
++            receipt_packet = {"ok": False}
++            basis = "RETAINED_READ_FAILED"
+ 
+     measured("scan_and_lottery_source", len(lottery_rows))
++    stage_timings["scan_and_lottery_source"]["source_receipt"] = _core_lottery_receipt(
++        scan, basis, receipt_packet, lottery_rows, _now(),
++    )
+     rows: list[dict[str, Any]] = []
+     learned_config = await _lottery_learned_config()
+     rows.extend(_lottery_family_rows(lottery_rows, learned_config=learned_config))
+diff --git a/backend/services/terminal_cycle.py b/backend/services/terminal_cycle.py
+--- a/backend/services/terminal_cycle.py
++++ b/backend/services/terminal_cycle.py
+@@ -409,10 +409,7 @@
+             scan=scan,
+             strategy_payload={
+                 **strategy_payload,
+-                "rows": [
+-                    row for row in strategy_payload.get("candidates") or []
+-                    if row.get("pm_routable") and not row.get("read_only")
+-                ],
++                "rows": strategy_pm_rows,
+             },
+             lottery_result=lottery_result,
+             persist_history=True,
+diff --git a/backend/tests/test_core_lottery_receipt_j90.py b/backend/tests/test_core_lottery_receipt_j90.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_core_lottery_receipt_j90.py
+@@ -0,0 +1,64 @@
++from datetime import datetime, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import strategy_screeners as s, lottery
++
++NOW=datetime(2026,12,30,15,0,tzinfo=timezone.utc)
++STAMP="2026-12-30T14:58:00Z"
++
++def install(monkeypatch):
++    monkeypatch.setattr(s,"_now",lambda:NOW)
++    monkeypatch.setattr(s,"get_db",lambda:SimpleNamespace())
++    monkeypatch.setattr(s,"_lottery_learned_config",AsyncMock(return_value=None))
++    monkeypatch.setattr(s,"_lottery_family_rows",lambda rows,**kw:[])
++    for name in ("_independent_options_rows","_pharma_rows","_earnings_rows","_sec_rows"):
++        monkeypatch.setattr(s,name,AsyncMock(return_value=[]))
++    return {"finished_at":"2026-12-30T14:59:00+00:00","results":[]}
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("packet,state,expected",[
++    ({"ok":True,"count":0,"candidates":[],"scan":{"scan_id":"s1","scanned_at":STAMP}},"OBSERVED_ATTACHED_SCOPE",0),
++    ({"ok":False,"error":"timeout"},"FAILED",None),
++    ({"candidates":[]},"UNVERIFIED",0),
++    ({"ok":True,"count":1,"candidates":[],"scan":{"scanned_at":STAMP}},"UNVERIFIED",0),
++    ({"ok":True,"count":0,"candidates":[],"scan":{"scanned_at":"2026-12-30T15:30:00Z"}},"UNVERIFIED",0),
++])
++async def test_attached_status_does_not_read_latest(monkeypatch,packet,state,expected):
++    scan=install(monkeypatch)
++    read=AsyncMock(side_effect=AssertionError("must not read retained"))
++    monkeypatch.setattr(lottery,"latest_dedicated_lottery",read)
++    r=await s.run_all(scan=scan,lottery_result=packet)
++    rec=r["qualification_timing"]["stages"]["scan_and_lottery_source"]["source_receipt"]
++    assert rec["lottery"]["status"]==state
++    assert rec["lottery"]["returned_rows"]==expected
++    assert rec["lottery"]["basis"]=="EXPLICIT_ARGUMENT"
++    assert rec["core"]["row_count"]==0
++    read.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_retained_candidate_clock_no_new_reads(monkeypatch):
++    scan=install(monkeypatch)
++    stored={"scan_id":"prior","scanned_at":"2026-12-29T20:00:00Z","candidates":[{"ticker":"A"}]}
++    current=AsyncMock(return_value=stored); legacy=AsyncMock()
++    monkeypatch.setattr(lottery,"get_db",lambda:SimpleNamespace(ll_scans=SimpleNamespace(find_one=current),
++                                    lottery_dedicated_scan=SimpleNamespace(find_one=legacy)))
++    monkeypatch.setattr(lottery,"annotate_lottery_candidate",lambda row:row)
++    r=await s.run_all(scan=scan)
++    rec=r["qualification_timing"]["stages"]["scan_and_lottery_source"]["source_receipt"]
++    assert rec["lottery"]["status"]=="RETAINED_NOT_CYCLE_BOUND"
++    assert rec["lottery"]["returned_rows"]==1
++    assert rec["lottery"]["age_seconds"]==68400
++    current.assert_awaited_once(); legacy.assert_not_awaited()
++    assert await lottery.latest_dedicated_lottery()==stored["candidates"]
++
++@pytest.mark.asyncio
++async def test_retained_missing_is_not_zero(monkeypatch):
++    scan=install(monkeypatch)
++    no=AsyncMock(return_value=None)
++    monkeypatch.setattr(lottery,"get_db",lambda:SimpleNamespace(ll_scans=SimpleNamespace(find_one=no),
++                                    lottery_dedicated_scan=SimpleNamespace(find_one=no)))
++    r=await s.run_all(scan=scan)
++    rec=r["qualification_timing"]["stages"]["scan_and_lottery_source"]["source_receipt"]
++    assert rec["lottery"]["status"]=="UNAVAILABLE" and rec["lottery"]["returned_rows"] is None
++    assert no.await_count==2
+diff --git a/backend/tests/test_pm_qualification_scope_j90.py b/backend/tests/test_pm_qualification_scope_j90.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_pm_qualification_scope_j90.py
+@@ -0,0 +1,54 @@
++from copy import deepcopy
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import portfolio_manager as pm, strategy_screeners, options_desk, options_contract_learning, pm_rules
++from test_equity_sizing_policy import strong
++
++SCAN={"finished_at":"2026-12-29T15:00:00Z", "cycle_id":"C1","results":[strong("CORE")]}
++STRATEGY={**strong("SPEC"),"source_scan":"options_synthetic","strategy_scanner":{"family":"OPTIONS","lane":"TEST","pm_routable":True},"pm_routable":True,
++          "options":{"strategy":"TEST_RESEARCH","direction":"BULL","options_intent":True}}
++def setup(monkeypatch):
++    writes=AsyncMock()
++    monkeypatch.setattr(pm,"get_db",lambda:SimpleNamespace(portfolio_manager_history=SimpleNamespace(update_one=writes)))
++    monkeypatch.setattr(pm,"_read_pm_market_context",AsyncMock(return_value=({"broker":"public","equity":1000,"cash_buying_power":1000,"positions":[],"read_ok":True},{"status":"green"})))
++    monkeypatch.setattr(pm_rules,"get_ruleset",AsyncMock(return_value={"ruleset_id":"fixture"}))
++    forbidden=AsyncMock(side_effect=AssertionError("must not re-read qualification"))
++    monkeypatch.setattr(strategy_screeners,"pm_rows",forbidden)
++    return writes,forbidden
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("source,packet,state,expected",[
++    ("explicit", {"scan_finished_at":"2026-12-29T10:00:00-05:00"}, "MATCHED_SOURCE_SCAN", 2),
++    ("attached", {"scan_finished_at":"2026-12-29T14:59:00Z"}, "SCAN_MISMATCH", 1),
++    ("explicit", {"scan_finished_at":"2026-12-29T14:59:00Z"}, "SCAN_MISMATCH", 1),
++    ("explicit", {"scan_finished_at":"malformed"}, "INVALID_SOURCE_CLOCK", 1),
++    ("explicit", {"scan_finished_at":"2026-12-29T15:00:00Z","cycle_id":"C2"}, "CYCLE_MISMATCH", 1),
++    ("explicit", {"ok":False}, "SOURCE_UNAVAILABLE", 1),
++    ("explicit", {}, "UNVERIFIED_LEGACY_SCOPE", 2),
++])
++async def test_exact_qualification_scope_no_new_source_read(monkeypatch,source,packet,state,expected):
++    writes,forbidden=setup(monkeypatch)
++    scan=deepcopy(SCAN); payload={**packet,"rows":[deepcopy(STRATEGY)],"candidates":[deepcopy(STRATEGY)]}
++    if source=="attached":
++        scan["strategy_payload"]=payload; kwargs={}
++    else: kwargs={"strategy_payload":payload}
++    result=await pm.latest_portfolio_plan(equity=1000,scan=scan,persist_history=True,**kwargs)
++    receipt=result["qualification_handoff"]
++    assert receipt["state"]==state and receipt["provided_rows"]==1
++    assert receipt["handed_off_rows"]==expected-1 and receipt["excluded_rows"]==2-expected
++    assert len(result["recommendations"])==expected and "CORE" in {r["ticker"] for r in result["recommendations"]}
++    assert len(payload["rows"])==1 and len(payload["candidates"])==1
++    forbidden.assert_not_awaited()
++    assert writes.await_args.args[1]["$set"]["summary"]["qualification_handoff"]==receipt
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("stale", [False, True])
++async def test_desk_stale_attachment_cannot_borrow_option_research(monkeypatch, stale):
++    db=SimpleNamespace(options_lane_throttle=SimpleNamespace(find_one=AsyncMock(return_value={})))
++    monkeypatch.setattr(options_desk,"get_db",lambda:db)
++    monkeypatch.setattr(options_contract_learning,"record_selection",AsyncMock(return_value=None))
++    scan={**deepcopy(SCAN),"results":[strong("SPEC")],"strategy_payload":{"scan_finished_at":"2026-12-29T14:59:00Z" if stale else SCAN["finished_at"],"candidates":[deepcopy(STRATEGY)]}}
++    result=await options_desk.build_candidates(persist=False,scan=scan,pm_recommendations=[{"ticker":"SPEC","action":"WATCH","pm_score":10}])
++    assert result["candidates"][0]["strategy"] == (None if stale else "TEST_RESEARCH")
++    assert result["candidates"][0]["direction"] == (None if stale else "BULL")
+diff --git a/backend/tests/test_postgres_init_singleflight_j90.py b/backend/tests/test_postgres_init_singleflight_j90.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_postgres_init_singleflight_j90.py
+@@ -0,0 +1,133 @@
++import asyncio
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++
++from services import postgres_store as pg
++from services.db import database_failure_reason
++
++
++class Pool:
++    def __init__(self, ddl):
++        self._loop = asyncio.get_running_loop()
++        self.ddl = ddl
++        self.closed = False
++
++    def acquire(self):
++        pool = self
++        class Acquire:
++            async def __aenter__(self):
++                return SimpleNamespace(execute=pool.ddl)
++            async def __aexit__(self, *exc):
++                pass
++        return Acquire()
++
++    async def close(self):
++        self.closed = True
++
++
++def setup(monkeypatch):
++    monkeypatch.setenv("POSTGRES_ENABLED", "true")
++    monkeypatch.setenv("POSTGRES_DSN", "fixture-only")
++    monkeypatch.setattr(pg, "_pool", None)
++    monkeypatch.setattr(pg, "_schema_ready", False)
++    monkeypatch.setattr(pg, "_schema_initialization", None, raising=False)
++    monkeypatch.setattr(pg, "_last_error", None)
++    created = []
++    ddl = AsyncMock()
++    async def create(*args, **kw):
++        await asyncio.sleep(.003)
++        pool = Pool(ddl)
++        created.append(pool)
++        return pool
++    monkeypatch.setattr(pg, "asyncpg", SimpleNamespace(create_pool=AsyncMock(side_effect=create)))
++    return created, ddl
++
++
++@pytest.mark.asyncio
++async def test_simultaneous_cold_reads_share_pool_and_schema(monkeypatch):
++    created, ddl = setup(monkeypatch)
++    assert all(await asyncio.gather(*(pg.init_schema() for _ in range(42))))
++    assert len(created) == 1
++    assert ddl.await_count == 1
++    assert await pg.init_schema()
++    assert pg.asyncpg.create_pool.await_count == 1
++    await pg.close_pool()
++    assert created[0].closed
++
++
++@pytest.mark.asyncio
++async def test_waiter_cancellation_does_not_cancel_other_readers(monkeypatch):
++    created, ddl = setup(monkeypatch)
++    tasks = [asyncio.create_task(pg.init_schema()) for _ in range(2)]
++    await asyncio.sleep(.001)
++    tasks[0].cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await tasks[0]
++    assert await tasks[1]
++    assert len(created) == ddl.await_count == 1
++    await pg.close_pool()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("failure,expected", [(OSError("fixture-secret"),"database_connection_failed"),(TimeoutError("fixture-secret"),"database_timeout")])
++async def test_outage_shared_failure_and_next_normal_read_can_recover(monkeypatch,failure,expected):
++    created, ddl = setup(monkeypatch)
++    original = pg.asyncpg.create_pool.side_effect
++    async def fail_once(*args, **kw):
++        await asyncio.sleep(.003)
++        raise failure
++    pg.asyncpg.create_pool.side_effect = fail_once
++    assert not any(await asyncio.gather(*(pg.init_schema() for _ in range(42))))
++    assert pg.asyncpg.create_pool.await_count == 1
++    assert pg._last_error == expected
++    with pytest.raises(RuntimeError) as error:
++        await pg.PostgresCollection("bot_state").find_one({})
++    assert database_failure_reason(error.value) == expected
++    assert "fixture-secret" not in str(error.value)
++    pg.asyncpg.create_pool.side_effect = original
++    assert await pg.init_schema()
++    assert len(created) == ddl.await_count == 1
++    await pg.close_pool()
++
++
++@pytest.mark.asyncio
++async def test_schema_failure_does_not_create_second_pool(monkeypatch):
++    created, ddl = setup(monkeypatch)
++    e = RuntimeError("fixture secret")
++    e.sqlstate = "53100"
++    ddl.side_effect = e
++    assert not any(await asyncio.gather(*(pg.init_schema() for _ in range(12))))
++    assert pg._last_error=="database_capacity_unavailable"
++    assert len(created)==ddl.await_count==1
++    ddl.side_effect=None
++    assert await pg.init_schema()
++    assert len(created)==1 and ddl.await_count==2
++    await pg.close_pool()
++
++
++@pytest.mark.asyncio
++async def test_schema_ready_never_bypasses_live_other_loop(monkeypatch):
++    created, ddl = setup(monkeypatch)
++    other = asyncio.new_event_loop()
++    try:
++        pool = Pool(ddl)
++        pool._loop = other
++        monkeypatch.setattr(pg, "_pool", pool)
++        monkeypatch.setattr(pg, "_schema_ready", True)
++        assert not await pg.init_schema()
++        assert not created and ddl.await_count == 0
++    finally:
++        other.close()
++
++
++@pytest.mark.asyncio
++async def test_shutdown_cancels_pending_initialization(monkeypatch):
++    created, ddl = setup(monkeypatch)
++    task=asyncio.create_task(pg.init_schema())
++    await asyncio.sleep(.001)
++    await pg.close_pool()
++    with pytest.raises(asyncio.CancelledError):
++        await task
++    assert pg._pool is None and pg._schema_initialization is None
+diff --git a/backend/tests/test_scan_retained_reads_j90.py b/backend/tests/test_scan_retained_reads_j90.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_scan_retained_reads_j90.py
+@@ -0,0 +1,54 @@
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import candidate_ledger, strategy_screeners, lottery, scanner
++
++class Cursor:
++    def sort(self,*args): return self
++    async def to_list(self,limit): return []
++
++@pytest.mark.asyncio
++async def test_scan_tabs_cold_retained_read_never_rebuilds(monkeypatch):
++    import server
++    saved={"finished_at":"2026-12-30T13:00:00+00:00","results":[{"ticker":"AAA"}]}
++    db=SimpleNamespace(candidate_ledgers=SimpleNamespace(find_one=AsyncMock(return_value=None)),
++       ll_scans=SimpleNamespace(find_one=AsyncMock(return_value=None)),
++       options_desk_candidates=SimpleNamespace(find=lambda *a,**k:Cursor()),
++       strategy_screeners=SimpleNamespace(find_one=AsyncMock(return_value=None)),
++       scan_results=SimpleNamespace(find=lambda *a,**k:Cursor()))
++    monkeypatch.setattr(candidate_ledger,"get_db",lambda:db)
++    monkeypatch.setattr(server,"get_db",lambda:db)
++    monkeypatch.setattr(scanner,"latest_scan",AsyncMock(return_value=saved))
++    rebuild=AsyncMock(side_effect=AssertionError("passive source refresh"))
++    monkeypatch.setattr(candidate_ledger,"build_from_scan",rebuild)
++    monkeypatch.setattr(strategy_screeners,"run_all",rebuild)
++    result=await server.scan_tabs()
++    assert result["tabs"]["core"]==saved["results"]
++    assert result["cache"]["states"]=={"lottery":"UNAVAILABLE","options":"UNAVAILABLE","strategy_screeners":"UNAVAILABLE","ledger":"UNAVAILABLE"}
++    assert result["new_since_previous"]["core"]["total"]==1
++    assert result["new_since_previous"]["core"]["count"] is None
++    assert result["new_since_previous"]["docket"]["count"] is None
++    assert result["errors"]["docket"] and result["errors"]["pharma"]
++    assert (await server.scan_candidate_ledger())["ok"] is False
++    assert (await server.scan_strategy_screeners())["ok"] is False
++    rebuild.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_manual_scan_reuses_attached_lottery_and_strategy(monkeypatch):
++    import server
++    monkeypatch.delenv("TELEGRAM_BOT_TOKEN",raising=False)
++    monkeypatch.delenv("TELEGRAM_CHAT_ID",raising=False)
++    scan={"finished_at":"2026-12-30T13:00:00+00:00","results":[{"ticker":"AAA"}]}
++    lottery_result={"candidates":[{"ticker":"AAA"}]}
++    strategy_result={"candidates":[{"ticker":"AAA"}]}
++    monkeypatch.setattr(scanner,"run_scan",AsyncMock(return_value=scan))
++    l=AsyncMock(return_value=lottery_result)
++    q=AsyncMock(return_value=strategy_result)
++    d=AsyncMock(return_value={"ok":True})
++    monkeypatch.setattr(lottery,"run_dedicated_lottery_scan",l)
++    monkeypatch.setattr(strategy_screeners,"run_all",q)
++    monkeypatch.setattr(candidate_ledger,"build_from_scan",d)
++    assert await server.run_scan_now()==scan
++    l.assert_awaited_once()
++    q.assert_awaited_once_with(scan=scan,persist=True,lottery_result=lottery_result)
++    d.assert_awaited_once_with(scan=scan,include_external=True,persist=True,strategy_payload=strategy_result)
+diff --git a/frontend/src/components/Dashboard.jsx b/frontend/src/components/Dashboard.jsx
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -244,10 +244,10 @@
+   };
+   const scannerTabCounts = {
+     core: results.length,
+-    docket: ledgerCandidates.length,
+-    lottery: scannerTabRows.lottery.length,
+-    options: scannerTabRows.options.length,
+-    pharma: scannerTabRows.pharma.length,
++    docket: scanTabs?.errors?.docket ? null : ledgerCandidates.length,
++    lottery: scanTabs?.errors?.lottery ? null : scannerTabRows.lottery.length,
++    options: scanTabs?.errors?.options ? null : scannerTabRows.options.length,
++    pharma: scanTabs?.errors?.pharma ? null : scannerTabRows.pharma.length,
+     earnings: scannerTabRows.earnings.length,
+     court: scannerTabRows.court.length,
+   };
+@@ -377,7 +377,7 @@
+             <span style={{ fontSize: 8, color: dim, letterSpacing: "0.14em" }}>ACTIVE INTELLIGENCE</span>
+             <div style={{ flex: 1, height: 1, margin: "0 16px", background: "rgba(200,168,75,0.15)" }} />
+             <span style={{ fontSize: 8, color: accent, letterSpacing: "0.1em" }}>
+-              {scannerView === "calendar" ? "PERSISTED SNAPSHOT REPLAY" : scannerView === "core" ? `SHOWING ${results.length} OF ${scan?.pre_filter_passed || 0} TARGETS` : `${scannerTabCounts[scannerView] || 0} ${scannerView.toUpperCase()} ROWS`}
++              {scannerView === "calendar" ? "PERSISTED SNAPSHOT REPLAY" : scannerView === "core" ? `SHOWING ${results.length} OF ${scan?.pre_filter_passed || 0} TARGETS` : `${scannerTabCounts[scannerView] ?? "--"} ${scannerView.toUpperCase()} ROWS`}
+             </span>
+             <button data-testid="run-scan-button" onClick={runScan} disabled={scanning}
+               style={{
+@@ -401,7 +401,7 @@
+ 
+           {scannerView !== "court" && <ScannerNewStockGraphic
+             view={scannerView}
+-            stat={scannerNewStats[scannerView] || { count: 0, tickers: [], total: scannerTabCounts[scannerView] || 0 }}
++            stat={scannerNewStats[scannerView] || { count: null, tickers: [], total: scannerTabCounts[scannerView] ?? null }}
+           />}
+ 
+           {scannerView === "calendar" && <ScannerSnapshotCalendar data={replayCalendar} />}
+@@ -729,6 +729,7 @@
+ }
+ 
+ function ScannerNewStockGraphic({ view, stat }) {
++  const unknown = stat?.count == null || stat?.total == null;
+   const count = Number(stat?.count || 0);
+   const total = Number(stat?.total || 0);
+   const tickers = Array.isArray(stat?.tickers) ? stat.tickers.filter(Boolean) : [];
+@@ -740,10 +741,10 @@
+       <div style={scannerNewGraphicMain}>
+         <div>
+           <div style={scannerNewLabel}>NEW SINCE LAST SCAN</div>
+-          <div style={scannerNewMeta}>{label} / {total} TRACKED</div>
++          <div style={scannerNewMeta}>{label} / {stat?.total == null ? "--" : total} TRACKED</div>
+         </div>
+         <div style={scannerNewCountWrap}>
+-          <strong style={{ color: count ? "#5eead4" : muted, fontSize: 25, lineHeight: 1, fontWeight: 900 }}>{count}</strong>
++          <strong style={{ color: count ? "#5eead4" : muted, fontSize: 25, lineHeight: 1, fontWeight: 900 }}>{unknown ? "--" : count}</strong>
+           <span>{count === 1 ? "NEW NAME" : "NEW NAMES"}</span>
+         </div>
+       </div>
+@@ -766,7 +767,7 @@
+         {tickers.length ? tickers.slice(0, 10).map(t => (
+           <span key={t} style={scannerNewTicker}>${t}</span>
+         )) : (
+-          <span style={scannerNewQuiet}>NO NEW TICKERS VERSUS PREVIOUS SCAN</span>
++          <span style={scannerNewQuiet}>{unknown ? "COMPARABLE SCAN EVIDENCE UNAVAILABLE" : "NO NEW TICKERS VERSUS PREVIOUS SCAN"}</span>
+         )}
+       </div>
+     </div>
+@@ -851,12 +852,12 @@
+         {tabs.map(([key, label]) => (
+           <button key={key} onClick={() => onChange(key)} style={scannerTabBtn(active === key)}>
+             <span>{label}</span>
+-            <b>{["court", "congress"].includes(key) && !counts[key] ? "--" : counts[key] || 0}</b>
++            <b>{["court", "congress"].includes(key) && !counts[key] ? "--" : counts[key] ?? "--"}</b>
+           </button>
+         ))}
+       </div>
+       <div style={scannerLedgerLine}>
+-        LEDGER {ledgerSummary.total || 0} / CORE {ledgerSummary.core || 0} / OPTIONS {ledgerSummary.options || 0} / PHARMA {ledgerSummary.pharma || 0} / LOTTERY {ledgerSummary.lottery || 0}
++        LEDGER {ledgerSummary.total ?? "--"} / CORE {ledgerSummary.core ?? "--"} / OPTIONS {ledgerSummary.options ?? "--"} / PHARMA {ledgerSummary.pharma ?? "--"} / LOTTERY {ledgerSummary.lottery ?? "--"}
+       </div>
+     </div>
+   );
+@@ -878,7 +879,7 @@
+       {!rows.length ? (
+         <div style={scannerEmpty}>
+           {view === "court" ? <>CASE COURT IS NOT PROVIDED BY THE SCANNER SNAPSHOT. <Link to="/case-court" style={{ color: accent }}>OPEN CASE COURT</Link></>
+-            : !loaded ? "SCAN SNAPSHOT UNAVAILABLE" : "NO ROWS IN STORED SNAPSHOT FOR THIS SCAN FAMILY"}
++            : !loaded || error ? "SCAN SNAPSHOT UNAVAILABLE" : "NO ROWS IN STORED SNAPSHOT FOR THIS SCAN FAMILY"}
+         </div>
+       ) : (
+         <div style={scannerCompactRows}>
+diff --git a/frontend/src/components/ScannerDisplay.test.jsx b/frontend/src/components/ScannerDisplay.test.jsx
+--- a/frontend/src/components/ScannerDisplay.test.jsx
++++ b/frontend/src/components/ScannerDisplay.test.jsx
+@@ -468,3 +468,15 @@
+   await act(async () => { section.firstElementChild.click(); await flush(); });
+   expect(container.querySelector('[data-testid="congress-row-FICTION"]')).toBeNull();
+ });
++
++test("cold retained specialist snapshot does not present unavailable as zero discovery", async () => {
++  fixtures["/scan/tabs"]={tabs:{},ledger:{status:"RETAINED_LEDGER_UNAVAILABLE",summary:null,candidates:[]},
++    errors:{docket:"Retained candidate ledger unavailable"},
++    new_since_previous:{docket:{count:null,total:null,tickers:[]}}};
++  await act(async()=>{root.render(<Dashboard/>);await flush();});
++  const button=[...container.querySelectorAll("button")].find(e=>e.textContent.includes("Unified Docket"));
++  await act(async()=>{button.click();await flush();});
++  expect(container.textContent).toContain("COMPARABLE SCAN EVIDENCE UNAVAILABLE");
++  expect(container.textContent).toContain("SCAN SNAPSHOT UNAVAILABLE");
++  expect(container.textContent).not.toContain("NO ROWS IN STORED SNAPSHOT FOR THIS SCAN FAMILY");
++});
