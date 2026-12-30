@@ -1,0 +1,1233 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -2850,6 +2850,16 @@
+     return await execution_funnel.latest(limit=limit)
+ 
+ 
++@api.get("/execution/opportunity_timeline")
++async def execution_opportunity_timeline(cycle_id: str, ticker: str | None = None, limit: int = 50):
++    """Exact retained cycle timeline; no live provider calls, writes or trade authority."""
++    from services import opportunity_timeline
++    try:
++        return await opportunity_timeline.read(cycle_id, ticker=ticker, limit=limit)
++    except ValueError:
++        raise HTTPException(status_code=422, detail="Invalid opportunity timeline scope") from None
++
++
+ @api.get("/portfolio_manager/options/learning/status")
+ async def portfolio_manager_options_learning_status(limit: int = 200):
+     from services import options_desk
+diff --git a/backend/services/opportunity_timeline.py b/backend/services/opportunity_timeline.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/opportunity_timeline.py
+@@ -0,0 +1,470 @@
++"""Read-only exact-cycle opportunity timeline; no new observations or authority."""
++from collections import Counter
++from datetime import datetime, timezone
++import math
++import re
++import uuid
++
++from . import early_finding, execution_funnel, postgres_store
++from .db import get_db
++
++VERSION = "OPPORTUNITY_TIMELINE_V1"
++_ID = re.compile(r"[A-Za-z0-9_.:+-]{1,200}\Z")
++_TICKER = re.compile(r"[A-Z0-9][A-Z0-9.-]{0,11}\Z")
++_LABEL = re.compile(r"[A-Za-z0-9_.:-]{1,100}\Z")
++_APPROVED = {"ACCUMULATE", "STARTER"}
++_QUAL_SCOPE = "LOCAL_STRATEGY_QUALIFICATION_BEFORE_PERSISTENCE_NOT_PM_OR_FILL"
++_QUAL_STAGES = {"scan_and_lottery_source", "lottery_qualification", "options_discovery_and_contracts",
++                "pharma_qualification", "earnings_research", "sec_research", "deduplication",
++                "stop_enrichment", "lifecycle_preview"}
++_CYCLE_STAGES = {"core_scan", "lottery_scan", "pharma_scan", "pharma_shock_scan", "strategy_screeners",
++                 "accountant_research", "strategy_performance_ledger", "portfolio_manager",
++                 "pm_brain_memory", "options_desk_candidates", "candidate_ledger", "strategy_contracts_shadow",
++                 "public_equity_execution", "options_execution", "stale_execution_retry_queue",
++                 "stale_execution_retry_resolution", "execution_funnel", "telegram_dispatch"}
++_FILL_BASES = ("DIRECT_ORDER", "DIRECT_ORDER_AFTER_CANCEL", "ORDER_SEARCH_FALLBACK", "PORTFOLIO_FALLBACK")
++_BROKER_CLOCKS = ("BROKER_FILLED_AT", "BROKER_EXECUTIONS")
++_PARTIAL_STATUSES = ("PARTIALLY_FILLED","CANCELLED","CANCELED","EXPIRED","REJECTED","FAILED",
++                     "PENDING_CANCEL","QUEUED_CANCELLED","PENDING_REPLACE","REPLACED")
++
++
++def _map(raw):
++    return raw if isinstance(raw, dict) else {}
++
++
++def _label(raw):
++    return raw if isinstance(raw, str) and _LABEL.fullmatch(raw) else None
++
++
++def _id(raw):
++    return raw if isinstance(raw, str) and _ID.fullmatch(raw) else None
++
++
++def _order_id(raw):
++    try:
++        return raw if isinstance(raw,str) and str(uuid.UUID(raw))==raw else None
++    except (ValueError,TypeError,AttributeError):
++        return None
++
++
++def _ticker(raw):
++    return raw if isinstance(raw, str) and _TICKER.fullmatch(raw) else None
++
++
++def _clock(raw, now):
++    if not isinstance(raw, str) or "T" not in raw or len(raw) > 80:
++        return None
++    try:
++        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
++        return dt.astimezone(timezone.utc) if dt.tzinfo is not None and dt.utcoffset() is not None and dt <= now else None
++    except (TypeError, ValueError, OverflowError):
++        return None
++
++
++def _iso(raw):
++    return raw.isoformat() if raw is not None else None
++
++
++def _num(raw, *, positive=False):
++    try:
++        if type(raw) in (int,float) and math.isfinite(raw) and (raw > 0 if positive else raw >= 0):
++            return raw
++    except OverflowError:
++        pass
++    return None
++
++
++def _stage(status, basis, **fields):
++    return {"status": status, "basis": basis, **fields}
++
++
++def _clock_status(value, basis):
++    return _stage("OBSERVED" if value is not None else "UNVERIFIED", basis, at=_iso(value))
++
++
++def _rows(raw):
++    return raw if isinstance(raw, list) and len(raw) <= 10000 else None
++
++
++def _matching(raw, ticker):
++    rows = _rows(raw)
++    if rows is None or any(not isinstance(row, dict) or not _ticker(row.get("ticker")) for row in rows):
++        return None
++    return [row for row in rows if row["ticker"] == ticker]
++
++
++def _scan_context(scan, now):
++    """Batch clocks are never attributed to one ticker."""
++    core_at = _clock(scan.get("finished_at"), now)
++    qual = _map(scan.get("strategy_payload"))
++    pm = _map(scan.get("pm_payload"))
++    eq = _map(scan.get("execution_summary"))
++    qual_at = _clock(qual.get("generated_at"), now)
++    qual_bound = bool(core_at and qual_at and core_at <= qual_at
++                      and _clock(qual.get("scan_finished_at"), now) == core_at)
++    pm_at = _clock(pm.get("generated_at"), now)
++    pm_bound = bool(core_at and pm_at and core_at <= pm_at and _clock(pm.get("scan_finished_at"), now) == core_at
++                    and (not qual_bound or qual_at <= pm_at))
++    qual_timing = _map(qual.get("qualification_timing"))
++    elapsed = _num(qual_timing.get("elapsed_ms"))
++    stages = qual_timing.get("stages")
++    stage_valid = (qual_bound and qual_timing.get("scope") == _QUAL_SCOPE and elapsed is not None
++                   and isinstance(stages, dict) and set(stages) <= _QUAL_STAGES
++                   and all(_num(_map(v).get("elapsed_ms")) is not None
++                           and v["elapsed_ms"] <= elapsed for v in stages.values()))
++    qual_stage = _stage("OBSERVED" if stage_valid else "UNVERIFIED", _QUAL_SCOPE,
++                        at=_iso(qual_at) if qual_bound else None,
++                        elapsed_ms=elapsed if stage_valid else None,
++                        stages={k: {"elapsed_ms":v["elapsed_ms"], "rows":v.get("rows") if type(v.get("rows")) is int and v["rows"]>=0 else None}
++                                for k,v in stages.items()} if stage_valid else {})
++    h = _map(eq.get("equity_handoff_timing"))
++    returned = _clock(h.get("pm_returned_at"),now)
++    start = _clock(h.get("equity_stage_started_at"),now)
++    end = _clock(h.get("equity_stage_returned_at"),now)
++    delay = _num(h.get("pm_to_equity_stage_seconds"))
++    duration = _num(h.get("equity_stage_elapsed_seconds"))
++    h_bound = bool(pm_bound and h.get("scope") == "LOCAL_PM_TO_EQUITY_STAGE_NOT_FILL"
++                   and returned and pm_at <= returned)
++    h_started = bool(h_bound and start and returned <= start and delay is not None)
++    h_finished = bool(h_started and end and start <= end and duration is not None)
++    full_stages = scan.get("full_cycle_stage_times")
++    full_at = _clock(scan.get("full_cycle_finished_at"),now)
++    full_valid = bool(core_at and full_at and core_at <= full_at
++                      and (not pm_bound or pm_at <= full_at)
++                      and isinstance(full_stages,dict) and set(full_stages) <= _CYCLE_STAGES
++                      and all(_num(v) is not None for v in full_stages.values()))
++    core_timing = None
++    if core_at:
++        core_timing = early_finding._core_timing(scan.get("core_stage_timing_receipt"), core_at, now)
++    return {"core_at": core_at, "qual_at":qual_at if qual_bound else None, "pm_at":pm_at if pm_bound else None,
++            "batch": {"core": _stage("OBSERVED" if core_timing else "UNVERIFIED","PRE_SNAPSHOT_INSERT",
++                                     at=_iso(core_at),timing=core_timing),
++                      "qualification": qual_stage,
++                      "pm":_clock_status(pm_at if pm_bound else None,"PM_BATCH_GENERATED_NOT_PER_TICKER_APPROVAL"),
++                      "handoff":_stage("OBSERVED" if h_finished else "PARTIAL" if h_started else "NOT_OBSERVED",
++                                       "LOCAL_PM_TO_EQUITY_STAGE_NOT_FILL",
++                                       pm_returned_at=_iso(returned) if h_bound else None,
++                                       equity_started_at=_iso(start) if h_started else None,
++                                       equity_returned_at=_iso(end) if h_finished else None,
++                                       elapsed_seconds=delay if h_started else None,
++                                       execution_elapsed_seconds=duration if h_finished else None),
++                      "full_cycle":_stage("OBSERVED" if full_valid else "UNVERIFIED","LOCAL_BATCH_STAGE_ELAPSED_OVERLAP_NOT_ADDITIVE",
++                                          at=_iso(full_at) if full_valid else None, stages_sec=full_stages if full_valid else {})}}
++
++
++async def _source(db, name, cycle, order_ids=None):
++    try:
++        rows = await getattr(db,name).opportunity_read_window(cycle,order_ids=order_ids)
++        if not isinstance(rows,list):
++            raise ValueError
++        return rows, {"status":"RETAINED_WINDOW","rows":len(rows)}
++    except Exception:
++        return [], {"status":"UNAVAILABLE","rows":None}
++
++
++def _manifest(cycle, rows, now):
++    """Recheck exact persisted immutable packet including event ordering and SHA."""
++    if (cycle.get("version") != execution_funnel.FUNNEL_VERSION or not _clock(cycle.get("observed_at"),now)
++            or type(cycle.get("event_count")) is not int or not 0 <= cycle["event_count"] <= 1000
++            or len(rows) != cycle["event_count"]):
++        return None
++    ids=cycle.get("event_ids")
++    if not isinstance(ids,list) or len(ids)!=len(rows) or not all(_id(i) for i in ids) or len(set(ids))!=len(ids):
++        return None
++    indexed = {}
++    for row in rows:
++        key=_id(_map(row).get("event_id"))
++        if not key or key in indexed:
++            return None
++        indexed[key]=row
++    if set(indexed)!=set(ids):
++        return None
++    ordered=[indexed[i] for i in ids]
++    try:
++        rebuilt,_=postgres_store._funnel_packet(
++            {k:v for k,v in cycle.items() if k not in postgres_store._FUNNEL_MANIFEST_FIELDS}, ordered)
++    except (ValueError,TypeError,KeyError,OverflowError,AttributeError):
++        return None
++    if any(rebuilt.get(k)!=cycle.get(k) for k in postgres_store._FUNNEL_MANIFEST_FIELDS):
++        return None
++    return ordered
++
++
++def _route_result(event, unique_ticker, unique_ids):
++    outcome=_map(_map(event.get("route_outcomes")).get("EQUITY"))
++    if not unique_ticker or event.get("duplicate_pm_ticker") is not False:
++        return _stage("AMBIGUOUS","DUPLICATE_PM_TICKER"),None
++    if outcome.get("intended") is not True:
++        return _stage("NOT_APPLICABLE","NO_BOUND_PUBLIC_EQUITY_ROUTE"),None
++    if event.get("pm_action") not in _APPROVED:
++        return _stage("NOT_ATTEMPTED","PM_NOT_APPROVED"),None
++    order_id=_order_id(outcome.get("order_id"))
++    submitted=outcome.get("submitted_records")
++    blocked=outcome.get("blocked_records")
++    if outcome.get("submission_receipt_observed") is True:
++        if (outcome.get("broker_state")=="SUBMITTED" and outcome.get("terminal_state")=="ORDER_SUBMITTED"
++                and order_id and unique_ids[order_id.lower()]==1 and isinstance(submitted,list) and len(submitted)==1
++                and _map(submitted[0]).get("order_id")==order_id and _map(submitted[0]).get("ticker")==event.get("ticker")
++                and blocked==[] and ("placement_unknown" not in submitted[0] or submitted[0]["placement_unknown"] is False)):
++            return _stage("SUBMITTED","IMMUTABLE_V2_ROUTE_ACK_NOT_FILL",order_id=order_id),order_id
++        return _stage("UNVERIFIED","CONTRADICTORY_SUBMISSION_EVIDENCE"),None
++    if outcome.get("submission_receipt_observed") is False and outcome.get("broker_state") in ("NOT_ATTEMPTED","NOT_SUBMITTED"):
++        return _stage(outcome["broker_state"],"IMMUTABLE_V2_ROUTE_STATE_NOT_FILL",
++                      reason=_label(outcome.get("terminal_reason"))),None
++    return _stage("UNVERIFIED","IMMUTABLE_V2_ROUTE_OUTCOME_UNVERIFIED",
++                  reason=_label(outcome.get("terminal_reason"))),None
++
++
++def _request_timing(trade, now):
++    raw=_map(_map(trade.get("entry_decision")).get("entry_request_timing"))
++    at=_clock(raw.get("observed_at_utc"),now)
++    elapsed=_num(raw.get("elapsed_ms"))
++    attempts=raw.get("attempts")
++    if (type(raw.get("schema")) is not int or raw["schema"]!=1 or raw.get("clock")!="local_monotonic_ms"
++            or not at or elapsed is None or not isinstance(attempts,list) or not 1<=len(attempts)<=20):
++        return _stage("UNVERIFIED","LOCAL_API_REQUEST_STOPWATCH_NOT_WIRE",at=None,elapsed_ms=None,attempts=[])
++    result=[]
++    for a in attempts:
++        if not isinstance(a,dict):
++            break
++        state=a.get("state"); phase=a.get("phase")
++        if (state not in ("NO_TRANSPORT_INVOCATION","TRANSPORT_INVOKED_OUTCOME_UNKNOWN","HTTP_RESPONSE_RECEIVED")
++                or phase not in ("preflight","placement") or type(a.get("request_attempt")) is not int
++                or not 1<=a["request_attempt"]<=3 or _num(a.get("offset_ms")) is None or a["offset_ms"]>elapsed):
++            break
++        timings={k:_num(a.get(k)) for k in ("queue_ms","dispatch_check_ms","transport_ms")}
++        if any(k in a and (v is None or v>elapsed) for k,v in timings.items()):
++            break
++        http=a.get("http_status")
++        if (state=="HTTP_RESPONSE_RECEIVED" and (type(http) is not int or not 100<=http<=599)
++                or state!="HTTP_RESPONSE_RECEIVED" and http is not None
++                or state=="NO_TRANSPORT_INVOCATION" and timings["transport_ms"] is not None):
++            break
++        result.append({"phase":phase,"attempt":a["request_attempt"],"state":state,
++                       "offset_ms":a["offset_ms"],"http_status":http,**timings})
++    if (len(result)!=len(attempts) or raw.get("transport_evidence")!=("OBSERVED" if any(a["state"]!="NO_TRANSPORT_INVOCATION" for a in result) else "NO_TRANSPORT_INVOCATION")):
++        return _stage("UNVERIFIED","LOCAL_API_REQUEST_STOPWATCH_NOT_WIRE",at=None,elapsed_ms=None,attempts=[])
++    return _stage("OBSERVED","LOCAL_API_REQUEST_STOPWATCH_NOT_WIRE",at=_iso(at),elapsed_ms=elapsed,attempts=result)
++
++
++def _fill_observation(raw, now, *, first=False):
++    r=_map(raw)
++    at=_clock(r.get("validated_at"),now); qty=_num(r.get("cumulative_quantity"),positive=True)
++    status=r.get("receipt_status")
++    if (type(r.get("schema")) is not int or r["schema"]!=1 or r.get("receipt_basis") not in _FILL_BASES
++            or at is None or qty is None or status not in _PARTIAL_STATUSES+("FILLED",)
++            or type(r.get("prior_local_fill_known")) is not bool
++            or first and r["prior_local_fill_known"] is True):
++        return _stage("UNVERIFIED","NO_BOUND_POSITIVE_FILL_OBSERVATION",validated_at=None,broker_cumulative_fill_at=None,
++                      cumulative_quantity=None,receipt_status=None)
++    broker_at=_clock(r.get("broker_cumulative_fill_at"),now)
++    broker_basis=r.get("broker_fill_time_basis")
++    if broker_basis not in _BROKER_CLOCKS or not broker_at or broker_at>at:
++        broker_at=None; broker_basis="UNVERIFIED"
++    return _stage("OBSERVED","LOCAL_VALIDATION_OF_BOUND_BROKER_CUMULATIVE_QUANTITY",
++                  validated_at=_iso(at),receipt_basis=r["receipt_basis"],
++                  broker_cumulative_fill_at=_iso(broker_at),broker_fill_time_basis=broker_basis,
++                  cumulative_quantity=qty,receipt_status=status)
++
++
++def _trade_projection(trade, event, order_id, ctx, now):
++    from .public_api import PublicAPIClient
++    client_id=_id(trade.get("client_order_id"))
++    decision=_map(trade.get("entry_decision"))
++    strategy=_map(decision.get("strategy")).get("strategy_id")
++    if (not client_id or PublicAPIClient._order_id(client_id)!=order_id
++            or decision.get("schema_version")!="public-equity-entry-v2"
++            or not isinstance(strategy,str) or strategy.strip().lower()!=event.get("strategy_id")
++            or _map(decision.get("pm")).get("action")!=event.get("pm_action")
++            or trade.get("cycle_id")!=event["cycle_id"] or trade.get("ticker")!=event["ticker"]
++            or trade.get("public_order_id")!=order_id or trade.get("broker_base")!="public"
++            or trade.get("instrument")!="EQUITY" or (trade.get("broker_imported") is not None and trade.get("broker_imported") is not False)
++            or trade.get("pm_action")!=event["pm_action"]):
++        return None
++    sent=_clock(trade.get("submitted_at"),now)
++    if not sent or not ctx["pm_at"] or sent<ctx["pm_at"]:
++        sent=None
++    timing=_request_timing(trade,now)
++    timing_at=_clock(timing.get("at"),now)
++    if not sent or not timing_at or timing_at>sent or timing_at<ctx["pm_at"]:
++        timing=_stage("UNVERIFIED","LOCAL_API_REQUEST_STOPWATCH_NOT_WIRE",at=None,elapsed_ms=None,attempts=[])
++    quote=_map(trade.get("entry_dispatch_quote"))
++    quote_at=_clock(quote.get("quote_time"),now)
++    quote_stage=_clock_status(quote_at if sent and quote_at and quote_at<=sent else None,
++                              "PROVIDER_EXECUTABLE_QUOTE_CLOCK_NOT_RESPONSE_TIME")
++    quote_stage["limit_price"]=_num(quote.get("limit_price"),positive=True) if quote_stage["status"]=="OBSERVED" else None
++    latest=_fill_observation(trade.get("entry_fill_observation"),now)
++    first=_fill_observation(trade.get("entry_first_fill_observation"),now,first=True)
++    latest_at=_clock(latest.get("validated_at"),now)
++    # The row can prove receipt-backed cumulative quantity, not the local
++    # order state alone; terminal partial cancellations remain partial.
++    qty=_num(trade.get("qty_total"),positive=True)
++    valid=bool(sent and latest_at and sent<=latest_at and qty is not None
++               and qty==latest.get("cumulative_quantity") and _num(trade.get("filled_avg_price"),positive=True)
++               and ((latest.get("receipt_status")=="FILLED" and trade.get("fill_status")=="FILLED")
++                    or (latest.get("receipt_status") in _PARTIAL_STATUSES and trade.get("fill_status")=="PARTIALLY_FILLED")))
++    if not valid:
++        latest=_stage("UNVERIFIED","NO_BOUND_POSITIVE_FILL_OBSERVATION",validated_at=None,broker_cumulative_fill_at=None,
++                      cumulative_quantity=None,receipt_status=None)
++    else:
++        latest["status"]="FILLED" if latest["receipt_status"]=="FILLED" else "PARTIAL"
++    first_at=_clock(first.get("validated_at"),now)
++    if (not valid or not first_at or not sent<=first_at<=latest_at
++            or first["cumulative_quantity"]>qty):
++        first=_stage("UNVERIFIED","NO_BOUND_FIRST_POSITIVE_LOCAL_OBSERVATION",validated_at=None,
++                     broker_cumulative_fill_at=None,cumulative_quantity=None,receipt_status=None)
++    return {"local_ack_record":_clock_status(sent,"LOCAL_POST_ACK_TRADE_RECORD_NOT_BROKER_SUBMIT"),
++            "dispatch_quote":quote_stage,"request_timing":timing,"latest_fill":latest,"first_positive_observation":first}
++
++
++def _batch_quote(scan, ticker, now):
++    receipt=_map(_map(scan.get("execution_summary")).get("equity_freshness"))
++    basis="PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE"
++    if receipt.get("scope")!="PUBLIC_EXECUTION_QUOTE_BATCH":
++        return _stage("UNVERIFIED",basis,quote_time=None,response_received_at=None,
++                      age_seconds=None,provider_data_state=None)
++    if receipt.get("skipped") is True:
++        return _stage("NOT_ATTEMPTED",basis,quote_time=None,response_received_at=None,
++                      age_seconds=None,provider_data_state=None)
++    rows=_matching(receipt.get("rows"),ticker)
++    if rows is None or len(rows)!=1:
++        return _stage("UNVERIFIED",basis,quote_time=None,response_received_at=None,
++                      age_seconds=None,provider_data_state=None)
++    row=rows[0]
++    received=_clock(row.get("response_received_at"),now)
++    clock=_clock(row.get("quote_time"),now)
++    at=_clock(receipt.get("checked_at"),now)
++    valid=bool(received and at and received<=at and row.get("source")=="public"
++               and row.get("receipt_time_used_for_execution") is False)
++    return _stage("OBSERVED_DIAGNOSTIC" if valid else "UNVERIFIED",basis,
++                  quote_time=_iso(clock) if valid and clock and clock<=received else None,
++                  response_received_at=_iso(received) if valid else None,
++                  age_seconds=_num(row.get("age_seconds")) if valid and clock and clock<=received else None,
++                  provider_data_state=_label(row.get("provider_data_state")) if valid else None)
++
++
++def _timeline_row(event, ctx, scan, route, trade, now):
++    ticker=event.get("ticker")
++    core=_matching(scan.get("results"),ticker)
++    qual=_matching(_map(scan.get("strategy_payload")).get("candidates"),ticker)
++    pm=_matching(_map(scan.get("pm_payload")).get("recommendations"),ticker)
++    # Ticker-level batch membership only; the row may be admitted by another
++    # strategy. A PM event never borrows first-seen or lane qualification time.
++    def membership(rows, at, basis):
++        return _stage("OBSERVED_TICKER_MEMBERSHIP" if rows and at else
++                      "NOT_IN_RETAINED_BATCH" if rows==[] and at else "UNVERIFIED",
++                      basis,at=_iso(at) if rows else None,count=len(rows) if rows is not None and at else None)
++    pm_bound=(pm is not None and len(pm)==1 and ctx["pm_at"] is not None
++              and (_clock(event.get("observed_at"),now) or datetime.min.replace(tzinfo=timezone.utc))>=ctx["pm_at"]
++              and pm[0].get("action")==event.get("pm_action")
++              and execution_funnel._strategy_id(pm[0])==event.get("strategy_id"))
++    return {"event_id":event["event_id"],"ticker":ticker,"strategy_id":_label(event.get("strategy_id")),
++            "pm_action":_label(event.get("pm_action")) if pm_bound else None,
++            "discovery":membership(core,ctx["core_at"],"CORE_BATCH_MEMBERSHIP_NOT_FIRST_SEEN"),
++            "qualification":membership(qual,ctx["qual_at"],"SPECIALIST_BATCH_MEMBERSHIP_NOT_LANE_QUALIFICATION"),
++            "pm":_clock_status(ctx["pm_at"] if pm_bound else None,"EXACT_PM_BATCH_GENERATED_NOT_INDIVIDUAL_APPROVAL"),
++            "equity_route":route if pm_bound else _stage("UNVERIFIED","PM_DECISION_BINDING_UNVERIFIED"),
++            "batch_quote":_batch_quote(scan,ticker,now) if pm_bound else _stage("UNVERIFIED","PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE",quote_time=None,response_received_at=None,age_seconds=None,provider_data_state=None),
++            "trade":trade if pm_bound else None,
++            "options_detail_status":"NOT_IMPLEMENTED_IN_V1"}
++
++
++def _summary(values, eligible):
++    vs=sorted(values)
++    def rank(p):
++        return round(vs[max(0,math.ceil(p*len(vs))-1)],3) if vs else None
++    return {"n":len(vs),"eligible":eligible,"unknown":eligible-len(vs),"p50_ms":rank(.5),"p95_ms":rank(.95),
++            "basis":"NEAREST_RANK_RETAINED_VISIBLE_SCOPE_NOT_LIVE_LATENCY"}
++
++
++async def read(cycle_id, *, ticker=None, limit=50, now=None):
++    if not _id(cycle_id) or ticker is not None and not _ticker(ticker) or type(limit) is not int or not 1<=limit<=100:
++        raise ValueError("Invalid scope")
++    now=now or datetime.now(timezone.utc)
++    db=get_db()
++    scan_rows,ss=await _source(db,"scan_results",cycle_id)
++    cycle_rows,cs=await _source(db,"execution_funnel_cycles",cycle_id)
++    sources={"scan":ss,"funnel_cycle":cs,"funnel_events":{"status":"NOT_REQUESTED","rows":None},
++             "public_trades":{"status":"NOT_REQUESTED","rows":None}}
++    scan=scan_rows[0] if len(scan_rows)==1 and _map(scan_rows[0]).get("cycle_id")==cycle_id else {}
++    cycle=cycle_rows[0] if len(cycle_rows)==1 and _map(cycle_rows[0]).get("cycle_id")==cycle_id else {}
++    if scan_rows and not scan:
++        ss["status"]="AMBIGUOUS"
++    if cycle_rows and not cycle:
++        cs["status"]="AMBIGUOUS"
++    ctx=_scan_context(scan,now)
++    rows=[]
++    trace=[]
++    manifest=None
++    if cycle:
++        raw,es=await _source(db,"execution_funnel_events",cycle_id)
++        sources["funnel_events"]=es
++        manifest=_manifest(cycle,raw,now)
++        if manifest is None and es["status"]!="UNAVAILABLE":
++            es["status"]="CAPPED_OR_UNVERIFIED"
++        if manifest is not None:
++            es["status"]="VERIFIED_RETAINED_IMMUTABLE_PACKET"
++            rows=[r for r in manifest if _ticker(r.get("ticker")) and (ticker is None or r["ticker"]==ticker)]
++    visible=rows[:limit]
++    selected=[]
++    if manifest is not None:
++        tickers=Counter(r.get("ticker") for r in manifest if _ticker(r.get("ticker")))
++        ids=Counter()
++        for r in manifest:
++            for outcome in _map(r.get("route_outcomes")).values():
++                for item in _rows(_map(outcome).get("submitted_records")) or []:
++                    k=_id(_map(item).get("order_id"))
++                    if k:ids[k.lower()]+=1
++                for item in _rows(_map(outcome).get("blocked_records")) or []:
++                    b=_map(item)
++                    keys={k.lower() for k in (_id(b.get("order_id")),_id(b.get("expected_order_id")) if b.get("placement_unknown") is True else None) if k}
++                    ids.update(keys)
++        for event in visible:
++            route,oid=_route_result(event,tickers[event["ticker"]]==1,ids)
++            pm_rows=_matching(_map(scan.get("pm_payload")).get("recommendations"),event["ticker"])
++            if not (pm_rows is not None and len(pm_rows)==1 and ctx["pm_at"]
++                    and (_clock(event.get("observed_at"),now) or datetime.min.replace(tzinfo=timezone.utc))>=ctx["pm_at"]
++                    and pm_rows[0].get("action")==event.get("pm_action")
++                    and execution_funnel._strategy_id(pm_rows[0])==event.get("strategy_id")):
++                oid=None
++            selected.append((event,route,oid))
++    order_ids=list(dict.fromkeys(oid for _,_,oid in selected if oid))
++    trade_rows=[]
++    if order_ids:
++        trade_rows,ts=await _source(db,"tf_trades",cycle_id,order_ids)
++        sources["public_trades"]=ts
++        if (len(trade_rows)>100 or any(_map(r).get("public_order_id") not in order_ids for r in trade_rows)):
++            ts["status"]="CAPPED_OR_UNVERIFIED";trade_rows=[]
++    for event,route,oid in selected:
++        found=[r for r in trade_rows if _map(r).get("public_order_id")==oid] if oid else []
++        trade=_trade_projection(found[0],event,oid,ctx,now) if len(found)==1 else None
++        if oid and trade is None:
++            route={**route,"trade_binding_status":"AMBIGUOUS" if len(found)>1 else "UNVERIFIED"}
++        elif trade is not None:
++            route={**route,"trade_binding_status":"EXACT"}
++        trace.append(_timeline_row(event,ctx,scan,route,trade,now))
++    queue={"preflight":[],"placement":[]}
++    eligible=0
++    for row in trace:
++        if row["equity_route"]["status"]!="SUBMITTED":
++            continue
++        eligible+=1
++        timing=_map(_map(row.get("trade")).get("request_timing"))
++        for phase in queue:
++            attempts=[a for a in timing.get("attempts",[]) if a["phase"]==phase]
++            # Sum only same local request phase attempts, no invented zero.
++            if timing.get("status")=="OBSERVED" and attempts and all(a["queue_ms"] is not None for a in attempts):
++                queue[phase].append(sum(a["queue_ms"] for a in attempts))
++    complete=bool(scan and manifest is not None and len(rows)<=limit and all(r["pm"]["status"]=="OBSERVED" for r in trace))
++    if any(r["equity_route"].get("trade_binding_status") in {"AMBIGUOUS","UNVERIFIED"} for r in trace):
++        complete=False
++    return {"ok":bool(scan or manifest is not None),"cycle_id":cycle_id,"ticker":ticker,
++            "display_receipt":{"version":VERSION,"scope":"EXACT_RETAINED_CYCLE_PM_EVENT_WINDOW",
++                               "status":"OBSERVED_SCOPE_ONLY" if complete else "PARTIAL" if scan or manifest is not None else "UNAVAILABLE",
++                               "observed_at":now.isoformat(),"read_only":True,"execution_effect":"none","provider_calls":0,
++                               "population_complete":False,"source_receipts":sources,
++                               "limit":limit,"returned":len(trace),"matched_pm_events":len(rows) if manifest is not None else None,
++                               "display_capped":len(rows)>limit,"non_pm_discovery_enumerated":False},
++            "batch":ctx["batch"],"events":trace,
++            "metrics":{"public_preflight_queue":_summary(queue["preflight"],eligible),
++                       "public_placement_queue":_summary(queue["placement"],eligible)}}
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -677,6 +677,44 @@
+             elif isinstance(values[0], dict) and _matches(values[0], queries[symbol]):
+                 output[symbol] = values[0]
+         return output
++
++    async def opportunity_read_window(self, cycle_id, *, order_ids=None):
++        """Exact bounded passive display read; never initialize/reconnect storage.
++
++        Four existing collections only, no arbitrary queries. Full immutable
++        funnel documents are needed to recheck their persisted evidence digest.
++        The consumer projects allowlisted scalars before returning them.
++        """
++        if not isinstance(cycle_id, str) or not cycle_id.strip():
++            raise ValueError("Invalid opportunity cycle")
++        if self.name in ("scan_results", "execution_funnel_cycles"):
++            query, limit = {"cycle_id": cycle_id}, 2
++        elif self.name == "execution_funnel_events":
++            query, limit = {"cycle_id": cycle_id}, 1001
++        elif self.name == "tf_trades":
++            if (not isinstance(order_ids, list) or not 1 <= len(order_ids) <= 100
++                    or any(not isinstance(value, str) or not value for value in order_ids)
++                    or len(set(order_ids)) != len(order_ids)):
++                raise ValueError("Invalid opportunity order scope")
++            query, limit = {"broker_base": "public", "public_order_id": {"$in": order_ids}}, 101
++        else:
++            raise ValueError("Unsupported opportunity source")
++        if not schema_ready() or _pool is None:
++            raise RuntimeError("Opportunity storage unavailable")
++        pool = _pool
++        params = [self.name]
++        predicate, exact = _sql_filter(query, params)
++        if not exact:
++            raise RuntimeError("Opportunity scope not SQL bounded")
++        params.extend([0, limit])
++        _read_stats["reads"] += 1
++        async with pool.acquire() as conn:
++            rows = await conn.fetch(
++                f"select payload from cc_collection_snapshots where collection=$1 and ({predicate}) "
++                f"offset ${len(params)-1} limit ${len(params)}", *params)
++        if len(rows) > limit:
++            raise ValueError("Opportunity scope exceeded")
++        return [_decode_payload(row) for row in rows]
+ 
+     async def latest_scan_status_fields(self) -> dict[str, Any] | None:
+         """Read only the three counters consumed by the shell status route.
+diff --git a/backend/tests/test_opportunity_timeline_j116.py b/backend/tests/test_opportunity_timeline_j116.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_opportunity_timeline_j116.py
+@@ -0,0 +1,233 @@
++from copy import deepcopy
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import httpx
++import pytest
++import server
++from services import opportunity_timeline as o, execution_funnel as f, postgres_store as store, public_api
++from services.db import stamped
++from test_audit_logs_passive_projection_j114 import Wire
++
++CYCLE="synthetic-cycle-1"
++CLIENT_A="public-aaaaaaaaaaaaaaaaaaaaaaaa"
++CLIENT_B="public-bbbbbbbbbbbbbbbbbbbbbbbb"
++ORDER_A=public_api.PublicAPIClient._order_id(CLIENT_A)
++ORDER_B=public_api.PublicAPIClient._order_id(CLIENT_B)
++CORE="2026-12-01T14:00:00+00:00"
++QUAL="2026-12-01T14:00:04+00:00"
++PM="2026-12-01T14:00:06+00:00"
++START="2026-12-01T14:00:10+00:00"
++ACK="2026-12-01T14:00:12+00:00"
++END="2026-12-01T14:00:15+00:00"
++FILL="2026-12-01T14:00:13+00:00"
++OBS="2026-12-01T14:00:17+00:00"
++
++
++def fixture():
++    pm=[{"ticker":"ABC","action":"STARTER","source_scan":"CORE","route":"EQUITY"},
++        {"ticker":"DEF","action":"ACCUMULATE","source_scan":"CORE","route":"EQUITY"},
++        {"ticker":"GHI","action":"WATCH","source_scan":"CORE","route":"EQUITY"}]
++    scan={"cycle_id":CYCLE,"finished_at":CORE,"full_cycle_finished_at":END,
++          "results":[{"ticker":t} for t in ["ABC","DEF","GHI"]],
++          "core_stage_timing_receipt":{"scope":"PRE_SNAPSHOT_INSERT","candidate_ready_at":CORE,
++              "as_of":CORE,"elapsed_sec":10,"stage_times_sec":{"discovery_and_analysis":8,"quote_overlay":0},
++              "aggregate_includes_substages":["discovery_and_analysis"]},
++          "strategy_payload":{"scan_finished_at":CORE,"generated_at":QUAL,"candidates":[{"ticker":"ABC","pm_routable":True}],
++              "qualification_timing":{"scope":o._QUAL_SCOPE,"elapsed_ms":4000,
++                  "stages":{"lottery_qualification":{"elapsed_ms":2000,"rows":1}}}},
++          "pm_payload":{"scan_finished_at":CORE,"generated_at":PM,"recommendations":pm},
++          "execution_summary":{"equity_freshness":{"scope":"PUBLIC_EXECUTION_QUOTE_BATCH","checked_at":START,
++              "rows":[{"ticker":"ABC","source":"public","quote_time":CORE,"response_received_at":START,
++                      "age_seconds":10,"provider_data_state":"PROVIDER_STALE_BID_ASK","receipt_time_used_for_execution":False}]},
++              "equity_handoff_timing":{"scope":"LOCAL_PM_TO_EQUITY_STAGE_NOT_FILL",
++              "pm_returned_at":PM,"equity_stage_started_at":START,"equity_stage_returned_at":END,
++              "pm_to_equity_stage_seconds":4,"equity_stage_elapsed_seconds":5}},
++          "full_cycle_stage_times":{"core_scan":10,"strategy_screeners":4,"portfolio_manager":2,"public_equity_execution":5}}
++    packet=f.build_cycle(cycle_id=CYCLE,pm_recommendations=pm,
++        equity_execution={"executed":[{"ticker":"ABC","order_id":ORDER_A},{"ticker":"DEF","order_id":ORDER_B}]},
++        options_payload={},options_execution={},observed_at=END)
++    cycle,events=store._funnel_packet(stamped({k:v for k,v in packet.items() if k!="events"}),packet["events"])
++    def trade(t,oid,action,partial):
++        obs={"schema":1,"receipt_basis":"DIRECT_ORDER","validated_at":OBS,"order_updated_at":OBS,
++             "broker_cumulative_fill_at":FILL,"broker_fill_time_basis":"BROKER_EXECUTIONS",
++             "cumulative_quantity":2,"receipt_status":"PARTIALLY_FILLED" if partial else "FILLED",
++             "prior_local_fill_known":False}
++        return {"cycle_id":CYCLE,"ticker":t,"broker_base":"public","instrument":"EQUITY","public_order_id":oid,
++                "pm_action":action,"client_order_id":CLIENT_A if oid==ORDER_A else CLIENT_B,"submitted_at":ACK,"fill_status":obs["receipt_status"],"qty_total":2,
++                "filled_avg_price":3.5,"entry_fill_observation":obs,"entry_first_fill_observation":deepcopy(obs),
++                "entry_dispatch_quote":{"quote_time":START,"limit_price":3.5,"raw_secret":"SYNTHETIC_PRIVATE_ONLY"},
++                "entry_decision":{"schema_version":"public-equity-entry-v2","strategy":{"strategy_id":"CORE"},"pm":{"action":action},"entry_request_timing":{"schema":1,"clock":"local_monotonic_ms",
++                    "observed_at_utc":START,"elapsed_ms":1000,"transport_evidence":"OBSERVED",
++                    "attempts":[{"phase":"preflight","request_attempt":1,"offset_ms":0,"queue_ms":120,
++                        "transport_ms":20,"state":"HTTP_RESPONSE_RECEIVED","http_status":200},
++                        {"phase":"placement","request_attempt":1,"offset_ms":250,"queue_ms":100 if partial else 200,
++                        "dispatch_check_ms":1,"transport_ms":20,"state":"HTTP_RESPONSE_RECEIVED","http_status":200}]}}}
++    return {"scan_results":[scan],"execution_funnel_cycles":[cycle],"execution_funnel_events":events,
++            "tf_trades":[trade("ABC",ORDER_A,"STARTER",False),trade("DEF",ORDER_B,"ACCUMULATE",True)]}
++
++
++async def route(monkeypatch,docs=None,*,path=None,fail=None,status=200,offline=False):
++    if docs is None:docs=fixture()
++    w=Wire(monkeypatch,docs,fail)
++    monkeypatch.setattr(store,"_schema_ready",not offline)
++    # Explicitly fail any pool initializer; the new passive route must not use it.
++    init=AsyncMock(side_effect=AssertionError("no initialize"));monkeypatch.setattr(store,"init_schema",init)
++    db=SimpleNamespace(**{name:store.PostgresCollection(name) for name in
++                         ("scan_results","execution_funnel_cycles","execution_funnel_events","tf_trades")})
++    monkeypatch.setattr(o,"get_db",lambda:db);monkeypatch.setattr(server,"_auth_required",lambda:False)
++    provider=AsyncMock(side_effect=AssertionError("no provider access"))
++    monkeypatch.setattr(public_api.PublicAPIClient,"_request",provider)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://test.invalid") as client:
++        rsp=await client.get(path or f"/api/execution/opportunity_timeline?cycle_id={CYCLE}")
++    assert rsp.status_code==status,rsp.text
++    assert not init.await_count and not provider.await_count
++    assert "SYNTHETIC_PRIVATE_ONLY" not in rsp.text
++    return rsp.json(),w
++
++
++@pytest.mark.asyncio
++async def test_actual_cycle_exact_manifest_distinct_ack_fill_and_batch_clocks(monkeypatch):
++    data,w=await route(monkeypatch)
++    assert data["display_receipt"]["status"]=="OBSERVED_SCOPE_ONLY"
++    assert len(w.reads)==4 and {n for n,q in w.reads}=={"scan_results","execution_funnel_cycles","execution_funnel_events","tf_trades"}
++    a,b,c=data["events"]
++    assert [row["ticker"] for row in data["events"]]==["ABC","DEF","GHI"]
++    assert a["equity_route"]["status"]=="SUBMITTED" and a["trade"]["latest_fill"]["status"]=="FILLED"
++    assert a["trade"]["local_ack_record"]["at"]==ACK and a["trade"]["latest_fill"]["broker_cumulative_fill_at"]==FILL
++    assert a["trade"]["latest_fill"]["validated_at"]==OBS
++    assert a["batch_quote"]["quote_time"]==CORE and a["batch_quote"]["response_received_at"]==START
++    assert a["trade"]["dispatch_quote"]["at"]==START
++    assert b["trade"]["latest_fill"]["status"]=="PARTIAL" and c["equity_route"]["status"]=="NOT_ATTEMPTED"
++    assert data["batch"]["handoff"]["elapsed_seconds"]==4
++    assert data["batch"]["core"]["timing"]["stage_times_sec"]["quote_overlay"]==0
++    assert data["metrics"]["public_placement_queue"]["n"]==2 and data["metrics"]["public_placement_queue"]["p50_ms"]==100
++    assert data["metrics"]["public_placement_queue"]["p95_ms"]==200
++    assert data["display_receipt"]["provider_calls"]==0
++
++
++@pytest.mark.asyncio
++async def test_exact_ticker_filter_after_manifest_and_no_unrelated_trade_call(monkeypatch):
++    data,w=await route(monkeypatch,path=f"/api/execution/opportunity_timeline?cycle_id={CYCLE}&ticker=GHI")
++    assert [r["ticker"] for r in data["events"]]==["GHI"] and len(w.reads)==3
++    assert data["metrics"]["public_placement_queue"]["n"]==0
++
++
++@pytest.mark.asyncio
++async def test_cycle_tamper_or_missing_event_no_false_order_or_latency(monkeypatch):
++    docs=fixture();docs["execution_funnel_events"][0]["pm_score"]=999
++    data,w=await route(monkeypatch,docs)
++    assert data["events"]==[] and data["display_receipt"]["status"]=="PARTIAL"
++    assert data["display_receipt"]["matched_pm_events"] is None and len(w.reads)==3
++
++
++@pytest.mark.asyncio
++async def test_duplicate_trade_identity_stays_visible_but_unverified(monkeypatch):
++    docs=fixture();docs["tf_trades"].append(deepcopy(docs["tf_trades"][0]))
++    data,w=await route(monkeypatch,docs)
++    a=data["events"][0]
++    assert a["equity_route"]["status"]=="SUBMITTED" and a["equity_route"]["trade_binding_status"]=="AMBIGUOUS"
++    assert a["trade"] is None and data["metrics"]["public_placement_queue"]["n"]==1
++    assert data["display_receipt"]["status"]=="PARTIAL"
++
++
++@pytest.mark.asyncio
++async def test_wrong_cycle_trade_no_cross_cycle_fill(monkeypatch):
++    docs=fixture();docs["tf_trades"][0]["cycle_id"]="different"
++    data,w=await route(monkeypatch,docs)
++    assert data["events"][0]["trade"] is None
++    assert data["events"][0]["equity_route"]["trade_binding_status"]=="UNVERIFIED"
++
++
++@pytest.mark.asyncio
++async def test_duplicate_scan_or_mismatched_pm_never_borrows_other_cycle(monkeypatch):
++    docs=fixture();docs["scan_results"][0]["pm_payload"]["scan_finished_at"]="2026-12-01T12:00:00+00:00"
++    data,w=await route(monkeypatch,docs)
++    assert len(w.reads)==3 and all(r["trade"] is None and r["equity_route"]["status"]=="UNVERIFIED" for r in data["events"])
++
++
++@pytest.mark.asyncio
++async def test_legacy_filled_at_is_not_authority_and_malformed_clock(monkeypatch):
++    docs=fixture();a=docs["tf_trades"][0];a.pop("entry_fill_observation");a["filled_at"]=FILL
++    a["entry_decision"]["entry_request_timing"]["attempts"][0]["queue_ms"]=True
++    a["entry_dispatch_quote"]["quote_time"]="2026-12-01T14:00:10"
++    data,w=await route(monkeypatch,docs)
++    trade=data["events"][0]["trade"]
++    assert trade["latest_fill"]["status"]=="UNVERIFIED" and trade["dispatch_quote"]["at"] is None
++    assert trade["request_timing"]["status"]=="UNVERIFIED"
++
++
++@pytest.mark.asyncio
++async def test_cap_missing_source_offline_scope_and_no_initializer(monkeypatch):
++    data,w=await route(monkeypatch,offline=True)
++    assert data["display_receipt"]["status"]=="UNAVAILABLE" and not w.reads
++    assert data["display_receipt"]["matched_pm_events"] is None
++
++
++@pytest.mark.asyncio
++async def test_limit_retained_window_and_never_cross_ticker(monkeypatch):
++    data,w=await route(monkeypatch,path=f"/api/execution/opportunity_timeline?cycle_id={CYCLE}&limit=1")
++    assert len(data["events"])==1 and data["display_receipt"]["display_capped"] is True
++    assert data["display_receipt"]["matched_pm_events"]==3
++    assert w.reads[-1][1]["public_order_id"]=={"$in":[ORDER_A]}
++
++
++@pytest.mark.asyncio
++async def test_source_failure_does_not_turn_into_observed_empty(monkeypatch):
++    data,w=await route(monkeypatch,fail="tf_trades")
++    assert data["display_receipt"]["status"]=="PARTIAL" and all(r["trade"] is None for r in data["events"])
++    assert data["display_receipt"]["source_receipts"]["public_trades"]["status"]=="UNAVAILABLE"
++
++
++@pytest.mark.asyncio
++async def test_invalid_scope_rejected_without_db_reads(monkeypatch):
++    result,w=await route(monkeypatch,path="/api/execution/opportunity_timeline?cycle_id=bad%20key&limit=101",status=422)
++    assert not w.reads
++
++
++@pytest.mark.asyncio
++async def test_exact_scope_observed_empty_not_unavailable(monkeypatch):
++    data,w=await route(monkeypatch,path=f"/api/execution/opportunity_timeline?cycle_id={CYCLE}&ticker=ZZZ")
++    assert data["display_receipt"]["status"]=="OBSERVED_SCOPE_ONLY"
++    assert data["display_receipt"]["matched_pm_events"]==0 and data["events"]==[]
++    assert len(w.reads)==3 and data["display_receipt"]["non_pm_discovery_enumerated"] is False
++
++
++@pytest.mark.asyncio
++async def test_missing_queue_attempt_does_not_report_partial_sum(monkeypatch):
++    docs=fixture();timing=docs["tf_trades"][0]["entry_decision"]["entry_request_timing"]; timing["attempts"][0].pop("queue_ms")
++    data,w=await route(monkeypatch,docs)
++    assert data["metrics"]["public_preflight_queue"]["n"]==1
++    assert data["metrics"]["public_preflight_queue"]["unknown"]==1
++
++
++@pytest.mark.asyncio
++async def test_malformed_retained_clock_and_type_contained(monkeypatch):
++    docs=fixture();a=docs["tf_trades"][0]
++    a["entry_fill_observation"]["receipt_status"]={"invalid":True}
++    a["entry_decision"]["entry_request_timing"]["attempts"][0]["phase"]=[]
++    data,w=await route(monkeypatch,docs)
++    assert data["events"][0]["trade"]["latest_fill"]["status"]=="UNVERIFIED"
++    assert data["events"][0]["trade"]["request_timing"]["status"]=="UNVERIFIED"
++    assert data["events"][1]["trade"]["latest_fill"]["status"]=="PARTIAL"
++
++
++@pytest.mark.asyncio
++async def test_core_only_stays_partial_and_no_unbound_orders(monkeypatch):
++    docs=fixture();s=docs["scan_results"][0]
++    for key in ("strategy_payload","pm_payload","execution_summary","full_cycle_stage_times","full_cycle_finished_at"):
++        s.pop(key)
++    docs["execution_funnel_cycles"]=[];docs["execution_funnel_events"]=[]
++    data,w=await route(monkeypatch,docs)
++    assert data["display_receipt"]["status"]=="PARTIAL" and data["events"]==[]
++    assert data["batch"]["core"]["status"]=="OBSERVED" and len(w.reads)==2
++
++
++@pytest.mark.asyncio
++async def test_wrong_client_uuid_and_strategy_not_attributed(monkeypatch):
++    docs=fixture()
++    docs["tf_trades"][0]["client_order_id"]=CLIENT_B
++    docs["tf_trades"][1]["entry_decision"]["strategy"]["strategy_id"]="lottery"
++    data,w=await route(monkeypatch,docs)
++    assert all(r["trade"] is None for r in data["events"])
++    assert data["events"][0]["equity_route"]["status"]=="SUBMITTED"
++    assert data["display_receipt"]["status"]=="PARTIAL"
+diff --git a/frontend/src/components/Dashboard.jsx b/frontend/src/components/Dashboard.jsx
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -1,6 +1,7 @@
+ import { spreadResearchEvidence } from "./SpreadResearchEvidence";
+ import { squeezeEvidence, rankSavedSqueezeRows } from "./SqueezeEvidence";
+ import { kronosBattleReceipt } from "./KronosBattleReceipt";
++import OpportunityTimeline from "./OpportunityTimeline";
+ import { scannerBand, bandText, reportedPrice, reportedNumber, scannerScore, scannerTargetLabel, scannerRiskDisplay, scannerFundamentalDisplay } from "./ScannerEntryEvidence";
+ import { useEffect, useMemo, useState } from "react";
+ import { Link } from "react-router-dom";
+@@ -624,6 +625,7 @@
+                 {isSel && (
+                   <div style={{ gridColumn: "1 / -1", borderTop: hairlineLight, background: "#08080d", padding: "14px 18px 18px" }}>
+                     <ScannerKronosBattleCard loading={selectedKronosLoading} payload={selectedKronosCard} fallbackRow={r} />
++                    <OpportunityTimeline key={JSON.stringify([session,scan?.cycle_id,scan?.finished_at,r.ticker])} cycleId={scan?.cycle_id} scanClock={scan?.finished_at} ticker={r.ticker}/>
+                   </div>
+                 )}
+               </div>
+diff --git a/frontend/src/components/OpportunityTimeline.jsx b/frontend/src/components/OpportunityTimeline.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/OpportunityTimeline.jsx
+@@ -0,0 +1,103 @@
++import { useEffect,useRef,useState } from "react";
++import axios from "axios";
++import { API } from "../config";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
++import { opportunityScope, projectOpportunity, OPPORTUNITY_LIMIT } from "./OpportunityTimelineReceipt";
++
++const accent="#c8a84b",muted="#8b95a7",border="1px solid rgba(200,168,75,.24)";
++const button={background:"transparent",border,color:accent,padding:"8px 10px",fontSize:11,cursor:"pointer",fontWeight:700};
++const pane={marginTop:12,padding:12,border,background:"#0c0c12",color:"#ddd",fontSize:11,overflowWrap:"anywhere",minWidth:0,lineHeight:1.5};
++const grid={display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,170px),1fr))",gap:8};
++const box={border:"1px solid rgba(255,255,255,.08)",padding:8,minWidth:0};
++const human=v=>typeof v==="string"?v.replaceAll("_"," "):"UNVERIFIED";
++const clock=v=>v||"Unknown";
++const ms=v=>v==null?"Unknown":v.toFixed(3)+" ms";
++const sec=v=>v==null?"Unknown":v.toFixed(3)+" s";
++function Line({title,value,note}){return <div style={box}><div style={{color:muted}}>{title}</div><strong>{value??"Unknown"}</strong>{note&&<div style={{color:muted}}>{note}</div>}</div>;}
++function Member({title,stage}){return <Line title={title} value={human(stage?.status)} note={clock(stage?.at)+(stage?.count!=null?" · "+stage.count+" retained ticker row(s)":"")}/>}
++function Fill({title,stage}){
++ return <Line title={title} value={human(stage?.status)} note={stage?.validated_at?
++  "Local validation "+clock(stage.validated_at)+" · cumulative quantity "+stage.cumulative_quantity+" · "+human(stage.receipt_status)+" · "+human(stage.receipt_basis)+" · broker cumulative execution clock "+clock(stage.broker_cumulative_fill_at)+(stage.broker_fill_time_basis?" ("+human(stage.broker_fill_time_basis)+")":""):"No bound positive-quantity receipt; not a failed order inference"}/>;
++}
++function Batch({batch}){
++ return <section aria-label="Cycle batch timing">
++  <h3 style={{color:accent}}>CYCLE BATCH CLOCKS</h3><div style={{color:muted}}>These are saved cycle/batch clocks, not per-ticker discovery, approval, wire or fill times. Overlapping stage durations are not additive.</div>
++  <div style={grid}>
++   <Line title="Core candidate-ready snapshot" value={clock(batch.core.at)} note={human(batch.core.status)+" · pre-insert elapsed "+sec(batch.core.timing?.elapsed_sec)}/>
++   <Line title="Specialist batch" value={clock(batch.qualification.at)} note={human(batch.qualification.status)+" · local elapsed "+ms(batch.qualification.timing?.elapsed_ms)}/>
++   <Line title="PM batch generated" value={clock(batch.pm.at)} note={human(batch.pm.status)+" · not individual approval"}/>
++   <Line title="PM return → equity stage start" value={sec(batch.handoff.elapsed_seconds)} note={human(batch.handoff.status)+" · "+clock(batch.handoff.pm_returned_at)+" → "+clock(batch.handoff.equity_started_at)}/>
++   <Line title="Equity execution batch" value={sec(batch.handoff.execution_elapsed_seconds)} note={clock(batch.handoff.equity_returned_at)+" · not fill time"}/>
++   <Line title="Full cycle record" value={clock(batch.full_cycle.at)} note={human(batch.full_cycle.status)+" · not summed stage time"}/>
++  </div>
++  {batch.core.timing&&<details><summary>Core substage measurements</summary><div style={grid}>{Object.entries(batch.core.timing.stages).map(([k,v])=><Line key={k} title={human(k)} value={sec(v)}/>)}</div></details>}
++  {batch.qualification.timing&&<details><summary>Specialist substage measurements</summary><div style={grid}>{Object.entries(batch.qualification.timing.stages).map(([k,v])=><Line key={k} title={human(k)} value={ms(v.elapsed_ms)} note={v.rows!=null?v.rows+" processed row(s)":null}/>)}</div></details>}
++  {batch.full_cycle.stages&&<details><summary>Full cycle substage measurements</summary><div style={grid}>{Object.entries(batch.full_cycle.stages).map(([k,v])=><Line key={k} title={human(k)} value={sec(v)}/>)}</div></details>}
++ </section>;
++}
++function Event({event}){
++ const trade=event.trade,route=event.equity_route;
++ return <section style={{marginTop:12,borderTop:border,paddingTop:12}} aria-label={"Opportunity decision "+event.event_id}>
++  <h3 style={{color:accent}}>{event.ticker} · {human(event.strategy_id)} · PM {human(event.pm_action)}</h3>
++  <div style={grid}><Member title="Core batch ticker membership (not first seen)" stage={event.discovery}/><Member title="Specialist batch membership (not lane qualification)" stage={event.qualification}/><Member title="Bound PM batch (not individual approval)" stage={event.pm}/><Line title="Public equity route" value={human(route.status)} note={human(route.basis)+(route.reason?" · "+human(route.reason):"")+(route.trade_binding_status?" · trade binding "+human(route.trade_binding_status):"")}/></div>
++  <Line title="Initial batch quote (not final dispatch)" value={human(event.batch_quote.status)} note={event.batch_quote.response_received_at?"Source clock "+clock(event.batch_quote.quote_time)+" · response "+clock(event.batch_quote.response_received_at)+" · age "+sec(event.batch_quote.age_seconds)+" · "+human(event.batch_quote.provider_data_state):"Initial batch quote evidence unavailable or not attempted"}/>
++  {route.status==="SUBMITTED"&&<div style={{color:muted}}>Source submission receipt observed, not a fill.</div>}
++  {trade?<><div style={grid}>
++    <Line title="Local post-ack record" value={clock(trade.local_ack_record.at)} note="Not broker submission time"/>
++    <Line title="Final dispatch quote source clock" value={clock(trade.dispatch_quote.at)} note={trade.dispatch_quote.limit_price!=null?"Retained limit $"+trade.dispatch_quote.limit_price+" · not response time":"Limit / response time unknown"}/>
++    <Fill title="First positive local validation (not first broker execution)" stage={trade.first_positive_observation}/>
++    <Fill title="Latest receipt-backed cumulative fill" stage={trade.latest_fill}/>
++   </div>
++   <section aria-label="Local request timing"><h4>LOCAL API STOPWATCH · NOT WIRE LATENCY</h4><div>{ms(trade.request_timing.elapsed_ms)} · measured at {clock(trade.request_timing.at)}</div>
++    {trade.request_timing.attempts?.map((a,i)=><div key={i} style={{...grid,marginTop:6}}><Line title={human(a.phase)+" attempt "+a.attempt} value={human(a.state)} note={a.http_status!=null?"HTTP "+a.http_status:"No bound HTTP response"}/><Line title="Queue" value={ms(a.queue_ms)}/><Line title="Dispatch check" value={ms(a.dispatch_check_ms)}/><Line title="Local transport stopwatch" value={ms(a.transport_ms)}/></div>)}
++    {!trade.request_timing.attempts?.length&&<div style={{color:muted}}>Request stopwatch evidence unavailable.</div>}
++   </section></>:<div style={{color:muted}}>No exactly bound Public trade record to display. Fill status unknown, not inferred from route state.</div>}
++  <div style={{color:muted}}>Options timing detail: {human(event.options_detail_status)}.</div>
++ </section>;
++}
++function Metrics({metrics}){
++ return <section><h4>RETAINED VISIBLE SCOPE · LOCAL QUEUE SAMPLE</h4><div style={{color:muted}}>Nearest-rank descriptive sample, not live speed or a trading outcome. One selected ticker can be a tiny sample.</div><div style={grid}>{Object.entries(metrics).map(([k,m])=><Line key={k} title={human(k)} value={m?"n="+m.n+" / "+m.eligible+" eligible · "+m.unknown+" unknown":"Unknown"} note={m?"p50 "+ms(m.p50_ms)+" / p95 "+ms(m.p95_ms):"No bound timing sample"}/>)}</div></section>;
++}
++function Content({data}){
++ return <div>
++  <div role="status" style={{color:accent}}>Saved evidence · {human(data.status)}{data.partial?" · display projection incomplete":""} · as of {clock(data.observedAt)}</div>
++  <div>{data.ticker} · Exact selected cycle {data.cycleId} · PM events {data.matched==null?"Unknown":data.matched} / returned {data.returned}{data.capped?" · bounded display cap reached":""}</div>
++  <div style={{color:muted}}>Read-only retained PM-event window. Non-PM discovery is not enumerated in V1. No order, provider call or execution authority.</div>
++  <Batch batch={data.batch}/>
++  {data.events.map(e=><Event key={e.event_id} event={e}/>)}
++  {!data.events.length&&<div role="status" style={{marginTop:8,color:muted}}>{data.matched===0?"No matched PM events in this verified scoped window; this is not proof the stock was never discovered.":"PM-event trace unavailable or incomplete; no zero conversion or fill claim."}</div>}
++  <Metrics metrics={data.metrics}/>
++  <details style={{marginTop:8}}><summary>Retained source receipts</summary><div style={grid}>{Object.entries(data.sourceReceipts).map(([k,v])=><Line key={k} title={human(k)} value={human(v.status)} note={v.rows==null?"Rows unknown":v.rows+" returned local record(s)"}/>)}</div></details>
++ </div>;
++}
++export default function OpportunityTimeline({cycleId,ticker,scanClock}){
++ const session=displaySessionIdentity(),scope=opportunityScope(cycleId,ticker,scanClock);
++ const scopeKey=scope?JSON.stringify([session,scope.cycleId,scope.ticker,scope.scanClock]):null;
++ const [view,setView]=useState(null),request=useRef(null);
++ const current=view?.key===scopeKey&&scopeKey?view:null;
++ useEffect(()=>()=>{request.current?.abort();request.current=null;},[scopeKey]);
++ const close=()=>{request.current?.abort();request.current=null;setView(null);};
++ const open=async()=>{
++  if(!scope||request.current)return;
++  const controller=new AbortController();request.current=controller;
++  setView({key:scopeKey,loading:true,data:null,error:null});
++  try{
++   const response=await axios.get(API+"/execution/opportunity_timeline",{params:{cycle_id:scope.cycleId,ticker:scope.ticker,limit:OPPORTUNITY_LIMIT},signal:controller.signal,timeout:12000});
++   if(controller.signal.aborted||request.current!==controller||displaySessionIdentity()!==session)return;
++   const data=projectOpportunity(response?.data,scope);
++   setView({key:scopeKey,loading:false,data,error:data?null:"Timeline receipt invalid or wrong scope. No event or fill inferred."});
++  }catch{
++   if(!controller.signal.aborted&&request.current===controller&&displaySessionIdentity()===session)setView({key:scopeKey,loading:false,data:null,error:"Saved timeline unavailable. No event or fill inferred."});
++  }finally{if(request.current===controller)request.current=null;}
++ };
++ return <div style={{marginTop:10,minWidth:0}} onClick={e=>e.stopPropagation()}>
++  <button type="button" data-testid="opportunity-timeline-toggle" style={{...button,opacity:scope?1:.55}} disabled={!scope} aria-expanded={!!current} aria-label={current?"Close Opportunity Timeline":"Open Opportunity Timeline"} onClick={current?close:open}>
++    {current?"CLOSE OPPORTUNITY TIMELINE":"OPPORTUNITY TIMELINE"}
++  </button>
++  {!scope&&<span style={{color:muted,marginLeft:8}}>Exact saved Core cycle identity unavailable.</span>}
++  {current&&<div style={pane} aria-label="Opportunity Timeline" aria-busy={current.loading}>
++   {current.loading?<div role="status">Reading exact saved cycle and selected ticker…</div>:current.error?<div role="alert">{current.error}</div>:<Content data={current.data}/>}
++   {!current.loading&&<button type="button" style={{...button,marginTop:8}} onClick={open}>REFRESH SAVED TIMELINE</button>}
++  </div>}
++ </div>;
++}
+diff --git a/frontend/src/components/OpportunityTimelineFixture.json b/frontend/src/components/OpportunityTimelineFixture.json
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/OpportunityTimelineFixture.json
+@@ -0,0 +1 @@
++{"full_all":{"ok":true,"cycle_id":"synthetic-cycle-1","ticker":null,"display_receipt":{"version":"OPPORTUNITY_TIMELINE_V1","scope":"EXACT_RETAINED_CYCLE_PM_EVENT_WINDOW","status":"OBSERVED_SCOPE_ONLY","observed_at":"2026-12-30T23:26:45.700640+00:00","read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"source_receipts":{"scan":{"status":"RETAINED_WINDOW","rows":1},"funnel_cycle":{"status":"RETAINED_WINDOW","rows":1},"funnel_events":{"status":"VERIFIED_RETAINED_IMMUTABLE_PACKET","rows":3},"public_trades":{"status":"RETAINED_WINDOW","rows":2}},"limit":50,"returned":3,"matched_pm_events":3,"display_capped":false,"non_pm_discovery_enumerated":false},"batch":{"core":{"status":"OBSERVED","basis":"PRE_SNAPSHOT_INSERT","at":"2026-12-01T14:00:00+00:00","timing":{"scope":"PRE_SNAPSHOT_INSERT","candidate_ready_at":"2026-12-01T14:00:00+00:00","as_of":"2026-12-01T14:00:00+00:00","elapsed_sec":10,"stage_times_sec":{"discovery_and_analysis":8,"quote_overlay":0},"aggregate_includes_substages":["discovery_and_analysis"]}},"qualification":{"status":"OBSERVED","basis":"LOCAL_STRATEGY_QUALIFICATION_BEFORE_PERSISTENCE_NOT_PM_OR_FILL","at":"2026-12-01T14:00:04+00:00","elapsed_ms":4000,"stages":{"lottery_qualification":{"elapsed_ms":2000,"rows":1}}},"pm":{"status":"OBSERVED","basis":"PM_BATCH_GENERATED_NOT_PER_TICKER_APPROVAL","at":"2026-12-01T14:00:06+00:00"},"handoff":{"status":"OBSERVED","basis":"LOCAL_PM_TO_EQUITY_STAGE_NOT_FILL","pm_returned_at":"2026-12-01T14:00:06+00:00","equity_started_at":"2026-12-01T14:00:10+00:00","equity_returned_at":"2026-12-01T14:00:15+00:00","elapsed_seconds":4,"execution_elapsed_seconds":5},"full_cycle":{"status":"OBSERVED","basis":"LOCAL_BATCH_STAGE_ELAPSED_OVERLAP_NOT_ADDITIVE","at":"2026-12-01T14:00:15+00:00","stages_sec":{"core_scan":10,"strategy_screeners":4,"portfolio_manager":2,"public_equity_execution":5}}},"events":[{"event_id":"960f6fe45e670feab4ed465fa99d3fd2","ticker":"ABC","strategy_id":"core","pm_action":"STARTER","discovery":{"status":"OBSERVED_TICKER_MEMBERSHIP","basis":"CORE_BATCH_MEMBERSHIP_NOT_FIRST_SEEN","at":"2026-12-01T14:00:00+00:00","count":1},"qualification":{"status":"OBSERVED_TICKER_MEMBERSHIP","basis":"SPECIALIST_BATCH_MEMBERSHIP_NOT_LANE_QUALIFICATION","at":"2026-12-01T14:00:04+00:00","count":1},"pm":{"status":"OBSERVED","basis":"EXACT_PM_BATCH_GENERATED_NOT_INDIVIDUAL_APPROVAL","at":"2026-12-01T14:00:06+00:00"},"equity_route":{"status":"SUBMITTED","basis":"IMMUTABLE_V2_ROUTE_ACK_NOT_FILL","order_id":"8c5f5d17-7e06-56e2-8a2d-03de4fc2d9db","trade_binding_status":"EXACT"},"batch_quote":{"status":"OBSERVED_DIAGNOSTIC","basis":"PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE","quote_time":"2026-12-01T14:00:00+00:00","response_received_at":"2026-12-01T14:00:10+00:00","age_seconds":10,"provider_data_state":"PROVIDER_STALE_BID_ASK"},"trade":{"local_ack_record":{"status":"OBSERVED","basis":"LOCAL_POST_ACK_TRADE_RECORD_NOT_BROKER_SUBMIT","at":"2026-12-01T14:00:12+00:00"},"dispatch_quote":{"status":"OBSERVED","basis":"PROVIDER_EXECUTABLE_QUOTE_CLOCK_NOT_RESPONSE_TIME","at":"2026-12-01T14:00:10+00:00","limit_price":3.5},"request_timing":{"status":"OBSERVED","basis":"LOCAL_API_REQUEST_STOPWATCH_NOT_WIRE","at":"2026-12-01T14:00:10+00:00","elapsed_ms":1000,"attempts":[{"phase":"preflight","attempt":1,"state":"HTTP_RESPONSE_RECEIVED","offset_ms":0,"http_status":200,"queue_ms":120,"dispatch_check_ms":null,"transport_ms":20},{"phase":"placement","attempt":1,"state":"HTTP_RESPONSE_RECEIVED","offset_ms":250,"http_status":200,"queue_ms":200,"dispatch_check_ms":1,"transport_ms":20}]},"latest_fill":{"status":"FILLED","basis":"LOCAL_VALIDATION_OF_BOUND_BROKER_CUMULATIVE_QUANTITY","validated_at":"2026-12-01T14:00:17+00:00","receipt_basis":"DIRECT_ORDER","broker_cumulative_fill_at":"2026-12-01T14:00:13+00:00","broker_fill_time_basis":"BROKER_EXECUTIONS","cumulative_quantity":2,"receipt_status":"FILLED"},"first_positive_observation":{"status":"OBSERVED","basis":"LOCAL_VALIDATION_OF_BOUND_BROKER_CUMULATIVE_QUANTITY","validated_at":"2026-12-01T14:00:17+00:00","receipt_basis":"DIRECT_ORDER","broker_cumulative_fill_at":"2026-12-01T14:00:13+00:00","broker_fill_time_basis":"BROKER_EXECUTIONS","cumulative_quantity":2,"receipt_status":"FILLED"}},"options_detail_status":"NOT_IMPLEMENTED_IN_V1"},{"event_id":"de502a55604d26cb9eef136457fae4e7","ticker":"DEF","strategy_id":"core","pm_action":"ACCUMULATE","discovery":{"status":"OBSERVED_TICKER_MEMBERSHIP","basis":"CORE_BATCH_MEMBERSHIP_NOT_FIRST_SEEN","at":"2026-12-01T14:00:00+00:00","count":1},"qualification":{"status":"NOT_IN_RETAINED_BATCH","basis":"SPECIALIST_BATCH_MEMBERSHIP_NOT_LANE_QUALIFICATION","at":null,"count":0},"pm":{"status":"OBSERVED","basis":"EXACT_PM_BATCH_GENERATED_NOT_INDIVIDUAL_APPROVAL","at":"2026-12-01T14:00:06+00:00"},"equity_route":{"status":"SUBMITTED","basis":"IMMUTABLE_V2_ROUTE_ACK_NOT_FILL","order_id":"066f2489-40d1-541f-a49f-87249acd9e84","trade_binding_status":"EXACT"},"batch_quote":{"status":"UNVERIFIED","basis":"PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE","quote_time":null,"response_received_at":null,"age_seconds":null,"provider_data_state":null},"trade":{"local_ack_record":{"status":"OBSERVED","basis":"LOCAL_POST_ACK_TRADE_RECORD_NOT_BROKER_SUBMIT","at":"2026-12-01T14:00:12+00:00"},"dispatch_quote":{"status":"OBSERVED","basis":"PROVIDER_EXECUTABLE_QUOTE_CLOCK_NOT_RESPONSE_TIME","at":"2026-12-01T14:00:10+00:00","limit_price":3.5},"request_timing":{"status":"OBSERVED","basis":"LOCAL_API_REQUEST_STOPWATCH_NOT_WIRE","at":"2026-12-01T14:00:10+00:00","elapsed_ms":1000,"attempts":[{"phase":"preflight","attempt":1,"state":"HTTP_RESPONSE_RECEIVED","offset_ms":0,"http_status":200,"queue_ms":120,"dispatch_check_ms":null,"transport_ms":20},{"phase":"placement","attempt":1,"state":"HTTP_RESPONSE_RECEIVED","offset_ms":250,"http_status":200,"queue_ms":100,"dispatch_check_ms":1,"transport_ms":20}]},"latest_fill":{"status":"PARTIAL","basis":"LOCAL_VALIDATION_OF_BOUND_BROKER_CUMULATIVE_QUANTITY","validated_at":"2026-12-01T14:00:17+00:00","receipt_basis":"DIRECT_ORDER","broker_cumulative_fill_at":"2026-12-01T14:00:13+00:00","broker_fill_time_basis":"BROKER_EXECUTIONS","cumulative_quantity":2,"receipt_status":"PARTIALLY_FILLED"},"first_positive_observation":{"status":"OBSERVED","basis":"LOCAL_VALIDATION_OF_BOUND_BROKER_CUMULATIVE_QUANTITY","validated_at":"2026-12-01T14:00:17+00:00","receipt_basis":"DIRECT_ORDER","broker_cumulative_fill_at":"2026-12-01T14:00:13+00:00","broker_fill_time_basis":"BROKER_EXECUTIONS","cumulative_quantity":2,"receipt_status":"PARTIALLY_FILLED"}},"options_detail_status":"NOT_IMPLEMENTED_IN_V1"},{"event_id":"f060c5faa954c29f9db7b96476c4ec8b","ticker":"GHI","strategy_id":"core","pm_action":"WATCH","discovery":{"status":"OBSERVED_TICKER_MEMBERSHIP","basis":"CORE_BATCH_MEMBERSHIP_NOT_FIRST_SEEN","at":"2026-12-01T14:00:00+00:00","count":1},"qualification":{"status":"NOT_IN_RETAINED_BATCH","basis":"SPECIALIST_BATCH_MEMBERSHIP_NOT_LANE_QUALIFICATION","at":null,"count":0},"pm":{"status":"OBSERVED","basis":"EXACT_PM_BATCH_GENERATED_NOT_INDIVIDUAL_APPROVAL","at":"2026-12-01T14:00:06+00:00"},"equity_route":{"status":"NOT_ATTEMPTED","basis":"PM_NOT_APPROVED"},"batch_quote":{"status":"UNVERIFIED","basis":"PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE","quote_time":null,"response_received_at":null,"age_seconds":null,"provider_data_state":null},"trade":null,"options_detail_status":"NOT_IMPLEMENTED_IN_V1"}],"metrics":{"public_preflight_queue":{"n":2,"eligible":2,"unknown":0,"p50_ms":120,"p95_ms":120,"basis":"NEAREST_RANK_RETAINED_VISIBLE_SCOPE_NOT_LIVE_LATENCY"},"public_placement_queue":{"n":2,"eligible":2,"unknown":0,"p50_ms":100,"p95_ms":200,"basis":"NEAREST_RANK_RETAINED_VISIBLE_SCOPE_NOT_LIVE_LATENCY"}}},"full_ticker":{"ok":true,"cycle_id":"synthetic-cycle-1","ticker":"ABC","display_receipt":{"version":"OPPORTUNITY_TIMELINE_V1","scope":"EXACT_RETAINED_CYCLE_PM_EVENT_WINDOW","status":"OBSERVED_SCOPE_ONLY","observed_at":"2026-12-30T23:26:45.706384+00:00","read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"source_receipts":{"scan":{"status":"RETAINED_WINDOW","rows":1},"funnel_cycle":{"status":"RETAINED_WINDOW","rows":1},"funnel_events":{"status":"VERIFIED_RETAINED_IMMUTABLE_PACKET","rows":3},"public_trades":{"status":"RETAINED_WINDOW","rows":1}},"limit":50,"returned":1,"matched_pm_events":1,"display_capped":false,"non_pm_discovery_enumerated":false},"batch":{"core":{"status":"OBSERVED","basis":"PRE_SNAPSHOT_INSERT","at":"2026-12-01T14:00:00+00:00","timing":{"scope":"PRE_SNAPSHOT_INSERT","candidate_ready_at":"2026-12-01T14:00:00+00:00","as_of":"2026-12-01T14:00:00+00:00","elapsed_sec":10,"stage_times_sec":{"discovery_and_analysis":8,"quote_overlay":0},"aggregate_includes_substages":["discovery_and_analysis"]}},"qualification":{"status":"OBSERVED","basis":"LOCAL_STRATEGY_QUALIFICATION_BEFORE_PERSISTENCE_NOT_PM_OR_FILL","at":"2026-12-01T14:00:04+00:00","elapsed_ms":4000,"stages":{"lottery_qualification":{"elapsed_ms":2000,"rows":1}}},"pm":{"status":"OBSERVED","basis":"PM_BATCH_GENERATED_NOT_PER_TICKER_APPROVAL","at":"2026-12-01T14:00:06+00:00"},"handoff":{"status":"OBSERVED","basis":"LOCAL_PM_TO_EQUITY_STAGE_NOT_FILL","pm_returned_at":"2026-12-01T14:00:06+00:00","equity_started_at":"2026-12-01T14:00:10+00:00","equity_returned_at":"2026-12-01T14:00:15+00:00","elapsed_seconds":4,"execution_elapsed_seconds":5},"full_cycle":{"status":"OBSERVED","basis":"LOCAL_BATCH_STAGE_ELAPSED_OVERLAP_NOT_ADDITIVE","at":"2026-12-01T14:00:15+00:00","stages_sec":{"core_scan":10,"strategy_screeners":4,"portfolio_manager":2,"public_equity_execution":5}}},"events":[{"event_id":"960f6fe45e670feab4ed465fa99d3fd2","ticker":"ABC","strategy_id":"core","pm_action":"STARTER","discovery":{"status":"OBSERVED_TICKER_MEMBERSHIP","basis":"CORE_BATCH_MEMBERSHIP_NOT_FIRST_SEEN","at":"2026-12-01T14:00:00+00:00","count":1},"qualification":{"status":"OBSERVED_TICKER_MEMBERSHIP","basis":"SPECIALIST_BATCH_MEMBERSHIP_NOT_LANE_QUALIFICATION","at":"2026-12-01T14:00:04+00:00","count":1},"pm":{"status":"OBSERVED","basis":"EXACT_PM_BATCH_GENERATED_NOT_INDIVIDUAL_APPROVAL","at":"2026-12-01T14:00:06+00:00"},"equity_route":{"status":"SUBMITTED","basis":"IMMUTABLE_V2_ROUTE_ACK_NOT_FILL","order_id":"8c5f5d17-7e06-56e2-8a2d-03de4fc2d9db","trade_binding_status":"EXACT"},"batch_quote":{"status":"OBSERVED_DIAGNOSTIC","basis":"PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE","quote_time":"2026-12-01T14:00:00+00:00","response_received_at":"2026-12-01T14:00:10+00:00","age_seconds":10,"provider_data_state":"PROVIDER_STALE_BID_ASK"},"trade":{"local_ack_record":{"status":"OBSERVED","basis":"LOCAL_POST_ACK_TRADE_RECORD_NOT_BROKER_SUBMIT","at":"2026-12-01T14:00:12+00:00"},"dispatch_quote":{"status":"OBSERVED","basis":"PROVIDER_EXECUTABLE_QUOTE_CLOCK_NOT_RESPONSE_TIME","at":"2026-12-01T14:00:10+00:00","limit_price":3.5},"request_timing":{"status":"OBSERVED","basis":"LOCAL_API_REQUEST_STOPWATCH_NOT_WIRE","at":"2026-12-01T14:00:10+00:00","elapsed_ms":1000,"attempts":[{"phase":"preflight","attempt":1,"state":"HTTP_RESPONSE_RECEIVED","offset_ms":0,"http_status":200,"queue_ms":120,"dispatch_check_ms":null,"transport_ms":20},{"phase":"placement","attempt":1,"state":"HTTP_RESPONSE_RECEIVED","offset_ms":250,"http_status":200,"queue_ms":200,"dispatch_check_ms":1,"transport_ms":20}]},"latest_fill":{"status":"FILLED","basis":"LOCAL_VALIDATION_OF_BOUND_BROKER_CUMULATIVE_QUANTITY","validated_at":"2026-12-01T14:00:17+00:00","receipt_basis":"DIRECT_ORDER","broker_cumulative_fill_at":"2026-12-01T14:00:13+00:00","broker_fill_time_basis":"BROKER_EXECUTIONS","cumulative_quantity":2,"receipt_status":"FILLED"},"first_positive_observation":{"status":"OBSERVED","basis":"LOCAL_VALIDATION_OF_BOUND_BROKER_CUMULATIVE_QUANTITY","validated_at":"2026-12-01T14:00:17+00:00","receipt_basis":"DIRECT_ORDER","broker_cumulative_fill_at":"2026-12-01T14:00:13+00:00","broker_fill_time_basis":"BROKER_EXECUTIONS","cumulative_quantity":2,"receipt_status":"FILLED"}},"options_detail_status":"NOT_IMPLEMENTED_IN_V1"}],"metrics":{"public_preflight_queue":{"n":1,"eligible":1,"unknown":0,"p50_ms":120,"p95_ms":120,"basis":"NEAREST_RANK_RETAINED_VISIBLE_SCOPE_NOT_LIVE_LATENCY"},"public_placement_queue":{"n":1,"eligible":1,"unknown":0,"p50_ms":200,"p95_ms":200,"basis":"NEAREST_RANK_RETAINED_VISIBLE_SCOPE_NOT_LIVE_LATENCY"}}},"partial_ticker":{"ok":true,"cycle_id":"synthetic-cycle-1","ticker":"ABC","display_receipt":{"version":"OPPORTUNITY_TIMELINE_V1","scope":"EXACT_RETAINED_CYCLE_PM_EVENT_WINDOW","status":"PARTIAL","observed_at":"2026-12-30T23:26:45.711558+00:00","read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"source_receipts":{"scan":{"status":"RETAINED_WINDOW","rows":1},"funnel_cycle":{"status":"RETAINED_WINDOW","rows":1},"funnel_events":{"status":"VERIFIED_RETAINED_IMMUTABLE_PACKET","rows":3},"public_trades":{"status":"UNAVAILABLE","rows":null}},"limit":50,"returned":1,"matched_pm_events":1,"display_capped":false,"non_pm_discovery_enumerated":false},"batch":{"core":{"status":"OBSERVED","basis":"PRE_SNAPSHOT_INSERT","at":"2026-12-01T14:00:00+00:00","timing":{"scope":"PRE_SNAPSHOT_INSERT","candidate_ready_at":"2026-12-01T14:00:00+00:00","as_of":"2026-12-01T14:00:00+00:00","elapsed_sec":10,"stage_times_sec":{"discovery_and_analysis":8,"quote_overlay":0},"aggregate_includes_substages":["discovery_and_analysis"]}},"qualification":{"status":"OBSERVED","basis":"LOCAL_STRATEGY_QUALIFICATION_BEFORE_PERSISTENCE_NOT_PM_OR_FILL","at":"2026-12-01T14:00:04+00:00","elapsed_ms":4000,"stages":{"lottery_qualification":{"elapsed_ms":2000,"rows":1}}},"pm":{"status":"OBSERVED","basis":"PM_BATCH_GENERATED_NOT_PER_TICKER_APPROVAL","at":"2026-12-01T14:00:06+00:00"},"handoff":{"status":"OBSERVED","basis":"LOCAL_PM_TO_EQUITY_STAGE_NOT_FILL","pm_returned_at":"2026-12-01T14:00:06+00:00","equity_started_at":"2026-12-01T14:00:10+00:00","equity_returned_at":"2026-12-01T14:00:15+00:00","elapsed_seconds":4,"execution_elapsed_seconds":5},"full_cycle":{"status":"OBSERVED","basis":"LOCAL_BATCH_STAGE_ELAPSED_OVERLAP_NOT_ADDITIVE","at":"2026-12-01T14:00:15+00:00","stages_sec":{"core_scan":10,"strategy_screeners":4,"portfolio_manager":2,"public_equity_execution":5}}},"events":[{"event_id":"960f6fe45e670feab4ed465fa99d3fd2","ticker":"ABC","strategy_id":"core","pm_action":"STARTER","discovery":{"status":"OBSERVED_TICKER_MEMBERSHIP","basis":"CORE_BATCH_MEMBERSHIP_NOT_FIRST_SEEN","at":"2026-12-01T14:00:00+00:00","count":1},"qualification":{"status":"OBSERVED_TICKER_MEMBERSHIP","basis":"SPECIALIST_BATCH_MEMBERSHIP_NOT_LANE_QUALIFICATION","at":"2026-12-01T14:00:04+00:00","count":1},"pm":{"status":"OBSERVED","basis":"EXACT_PM_BATCH_GENERATED_NOT_INDIVIDUAL_APPROVAL","at":"2026-12-01T14:00:06+00:00"},"equity_route":{"status":"SUBMITTED","basis":"IMMUTABLE_V2_ROUTE_ACK_NOT_FILL","order_id":"8c5f5d17-7e06-56e2-8a2d-03de4fc2d9db","trade_binding_status":"UNVERIFIED"},"batch_quote":{"status":"OBSERVED_DIAGNOSTIC","basis":"PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE","quote_time":"2026-12-01T14:00:00+00:00","response_received_at":"2026-12-01T14:00:10+00:00","age_seconds":10,"provider_data_state":"PROVIDER_STALE_BID_ASK"},"trade":null,"options_detail_status":"NOT_IMPLEMENTED_IN_V1"}],"metrics":{"public_preflight_queue":{"n":0,"eligible":1,"unknown":1,"p50_ms":null,"p95_ms":null,"basis":"NEAREST_RANK_RETAINED_VISIBLE_SCOPE_NOT_LIVE_LATENCY"},"public_placement_queue":{"n":0,"eligible":1,"unknown":1,"p50_ms":null,"p95_ms":null,"basis":"NEAREST_RANK_RETAINED_VISIBLE_SCOPE_NOT_LIVE_LATENCY"}}},"observed_empty":{"ok":true,"cycle_id":"synthetic-cycle-1","ticker":"ZZZ","display_receipt":{"version":"OPPORTUNITY_TIMELINE_V1","scope":"EXACT_RETAINED_CYCLE_PM_EVENT_WINDOW","status":"OBSERVED_SCOPE_ONLY","observed_at":"2026-12-30T23:26:45.715912+00:00","read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"source_receipts":{"scan":{"status":"RETAINED_WINDOW","rows":1},"funnel_cycle":{"status":"RETAINED_WINDOW","rows":1},"funnel_events":{"status":"VERIFIED_RETAINED_IMMUTABLE_PACKET","rows":3},"public_trades":{"status":"NOT_REQUESTED","rows":null}},"limit":50,"returned":0,"matched_pm_events":0,"display_capped":false,"non_pm_discovery_enumerated":false},"batch":{"core":{"status":"OBSERVED","basis":"PRE_SNAPSHOT_INSERT","at":"2026-12-01T14:00:00+00:00","timing":{"scope":"PRE_SNAPSHOT_INSERT","candidate_ready_at":"2026-12-01T14:00:00+00:00","as_of":"2026-12-01T14:00:00+00:00","elapsed_sec":10,"stage_times_sec":{"discovery_and_analysis":8,"quote_overlay":0},"aggregate_includes_substages":["discovery_and_analysis"]}},"qualification":{"status":"OBSERVED","basis":"LOCAL_STRATEGY_QUALIFICATION_BEFORE_PERSISTENCE_NOT_PM_OR_FILL","at":"2026-12-01T14:00:04+00:00","elapsed_ms":4000,"stages":{"lottery_qualification":{"elapsed_ms":2000,"rows":1}}},"pm":{"status":"OBSERVED","basis":"PM_BATCH_GENERATED_NOT_PER_TICKER_APPROVAL","at":"2026-12-01T14:00:06+00:00"},"handoff":{"status":"OBSERVED","basis":"LOCAL_PM_TO_EQUITY_STAGE_NOT_FILL","pm_returned_at":"2026-12-01T14:00:06+00:00","equity_started_at":"2026-12-01T14:00:10+00:00","equity_returned_at":"2026-12-01T14:00:15+00:00","elapsed_seconds":4,"execution_elapsed_seconds":5},"full_cycle":{"status":"OBSERVED","basis":"LOCAL_BATCH_STAGE_ELAPSED_OVERLAP_NOT_ADDITIVE","at":"2026-12-01T14:00:15+00:00","stages_sec":{"core_scan":10,"strategy_screeners":4,"portfolio_manager":2,"public_equity_execution":5}}},"events":[],"metrics":{"public_preflight_queue":{"n":0,"eligible":0,"unknown":0,"p50_ms":null,"p95_ms":null,"basis":"NEAREST_RANK_RETAINED_VISIBLE_SCOPE_NOT_LIVE_LATENCY"},"public_placement_queue":{"n":0,"eligible":0,"unknown":0,"p50_ms":null,"p95_ms":null,"basis":"NEAREST_RANK_RETAINED_VISIBLE_SCOPE_NOT_LIVE_LATENCY"}}},"unavailable":{"ok":false,"cycle_id":"synthetic-cycle-1","ticker":"ABC","display_receipt":{"version":"OPPORTUNITY_TIMELINE_V1","scope":"EXACT_RETAINED_CYCLE_PM_EVENT_WINDOW","status":"UNAVAILABLE","observed_at":"2026-12-30T23:26:45.721754+00:00","read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"source_receipts":{"scan":{"status":"UNAVAILABLE","rows":null},"funnel_cycle":{"status":"UNAVAILABLE","rows":null},"funnel_events":{"status":"NOT_REQUESTED","rows":null},"public_trades":{"status":"NOT_REQUESTED","rows":null}},"limit":50,"returned":0,"matched_pm_events":null,"display_capped":false,"non_pm_discovery_enumerated":false},"batch":{"core":{"status":"UNVERIFIED","basis":"PRE_SNAPSHOT_INSERT","at":null,"timing":null},"qualification":{"status":"UNVERIFIED","basis":"LOCAL_STRATEGY_QUALIFICATION_BEFORE_PERSISTENCE_NOT_PM_OR_FILL","at":null,"elapsed_ms":null,"stages":{}},"pm":{"status":"UNVERIFIED","basis":"PM_BATCH_GENERATED_NOT_PER_TICKER_APPROVAL","at":null},"handoff":{"status":"NOT_OBSERVED","basis":"LOCAL_PM_TO_EQUITY_STAGE_NOT_FILL","pm_returned_at":null,"equity_started_at":null,"equity_returned_at":null,"elapsed_seconds":null,"execution_elapsed_seconds":null},"full_cycle":{"status":"UNVERIFIED","basis":"LOCAL_BATCH_STAGE_ELAPSED_OVERLAP_NOT_ADDITIVE","at":null,"stages_sec":{}}},"events":[],"metrics":{"public_preflight_queue":{"n":0,"eligible":0,"unknown":0,"p50_ms":null,"p95_ms":null,"basis":"NEAREST_RANK_RETAINED_VISIBLE_SCOPE_NOT_LIVE_LATENCY"},"public_placement_queue":{"n":0,"eligible":0,"unknown":0,"p50_ms":null,"p95_ms":null,"basis":"NEAREST_RANK_RETAINED_VISIBLE_SCOPE_NOT_LIVE_LATENCY"}}},"watch":{"ok":true,"cycle_id":"synthetic-cycle-1","ticker":"GHI","display_receipt":{"version":"OPPORTUNITY_TIMELINE_V1","scope":"EXACT_RETAINED_CYCLE_PM_EVENT_WINDOW","status":"OBSERVED_SCOPE_ONLY","observed_at":"2026-12-30T23:26:45.724699+00:00","read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"source_receipts":{"scan":{"status":"RETAINED_WINDOW","rows":1},"funnel_cycle":{"status":"RETAINED_WINDOW","rows":1},"funnel_events":{"status":"VERIFIED_RETAINED_IMMUTABLE_PACKET","rows":3},"public_trades":{"status":"NOT_REQUESTED","rows":null}},"limit":50,"returned":1,"matched_pm_events":1,"display_capped":false,"non_pm_discovery_enumerated":false},"batch":{"core":{"status":"OBSERVED","basis":"PRE_SNAPSHOT_INSERT","at":"2026-12-01T14:00:00+00:00","timing":{"scope":"PRE_SNAPSHOT_INSERT","candidate_ready_at":"2026-12-01T14:00:00+00:00","as_of":"2026-12-01T14:00:00+00:00","elapsed_sec":10,"stage_times_sec":{"discovery_and_analysis":8,"quote_overlay":0},"aggregate_includes_substages":["discovery_and_analysis"]}},"qualification":{"status":"OBSERVED","basis":"LOCAL_STRATEGY_QUALIFICATION_BEFORE_PERSISTENCE_NOT_PM_OR_FILL","at":"2026-12-01T14:00:04+00:00","elapsed_ms":4000,"stages":{"lottery_qualification":{"elapsed_ms":2000,"rows":1}}},"pm":{"status":"OBSERVED","basis":"PM_BATCH_GENERATED_NOT_PER_TICKER_APPROVAL","at":"2026-12-01T14:00:06+00:00"},"handoff":{"status":"OBSERVED","basis":"LOCAL_PM_TO_EQUITY_STAGE_NOT_FILL","pm_returned_at":"2026-12-01T14:00:06+00:00","equity_started_at":"2026-12-01T14:00:10+00:00","equity_returned_at":"2026-12-01T14:00:15+00:00","elapsed_seconds":4,"execution_elapsed_seconds":5},"full_cycle":{"status":"OBSERVED","basis":"LOCAL_BATCH_STAGE_ELAPSED_OVERLAP_NOT_ADDITIVE","at":"2026-12-01T14:00:15+00:00","stages_sec":{"core_scan":10,"strategy_screeners":4,"portfolio_manager":2,"public_equity_execution":5}}},"events":[{"event_id":"f060c5faa954c29f9db7b96476c4ec8b","ticker":"GHI","strategy_id":"core","pm_action":"WATCH","discovery":{"status":"OBSERVED_TICKER_MEMBERSHIP","basis":"CORE_BATCH_MEMBERSHIP_NOT_FIRST_SEEN","at":"2026-12-01T14:00:00+00:00","count":1},"qualification":{"status":"NOT_IN_RETAINED_BATCH","basis":"SPECIALIST_BATCH_MEMBERSHIP_NOT_LANE_QUALIFICATION","at":null,"count":0},"pm":{"status":"OBSERVED","basis":"EXACT_PM_BATCH_GENERATED_NOT_INDIVIDUAL_APPROVAL","at":"2026-12-01T14:00:06+00:00"},"equity_route":{"status":"NOT_ATTEMPTED","basis":"PM_NOT_APPROVED"},"batch_quote":{"status":"UNVERIFIED","basis":"PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE","quote_time":null,"response_received_at":null,"age_seconds":null,"provider_data_state":null},"trade":null,"options_detail_status":"NOT_IMPLEMENTED_IN_V1"}],"metrics":{"public_preflight_queue":{"n":0,"eligible":0,"unknown":0,"p50_ms":null,"p95_ms":null,"basis":"NEAREST_RANK_RETAINED_VISIBLE_SCOPE_NOT_LIVE_LATENCY"},"public_placement_queue":{"n":0,"eligible":0,"unknown":0,"p50_ms":null,"p95_ms":null,"basis":"NEAREST_RANK_RETAINED_VISIBLE_SCOPE_NOT_LIVE_LATENCY"}}}}
+diff --git a/frontend/src/components/OpportunityTimelineReceipt.js b/frontend/src/components/OpportunityTimelineReceipt.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/OpportunityTimelineReceipt.js
+@@ -0,0 +1,196 @@
++import { canonicalUtcReceiptClock, browserUtcReceiptClock } from "./UtcReceiptClock";
++
++export const OPPORTUNITY_LIMIT=50;
++const object=x=>x&&typeof x==="object"&&!Array.isArray(x);
++const label=x=>typeof x==="string"&&/^[A-Za-z0-9_.:-]{1,100}$/.test(x)?x:null;
++const id=x=>typeof x==="string"&&/^[A-Za-z0-9_.:+-]{1,200}$/.test(x)?x:null;
++const ticker=x=>typeof x==="string"&&/^[A-Z0-9][A-Z0-9.-]{0,11}$/.test(x)?x:null;
++const count=x=>Number.isSafeInteger(x)&&x>=0?x:null;
++const number=x=>typeof x==="number"&&Number.isFinite(x)&&x>=0?x:null;
++const positive=x=>number(x)>0?x:null;
++const scopeVersion="OPPORTUNITY_TIMELINE_V1",scopeBasis="EXACT_RETAINED_CYCLE_PM_EVENT_WINDOW";
++const summaryBasis="NEAREST_RANK_RETAINED_VISIBLE_SCOPE_NOT_LIVE_LATENCY";
++const states=["OBSERVED","UNVERIFIED","NOT_OBSERVED","PARTIAL","NOT_APPLICABLE","NOT_ATTEMPTED","NOT_SUBMITTED","SUBMITTED","AMBIGUOUS","OBSERVED_TICKER_MEMBERSHIP","NOT_IN_RETAINED_BATCH","FILLED"];
++const sourceStates=["RETAINED_WINDOW","UNAVAILABLE","NOT_REQUESTED","AMBIGUOUS","CAPPED_OR_UNVERIFIED","VERIFIED_RETAINED_IMMUTABLE_PACKET"];
++const sources=["scan","funnel_cycle","funnel_events","public_trades"];
++const stageKeys=["discovery_and_analysis","signal_collection","signal_aggregation","fundamentals","candidate_filter","quote_overlay","risk_target_squeeze","options","analyst_batch","learning_weights","analysis_merge_and_hygiene","v32_enrichment","regime_snapshot","trade_score_attachment","signature_and_freshness","candidate_ledger"];
++const qualificationKeys=["scan_and_lottery_source","lottery_qualification","options_discovery_and_contracts","pharma_qualification","earnings_research","sec_research","deduplication","stop_enrichment","lifecycle_preview"];
++const fullCycleKeys=["core_scan","lottery_scan","pharma_scan","pharma_shock_scan","strategy_screeners","accountant_research","strategy_performance_ledger","portfolio_manager","pm_brain_memory","options_desk_candidates","candidate_ledger","strategy_contracts_shadow","public_equity_execution","options_execution","stale_execution_retry_queue","stale_execution_retry_resolution","execution_funnel","telegram_dispatch"];
++const partialStatuses=["PARTIALLY_FILLED","CANCELLED","CANCELED","EXPIRED","REJECTED","FAILED","PENDING_CANCEL","QUEUED_CANCELLED","PENDING_REPLACE","REPLACED"];
++const fillBases=["DIRECT_ORDER","DIRECT_ORDER_AFTER_CANCEL","ORDER_SEARCH_FALLBACK","PORTFOLIO_FALLBACK"];
++
++const sortedStageMap=(raw,keys,value)=>object(raw)?Object.fromEntries(Object.entries(raw).filter(([k])=>keys.includes(k)).flatMap(([k,v])=>{const projected=value(v);return projected!=null?[[k,projected]]:[];})):{};
++const unknown=(basis)=>({status:"UNVERIFIED",basis,at:null});
++const canonical=value=>canonicalUtcReceiptClock(value);
++
++export function opportunityScope(cycleId,symbol,scanClock){
++ const clock=canonical(scanClock);
++ return id(cycleId)&&ticker(symbol)&&clock&&clock<=browserUtcReceiptClock(Date.now())?{cycleId,ticker:symbol,scanClock:clock}:null;
++}
++export function projectOpportunity(data,expected,now=Date.now()){
++ const r=data?.display_receipt,observed=canonical(r?.observed_at),current=browserUtcReceiptClock(now);
++ if(!expected||!object(data)||data.cycle_id!==expected.cycleId||data.ticker!==expected.ticker||
++  !object(r)||r.version!==scopeVersion||r.scope!==scopeBasis||!["OBSERVED_SCOPE_ONLY","PARTIAL","UNAVAILABLE"].includes(r.status)||
++  !observed||!current||observed>current||r.read_only!==true||r.execution_effect!=="none"||r.provider_calls!==0||r.population_complete!==false||
++  r.non_pm_discovery_enumerated!==false||r.limit!==OPPORTUNITY_LIMIT||typeof r.display_capped!=="boolean"||
++  !Array.isArray(data.events)||count(r.returned)!==data.events.length||r.returned>r.limit||
++  (r.matched_pm_events!==null&&count(r.matched_pm_events)==null)||
++  (r.matched_pm_events===null?(r.returned!==0||r.display_capped):r.returned!==Math.min(r.limit,r.matched_pm_events)||r.display_capped!==(r.matched_pm_events>r.limit))||
++  (data.ok!==true&&!(data.ok===false&&r.status==="UNAVAILABLE"&&!r.returned))||
++  data.events.some(e=>!object(e)||e.ticker!==expected.ticker))return null;
++ let partial=false;
++ const clock=v=>{const c=canonical(v);return c&&c<=observed?c:null;};
++ const coreClock=clock(data.batch?.core?.at);
++ if(coreClock&&coreClock!==expected.scanClock)return null;
++ const stage=(raw,basis,allowed=states)=>{
++  if(!object(raw)||raw.basis!==basis||!allowed.includes(raw.status)){partial=true;return unknown(basis);}
++  const at=clock(raw.at);
++  if(raw.at!=null&&!at){partial=true;return unknown(basis);}
++  return {status:raw.status,basis,at};
++ };
++ const rawBatch=object(data.batch)?data.batch:{};
++ const core=stage(rawBatch.core,"PRE_SNAPSHOT_INSERT",["OBSERVED","UNVERIFIED"]);
++ const timing=rawBatch.core?.timing;
++ if(core.status==="OBSERVED"&&core.at&&object(timing)&&timing.scope==="PRE_SNAPSHOT_INSERT"&&clock(timing.candidate_ready_at)===core.at&&clock(timing.as_of)&&clock(timing.as_of)>=core.at&&number(timing.elapsed_sec)!=null&&Array.isArray(timing.aggregate_includes_substages)&&timing.aggregate_includes_substages.length===1&&timing.aggregate_includes_substages[0]==="discovery_and_analysis"){
++  const elapsed=number(timing.elapsed_sec),stages=sortedStageMap(timing.stage_times_sec,stageKeys,v=>number(v)!=null&&v<=elapsed?v:null);
++  if(Object.keys(stages).length===Object.keys(timing.stage_times_sec||{}).length&&number(stages.discovery_and_analysis)!=null)core.timing={elapsed_sec:elapsed,stages};
++ }
++ if(core.status==="OBSERVED"&&!core.timing){core.status="UNVERIFIED";partial=true;}
++ const qualification=stage(rawBatch.qualification,"LOCAL_STRATEGY_QUALIFICATION_BEFORE_PERSISTENCE_NOT_PM_OR_FILL",["OBSERVED","UNVERIFIED"]);
++ const q=rawBatch.qualification;
++ if(qualification.status==="OBSERVED"&&qualification.at&&coreClock&&qualification.at>=coreClock&&number(q.elapsed_ms)!=null){
++  const elapsed=number(q.elapsed_ms);
++  const stages=sortedStageMap(q.stages,qualificationKeys,v=>object(v)&&number(v.elapsed_ms)!=null&&v.elapsed_ms<=elapsed?{elapsed_ms:v.elapsed_ms,rows:count(v.rows)}:null);
++  if(Object.keys(stages).length===Object.keys(q.stages||{}).length)qualification.timing={elapsed_ms:elapsed,stages};
++ }
++ if(qualification.status==="OBSERVED"&&!qualification.timing){qualification.status="UNVERIFIED";partial=true;}
++ const pmBatch=stage(rawBatch.pm,"PM_BATCH_GENERATED_NOT_PER_TICKER_APPROVAL",["OBSERVED","UNVERIFIED"]);
++ if(pmBatch.status==="OBSERVED"&&(!pmBatch.at||!coreClock||pmBatch.at<coreClock||qualification.status==="OBSERVED"&&qualification.at>pmBatch.at)){pmBatch.status="UNVERIFIED";pmBatch.at=null;partial=true;}
++ const h=rawBatch.handoff;
++ const handoff=stage(h,"LOCAL_PM_TO_EQUITY_STAGE_NOT_FILL",["OBSERVED","PARTIAL","NOT_OBSERVED"]);
++ const pmReturned=clock(h?.pm_returned_at),equityStarted=clock(h?.equity_started_at),equityReturned=clock(h?.equity_returned_at);
++ if(pmReturned&&pmBatch.at&&pmReturned>=pmBatch.at)handoff.pm_returned_at=pmReturned;
++ if(["OBSERVED","PARTIAL"].includes(handoff.status)&&handoff.pm_returned_at&&equityStarted&&equityStarted>=pmReturned&&number(h.elapsed_seconds)!=null){
++  handoff.equity_started_at=equityStarted;handoff.elapsed_seconds=number(h.elapsed_seconds);
++  if(handoff.status==="OBSERVED"&&equityReturned&&equityReturned>=equityStarted&&number(h.execution_elapsed_seconds)!=null){
++   handoff.equity_returned_at=equityReturned;handoff.execution_elapsed_seconds=number(h.execution_elapsed_seconds);
++  }else if(handoff.status==="OBSERVED"){handoff.status="PARTIAL";partial=true;}
++ }else if(["OBSERVED","PARTIAL"].includes(handoff.status)){handoff.status="UNVERIFIED";partial=true;}
++ const full=stage(rawBatch.full_cycle,"LOCAL_BATCH_STAGE_ELAPSED_OVERLAP_NOT_ADDITIVE",["OBSERVED","UNVERIFIED"]);
++ if(full.status==="OBSERVED"&&full.at&&coreClock&&full.at>=coreClock){
++  const timings=sortedStageMap(rawBatch.full_cycle.stages_sec,fullCycleKeys,number);
++  if(Object.keys(timings).length===Object.keys(rawBatch.full_cycle.stages_sec||{}).length)full.stages=timings;
++ }
++ if(full.status==="OBSERVED"&&!full.stages){full.status="UNVERIFIED";partial=true;}
++ const sourceReceipts=Object.fromEntries(sources.map(key=>{
++  const s=r.source_receipts?.[key];
++  if(!object(s)||!sourceStates.includes(s.status)||(s.rows!==null&&count(s.rows)==null)){partial=true;return [key,{status:"UNVERIFIED",rows:null}];}
++  return [key,{status:s.status,rows:count(s.rows)}];
++ }));
++ function membership(raw,basis,at){
++  const m=stage(raw,basis,["OBSERVED_TICKER_MEMBERSHIP","NOT_IN_RETAINED_BATCH","UNVERIFIED"]);
++  const n=count(raw?.count);
++  if(m.status==="OBSERVED_TICKER_MEMBERSHIP"&&m.at&&m.at===at&&n>0)m.count=n;
++  else if(m.status==="NOT_IN_RETAINED_BATCH"&&n===0&&at&&!m.at)m.count=0;
++  else if(m.status!=="UNVERIFIED"){partial=true;return unknown(basis);}
++  return m;
++ }
++ function request(raw,ack){
++  const basis="LOCAL_API_REQUEST_STOPWATCH_NOT_WIRE";
++  const s=stage(raw,basis,["OBSERVED","UNVERIFIED"]);
++  if(s.status!=="OBSERVED")return s;
++  const elapsed=number(raw.elapsed_ms);
++  if(elapsed==null||!s.at||!ack||s.at>ack||!pmBatch.at||s.at<pmBatch.at||!Array.isArray(raw.attempts)||raw.attempts.length<1||raw.attempts.length>20){partial=true;return unknown(basis);}
++  const attempts=raw.attempts.map(a=>{
++   if(!object(a)||!["preflight","placement"].includes(a.phase)||!["NO_TRANSPORT_INVOCATION","TRANSPORT_INVOKED_OUTCOME_UNKNOWN","HTTP_RESPONSE_RECEIVED"].includes(a.state)||
++      !Number.isInteger(a.attempt)||a.attempt<1||a.attempt>3||number(a.offset_ms)==null||a.offset_ms>elapsed)return null;
++   const fields=["queue_ms","dispatch_check_ms","transport_ms"];
++   if(fields.some(k=>a[k]!=null&&(number(a[k])==null||a[k]>elapsed))||
++    (a.state==="HTTP_RESPONSE_RECEIVED"?!(Number.isInteger(a.http_status)&&a.http_status>=100&&a.http_status<=599):a.http_status!=null)||
++    (a.state==="NO_TRANSPORT_INVOCATION"&&a.transport_ms!=null))return null;
++   return {phase:a.phase,attempt:a.attempt,state:a.state,offset_ms:a.offset_ms,http_status:a.http_status,...Object.fromEntries(fields.map(k=>[k,number(a[k])]))};
++  });
++  if(attempts.some(a=>a==null)){partial=true;return unknown(basis);}
++  return {...s,elapsed_ms:elapsed,attempts};
++ }
++ function fill(raw,ack,first=false,latest=null){
++  const basis="LOCAL_VALIDATION_OF_BOUND_BROKER_CUMULATIVE_QUANTITY";
++  if(!object(raw)||raw.basis!==basis||!(first?raw.status==="OBSERVED":["FILLED","PARTIAL"].includes(raw.status))){
++   if(raw?.status&&!["UNVERIFIED","NOT_OBSERVED"].includes(raw.status))partial=true;
++   return unknown(basis);
++  }
++  const validated=clock(raw.validated_at),qty=positive(raw.cumulative_quantity),status=raw.receipt_status;
++  const receiptOk=fillBases.includes(raw.receipt_basis)&&(first?status==="FILLED"||partialStatuses.includes(status):raw.status==="FILLED"?status==="FILLED":partialStatuses.includes(status));
++  if(!ack||!validated||validated<ack||!qty||!receiptOk||(first&&(!latest?.validated_at||validated>latest.validated_at||qty>latest.cumulative_quantity))){partial=true;return unknown(basis);}
++  const broker=clock(raw.broker_cumulative_fill_at);
++  const brokerValid=broker&&broker<=validated&&["BROKER_FILLED_AT","BROKER_EXECUTIONS"].includes(raw.broker_fill_time_basis);
++  return {status:raw.status,basis,validated_at:validated,cumulative_quantity:qty,receipt_status:status,receipt_basis:raw.receipt_basis,
++    broker_cumulative_fill_at:brokerValid?broker:null,broker_fill_time_basis:brokerValid?raw.broker_fill_time_basis:null};
++ }
++ function projectTrade(raw,route){
++  if(raw==null)return null;
++  if(!object(raw)||route.status!=="SUBMITTED"||route.trade_binding_status!=="EXACT"){partial=true;return null;}
++  const ack=stage(raw.local_ack_record,"LOCAL_POST_ACK_TRADE_RECORD_NOT_BROKER_SUBMIT",["OBSERVED","UNVERIFIED"]);
++  if(ack.status==="OBSERVED"&&(!ack.at||!pmBatch.at||ack.at<pmBatch.at)){ack.at=null;ack.status="UNVERIFIED";partial=true;}
++  const ackClock=ack.status==="OBSERVED"?ack.at:null;
++  const quote=stage(raw.dispatch_quote,"PROVIDER_EXECUTABLE_QUOTE_CLOCK_NOT_RESPONSE_TIME",["OBSERVED","UNVERIFIED"]);
++  if(quote.status==="OBSERVED"&&quote.at&&ackClock&&quote.at<=ackClock)quote.limit_price=positive(raw.dispatch_quote.limit_price);
++  else if(quote.status==="OBSERVED"){quote.status="UNVERIFIED";quote.at=null;partial=true;}
++  const latest=fill(raw.latest_fill,ackClock);
++  const first=fill(raw.first_positive_observation,ackClock,true,latest);
++  return {local_ack_record:ack,dispatch_quote:quote,request_timing:request(raw.request_timing,ackClock),latest_fill:latest,first_positive_observation:first};
++ }
++ function batchQuote(raw){
++  const basis="PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE";
++  if(!object(raw)||raw.basis!==basis||!["OBSERVED_DIAGNOSTIC","UNVERIFIED","NOT_ATTEMPTED"].includes(raw.status)){partial=true;return {status:"UNVERIFIED",basis};}
++  if(raw.status!=="OBSERVED_DIAGNOSTIC")return {status:raw.status,basis};
++  const quote=clock(raw.quote_time),response=clock(raw.response_received_at),age=number(raw.age_seconds),state=label(raw.provider_data_state);
++  if(!response||quote&&quote>response||(raw.quote_time!=null&&!quote)||(raw.age_seconds!=null&&age==null)||(!quote&&age!=null)){
++    partial=true;return {status:"UNVERIFIED",basis};
++  }
++  return {status:raw.status,basis,quote_time:quote,response_received_at:response,age_seconds:age,provider_data_state:state};
++ }
++ const ids=new Map();
++ for(const e of data.events){const key=id(e.event_id);if(key)ids.set(key,(ids.get(key)||0)+1);}
++ const events=data.events.flatMap(e=>{
++  if(!id(e.event_id)||ids.get(e.event_id)!==1){partial=true;return [];}
++  const pm=stage(e.pm,"EXACT_PM_BATCH_GENERATED_NOT_INDIVIDUAL_APPROVAL",["OBSERVED","UNVERIFIED"]);
++  if(pm.status==="OBSERVED"&&(!pm.at||pm.at!==pmBatch.at)){pm.status="UNVERIFIED";pm.at=null;partial=true;}
++  const routeBases=["DUPLICATE_PM_TICKER","NO_BOUND_PUBLIC_EQUITY_ROUTE","PM_NOT_APPROVED","IMMUTABLE_V2_ROUTE_ACK_NOT_FILL","CONTRADICTORY_SUBMISSION_EVIDENCE","IMMUTABLE_V2_ROUTE_STATE_NOT_FILL","IMMUTABLE_V2_ROUTE_OUTCOME_UNVERIFIED","PM_DECISION_BINDING_UNVERIFIED"];
++  const rr=e.equity_route;
++  let route={status:"UNVERIFIED",basis:"PM_DECISION_BINDING_UNVERIFIED"};
++  if(object(rr)&&routeBases.includes(rr.basis)&&["AMBIGUOUS","NOT_APPLICABLE","NOT_ATTEMPTED","NOT_SUBMITTED","UNVERIFIED","SUBMITTED"].includes(rr.status)){
++   route={status:rr.status,basis:rr.basis,reason:label(rr.reason),trade_binding_status:["EXACT","AMBIGUOUS","UNVERIFIED"].includes(rr.trade_binding_status)?rr.trade_binding_status:null};
++   if(rr.status==="SUBMITTED"){
++    if(pm.status==="OBSERVED"&&["STARTER","ACCUMULATE"].includes(e.pm_action)&&rr.basis==="IMMUTABLE_V2_ROUTE_ACK_NOT_FILL"&&id(rr.order_id))route.order_id=rr.order_id;
++    else{partial=true;route={status:"UNVERIFIED",basis:"PM_DECISION_BINDING_UNVERIFIED"};}
++   }
++  }else partial=true;
++  return [{event_id:e.event_id,ticker:e.ticker,strategy_id:label(e.strategy_id),pm_action:pm.status==="OBSERVED"?label(e.pm_action):null,
++    discovery:membership(e.discovery,"CORE_BATCH_MEMBERSHIP_NOT_FIRST_SEEN",coreClock),qualification:membership(e.qualification,"SPECIALIST_BATCH_MEMBERSHIP_NOT_LANE_QUALIFICATION",qualification.at),
++    pm,equity_route:route,batch_quote:batchQuote(e.batch_quote),trade:projectTrade(e.trade,route),options_detail_status:e.options_detail_status==="NOT_IMPLEMENTED_IN_V1"?e.options_detail_status:"UNVERIFIED"}];
++ });
++ const verifiedEventWindow=sourceReceipts.funnel_events.status==="VERIFIED_RETAINED_IMMUTABLE_PACKET";
++ if(r.matched_pm_events!==null&&(!verifiedEventWindow||sourceReceipts.funnel_events.rows<r.matched_pm_events))return null;
++ const metrics=Object.fromEntries(["public_preflight_queue","public_placement_queue"].map(k=>{
++  if(r.status==="UNAVAILABLE")return [k,null];
++  const m=data.metrics?.[k];
++  const n=count(m?.n),eligible=count(m?.eligible),un=count(m?.unknown),p50=number(m?.p50_ms),p95=number(m?.p95_ms);
++  const actualEligible=events.filter(e=>e.equity_route.status==="SUBMITTED").length;
++  const phase=k==="public_preflight_queue"?"preflight":"placement";
++  const totals=events.filter(e=>e.equity_route.status==="SUBMITTED").flatMap(e=>{
++   const req=e.trade?.request_timing;
++   const attempts=req?.attempts?.filter(a=>a.phase===phase);
++   return req?.status==="OBSERVED"&&attempts?.length&&attempts.every(a=>a.queue_ms!=null)?[attempts.reduce((sum,a)=>sum+a.queue_ms,0)]:[];
++  }).sort((a,b)=>a-b);
++  const rank=f=>totals.length?totals[Math.ceil(f*totals.length)-1]:null;
++  const equal=(a,b)=>a===b||(a!=null&&b!=null&&Math.abs(a-b)<1e-9);
++  if(!object(m)||m.basis!==summaryBasis||n==null||n!==totals.length||!equal(p50,rank(.5))||!equal(p95,rank(.95))||eligible!==actualEligible||un!==eligible-n||
++    (n===0?(m.p50_ms!==null||m.p95_ms!==null):p50==null||p95==null||p95<p50)){
++   partial=true;return [k,null];
++  }
++  return [k,{n,eligible,unknown:un,p50_ms:p50,p95_ms:p95}];
++ }));
++ return {ok:data.ok===true,cycleId:data.cycle_id,ticker:data.ticker,status:r.status,observedAt:observed,partial,returned:r.returned,matched:r.matched_pm_events,capped:r.display_capped,
++  batch:{core,qualification,pm:pmBatch,handoff,full_cycle:full},sourceReceipts,events,metrics};
++}
+diff --git a/frontend/src/components/ScannerDisplay.test.jsx b/frontend/src/components/ScannerDisplay.test.jsx
+--- a/frontend/src/components/ScannerDisplay.test.jsx
++++ b/frontend/src/components/ScannerDisplay.test.jsx
+@@ -602,3 +602,114 @@
+   expect(after).toBe(initial);
+   expect(changed).toBe(initial+1);
+ });
++
++const opportunities=require("./OpportunityTimelineFixture.json");
++const {projectOpportunity}=require("./OpportunityTimelineReceipt");
++const savedCoreClock="2026-12-01T14:00:00+00:00";
++const scopeFor=symbol=>({cycleId:"synthetic-cycle-1",ticker:symbol,scanClock:"2026-12-01T14:00:00.000000Z"});
++const timelineReads=()=>axios.get.mock.calls.filter(([url])=>url==="/api/execution/opportunity_timeline");
++const timelinePane=()=>container.querySelector('[aria-label="Opportunity Timeline"]');
++async function setupTimeline(symbol="ABC",data=opportunities.full_ticker){
++  jest.setSystemTime(new Date("2026-12-31T00:00:00Z"));
++  fixtures["/scan/latest"]={cycle_id:"synthetic-cycle-1",finished_at:savedCoreClock,results:[row(symbol),row("BBB")]};
++  axios.get.mockImplementation(url=>Promise.resolve({data:url==="/api/execution/opportunity_timeline"?data:{}}));
++  await act(async()=>{root.render(<Dashboard/>);await flush();});
++  expect(timelineReads()).toHaveLength(0);
++  await click('[data-testid="result-row-'+symbol+'"]');
++  expect(timelineReads()).toHaveLength(0);
++}
++test("opportunity timeline opens actual retained backend fixture only on explicit Core row action",async()=>{
++ await setupTimeline();
++ await click('[data-testid="opportunity-timeline-toggle"]');
++ expect(timelineReads()).toHaveLength(1);
++ expect(timelineReads()[0][1]).toMatchObject({params:{cycle_id:"synthetic-cycle-1",ticker:"ABC",limit:50},timeout:12000});
++ const content=timelinePane().textContent;
++ expect(content).toContain("OBSERVED SCOPE ONLY");
++ expect(content).not.toContain("display projection incomplete");
++ expect(content).toContain("4.000 s");
++ expect(content).toContain("10.000 s");
++ expect(content).toContain("120.000 ms");
++ expect(content).toContain("PROVIDER STALE BID ASK");
++ expect(content).toContain("Latest receipt-backed cumulative fill");
++ expect(content).toContain("cumulative quantity 2");
++ expect(content).toContain("NOT IMPLEMENTED IN V1");
++ expect(content).toContain("not a fill");
++ await act(async()=>{jest.advanceTimersByTime(5000);await flush();});
++ expect(timelineReads()).toHaveLength(1);
++ await click('[data-testid="opportunity-timeline-toggle"]');
++ expect(timelinePane()).toBeNull();
++});
++test.each([["partial_ticker","ABC","No exactly bound Public trade record"],["observed_empty","ZZZ","not proof the stock was never discovered"],["unavailable","ABC","PM-event trace unavailable"],["watch","GHI","PM WATCH"]])("retained actual %s scope renders honest explicit state",async(name,symbol,phrase)=>{
++ await setupTimeline(symbol,opportunities[name]);await click('[data-testid="opportunity-timeline-toggle"]');
++ expect(timelinePane().textContent).toContain(phrase);
++ expect(timelinePane().textContent).not.toContain("cumulative quantity 2");
++ expect(timelinePane().textContent).not.toContain("display projection incomplete");
++});
++test("wrong retained cycle response cannot appear as an observed timeline; explicit refresh can recover",async()=>{
++ await setupTimeline("ABC",{...opportunities.full_ticker,cycle_id:"wrong-cycle"});
++ await click('[data-testid="opportunity-timeline-toggle"]');
++ expect(timelinePane().textContent).toContain("receipt invalid or wrong scope");
++ axios.get.mockImplementation(url=>Promise.resolve({data:url==="/api/execution/opportunity_timeline"?opportunities.full_ticker:{}}));
++ const refresh=[...timelinePane().querySelectorAll("button")].find(x=>x.textContent==="REFRESH SAVED TIMELINE");
++ await act(async()=>{refresh.click();await flush();});
++ expect(timelineReads()).toHaveLength(2);
++ expect(timelinePane().textContent).toContain("Latest receipt-backed cumulative fill");
++});
++test("opportunity request closes, aborts, and cannot leak late evidence into another selected row",async()=>{
++ await setupTimeline();
++ let settle;
++ axios.get.mockImplementation(url=>url==="/api/execution/opportunity_timeline"?new Promise(resolve=>{settle=resolve;}):Promise.resolve({data:{}}));
++ await click('[data-testid="opportunity-timeline-toggle"]');
++ expect(timelinePane().getAttribute("aria-busy")).toBe("true");
++ const signal=timelineReads()[0][1].signal;
++ await click('[data-testid="result-row-BBB"]');
++ expect(signal.aborted).toBe(true);
++ await act(async()=>{settle({data:opportunities.full_ticker});await flush();});
++ expect(timelinePane()).toBeNull();
++ expect(timelineReads()).toHaveLength(1);
++});
++test("legacy Core snapshot missing exact cycle cannot trigger latest-by-ticker timeline",async()=>{
++ axios.get.mockResolvedValue({data:{}});
++ await act(async()=>{root.render(<Dashboard/>);await flush();});await click('[data-testid="result-row-AAA"]');
++ expect(container.querySelector('[data-testid="opportunity-timeline-toggle"]').disabled).toBe(true);
++ expect(timelineReads()).toHaveLength(0);
++});
++test("projection rejects cross-ticker, future clock, wrong counts and non-read-only receipt",()=>{
++ const now=Date.parse("2026-12-31T00:00:00Z");
++ const full=opportunities.full_ticker, expected=scopeFor("ABC");
++ expect(projectOpportunity(full,expected,now).partial).toBe(false);
++ for (const changes of [{ticker:"BBB"},{cycle_id:"other"},{display_receipt:{...full.display_receipt,provider_calls:1}},{display_receipt:{...full.display_receipt,returned:0}},{display_receipt:{...full.display_receipt,observed_at:"2027-01-01T00:00:00Z"}},{events:[{...full.events[0],ticker:"BBB"}]}]){
++  expect(projectOpportunity({...full,...changes},expected,now)).toBeNull();
++ }
++});
++test("malformed fill chronology remains unknown while bound decision and valid quote are retained",()=>{
++ const full=opportunities.full_ticker,e=full.events[0];
++ const view=projectOpportunity({...full,events:[{...e,trade:{...e.trade,latest_fill:{...e.trade.latest_fill,validated_at:"2026-12-01T13:00:00Z"}}}]},scopeFor("ABC"),Date.parse("2026-12-31T00:00:00Z"));
++ expect(view.partial).toBe(true);expect(view.events[0].pm_action).toBe("STARTER");
++ expect(view.events[0].trade.latest_fill.status).toBe("UNVERIFIED");
++ expect(view.events[0].trade.first_positive_observation.status).toBe("UNVERIFIED");
++ expect(view.events[0].trade.dispatch_quote.limit_price).toBe(3.5);
++});
++test("scope change suppresses late response even if promise ignores request abort",async()=>{
++ await setupTimeline();
++ let settle;
++ axios.get.mockImplementation(url=>url==="/api/execution/opportunity_timeline"?new Promise(resolve=>{settle=resolve;}):Promise.resolve({data:{}}));
++ await click('[data-testid="opportunity-timeline-toggle"]');
++ const signal=timelineReads()[0][1].signal;
++ axios.defaults.headers.common.Authorization="different-operator-session";
++ await act(async()=>{root.render(<Dashboard/>);await flush();});
++ expect(signal.aborted).toBe(true);
++ await act(async()=>{settle({data:opportunities.full_ticker});await flush();});
++ expect(timelinePane()).toBeNull();
++});
++test("duplicate events and mismatched aggregate sample cannot produce a false timing metric",()=>{
++ const full=opportunities.full_ticker,e=full.events[0],at=Date.parse("2026-12-31T00:00:00Z");
++ const duplicates=projectOpportunity({...full,events:[e,e,{...e,event_id:"different-event",equity_route:{status:"NOT_ATTEMPTED",basis:"PM_NOT_APPROVED"},pm_action:"WATCH",trade:null}],display_receipt:{...full.display_receipt,returned:3,matched_pm_events:3}},scopeFor("ABC"),at);
++ expect(duplicates.partial).toBe(true);
++ expect(duplicates.events.map(x=>x.event_id)).toEqual(["different-event"]);
++ expect(duplicates.metrics.public_preflight_queue).toBeNull();
++ const wrong=projectOpportunity({...full,metrics:{...full.metrics,public_preflight_queue:{...full.metrics.public_preflight_queue,p50_ms:1}}},scopeFor("ABC"),at);
++ expect(wrong.partial).toBe(true);
++ expect(wrong.metrics.public_preflight_queue).toBeNull();
++ expect(wrong.metrics.public_placement_queue.p50_ms).toBe(200);
++});
