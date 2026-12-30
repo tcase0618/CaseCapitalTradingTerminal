@@ -1,0 +1,1805 @@
+diff --git a/frontend/src/components/CaseCourtOwnedAudit.test.jsx b/frontend/src/components/CaseCourtOwnedAudit.test.jsx
+--- a/frontend/src/components/CaseCourtOwnedAudit.test.jsx
++++ b/frontend/src/components/CaseCourtOwnedAudit.test.jsx
+@@ -54,11 +54,12 @@
+   jest.useRealTimers();
+ });
+ 
+-const trial = { ticker: "AAPL", case_id: "aapl-1", judge: { advisory_posture: "COURT_SUPPORTS_PM", affirmative_defense_classes: "bad", dispositive_flags: [null] }, defense: { points: [null] }, prosecution: { points: {} }, witnesses: {}, appeal_triggers: {}, mini_trials: [null, { name: "DATA", missing_required: {} }], exhibits: [null, { key: "a", claims: [null] }] };
++const trial = { ticker: "AAPL", case_id: "aapl-1", session_id:"latest-1", judge: { advisory_posture: "COURT_SUPPORTS_PM", affirmative_defense_classes: "bad", dispositive_flags: [null] }, defense: { points: [null] }, prosecution: { points: {} }, witnesses: {}, appeal_triggers: {}, mini_trials: [null, { name: "DATA", missing_required: {} }], exhibits: [null, { key: "a", claims: [null] }] };
+ const fixture = url => {
+   if (url.includes("/sessions")) return { sessions: [null, { session_id: "historical", trials: 1 }] };
+   if (url.includes("/record")) return { rows: {}, graded: 0 };
+-  return { session_id: "latest-1", trials: [null, trial], source: "persisted", summary: {} };
++  const sid=new URL(url,"https://test.invalid").searchParams.get("session_id")||"latest-1";
++  return {ok:true,mode:"advisory_only",session_id:sid,trials:[null,{...trial,session_id:sid}],source:"persisted",summary:{authority:"READ_ONLY_NO_EXECUTION",trials:2}};
+ };
+ 
+ test("all Court tabs tolerate malformed nested evidence arrays; record is deferred", async () => {
+@@ -116,9 +117,90 @@
+ });
+ 
+ test("RUN COURT remains an explicit manual command with original params", async () => {
+-  axios.post.mockResolvedValue({ data: { session_id: "historical", trials: [trial], summary: {} } });
++  axios.post.mockResolvedValue({ data: {ok:true,mode:"advisory_only",session_id:"historical",generated_at:new Date().toISOString(),trials:[{...trial,session_id:"historical"}],summary:{authority:"READ_ONLY_NO_EXECUTION",trials:1}} });
+   await mount();
+   expect(axios.post).not.toHaveBeenCalled();
+   await click("RUN COURT");
+   expect(axios.post.mock.calls).toEqual([["/api/case_court/refresh", null, { params: { limit: 30 }, timeout: 30000 }]]);
+ });
++
++const caseRow=(ticker,id,sid,detail="DETAIL",overrides={})=>({ticker,case_id:id,session_id:sid,judge:{advisory_posture:"COURT_SUPPORTS_PM",detail},...overrides});
++const docket=(sid,trials,overrides={})=>({ok:true,mode:"advisory_only",session_id:sid,source:"persisted",summary:{authority:"READ_ONLY_NO_EXECUTION",trials:trials.length},trials,...overrides});
++const pending=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {resolve,promise};};
++const sessionOptions={ok:true,sessions:[{session_id:"history-A",trials:1},{session_id:"history-B",trials:1}]};
++const fixtureCourt=(url)=>{
++ if(url.includes("/sessions"))return sessionOptions;
++ if(url.includes("/record"))return {ok:true,days:30,rows:[],graded:0,open_trials:0};
++ const sid=new URL(url,"https://test.invalid").searchParams.get("session_id")||"latest";
++ return docket(sid,[caseRow(sid==="latest"?"NEW":"HIST",sid+"-case",sid,sid+" DETAIL")]);
++};
++test("J112 wrong historical envelope does not show latest docket under requested historical session",async()=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/sessions")?sessionOptions:docket("latest",[caseRow("WRONG","wrong","latest")])}));
++ await mount();await change(container.querySelector("select"),"history-A");
++ expect(container.textContent).not.toContain("JUDGE RULING / WRONG");
++ expect(container.textContent).toContain("Court display unavailable");
++ expect(container.querySelector("select").value).toBe("history-A");
++});
++test("J112 late RUN COURT result cannot replace a newer selected session visit",async()=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:fixtureCourt(url)}));
++ const p=pending();axios.post.mockReturnValue(p.promise);
++ await mount();await click("RUN COURT");await change(container.querySelector("select"),"history-A");
++ await act(async()=>{p.resolve({data:docket("old-run",[caseRow("WRONG","old","old-run")],{generated_at:new Date().toISOString()})});await flush();});
++ expect(container.querySelector("select").value).toBe("history-A");
++ expect(container.textContent).not.toContain("JUDGE RULING / WRONG");
++ expect(container.textContent).toContain("history-A DETAIL");
++});
++test("J112 same ticker distinct case IDs select exact case instead of first ticker donor",async()=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/sessions")?sessionOptions:docket("latest",[caseRow("ABC","one","latest","ONE CASE"),caseRow("ABC","two","latest","TWO CASE")])}));
++ await mount();
++ const rows=[...container.querySelectorAll("button")].filter(b=>b.textContent.includes("$ABC"));
++ expect(rows).toHaveLength(2);await act(async()=>rows[1].click());
++ expect(container.textContent).toContain("TWO CASE");expect(container.textContent).not.toContain("ONE CASE");
++});
++test("J112 malformed or wrong-row session keeps valid neighboring case without crash",async()=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/sessions")?sessionOptions:docket("latest",[caseRow("GOOD","good","latest","VALID DETAIL"),caseRow("WRONG","wrong","history-A","WRONG DETAIL"),caseRow("MAL","mal","latest",{bad:1},{pm_action:{bad:2},pm_score:{bad:3},judge:{advisory_posture:"COURT_SUPPORTS_PM",detail:{bad:4}},defense:{score:{bad:5},points:[{label:{bad:6}}]}})])}));
++ await mount();
++ expect(container.textContent).toContain("GOOD");expect(container.textContent).toContain("MAL");
++ expect(container.textContent).not.toContain("$WRONG");
++ await act(async()=>[...container.querySelectorAll("button")].find(b=>b.textContent.includes("$MAL")).click());
++ expect(container.textContent).not.toContain("[object Object]");expect(container.textContent).toContain("incomplete");
++});
++test("J112 missing record/source is unknown rather than zero, failed missing session not empty success",async()=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/sessions")?sessionOptions:{ok:true,mode:"advisory_only",session_id:"history-A",source:"persisted",stale:true,reason:"session_not_found",summary:{trials:0,decision_grade:0,supports_pm:0},trials:[]}}));
++ await mount();await change(container.querySelector("select"),"history-A");
++ expect(container.textContent).toContain("Court display unavailable");
++ expect(container.textContent).toContain("SUPPORTS PM: --");
++ expect(container.textContent).toContain("DATA HOLDS: --");
++});
++test("J112 malformed grade boolean must not become a loss or a win",async()=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/record")?{ok:true,days:30,graded:2,rows:[{ticker:"GOOD",case_id:"g",session_id:"latest",horizon:"7d",win:true,return_pct:1},{ticker:"BAD",case_id:"b",session_id:"latest",horizon:"7d",win:"false",return_pct:3}]}:fixtureCourt(url)}));
++ await mount();await click("ADVISORY ALIGNMENT");
++ expect(container.textContent).toContain("$GOOD");
++ expect(container.textContent).not.toContain("$BADWIN");
++ expect(container.textContent).toContain("Court record incomplete");
++});
++test("J112 warm bad same-session receipt retains only that session, not another historical docket",async()=>{
++ let bad=false;
++ axios.get.mockImplementation(url=>{if(url.includes("/sessions"))return Promise.resolve({data:sessionOptions});return Promise.resolve({data:bad?docket("WRONG",[caseRow("WRONG","bad","WRONG")]):fixtureCourt(url)});});
++ await mount();await change(container.querySelector("select"),"history-A");expect(container.textContent).toContain("history-A DETAIL");
++ bad=true;await advance(60000);
++ expect(container.textContent).toContain("history-A DETAIL");expect(container.textContent).toContain("Court display unavailable");expect(container.textContent).not.toContain("JUDGE RULING / WRONG");
++ await change(container.querySelector("select"),"history-B");
++ expect(container.textContent).not.toContain("history-A DETAIL");
++});
++test("J112 valid manual run retains exact returned scope while latest read is pending",async()=>{
++ axios.get.mockImplementation(url=>url.includes("session_id=run-1")?new Promise(()=>{}):Promise.resolve({data:fixtureCourt(url)}));
++ axios.post.mockResolvedValue({data:docket("run-1",[caseRow("VALID","v","run-1","RUN DETAIL")],{generated_at:new Date().toISOString()})});
++ await mount();await click("RUN COURT");
++ expect(container.querySelector("select").value).toBe("run-1");expect(container.textContent).toContain("RUN DETAIL");
++ expect(axios.post).toHaveBeenCalledTimes(1);
++});
++test("J112 switching auth session discards old selected scope and late manual result",async()=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:fixtureCourt(url)}));
++ const p=pending();axios.post.mockReturnValue(p.promise);
++ await mount();await change(container.querySelector("select"),"history-A");await click("RUN COURT");
++ axios.defaults.headers.common.Authorization="NEW-AUTH-SESSION";axios.get.mockClear();await mount();
++ await act(async()=>{p.resolve({data:docket("OLD",[caseRow("OLD","old","OLD")],{generated_at:new Date().toISOString()})});await flush();});
++ expect(container.querySelector("select").value).toBe("");expect(container.textContent).not.toContain("JUDGE RULING / OLD");
++ expect(axios.get.mock.calls.some(([url])=>url.includes("session_id=history-A"))).toBe(false);
++});
+diff --git a/frontend/src/components/CaseCourtPage.jsx b/frontend/src/components/CaseCourtPage.jsx
+--- a/frontend/src/components/CaseCourtPage.jsx
++++ b/frontend/src/components/CaseCourtPage.jsx
+@@ -1,14 +1,16 @@
+-import { useEffect, useMemo, useState } from "react";
++import { useEffect, useMemo, useRef, useState } from "react";
+ import axios from "axios";
+ import useDisplayResource, { displayResource } from "../hooks/useDisplayResource";
+ import { FileText, Gavel, RefreshCw, Scale, ShieldAlert, ShieldCheck } from "lucide-react";
+ import { API } from "../config";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ import { DataConfidenceStrip } from "./Institutional";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
++import { courtSessions, courtDocket, courtRecord, courtValue, courtNumber } from "./CourtDisplayReceipt";
+ 
+ const { accent, accent2, muted, labelLight, hairline, cardBg, cardBgHi } = tokens;
+ 
+-const postureColors = {
++const postureColors = Object.assign(Object.create(null), {
+   COURT_SUPPORTS_PM: "#4ade80",
+   BULLISH_WATCH: "#fbbf24",
+   EVIDENCE_CONFLICT: "#a78bfa",
+@@ -19,52 +21,62 @@
+   MISTRIAL: "#ef4444",
+   DIRECTED_VERDICT_PROSECUTION: "#fb7185",
+   NOT_APPLICABLE: "#8b949e",
+-};
++});
+ 
+ export default function CaseCourtPage() {
+-  const [data, setData] = useState(null);
+-  const [selectedTicker, setSelectedTicker] = useState(null);
+-  const [selectedSession, setSelectedSession] = useState("");
++  const sessionIdentity=displaySessionIdentity();
++  const [selectedCase, setSelectedCase] = useState(null);
++  const [selection,setSelection]=useState({identity:sessionIdentity,value:""});
++  const selectedSession=selection.identity===sessionIdentity?selection.value:"";
++  const setSelectedSession=value=>setSelection({identity:sessionIdentity,value});
++  const [manualData, setManualData] = useState(null);
+   const [tab, setTab] = useState("DOCKET");
+   const [refreshing, setRefreshing] = useState(false);
+   const [error, setError] = useState(null);
++  const scope=JSON.stringify([sessionIdentity,selectedSession]);
++  const visit=useRef(0),action=useRef(null),mounted=useRef(false),lastGood=useRef(null);
++  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;action.current=null;};},[]);
++  useEffect(()=>{lastGood.current=null;setManualData(null);setSelectedCase(null);setSelection({identity:sessionIdentity,value:""});setError(null);action.current=null;setRefreshing(false);visit.current++;},[sessionIdentity]);
+   const sessionRead = useDisplayResource(`${API}/case_court/sessions?limit=16`, 60000);
+   const latestRead = useDisplayResource(
+     `${API}/case_court/latest?limit=30${selectedSession ? `&session_id=${encodeURIComponent(selectedSession)}` : ""}`,
+     60000
+   );
+-  const sessions = courtRows(sessionRead.data?.sessions);
+-  const loading = latestRead.loading;
++  const sessionProjection=useMemo(()=>courtSessions(sessionRead.data),[sessionRead.data]);
++  const sessions=sessionProjection.rows;
++  const projection=useMemo(()=>courtDocket(latestRead.data,selectedSession),[latestRead.data,selectedSession]);
++  useEffect(()=>{if(projection)lastGood.current={scope,data:projection};},[projection,scope]);
++  const manual=manualData?.scope===scope?manualData.data:null;
++  const data=projection || (lastGood.current?.scope===scope?lastGood.current.data:null) || manual;
++  const loading = latestRead.loading && !data;
++  const unavailable = Boolean(latestRead.error || (latestRead.data!=null&&!projection) || (!loading&&!data));
+   const readError = latestRead.error || sessionRead.error;
+-  useEffect(() => { setData(latestRead.data); }, [latestRead.data]);
+-  const loadSessions = () => sessionRead.refresh();
++  const loadSessions = () => sessionRead.refreshAfterMutation ? sessionRead.refreshAfterMutation() : sessionRead.refresh();
+   const loadRecord = () => displayResource(`${API}/case_court/record?days=30`, 300000).refresh(true);
++  const selectSession=value=>{visit.current++;setSelectedSession(value);setSelectedCase(null);setManualData(null);setError(null);};
+ 
+   const refreshCourt = async () => {
+-    if (refreshing) return;
+-    setRefreshing(true);
+-    setError(null);
++    if (action.current) return;
++    const token={},started=Date.now(),priorVisit=visit.current;
++    action.current=token;setRefreshing(true);setError(null);
++    const current=()=>mounted.current&&action.current===token&&displaySessionIdentity()===sessionIdentity;
+     try {
+       const { data: payload } = await axios.post(`${API}/case_court/refresh`, null, { params: { limit: 30 }, timeout: 30000 });
+-      setData(payload);
+-      if (payload.session_id) setSelectedSession(payload.session_id);
+-      const rows = courtRows(payload?.trials);
+-      setSelectedTicker(prev => prev && rows.some(r => r.ticker === prev) ? prev : rows[0]?.ticker || null);
+-      await loadSessions();
+-      await loadRecord();
++      if(!current()||visit.current!==priorVisit)return;
++      const next=courtDocket(payload,"",true,started);
++      if(!next){setError("Court run not confirmed; retained docket unchanged.");return;}
++      const nextScope=JSON.stringify([sessionIdentity,next.session_id]);
++      visit.current++;setSelectedSession(next.session_id);setSelectedCase(null);setManualData({scope:nextScope,data:next});
++      await loadSessions();await loadRecord();
+     } catch (e) {
+-      setError(e.message || "Case Court refresh failed");
++      if(current()&&visit.current===priorVisit)setError(typeof e?.message==="string"?e.message:"Case Court refresh failed");
+     } finally {
+-      setRefreshing(false);
++      if(current()){action.current=null;setRefreshing(false);}
+     }
+   };
+ 
+-  const trials = useMemo(() => courtRows(data?.trials), [data]);
+-  const summary = data?.summary || {};
+-  const selected = useMemo(
+-    () => trials.find(t => t.ticker === selectedTicker) || trials[0] || null,
+-    [trials, selectedTicker]
+-  );
++  const trials=data?.trials||[],summary=data?.summary||{};
++  const selected=trials.find(t=>selectedCase?.scope===scope&&selectedCase.caseId===t.case_id)||trials[0]||null;
+   return (
+     <CrtShell
+       title="CASE COURT"
+@@ -75,18 +87,19 @@
+         </button>
+       }
+     >
+-      {(error || readError) && <div role="alert" style={errorBox}><ShieldAlert size={16} /> {error || `Court display unavailable: ${readError.message}. Last successful data retained where available.`}</div>}
++      {(error || readError || unavailable) && <div role="alert" style={errorBox}><ShieldAlert size={16} /> {error || "Court display unavailable. Last successful same-session data retained where available."}</div>}
++      {(data?.partial || sessionProjection.partial) && <div role="status" style={errorBox}>Court response incomplete; valid observations only, unverified counts unavailable.</div>}
+ 
+       <style>{courtResponsiveCss}</style>
+       <DataConfidenceStrip
+         title="COURT EVIDENCE CONFIDENCE"
+         items={[
+           { label: "Authority", value: "READ ONLY", color: accent2 },
+-          { label: "Trials", value: summary.trials ?? trials.length, color: accent },
+-          { label: "Decision Grade", value: summary.decision_grade ?? 0, color: (summary.decision_grade || 0) ? "#4ade80" : "#fbbf24" },
+-          { label: "Contested Exhibits", value: summary.contested_exhibits ?? 0, color: "#a78bfa" },
+-          { label: "Neutralized Exhibits", value: summary.neutralized_exhibits ?? 0, color: muted },
+-          { label: "Data Holds", value: summary.requires_cleaner_data ?? 0, color: summary.requires_cleaner_data ? "#f87171" : "#4ade80" },
++          { label: "Trials", value: summary.trials ?? "--", color: accent },
++          { label: "Decision Grade", value: summary.decision_grade ?? "--", color: summary.decision_grade==null?muted:summary.decision_grade?"#4ade80":"#fbbf24" },
++          { label: "Contested Exhibits", value: summary.contested_exhibits ?? "--", color: "#a78bfa" },
++          { label: "Neutralized Exhibits", value: summary.neutralized_exhibits ?? "--", color: muted },
++          { label: "Data Holds", value: summary.requires_cleaner_data ?? "--", color: summary.requires_cleaner_data==null?muted:summary.requires_cleaner_data?"#f87171":"#4ade80" },
+           { label: "Session", value: data?.session_id ? shortId(data.session_id) : "SYNCING", color: data?.stale ? "#fbbf24" : accent2 },
+         ]}
+       />
+@@ -108,15 +121,15 @@
+           <div style={smallLabel}>COURT SESSION</div>
+           <select
+             value={selectedSession}
+-            onChange={e => {
+-              setSelectedSession(e.target.value);
+-            }}
++            aria-label="Court session"
++            onChange={e => selectSession(e.target.value)}
+             style={selectStyle}
+           >
+             <option value="">LATEST SESSION</option>
++            {selectedSession&&!sessions.some(s=>s.session_id===selectedSession)&&<option value={selectedSession}>{shortId(selectedSession)}</option>}
+             {sessions.map(s => (
+               <option key={s.session_id} value={s.session_id}>
+-                {shortDate(s.session_generated_at)} / {s.trials} cases
++                {shortDate(s.session_generated_at)} / {s.trials ?? "--"} cases
+               </option>
+             ))}
+           </select>
+@@ -124,18 +137,18 @@
+         <div style={sessionMeta}>
+           <Mini label="Session" value={data?.session_id ? shortId(data.session_id) : "--"} color={accent2} />
+           <Mini label="Source" value={data?.source || "--"} color={accent} />
+-          <Mini label="Stale" value={!data ? "UNKNOWN" : data.stale ? "YES" : "NO"} color={!data || data.stale ? "#fb7185" : "#4ade80"} />
++          <Mini label="Stale" value={!data ? "UNKNOWN" : unavailable||data.stale ? "YES" : "NO"} color={!data || unavailable||data.stale ? "#fb7185" : "#4ade80"} />
+         </div>
+       </div>
+ 
+       <div className="case-court-stats" style={statRow}>
+-        <Stat label="TRIALS" value={loading ? "--" : summary.trials ?? trials.length} sub="LATEST SCAN DOCKET" color={accent} accentBar />
+-        <Stat label="SUPPORTS PM" value={summary.supports_pm ?? 0} sub="ADVISORY ONLY" color="#4ade80" />
+-        <Stat label="WATCH ONLY" value={summary.bullish_watch ?? 0} sub="NO PM AUTHORITY" color="#fbbf24" />
+-        <Stat label="ALIGNED" value={summary.advisory_alignment_ok ?? 0} sub="ADVISORY ONLY" color="#38bdf8" />
+-        <Stat label="CONTESTED" value={summary.contested_exhibits ?? 0} sub="TWO-SIDED FACTS" color="#a78bfa" />
+-        <Stat label="PM REJECT" value={summary.pm_rejected ?? 0} sub="NO AUTHORITY" color="#fb7185" />
+-        <Stat label="DATA HOLDS" value={summary.requires_cleaner_data ?? 0} sub="CLEAN DATA FIRST" color={summary.requires_cleaner_data ? "#ef4444" : "#4ade80"} />
++        <Stat label="TRIALS" value={loading ? "--" : summary.trials ?? "--"} sub="SELECTED SESSION DOCKET" color={accent} accentBar />
++        <Stat label="SUPPORTS PM" value={summary.supports_pm ?? "--"} sub="ADVISORY ONLY" color="#4ade80" />
++        <Stat label="WATCH ONLY" value={summary.bullish_watch ?? "--"} sub="NO PM AUTHORITY" color="#fbbf24" />
++        <Stat label="ALIGNED" value={summary.advisory_alignment_ok ?? "--"} sub="ADVISORY ONLY" color="#38bdf8" />
++        <Stat label="CONTESTED" value={summary.contested_exhibits ?? "--"} sub="TWO-SIDED FACTS" color="#a78bfa" />
++        <Stat label="PM REJECT" value={summary.pm_rejected ?? "--"} sub="NO AUTHORITY" color="#fb7185" />
++        <Stat label="DATA HOLDS" value={summary.requires_cleaner_data ?? "--"} sub="CLEAN DATA FIRST" color={summary.requires_cleaner_data==null?muted:summary.requires_cleaner_data?"#ef4444":"#4ade80"} />
+       </div>
+ 
+       <div className="case-court-tabs" style={tabBar}>
+@@ -155,9 +168,10 @@
+           <div style={docket}>
+             {trials.map(t => (
+               <button
+-                key={t.case_id || t.ticker}
+-                onClick={() => setSelectedTicker(t.ticker)}
+-                style={docketRow(selected?.ticker === t.ticker, postureColors[t.judge?.advisory_posture] || muted)}
++                key={t.case_id}
++                aria-pressed={selected?.case_id===t.case_id}
++                onClick={() => setSelectedCase({scope,caseId:t.case_id})}
++                style={docketRow(selected?.case_id === t.case_id, postureColors[t.judge?.advisory_posture] || muted)}
+               >
+                 <div>
+                   <div style={tickerStyle}>${t.ticker}</div>
+@@ -229,7 +243,7 @@
+         <Mini label="Proof" value={trial.judge?.standard_of_proof?.standard || "-"} color={accent2} />
+         <Mini label="Ratio" value={trial.judge?.defense_to_prosecutor_ratio ? `${trial.judge.defense_to_prosecutor_ratio}x` : "-"} color="#a78bfa" />
+         <Mini label="Scan Age" value={trial.scan_age_hours == null ? "-" : `${trial.scan_age_hours}H`} color={trial.scan_age_hours > 26 ? "#f87171" : accent} />
+-        <Mini label="Decision Grade" value={trial.evidence_coverage?.decision_grade ? "YES" : "NO"} color={trial.evidence_coverage?.decision_grade ? "#4ade80" : "#fb7185"} />
++        <Mini label="Decision Grade" value={trial.evidence_coverage?.decision_grade===true?"YES":trial.evidence_coverage?.decision_grade===false?"NO":"UNKNOWN"} color={trial.evidence_coverage?.decision_grade===true?"#4ade80":trial.evidence_coverage?.decision_grade===false?"#fb7185":muted} />
+       </div>
+       {!!courtText(trial.judge?.affirmative_defense_classes).length && (
+         <div style={{ gridColumn: "1 / -1", ...noteBox }}>
+@@ -275,10 +289,10 @@
+ function WitnessGrid({ rows }) {
+   return (
+     <div style={witnessGrid}>
+-      {rows.map(w => {
++      {rows.map((w,i) => {
+         const color = w.stance === "BULL" ? "#4ade80" : w.stance === "BEAR" ? "#fb7185" : w.stance === "CONTESTED" ? "#a78bfa" : "#fbbf24";
+         return (
+-          <div key={w.name} style={witnessCard}>
++          <div key={`${w.name}-${i}`} style={witnessCard}>
+             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+               {w.stance === "BULL" ? <ShieldCheck size={15} color={color} /> : <ShieldAlert size={15} color={color} />}
+               <span style={{ color: labelLight, fontWeight: 900, letterSpacing: "0.12em", fontSize: 11 }}>{w.name}</span>
+@@ -313,18 +327,18 @@
+         <div style={noteBox}>{docs.clerk_notes}</div>
+         <div style={{ ...noteBox, color: accent2 }}>{docs.evidence_standard}</div>
+         <div style={coverageGrid}>
+-          <Mini label="Applicable" value={`${coverage.scored ?? coverage.scored_exhibits ?? 0}/${coverage.applicable ?? coverage.applicable_exhibits ?? 0}`} color={accent2} />
+-          <Mini label="Required Missing" value={coverage.missing_required ?? 0} color={coverage.missing_required ? "#fb7185" : "#4ade80"} />
+-          <Mini label="Decision Grade" value={coverage.decision_grade ? "YES" : "NO"} color={coverage.decision_grade ? "#4ade80" : "#fb7185"} />
+-          <Mini label="Contested" value={coverage.contested ?? 0} color="#a78bfa" />
++          <Mini label="Applicable" value={`${coverage.scored ?? coverage.scored_exhibits ?? "--"}/${coverage.applicable ?? coverage.applicable_exhibits ?? "--"}`} color={accent2} />
++          <Mini label="Required Missing" value={coverage.missing_required ?? "--"} color={coverage.missing_required==null?muted:coverage.missing_required?"#fb7185":"#4ade80"} />
++          <Mini label="Decision Grade" value={coverage.decision_grade===true?"YES":coverage.decision_grade===false?"NO":"UNKNOWN"} color={coverage.decision_grade===true?"#4ade80":coverage.decision_grade===false?"#fb7185":muted} />
++          <Mini label="Contested" value={coverage.contested ?? "--"} color="#a78bfa" />
+           <Mini label="Coverage" value={coverage.coverage_label || "-"} color={accent} />
+         </div>
+       </Card>
+ 
+       <Card title="MINI TRIALS" accentColor={accent2}>
+         <div style={miniTrialGrid}>
+-          {courtRows(trial.mini_trials).map(mt => (
+-            <div key={mt.name} style={miniTrialCard(postureColors[mt.verdict] || verdictColor(mt.verdict))}>
++          {courtRows(trial.mini_trials).map((mt,i) => (
++            <div key={`${mt.name}-${i}`} style={miniTrialCard(postureColors[mt.verdict] || verdictColor(mt.verdict))}>
+               <div style={smallLabel}>{labelPosture(mt.name)}</div>
+               <div style={{ color: verdictColor(mt.verdict), fontWeight: 900, letterSpacing: "0.12em" }}>{labelPosture(mt.verdict)}</div>
+               <div style={metaLine}>D {mt.defense_score} / P {mt.prosecution_score} / spread {signed(mt.spread)}</div>
+@@ -336,10 +350,10 @@
+ 
+       <Card title="EVIDENCE EXHIBITS" accentColor="#a78bfa">
+         <div style={exhibitGrid}>
+-          {exhibits.map(ex => {
++          {exhibits.map((ex,i) => {
+             const color = ex.side === "DEFENSE" ? "#4ade80" : ex.side === "PROSECUTOR" ? "#fb7185" : muted;
+             return (
+-              <div key={ex.key} style={exhibitCard(ex.contested ? "#a78bfa" : color)}>
++              <div key={`${ex.key}-${i}`} style={exhibitCard(ex.contested ? "#a78bfa" : color)}>
+                 <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+                   <div style={{ color: labelLight, fontWeight: 900, letterSpacing: "0.08em" }}>{ex.label}</div>
+                   <div style={{ color: ex.contested ? "#a78bfa" : color, fontWeight: 900 }}>{ex.contested ? "CONTESTED" : ex.side === "NEUTRAL" ? "0" : `+${ex.score}`}</div>
+@@ -348,7 +362,7 @@
+                 <div style={{ color: muted, lineHeight: 1.45, marginTop: 8, fontSize: 12 }}>{ex.detail}</div>
+                 {!!courtRows(ex.claims).length && (
+                   <div style={{ display: "grid", gap: 6, marginTop: 10 }}>
+-                    {courtRows(ex.claims).filter(c => c.admissible !== false && Number(c.weight || 0) > 0).map((c, i) => (
++                    {courtRows(ex.claims).filter(c => c.admissible === true && courtNumber(c.weight) > 0).map((c, i) => (
+                       <div key={`${c.rule}-${i}`} style={claimRow(c.side)}>
+                         <span>{c.side}</span>
+                         <b>{c.weight}</b>
+@@ -368,8 +382,9 @@
+ }
+ 
+ function ReadinessBoard({ summary, trials }) {
+-  const ready = trials.filter(t => t.judge?.advisory_alignment_ok);
+-  const holds = trials.filter(t => !t.judge?.advisory_alignment_ok);
++  const ready = trials.filter(t => t.judge?.advisory_alignment_ok===true);
++  const holds = trials.filter(t => t.judge?.advisory_alignment_ok===false);
++  const unknown=trials.length-ready.length-holds.length;
+   return (
+     <div style={readinessGrid}>
+       <div>
+@@ -380,22 +395,22 @@
+         </div>
+       </div>
+       <div className="case-court-coverage-grid" style={coverageGrid}>
+-        <Mini label="Advisory Aligned" value={summary.advisory_alignment_ok ?? ready.length} color="#38bdf8" />
+-        <Mini label="Decision Grade" value={summary.decision_grade ?? 0} color="#4ade80" />
+-        <Mini label="Cleaner Data" value={summary.requires_cleaner_data ?? 0} color="#fb7185" />
+-        <Mini label="Neutralized" value={summary.neutralized_exhibits ?? 0} color={muted} />
++        <Mini label="Advisory Aligned" value={summary.advisory_alignment_ok ?? "--"} color="#38bdf8" />
++        <Mini label="Decision Grade" value={summary.decision_grade ?? "--"} color="#4ade80" />
++        <Mini label="Cleaner Data" value={summary.requires_cleaner_data ?? "--"} color="#fb7185" />
++        <Mini label="Neutralized" value={summary.neutralized_exhibits ?? "--"} color={muted} />
+       </div>
+       <CourtRecordDisplay />
+       <div className="case-court-split-list" style={splitList}>
+         <div>
+           <div style={smallLabel}>READY DOCKET</div>
+-          {ready.slice(0, 12).map(t => <div key={t.ticker} style={compactRow}>${t.ticker}<span>{labelPosture(t.judge?.advisory_posture)}</span></div>)}
+-          {!ready.length && <div style={metaLine}>No decision-grade cases yet.</div>}
++          {ready.slice(0, 12).map(t => <div key={t.case_id} style={compactRow}>${t.ticker}<span>{labelPosture(t.judge?.advisory_posture)}</span></div>)}
++          {!ready.length && <div style={metaLine}>{unknown?"Advisory alignment unavailable.":"No returned aligned cases."}</div>}
+         </div>
+         <div>
+           <div style={smallLabel}>HELD DOCKET</div>
+-          {holds.slice(0, 12).map(t => <div key={t.ticker} style={compactRow}>${t.ticker}<span>{labelPosture(t.judge?.advisory_posture)}</span></div>)}
+-          {!holds.length && <div style={metaLine}>No held cases.</div>}
++          {holds.slice(0, 12).map(t => <div key={t.case_id} style={compactRow}>${t.ticker}<span>{labelPosture(t.judge?.advisory_posture)}</span></div>)}
++          {!holds.length && <div style={metaLine}>{unknown?"Held docket unavailable.":"No returned held cases."}</div>}
+         </div>
+       </div>
+     </div>
+@@ -404,9 +419,10 @@
+ 
+ function CourtRecordDisplay() {
+   const read = useDisplayResource(`${API}/case_court/record?days=30`, 300000);
++  const projected=useMemo(()=>courtRecord(read.data),[read.data]);
+   return <div>
+     {read.error && <div role="alert" style={errorBox}>Court record unavailable. Last successful record retained where available.</div>}
+-    {read.loading ? <div style={metaLine}>Loading court record...</div> : <CourtRecord record={read.data} />}
++    {read.loading ? <div style={metaLine}>Loading court record...</div> : <CourtRecord record={projected} />}
+   </div>;
+ }
+ 
+@@ -421,27 +437,29 @@
+       <div style={recordPanel}>
+         <div style={{ display: "flex", gap: 10, alignItems: "center", marginBottom: 10 }}>
+           <Scale size={17} color={accent2} />
+-          <div style={smallLabel}>30D COURT RECORD</div>
++          <div style={smallLabel}>30D COURT RECORD · TICKER CONTEXT ONLY</div>
+         </div>
+         <div style={coverageGrid}>
+-          <Mini label="Graded" value={record?.graded ?? "--"} color={accent2} />
+-          <Mini label="Open" value={record?.open_trials ?? "--"} color={accent} />
+-          <Mini label="Support Hit" value={support.hit_rate == null ? "--" : `${support.hit_rate}%`} color={rateColor(support.hit_rate)} />
+-          <Mini label="Object Hit" value={objects.hit_rate == null ? "--" : `${objects.hit_rate}%`} color={rateColor(objects.hit_rate)} />
++          <Mini label="Context rows" value={record?.graded ?? "--"} color={accent2} />
++          <Mini label="Unmatched" value={record?.open_trials ?? "--"} color={accent} />
++          <Mini label="Support ticker proxy" value={support.hit_rate == null ? "--" : `${support.hit_rate}%`} color={rateColor(support.hit_rate)} />
++          <Mini label="Object ticker proxy" value={objects.hit_rate == null ? "--" : `${objects.hit_rate}%`} color={rateColor(objects.hit_rate)} />
+         </div>
+         {record?.sample_note && <div style={{ ...metaLine, marginTop: 10 }}>{record.sample_note}</div>}
+       </div>
+       <div style={recordPanel}>
+-        <div style={smallLabel}>RECENT GRADED CASES</div>
++        <div style={smallLabel}>RECENT TICKER-LEVEL CONTEXT</div>
++        <div style={metaLine}>Later ticker performance is not an exact case-bound outcome or trade result.</div>
++        {(!record||record.partial)&&<div role="status" style={metaLine}>Court record incomplete or unavailable.</div>}
+         {courtRows(record?.rows).slice(0, 8).map(r => (
+-          <div key={`${r.case_id}-${r.horizon}`} style={compactRow}>
++          <div key={`${r.session_id}-${r.case_id}-${r.horizon}`} style={compactRow}>
+             ${r.ticker}
+-            <span style={{ color: r.win ? "#4ade80" : "#fb7185" }}>
+-              {r.win ? "WIN" : "LOSS"} / {signed(r.return_pct)}% {r.horizon}
++            <span style={{color:muted}}>
++              {r.win===true?"PROXY ALIGNED":r.win===false?"PROXY NOT ALIGNED":"DIRECTION UNVERIFIED"} / {signed(r.return_pct)}% {r.horizon || "--"}
+             </span>
+           </div>
+         ))}
+-        {!courtRows(record?.rows).length && <div style={metaLine}>No matured court records yet.</div>}
++        {!courtRows(record?.rows).length && <div style={metaLine}>{record&&!record.partial?"No retained ticker context returned.":"Court record unavailable."}</div>}
+       </div>
+     </div>
+   );
+@@ -451,7 +469,7 @@
+   return (
+     <div style={miniBox}>
+       <div style={smallLabel}>{label}</div>
+-      <div style={{ color, fontSize: 14, fontWeight: 900, wordBreak: "break-word" }}>{value}</div>
++      <div style={{ color, fontSize: 14, fontWeight: 900, wordBreak: "break-word" }}>{courtValue(value)}</div>
+     </div>
+   );
+ }
+@@ -470,7 +488,7 @@
+ }
+ 
+ function shortDate(v) {
+-  if (!v) return "Unknown session";
++  if (typeof v!=="string"||!Number.isFinite(Date.parse(v))) return "Unknown session";
+   try {
+     return new Date(v).toLocaleString("en-US", { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+   } catch {
+@@ -479,8 +497,8 @@
+ }
+ 
+ function rateColor(v) {
+-  const n = Number(v);
+-  if (!Number.isFinite(n)) return muted;
++  const n = courtNumber(v);
++  if (n==null) return muted;
+   return n >= 55 ? "#4ade80" : n >= 45 ? "#fbbf24" : "#fb7185";
+ }
+ 
+@@ -494,8 +512,8 @@
+ }
+ 
+ function signed(v) {
+-  const n = Number(v);
+-  if (!Number.isFinite(n)) return "-";
++  const n = courtNumber(v);
++  if (n==null) return "-";
+   return n > 0 ? `+${n}` : `${n}`;
+ }
+ 
+diff --git a/frontend/src/components/CourtDisplayReceipt.js b/frontend/src/components/CourtDisplayReceipt.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/CourtDisplayReceipt.js
+@@ -0,0 +1,78 @@
++const object=v=>v&&typeof v==="object"&&!Array.isArray(v);
++const str=v=>typeof v==="string"?v:null;
++const id=v=>typeof v==="string"&&v.trim()===v&&v.length>0&&v.length<=256?v:null;
++const ticker=v=>typeof v==="string"&&/^[A-Z0-9][A-Z0-9.-]{0,15}$/i.test(v)?v:null;
++export const courtNumber=v=>(typeof v==="number"||(typeof v==="string"&&v.trim()!==""))&&Number.isFinite(Number(v))?Number(v):null;
++export const courtCount=v=>typeof v==="number"&&Number.isInteger(v)&&v>=0?v:null;
++export const courtValue=v=>typeof v==="string"||typeof v==="number"&&Number.isFinite(v)?v:"--";
++const bool=v=>typeof v==="boolean"?v:null;
++const clock=v=>typeof v==="string"&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(v)&&Number.isFinite(Date.parse(v))?Date.parse(v):NaN;
++function projection(){
++ let faults=0;const mark=()=>{faults++;return null;};
++ const field=(v,convert=str)=>v==null?null:convert(v)??mark();
++ const fields=(r,keys,convert=str)=>Object.fromEntries(keys.map(k=>[k,field(r?.[k],convert)]));
++ const obj=v=>object(v)?v:(v==null?{}:(mark(),{}));
++ const rows=(v,fn)=>v==null?[]:Array.isArray(v)?v.map((r,i)=>object(r)?fn(r,i):mark()).filter(Boolean):(mark(),[]);
++ const texts=v=>v==null?[]:Array.isArray(v)?v.filter(x=>typeof x==="string"||(mark(),false)):(mark(),[]);
++ return {mark,fields,obj,rows,texts,field,partial:()=>faults>0};
++}
++const duplicateIDs=(rows,key)=>{const counts=new Map();for(const r of rows){const k=key(r);counts.set(k,(counts.get(k)||0)+1);}return counts;};
++export function courtSessions(raw){
++ const p=projection();
++ const rows=p.rows(raw?.sessions,r=>{if(!id(r.session_id))return p.mark();return {session_id:r.session_id,...p.fields(r,["session_generated_at"]),trials:p.field(r.trials,courtCount)};});
++ const counts=duplicateIDs(rows,r=>r.session_id);
++ return {rows:rows.filter(r=>counts.get(r.session_id)===1),partial:raw!=null&&(!Array.isArray(raw.sessions)||p.partial()||rows.some(r=>counts.get(r.session_id)>1)||raw.ok===false)};
++}
++function projectTrial(r,p){
++ const scalar=(v,k,convert)=>p.field(v?.[k],convert);
++ const lawyer=v=>{
++  if(v==null)return null;
++  const o=p.obj(v);
++  return {...p.fields(o,["opening_argument","opening_objection"]),score:scalar(o,"score",courtNumber),points:p.rows(o.points,x=>({...p.fields(x,["label","detail"]),weight:scalar(x,"weight",courtNumber)}))};
++ };
++ const judge=p.obj(r.judge),coverage=p.obj(r.evidence_coverage),docs=p.obj(r.court_docs);
++ return {...p.fields(r,["ticker","case_id","session_id","pm_action"]),...p.fields(r,["pm_score","scan_age_hours"],courtNumber),
++  defense:lawyer(r.defense),prosecution:lawyer(r.prosecution),
++  judge:{...p.fields(judge,["advisory_posture","expression_hint","detail"]),...p.fields(judge,["defense_minus_prosecutor","defense_to_prosecutor_ratio"],courtNumber),advisory_alignment_ok:scalar(judge,"advisory_alignment_ok",bool),standard_of_proof:p.fields(p.obj(judge.standard_of_proof),["standard"]),
++   affirmative_defense_classes:p.texts(judge.affirmative_defense_classes),dispositive_flags:p.rows(judge.dispositive_flags,x=>p.fields(x,["reason","label"]))},
++  evidence_coverage:{...p.fields(coverage,["scored","scored_exhibits","applicable","applicable_exhibits","missing_required","contested"],courtCount),decision_grade:scalar(coverage,"decision_grade",bool),coverage_label:scalar(coverage,"coverage_label")},
++  court_docs:p.fields(docs,["caption","docket_entry","clerk_notes","evidence_standard"]),
++  witnesses:p.rows(r.witnesses,x=>({...p.fields(x,["name","stance","testimony"]),...p.fields(x,["defense_weight","prosecution_weight"],courtNumber),contested:scalar(x,"contested",bool)})),
++  mini_trials:p.rows(r.mini_trials,x=>({...p.fields(x,["name","verdict"]),...p.fields(x,["defense_score","prosecution_score","spread"],courtNumber),missing_required:p.texts(x.missing_required)})),
++  exhibits:p.rows(r.exhibits,x=>({...p.fields(x,["key","label","side","status","detail","source","freshness"]),score:scalar(x,"score",courtNumber),contested:scalar(x,"contested",bool),
++   claims:p.rows(x.claims,c=>({...p.fields(c,["side","rule","argument"]),weight:scalar(c,"weight",courtNumber),admissible:scalar(c,"admissible",bool)}))})),
++  appeal_triggers:p.texts(r.appeal_triggers),
++ };
++}
++export function courtDocket(raw,expected="",manual=false,start=0){
++ if(!object(raw)||raw.ok!==true||raw.mode!=="advisory_only"||!id(raw.session_id)||expected&&raw.session_id!==expected||raw.reason==="session_not_found"||raw.reason==="no_persisted_session"||!Array.isArray(raw.trials))return null;
++ if(manual&&(!Number.isFinite(clock(raw.generated_at))||clock(raw.generated_at)<start-1000||clock(raw.generated_at)>Date.now()+1000||raw.summary?.authority!=="READ_ONLY_NO_EXECUTION"||courtCount(raw.summary?.trials)!==raw.trials.length))return null;
++ const p=projection();
++ const candidates=p.rows(raw.trials,r=>{
++  if(!ticker(r.ticker)||!id(r.case_id)||r.session_id!==raw.session_id)return p.mark();
++  return projectTrial(r,p);
++ });
++ const counts=duplicateIDs(candidates,r=>r.case_id),trials=candidates.filter(r=>counts.get(r.case_id)===1);
++ if(raw.trials.length>0&&!trials.length)return null;
++ const summary=p.obj(raw.summary);
++ if(summary.authority!=="READ_ONLY_NO_EXECUTION"||courtCount(summary.trials)!==raw.trials.length||trials.length!==raw.trials.length)p.mark();
++ const projected=p.fields(summary,["trials","supports_pm","bullish_watch","objects","pm_rejected","conflicts","requires_cleaner_data","equity_only_until_options_clean","advisory_alignment_ok","decision_grade","neutralized_exhibits","contested_exhibits"],courtCount);
++ projected.rubric_version=p.field(summary.rubric_version);
++ const partial=p.partial();
++ return {session_id:raw.session_id,source:manual?"manual retained run":str(raw.source)||"persisted",stale:raw.stale===true,trials,summary:partial?{}:projected,partial};
++}
++export function courtRecord(raw){
++ if(!object(raw)||raw.ok!==true||raw.days!==30||!Array.isArray(raw.rows))return null;
++ const p=projection();
++ const rows=p.rows(raw.rows,r=>{
++  if(!ticker(r.ticker)||!id(r.case_id)||!id(r.session_id))return p.mark();
++  return {...p.fields(r,["ticker","case_id","session_id","horizon","posture"]),return_pct:p.field(r.return_pct,courtNumber),win:p.field(r.win,bool)};
++ });
++ const counts=duplicateIDs(rows,r=>JSON.stringify([r.session_id,r.case_id,r.horizon]));
++ const valid=rows.filter(r=>counts.get(JSON.stringify([r.session_id,r.case_id,r.horizon]))===1);
++ if(valid.length!==raw.rows.length||courtCount(raw.graded)==null||raw.graded<valid.length)p.mark();
++ const summary=p.fields(raw,["graded","open_trials"],courtCount);
++ const by_posture=Object.fromEntries(["COURT_SUPPORTS_PM","COURT_OBJECTS"].map(k=>[k,p.fields(p.obj(raw.by_posture?.[k]),["hit_rate"],courtNumber)]));
++ if(p.partial())return {...p.fields(raw,["sample_note"]),rows:valid,partial:true};
++ return {...summary,by_posture,...p.fields(raw,["sample_note"]),rows:valid,partial:false};
++}
+diff --git a/frontend/src/components/KronosPage.jsx b/frontend/src/components/KronosPage.jsx
+--- a/frontend/src/components/KronosPage.jsx
++++ b/frontend/src/components/KronosPage.jsx
+@@ -6,21 +6,7 @@
+ import useDisplayBatch from "../hooks/useDisplayBatch";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
+ import { API } from "../config";
+-import {
+-  ResponsiveContainer,
+-  AreaChart,
+-  Area,
+-  BarChart,
+-  Bar,
+-  CartesianGrid,
+-  Cell,
+-  LineChart,
+-  Line,
+-  XAxis,
+-  YAxis,
+-  Tooltip,
+-  ReferenceLine,
+-} from "recharts";
++import KronosRetainedChartSlot from "./KronosRetainedChartSlot";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ import { DataConfidenceStrip } from "./Institutional";
+ import TradingViewMiniChart from "./TradingViewMiniChart";
+@@ -624,26 +610,7 @@
+             {loading ? (
+               <div style={loadingText}>LOADING PRICE HISTORY...</div>
+             ) : rows.length ? (
+-              <ResponsiveContainer width="100%" height="100%">
+-                <LineChart data={rows} margin={{ top: 12, right: 18, left: 0, bottom: 0 }}>
+-                  <defs>
+-                    <linearGradient id="kronosConeFill" x1="0" y1="0" x2="0" y2="1">
+-                      <stop offset="0%" stopColor={color} stopOpacity={0.24} />
+-                      <stop offset="100%" stopColor={color} stopOpacity={0.03} />
+-                    </linearGradient>
+-                  </defs>
+-                  <CartesianGrid stroke="rgba(255,255,255,0.055)" vertical={false} />
+-                  <XAxis dataKey="label" stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} minTickGap={22} />
+-                  <YAxis stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} domain={["auto", "auto"]} tickFormatter={v => `$${Number(v).toFixed(0)}`} />
+-                  <Tooltip contentStyle={tooltipStyle} formatter={(v, name) => [Array.isArray(v) ? v.map(x => `$${Number(x).toFixed(2)}`).join(" - ") : `$${Number(v).toFixed(2)}`, name]} />
+-                  {rows.some(row => row.label === "INPUT") && <ReferenceLine x="INPUT" stroke={accent} strokeDasharray="4 4" />}
+-                  <Area type="monotone" dataKey="coneRange" name="cone" fill="url(#kronosConeFill)" stroke="transparent" connectNulls dot={false} />
+-                  <Line type="monotone" dataKey="actual" name="actual" stroke={labelLight} strokeWidth={2.2} dot={false} connectNulls />
+-                  <Line type="monotone" dataKey="base" name="kronos base" stroke={color} strokeWidth={3} dot={false} connectNulls />
+-                  <Line type="monotone" dataKey="high" name="bull edge" stroke="#4ade80" strokeWidth={1.5} strokeDasharray="5 5" dot={false} connectNulls />
+-                  <Line type="monotone" dataKey="low" name="bear edge" stroke="#f87171" strokeWidth={1.5} strokeDasharray="5 5" dot={false} connectNulls />
+-                </LineChart>
+-              </ResponsiveContainer>
++              <KronosRetainedChartSlot kind="terminal" rows={rows} color={color} />
+             ) : (
+               <div style={loadingText}>PRICE HISTORY UNAVAILABLE OR NO VERIFIED ROWS FOR THIS SYMBOL.</div>
+             )}
+@@ -701,21 +668,7 @@
+         <Card title={`SANDBOX CHART / ${symbol}`} accentColor={accent2}>
+           <div style={chartBox(360)}>
+             {candles.length ? (
+-              <ResponsiveContainer width="100%" height="100%">
+-                <AreaChart data={candles.slice(-90)} margin={{ top: 10, right: 14, left: 0, bottom: 0 }}>
+-                  <defs>
+-                    <linearGradient id="sandboxTape" x1="0" y1="0" x2="0" y2="1">
+-                      <stop offset="0%" stopColor={accent2} stopOpacity={0.36} />
+-                      <stop offset="100%" stopColor={accent2} stopOpacity={0.02} />
+-                    </linearGradient>
+-                  </defs>
+-                  <CartesianGrid stroke="rgba(255,255,255,0.045)" vertical={false} />
+-                  <XAxis dataKey="label" stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} minTickGap={22} />
+-                  <YAxis stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} domain={["auto", "auto"]} tickFormatter={v => `$${Number(v).toFixed(0)}`} />
+-                  <Tooltip contentStyle={tooltipStyle} formatter={(v) => [`$${Number(v).toFixed(2)}`, "close"]} />
+-                  <Area type="monotone" dataKey="close" stroke={accent2} fill="url(#sandboxTape)" strokeWidth={2.5} dot={false} />
+-                </AreaChart>
+-              </ResponsiveContainer>
++              <KronosRetainedChartSlot kind="sandbox" rows={candles.slice(-90)} />
+             ) : <div style={loadingText}>{loading ? "LOADING LSE SANDBOX..." : "NO LSE SANDBOX CANDLES RETURNED."}</div>}
+           </div>
+         </Card>
+@@ -838,19 +791,7 @@
+         <PlanRow k="SNAPSHOT" v={fmtDate(day.snapshot_at)} />
+       </div>
+       <div style={chartBox(320)}>
+-        <ResponsiveContainer width="100%" height="100%">
+-          <LineChart data={rows} margin={{ top: 12, right: 12, left: 0, bottom: 0 }}>
+-            <CartesianGrid stroke="rgba(255,255,255,0.055)" vertical={false} />
+-            <XAxis dataKey="label" stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} />
+-            <YAxis stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} tickFormatter={v => `${v}%`} />
+-            <Tooltip contentStyle={tooltipStyle} formatter={(v, name) => [`${Number(v).toFixed(2)}%`, name]} />
+-            <ReferenceLine y={0} stroke={dim} strokeDasharray="3 3" />
+-            <Line type="monotone" dataKey="low" name="cone low" stroke="#f87171" strokeWidth={1.5} strokeDasharray="5 5" dot={false} />
+-            <Line type="monotone" dataKey="base" name="forecast" stroke={accent2} strokeWidth={3} dot={false} />
+-            <Line type="monotone" dataKey="high" name="cone high" stroke="#4ade80" strokeWidth={1.5} strokeDasharray="5 5" dot={false} />
+-            <Line type="monotone" dataKey="actual" name="actual" stroke={labelLight} strokeWidth={2.5} dot />
+-          </LineChart>
+-        </ResponsiveContainer>
++        <KronosRetainedChartSlot kind="calendar" rows={rows} />
+       </div>
+     </div>
+   );
+@@ -880,18 +821,7 @@
+         <Mini label="EDGE SCORE" value={selected.edgeScore} color={accent2} />
+       </div>
+       <div style={chartBox(330)}>
+-        <ResponsiveContainer width="100%" height="100%">
+-          <LineChart data={rows} margin={{ top: 12, right: 12, left: 0, bottom: 0 }}>
+-            <CartesianGrid stroke="rgba(255,255,255,0.055)" vertical={false} />
+-            <XAxis dataKey="step" stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} />
+-            <YAxis stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} tickFormatter={v => `${v}%`} />
+-            <Tooltip contentStyle={tooltipStyle} formatter={(v, name) => [`${Number(v).toFixed(1)}%`, name]} />
+-            <ReferenceLine y={0} stroke={dim} strokeDasharray="3 3" />
+-            <Line type="monotone" dataKey="bull" name="bull" stroke="#4ade80" strokeWidth={2} dot={false} />
+-            <Line type="monotone" dataKey="base" name="base" stroke={selected.color} strokeWidth={3} dot={false} />
+-            <Line type="monotone" dataKey="bear" name="bear" stroke="#f87171" strokeWidth={2} dot={false} />
+-          </LineChart>
+-        </ResponsiveContainer>
++        <KronosRetainedChartSlot kind="scenario" rows={rows} color={selected.color} />
+       </div>
+       <div style={explainText}>{selected.note}</div>
+     </div>
+@@ -914,21 +844,7 @@
+         <Mini label="RECORDED FLAGS" value={item.tripwires.length ? "WATCH" : "NONE SHOWN"} color={item.tripwires.length ? "#fbbf24" : muted} />
+       </div>
+       <div style={chartBox(220)}>
+-        <ResponsiveContainer width="100%" height="100%">
+-          <AreaChart data={spark}>
+-            <defs>
+-              <linearGradient id={`kronosSpark-${item.key}`} x1="0" y1="0" x2="0" y2="1">
+-                <stop offset="0%" stopColor={item.color} stopOpacity={0.42} />
+-                <stop offset="100%" stopColor={item.color} stopOpacity={0.02} />
+-              </linearGradient>
+-            </defs>
+-            <CartesianGrid stroke="rgba(255,255,255,0.045)" vertical={false} />
+-            <XAxis dataKey="i" hide />
+-            <YAxis hide domain={["dataMin", "dataMax"]} />
+-            <Tooltip contentStyle={tooltipStyle} formatter={(v) => [Number(v).toFixed(2), "price/proxy"]} />
+-            <Area type="monotone" dataKey="close" stroke={item.color} fill={`url(#kronosSpark-${item.key})`} strokeWidth={2} dot={false} />
+-          </AreaChart>
+-        </ResponsiveContainer>
++        <KronosRetainedChartSlot kind="command" rows={spark} color={item.color} chartKey={item.key} />
+       </div>
+       <div style={commandRows}>
+         <PlanRow k="Kronos Read" v={item.bias} color={item.color} />
+@@ -1092,17 +1008,7 @@
+   return (
+     <div>
+       <div style={chartBox(250)}>
+-        <ResponsiveContainer width="100%" height="100%">
+-          <BarChart data={rows} margin={{ top: 10, right: 10, left: -15, bottom: 0 }}>
+-            <CartesianGrid stroke="rgba(255,255,255,0.05)" vertical={false} />
+-            <XAxis dataKey="ticker" stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} />
+-            <YAxis stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} domain={[0, 100]} />
+-            <Tooltip contentStyle={tooltipStyle} formatter={(v) => [`${v}`, "alignment"]} />
+-            <Bar dataKey="alignment" radius={[2, 2, 0, 0]}>
+-              {rows.map((r) => <Cell key={r.ticker} fill={r.color} />)}
+-            </Bar>
+-          </BarChart>
+-        </ResponsiveContainer>
++        <KronosRetainedChartSlot kind="alignment" rows={rows} />
+       </div>
+       <div style={explainText}>
+         Alignment compares PM route, Case Score, current P/L pressure, and instrument type. Low alignment is not an order signal; it is a review flag.
+@@ -1856,13 +1762,6 @@
+     minWidth: 0,
+   };
+ }
+-
+-const tooltipStyle = {
+-  background: "#07080d",
+-  border: hairline,
+-  color: labelLight,
+-  fontSize: 11,
+-};
+ 
+ const hero = {
+   display: "grid",
+diff --git a/frontend/src/components/KronosRetainedChartSlot.jsx b/frontend/src/components/KronosRetainedChartSlot.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/KronosRetainedChartSlot.jsx
+@@ -0,0 +1,22 @@
++import { Component, lazy, Suspense } from "react";
++import { loadKronosRetainedCharts } from "./kronosRetainedChartLoader";
++import { tokens } from "./CrtShell";
++
++const Chart = lazy(loadKronosRetainedCharts);
++const messageStyle = { color: tokens.muted, fontSize: 13, padding: "12px 8px", height: "100%", boxSizing: "border-box" };
++class ChartLoadBoundary extends Component {
++  state = { failed: false };
++  static getDerivedStateFromError() { return { failed: true }; }
++  render() {
++    if (this.state.failed) return <div role="status" style={messageStyle}>Kronos plot unavailable. Other displayed evidence remains visible. Reload the page to retry the chart.</div>;
++    return this.props.children;
++  }
++}
++export default function KronosRetainedChartSlot({ kind, rows, color, chartKey }) {
++  // Existing parent plot frame remains in place during pending/failed module load.
++  return <ChartLoadBoundary>
++    <Suspense fallback={<div role="status" style={{...messageStyle, background:tokens.cardBg}}>Loading Kronos plot…</div>}>
++      <Chart kind={kind} rows={rows} color={color} chartKey={chartKey} />
++    </Suspense>
++  </ChartLoadBoundary>;
++}
+diff --git a/frontend/src/components/KronosRetainedCharts.jsx b/frontend/src/components/KronosRetainedCharts.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/KronosRetainedCharts.jsx
+@@ -0,0 +1,139 @@
++import { ResponsiveContainer, AreaChart, Area, BarChart, Bar, CartesianGrid, Cell, LineChart, Line, XAxis, YAxis, Tooltip, ReferenceLine } from "recharts";
++import { tokens } from "./CrtShell";
++
++const { accent, accent2, dim, muted, labelLight, hairline } = tokens;
++const tooltipStyle = {
++  background: "#07080d",
++  border: hairline,
++  color: labelLight,
++  fontSize: 11,
++};
++
++function TerminalPlot({ rows, color }) {
++  return (
++    <ResponsiveContainer width="100%" height="100%">
++      <LineChart data={rows} margin={{ top: 12, right: 18, left: 0, bottom: 0 }}>
++        <defs>
++          <linearGradient id="kronosConeFill" x1="0" y1="0" x2="0" y2="1">
++            <stop offset="0%" stopColor={color} stopOpacity={0.24} />
++            <stop offset="100%" stopColor={color} stopOpacity={0.03} />
++          </linearGradient>
++        </defs>
++        <CartesianGrid stroke="rgba(255,255,255,0.055)" vertical={false} />
++        <XAxis dataKey="label" stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} minTickGap={22} />
++        <YAxis stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} domain={["auto", "auto"]} tickFormatter={v => `$${Number(v).toFixed(0)}`} />
++        <Tooltip contentStyle={tooltipStyle} formatter={(v, name) => [Array.isArray(v) ? v.map(x => `$${Number(x).toFixed(2)}`).join(" - ") : `$${Number(v).toFixed(2)}`, name]} />
++        {rows.some(row => row.label === "INPUT") && <ReferenceLine x="INPUT" stroke={accent} strokeDasharray="4 4" />}
++        <Area type="monotone" dataKey="coneRange" name="cone" fill="url(#kronosConeFill)" stroke="transparent" connectNulls dot={false} />
++        <Line type="monotone" dataKey="actual" name="actual" stroke={labelLight} strokeWidth={2.2} dot={false} connectNulls />
++        <Line type="monotone" dataKey="base" name="kronos base" stroke={color} strokeWidth={3} dot={false} connectNulls />
++        <Line type="monotone" dataKey="high" name="bull edge" stroke="#4ade80" strokeWidth={1.5} strokeDasharray="5 5" dot={false} connectNulls />
++        <Line type="monotone" dataKey="low" name="bear edge" stroke="#f87171" strokeWidth={1.5} strokeDasharray="5 5" dot={false} connectNulls />
++      </LineChart>
++    </ResponsiveContainer>
++  );
++}
++
++function SandboxPlot({ rows }) {
++  return (
++    <ResponsiveContainer width="100%" height="100%">
++      <AreaChart data={rows} margin={{ top: 10, right: 14, left: 0, bottom: 0 }}>
++        <defs>
++          <linearGradient id="sandboxTape" x1="0" y1="0" x2="0" y2="1">
++            <stop offset="0%" stopColor={accent2} stopOpacity={0.36} />
++            <stop offset="100%" stopColor={accent2} stopOpacity={0.02} />
++          </linearGradient>
++        </defs>
++        <CartesianGrid stroke="rgba(255,255,255,0.045)" vertical={false} />
++        <XAxis dataKey="label" stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} minTickGap={22} />
++        <YAxis stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} domain={["auto", "auto"]} tickFormatter={v => `$${Number(v).toFixed(0)}`} />
++        <Tooltip contentStyle={tooltipStyle} formatter={(v) => [`$${Number(v).toFixed(2)}`, "close"]} />
++        <Area type="monotone" dataKey="close" stroke={accent2} fill="url(#sandboxTape)" strokeWidth={2.5} dot={false} />
++      </AreaChart>
++    </ResponsiveContainer>
++  );
++}
++
++function CalendarPlot({ rows }) {
++  return (
++    <ResponsiveContainer width="100%" height="100%">
++      <LineChart data={rows} margin={{ top: 12, right: 12, left: 0, bottom: 0 }}>
++        <CartesianGrid stroke="rgba(255,255,255,0.055)" vertical={false} />
++        <XAxis dataKey="label" stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} />
++        <YAxis stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} tickFormatter={v => `${v}%`} />
++        <Tooltip contentStyle={tooltipStyle} formatter={(v, name) => [`${Number(v).toFixed(2)}%`, name]} />
++        <ReferenceLine y={0} stroke={dim} strokeDasharray="3 3" />
++        <Line type="monotone" dataKey="low" name="cone low" stroke="#f87171" strokeWidth={1.5} strokeDasharray="5 5" dot={false} />
++        <Line type="monotone" dataKey="base" name="forecast" stroke={accent2} strokeWidth={3} dot={false} />
++        <Line type="monotone" dataKey="high" name="cone high" stroke="#4ade80" strokeWidth={1.5} strokeDasharray="5 5" dot={false} />
++        <Line type="monotone" dataKey="actual" name="actual" stroke={labelLight} strokeWidth={2.5} dot />
++      </LineChart>
++    </ResponsiveContainer>
++  );
++}
++
++function ScenarioPlot({ rows, color }) {
++  return (
++    <ResponsiveContainer width="100%" height="100%">
++      <LineChart data={rows} margin={{ top: 12, right: 12, left: 0, bottom: 0 }}>
++        <CartesianGrid stroke="rgba(255,255,255,0.055)" vertical={false} />
++        <XAxis dataKey="step" stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} />
++        <YAxis stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} tickFormatter={v => `${v}%`} />
++        <Tooltip contentStyle={tooltipStyle} formatter={(v, name) => [`${Number(v).toFixed(1)}%`, name]} />
++        <ReferenceLine y={0} stroke={dim} strokeDasharray="3 3" />
++        <Line type="monotone" dataKey="bull" name="bull" stroke="#4ade80" strokeWidth={2} dot={false} />
++        <Line type="monotone" dataKey="base" name="base" stroke={color} strokeWidth={3} dot={false} />
++        <Line type="monotone" dataKey="bear" name="bear" stroke="#f87171" strokeWidth={2} dot={false} />
++      </LineChart>
++    </ResponsiveContainer>
++  );
++}
++
++function CommandPlot({ rows, color, chartKey }) {
++  return (
++    <ResponsiveContainer width="100%" height="100%">
++      <AreaChart data={rows}>
++        <defs>
++          <linearGradient id={`kronosSpark-${chartKey}`} x1="0" y1="0" x2="0" y2="1">
++            <stop offset="0%" stopColor={color} stopOpacity={0.42} />
++            <stop offset="100%" stopColor={color} stopOpacity={0.02} />
++          </linearGradient>
++        </defs>
++        <CartesianGrid stroke="rgba(255,255,255,0.045)" vertical={false} />
++        <XAxis dataKey="i" hide />
++        <YAxis hide domain={["dataMin", "dataMax"]} />
++        <Tooltip contentStyle={tooltipStyle} formatter={(v) => [Number(v).toFixed(2), "price/proxy"]} />
++        <Area type="monotone" dataKey="close" stroke={color} fill={`url(#kronosSpark-${chartKey})`} strokeWidth={2} dot={false} />
++      </AreaChart>
++    </ResponsiveContainer>
++  );
++}
++
++function AlignmentPlot({ rows }) {
++  return (
++    <ResponsiveContainer width="100%" height="100%">
++      <BarChart data={rows} margin={{ top: 10, right: 10, left: -15, bottom: 0 }}>
++        <CartesianGrid stroke="rgba(255,255,255,0.05)" vertical={false} />
++        <XAxis dataKey="ticker" stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} />
++        <YAxis stroke={dim} tick={{ fill: muted, fontSize: 10 }} axisLine={false} tickLine={false} domain={[0, 100]} />
++        <Tooltip contentStyle={tooltipStyle} formatter={(v) => [`${v}`, "alignment"]} />
++        <Bar dataKey="alignment" radius={[2, 2, 0, 0]}>
++          {rows.map((r) => <Cell key={r.ticker} fill={r.color} />)}
++        </Bar>
++      </BarChart>
++    </ResponsiveContainer>
++  );
++}
++
++// Pure chart presentation. All retained selection/receipt logic remains in KronosPage.
++export default function KronosRetainedCharts({ kind, rows, color, chartKey }) {
++  switch (kind) {
++    case "terminal": return <TerminalPlot rows={rows} color={color} />;
++    case "sandbox": return <SandboxPlot rows={rows} />;
++    case "calendar": return <CalendarPlot rows={rows} />;
++    case "scenario": return <ScenarioPlot rows={rows} color={color} />;
++    case "command": return <CommandPlot rows={rows} color={color} chartKey={chartKey} />;
++    case "alignment": return <AlignmentPlot rows={rows} />;
++    default: return null;
++  }
++}
+diff --git a/frontend/src/components/KronosRetainedCharts.test.jsx b/frontend/src/components/KronosRetainedCharts.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/KronosRetainedCharts.test.jsx
+@@ -0,0 +1,59 @@
++import React,{act} from "react";
++import {createRoot} from "react-dom/client";
++import axios from "axios";
++import KronosPage from "./KronosPage";
++import { displayResource } from "../hooks/useDisplayResource";
++const mockLoadChart=jest.fn();
++jest.mock("./kronosRetainedChartLoader",()=>({loadKronosRetainedCharts:()=>mockLoadChart()}));
++jest.mock("../config",()=>({API:"/api"}));
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn(),defaults:{headers:{common:{}}}}));
++jest.mock("./TradingViewMiniChart",()=>()=> <div>TRADINGVIEW FIXTURE</div>);
++jest.mock("./CrtShell",()=>({tokens:{accent:"#c8a84b",accent2:"#5eead4",dim:"#555",muted:"#999",labelLight:"#ddd",hairline:"1px solid #333",cardBg:"#111",pageBg:"#09090f"},CrtShell:({title,children,headerRight})=><main>{title}{headerRight}{children}</main>,Card:({title,children})=><section><h2>{title}</h2>{children}</section>,Stat:({label,value})=><div>{label}{value}</div>}));
++jest.mock("./Institutional",()=>({DataConfidenceStrip:()=>null,InstitutionalEmpty:({title,detail})=><div>{title}{detail}</div>}));
++jest.mock("recharts",()=>({
++ ResponsiveContainer:({width,height,children})=><div data-width={width} data-height={height}>{children}</div>,
++ AreaChart:({data,children})=><svg data-area={JSON.stringify(data)}>{children}</svg>,BarChart:({data,children})=><svg data-bar={JSON.stringify(data)}>{children}</svg>,LineChart:({data,children})=><svg data-linechart={JSON.stringify(data)}>{children}</svg>,
++ Area:({dataKey,fill,stroke})=><g data-area-key={dataKey} data-fill={fill} data-stroke={stroke}/>,Bar:({dataKey,children})=><g data-bar-key={dataKey}>{children}</g>,Cell:({fill})=><g data-cell={fill}/>,Line:({dataKey,name,stroke})=><g data-line={dataKey} data-label={name} data-stroke={stroke}/>,
++ XAxis:({dataKey})=><g data-x={dataKey}/>,YAxis:({tickFormatter})=><g data-y={tickFormatter?tickFormatter(-2):"hidden"}/>,Tooltip:({formatter})=><g data-tooltip={JSON.stringify(formatter(-2.5,"fixture"))}/>,ReferenceLine:()=>null,CartesianGrid:()=>null
++}));
++const flush=async()=>{for(let i=0;i<120;i++)await Promise.resolve();};
++const prices={ok:true,ticker:"SPY",source:"public",rows:[{date:"2026-10-07",close:100,source:"public"},{date:"2026-10-08",close:101,source:"public"}],history_receipt:{source:"public",observed_rows:2,requested_days:140,first_date:"2026-10-07",last_date:"2026-10-08",request_basis:"DAILY_BAR_CAP"}};
++test("charts are deferred during empty/foreign history and nonchart subtabs; valid terminal and Sandbox share one chart module",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;jest.useFakeTimers();jest.setSystemTime(new Date("2026-10-08T15:00:00Z"));const visibility=jest.spyOn(document,"visibilityState","get").mockReturnValue("visible");
++ sessionStorage.clear();axios.defaults.headers.common.Authorization="kronos-chart-test";displayResource("/kronos-chart-reset").dispose();
++ let history={...prices,ticker:"OTHER"},resolveChart;
++ mockLoadChart.mockImplementation(()=>new Promise(resolve=>{resolveChart=resolve;}));
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/price/history/SPY")?history:url.endsWith("/kronos/forecast")?{forecasts:[]}:url.includes("/data/lse/candles/SPY?timeframe=1d&limit=120")?{ok:true,symbol:"SPY",timeframe:"1d",rows:[{date:"2026-10-07",close:123.45}]}:url.endsWith("/data/lse/ticker/SPY")?{ok:true,symbol:"SPY",company_profiles:[{symbol:"SPY"}],fundamentals:[],financial_reports:[],errors:{}}:{}}));
++ const container=document.createElement("div");document.body.append(container);const root=createRoot(container);
++ const click=async text=>{const node=[...container.querySelectorAll("button")].find(b=>b.textContent.trim()===text);expect(node).toBeDefined();await act(async()=>{node.click();await flush();});};
++ try{
++   await act(async()=>{root.render(<KronosPage/>);await flush();});
++   expect(container.textContent).toContain("TRADINGVIEW FIXTURE");
++   expect(container.textContent).toContain("PRICE HISTORY UNAVAILABLE OR NO VERIFIED ROWS FOR THIS SYMBOL.");
++   expect(mockLoadChart).not.toHaveBeenCalled();
++   await click("FORECAST MEMORY");expect(mockLoadChart).not.toHaveBeenCalled();
++   history=prices;await click("FORECAST");
++   expect(mockLoadChart).toHaveBeenCalledTimes(1);
++   expect(container.textContent).toContain("Loading Kronos plot…");
++   expect(container.textContent).toContain("History: PUBLIC · 2 shown / 2 received");
++   expect(container.textContent).toContain("TRADINGVIEW FIXTURE");
++   expect(container.textContent).toContain("KRONOS MODEL AUDIT");
++   const module=await import("./KronosRetainedCharts");await act(async()=>{resolveChart(module);await flush();});
++   const line=container.querySelector('[data-linechart]');expect(JSON.parse(line.dataset.linechart).map(r=>[r.label,r.actual])).toEqual([["10/07",100],["10/08",101]]);
++   expect([...line.querySelectorAll('[data-line]')].map(e=>[e.dataset.line,e.dataset.label])).toEqual([["actual","actual"],["base","kronos base"],["high","bull edge"],["low","bear edge"]]);
++   expect(line.querySelector('[data-area-key]').dataset.fill).toEqual("url(#kronosConeFill)");
++   await click("SANDBOX");
++   const area=container.querySelector('[data-area]');expect(JSON.parse(area.dataset.area).map(r=>r.close)).toEqual([123.45]);
++   expect(area.querySelector('[data-area-key]').dataset.fill).toEqual("url(#sandboxTape)");
++   expect(container.textContent).toContain("$123.45");expect(container.textContent).toContain("No PM decision, no order routing, no trade journal writes.");
++   expect(mockLoadChart).toHaveBeenCalledTimes(1);expect(axios.post).not.toHaveBeenCalled();
++   // The remaining presentation-only variants consume precisely the passed rows; source-subtree equality is independently checked.
++   const Chart=module.default;const values=[{label:"A",step:"T",low:-1,base:0,high:2,actual:1,bull:2,bear:-1,i:0,close:10,ticker:"AAA",alignment:42,color:"#123456"}];
++   await act(async()=>root.render(<>{["calendar","scenario","command","alignment"].map(kind=><Chart key={kind} kind={kind} rows={values} color="#123456" chartKey="AAA"/>)}</>));
++   expect([...container.querySelectorAll('[data-linechart]')].map(e=>JSON.parse(e.dataset.linechart))).toEqual([values,values]);
++   expect(JSON.parse(container.querySelector('[data-area]').dataset.area)).toEqual(values);
++   expect(container.querySelector('[data-area-key]').dataset.fill).toEqual("url(#kronosSpark-AAA)");
++   expect(JSON.parse(container.querySelector('[data-bar]').dataset.bar)).toEqual(values);
++   expect(container.querySelector('[data-cell]').dataset.cell).toEqual("#123456");
++ }finally{await act(async()=>{root.unmount();await flush();});container.remove();visibility.mockRestore();jest.useRealTimers();}
++});
+diff --git a/frontend/src/components/KronosRetainedChartsFailure.test.jsx b/frontend/src/components/KronosRetainedChartsFailure.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/KronosRetainedChartsFailure.test.jsx
+@@ -0,0 +1,29 @@
++import React,{act} from "react";
++import {createRoot} from "react-dom/client";
++import axios from "axios";
++import KronosPage from "./KronosPage";
++import {displayResource} from "../hooks/useDisplayResource";
++const mockLoadChart=jest.fn();
++jest.mock("./kronosRetainedChartLoader",()=>({loadKronosRetainedCharts:()=>mockLoadChart()}));
++jest.mock("../config",()=>({API:"/api"}));
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn(),defaults:{headers:{common:{}}}}));
++jest.mock("./TradingViewMiniChart",()=>()=> <div>TRADINGVIEW FIXTURE</div>);
++jest.mock("./CrtShell",()=>({tokens:{accent:"#c8a84b",accent2:"#5eead4",dim:"#555",muted:"#999",labelLight:"#ddd",hairline:"1px solid #333",cardBg:"#111",pageBg:"#09090f"},CrtShell:({title,children,headerRight})=><main>{title}{headerRight}{children}</main>,Card:({title,children})=><section><h2>{title}</h2>{children}</section>,Stat:({label,value})=><div>{label}{value}</div>}));
++jest.mock("./Institutional",()=>({DataConfidenceStrip:()=>null,InstitutionalEmpty:({title,detail})=><div>{title}{detail}</div>}));
++const flush=async()=>{for(let i=0;i<120;i++)await Promise.resolve();};
++test("Kronos chart import failure remains local; independent chart, price receipt and audit survive",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;jest.useFakeTimers();jest.setSystemTime(new Date("2026-10-08T15:00:00Z"));const visibility=jest.spyOn(document,"visibilityState","get").mockReturnValue("visible");
++ sessionStorage.clear();axios.defaults.headers.common.Authorization="kronos-chart-failed-test";displayResource("/kronos-chart-failed-reset").dispose();
++ const error=new Error("fixture unavailable Kronos plot"),caught=jest.fn();mockLoadChart.mockImplementation(()=>Promise.reject(error));
++ const prices={ok:true,ticker:"SPY",source:"public",rows:[{date:"2026-10-08",close:101,source:"public"}],history_receipt:{source:"public",observed_rows:1,requested_days:140,first_date:"2026-10-08",last_date:"2026-10-08",request_basis:"DAILY_BAR_CAP"}};
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/price/history/SPY")?prices:url.endsWith("/kronos/forecast")?{forecasts:[]}:{} }));
++ const container=document.createElement("div");document.body.append(container);const root=createRoot(container,{onCaughtError:caught});
++ try{
++   await act(async()=>{root.render(<KronosPage/>);await flush();});
++   expect(container.textContent).toContain("Kronos plot unavailable. Other displayed evidence remains visible.");
++   expect(container.textContent).toContain("History: PUBLIC · 1 shown / 1 received");
++   expect(container.textContent).toContain("TRADINGVIEW FIXTURE");expect(container.textContent).toContain("KRONOS MODEL AUDIT");
++   expect(container.textContent).not.toContain("PRICE HISTORY UNAVAILABLE OR NO VERIFIED ROWS FOR THIS SYMBOL.");
++   expect(caught).toHaveBeenCalledWith(error,expect.any(Object));expect(mockLoadChart).toHaveBeenCalledTimes(1);expect(axios.post).not.toHaveBeenCalled();
++ }finally{await act(async()=>{root.unmount();await flush();});container.remove();visibility.mockRestore();jest.useRealTimers();}
++});
+diff --git a/frontend/src/components/PerformancePage.jsx b/frontend/src/components/PerformancePage.jsx
+--- a/frontend/src/components/PerformancePage.jsx
++++ b/frontend/src/components/PerformancePage.jsx
+@@ -5,7 +5,7 @@
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import { API } from "../config";
+ import { toast } from "sonner";
+-import { ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, ReferenceLine, CartesianGrid, LineChart, Line, Legend } from "recharts";
++import PerformanceRetainedChartSlot from "./PerformanceRetainedChartSlot";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ import { DataConfidenceStrip } from "./Institutional";
+ 
+@@ -687,35 +687,7 @@
+             <Metric label="MEASURED / ELIGIBLE" value={`${latest.stock_positions ?? "—"} / ${latest.stock_eligible ?? "—"}`} color={muted} />
+           </div>
+           <div style={{ width: "100%", height: 310, marginLeft: -8 }}>
+-            <ResponsiveContainer>
+-              <LineChart data={curve} margin={{ top: 10, right: 18, left: 0, bottom: 0 }}>
+-                <CartesianGrid strokeDasharray="2 4" stroke="rgba(255,255,255,0.04)" vertical={false} />
+-                <XAxis dataKey="date" stroke="#374151"
+-                  tick={{ fill: "#4a5568", fontSize: 10, fontFamily: "Courier New" }}
+-                  tickLine={false} axisLine={{ stroke: "rgba(255,255,255,0.05)" }}
+-                  interval="preserveStartEnd" minTickGap={50} />
+-                <YAxis stroke="#374151" tickFormatter={(v) => `${v >= 0 ? "+" : ""}${Number(v).toFixed(1)}%`}
+-                  tick={{ fill: "#4a5568", fontSize: 10, fontFamily: "Courier New" }}
+-                  tickLine={false} axisLine={{ stroke: "rgba(255,255,255,0.05)" }}
+-                  width={70} />
+-                <ReferenceLine y={0} stroke="#374151" strokeDasharray="3 3" />
+-                <Tooltip
+-                  contentStyle={{
+-                    background: "#0c0c12", border: `0.5px solid ${accent}66`,
+-                    fontSize: 11, fontFamily: "Courier New", color: "#e5e7eb",
+-                    letterSpacing: "0.04em",
+-                  }}
+-                  formatter={(v, name) => [
+-                    v == null ? "—" : `${Number(v) >= 0 ? "+" : ""}${Number(v).toFixed(2)}%`,
+-                    name,
+-                  ]}
+-                  labelFormatter={(l) => `${l}`}
+-                />
+-                <Legend wrapperStyle={{ color: tokens.labelLight, fontSize: 10, letterSpacing: "0.1em" }} />
+-                <Line isAnimationActive={false} type="monotone" dataKey="stock_gain_pct" name="STOCK SIGNAL AVG" stroke={accent} strokeWidth={2.4} dot={false} connectNulls={false} />
+-                <Line isAnimationActive={false} type="monotone" dataKey="spy_return_pct" name="S&P 500 / SPY" stroke="#9ca3af" strokeWidth={1.8} dot={false} connectNulls={false} />
+-              </LineChart>
+-            </ResponsiveContainer>
++            <PerformanceRetainedChartSlot kind="benchmark" curve={curve} />
+           </div>
+           <div style={{ fontSize: 9, color: muted, marginTop: 10, letterSpacing: "0.06em" }}>
+             SPY starts from the exact first requested session when saved. Missing dates remain gaps; eligibility and measured samples change by date.
+@@ -795,37 +767,7 @@
+             ))}
+           </div>
+           <div style={{ width: "100%", height: 280, marginLeft: -8 }}>
+-            <ResponsiveContainer>
+-              <AreaChart data={curve} margin={{ top: 10, right: 14, left: 0, bottom: 0 }}>
+-                <defs>
+-                  <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+-                    <stop offset="0%" stopColor={strokeColor} stopOpacity={0.45} />
+-                    <stop offset="100%" stopColor={strokeColor} stopOpacity={0} />
+-                  </linearGradient>
+-                </defs>
+-                <CartesianGrid strokeDasharray="2 4" stroke="rgba(255,255,255,0.04)" vertical={false} />
+-                <XAxis dataKey="date" stroke="#374151"
+-                  tick={{ fill: "#4a5568", fontSize: 10, fontFamily: "Courier New" }}
+-                  tickLine={false} axisLine={{ stroke: "rgba(255,255,255,0.05)" }}
+-                  interval="preserveStartEnd" minTickGap={50} />
+-                <YAxis stroke="#374151" tickFormatter={(v) => `${v >= 0 ? "+" : ""}${v.toFixed(1)}%`}
+-                  tick={{ fill: "#4a5568", fontSize: 10, fontFamily: "Courier New" }}
+-                  tickLine={false} axisLine={{ stroke: "rgba(255,255,255,0.05)" }}
+-                  width={70} />
+-                <ReferenceLine y={0} stroke="#374151" strokeDasharray="3 3" />
+-                <Tooltip
+-                  contentStyle={{
+-                    background: "#0c0c12", border: `0.5px solid ${strokeColor}66`,
+-                    fontSize: 11, fontFamily: "Courier New", color: "#e5e7eb",
+-                    letterSpacing: "0.04em",
+-                  }}
+-                  formatter={(v) => [`${v >= 0 ? "+" : ""}${Number(v).toFixed(2)}%`, "AVG GAIN"]}
+-                  labelFormatter={(l) => `${l}`}
+-                />
+-                <Area isAnimationActive={false} type="monotone" dataKey="avg_gain_pct" stroke={strokeColor} strokeWidth={2}
+-                  fill={`url(#${gradId})`} />
+-              </AreaChart>
+-            </ResponsiveContainer>
++            <PerformanceRetainedChartSlot kind="observations" curve={curve} gradId={gradId} strokeColor={strokeColor} />
+           </div>
+         </>
+       )}
+diff --git a/frontend/src/components/PerformanceRetainedChartSlot.jsx b/frontend/src/components/PerformanceRetainedChartSlot.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/PerformanceRetainedChartSlot.jsx
+@@ -0,0 +1,22 @@
++import { Component, lazy, Suspense } from "react";
++import { loadPerformanceRetainedCharts } from "./performanceRetainedChartLoader";
++import { tokens } from "./CrtShell";
++
++const Chart = lazy(loadPerformanceRetainedCharts);
++const messageStyle = { color: tokens.muted, fontSize: 13, padding: "12px 8px", height: "100%", boxSizing: "border-box" };
++class ChartLoadBoundary extends Component {
++  state = { failed: false };
++  static getDerivedStateFromError() { return { failed: true }; }
++  render() {
++    if (this.state.failed) return <div role="status" style={messageStyle}>Chart unavailable. Retained observations remain visible. Reload the page to retry the chart.</div>;
++    return this.props.children;
++  }
++}
++export default function PerformanceRetainedChartSlot({ kind, curve, gradId, strokeColor }) {
++  // The parent retains its 280px/310px plot frames, date controls and receipt text.
++  return <ChartLoadBoundary>
++    <Suspense fallback={<div role="status" style={{...messageStyle,background:tokens.cardBg}}>Loading chart…</div>}>
++      <Chart kind={kind} curve={curve} gradId={gradId} strokeColor={strokeColor} />
++    </Suspense>
++  </ChartLoadBoundary>;
++}
+diff --git a/frontend/src/components/PerformanceRetainedCharts.jsx b/frontend/src/components/PerformanceRetainedCharts.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/PerformanceRetainedCharts.jsx
+@@ -0,0 +1,79 @@
++import { ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, ReferenceLine, CartesianGrid, LineChart, Line, Legend } from "recharts";
++import { tokens } from "./CrtShell";
++
++const { accent } = tokens;
++
++function BenchmarkPlot({ curve }) {
++  return (
++    <ResponsiveContainer>
++      <LineChart data={curve} margin={{ top: 10, right: 18, left: 0, bottom: 0 }}>
++        <CartesianGrid strokeDasharray="2 4" stroke="rgba(255,255,255,0.04)" vertical={false} />
++        <XAxis dataKey="date" stroke="#374151"
++          tick={{ fill: "#4a5568", fontSize: 10, fontFamily: "Courier New" }}
++          tickLine={false} axisLine={{ stroke: "rgba(255,255,255,0.05)" }}
++          interval="preserveStartEnd" minTickGap={50} />
++        <YAxis stroke="#374151" tickFormatter={(v) => `${v >= 0 ? "+" : ""}${Number(v).toFixed(1)}%`}
++          tick={{ fill: "#4a5568", fontSize: 10, fontFamily: "Courier New" }}
++          tickLine={false} axisLine={{ stroke: "rgba(255,255,255,0.05)" }}
++          width={70} />
++        <ReferenceLine y={0} stroke="#374151" strokeDasharray="3 3" />
++        <Tooltip
++          contentStyle={{
++            background: "#0c0c12", border: `0.5px solid ${accent}66`,
++            fontSize: 11, fontFamily: "Courier New", color: "#e5e7eb",
++            letterSpacing: "0.04em",
++          }}
++          formatter={(v, name) => [
++            v == null ? "—" : `${Number(v) >= 0 ? "+" : ""}${Number(v).toFixed(2)}%`,
++            name,
++          ]}
++          labelFormatter={(l) => `${l}`}
++        />
++        <Legend wrapperStyle={{ color: tokens.labelLight, fontSize: 10, letterSpacing: "0.1em" }} />
++        <Line isAnimationActive={false} type="monotone" dataKey="stock_gain_pct" name="STOCK SIGNAL AVG" stroke={accent} strokeWidth={2.4} dot={false} connectNulls={false} />
++        <Line isAnimationActive={false} type="monotone" dataKey="spy_return_pct" name="S&P 500 / SPY" stroke="#9ca3af" strokeWidth={1.8} dot={false} connectNulls={false} />
++      </LineChart>
++    </ResponsiveContainer>
++  );
++}
++
++function ObservationPlot({ curve, gradId, strokeColor }) {
++  return (
++    <ResponsiveContainer>
++      <AreaChart data={curve} margin={{ top: 10, right: 14, left: 0, bottom: 0 }}>
++        <defs>
++          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
++            <stop offset="0%" stopColor={strokeColor} stopOpacity={0.45} />
++            <stop offset="100%" stopColor={strokeColor} stopOpacity={0} />
++          </linearGradient>
++        </defs>
++        <CartesianGrid strokeDasharray="2 4" stroke="rgba(255,255,255,0.04)" vertical={false} />
++        <XAxis dataKey="date" stroke="#374151"
++          tick={{ fill: "#4a5568", fontSize: 10, fontFamily: "Courier New" }}
++          tickLine={false} axisLine={{ stroke: "rgba(255,255,255,0.05)" }}
++          interval="preserveStartEnd" minTickGap={50} />
++        <YAxis stroke="#374151" tickFormatter={(v) => `${v >= 0 ? "+" : ""}${v.toFixed(1)}%`}
++          tick={{ fill: "#4a5568", fontSize: 10, fontFamily: "Courier New" }}
++          tickLine={false} axisLine={{ stroke: "rgba(255,255,255,0.05)" }}
++          width={70} />
++        <ReferenceLine y={0} stroke="#374151" strokeDasharray="3 3" />
++        <Tooltip
++          contentStyle={{
++            background: "#0c0c12", border: `0.5px solid ${strokeColor}66`,
++            fontSize: 11, fontFamily: "Courier New", color: "#e5e7eb",
++            letterSpacing: "0.04em",
++          }}
++          formatter={(v) => [`${v >= 0 ? "+" : ""}${Number(v).toFixed(2)}%`, "AVG GAIN"]}
++          labelFormatter={(l) => `${l}`}
++        />
++        <Area isAnimationActive={false} type="monotone" dataKey="avg_gain_pct" stroke={strokeColor} strokeWidth={2}
++          fill={`url(#${gradId})`} />
++      </AreaChart>
++    </ResponsiveContainer>
++  );
++}
++
++// Presentation only; receipt normalization, labels, metrics and date controls remain in PerformancePage.
++export default function PerformanceRetainedCharts({ kind, curve, gradId, strokeColor }) {
++  return kind === "benchmark" ? <BenchmarkPlot curve={curve} /> : <ObservationPlot curve={curve} gradId={gradId} strokeColor={strokeColor} />;
++}
+diff --git a/frontend/src/components/PerformanceRetainedCharts.test.jsx b/frontend/src/components/PerformanceRetainedCharts.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/PerformanceRetainedCharts.test.jsx
+@@ -0,0 +1,64 @@
++import React,{act} from "react";
++import {createRoot} from "react-dom/client";
++import PerformancePage from "./PerformancePage";
++import useDisplayResource from "../hooks/useDisplayResource";
++import axios from "axios";
++const mockLoadChart=jest.fn();
++jest.mock("./performanceRetainedChartLoader",()=>({loadPerformanceRetainedCharts:()=>mockLoadChart()}));
++jest.mock("../hooks/useDisplayResource",()=>({__esModule:true,default:jest.fn()}));
++jest.mock("../config",()=>({API:"/api"}));
++jest.mock("axios",()=>({post:jest.fn()}));
++jest.mock("sonner",()=>({toast:jest.fn()}));
++jest.mock("./CrtShell",()=>({tokens:{accent:"#c8a84b",accent2:"#5eead4",dim:"#888",muted:"#999",labelLight:"#fff",hairline:"1px solid #333",cardBg:"#111"},CrtShell:({children,headerRight})=><main>{headerRight}{children}</main>,Card:({title,children,action})=><section><h2>{title}</h2>{action}{children}</section>,Stat:({label,value})=><div>{label}: {value}</div>}));
++jest.mock("./Institutional",()=>({DataConfidenceStrip:()=>null}));
++jest.mock("recharts",()=>({
++ ResponsiveContainer:({children})=><div>{children}</div>,AreaChart:({data,margin,children})=><svg data-area={JSON.stringify(data)} data-margin={JSON.stringify(margin)}>{children}</svg>,LineChart:({data,margin,children})=><svg data-benchmark={JSON.stringify(data)} data-margin={JSON.stringify(margin)}>{children}</svg>,
++ Area:({dataKey,stroke,fill,isAnimationActive})=><g data-area-key={dataKey} data-stroke={stroke} data-fill={fill} data-animation={String(isAnimationActive)}/>,Line:({dataKey,name,stroke,connectNulls,isAnimationActive})=><g data-line={dataKey} data-label={name} data-stroke={stroke} data-connect={String(connectNulls)} data-animation={String(isAnimationActive)}/>,
++ XAxis:({dataKey})=><g data-x={dataKey}/>,YAxis:({width,tickFormatter})=><g data-y={width} data-tick={tickFormatter(-2)}/>,Tooltip:({formatter})=><g data-tooltip={JSON.stringify(formatter(-1.25,"SPY"))}/>,ReferenceLine:({y})=><g data-ref={y}/>,CartesianGrid:()=>null,Legend:()=>null
++}));
++const receipt=kind=>({display_only:true,basis:"RETAINED_DAILY_OBSERVATIONS_NOT_PORTFOLIO_RETURN",kind,history_tickers:3,requested_tickers:4,excluded_rows:1});
++const packet=(kind,curve)=>({ok:true,display_receipt:receipt(kind),curve});
++const t1="2026-10-07", t2="2026-10-08";
++const stock=packet("stock",[{date:t1,avg_gain_pct:0,positions:2,eligible:3},{date:t2,avg_gain_pct:-2,positions:3,eligible:4}]);
++const options=packet("options",[{date:t1,avg_gain_pct:3,positions:1,eligible:2},{date:t2,avg_gain_pct:null,positions:0,eligible:3}]);
++const benchmark=packet("benchmark",[{date:t1,stock_gain_pct:0,spy_return_pct:null,stock_positions:2,stock_eligible:3},{date:t2,stock_gain_pct:-2,spy_return_pct:1,stock_positions:3,stock_eligible:4}]);
++test("default empty/unverified charts never load; verified stock/options/benchmark share one lazy import while metrics and ranges remain visible",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;const container=document.createElement("div");document.body.append(container);const root=createRoot(container);
++ let curves={stock:null,options:null,benchmark:null},resolveChart;
++ mockLoadChart.mockImplementation(()=>new Promise(resolve=>{resolveChart=resolve;}));
++ useDisplayResource.mockImplementation(url=>({data:url.includes("/signals/benchmark_curve")?curves.benchmark:url.includes("/signals/options_curve")?curves.options:url.includes("/signals/curve")?curves.stock:url.includes("/signals/tracker")?{tracked:7,total:7}:null,error:null,loading:false,refresh:jest.fn()}));
++ try{
++   await act(async()=>root.render(<PerformancePage/>));
++   expect(mockLoadChart).not.toHaveBeenCalled();
++   expect(container.textContent).toContain("No verified saved stock observations in this window.");
++   expect(container.textContent).toContain("Saved stock observations or SPY history unavailable.");
++   curves={stock:{curve:stock.curve},options:packet("options",[{date:t1,avg_gain_pct:null}]),benchmark:packet("stock",benchmark.curve)};
++   await act(async()=>root.render(<PerformancePage/>));expect(mockLoadChart).not.toHaveBeenCalled();
++   expect(container.textContent).toContain("Saved curve receipt unavailable or legacy/unverified.");
++   curves={stock,options,benchmark};await act(async()=>root.render(<PerformancePage/>));
++   expect(mockLoadChart).toHaveBeenCalledTimes(1);
++   expect(container.textContent).toContain("Loading chart…");
++   expect(container.textContent).toContain("SIGNALS TRACKED: 7");
++   expect(container.textContent).toContain("No actual fills or portfolio returns.");
++   expect(container.textContent).toContain("Separate descriptive series; not matched returns, fund P/L, or relative edge.");
++   expect(container.querySelector('[data-testid="benchmark-curve-range-30"]')).not.toBeNull();
++   expect([...container.querySelectorAll("div")].filter(e=>e.style.height==="280px")).toHaveLength(2);
++   expect([...container.querySelectorAll("div")].filter(e=>e.style.height==="310px")).toHaveLength(1);
++   const loaded=await import("./PerformanceRetainedCharts");await act(async()=>resolveChart(loaded));
++   const areas=[...container.querySelectorAll('[data-area]')];expect(areas).toHaveLength(2);
++   expect(areas.map(e=>JSON.parse(e.dataset.area).map(r=>[r.date,r.avg_gain_pct]))).toEqual([[[t1,0],[t2,-2]],[[t1,3],[t2,null]]]);
++   expect(areas.map(e=>[e.querySelector('[data-area-key]').dataset.stroke,e.querySelector('[data-area-key]').dataset.fill])).toEqual([["#c8a84b","url(#axiomGain)"],["#5eead4","url(#axiomOptions)"]]);
++   expect(areas.every(e=>e.querySelector('[data-area-key]').dataset.animation==="false")).toBe(true);
++   expect(areas.map(e=>JSON.parse(e.dataset.margin))).toEqual([{top:10,right:14,left:0,bottom:0},{top:10,right:14,left:0,bottom:0}]);
++   const line=container.querySelector('[data-benchmark]');expect(JSON.parse(line.dataset.benchmark).map(r=>[r.date,r.stock_gain_pct,r.spy_return_pct])).toEqual([[t1,0,null],[t2,-2,1]]);
++   expect([...line.querySelectorAll('[data-line]')].map(e=>[e.dataset.line,e.dataset.label,e.dataset.connect,e.dataset.animation])).toEqual([["stock_gain_pct","STOCK SIGNAL AVG","false","false"],["spy_return_pct","S&P 500 / SPY","false","false"]]);
++   expect(line.querySelector('[data-x]').dataset.x).toEqual("date");expect(line.querySelector('[data-y]').dataset.y).toEqual("70");expect(line.querySelector('[data-y]').dataset.tick).toEqual("-2.0%");
++   expect(JSON.parse(line.querySelector('[data-tooltip]').dataset.tooltip)).toEqual(["-1.25%","SPY"]);
++   expect(JSON.parse(areas[0].querySelector('[data-tooltip]').dataset.tooltip)).toEqual(["-1.25%","AVG GAIN"]);
++   useDisplayResource.mockClear();await act(async()=>container.querySelector('[data-testid="benchmark-curve-range-30"]').click());
++   expect(useDisplayResource.mock.calls.filter(([url])=>url.includes("curve?days=")).map(([url])=>url).every(url=>url.endsWith("days=30"))).toBe(true);
++   expect(new Set(useDisplayResource.mock.calls.map(([url])=>url)).size).toBe(9);
++   expect(useDisplayResource.mock.calls.every(([,period])=>period===30000)).toBe(true);
++   expect(mockLoadChart).toHaveBeenCalledTimes(1);expect(axios.post).not.toHaveBeenCalled();
++ }finally{await act(async()=>root.unmount());container.remove();}
++});
+diff --git a/frontend/src/components/PerformanceRetainedChartsFailure.test.jsx b/frontend/src/components/PerformanceRetainedChartsFailure.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/PerformanceRetainedChartsFailure.test.jsx
+@@ -0,0 +1,33 @@
++import React,{act} from "react";
++import {createRoot} from "react-dom/client";
++import PerformancePage from "./PerformancePage";
++import useDisplayResource from "../hooks/useDisplayResource";
++import axios from "axios";
++const mockLoadChart=jest.fn();
++jest.mock("./performanceRetainedChartLoader",()=>({loadPerformanceRetainedCharts:()=>mockLoadChart()}));
++jest.mock("../hooks/useDisplayResource",()=>({__esModule:true,default:jest.fn()}));
++jest.mock("../config",()=>({API:"/api"}));
++jest.mock("axios",()=>({post:jest.fn()}));
++jest.mock("sonner",()=>({toast:jest.fn()}));
++jest.mock("./CrtShell",()=>({tokens:{accent:"#c8a84b",accent2:"#5eead4",dim:"#888",muted:"#999",labelLight:"#fff",hairline:"1px solid #333",cardBg:"#111"},CrtShell:({children,headerRight})=><main>{headerRight}{children}</main>,Card:({title,children,action})=><section><h2>{title}</h2>{action}{children}</section>,Stat:({label,value})=><div>{label}: {value}</div>}));
++jest.mock("./Institutional",()=>({DataConfidenceStrip:()=>null}));
++test("failed chart module leaves all receipt metrics, controls and nonchart content visible",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;const container=document.createElement("div");document.body.append(container);
++ const error=new Error("fixture: unavailable Performance chart chunk"),caught=jest.fn();const root=createRoot(container,{onCaughtError:caught});
++ mockLoadChart.mockImplementation(()=>Promise.reject(error));
++ const packet=kind=>({ok:true,display_receipt:{display_only:true,basis:"RETAINED_DAILY_OBSERVATIONS_NOT_PORTFOLIO_RETURN",kind,history_tickers:1,requested_tickers:2},curve:[{date:"2026-10-08",avg_gain_pct:0,positions:1,eligible:2,stock_gain_pct:-3,spy_return_pct:1,stock_positions:1,stock_eligible:2}]});
++ useDisplayResource.mockImplementation(url=>({data:url.includes("/signals/benchmark_curve")?packet("benchmark"):url.includes("/signals/options_curve")?packet("options"):url.includes("/signals/curve")?packet("stock"):url.includes("/signals/tracker")?{tracked:7,total:7}:null,error:null,refresh:jest.fn()}));
++ try{
++   await act(async()=>root.render(<PerformancePage/>));
++   expect([...container.querySelectorAll('[role="status"]')].filter(e=>e.textContent.includes("Chart unavailable. Retained observations remain visible.")).length).toBe(3);
++   expect(container.textContent).toContain("SIGNALS TRACKED: 7");
++   expect(container.textContent).toContain("STOCK SIGNAL AVG-3.0%");
++   expect(container.textContent).toContain("LAST SESSION+0.0%");
++   expect(container.textContent).toContain("No actual fills or portfolio returns.");
++   expect(container.textContent).not.toContain("No verified saved stock observations in this window.");
++   expect(container.querySelector('[data-testid="refresh-prices-btn"]')).not.toBeNull();
++   expect(container.querySelector('[data-testid="seed-backtest-btn"]')).not.toBeNull();
++   expect(container.querySelector('[data-testid="benchmark-curve-range-30"]')).not.toBeNull();
++   expect(caught).toHaveBeenCalledWith(error,expect.any(Object));expect(mockLoadChart).toHaveBeenCalledTimes(1);expect(axios.post).not.toHaveBeenCalled();
++ }finally{await act(async()=>root.unmount());container.remove();}
++});
+diff --git a/frontend/src/components/TFEnginePage.jsx b/frontend/src/components/TFEnginePage.jsx
+--- a/frontend/src/components/TFEnginePage.jsx
++++ b/frontend/src/components/TFEnginePage.jsx
+@@ -15,11 +15,85 @@
+   full_adjustment: "FULL PHASE",
+ };
+ 
++// The current backend reports bounded, receipt-verified legacy Alpaca close
++// samples and *shadow* proposals. These are not Public positions or live
++// approval. Bind the displayed metrics to that returned evidence only.
++const count = value => Number.isSafeInteger(value) && value >= 0;
++const measured = value => typeof value === "number" && Number.isFinite(value);
++function receiptClock(value) {
++  if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) return false;
++  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/.exec(value);
++  if (!m) return false;
++  const [y,mo,d,h,mi,se,zh=0,zm=0] = m.slice(1).map(v=>v===undefined?undefined:Number(v));
++  const leap=y%4===0&&(y%100!==0||y%400===0);
++  return y>0&&mo>=1&&mo<=12&&d>=1&&d<=[31,leap?29:28,31,30,31,30,31,31,30,31,30,31][mo-1]
++    && h<24&&mi<60&&se<60&&zh<24&&zm<60;
++}
++function closeCoverage(c) {
++  return record(c) && c.outcome_basis === "alpaca-equity-close-v2"
++    && [c.closed_trades,c.observed,c.reported_closed_trades,c.invalid_realized_observations].every(count)
++    && c.source_limit===1000 && typeof c.source_limit_reached==="boolean"
++    && c.closed_trades <= c.observed && c.observed <= c.source_limit
++    && c.reported_closed_trades >= c.observed && c.invalid_realized_observations===c.observed-c.closed_trades
++    && (!c.source_limit_reached || c.observed===c.source_limit);
++}
++function verifiedEngineStatus(s) {
++  if (!record(s) || s.mode!=="SHADOW" || s.applied!==false || !closeCoverage(s.learning_coverage)
++      || !count(s.closed_trades) || s.closed_trades!==s.learning_coverage.closed_trades
++      || !count(s.min_for_signal_phase) || !count(s.min_for_full_phase)
++      || s.min_for_signal_phase<=0 || s.min_for_full_phase<=s.min_for_signal_phase) return false;
++  const phase = s.closed_trades >= s.min_for_full_phase ? "full_adjustment"
++    : s.closed_trades >= s.min_for_signal_phase ? "signal_weight_adjustment" : "pre_adjustment";
++  return s.phase===phase;
++}
++function chronological(start,end) {
++  if (!receiptClock(start)||!receiptClock(end)) return false;
++  const a=Date.parse(start),b=Date.parse(end);
++  if (a!==b) return a<b;
++  const tail=value=>(/\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/.exec(value)?.[1]||"").slice(3);
++  const x=tail(start),y=tail(end),n=Math.max(x.length,y.length);
++  return x.padEnd(n,"0")<=y.padEnd(n,"0");
++}
++function comboBasis(row) {
++  return record(row) && Array.isArray(row.combo) && row.combo.length>0
++    && row.combo.every(v=>typeof v==="string"&&v.trim().length>0)
++    && row.attribution_policy==="UNSIGNED_OPTION_FLOW_QUARANTINE_V1"
++    && typeof row.generation_scope==="string"&&row.generation_scope.trim()===row.generation_scope&&row.generation_scope.length>0
++    && chronological(row.generation_started_at,row.generation_completed_at)
++    && closeCoverage(row.generation_coverage);
++}
++function validCombo(row) {
++  return comboBasis(row) && count(row.n)&&row.n>0&&row.n<=row.generation_coverage.closed_trades
++    && count(row.wins)&&count(row.losses)&&row.wins+row.losses===row.n
++    && measured(row.win_rate)&&row.win_rate>=0&&row.win_rate<=1
++    && Math.abs(row.win_rate-row.wins/row.n)<=0.0005000001
++    && measured(row.avg_return_pct);
++}
++function generationKey(row) {
++  const c=row.generation_coverage;
++  return JSON.stringify([row.generation_scope,row.generation_started_at,row.generation_completed_at,
++    c.closed_trades,c.observed,c.reported_closed_trades,c.invalid_realized_observations,c.source_limit,c.source_limit_reached,c.outcome_basis]);
++}
++function observedCombos(payload) {
++  if (!record(payload)||!Array.isArray(payload.combos)) return {rows:[],rawCount:null,unverified:0,mixed:false};
++  const accepted=[],claims=new Map();
++  for (const row of payload.combos) {
++    if (!comboBasis(row)) continue;
++    const key=generationKey(row);
++    const identity=JSON.stringify([key,[...row.combo].sort()]);
++    claims.set(identity,(claims.get(identity)||0)+1);
++    if (validCombo(row)) accepted.push({row,key,identity});
++  }
++  const unique=accepted.filter(c=>claims.get(c.identity)===1);
++  const mixed=new Set(unique.map(c=>c.key)).size>1;
++  return {rows:unique.map(c=>c.row),rawCount:payload.combos.length,unverified:payload.combos.length-unique.length,mixed};
++}
++
+ export default function TFEnginePage() {
+   const statusRead = useDisplayResource(`${API}/trade_floor/engine/status`, 60000);
+   const combosRead = useDisplayResource(`${API}/trade_floor/engine/combos`, 60000);
+   const status = record(statusRead.data) ? statusRead.data : null;
+-  const combos = useMemo(() => Array.isArray(combosRead.data?.combos) ? combosRead.data.combos.filter(row => record(row) && Array.isArray(row.combo)).map(row => ({ ...row, combo: row.combo.filter(x => typeof x === "string") })) : [], [combosRead.data]);
++  const comboEvidence = useMemo(() => observedCombos(combosRead.data), [combosRead.data]);
+   const [busy, setBusy] = useState(false);
+   const [recalError, setRecalError] = useState("");
+ 
+@@ -41,10 +115,19 @@
+     }
+   };
+ 
++  const statusVerified = verifiedEngineStatus(status);
+   const sortedWeights = useMemo(() => Object.entries(record(status?.weights) ? status.weights : {}).sort((a, b) => (num(b[1]) ?? -Infinity) - (num(a[1]) ?? -Infinity)), [status]);
+-  const topCombos = useMemo(() => [...combos].sort((a, b) => (num(b.avg_return_pct) ?? -Infinity) - (num(a.avg_return_pct) ?? -Infinity)).slice(0, 6), [combos]);
+-  const phaseProgress = num(status?.closed_trades) == null ? null : Math.min(100, Math.max(0, (num(status.closed_trades) / 30) * 100));
+-  const incomplete = !record(status?.weights) || sortedWeights.some(([, v]) => num(v) == null) || !Array.isArray(combosRead.data?.combos) || combos.length !== combosRead.data.combos.length || combos.some(c => c.combo.length === 0 || [c.n, c.win_rate, c.avg_return_pct].some(v => num(v) == null)) || [status?.closed_trades, status?.combos_with_data, status?.inherited_weight_count, status?.days_until_next_recalibration].some(v => num(v) == null);
++  const topCombos = useMemo(() => (comboEvidence.mixed ? comboEvidence.rows : [...comboEvidence.rows].sort((a,b)=>b.avg_return_pct-a.avg_return_pct)).slice(0,6), [comboEvidence]);
++  const phaseLabel = statusVerified ? PHASE_LABEL[status.phase] : "UNKNOWN";
++  const closed = statusVerified ? status.closed_trades : null;
++  const phaseProgress = closed == null ? null : Math.min(100,Math.max(0,closed/status.min_for_full_phase*100));
++  const reportedCount = statusVerified && count(status.combos_with_data) ? status.combos_with_data : null;
++  const countMismatch = reportedCount !== null && comboEvidence.rawCount !== null && comboEvidence.rawCount !== Math.min(reportedCount,200);
++  const comboCount = !statusRead.error && !combosRead.error && !countMismatch && !comboEvidence.unverified && !comboEvidence.mixed && comboEvidence.rawCount !== null ? reportedCount : null;
++  const nonzeroWeights = record(status?.weights) && sortedWeights.every(([,v])=>measured(v)) && count(status.inherited_weight_count)
++    && sortedWeights.filter(([,v])=>v!==0).length===status.inherited_weight_count ? status.inherited_weight_count : null;
++  const nextRecal = count(status?.days_until_next_recalibration) && status.days_until_next_recalibration<=7 ? status.days_until_next_recalibration : null;
++  const incomplete = !statusVerified || nonzeroWeights===null || comboCount===null || nextRecal===null;
+ 
+   if (!status) return <CrtShell title="TRADE FLOOR ENGINE"><div role="status" style={{ color: muted }}>{statusRead.error || statusRead.data != null ? "Engine telemetry unavailable." : "Loading engine telemetry..."}</div></CrtShell>;
+ 
+@@ -53,33 +136,33 @@
+       title="TRADE FLOOR ENGINE"
+       headerRight={<button onClick={recalibrate} disabled={busy} style={buttonStyle(accent)}>[ {busy ? "RECALIBRATING" : "FORCE RECALIBRATE"} ]</button>}
+     >
+-      <div role="status" style={{ color: muted, marginBottom: 12 }}>Legacy Alpaca equity telemetry. {status.applied === true ? "Reported applied." : status.applied === false ? "Shadow output, not applied." : "Application state unverified."}</div>
++      <div role="status" style={{ color: muted, marginBottom: 12 }}>Legacy Alpaca equity telemetry. {status.mode === "SHADOW" && status.applied === false ? "Shadow output, not applied." : "Application state unverified."} Not Public execution authority.</div>
+       {recalError && <div role="alert" style={{ color: "#f87171", marginBottom: 12 }}>{recalError}</div>}
+       {(statusRead.error || combosRead.error || incomplete) && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>Engine display incomplete or stale. Missing results are not zero performance.</div>}
+       <div style={engineHero}>
+         <div>
+-          <div style={eyebrow}>EXECUTION-ONLY LEARNING CORE</div>
++          <div style={eyebrow}>RETAINED LEGACY LEARNING SAMPLE</div>
+           <div style={{ color: accent, fontSize: 34, fontWeight: 900, letterSpacing: "0.08em" }}>
+-            {PHASE_LABEL[status.phase] || (typeof status.phase === "string" ? status.phase : "UNKNOWN")}
++            {phaseLabel}
+           </div>
+           <p style={heroCopy}>
+-            This engine learns only from real Trade Floor executions. Passive scan observations never overwrite it.
++            Retained Alpaca close-receipt observations qualify shadow research only. No current Public execution or applied approval is established here.
+           </p>
+         </div>
+         <div style={readinessPanel}>
+-          <SmallLine k="Closed Trades" v={fmt(status.closed_trades)} />
+-          <SmallLine k="Combos With Data" v={fmt(status.combos_with_data)} />
+-          <SmallLine k="Inherited Weights" v={fmt(status.inherited_weight_count)} />
+-          <SmallLine k="Next Recal" v={fmt(status.days_until_next_recalibration, "D")} />
++          <SmallLine k="Measured Closed Sample" v={fmt(closed)} />
++          <SmallLine k="Combos With Data" v={fmt(comboCount)} />
++          <SmallLine k="NONZERO WEIGHTS" v={fmt(nonzeroWeights)} />
++          <SmallLine k="Reported Cadence" v={fmt(nextRecal, "D")} />
+           {phaseProgress != null && <div style={barTrack}><div style={{ ...barFill, width: `${phaseProgress}%`, background: accent }} /></div>}
+         </div>
+       </div>
+ 
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+-        <Stat label="PHASE" value={PHASE_LABEL[status.phase] || (typeof status.phase === "string" ? status.phase : "UNKNOWN")} sub="ADJUSTMENT LEVEL" color={accent} accentBar />
+-        <Stat label="CLOSED TRADES" value={fmt(status.closed_trades)} sub="EXECUTIONS" color={accent2} />
+-        <Stat label="COMBOS DATA" value={fmt(status.combos_with_data)} sub={`${num(status.inherited_weight_count) == null || num(status.combos_with_data) == null ? "-" : Math.max(0, num(status.inherited_weight_count) - num(status.combos_with_data))} INHERITED`} color={labelLight} />
+-        <Stat label="NEXT RECAL" value={fmt(status.days_until_next_recalibration, "d")} sub="WEEKLY" color="#4ade80" />
++        <Stat label="PHASE" value={phaseLabel} sub="SHADOW SAMPLE PHASE" color={accent} accentBar />
++        <Stat label="CLOSED TRADES" value={fmt(closed)} sub="BOUNDED VERIFIED LEGACY SAMPLE" color={accent2} />
++        <Stat label="COMBOS DATA" value={fmt(comboCount)} sub="REPORTED RETAINED RECORDS" color={labelLight} />
++        <Stat label="NEXT RECAL" value={fmt(nextRecal, "d")} sub="REPORTED WEEKLY CADENCE" color="#4ade80" />
+       </div>
+ 
+       <div style={gridTwo}>
+@@ -93,8 +176,12 @@
+         </Card>
+ 
+         <Card title="COMBO EDGE BOARD" accentColor="#4ade80">
++          {comboEvidence.unverified > 0 && <div role="status" style={{color:"#fbbf24",fontSize:11,marginBottom:8}}>{comboEvidence.unverified} UNVERIFIED ROW{comboEvidence.unverified === 1 ? "" : "S"} WITHHELD FROM RANKING.</div>}
++          {comboEvidence.mixed && <div role="status" style={{color:"#fbbf24",fontSize:11,marginBottom:8}}>MIXED GENERATION RECEIPTS · NO COMBINED RANKING.</div>}
++          {countMismatch && <div role="status" style={{color:"#fbbf24",fontSize:11,marginBottom:8}}>COUNT MISMATCH · Independent reads do not establish a common generation.</div>}
++          {topCombos.length > 0 && <div role="note" style={{color:muted,fontSize:11,marginBottom:8}}>RETAINED GENERATION{combosRead.error ? " · Last read failed" : ""} · Legacy close-sample outcomes, not current or realized Public portfolio returns.</div>}
+           {!topCombos.length ? (
+-            <div style={{ color: muted, padding: 20 }}>{combosRead.error || !Array.isArray(combosRead.data?.combos) ? "Combo performance unavailable." : "No valid combo performance rows returned."}</div>
++            <div style={{ color: muted, padding: 20 }}>{combosRead.error || comboEvidence.rawCount===null ? "Combo performance unavailable." : comboCount===0 ? "REPORTED EMPTY COMBO GENERATION · Separate status and list observations." : "No valid combo performance rows returned; result unknown."}</div>
+           ) : (
+             <div style={{ display: "grid", gap: 9 }}>
+               {topCombos.map((c, i) => <ComboCard key={`${i}-${(c.combo || []).join("-")}`} combo={c} />)}
+@@ -106,9 +193,9 @@
+       <Card title="ENGINE SAFETY CONTRACT" accentColor="#fbbf24">
+         <div style={safetyGrid}>
+           <Safety label="PM Owns Exits" value="Trade Floor cannot overwrite PM stops or ratchets." />
+-          <Safety label="Execution Only" value="Learning is based on real filled trades, not scan fantasy P/L." />
+-          <Safety label="Phase Gated" value="Full adjustment waits until enough closed trades exist." />
+-          <Safety label="Weekly Cadence" value="Recalibration is staged, not twitchy intraday curve fitting." />
++          <Safety label="Execution Only" value="Legacy close-receipt sample only; not live authority." />
++          <Safety label="Phase Gated" value="Sample-size phases qualify shadow analysis only." />
++          <Safety label="Weekly Cadence" value="Reported cadence is not proof of a scheduled or applied update." />
+         </div>
+       </Card>
+     </CrtShell>
+diff --git a/frontend/src/components/TFEngineReceipt.test.jsx b/frontend/src/components/TFEngineReceipt.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/TFEngineReceipt.test.jsx
+@@ -0,0 +1,115 @@
++import React, { act } from "react";
++import { createRoot } from "react-dom/client";
++import axios from "axios";
++import TFEnginePage from "./TFEnginePage";
++import producer from "./TFEngineSyntheticProducer.json";
++import { displayResource, refreshActiveDisplays } from "../hooks/useDisplayResource";
++jest.mock("../config",()=>({API:"/api"}));
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn(),defaults:{headers:{common:{}}}}));
++jest.mock("./CrtShell",()=>({
++  tokens:{accent:"#c8a84b",accent2:"#5eead4",dim:"#888",muted:"#999",labelLight:"#fff",hairline:"1px solid #333",cardBg:"#111"},
++  CrtShell:({title,headerRight,children})=><main>{title}{headerRight}{children}</main>,
++  Card:({title,children})=><section data-title={title}>{children}</section>,
++  Stat:({label,value,sub})=><div data-label={label}>{value}<small>{sub}</small></div>,
++}));
++let root,container,serial=0,visibility;
++const flush=async()=>{for(let i=0;i<80;i++)await Promise.resolve();};
++const mount=async()=>{await act(async()=>{root.render(<TFEnginePage/>);await flush()})};
++const board=()=>container.querySelector('[data-title="COMBO EDGE BOARD"]').textContent;
++const text=label=>container.querySelector('[data-label="'+label+'"]').textContent;
++const cov=(closed=6,observed=closed)=>({closed_trades:closed,observed,reported_closed_trades:observed,source_limit:1000,source_limit_reached:false,invalid_realized_observations:observed-closed,outcome_basis:"alpaca-equity-close-v2"});
++const status=(count=2)=>({mode:"SHADOW",applied:false,phase:"signal_weight_adjustment",closed_trades:6,learning_coverage:cov(),combos_with_data:count,inherited_weight_count:2,weights:{a:1,b:2,c:0},days_until_next_recalibration:4,min_for_signal_phase:5,min_for_full_phase:30});
++const row=(label,ret=2,overrides={})=>({combo:[label],n:2,wins:1,losses:1,win_rate:.5,avg_return_pct:ret,attribution_policy:"UNSIGNED_OPTION_FLOW_QUARANTINE_V1",generation_started_at:"2026-10-08T14:58:00Z",generation_completed_at:"2026-10-08T14:59:00Z",generation_scope:"https://paper-api.alpaca.markets",generation_coverage:cov(),...overrides});
++const respond=(s,rows)=>axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith("/status")?s:{combos:rows}}));
++beforeEach(()=>{
++  jest.useFakeTimers();jest.setSystemTime(new Date("2026-10-08T15:00:00Z"));global.IS_REACT_ACT_ENVIRONMENT=true;
++  visibility=jest.spyOn(document,"visibilityState","get").mockReturnValue("visible");sessionStorage.clear();
++  axios.defaults.headers.common.Authorization="TFEngine-test-"+serial++;displayResource("/tf-engine-test-reset").dispose();
++  axios.get.mockReset();axios.post.mockReset();
++  container=document.createElement("div");document.body.append(container);root=createRoot(container);
++});
++afterEach(async()=>{await act(async()=>{root.unmount();await flush()});container.remove();visibility.mockRestore();jest.useRealTimers();expect(axios.post).not.toHaveBeenCalled()});
++
++test("valid retained Alpaca shadow generation preserves numeric outcomes but never states live application",async()=>{
++  respond(status(),[row("WIN",4),row("LOSS",-3)]);await mount();
++  expect(board()).toContain("WIN");expect(board()).toContain("+4% AVG");expect(board()).toContain("-3% AVG");
++  expect(board()).toContain("RETAINED GENERATION");expect(container.textContent).toContain("Shadow output, not applied.");
++  expect(text("CLOSED TRADES")).toContain("6");expect(text("COMBOS DATA")).toContain("2");
++  expect(text("COMBOS DATA")).not.toContain("INHERITED");
++  expect(container.textContent).toContain("NONZERO WEIGHTS");
++  expect(axios.get.mock.calls.map(([u])=>u).sort()).toEqual(["/api/trade_floor/engine/combos","/api/trade_floor/engine/status"]);
++});
++test.each([
++  ["missing generation",{generation_scope:undefined}],
++  ["missing attribution",{attribution_policy:undefined}],
++  ["impossible winner count",{wins:5,losses:0,n:2,win_rate:2.5}],
++  ["negative sample",{n:-2,wins:0,losses:0,win_rate:0}],
++  ["wrong rates",{wins:2,losses:0,win_rate:.5}],
++  ["non-numeric return",{avg_return_pct:"999"}],
++  ["wrong close basis",{generation_coverage:{...cov(),outcome_basis:"legacy"}}],
++  ["sample exceeds generation",{n:8,wins:4,losses:4,win_rate:.5}],
++  ["impossible date",{generation_started_at:"2026-09-31T14:58:00Z"}],
++  ["same-millisecond reversed clock",{generation_started_at:"2026-10-08T14:58:00.000900Z",generation_completed_at:"2026-10-08T14:58:00.000100Z"}],
++])("unverified combo %s never ousts valid rows or advertises inflated return",async(_label,field)=>{
++  respond(status(),[row("UNTRUSTED",999,field),row("VALID",2)]);await mount();
++  expect(board()).toContain("VALID");expect(board()).toContain("+2% AVG");expect(board()).not.toContain("+999% AVG");expect(board()).not.toContain("UNTRUSTED");
++  expect(board()).toContain("1 UNVERIFIED ROW");
++  expect(text("COMBOS DATA")).toContain("-");
++});
++test("multiple coherent but different generation identities cannot be combined into a top-ranked score",async()=>{
++  respond(status(),[row("OLD",10),row("NEW",2,{generation_scope:"https://api.alpaca.markets"})]);await mount();
++  expect(board()).toContain("MIXED GENERATION");expect(board()).toContain("NO COMBINED RANKING");
++  expect(board()).toContain("OLD");expect(board()).toContain("NEW");
++  expect(text("COMBOS DATA")).toContain("-");
++});
++test("duplicate combo claims in the same generation are excluded together, unrelated valid row stays",async()=>{
++  respond(status(3),[row("DUP",999),row("DUP",888),row("VALID",2)]);await mount();
++  expect(board()).not.toContain("DUP");expect(board()).not.toContain("+999% AVG");expect(board()).not.toContain("+888% AVG");
++  expect(board()).toContain("VALID");expect(board()).toContain("2 UNVERIFIED ROW");
++});
++test("malformed metric duplicate claim does not clear a valid-looking same-generation duplicate",async()=>{
++  respond(status(3),[row("DUP",999),row("DUP",888,{win_rate:2}),row("VALID",2)]);await mount();
++  expect(board()).not.toContain("DUP");expect(board()).toContain("VALID");expect(board()).toContain("2 UNVERIFIED ROW");
++});
++test("bare legacy applied=true or wrong phase does not establish current execution or measured closes",async()=>{
++  respond({...status(),mode:"LIVE",applied:true,phase:"full_adjustment",closed_trades:99},[row("VALID",3)]);await mount();
++  expect(container.textContent).not.toContain("Reported applied.");
++  expect(container.textContent).toContain("Application state unverified");
++  expect(text("PHASE")).toContain("UNKNOWN");
++  expect(text("CLOSED TRADES")).toContain("-");
++  expect(board()).toContain("VALID");
++});
++test("exact shadow coverage count mismatch withholds phase and close counts without suppressing valid retained combos",async()=>{
++  respond({...status(),closed_trades:20,learning_coverage:cov(6)},[row("VALID",2)]);await mount();
++  expect(text("CLOSED TRADES")).toContain("-");
++  expect(text("PHASE")).toContain("UNKNOWN");
++  expect(board()).toContain("VALID");
++});
++test("valid reported zero and successful empty list distinct from unavailable count or failed read",async()=>{
++  respond(status(0),[]);await mount();
++  expect(text("COMBOS DATA")).toContain("0");expect(board()).toContain("REPORTED EMPTY COMBO GENERATION");
++  axios.get.mockImplementation(url=>url.endsWith("/combos")?Promise.reject(new Error("offline")):Promise.resolve({data:status(0)}));
++  await act(async()=>{refreshActiveDisplays();await flush()});
++  expect(text("COMBOS DATA")).toContain("-");expect(board()).not.toContain("REPORTED EMPTY COMBO GENERATION");
++  expect(board()).toContain("Combo performance unavailable");
++});
++test("different independent returned total cannot silently certify count and schedule is reported not execution authority",async()=>{
++  respond({...status(7),days_until_next_recalibration:99},[row("VALID",2)]);await mount();
++  expect(text("COMBOS DATA")).toContain("-");
++  expect(board()).toContain("COUNT MISMATCH");
++  expect(text("NEXT RECAL")).toContain("-");
++  expect(board()).toContain("VALID");
++});
++
++test.each(Object.entries(producer))("exact frozen backend synthetic status and combo response with %s closed samples",async(n,receipt)=>{
++  respond(receipt.status,receipt.combos.combos);await mount();
++  expect(text("CLOSED TRADES")).toContain(n);
++  expect(text("COMBOS DATA")).toContain(String(receipt.status.combos_with_data));
++  expect(container.textContent).toContain("Shadow output, not applied.");
++  if(Number(n)===0) expect(board()).toContain("REPORTED EMPTY COMBO GENERATION");
++  else {
++    expect(board()).toContain("RETAINED GENERATION");
++    expect(board()).toContain("SIGNAL");
++    expect(board()).toContain("-20% AVG");
++  }
++});
+diff --git a/frontend/src/components/TFEngineSyntheticProducer.json b/frontend/src/components/TFEngineSyntheticProducer.json
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/TFEngineSyntheticProducer.json
+@@ -0,0 +1,134 @@
++{
++  "0": {
++    "status": {
++      "mode": "SHADOW",
++      "applied": false,
++      "phase": "pre_adjustment",
++      "closed_trades": 0,
++      "learning_coverage": {
++        "closed_trades": 0,
++        "observed": 0,
++        "reported_closed_trades": 1,
++        "source_limit": 1000,
++        "source_limit_reached": false,
++        "invalid_realized_observations": 0,
++        "outcome_basis": "alpaca-equity-close-v2"
++      },
++      "combos_with_data": 0,
++      "inherited_weight_count": 1,
++      "weights": {
++        "SIGNAL": 0.75
++      },
++      "days_until_next_recalibration": 7,
++      "min_for_signal_phase": 5,
++      "min_for_full_phase": 30
++    },
++    "combos": {
++      "combos": []
++    }
++  },
++  "6": {
++    "status": {
++      "mode": "SHADOW",
++      "applied": false,
++      "phase": "signal_weight_adjustment",
++      "closed_trades": 6,
++      "learning_coverage": {
++        "closed_trades": 6,
++        "observed": 6,
++        "reported_closed_trades": 7,
++        "source_limit": 1000,
++        "source_limit_reached": false,
++        "invalid_realized_observations": 0,
++        "outcome_basis": "alpaca-equity-close-v2"
++      },
++      "combos_with_data": 1,
++      "inherited_weight_count": 1,
++      "weights": {
++        "SIGNAL": 0.75
++      },
++      "days_until_next_recalibration": 7,
++      "min_for_signal_phase": 5,
++      "min_for_full_phase": 30
++    },
++    "combos": {
++      "combos": [
++        {
++          "combo": [
++            "SIGNAL"
++          ],
++          "attribution_policy": "UNSIGNED_OPTION_FLOW_QUARANTINE_V1",
++          "wins": 0,
++          "losses": 6,
++          "n": 6,
++          "win_rate": 0.0,
++          "avg_return_pct": -20.0,
++          "generation_started_at": "2026-12-30T22:53:16.537184+00:00",
++          "generation_completed_at": "2026-12-30T22:53:16.537610+00:00",
++          "generation_scope": "https://paper-api.alpaca.markets",
++          "generation_coverage": {
++            "closed_trades": 6,
++            "observed": 6,
++            "reported_closed_trades": 7,
++            "source_limit": 1000,
++            "source_limit_reached": false,
++            "invalid_realized_observations": 0,
++            "outcome_basis": "alpaca-equity-close-v2"
++          }
++        }
++      ]
++    }
++  },
++  "30": {
++    "status": {
++      "mode": "SHADOW",
++      "applied": false,
++      "phase": "full_adjustment",
++      "closed_trades": 30,
++      "learning_coverage": {
++        "closed_trades": 30,
++        "observed": 30,
++        "reported_closed_trades": 31,
++        "source_limit": 1000,
++        "source_limit_reached": false,
++        "invalid_realized_observations": 0,
++        "outcome_basis": "alpaca-equity-close-v2"
++      },
++      "combos_with_data": 1,
++      "inherited_weight_count": 1,
++      "weights": {
++        "SIGNAL": 0.75
++      },
++      "days_until_next_recalibration": 7,
++      "min_for_signal_phase": 5,
++      "min_for_full_phase": 30
++    },
++    "combos": {
++      "combos": [
++        {
++          "combo": [
++            "SIGNAL"
++          ],
++          "attribution_policy": "UNSIGNED_OPTION_FLOW_QUARANTINE_V1",
++          "wins": 0,
++          "losses": 30,
++          "n": 30,
++          "win_rate": 0.0,
++          "avg_return_pct": -20.0,
++          "generation_started_at": "2026-12-30T22:53:16.573508+00:00",
++          "generation_completed_at": "2026-12-30T22:53:16.577800+00:00",
++          "generation_scope": "https://paper-api.alpaca.markets",
++          "generation_coverage": {
++            "closed_trades": 30,
++            "observed": 30,
++            "reported_closed_trades": 31,
++            "source_limit": 1000,
++            "source_limit_reached": false,
++            "invalid_realized_observations": 0,
++            "outcome_basis": "alpaca-equity-close-v2"
++          }
++        }
++      ]
++    }
++  }
++}
+\ No newline at end of file
+diff --git a/frontend/src/components/kronosRetainedChartLoader.js b/frontend/src/components/kronosRetainedChartLoader.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/kronosRetainedChartLoader.js
+@@ -0,0 +1,3 @@
++export function loadKronosRetainedCharts() {
++  return import("./KronosRetainedCharts");
++}
+diff --git a/frontend/src/components/performanceRetainedChartLoader.js b/frontend/src/components/performanceRetainedChartLoader.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/performanceRetainedChartLoader.js
+@@ -0,0 +1,3 @@
++export function loadPerformanceRetainedCharts() {
++  return import("./PerformanceRetainedCharts");
++}
