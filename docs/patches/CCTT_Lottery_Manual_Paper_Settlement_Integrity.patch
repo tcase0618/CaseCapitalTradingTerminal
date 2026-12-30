@@ -1,0 +1,1101 @@
+diff --git a/backend/services/lottery.py b/backend/services/lottery.py
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -13,7 +13,7 @@
+ import math
+ import re
+ from collections import Counter
+-from datetime import datetime, timedelta, timezone
++from datetime import date, datetime, timedelta, timezone
+ from typing import Any
+ 
+ import httpx
+@@ -1369,37 +1369,127 @@
+     return {"ok": True, "updated": updated, "open": len(tickets), "stop_reviews": stop_hits}
+ 
+ 
+-async def settle_ticket(ticket_id: str, exit_price: float, reason: str = "operator_settle") -> dict[str, Any]:
+-    db = get_db()
+-    ticket = await db.ll_tickets.find_one({"ticket_id": ticket_id}, {"_id": 0})
+-    if not ticket:
+-        return {"ok": False, "reason": "ticket_not_found"}
++# Manual paper settlement is a different operation from confirmed broker
++# reconciliation. These are fields never issued by issue_ticket for an open
++# manual paper ticket; a contradictory retained row is not paper proof.
++_MANUAL_BROKER_MARKERS = (
++    "broker", "broker_base", "broker_order_id", "entry_order_id", "exit_order_id",
++    "broker_exit_order_id", "client_order_id", "position_id", "quantity",
++    "quantity_remaining", "entry_filled_at", "exit_filled_at", "exit_quantity",
++    "last_exit_at", "partial_exit", "broker_exit_unconfirmed_at",
++    "broker_exit_unconfirmed_reason", "last_fill_update_at",
++)
++_MANUAL_CLOSURE_MARKERS = (
++    "closed_at", "exit_price", "exit_fill_price", "exit_avg_price", "exit_reason",
++    "raw_return_pct", "haircut_return_pct", "realized_multiple", "settlement_receipt", "exit_origin",
++)
++
++
++def _manual_settlement_receipt(status: str, ticket_id: Any) -> dict[str, Any]:
++    return {"version": "LOTTERY_MANUAL_SETTLEMENT_V1", "status": status,
++            "ticket_id": ticket_id, "basis": "OPERATOR_PAPER_PRICE_NOT_BROKER_FILL",
++            "observed_at": _now().isoformat(), "research_only": True,
++            "execution_effect": "none", "broker_exit_observed": False}
++
++
++def _manual_settlement_rejected(ticket_id: Any, reason: str) -> dict[str, Any]:
++    # A storage/commit acknowledgement failure may not be a definite
++    # rejection. Reconciliation/readback is required; never recommend retry
++    # as if the first local transition certainly did not happen.
++    status = "UNVERIFIED" if reason in {"settlement_storage_unavailable", "settlement_unacknowledged"} else "REJECTED"
++    return {"ok": False, "ticket_id": ticket_id, "reason": reason,
++            "settlement_receipt": _manual_settlement_receipt(status, ticket_id)}
++
++
++def _manual_ticket_reason(ticket: Any, ticket_id: str) -> str | None:
++    if not isinstance(ticket, dict) or ticket.get("ticket_id") != ticket_id or ticket.get("_id") != ticket_id:
++        return "ticket_identity_unverified"
++    origin = ticket.get("execution_origin")
++    opened_by = ticket.get("opened_by")
++    if (origin != "manual" or ticket.get("book") != "lottery"
++            or (isinstance(opened_by, str) and opened_by.strip().lower() == "broker_fill_reconciliation")
++            or any(ticket.get(field) is not None for field in _MANUAL_BROKER_MARKERS)
++            or ticket.get("risk_state") == "EXIT_UNCONFIRMED"):
++        return "manual_paper_origin_unverified"
++    ticker, day = ticket.get("ticker"), ticket.get("date")
++    if not isinstance(ticker, str) or not ticker or _clean_ticker(ticker) != ticker or not isinstance(day, str):
++        return "ticket_identity_unverified"
++    try:
++        if date.fromisoformat(day).isoformat() != day or ticket_id != f"llt-manual-{ticker}-{day}":
++            return "ticket_identity_unverified"
++    except (TypeError, ValueError, OverflowError):
++        return "ticket_identity_unverified"
++    if ticket.get("status") not in ("OPEN", "HALTED") or any(ticket.get(field) is not None for field in _MANUAL_CLOSURE_MARKERS):
++        return "ticket_not_open_unsettled"
+     from .lottery_grader import _finite
+     entry = _finite(ticket.get("entry_price"))
+-    exit_price = _finite(exit_price)
+-    if entry is None or exit_price is None or entry <= 0 or exit_price <= 0 or round(exit_price, 4) <= 0:
+-        return {"ok": False, "reason": "invalid_settlement_price"}
+-    raw_pct = ((exit_price - entry) / entry * 100)
++    if entry is None or entry <= 0 or (ticket.get("entry_fill_price") is not None and _finite(ticket["entry_fill_price"]) != entry):
++        return "invalid_settlement_price"
++    return None
++
++
++def _manual_settlement_update(ticket: Any, ticket_id: str, exit_price: float, reason: str):
++    """Revalidate the exact locked document and build only a paper update."""
++    rejection = _manual_ticket_reason(ticket, ticket_id)
++    if rejection is not None:
++        return None, rejection
++    from .lottery_grader import _finite
++    entry, price = _finite(ticket.get("entry_price")), _finite(exit_price)
++    if entry is None or price is None or entry <= 0 or price <= 0 or round(price, 4) <= 0:
++        return None, "invalid_settlement_price"
++    raw_pct = ((price - entry) / entry * 100)
+     haircut_pct = raw_pct - ROUND_TRIP_HAIRCUT_PCT
+-    if not all(math.isfinite(v) for v in (raw_pct, haircut_pct, exit_price / entry)):
+-        return {"ok": False, "reason": "invalid_settlement_return"}
+-    update = {
+-        "status": "CLOSED",
+-        "exit_price": round(float(exit_price), 4),
+-        "exit_fill_price": round(float(exit_price), 4),
+-        "closed_at": _now().isoformat(),
+-        "exit_reason": reason,
+-        "raw_return_pct": round(raw_pct, 2),
+-        "haircut_return_pct": round(haircut_pct, 2),
+-        "realized_multiple": round(exit_price / entry, 3) if entry else None,
+-    }
+-    await db.ll_tickets.update_one({"ticket_id": ticket_id}, {"$set": update})
++    if not all(math.isfinite(v) for v in (raw_pct, haircut_pct, price / entry)):
++        return None, "invalid_settlement_return"
++    receipt = _manual_settlement_receipt("PAPER_SETTLED", ticket_id)
++    return {"status": "CLOSED", "exit_origin": "manual_paper",
++            "exit_price": round(price, 4), "exit_fill_price": round(price, 4),
++            "closed_at": receipt["observed_at"], "exit_reason": reason,
++            "raw_return_pct": round(raw_pct, 2), "haircut_return_pct": round(haircut_pct, 2),
++            "realized_multiple": round(price / entry, 3), "settlement_receipt": receipt}, None
++
++
++async def settle_ticket(ticket_id: str, exit_price: float, reason: str = "operator_settle") -> dict[str, Any]:
++    """User-entered manual paper prices only; broker close has its own helper."""
++    from .lottery_grader import _finite, _identifier
++    price = _finite(exit_price)
++    if price is None or price <= 0 or round(price, 4) <= 0:
++        return _manual_settlement_rejected(ticket_id, "invalid_settlement_price")
++    if not _identifier(ticket_id):
++        return _manual_settlement_rejected(ticket_id, "ticket_identity_unverified")
++    try:
++        db = get_db()
++        matches = await db.ll_tickets.find({"ticket_id": ticket_id}).to_list(2)
++        if not isinstance(matches, list):
++            return _manual_settlement_rejected(ticket_id, "ticket_identity_unverified")
++        if not matches:
++            return _manual_settlement_rejected(ticket_id, "ticket_not_found")
++        if len(matches) != 1:
++            return _manual_settlement_rejected(ticket_id, "ambiguous_ticket_identity")
++        rejection = _manual_ticket_reason(matches[0], ticket_id)
++        if rejection:
++            return _manual_settlement_rejected(ticket_id, rejection)
++        # Only the manual command has this transaction-scoped CAS. No generic
++        # update/upsert, and no changes to actual broker ledger reconciliation.
++        result = await db.ll_tickets.settle_lottery_manual_ticket(ticket_id, price, reason)
++    except Exception:
++        return _manual_settlement_rejected(ticket_id, "settlement_storage_unavailable")
++    if not isinstance(result, dict) or result.get("ok") is not True:
++        return result if isinstance(result, dict) else _manual_settlement_rejected(ticket_id, "settlement_unacknowledged")
++    receipt = result.get("settlement_receipt")
++    if (not isinstance(receipt, dict) or receipt.get("version") != "LOTTERY_MANUAL_SETTLEMENT_V1"
++            or receipt.get("status") != "PAPER_SETTLED" or receipt.get("ticket_id") != ticket_id
++            or receipt.get("basis") != "OPERATOR_PAPER_PRICE_NOT_BROKER_FILL"
++            or receipt.get("broker_exit_observed") is not False or result.get("status") != "CLOSED"):
++        return _manual_settlement_rejected(ticket_id, "settlement_unacknowledged")
+     try:
+         from . import lottery_grader
+-        await lottery_grader.grade_closed_tickets()
++        grade = await lottery_grader.grade_closed_tickets()
++        result["grade_refresh_status"] = "REQUEST_COMPLETED" if isinstance(grade, dict) and grade.get("ok") is True else "UNAVAILABLE"
+     except Exception as exc:
+-        logger.warning("lottery grade on settle failed: %s", exc)
+-    return {"ok": True, "ticket_id": ticket_id, **update}
++        logger.warning("lottery grade on paper settle failed: %s", type(exc).__name__)
++        result["grade_refresh_status"] = "UNAVAILABLE"
++    return result
+ 
+ 
+ def _aggregate_grades(rows: list[dict[str, Any]]) -> dict[str, Any]:
+@@ -1559,11 +1649,29 @@
+ 
+ 
+ async def settle_manual_play(ticker: str, exit_price: float, play_date: str) -> dict[str, Any]:
+-    tickets = await _tickets(active_only=True)
+-    match = next((t for t in tickets if t.get("ticker") == _clean_ticker(ticker) and t.get("date") == play_date), None)
+-    if not match:
+-        return {"ok": False, "reason": "ticket_not_found"}
+-    return await settle_ticket(match["ticket_id"], exit_price, reason="manual_legacy_settle")
++    # Legacy aliases identify a row by ticker/date only; never select the first
++    # candidate from a mixed broker/manual ledger or silently pick a duplicate.
++    t = _clean_ticker(ticker)
++    try:
++        if not t or not isinstance(play_date, str) or date.fromisoformat(play_date).isoformat() != play_date:
++            return _manual_settlement_rejected(None, "ticket_identity_unverified")
++        db = get_db()
++        matches = await db.ll_tickets.find({"ticker": t, "date": play_date,
++                                            "status": {"$in": ["OPEN", "HALTED"]}}).to_list(2)
++    except (TypeError, ValueError, OverflowError):
++        return _manual_settlement_rejected(None, "ticket_identity_unverified")
++    except Exception:
++        return _manual_settlement_rejected(None, "settlement_storage_unavailable")
++    if not isinstance(matches, list):
++        return _manual_settlement_rejected(None, "ticket_identity_unverified")
++    if not matches:
++        return _manual_settlement_rejected(None, "ticket_not_found")
++    if len(matches) != 1:
++        return _manual_settlement_rejected(None, "ambiguous_ticket_identity")
++    match = matches[0]
++    if not isinstance(match, dict) or match.get("ticker") != t or match.get("date") != play_date:
++        return _manual_settlement_rejected(None, "ticket_identity_unverified")
++    return await settle_ticket(match.get("ticket_id"), exit_price, reason="manual_legacy_settle")
+ 
+ 
+ async def update_manual_peak_marks(refresh: bool = True) -> int:
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -1036,6 +1036,49 @@
+         except Exception as exc:
+             _last_error = str(exc)[:500]
+             raise RuntimeError(_last_error) from exc
++
++    async def settle_lottery_manual_ticket(self, ticket_id: str, exit_price: float, reason: str) -> dict[str, Any]:
++        """One exact manual paper transition; never used by broker reconciliation.
++
++        The deterministic writer stores _id=ticket_id as its physical key.
++        Recheck origin, price and OPEN/HALTED state against the locked raw
++        document, then record the existing business-event journal in the same
++        transaction. No generic trade-update semantics are changed.
++        """
++        from .lottery import _manual_settlement_update, _manual_settlement_rejected
++        if self.name != "ll_tickets" or not isinstance(ticket_id, str) or not ticket_id:
++            return _manual_settlement_rejected(ticket_id, "ticket_identity_unverified")
++        try:
++            if not await init_schema() or _pool is None:
++                return _manual_settlement_rejected(ticket_id, "settlement_storage_unavailable")
++            async with _pool.acquire() as conn, conn.transaction():
++                row = await conn.fetchrow("select payload from cc_collection_snapshots where collection=$1 and doc_key=$2 for update",
++                                          self.name, ticket_id)
++                if row is None:
++                    return _manual_settlement_rejected(ticket_id, "ticket_identity_unverified")
++                latest = _decode_payload(row)
++                update, rejection = _manual_settlement_update(latest, ticket_id, exit_price, reason)
++                if rejection is not None:
++                    return _manual_settlement_rejected(ticket_id, rejection)
++                updated = copy.deepcopy(latest)
++                self._apply_update(updated, {"$set": update}, inserted=False)
++                if doc_key(self.name, latest) != ticket_id or doc_key(self.name, updated) != ticket_id:
++                    return _manual_settlement_rejected(ticket_id, "ticket_identity_unverified")
++                raw = json.dumps(normalize_json(updated), default=_json_default)
++                status = await conn.execute("update cc_collection_snapshots set payload=$3::jsonb, updated_at=now() where collection=$1 and doc_key=$2",
++                                            self.name, ticket_id, raw)
++                if status != "UPDATE 1":
++                    raise RuntimeError("Manual paper settlement did not acknowledge exact row")
++                if _record_update_event(self.name, latest, updated):
++                    event_status = await conn.execute("insert into cc_events(collection, natural_key, event_type, source, occurred_at, payload) values($1,$2,$3,$4,$5,$6::jsonb)",
++                                                      self.name, ticket_id, "upsert", "case-capital", occurred_at(updated), raw)
++                    if event_status != "INSERT 0 1":
++                        raise RuntimeError("Manual paper settlement event was not acknowledged")
++            return {"ok": True, "ticket_id": ticket_id, **update}
++        except Exception:
++            # A missing/ambiguous acknowledgement is not permission to grade
++            # or replay; return unknown to the caller, not fabricated closure.
++            return _manual_settlement_rejected(ticket_id, "settlement_storage_unavailable")
+ 
+     async def _persist_updated(self, existing: dict[str, Any], update: dict[str, Any], *, inserted: bool, query=None) -> PostgresResult:
+         if self.name in {"tf_trades", "execution_intents"} and not inserted:
+diff --git a/backend/tests/test_lottery_manual_settle_boundary_j111.py b/backend/tests/test_lottery_manual_settle_boundary_j111.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_lottery_manual_settle_boundary_j111.py
+@@ -0,0 +1,172 @@
++import asyncio
++from contextlib import asynccontextmanager
++from contextvars import ContextVar
++from copy import deepcopy
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import json,httpx,pytest,server
++from services import lottery as l,lottery_grader as grader,postgres_store as store
++
++ID='llt-manual-ABC-2026-12-01'
++DAY='2026-12-01'
++def manual(**kw):return {'_id':ID,'ticket_id':ID,'book':'lottery','ticker':'ABC','date':DAY,'execution_origin':'manual','opened_by':'operator','status':'OPEN','entry_price':10.,'entry_fill_price':10.,'ticket_notional':10.,'opened_at':'2026-12-01T13:00:00Z',**kw}
++def broker(**kw):return manual(_id='llt-public-EXAMPLE',ticket_id='llt-public-EXAMPLE',execution_origin='broker_fill',broker='public',broker_order_id='EXAMPLE',opened_by='broker_fill_reconciliation',quantity=1.,entry_filled_at='2026-12-01T13:01:00Z',**kw)
++
++class Wire:
++    """Actual SQL compiler, lookup, row-lock and close path; controlled in-memory SQL transport only."""
++    def __init__(self,m,docs,race=None,ack=True,event_ack=True,commit_error=False):
++        self.docs={key:deepcopy(doc) for key,doc in docs};self.q=ContextVar('query');self.reads=0;self.locks=0;self.writes=[];self.events=[];self.race=race;self.ack=ack;self.event_ack=event_ack;self.commit_error=commit_error;self.tx_lock=asyncio.Lock();self.barrier=None;self.barrier_count=0
++        comp=store._sql_filter
++        def compile(q,params):self.q.set(q);return comp(q,params)
++        m.setattr(store,'_sql_filter',compile);m.setattr(store,'_pool',self);m.setattr(store,'init_schema',AsyncMock(return_value=True))
++        async def upsert(collection,key,doc,**kwargs):
++            assert collection=='ll_tickets';self.docs[key]=deepcopy(doc);self.writes.append(deepcopy(doc));return True
++        m.setattr(store,'upsert_snapshot',upsert)
++    @asynccontextmanager
++    async def acquire(self):yield self
++    @asynccontextmanager
++    async def transaction(self):
++        async with self.tx_lock:
++            before=deepcopy(self.docs); nw,ne=len(self.writes),len(self.events)
++            try:yield None
++            except Exception:
++                self.docs=before;del self.writes[nw:];del self.events[ne:];raise
++            if self.commit_error:raise RuntimeError("synthetic commit acknowledgement lost")
++    async def fetch(self,sql,*params):
++        assert params[0]=='ll_tickets';self.reads+=1
++        rows=[(k,deepcopy(v)) for k,v in self.docs.items() if store._matches(v,self.q.get())]
++        if self.barrier is not None and self.q.get()=={"ticket_id":ID}:
++            self.barrier_count+=1
++            if self.barrier_count==2:self.barrier.set()
++            await self.barrier.wait()
++        if 'order by doc_key limit' in sql:
++            last=params[-1] if 'doc_key >' in sql else None
++            return [{'doc_key':k,'payload':v} for k,v in rows if last is None or k>last][:store.READ_BATCH_SIZE]
++        if 'order by payload' in sql:rows.sort(key=lambda x:str(x[1].get('opened_at','')),reverse='DESC' in sql)
++        return [{'payload':v} for _,v in rows[params[-2]:params[-2]+params[-1]]]
++    async def fetchrow(self,sql,*params):
++        assert 'for update' in sql.lower() and params[0]=='ll_tickets';self.locks+=1
++        key=params[1];doc=self.docs.get(key)
++        if self.race is not None and doc is not None:doc.update(self.race)
++        return {'payload':deepcopy(doc)} if doc else None
++    async def execute(self,sql,*params):
++        if sql.strip().startswith('update cc_collection_snapshots'):
++            assert params[0]=='ll_tickets';key=params[1];doc=json.loads(params[2])
++            if not self.ack:return 'UPDATE 0'
++            self.docs[key]=doc;self.writes.append(deepcopy(doc));return 'UPDATE 1'
++        assert 'insert into cc_events' in sql
++        if not self.event_ack:return 'INSERT 0 0'
++        self.events.append(params);return 'INSERT 0 1'
++
++async def route(m,docs,path=None,race=None,ack=True,event_ack=True,commit_error=False):
++    w=Wire(m,docs,race,ack,event_ack,commit_error);db=SimpleNamespace(ll_tickets=store.PostgresCollection('ll_tickets'))
++    m.setattr(l,'get_db',lambda:db);m.setattr(server,'_auth_required',lambda:False)
++    grade=AsyncMock(return_value={'ok':True});m.setattr(grader,'grade_closed_tickets',grade)
++    url=path or f'/api/lottery/ticket/settle?ticket_id={ID}&exit_price=12'
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url='http://test.invalid') as c:
++        r=await c.post(url)
++    assert r.status_code==200,r.text
++    return r.json(),w,grade
++
++@pytest.mark.asyncio
++async def test_exact_manual_local_paper_settle_still_works(monkeypatch):
++    result,w,grade=await route(monkeypatch,[(ID,manual())])
++    assert result['ok'] and result['status']=='CLOSED' and result['exit_price']==12.
++    assert result['raw_return_pct']==20. and result['haircut_return_pct']==17.5 and result['realized_multiple']==1.2
++    rec=result['settlement_receipt'];assert rec['status']=='PAPER_SETTLED' and rec['basis']=='OPERATOR_PAPER_PRICE_NOT_BROKER_FILL' and rec['broker_exit_observed'] is False
++    assert w.locks==1 and len(w.writes)==1 and len(w.events)==1 and grade.await_count==1
++    assert w.docs[ID]['exit_origin']=='manual_paper' and w.docs[ID]['settlement_receipt']==rec
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('ticket',[broker(),manual(execution_origin=None),manual(execution_origin='broker_fill'),manual(broker='public'),manual(broker_order_id='EXAMPLE'),manual(quantity=1),manual(opened_by='broker_fill_reconciliation'),manual(status='CLOSED',closed_at='2026-12-02T00:00:00Z'),manual(exit_fill_price=12.),manual(entry_fill_price=9.),manual(_id='WRONG')])
++async def test_broker_unknown_and_already_closed_never_mutate_or_grade(monkeypatch,ticket):
++    tid=ticket['ticket_id'];result,w,grade=await route(monkeypatch,[(ticket['_id'],ticket)],f'/api/lottery/ticket/settle?ticket_id={tid}&exit_price=12')
++    assert result['ok'] is False and result['settlement_receipt']['status']=='REJECTED'
++    assert not w.writes and not w.events and not grade.await_count and w.docs[ticket['_id']]==ticket
++
++@pytest.mark.asyncio
++async def test_duplicate_identity_rejected_even_if_both_manual(monkeypatch):
++    result,w,grade=await route(monkeypatch,[(ID,manual()),('legacy-copy',manual())])
++    assert result['ok'] is False and result['reason']=='ambiguous_ticket_identity'
++    assert not w.writes and not grade.await_count and not w.locks
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('race',[{'status':'CLOSED'},{'execution_origin':'broker_fill','broker_order_id':'RACE'},{'entry_fill_price':9.}])
++async def test_lock_revalidation_blocks_concurrent_transition(monkeypatch,race):
++    result,w,grade=await route(monkeypatch,[(ID,manual())],race=race)
++    assert result['ok'] is False and w.locks==1 and not w.writes and not w.events and grade.await_count==0
++
++@pytest.mark.asyncio
++async def test_unacknowledged_update_never_reports_settled_or_grades(monkeypatch):
++    result,w,grade=await route(monkeypatch,[(ID,manual())],ack=False)
++    assert result['ok'] is False and w.locks==1 and not w.writes and not grade.await_count
++    assert result['settlement_receipt']['status']=='UNVERIFIED'
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('path',['/api/lottery/settle?ticker=ABC&exit_price=12&play_date=2026-12-01','/api/lottery/track/settle?ticker=ABC&exit_ask=12&play_date=2026-12-01'])
++async def test_legacy_alias_block_broker_or_ambiguous_but_keep_single_manual(monkeypatch,path):
++    result,w,grade=await route(monkeypatch,[(ID,manual()),('llt-public-EXAMPLE',broker())],path)
++    assert result['ok'] is False and result['reason']=='ambiguous_ticket_identity' and not w.writes and not grade.await_count
++    result,w,grade=await route(monkeypatch,[('llt-public-EXAMPLE',broker())],path)
++    assert result['ok'] is False and not w.writes and not grade.await_count
++    result,w,grade=await route(monkeypatch,[(ID,manual())],path)
++    assert result['ok'] is True and len(w.writes)==1 and grade.await_count==1
++
++@pytest.mark.asyncio
++async def test_actual_broker_reconciliation_still_uses_distinct_unchanged_helper(monkeypatch):
++    row=broker(quantity_remaining=1.)
++    w=Wire(monkeypatch,[(row['_id'],row)]);db=SimpleNamespace(ll_tickets=store.PostgresCollection('ll_tickets'))
++    monkeypatch.setattr(l,'get_db',lambda:db)
++    result=await l.close_filled_lottery_entry(broker='public',entry_order_id='EXAMPLE',exit_price=12.,exit_quantity=1.,reason='broker_confirmed_fixture')
++    assert result['ok'] is True and result['status']=='CLOSED' and result['exit_quantity']==1.
++    assert len(w.writes)==1 and not w.locks and 'settlement_receipt' not in w.docs[row['_id']]
++
++
++@pytest.mark.asyncio
++async def test_actual_issued_paper_document_is_accepted_by_settlement_boundary(monkeypatch):
++    written=AsyncMock(return_value=SimpleNamespace(upserted_id='created'))
++    db=SimpleNamespace(ll_tickets=SimpleNamespace(count_documents=AsyncMock(return_value=0),find_one=AsyncMock(return_value=None),update_one=written),ll_scans=SimpleNamespace(find_one=AsyncMock(return_value=None)))
++    monkeypatch.setattr(l,'get_db',lambda:db);monkeypatch.setattr(l,'_latest_regime',AsyncMock(return_value={'status':'green'}));monkeypatch.setattr(l,'log_activity',AsyncMock())
++    monkeypatch.setattr(l,'_today',lambda:DAY)
++    issued=await l.issue_ticket('ABC',10.)
++    assert issued['ok'] and issued['ticket']['ticket_id']==ID
++    raw=written.await_args.args[1]['$setOnInsert']; assert raw['_id']==ID and raw['execution_origin']=='manual'
++    result,w,grade=await route(monkeypatch,[(ID,raw)])
++    assert result['ok'] is True and w.docs[ID]['status']=='CLOSED' and grade.await_count==1
++
++@pytest.mark.asyncio
++async def test_two_manual_commands_read_open_but_only_one_locked_close_is_acknowledged(monkeypatch):
++    w=Wire(monkeypatch,[(ID,manual())]); w.barrier=asyncio.Event()
++    db=SimpleNamespace(ll_tickets=store.PostgresCollection('ll_tickets'))
++    monkeypatch.setattr(l,'get_db',lambda:db);monkeypatch.setattr(server,'_auth_required',lambda:False)
++    grade=AsyncMock(return_value={'ok':True});monkeypatch.setattr(grader,'grade_closed_tickets',grade)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url='http://test.invalid') as c:
++        a,b=await asyncio.wait_for(asyncio.gather(c.post(f'/api/lottery/ticket/settle?ticket_id={ID}&exit_price=12'),c.post(f'/api/lottery/ticket/settle?ticket_id={ID}&exit_price=13')),timeout=3)
++    assert a.status_code==b.status_code==200 and sum(r.json()['ok'] is True for r in (a,b))==1
++    assert w.barrier_count==2 and w.locks==2 and len(w.writes)==len(w.events)==grade.await_count==1
++    assert w.docs[ID]['exit_price'] in (12.,13.) and w.docs[ID]['status']=='CLOSED'
++
++@pytest.mark.asyncio
++async def test_valid_halted_manual_paper_ticket_and_nonfinite_price(monkeypatch):
++    halted=manual(status='HALTED')
++    result,w,grade=await route(monkeypatch,[(ID,halted)],f'/api/lottery/ticket/settle?ticket_id={ID}&exit_price=nan')
++    assert result['ok'] is False and not w.writes and not grade.await_count
++    result,w,grade=await route(monkeypatch,[(ID,halted)])
++    assert result['ok'] is True and len(w.writes)==1 and grade.await_count==1
++
++
++@pytest.mark.asyncio
++async def test_event_ack_failure_rolls_back_close_and_never_grades(monkeypatch):
++    result,w,grade=await route(monkeypatch,[(ID,manual())],event_ack=False)
++    assert result['ok'] is False and result['settlement_receipt']['status']=='UNVERIFIED'
++    assert w.docs[ID]['status']=='OPEN' and not w.writes and not w.events and grade.await_count==0
++
++@pytest.mark.asyncio
++async def test_ambiguous_commit_receipt_not_claimed_success_no_grade_or_second_close(monkeypatch):
++    result,w,grade=await route(monkeypatch,[(ID,manual())],commit_error=True)
++    assert result['ok'] is False and result['settlement_receipt']['status']=='UNVERIFIED'
++    assert w.docs[ID]['status']=='CLOSED' and len(w.writes)==1 and not grade.await_count
++    w.commit_error=False
++    second=await l.settle_ticket(ID,13.)
++    assert second['ok'] is False and second['reason']=='ticket_not_open_unsettled'
++    assert len(w.writes)==1 and w.docs[ID]['exit_price']==12. and grade.await_count==0
+diff --git a/frontend/src/components/LotteryActionReceipt.test.jsx b/frontend/src/components/LotteryActionReceipt.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/LotteryActionReceipt.test.jsx
+@@ -0,0 +1,130 @@
++import React,{act} from "react";
++import {createRoot} from "react-dom/client";
++import axios from "axios";
++import LotteryPage from "./LotteryPage";
++import useDisplayResource from "../hooks/useDisplayResource";
++jest.mock("../config",()=>({API:"/api"}));
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn()}));
++jest.mock("../hooks/useDisplayResource",()=>({__esModule:true,default:jest.fn()}));
++jest.mock("./CrtShell",()=>({tokens:{},CrtShell:({children,title,headerRight})=><main>{title}{headerRight}{children}</main>,Card:({children,title})=><section>{title}{children}</section>,Stat:({label,value})=><div data-stat={label}>{value}</div>}));
++let host,root,snapshot,prompt,confirm,refresh;
++const today=()=>new Date().toISOString().slice(0,10);
++const variant="V1_DAY2_CONTINUATION";
++const manual=(ticker="ABC",overrides={})=>({ticket_id:"llt-manual-"+ticker+"-"+today(),ticker,book:"lottery",date:today(),variant,status:"OPEN",execution_origin:"manual",entry_price:10,entry_fill_price:10,current_price:10,ladder:[],opened_by:"operator_candidate_board",opened_at:new Date().toISOString(),score:80,...overrides});
++const candidate=(ticker="ABC",overrides={})=>({ticker,score:80,tier:"HOT",price:10,eligible:true,triggers:[],penalties:[],...overrides});
++const board=(overrides={})=>({ok:true,candidates:[candidate()],tickets:[],book:{},gate:{},jackpot_board:{},truth_board:{ok:true,segments:{},latest_grades:[]},...overrides});
++const mount=()=>act(async()=>root.render(<LotteryPage/>));
++const btn=text=>[...host.querySelectorAll("button")].find(x=>x.textContent.trim()===text);
++const click=el=>act(async()=>el.click());
++const card=(kind,ticker)=>host.querySelector('[data-testid="lottery-'+kind+'-'+ticker+'"]');
++const toast=()=>host.querySelector('[data-testid="lottery-toast"]')?.textContent||"";
++beforeEach(()=>{global.IS_REACT_ACT_ENVIRONMENT=true;jest.clearAllMocks();refresh=jest.fn();snapshot={data:board(),error:null,loading:false,refresh};useDisplayResource.mockImplementation(()=>snapshot);host=document.createElement("div");document.body.append(host);root=createRoot(host);prompt=jest.spyOn(window,"prompt").mockReturnValueOnce("10").mockReturnValueOnce(variant);confirm=jest.spyOn(window,"confirm").mockReturnValue(true);});
++afterEach(async()=>{await act(async()=>root.unmount());host.remove();prompt.mockRestore();confirm.mockRestore();});
++test("J110 broker-fill and unknown-origin tickets are read-only while exact manual paper ticket remains settleable",async()=>{
++ snapshot.data=board({tickets:[manual("ABC"),manual("BROKER",{ticket_id:"llt-public-b",execution_origin:"broker_fill",broker:"public",broker_order_id:"b"}),manual("UNKNOWN",{execution_origin:null}),manual("CLOSED",{status:"CLOSED"})]});
++ await mount();await click(btn("OPEN PAPER TICKETS"));
++ expect(card("ticket","ABC").querySelector("button").disabled).toBe(false);
++ for(const t of ["BROKER","UNKNOWN","CLOSED"]){expect(card("ticket",t).querySelector("button").disabled).toBe(true);}
++ expect(card("ticket","BROKER").textContent).toContain("BROKER-LINKED");
++ expect(axios.post).not.toHaveBeenCalled();
++});
++test("J110 duplicate ticket identifiers cannot settle either ambiguous row; valid neighbor unaffected",async()=>{
++ const x=manual("ABC"),y=manual("XYZ",{ticket_id:x.ticket_id});
++ snapshot.data=board({tickets:[x,y,manual("GOOD")]});
++ await mount();await click(btn("OPEN PAPER TICKETS"));
++ expect(card("ticket","ABC").querySelector("button").disabled).toBe(true);
++ expect(card("ticket","XYZ").querySelector("button").disabled).toBe(true);
++ expect(card("ticket","GOOD").querySelector("button").disabled).toBe(false);
++});
++test("J110 invalid manual ticket input or string eligible never dispatches",async()=>{
++ snapshot.data=board({candidates:[candidate("ABC"),candidate("BAD",{eligible:"false"}),candidate("DUP"),candidate("DUP")]});
++ prompt.mockReset().mockReturnValue("Infinity");await mount();
++ expect(card("candidate","BAD").querySelector("button").disabled).toBe(true);
++ expect([...host.querySelectorAll('[data-testid="lottery-candidate-DUP"] button')].every(b=>b.disabled)).toBe(true);
++ await click(card("candidate","ABC").querySelector("button"));
++ expect(axios.post).not.toHaveBeenCalled();
++});
++test("J110 foreign paper open receipt is unconfirmed, valid exact response is confirmed",async()=>{
++ axios.post.mockResolvedValueOnce({data:{ok:true,ticket:manual("WRONG")}}).mockResolvedValueOnce({data:{ok:true,ticket:manual()}});
++ await mount();await click(btn("OPEN PAPER TICKET"));
++ expect(toast()).toContain("not confirmed");expect(toast()).not.toContain("opened");expect(refresh).not.toHaveBeenCalled();
++ prompt.mockReset().mockReturnValueOnce("10").mockReturnValueOnce(variant);
++ await click(btn("OPEN PAPER TICKET"));expect(toast()).toContain("ABC ticket opened");
++ expect(axios.post).toHaveBeenLastCalledWith("/api/lottery/ticket",{ticker:"ABC",entry_price:10,variant,score:80,reason:"operator_candidate_board"});
++ expect(refresh).toHaveBeenCalledTimes(1);
++});
++test("J110 wrong ticket settlement receipt not confirmed; exact valid closure refreshes",async()=>{
++ const ticket=manual();snapshot.data=board({tickets:[ticket]});
++ const receipt=(id)=>{const observed_at=new Date().toISOString();return {ok:true,ticket_id:id,status:"CLOSED",exit_price:10,exit_fill_price:10,closed_at:observed_at,exit_reason:"operator_settle",exit_origin:"manual_paper",settlement_receipt:{version:"LOTTERY_MANUAL_SETTLEMENT_V1",status:"PAPER_SETTLED",ticket_id:id,observed_at,research_only:true,basis:"OPERATOR_PAPER_PRICE_NOT_BROKER_FILL",execution_effect:"none",broker_exit_observed:false},grade_refresh_status:"REQUEST_COMPLETED"};};
++ axios.post.mockResolvedValueOnce({data:receipt("wrong")}).mockResolvedValueOnce({data:receipt(ticket.ticket_id)});
++ await mount();await click(btn("OPEN PAPER TICKETS"));await click(btn("SETTLE TICKET"));
++ expect(toast()).toContain("not confirmed");expect(refresh).not.toHaveBeenCalled();
++ prompt.mockReset().mockReturnValue("10");await click(btn("SETTLE TICKET"));
++ expect(toast()).toContain("ABC settled");expect(refresh).toHaveBeenCalledTimes(1);
++ expect(axios.post).toHaveBeenLastCalledWith("/api/lottery/ticket/settle",null,{params:{ticket_id:ticket.ticket_id,exit_price:10,reason:"operator_settle"}});
++});
++test("J110 learning result distinguishes shadow proposals from applied changes",async()=>{
++ axios.post.mockResolvedValueOnce({data:{ok:true,changes:[]}}).mockResolvedValueOnce({data:{ok:true,mode:"SHADOW",applied:false,triggered_by:"operator",ran_at:new Date().toISOString(),learning_version:"lottery-learning-v1.0",grader_version:"lottery-grader-v1.0-closed-ticket-truth",sample_count:2,combined:{n:2},changes:[],proposed_changes:[{type:"exit_ladder"}]}});
++ await mount();await click(btn("LEARNING ENGINE"));await click(btn("RUN LOTTERY LEARNING"));
++ expect(toast()).toContain("not confirmed");expect(refresh).not.toHaveBeenCalled();
++ await click(btn("RUN LOTTERY LEARNING"));expect(toast()).toContain("1 shadow proposal");expect(toast()).toContain("0 applied");expect(refresh).toHaveBeenCalledTimes(1);
++});
++test("J110 malformed candidate/segment/grade rows preserve valid neighbors without React crash",async()=>{
++ snapshot.data=board({candidates:[candidate("GOOD"),candidate("MAL",{company:{bad:1},tier:{bad:2}}),candidate({bad:3})],truth_board:{ok:true,segments:{variant:[{dimension:"variant",segment:"VALID",n:4},{segment:{bad:4},dimension:{bad:5},n:{bad:6}}]},latest_grades:[{ticket_id:"g",ticker:"GOOD",variant,exit:{exit_reason:"valid"},truth:{}},{ticket_id:"b",ticker:"MAL",variant:{bad:7},exit:{exit_reason:{bad:8}},truth:{}}]}});
++ await mount();expect(card("candidate","GOOD")).not.toBeNull();expect(card("candidate","MAL")).not.toBeNull();
++ expect(host.textContent).toContain("Lottery response is incomplete");
++ await click(btn("TRUTH BOARD"));expect(host.textContent).toContain("VALID");expect(host.textContent).toContain("GOOD");expect(host.textContent).not.toContain("[object Object]");
++});
++test("J110 scan count/scope receipt must reconcile exact returned board before refresh",async()=>{
++ const scan={scan_id:"ll-1",scanned_at:new Date().toISOString(),triggered_by:"operator",candidates:[candidate()]};
++ axios.post.mockResolvedValueOnce({data:{ok:true,count:9,candidates:[candidate()],scan}}).mockResolvedValueOnce({data:{ok:true,count:1,candidates:[candidate()],scan}});
++ await mount();await click(btn("RUN LEAGUE SCAN"));expect(toast()).toContain("not confirmed");expect(refresh).not.toHaveBeenCalled();
++ await click(btn("RUN LEAGUE SCAN"));expect(toast()).toContain("1 candidates");expect(refresh).toHaveBeenCalledTimes(1);
++});
++test("J110 cancelled or malformed settlement price never posts",async()=>{
++ snapshot.data=board({tickets:[manual()]});
++ prompt.mockReset().mockReturnValue("NaN");
++ await mount();await click(btn("OPEN PAPER TICKETS"));await click(btn("SETTLE TICKET"));
++ expect(axios.post).not.toHaveBeenCalled();expect(toast()).toContain("Invalid paper settlement price");
++});
++test("J110 late old session paper receipt cannot refresh current page or acknowledge",async()=>{
++ let resolve;axios.post.mockReturnValue(new Promise(yes=>{resolve=yes;}));
++ await mount();await click(btn("OPEN PAPER TICKET"));
++ sessionStorage.setItem("case_capital_terminal_session_v1","different");
++ try{
++  await mount();await act(async()=>resolve({data:{ok:true,ticket:manual()}}));
++  expect(refresh).not.toHaveBeenCalled();expect(toast()).not.toContain("opened");
++ }finally{sessionStorage.removeItem("case_capital_terminal_session_v1");}
++});
++test("J110 duplicate grade identities withheld while valid neighbor remains visible",async()=>{
++ const g={ticket_id:"dup",ticker:"DUP",variant,exit:{exit_reason:"valid"},truth:{raw_return_pct:99}};
++ snapshot.data=board({truth_board:{ok:true,segments:{},latest_grades:[g,g,{...g,ticket_id:"good",ticker:"GOOD",truth:{raw_return_pct:11}}]}});
++ await mount();await click(btn("TRUTH BOARD"));
++ expect(host.textContent).not.toContain("$DUP");expect(host.textContent).toContain("$GOOD");
++ expect(host.textContent).toContain("Lottery response is incomplete");
++});
++test("J111 broker markers override claimed manual origin and prior closure is non-settleable",async()=>{
++ snapshot.data=board({tickets:[manual("QTY",{quantity:1}),manual("RECON",{opened_by:"broker_fill_reconciliation"}),manual("PRIOR",{closed_at:"2026-01-01T12:00:00Z"}),manual("DRIFT",{entry_fill_price:9}),manual("GOOD")]});
++ await mount();await click(btn("OPEN PAPER TICKETS"));
++ for(const t of ["QTY","RECON","PRIOR","DRIFT"])expect(card("ticket",t).querySelector("button").disabled).toBe(true);
++ expect(card("ticket","GOOD").querySelector("button").disabled).toBe(false);
++ expect(axios.post).not.toHaveBeenCalled();
++});
++test("J111 legacy or contradictory settlement receipt is not confirmed as paper or broker exit",async()=>{
++ const ticket=manual();snapshot.data=board({tickets:[ticket]});
++ const result={ok:true,ticket_id:ticket.ticket_id,status:"CLOSED",exit_price:10,exit_fill_price:10,closed_at:new Date().toISOString(),exit_reason:"operator_settle",exit_origin:"manual_paper"};
++ axios.post.mockResolvedValueOnce({data:result}).mockResolvedValueOnce({data:{...result,settlement_receipt:{version:"LOTTERY_MANUAL_SETTLEMENT_V1",status:"PAPER_SETTLED",ticket_id:ticket.ticket_id,observed_at:result.closed_at,research_only:true,basis:"OPERATOR_PAPER_PRICE_NOT_BROKER_FILL",execution_effect:"none",broker_exit_observed:true}}});
++ await mount();await click(btn("OPEN PAPER TICKETS"));await click(btn("SETTLE TICKET"));
++ expect(toast()).toContain("not confirmed");expect(refresh).not.toHaveBeenCalled();
++ prompt.mockReset().mockReturnValue("10");await click(btn("SETTLE TICKET"));
++ expect(toast()).toContain("not confirmed");expect(refresh).not.toHaveBeenCalled();
++});
++test("J111 exact rejected paper close differs from unavailable storage acknowledgment",async()=>{
++ const ticket=manual();snapshot.data=board({tickets:[ticket]});
++ const receipt=status=>({ok:false,ticket_id:ticket.ticket_id,reason:"settlement_storage_unavailable",settlement_receipt:{version:"LOTTERY_MANUAL_SETTLEMENT_V1",status,ticket_id:ticket.ticket_id,observed_at:new Date().toISOString(),research_only:true,basis:"OPERATOR_PAPER_PRICE_NOT_BROKER_FILL",execution_effect:"none",broker_exit_observed:false}});
++ axios.post.mockResolvedValueOnce({data:receipt("UNVERIFIED")}).mockResolvedValueOnce({data:receipt("REJECTED")});
++ await mount();await click(btn("OPEN PAPER TICKETS"));await click(btn("SETTLE TICKET"));
++ expect(toast()).toContain("not confirmed");expect(toast()).toContain("reconcile before retrying");
++ prompt.mockReset().mockReturnValue("10");await click(btn("SETTLE TICKET"));
++ expect(toast()).toContain("Paper settlement refused");expect(refresh).not.toHaveBeenCalled();
++});
+diff --git a/frontend/src/components/LotteryDisplayReceipt.js b/frontend/src/components/LotteryDisplayReceipt.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/LotteryDisplayReceipt.js
+@@ -0,0 +1,86 @@
++// Retained UI projection and explicit PAPER action receipts. No order authority.
++const record=v=>v&&typeof v==="object"&&!Array.isArray(v);
++const list=v=>Array.isArray(v)?v.filter(record):[];
++const str=v=>typeof v==="string"?v:null;
++const finite=v=>(typeof v==="number"||(typeof v==="string"&&v.trim()!==""))&&Number.isFinite(Number(v))?Number(v):null;
++const ticker=v=>typeof v==="string"&&/^[A-Z0-9][A-Z0-9.-]{0,15}$/i.test(v)&&v===v.trim()?v:null;
++const id=v=>typeof v==="string"&&v.trim()===v&&v.length>0&&v.length<=256?v:null;
++const day=v=>typeof v==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&Number.isFinite(Date.parse(v+"T00:00:00Z"))&&new Date(v+"T00:00:00Z").toISOString().slice(0,10)===v?v:null;
++const clock=v=>typeof v==="string"&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(v)&&day(v.slice(0,10))?Date.parse(v):NaN;
++const amountMatches=(v,n)=>typeof v==="number"&&Number.isFinite(v)&&Math.abs(v-n)<=0.000050001;
++const recentClock=(v,start)=>Number.isFinite(clock(v))&&clock(v)>=start-1000&&clock(v)<=Date.now()+1000;
++export const paperPrice=v=>{const n=finite(v);return n>0&&n>=0.00005?n:null;};
++const brokerMarkers=["broker","broker_base","broker_order_id","entry_order_id","exit_order_id","broker_exit_order_id","client_order_id","position_id","quantity","quantity_remaining","entry_filled_at","exit_filled_at","exit_quantity","last_exit_at","partial_exit","broker_exit_unconfirmed_at","broker_exit_unconfirmed_reason","last_fill_update_at"];
++const closedMarkers=["closed_at","exit_price","exit_fill_price","exit_avg_price","exit_reason","raw_return_pct","haircut_return_pct","realized_multiple","settlement_receipt","exit_origin"];
++const brokerLinked=r=>r.execution_origin==="broker_fill"||(typeof r.opened_by==="string"&&r.opened_by.trim().toLowerCase()==="broker_fill_reconciliation")||r.risk_state==="EXIT_UNCONFIRMED"||brokerMarkers.some(k=>r[k]!=null);
++export function paperTicket(r){
++ return record(r)&&r.book==="lottery"&&r.execution_origin==="manual"&&!brokerLinked(r)&&closedMarkers.every(k=>r[k]==null)&&ticker(r.ticker)&&r.ticker===r.ticker.toUpperCase()&&day(r.date)&&r.ticket_id==="llt-manual-"+r.ticker+"-"+r.date&&["OPEN","HALTED"].includes(r.status)&&finite(r.entry_price)>0&&(r.entry_fill_price==null||finite(r.entry_fill_price)===finite(r.entry_price));
++}
++export function projectLotteryRows(raw,kind){
++ if(!Array.isArray(raw))return {rows:[],partial:true};
++ let partial=false;
++ const out=raw.map((r,index)=>{
++  if(!record(r)||!ticker(r.ticker)){partial=true;return null;}
++  const row={...r,_key:index};
++  for(const k of ["ticker","tier","company","sector","variant","status","ticket_id","time_stop_date","execution_origin"]){
++   if(r[k]!=null&&str(r[k])==null){row[k]=null;partial=true;}
++  }
++  if(kind==="candidate"){
++   row._actionable=r.eligible===true&&finite(r.score)!=null;
++   if(r.eligible!=null&&typeof r.eligible!=="boolean")partial=true;
++  }else{
++   row.ladder=list(r.ladder);
++   row._paper=Boolean(paperTicket(r));
++   row._broker=Boolean(brokerLinked(r));
++   row._actionable=row._paper;
++   if(!id(r.ticket_id)||!["OPEN","HALTED"].includes(r.status))partial=true;
++  }
++  return row;
++ }).filter(Boolean);
++ const counts=new Map(),key=r=>kind==="candidate"?r.ticker.toUpperCase():r.ticket_id;
++ for(const r of out)counts.set(key(r),(counts.get(key(r))||0)+1);
++ for(const r of out)if(counts.get(key(r))>1){partial=true;r._actionable=false;r._ambiguous=true;}
++ return {rows:out,partial};
++}
++export function openPaperReceipt(data,request,start){
++ const t=data?.ticket;
++ return data?.ok===true&&paperTicket(t)&&t.status==="OPEN"&&t.ticker===request.ticker&&t.variant===request.variant&&t.opened_by===request.reason&&amountMatches(t.entry_price,request.entry_price)&&amountMatches(t.entry_fill_price,request.entry_price)&&finite(t.score)===finite(request.score)&&recentClock(t.opened_at,start);
++}
++function settlementScope(rec,request,start){
++ return rec?.version==="LOTTERY_MANUAL_SETTLEMENT_V1"&&rec.ticket_id===request.ticket_id&&recentClock(rec.observed_at,start)&&rec.research_only===true&&rec.basis==="OPERATOR_PAPER_PRICE_NOT_BROKER_FILL"&&rec.execution_effect==="none"&&rec.broker_exit_observed===false;
++}
++export function settlePaperReceipt(data,request,start){
++ const rec=data?.settlement_receipt;
++ return data?.ok===true&&data.ticket_id===request.ticket_id&&data.status==="CLOSED"&&data.exit_origin==="manual_paper"&&data.exit_reason===request.reason&&amountMatches(data.exit_price,request.exit_price)&&amountMatches(data.exit_fill_price,request.exit_price)&&recentClock(data.closed_at,start)&&settlementScope(rec,request,start)&&rec.status==="PAPER_SETTLED"&&rec.observed_at===data.closed_at;
++}
++export function rejectedPaperReceipt(data,request,start){
++ const rec=data?.settlement_receipt;
++ return data?.ok===false&&data.ticket_id===request.ticket_id&&typeof data.reason==="string"&&settlementScope(rec,request,start)&&rec.status==="REJECTED";
++}
++export function shadowLearningReceipt(data,start){
++ return data?.ok===true&&data.mode==="SHADOW"&&data.applied===false&&data.triggered_by==="operator"&&data.learning_version==="lottery-learning-v1.0"&&data.grader_version==="lottery-grader-v1.0-closed-ticket-truth"&&Number.isInteger(data.sample_count)&&data.sample_count>=0&&data.combined?.n===data.sample_count&&Array.isArray(data.changes)&&data.changes.length===0&&Array.isArray(data.proposed_changes)&&data.proposed_changes.every(v=>record(v)&&typeof v.type==="string"&&v.type.length>0)&&recentClock(data.ran_at,start);
++}
++export function scanReceipt(data,start){
++ const scan=data?.scan;
++ if(data?.ok!==true||!Number.isInteger(data.count)||data.count<0||!Array.isArray(data.candidates)||data.count!==data.candidates.length||!record(scan)||!id(scan.scan_id)||scan.triggered_by!=="operator"||!recentClock(scan.scanned_at,start)||!Array.isArray(scan.candidates)||scan.candidates.length!==data.count)return false;
++ const keys=a=>a.map(r=>ticker(r?.ticker));
++ const left=keys(data.candidates),right=keys(scan.candidates);
++ return left.every(Boolean)&&new Set(left).size===left.length&&left.every((x,i)=>x===right[i]);
++}
++
++export function projectGradeRows(raw){
++ if(!Array.isArray(raw))return {rows:[],partial:true};
++ const grouped=new Map();let partial=false;
++ for(const r of raw){
++  if(!record(r)||!id(r.ticket_id)){partial=true;continue;}
++  const old=grouped.get(r.ticket_id)||[];old.push(r);grouped.set(r.ticket_id,old);
++ }
++ const rows=[];
++ for(const group of grouped.values()){
++  if(group.length!==1){partial=true;continue;}
++  const r=group[0];
++  if(!ticker(r.ticker)||typeof r.variant!=="string"||!record(r.exit)||!record(r.truth)||typeof r.exit.exit_reason!=="string"){partial=true;continue;}
++  rows.push(r);
++ }
++ return {rows,partial};
++}
+diff --git a/frontend/src/components/LotteryPage.jsx b/frontend/src/components/LotteryPage.jsx
+--- a/frontend/src/components/LotteryPage.jsx
++++ b/frontend/src/components/LotteryPage.jsx
+@@ -3,6 +3,8 @@
+ import DisplayFreshness from "./DisplayFreshness";
+ import axios from "axios";
+ import { guardedPost } from "./guardedPost";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
++import { paperPrice, projectLotteryRows, openPaperReceipt, settlePaperReceipt, rejectedPaperReceipt, shadowLearningReceipt, scanReceipt, projectGradeRows } from "./LotteryDisplayReceipt";
+ import { API } from "../config";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ 
+@@ -15,12 +17,12 @@
+ const text = value => typeof value === "string" || typeof value === "number" ? value : "-";
+ const returnColor = value => num(value) == null ? muted : num(value) >= 0 ? "#4ade80" : "#f87171";
+ 
+-const TIER = {
++const TIER = Object.assign(Object.create(null), {
+   JACKPOT: "#d7bd68",
+   HOT: "#fb923c",
+   WATCH: "#5eead4",
+   REJECT: "#6b7280",
+-};
++});
+ 
+ const VARIANTS = [
+   ["V1_DAY2_CONTINUATION", "DAY-2 CONTINUATION"],
+@@ -36,6 +38,18 @@
+   const [toast, setToast] = useState(null);
+   const toastTimer = useRef(null);
+   const mountedRef = useRef(false);
++  const session = displaySessionIdentity();
++  const requests = useRef(new Map());
++  const [pending, setPending] = useState(new Set());
++  const sessionCurrent = () => mountedRef.current && displaySessionIdentity() === session;
++  const startAction = key => {
++    if(requests.current.has(key))return null;
++    const token={};requests.current.set(key,token);setPending(new Set(requests.current.keys()));return token;
++  };
++  const finishAction = (key,token) => {
++    if(requests.current.get(key)!==token)return;requests.current.delete(key);if(sessionCurrent())setPending(new Set(requests.current.keys()));
++  };
++  const stillCurrent=(key,token)=>sessionCurrent()&&requests.current.get(key)===token;
+ 
+   const showToast = (kind, msg) => {
+     if (!mountedRef.current) return;
+@@ -50,86 +64,118 @@
+   const loading = boardRead.loading;
+   const loadError = Boolean(boardRead.error || (boardRead.data != null && !board));
+   const load = boardRead.refresh;
++  const refreshAfter = boardRead.refreshAfterMutation || load;
+   useEffect(() => {
+     mountedRef.current = true;
+     return () => { mountedRef.current = false; clearTimeout(toastTimer.current); };
+   }, []);
++  useEffect(()=>{requests.current.clear();setPending(new Set());setScanning(false);setToast(null);},[session]);
+ 
+   const runScan = async () => {
+-    setScanning(true);
++    const key="scan",token=startAction(key);if(!token)return;
++    const start=Date.now();setScanning(true);
+     try {
+       const { data } = await guardedPost(`${API}/lottery/scan`);
++      if(!stillCurrent(key,token))return;
++      if(!scanReceipt(data,start)){showToast("err","Scan not confirmed; retained board unchanged.");return;}
+       showToast("ok", `Lottery League scan complete - ${metric(data.count)} candidates`);
+-      await load();
+-      setTab("candidates");
++      await refreshAfter();
++      if(stillCurrent(key,token))setTab("candidates");
+     } catch (e) {
+-      showToast("err", `Scan failed: ${e?.response?.data?.detail || e?.message || "unknown"}`);
++      if(stillCurrent(key,token))showToast("err", `Scan failed: ${text(e?.response?.data?.detail || e?.message || "unknown")}`);
+     } finally {
+-      setScanning(false);
++      if(stillCurrent(key,token))setScanning(false);
++      finishAction(key,token);
+     }
+   };
+ 
+   const issueTicket = async (candidate) => {
+-    const defaultPrice = candidate.price ? String(candidate.price) : "";
+-    const entry = window.prompt(`Entry price for ${candidate.ticker}?`, defaultPrice);
+-    if (!entry) return;
+-    const variant = window.prompt("Variant", "V1_DAY2_CONTINUATION") || "V1_DAY2_CONTINUATION";
++    if(!candidate._actionable || !sessionCurrent())return;
++    const key="issue:"+candidate.ticker.toUpperCase(),token=startAction(key);if(!token)return;
+     try {
+-      const { data } = await axios.post(`${API}/lottery/ticket`, {
+-        ticker: candidate.ticker,
+-        entry_price: Number(entry),
+-        variant,
+-        score: candidate.score,
+-        reason: "operator_candidate_board",
+-      });
+-      if (!data.ok) {
+-        showToast("err", `Ticket refused: ${data.reason}`);
+-      } else {
+-        showToast("ok", `${candidate.ticker} ticket opened`);
+-        await load();
+-        setTab("tickets");
++      const entry = window.prompt(`Entry price for ${candidate.ticker}?`, candidate.price ? String(candidate.price) : "");
++      if (entry==null||entry==="") return;
++      const price=paperPrice(entry);
++      if(price==null){showToast("err","Invalid paper ticket entry price.");return;}
++      const variant = window.prompt("Variant", "V1_DAY2_CONTINUATION");
++      if(variant==null)return;
++      if(!VARIANTS.some(([v])=>v===variant)){showToast("err","Invalid paper ticket variant.");return;}
++      const request={ticker:candidate.ticker.toUpperCase(),entry_price:price,variant,score:num(candidate.score),reason:"operator_candidate_board"};
++      const start=Date.now();
++      const { data } = await axios.post(`${API}/lottery/ticket`,request);
++      if(!stillCurrent(key,token))return;
++      if(!openPaperReceipt(data,request,start)){
++        showToast("err", data?.ok===false ? `Ticket refused: ${text(data.reason)}` : "Paper ticket not confirmed; reconcile before retrying.");
++        return;
+       }
++      showToast("ok", `${candidate.ticker} ticket opened`);
++      await refreshAfter();
++      if(stillCurrent(key,token))setTab("tickets");
+     } catch (e) {
+-      showToast("err", `Ticket failed: ${e?.response?.data?.detail || e?.message || "unknown"}`);
+-    }
++      if(stillCurrent(key,token))showToast("err", `Ticket failed: ${text(e?.response?.data?.detail || e?.message || "unknown")}`);
++    } finally {finishAction(key,token);}
+   };
+ 
+   const settleTicket = async (ticket) => {
+-    const exit = window.prompt(`Exit price for ${ticket.ticker}?`, ticket.current_price || ticket.entry_price || "");
+-    if (!exit) return;
++    if(!ticket._actionable||!sessionCurrent())return;
++    const key="settle:"+ticket.ticket_id,token=startAction(key);if(!token)return;
+     try {
+-      const { data } = await axios.post(`${API}/lottery/ticket/settle`, null, {
+-        params: { ticket_id: ticket.ticket_id, exit_price: Number(exit), reason: "operator_settle" },
+-      });
+-      showToast(data.ok ? "ok" : "err", data.ok ? `${ticket.ticker} settled` : `Settle failed: ${data.reason}`);
+-      await load();
++      const exit = window.prompt(`Exit price for ${ticket.ticker}?`, ticket.current_price || ticket.entry_price || "");
++      if(exit==null||exit==="")return;
++      const price=paperPrice(exit);
++      if(price==null){showToast("err","Invalid paper settlement price.");return;}
++      const request={ticket_id:ticket.ticket_id,exit_price:price,reason:"operator_settle"},start=Date.now();
++      const { data } = await axios.post(`${API}/lottery/ticket/settle`, null, {params:request});
++      if(!stillCurrent(key,token))return;
++      if(!settlePaperReceipt(data,request,start)){
++        showToast("err",rejectedPaperReceipt(data,request,start)?`Paper settlement refused: ${text(data.reason)}`:"Paper settlement not confirmed; reconcile before retrying.");
++        return;
++      }
++      showToast("ok",`${ticket.ticker} settled · paper only, no broker exit${data.grade_refresh_status==="REQUEST_COMPLETED"?"":"; grade refresh unverified"}`);
++      await refreshAfter();
+     } catch (e) {
+-      showToast("err", `Settle failed: ${e?.response?.data?.detail || e?.message || "unknown"}`);
+-    }
++      if(stillCurrent(key,token))showToast("err", `Settle failed: ${text(e?.response?.data?.detail || e?.message || "unknown")}`);
++    } finally {finishAction(key,token);}
+   };
+ 
+-  const candidates = useMemo(() => list(board?.candidates), [board]);
+-  const tickets = useMemo(() => list(board?.tickets).map(row => ({ ...row, ladder: list(row.ladder) })), [board]);
++  const runLearning=async()=>{
++    const key="learning",token=startAction(key);if(!token)return;
++    const start=Date.now();
++    try{
++      const {data}=await axios.post(`${API}/lottery/learning/run`);
++      if(!stillCurrent(key,token))return;
++      if(!shadowLearningReceipt(data,start)){showToast("err","Lottery learning not confirmed; no changes inferred.");return;}
++      showToast("ok",`Lottery learning complete - ${data.proposed_changes.length} shadow proposal(s), 0 applied`);
++      await refreshAfter();
++    }catch(e){if(stillCurrent(key,token))showToast("err",`Learning failed: ${text(e?.response?.data?.detail||e?.message||"unknown")}`);}
++    finally{finishAction(key,token);}
++  };
++
++  const candidateProjection = useMemo(() => projectLotteryRows(board?.candidates,"candidate"), [board]);
++  const ticketProjection = useMemo(() => projectLotteryRows(board?.tickets,"ticket"), [board]);
++  const candidates=candidateProjection.rows,tickets=ticketProjection.rows;
+   const grades = board?.jackpot_board || {};
+   const truth = board?.truth_board || {};
++  const gradeProjection=useMemo(()=>projectGradeRows(board?.truth_board?.latest_grades),[board]);
+   const truthCombined = truth?.combined || {};
+   const learning = truth?.learning || {};
+   const learnedConfig = truth?.learned_config_status === "UNVERIFIED_CONFIG"
+     ? { status: "UNVERIFIED_CONFIG", reason: "Retained learning configuration is unverified; no adjustment is inferred." }
+     : truth?.learned_config || {};
+-  const invalidGrades = truth?.grade_coverage?.invalid_grade_count ?? 0;
+-  const duplicateGrades = truth?.grade_coverage?.duplicate_grade_count ?? 0;
+-  const invalidLegacy = grades?.grade_coverage?.invalid_closed_count ?? 0;
++  const invalidGrades = num(truth?.grade_coverage?.invalid_grade_count);
++  const duplicateGrades = num(truth?.grade_coverage?.duplicate_grade_count);
++  const invalidLegacy = num(grades?.grade_coverage?.invalid_closed_count);
+   const book = board?.book || {};
+   const gate = board?.gate || {};
+   const top = candidates[0] || null;
+   const candidatesAvailable = Array.isArray(board?.candidates);
+   const ticketsAvailable = Array.isArray(board?.tickets);
+-  const incomplete = board != null && (!candidatesAvailable || !ticketsAvailable || candidates.length !== board.candidates.length || tickets.length !== board.tickets.length || !record(board.book) || !record(board.gate) || !record(board.jackpot_board) || !record(board.truth_board) || board.truth_board.ok === false || [board.truth_board.segments?.variant, board.truth_board.segments?.catalyst_class, board.truth_board.segments?.float_tier, board.truth_board.segments?.score_bucket, board.truth_board.latest_grades].some(value => value != null && (!Array.isArray(value) || list(value).length !== value.length)));
++  const incomplete = board != null && (candidateProjection.partial || ticketProjection.partial || gradeProjection.partial || !candidatesAvailable || !ticketsAvailable || candidates.length !== board.candidates.length || tickets.length !== board.tickets.length || !record(board.book) || !record(board.gate) || !record(board.jackpot_board) || !record(board.truth_board) || board.truth_board.ok === false || [board.truth_board.segments?.variant, board.truth_board.segments?.catalyst_class, board.truth_board.segments?.float_tier, board.truth_board.segments?.score_bucket, board.truth_board.latest_grades].some(value => value != null && (!Array.isArray(value) || list(value).length !== value.length)));
+   const pageCount = Math.max(1, Math.ceil(candidates.length / 30));
+   const activePage = Math.min(page, pageCount - 1);
+   useEffect(() => { setPage(0); }, [board]);
+-  const eligible = candidates.filter(c => c.eligible).length;
++  const eligible = candidates.filter(c => c._actionable).length;
++  const paperCount=tickets.filter(t=>t._paper&&!t._ambiguous).length;
+   const jackpot = candidates.filter(c => c.tier === "JACKPOT").length;
+ 
+   return (
+@@ -144,7 +190,7 @@
+       <DisplayFreshness {...boardRead} data={board} onRefresh={load} />
+       {loading && <div role="status" style={{ color: muted, marginBottom: 12 }}>Loading Lottery board...</div>}
+       {loadError && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>Lottery display unavailable. Any retained rows are from the previous load, not a new scan.</div>}
+-      {(invalidGrades > 0 || invalidLegacy > 0 || truthCombined.decision_status === "UNVERIFIED_COVERAGE" || grades.kill_status === "UNVERIFIED_COVERAGE") && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>Lottery grade coverage is unverified. {invalidGrades} retained grade rows and {invalidLegacy} closed ticket rows excluded. Displayed returns are valid observations only; no validation or retirement inferred.</div>}
++      {(invalidGrades > 0 || invalidLegacy > 0 || truthCombined.decision_status === "UNVERIFIED_COVERAGE" || grades.kill_status === "UNVERIFIED_COVERAGE") && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>Lottery grade coverage is unverified. {invalidGrades ?? "-"} retained grade rows and {invalidLegacy ?? "-"} closed ticket rows excluded. Displayed returns are valid observations only; no validation or retirement inferred.</div>}
+       {truth?.grade_coverage?.status === "NO_RETAINED_GRADES" && <div role="status" style={{ color: muted, marginBottom: 12 }}>No retained closed grades yet. Passive display does not create grades.</div>}
+       {duplicateGrades > 0 && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>{duplicateGrades} duplicate grade rows excluded from the closed-ticket sample.</div>}
+       {incomplete && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>Lottery response is incomplete. Missing observations are unavailable, not zero performance.</div>}
+@@ -159,14 +205,14 @@
+         </div>
+         <div style={gateBox}>
+           <span style={{ color: gate.color === "red" ? "#f87171" : gate.color === "green" ? "#4ade80" : muted }}>{text(gate.status || "UNKNOWN")}</span>
+-          <small>{gate.reason || "No regime gate loaded."}</small>
++          <small>{text(gate.reason || "No regime gate loaded.")}</small>
+         </div>
+       </section>
+ 
+       <div className="lottery-stat-strip" style={statStrip}>
+-        <Stat label="CANDIDATES" value={candidatesAvailable ? candidates.length : "-"} sub={`${candidatesAvailable ? eligible : "-"} ELIGIBLE`} color={accent2} accentBar />
+-        <Stat label="JACKPOT TIER" value={candidatesAvailable ? jackpot : "-"} sub="SCORE >= 80" color={TIER.JACKPOT} />
+-        <Stat label="OPEN TICKETS" value={ticketsAvailable ? tickets.length : "-"} sub={`${metric(book.max_open_tickets)} MAX`} color="#4ade80" />
++        <Stat label="CANDIDATES" value={candidatesAvailable&&!candidateProjection.partial ? candidates.length : "-"} sub={`${candidatesAvailable&&!candidateProjection.partial ? eligible : "-"} ELIGIBLE`} color={accent2} accentBar />
++        <Stat label="JACKPOT TIER" value={candidatesAvailable&&!candidateProjection.partial ? jackpot : "-"} sub="SCORE >= 80" color={TIER.JACKPOT} />
++        <Stat label="OPEN TICKETS" value={ticketsAvailable&&!ticketProjection.partial ? tickets.length : "-"} sub={`${metric(book.max_open_tickets)} MAX`} color="#4ade80" />
+         <Stat label="CAP USAGE" value={fmtPct(book.cap_usage_pct)} sub={`${fmtMoney(book.deployed_dollars)} DEPLOYED`} color={accent} />
+         <Stat label="EV/TICKET" value={fmtPct(truthCombined.ev_per_ticket_pct_haircut ?? grades.ev_per_ticket_pct_haircut)} sub="CLOSED / HAIRCUT" color={returnColor(truthCombined.ev_per_ticket_pct_haircut ?? grades.ev_per_ticket_pct_haircut)} />
+         <Stat label="KILL STATUS" value={text(truthCombined.decision_status || grades.kill_status || "UNKNOWN")} sub={`${metric(truthCombined.n_to_decision ?? grades.n_to_variant_decision)} TO DECISION`} color={truthCombined.decision_status === "UNVERIFIED_COVERAGE" || grades.kill_status === "UNVERIFIED_COVERAGE" ? "#fbbf24" : truthCombined.decision_status === "RETIRE" || grades.kill_status === "RETIRE_VARIANT" ? "#f87171" : accent2} />
+@@ -227,7 +273,7 @@
+         <Card title={`CANDIDATE BOARD - ${candidates.length} SCORED`}>
+           <div style={candidateGrid}>
+             {candidates.slice(activePage * 30, (activePage + 1) * 30).map(c => (
+-              <CandidateCard key={c.ticker} candidate={c} onTicket={() => issueTicket(c)} />
++              <CandidateCard key={c._key} candidate={c} pending={pending.has("issue:"+c.ticker.toUpperCase())} onTicket={() => issueTicket(c)} />
+             ))}
+             {!candidates.length && <Empty text={candidatesAvailable ? "No candidates returned by the current board." : "Candidate board unavailable."} />}
+           </div>
+@@ -240,9 +286,9 @@
+       )}
+ 
+       {tab === "tickets" && (
+-        <Card title={`OPEN PAPER TICKETS - ${ticketsAvailable ? tickets.length : "UNAVAILABLE"}`}>
++        <Card title={`OPEN PAPER TICKETS - ${ticketsAvailable ? paperCount : "UNAVAILABLE"} VERIFIED / ${ticketsAvailable ? tickets.length : "-"} RETAINED`}>
+           <div style={ticketGrid}>
+-            {tickets.map(t => <TicketCard key={t.ticket_id} ticket={t} onSettle={() => settleTicket(t)} />)}
++            {tickets.map(t => <TicketCard key={t._key} ticket={t} pending={pending.has("settle:"+t.ticket_id)} onSettle={() => settleTicket(t)} />)}
+             {!tickets.length && <Empty text={ticketsAvailable ? "No open Lottery League tickets returned." : "Ticket board unavailable."} />}
+           </div>
+         </Card>
+@@ -269,12 +315,12 @@
+             ...list(truth?.segments?.float_tier),
+             ...list(truth?.segments?.score_bucket),
+           ]} available={[truth?.segments?.catalyst_class, truth?.segments?.float_tier, truth?.segments?.score_bucket].every(Array.isArray)} />
+-          <GradeRows rows={list(truth?.latest_grades)} available={Array.isArray(truth?.latest_grades)} />
++          <GradeRows rows={gradeProjection.rows} available={!gradeProjection.partial} />
+         </div>
+       )}
+ 
+       {tab === "learning" && (
+-        <LearningPanel learning={learning} learnedConfig={learnedConfig} truth={truthCombined} reload={load} showToast={showToast} />
++        <LearningPanel learning={learning} learnedConfig={learnedConfig} truth={truthCombined} run={runLearning} running={pending.has("learning")} />
+       )}
+ 
+       {tab === "variants" && (
+@@ -311,11 +357,11 @@
+   );
+ }
+ 
+-function CandidateCard({ candidate, onTicket }) {
++function CandidateCard({ candidate, pending, onTicket }) {
+   const color = TIER[candidate.tier] || muted;
+   const scoreItems = Object.entries(record(candidate.components) ? candidate.components : {});
+   const shares = record(candidate.share_metric_evidence) ? candidate.share_metric_evidence : {};
+-  const shareBasis = ({REPORTED_FLOAT_FIELD:"Reported float field",SHARES_OUTSTANDING_PROXY:"Shares-outstanding proxy",LEGACY_PROXY_BASIS_UNKNOWN:"Unknown proxy basis",UNUSABLE_LEGACY_INPUT:"Unusable source metric"})[shares.basis] || "Unverified legacy basis";
++  const shareBasis = ({REPORTED_FLOAT_FIELD:"Reported float field",SHARES_OUTSTANDING_PROXY:"Shares-outstanding proxy",LEGACY_PROXY_BASIS_UNKNOWN:"Unknown proxy basis",UNUSABLE_LEGACY_INPUT:"Unusable source metric"})[typeof shares.basis==="string"&&["REPORTED_FLOAT_FIELD","SHARES_OUTSTANDING_PROXY","LEGACY_PROXY_BASIS_UNKNOWN","UNUSABLE_LEGACY_INPUT"].includes(shares.basis)?shares.basis:""] || "Unverified legacy basis";
+   // No retained producer supplies a complete filing-census receipt. A legacy status literal is not clearance.
+   const dilutionLabel = candidate.dilution?.active === true ? "FINANCING WATCH" : candidate.dilution?.label === "NO_LOCAL_MATCH" ? "NO LOCAL MATCH" : "UNVERIFIED";
+   const haltLabel = candidate.halt_status === "HALTED" ? "HALT REPORTED" : candidate.halt_status === "CLEAR" && candidate.halt_evidence_status === "VERIFIED_FEED_RESPONSE" && Number.isFinite(Date.parse(candidate.halt_checked_at)) ? "NO ACTIVE HALT REPORTED AT CHECK" : "HALT FEED UNVERIFIED";
+@@ -341,7 +387,7 @@
+         <Info label="Change" value={fmtPct(candidate.change_pct)} />
+         <Info label="RVOL" value={metric(candidate.relative_volume)} />
+         <Info label="Turnover proxy" value={metric(candidate.rotation)} note="Unverified float rotation" />
+-        <Info label="Share metric" value={metric(shares.shares ?? candidate.float_proxy)} note={shareBasis} />
++        <Info label="Share metric" value={metric(shares.shares ?? candidate.float_proxy)} note={text(shareBasis)} />
+         <Info label="Dilution" value={dilutionLabel} note={candidate.dilution?.active === true ? "Precaution only; issuance unverified" : "Coverage unverified"} color={candidate.dilution?.active === true ? "#f87171" : muted} />
+       </div>
+       <div style={{ ...penaltyLine, color: candidate.halt_status === "HALTED" ? "#f87171" : muted }}>{haltLabel}</div>
+@@ -350,14 +396,14 @@
+       ) : (
+         <div style={{ ...penaltyLine, color: muted }}>{Array.isArray(candidate.penalties) && candidate.penalties.length === 0 ? "NO RECORDED PENALTY • CHECK RISK DATA" : "PENALTY DATA UNAVAILABLE"}</div>
+       )}
+-      <button onClick={onTicket} disabled={!candidate.eligible} style={ticketBtn(candidate.eligible)}>
+-        {candidate.eligible ? "OPEN PAPER TICKET" : "NOT ELIGIBLE"}
++      <button onClick={onTicket} disabled={!candidate._actionable || pending} style={ticketBtn(candidate._actionable&&!pending)}>
++        {pending ? "OPENING..." : candidate._actionable ? "OPEN PAPER TICKET" : "NOT ELIGIBLE"}
+       </button>
+     </div>
+   );
+ }
+ 
+-function TicketCard({ ticket, onSettle }) {
++function TicketCard({ ticket, pending, onSettle }) {
+   const entry = num(ticket.entry_price);
+   const current = num(ticket.current_price);
+   const move = entry != null && entry > 0 && current != null ? ((current - entry) / entry) * 100 : null;
+@@ -365,7 +411,7 @@
+     <div data-testid={`lottery-ticket-${ticket.ticker}`} style={ticketCard}>
+       <div style={candidateHead}>
+         <div>
+-          <div style={eyebrow}>{ticket.variant || "V1"}</div>
++          <div style={eyebrow}>{text(ticket.variant || "UNKNOWN")} · {ticket._broker ? "BROKER-LINKED / READ ONLY" : ticket._ambiguous ? "AMBIGUOUS TICKET / READ ONLY" : ticket._paper ? "PAPER MANUAL" : "ORIGIN UNVERIFIED / READ ONLY"}</div>
+           <strong style={{ color: accent }}>${ticket.ticker}</strong>
+           <span>{text(ticket.status || "UNKNOWN")} / {text(ticket.ticket_id)}</span>
+         </div>
+@@ -385,7 +431,7 @@
+         <Info label="Stop" value={fmtMoney(ticket.stop_price)} />
+         <Info label="Time Stop" value={ticket.time_stop_date || "-"} />
+       </div>
+-      <button onClick={onSettle} style={ticketBtn(true, "#f87171")}>SETTLE TICKET</button>
++      <button onClick={onSettle} disabled={!ticket._actionable||pending} style={ticketBtn(ticket._actionable&&!pending, "#f87171")}>{pending?"SETTLING...":ticket._actionable?"SETTLE TICKET":"SETTLEMENT UNAVAILABLE"}</button>
+     </div>
+   );
+ }
+@@ -415,14 +461,17 @@
+   return (
+     <div style={proofBox}>
+       <span>{label}</span>
+-      <strong>{value ?? "-"}</strong>
++      <strong>{text(value ?? "-")}</strong>
+     </div>
+   );
+ }
+ 
+ function SegmentTable({ title, rows, available }) {
++  const valid=(rows||[]).filter(r=>typeof r.dimension==="string"&&typeof r.segment==="string"&&num(r.n)!=null);
++  const partial=valid.length!==(rows||[]).length;
+   return (
+     <Card title={title}>
++      {partial && <div role="status">Segment observations incomplete.</div>}
+       <div style={tableWrap}>
+         <table className="lottery-truth-table" style={truthTable}>
+           <thead>
+@@ -439,11 +488,11 @@
+             </tr>
+           </thead>
+           <tbody>
+-            {(rows || []).slice(0, 36).map((r, idx) => (
+-              <tr key={`${r.dimension}-${r.segment}-${idx}`}>
+-                <td>{r.segment}</td>
+-                <td>{r.dimension}</td>
+-                <td>{r.n}</td>
++            {valid.slice(0, 36).map((r, idx) => (
++              <tr key={`${text(r.dimension)}-${text(r.segment)}-${idx}`}>
++                <td>{text(r.segment)}</td>
++                <td>{text(r.dimension)}</td>
++                <td>{metric(r.n)}</td>
+                 <td style={{ color: returnColor(r.ev_per_ticket_pct_haircut) }}>{fmtPct(r.ev_per_ticket_pct_haircut)}</td>
+                 <td>{fmtPct(r.median_ticket_pct)}</td>
+                 <td>{fmtRate(r.hit_rate_30)}</td>
+@@ -452,7 +501,7 @@
+                 <td style={{ color: r.decision_status === "RETIRE" ? "#f87171" : accent2 }}>{text(r.decision_status || "UNKNOWN")}</td>
+               </tr>
+             ))}
+-            {!rows?.length && <tr><td colSpan="9">{available ? "NO SEGMENTS RETURNED" : "SEGMENT DATA UNAVAILABLE"}</td></tr>}
++            {!valid.length && <tr><td colSpan="9">{available&&!partial ? "NO SEGMENTS RETURNED" : "SEGMENT DATA UNAVAILABLE"}</td></tr>}
+           </tbody>
+         </table>
+       </div>
+@@ -478,14 +527,14 @@
+             </tr>
+           </thead>
+           <tbody>
+-            {(rows || []).slice(0, 24).map(g => {
++            {(rows || []).slice(0, 24).map((g,index) => {
+               const truth = g.truth || {};
+               const exit = g.exit || {};
+               return (
+-                <tr key={g.ticket_id}>
+-                  <td>${g.ticker}</td>
+-                  <td>{g.variant}</td>
+-                  <td>{exit.exit_reason}</td>
++                <tr key={`${text(g.ticket_id)}-${index}`}>
++                  <td>${text(g.ticker)}</td>
++                  <td>{text(g.variant)}</td>
++                  <td>{text(exit.exit_reason)}</td>
+                   <td>{metric(truth.realized_multiple, "x")}</td>
+                   <td>{metric(truth.peak_multiple, "x")}</td>
+                   <td>{fmtPct(truth.mae_pct)}</td>
+@@ -502,20 +551,7 @@
+   );
+ }
+ 
+-function LearningPanel({ learning, learnedConfig, truth, reload, showToast }) {
+-  const [running, setRunning] = useState(false);
+-  const run = async () => {
+-    setRunning(true);
+-    try {
+-      const { data } = await axios.post(`${API}/lottery/learning/run`);
+-      showToast(data.ok ? "ok" : "err", data.ok ? `Lottery learning complete - ${data.changes?.length || 0} changes` : "Lottery learning failed");
+-      await reload();
+-    } catch (e) {
+-      showToast("err", `Learning failed: ${e?.response?.data?.detail || e?.message || "unknown"}`);
+-    } finally {
+-      setRunning(false);
+-    }
+-  };
++function LearningPanel({ learning, learnedConfig, truth, run, running }) {
+   return (
+     <div style={truthStack}>
+       <Card title="LOTTERY LEARNING ENGINE">
+@@ -525,7 +561,7 @@
+           <Info label="Min Score" value={metric(learnedConfig?.min_ticket_score)} note="learned gate recommendation" />
+           <Info label="Ladder Bias" value={learnedConfig?.ladder_bias || "UNKNOWN"} />
+         </div>
+-        <p style={learningNote}>{learnedConfig?.reason || "Learning waits for closed, graded Lottery tickets before changing thresholds."}</p>
++        <p style={learningNote}>{text(learnedConfig?.reason || "Learning waits for closed, graded Lottery tickets before changing thresholds.")}</p>
+         <button onClick={run} disabled={running} style={primaryBtn(running)}>{running ? "RUNNING..." : "RUN LOTTERY LEARNING"}</button>
+       </Card>
+       <Card title="LATEST LEARNING NOTES">
+@@ -552,7 +588,7 @@
+     <div style={variantCard}>
+       <div style={{ ...eyebrow, color }}>{title}</div>
+       {(rows || []).length ? rows.slice(0, 10).map((r, idx) => (
+-        <p key={idx} style={learnRow}>{r.dimension || "-"} / {r.segment} {r.ev != null ? `EV ${fmtPct(r.ev)}` : ""} {r.n != null ? `n=${r.n}` : ""}</p>
++        <p key={idx} style={learnRow}>{text(r.dimension || "-")} / {text(r.segment)} {r.ev != null ? `EV ${fmtPct(r.ev)}` : ""} {r.n != null ? `n=${r.n}` : ""}</p>
+       )) : <p style={learnRow}>No sample-size qualified segments yet.</p>}
+     </div>
+   );
+diff --git a/frontend/src/components/PageAuditOct12.test.jsx b/frontend/src/components/PageAuditOct12.test.jsx
+--- a/frontend/src/components/PageAuditOct12.test.jsx
++++ b/frontend/src/components/PageAuditOct12.test.jsx
+@@ -99,7 +99,7 @@
+   axios.get.mockResolvedValue({ data: { candidates: [], tickets: [{ ticker: "XYZ", ticket_id: "paper", entry_price: 10, current_price: null }] } });
+   await mount(LotteryPage);
+   await click("OPEN PAPER TICKETS");
+-  expect(container.textContent).toContain("OPEN PAPER TICKETS - 1");
++  expect(container.textContent).toContain("OPEN PAPER TICKETS - 0 VERIFIED / 1 RETAINED");
+   expect(container.textContent).not.toContain("LIVE TICKETS");
+   expect(container.querySelector('[data-testid="lottery-ticket-XYZ"]').textContent).not.toContain("+0.0%");
+ });
