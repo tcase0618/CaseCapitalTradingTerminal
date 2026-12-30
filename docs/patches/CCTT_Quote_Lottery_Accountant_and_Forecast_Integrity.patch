@@ -1,0 +1,1918 @@
+diff --git a/backend/services/accountant_research.py b/backend/services/accountant_research.py
+--- a/backend/services/accountant_research.py
++++ b/backend/services/accountant_research.py
+@@ -96,6 +96,59 @@
+         "reasons": reasons,
+         "source_as_of": supplied.get("source_as_of") if isinstance(supplied.get("source_as_of"), str) else None,
+         "report_as_of": supplied.get("report_as_of") if isinstance(supplied.get("report_as_of"), str) else None,
++    }
++
++
++def _conflicting_research_authority(value: Any, *, check_flags: bool = True) -> bool:
++    """V2 authority is optional, but any supplied claim must remain research-only.
++
++    The producer contract uses literal NONE, not false, zero, null, or a
++    different authority name. Missing optional fields retain legacy support.
++    """
++    if not isinstance(value, dict):
++        return False
++    if check_flags and (
++        ("execution_allowed" in value and value["execution_allowed"] is not False)
++        or ("research_only" in value and value["research_only"] is not True)
++    ):
++        return True
++    return any(
++        key in value and (not isinstance(value[key], str) or value[key] != DECISION_AUTHORITY)
++        for key in ("execution_authority", "decision_authority")
++    )
++
++
++def _stale_diagnostics(cached: dict[str, Any], reason: str) -> dict[str, Any]:
++    """Separate historical producer authority claims from passive diagnostics.
++
++    Keep prior factual research and the exact old claims for investigation;
++    never re-expose stale positive authority, readiness or acceptance in the
++    active diagnostic projection. The saved snapshot is not rewritten.
++    """
++    authority_keys = (
++        "execution_authority", "decision_authority", "execution_allowed", "research_only",
++        "terminal_handoff_allowed", "ready_for_readonly_integration",
++    )
++    top_keys = (*authority_keys, "ok", "acceptance", "cache_state")
++    claims = {"snapshot": {key: cached[key] for key in top_keys if key in cached}}
++    projection = {key: value for key, value in cached.items() if key not in top_keys}
++    for section in ("operating_mode", "research_controls", "integration", "primary_numeric_evidence"):
++        old = cached.get(section)
++        if isinstance(old, dict):
++            claims[section] = {key: old[key] for key in authority_keys if key in old}
++            projection[section] = {key: value for key, value in old.items() if key not in authority_keys}
++        elif section in cached and old is not None:
++            claims[section] = old
++            projection.pop(section, None)
++    return {
++        **projection, "ok": False, "research_only": True, "execution_allowed": False,
++        "decision_authority": DECISION_AUTHORITY,
++        "acceptance": _acceptance("UNAVAILABLE", [reason]),
++        "cache_state": "stale_diagnostic", "diagnostic_scope": "STALE_UNVERIFIED_NO_AUTHORITY",
++        "historical_authority_claims": {
++            "scope": "STALE_UNVERIFIED_RAW", "accepted": False, "execution_allowed": False,
++            "decision_authority": DECISION_AUTHORITY, "claims": claims,
++        },
+     }
+ 
+ 
+@@ -120,12 +173,13 @@
+     if mode.get("terminal_handoff_allowed") is not True:
+         reasons.append("terminal_handoff_not_allowed")
+     controls = packet.get("research_controls")
+-    for authority in (mode, controls):
+-        if isinstance(authority, dict) and (
+-            ("execution_allowed" in authority and authority["execution_allowed"] is not False)
+-            or ("research_only" in authority and authority["research_only"] is not True)
+-        ):
++    for authority in (mode, controls, integration):
++        if _conflicting_research_authority(authority):
+             reasons.append("conflicting_research_authority")
++    # Required top-level booleans have already been checked above; check any
++    # optional named authority separately, without changing their reason.
++    if _conflicting_research_authority(packet, check_flags=False):
++        reasons.append("conflicting_research_authority")
+     if integrity.get("source_grade") not in ("STRONG", "WATCH"):
+         reasons.append("insufficient_source_grade")
+     now = datetime.now(timezone.utc)
+@@ -319,12 +373,8 @@
+             "cache_state": "rejected",
+         }
+         if cached:
+-            # Never expose a cached success or acceptance through diagnostics.
+-            result["stale_diagnostics"] = {
+-                **cached, "ok": False, "research_only": True, "execution_allowed": False,
+-                "decision_authority": DECISION_AUTHORITY,
+-                "acceptance": _acceptance("UNAVAILABLE", [reason]),
+-            }
++            # Stale authority is carried only as explicitly historical evidence.
++            result["stale_diagnostics"] = _stale_diagnostics(cached, reason)
+         return result
+ 
+     async with httpx.AsyncClient(timeout=_timeout(), headers=_headers(), follow_redirects=True) as client:
+diff --git a/backend/services/lottery.py b/backend/services/lottery.py
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -1342,9 +1342,15 @@
+     ticket = await db.ll_tickets.find_one({"ticket_id": ticket_id}, {"_id": 0})
+     if not ticket:
+         return {"ok": False, "reason": "ticket_not_found"}
+-    entry = _num(ticket.get("entry_price"), 0)
+-    raw_pct = ((exit_price - entry) / entry * 100) if entry else 0
++    from .lottery_grader import _finite
++    entry = _finite(ticket.get("entry_price"))
++    exit_price = _finite(exit_price)
++    if entry is None or exit_price is None or entry <= 0 or exit_price <= 0 or round(exit_price, 4) <= 0:
++        return {"ok": False, "reason": "invalid_settlement_price"}
++    raw_pct = ((exit_price - entry) / entry * 100)
+     haircut_pct = raw_pct - ROUND_TRIP_HAIRCUT_PCT
++    if not all(math.isfinite(v) for v in (raw_pct, haircut_pct, exit_price / entry)):
++        return {"ok": False, "reason": "invalid_settlement_return"}
+     update = {
+         "status": "CLOSED",
+         "exit_price": round(float(exit_price), 4),
+@@ -1365,20 +1371,55 @@
+ 
+ 
+ def _aggregate_grades(rows: list[dict[str, Any]]) -> dict[str, Any]:
+-    closed = [r for r in rows if r.get("status") == "CLOSED" or r.get("closed_at")]
+-    open_rows = [r for r in rows if r.get("status") in {"OPEN", "HALTED"}]
+-    returns = [_num(r.get("haircut_return_pct"), 0) for r in closed]
+-    raw_returns = [_num(r.get("raw_return_pct"), 0) for r in closed]
++    from .lottery_grader import _finite, _entry_fill, _exit_fill, _identifier
++    retained = [r for r in rows if isinstance(r, dict) and (r.get("status") == "CLOSED" or r.get("closed_at"))]
++    open_rows = [r for r in rows if isinstance(r, dict) and r.get("status") in ("OPEN", "HALTED")]
++    grouped = {}
++    invalid = 0
++    for row in retained:
++        if not _identifier(row.get("ticket_id")):
++            invalid += 1
++            continue
++        grouped.setdefault(row["ticket_id"], []).append(row)
++    def valid_closed(row):
++        if not _identifier(row.get("ticker")) or row.get("status") not in (None, "", "CLOSED"):
++            return False
++        entry, exit_price = _entry_fill(row), _exit_fill(row)
++        raw, haircut = _finite(row.get("raw_return_pct")), _finite(row.get("haircut_return_pct"))
++        if entry <= 0 or exit_price <= 0 or raw is None or haircut is None:
++            return False
++        if not math.isfinite((exit_price - entry) / entry * 100):
++            return False
++        # Historical tickets retained this flat haircut separately from the
++        # newer fill-price truth board. Verify the declared basis without
++        # recomputing a potentially rounded broker's original raw fill.
++        return math.isclose(haircut, raw - ROUND_TRIP_HAIRCUT_PCT, rel_tol=1e-12, abs_tol=0.011)
++
++    closed = []
++    duplicates = 0
++    for group in grouped.values():
++        if (not all(valid_closed(row) for row in group)
++                or any(row != group[0] for row in group[1:])):
++            invalid += len(group)
++            continue
++        closed.append(group[0])
++        duplicates += len(group) - 1
++    returns = [_finite(r.get("haircut_return_pct")) for r in closed]
++    raw_returns = [_finite(r.get("raw_return_pct")) for r in closed]
+     wins_30 = [r for r in returns if r >= 30]
+     wins_100 = [r for r in returns if r >= 100]
+     wins_300 = [r for r in returns if r >= 300]
+     total = sum(returns)
+     sorted_abs = sorted([abs(r) for r in returns], reverse=True)
+-    top1 = (sorted_abs[0] / sum(sorted_abs) * 100) if sorted_abs and sum(sorted_abs) else None
+-    top5 = (sum(sorted_abs[:5]) / sum(sorted_abs) * 100) if sorted_abs and sum(sorted_abs) else None
+-    ev = (total / len(closed)) if closed else None
++    abs_sum, raw_sum = sum(sorted_abs), sum(raw_returns)
++    finite_totals = all(math.isfinite(v) for v in (total, abs_sum, raw_sum))
++    top1 = (sorted_abs[0] / abs_sum * 100) if sorted_abs and abs_sum and math.isfinite(abs_sum) else None
++    top5 = (sum(sorted_abs[:5]) / abs_sum * 100) if sorted_abs and abs_sum and math.isfinite(abs_sum) else None
++    ev = (total / len(closed)) if closed and math.isfinite(total) else None
+     kill = "GATHERING"
+-    if len(closed) >= 60 and (ev or 0) <= 0:
++    if invalid or not finite_totals:
++        kill = "UNVERIFIED_COVERAGE"
++    elif len(closed) >= 60 and ev is not None and ev <= 0:
+         kill = "RETIRE_VARIANT"
+     elif len(closed) >= 60:
+         kill = "VALIDATED_POSITIVE"
+@@ -1386,8 +1427,11 @@
+         "total_tickets": len(rows),
+         "open": len(open_rows),
+         "closed": len(closed),
++        "grade_coverage": {"retained_closed_count": len(retained), "valid_closed_count": len(closed),
++                           "invalid_closed_count": invalid, "duplicate_closed_count": duplicates,
++                           "status": "INVALID_EXCLUDED" if invalid else "VALID_RETAINED_ONLY"},
+         "ev_per_ticket_pct_haircut": round(ev, 2) if ev is not None else None,
+-        "ev_per_ticket_pct_raw": round(sum(raw_returns) / len(raw_returns), 2) if raw_returns else None,
++        "ev_per_ticket_pct_raw": round(raw_sum / len(raw_returns), 2) if raw_returns and math.isfinite(raw_sum) else None,
+         "hit_rate_30": round(len(wins_30) / len(closed), 3) if closed else None,
+         "hit_rate_100": round(len(wins_100) / len(closed), 3) if closed else None,
+         "hit_rate_300": round(len(wins_300) / len(closed), 3) if closed else None,
+@@ -1395,7 +1439,7 @@
+         "top1_concentration_pct": round(top1, 1) if top1 is not None else None,
+         "top5_concentration_pct": round(top5, 1) if top5 is not None else None,
+         "kill_status": kill,
+-        "n_to_variant_decision": max(0, 60 - len(closed)),
++        "n_to_variant_decision": None if kill == "UNVERIFIED_COVERAGE" else max(0, 60 - len(closed)),
+         "haircut": {"entry_pct": ENTRY_HAIRCUT_PCT, "exit_pct": EXIT_HAIRCUT_PCT, "round_trip_pct": ROUND_TRIP_HAIRCUT_PCT},
+     }
+ 
+@@ -1411,10 +1455,12 @@
+     out = [r for r in rows if str(r.get("date") or "") >= cutoff]
+     if tier:
+         out = [r for r in out if r.get("tier") == tier]
+-    return out[:200]
++    from .lottery_grader import json_safe_view
++    return json_safe_view(out[:200])
+ 
+ 
+ async def board() -> dict[str, Any]:
++    from . import lottery_grader
+     db = get_db()
+     scan = await db.ll_scans.find_one({"_id": "current"}, {"_id": 0}) or {}
+     tickets = await _tickets(active_only=False)
+@@ -1430,7 +1476,6 @@
+     else:
+         gate = {"status": "ISSUANCE_OPEN", "reason": f"{daily_limit} ticket/day budget", "color": "green"}
+     try:
+-        from . import lottery_grader
+         truth = await lottery_grader.truth_board(limit=300)
+     except Exception as exc:
+         truth = {"ok": False, "reason": exc.__class__.__name__}
+@@ -1440,8 +1485,8 @@
+         "generated_at": _now().isoformat(),
+         "scan": scan,
+         "candidates": [annotate_lottery_candidate(row, now=_scan_receipt_time(scan)) for row in (scan.get("candidates") or [])],
+-        "tickets": active,
+-        "all_tickets": tickets[:300],
++        "tickets": lottery_grader.json_safe_view(active),
++        "all_tickets": lottery_grader.json_safe_view(tickets[:300]),
+         "jackpot_board": _aggregate_grades(tickets),
+         "book": {
+             "ticket_notional": TICKET_NOTIONAL,
+@@ -1471,7 +1516,8 @@
+ 
+ 
+ async def league_tickets(active_only: bool = False) -> dict[str, Any]:
+-    return {"ok": True, "tickets": await _tickets(active_only=active_only)}
++    from .lottery_grader import json_safe_view
++    return {"ok": True, "tickets": json_safe_view(await _tickets(active_only=active_only))}
+ 
+ 
+ async def add_manual_play(ticker: str, entry_price: float, lottery_score: int | None = None,
+@@ -1494,13 +1540,15 @@
+ 
+ 
+ async def list_manual_plays(active_only: bool = False) -> list[dict[str, Any]]:
+-    return await _tickets(active_only=active_only)
++    from .lottery_grader import json_safe_view
++    return json_safe_view(await _tickets(active_only=active_only))
+ 
+ 
+ async def lottery_manual_track_record() -> dict[str, Any]:
+     record = await track_record()
+     rows = await _tickets(active_only=False)
+-    record["history"] = [r for r in rows if r.get("status") == "CLOSED" or r.get("closed_at")]
++    from .lottery_grader import json_safe_view
++    record["history"] = json_safe_view([r for r in rows if r.get("status") == "CLOSED" or r.get("closed_at")])
+     return record
+ 
+ 
+diff --git a/backend/services/lottery_grader.py b/backend/services/lottery_grader.py
+--- a/backend/services/lottery_grader.py
++++ b/backend/services/lottery_grader.py
+@@ -5,6 +5,7 @@
+ """
+ from __future__ import annotations
+ 
++import math
+ from collections import defaultdict
+ from copy import deepcopy
+ from datetime import datetime, timezone
+@@ -24,21 +25,68 @@
+     return datetime.now(timezone.utc)
+ 
+ 
+-def _num(value: Any, default: float = 0.0) -> float:
++def _finite(value: Any) -> float | None:
++    """Financial numeric evidence is explicit, finite and not a boolean."""
+     try:
+-        if value is None:
+-            return default
++        if value is None or isinstance(value, bool):
++            return None
+         if isinstance(value, str):
+             value = value.replace("$", "").replace(",", "").replace("%", "").strip()
+             if value in {"", "-", "N/A"}:
+-                return default
+-        return float(value)
+-    except Exception:
+-        return default
++                return None
++        number = float(value)
++        return number if math.isfinite(number) else None
++    except (TypeError, ValueError, OverflowError):
++        return None
++
++
++def _num(value: Any, default: float = 0.0) -> float:
++    number = _finite(value)
++    return default if number is None else number
++
++
++def _explicit_nonfinite(value):
++    if isinstance(value, bool):
++        return True
++    try:
++        if isinstance(value, str):
++            value = value.replace("$", "").replace(",", "").replace("%", "").strip()
++        return not math.isfinite(float(value))
++    except OverflowError:
++        return True
++    except (TypeError, ValueError):
++        return False
++
++
++def json_safe_view(value):
++    """Display-only JSON safety: archived documents are not changed."""
++    if isinstance(value, float) and not math.isfinite(value):
++        return None
++    if isinstance(value, dict):
++        return {k: json_safe_view(v) for k, v in value.items()}
++    if isinstance(value, list):
++        return [json_safe_view(v) for v in value]
++    return value
++
++
++def _has_nonfinite(value):
++    if isinstance(value, float):
++        return not math.isfinite(value)
++    if isinstance(value, dict):
++        return any(_has_nonfinite(v) for v in value.values())
++    if isinstance(value, (list, tuple)):
++        return any(_has_nonfinite(v) for v in value)
++    return False
++
++
++def _identifier(value):
++    return isinstance(value, str) and bool(value) and value == value.strip()
+ 
+ 
+ def _score_bucket(score: Any) -> str:
+-    s = _num(score, 0)
++    s = _finite(score)
++    if s is None:
++        return "UNKNOWN"
+     if s >= 90:
+         return "90+"
+     if s >= 80:
+@@ -81,22 +129,23 @@
+     return "UNCLASSIFIED"
+ 
+ 
++def _receipt_fill(ticket, keys):
++    # A specified malformed fill must not be replaced by a more favorable
++    # legacy price alias. Only an absent field allows fallback.
++    for key in keys:
++        if key not in ticket:
++            continue
++        price = _finite(ticket.get(key))
++        return price if price is not None and price > 0 else 0.0
++    return 0.0
++
++
+ def _entry_fill(ticket: dict[str, Any]) -> float:
+-    return _num(
+-        ticket.get("entry_fill_price")
+-        or ticket.get("filled_avg_price")
+-        or ticket.get("entry_price"),
+-        0,
+-    )
++    return _receipt_fill(ticket, ("entry_fill_price", "filled_avg_price", "entry_price"))
+ 
+ 
+ def _exit_fill(ticket: dict[str, Any]) -> float:
+-    return _num(
+-        ticket.get("exit_fill_price")
+-        or ticket.get("exit_avg_price")
+-        or ticket.get("exit_price"),
+-        0,
+-    )
++    return _receipt_fill(ticket, ("exit_fill_price", "exit_avg_price", "exit_price"))
+ 
+ 
+ def _holding_sessions(ticket: dict[str, Any]) -> int | None:
+@@ -113,10 +162,26 @@
+ 
+ 
+ def _grade_ticket(ticket: dict[str, Any]) -> dict[str, Any] | None:
++    if (not isinstance(ticket, dict) or not _identifier(ticket.get("ticket_id"))
++            or not _identifier(ticket.get("ticker"))
++            or ticket.get("status") not in (None, "", "CLOSED")
++            or ticket.get("book") not in (None, "", "lottery")):
++        return None
++    try:
++        return _grade_bound_ticket(ticket)
++    except (TypeError, ValueError, AttributeError, OverflowError, ArithmeticError):
++        return None
++
++
++def _grade_bound_ticket(ticket: dict[str, Any]) -> dict[str, Any] | None:
+     snapshot = ticket.get("entry_snapshot") or {}
+     entry = _entry_fill(ticket)
+     exit_price = _exit_fill(ticket)
+     if entry <= 0 or exit_price <= 0:
++        return None
++    # Explicit nonfinite excursion marks are corrupt, not absent marks.
++    if any(_explicit_nonfinite(ticket.get(key)) for key in
++           ("peak_price", "trough_price", "lowest_price_reached")):
+         return None
+ 
+     peak = max(_num(ticket.get("peak_price"), entry), entry, exit_price)
+@@ -136,6 +201,16 @@
+     haircut_return_pct = ((exit_price * (1 - EXIT_HAIRCUT_PCT / 100)) - (entry * (1 + ENTRY_HAIRCUT_PCT / 100))) / entry * 100
+     mfe_vs_realized_gap_pct = max(0.0, ((peak - exit_price) / entry) * 100)
+ 
++    if not all(math.isfinite(v) for v in (
++        realized_multiple, peak_multiple, (peak_multiple - 1) * 100,
++        max_drawdown_pct, raw_return_pct, haircut_return_pct, mfe_vs_realized_gap_pct,
++    )):
++        return None
++
++    score = ticket.get("score") if ticket.get("score") is not None else snapshot.get("score")
++    score_bucket = _score_bucket(score)
++    float_tier = _float_bucket(ticket)
++    catalyst_class = _catalyst_class(ticket)
+     exit_reason = ticket.get("exit_reason") or ticket.get("risk_state") or "operator_close"
+     regime = ticket.get("regime") or {}
+     regime_label = str(regime.get("status") or regime.get("weather") or ticket.get("regime_label") or "unknown").upper()
+@@ -150,12 +225,12 @@
+         "grader_version": GRADER_VERSION,
+         "rubric_version": ticket.get("rubric_version") or LL_RUBRIC_VERSION,
+         "entry_snapshot": {
+-            "score": ticket.get("score") if ticket.get("score") is not None else snapshot.get("score"),
+-            "score_bucket": _score_bucket(ticket.get("score") if ticket.get("score") is not None else snapshot.get("score")),
++            "score": score,
++            "score_bucket": score_bucket,
+             "trigger_type": ticket.get("trigger_type"),
+             "triggers": ticket.get("triggers") or snapshot.get("triggers") or ticket.get("catalysts") or [],
+-            "float_tier": _float_bucket(ticket),
+-            "catalyst_class": _catalyst_class(ticket),
++            "float_tier": float_tier,
++            "catalyst_class": catalyst_class,
+             "entry_price": ticket.get("entry_price"),
+             "entry_fill_price": entry,
+             "quote_age_seconds": ticket.get("quote_age_seconds"),
+@@ -184,36 +259,137 @@
+         "learning_tags": {
+             "variant": ticket.get("variant") or "V1_DAY2_CONTINUATION",
+             "regime": regime_label,
+-            "float_tier": _float_bucket(ticket),
+-            "catalyst_class": _catalyst_class(ticket),
+-            "score_bucket": _score_bucket(ticket.get("score") if ticket.get("score") is not None else snapshot.get("score")),
++            "float_tier": float_tier,
++            "catalyst_class": catalyst_class,
++            "score_bucket": score_bucket,
+             "exit_reason": exit_reason,
+         },
+     })
+-    return grade
++    grade = json_safe_view(grade)
++    return grade if _valid_grade(grade) else None
+ 
+ 
+ async def grade_closed_tickets() -> dict[str, Any]:
+-    """Create/update grade records for all fully closed Lottery tickets."""
++    """Create/update grade records on the explicit grading path only."""
+     db = get_db()
+     tickets = await db.ll_tickets.find(
+         {"$or": [{"status": "CLOSED"}, {"closed_at": {"$exists": True, "$ne": None}}]},
+         {"_id": 0},
+     ).to_list(5000)
++    # Keep corrupted/contradictory archived grade evidence raw. A fresh
++    # source grade cannot silently overwrite the record that failed coverage.
++    archived = await db.ll_grades.find({}, {"_id": 0}).to_list(5000)
++    archive_valid, _ = validated_grades(archived)
++    valid_ids = {row["ticket_id"] for row in archive_valid}
++    archive_ids = {row["ticket_id"] for row in archived
++                   if isinstance(row, dict) and _identifier(row.get("ticket_id"))}
++    blocked_ids = archive_ids - valid_ids
+     written = 0
+     skipped = 0
++    by_id = defaultdict(list)
+     for ticket in tickets:
+-        grade = _grade_ticket(ticket)
+-        if not grade or not grade.get("ticket_id"):
++        if isinstance(ticket, dict) and _identifier(ticket.get("ticket_id")):
++            by_id[ticket["ticket_id"]].append(ticket)
++        else:
+             skipped += 1
++    excluded_ids = []
++    for ticket_id, receipts in by_id.items():
++        if ticket_id in blocked_ids or any(receipt != receipts[0] for receipt in receipts[1:]):
++            skipped += len(receipts)
++            excluded_ids.append(ticket_id)
++            continue
++        grade = _grade_ticket(receipts[0])
++        if not grade:
++            skipped += len(receipts)
++            excluded_ids.append(ticket_id)
+             continue
+         await db.ll_grades.update_one(
+             {"ticket_id": grade["ticket_id"]},
+-            {"$set": grade},
++            {"$set": grade} if ticket_id in valid_ids else {"$setOnInsert": grade},
+             upsert=True,
+         )
+         written += 1
+-    return {"ok": True, "tickets_seen": len(tickets), "grades_ready": written, "skipped": skipped}
++        skipped += len(receipts) - 1
++    return {"ok": True, "tickets_seen": len(tickets), "grades_ready": written,
++            "skipped": skipped, "excluded_ticket_ids": excluded_ids}
++
++
++def _valid_grade(row):
++    if (not isinstance(row, dict) or not _identifier(row.get("ticket_id"))
++            or not _identifier(row.get("ticker")) or row.get("status") != "GRADED"
++            or row.get("book") != "lottery" or not isinstance(row.get("learning_tags"), dict)):
++        return False
++    truth, entry, exit = row.get("truth"), row.get("entry_snapshot"), row.get("exit")
++    if not all(isinstance(v, dict) for v in (truth, entry, exit)):
++        return False
++    tags = row["learning_tags"]
++    expected_tags = {"variant": row.get("variant"), "regime": entry.get("regime"),
++                     "float_tier": entry.get("float_tier"), "catalyst_class": entry.get("catalyst_class"),
++                     "score_bucket": entry.get("score_bucket"), "exit_reason": exit.get("exit_reason")}
++    if any(not _identifier(value) or tags.get(key) != value for key, value in expected_tags.items()):
++        return False
++    buy, sell = _finite(entry.get("entry_fill_price")), _finite(exit.get("exit_fill_price"))
++    fields = ("realized_multiple", "peak_multiple", "mfe_pct", "mae_pct",
++              "mfe_vs_realized_gap_pct", "raw_return_pct", "haircut_return_pct",
++              "entry_haircut_pct", "exit_haircut_pct")
++    nums = {field: _finite(truth.get(field)) for field in fields}
++    if buy is None or sell is None or buy <= 0 or sell <= 0 or any(v is None for v in nums.values()):
++        return False
++    if (truth.get("headline_basis") != "haircut_return_pct"
++            or nums["entry_haircut_pct"] != ENTRY_HAIRCUT_PCT
++            or nums["exit_haircut_pct"] != EXIT_HAIRCUT_PCT
++            or nums["mfe_pct"] < 0 or not -100 <= nums["mae_pct"] <= 0
++            or nums["mfe_vs_realized_gap_pct"] < 0 or nums["peak_multiple"] < max(1, nums["realized_multiple"])
++            or not math.isclose(nums["peak_multiple"], 1 + nums["mfe_pct"] / 100, rel_tol=1e-12, abs_tol=.00055)
++            or not math.isclose(nums["mfe_vs_realized_gap_pct"],
++                                max(0.0, nums["mfe_pct"] - nums["raw_return_pct"]), rel_tol=1e-12, abs_tol=.03)):
++        return False
++    try:
++        ratio = sell / buy
++        raw = (ratio - 1) * 100
++        haircut = ((sell * (1 - EXIT_HAIRCUT_PCT / 100)) - (buy * (1 + ENTRY_HAIRCUT_PCT / 100))) / buy * 100
++        return all(math.isfinite(v) for v in (ratio, raw, haircut)) and (
++            nums["realized_multiple"] == round(ratio, 3)
++            and nums["raw_return_pct"] == round(raw, 2)
++            and nums["haircut_return_pct"] == round(haircut, 2)
++        )
++    except (ArithmeticError, ValueError):
++        return False
++
++
++def _grade_identity(row):
++    """A repeat of identical evidence is one observation, not a new ticket."""
++    return (row.get("ticker"), row.get("variant"), row.get("rubric_version"),
++            row.get("entry_snapshot"), row.get("exit"), row.get("truth"), row.get("learning_tags"))
++
++
++def validated_grades(rows, *, excluded_ticket_ids=()):
++    groups = defaultdict(list)
++    invalid = 0
++    excluded = set(excluded_ticket_ids)
++    for row in rows:
++        if not isinstance(row, dict) or not _identifier(row.get("ticket_id")):
++            invalid += 1
++            continue
++        groups[row["ticket_id"]].append(row)
++    valid = []
++    duplicates = 0
++    for key, group in groups.items():
++        if (key in excluded or not all(_valid_grade(row) for row in group)
++                or any(_grade_identity(row) != _grade_identity(group[0]) for row in group[1:])):
++            invalid += len(group)
++            continue
++        selected = group[0]
++        if _finite(selected["entry_snapshot"].get("score")) is None and selected["learning_tags"]["score_bucket"] != "UNKNOWN":
++            selected = {**selected, "learning_tags": {**selected["learning_tags"], "score_bucket": "UNKNOWN"},
++                        "entry_snapshot": {**selected["entry_snapshot"], "score_bucket": "UNKNOWN"}}
++        valid.append(selected)
++        duplicates += len(group) - 1
++    return valid, {
++        "retained_grade_count": len(rows), "valid_grade_count": len(valid),
++        "invalid_grade_count": invalid, "duplicate_grade_count": duplicates,
++        "status": "INVALID_EXCLUDED" if invalid else "VALID_RETAINED_ONLY" if rows else "NO_RETAINED_GRADES",
++    }
+ 
+ 
+ def _segment_key(grade: dict[str, Any], dimension: str) -> str:
+@@ -223,7 +399,13 @@
+     return str(tags.get(dimension) or "UNKNOWN")
+ 
+ 
+-def _aggregate(rows: list[dict[str, Any]], dimension: str = "combined") -> list[dict[str, Any]]:
++def _rounded_finite(value):
++    return round(value, 2) if math.isfinite(value) else None
++
++
++def _aggregate(rows: list[dict[str, Any]], dimension: str = "combined", *, coverage=None) -> list[dict[str, Any]]:
++    if coverage is None:
++        rows, coverage = validated_grades(rows)
+     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+     for row in rows:
+         grouped[_segment_key(row, dimension)].append(row)
+@@ -237,12 +419,18 @@
+         maes = [_num((r.get("truth") or {}).get("mae_pct"), 0) for r in items]
+         n = len(items)
+         ev = sum(returns) / n if n else 0
++        sums = [sum(raw_returns), sum(mfes), sum(maes), sum(gaps)]
++        finite_summary = math.isfinite(ev) and all(math.isfinite(v) for v in sums)
++        if not finite_summary:
++            ev = None
+         exit_reasons: dict[str, int] = defaultdict(int)
+         for row in items:
+             exit_reasons[str((row.get("learning_tags") or {}).get("exit_reason") or "UNKNOWN")] += 1
+         status = "GATHERING"
+         threshold = LEAGUE_DECISION_N if dimension == "combined" else VARIANT_DECISION_N
+-        if n >= threshold and ev <= 0:
++        if coverage["invalid_grade_count"] or not finite_summary:
++            status = "UNVERIFIED_COVERAGE"
++        elif n >= threshold and ev <= 0:
+             status = "RETIRE"
+         elif n >= threshold:
+             status = "VALIDATED_POSITIVE"
+@@ -250,50 +438,69 @@
+             "segment": key,
+             "dimension": dimension,
+             "n": n,
+-            "ev_per_ticket_pct_haircut": round(ev, 2) if n else None,
+-            "ev_per_ticket_pct_raw": round(sum(raw_returns) / n, 2) if n else None,
+-            "median_ticket_pct": round(median(returns), 2) if returns else None,
++            "ev_per_ticket_pct_haircut": round(ev, 2) if ev is not None else None,
++            "ev_per_ticket_pct_raw": round(sums[0] / n, 2) if math.isfinite(sums[0]) else None,
++            "median_ticket_pct": _rounded_finite(median(returns)) if returns else None,
+             "hit_rate_30": round(sum(1 for r in returns if r >= 30) / n, 3) if n else None,
+             "hit_rate_100": round(sum(1 for r in returns if r >= 100) / n, 3) if n else None,
+             "hit_rate_300": round(sum(1 for r in returns if r >= 300) / n, 3) if n else None,
+-            "avg_mfe_pct": round(sum(mfes) / n, 2) if n else None,
+-            "avg_mae_pct": round(sum(maes) / n, 2) if n else None,
+-            "mfe_vs_realized_gap_pct": round(sum(gaps) / n, 2) if n else None,
++            "avg_mfe_pct": round(sums[1] / n, 2) if math.isfinite(sums[1]) else None,
++            "avg_mae_pct": round(sums[2] / n, 2) if math.isfinite(sums[2]) else None,
++            "mfe_vs_realized_gap_pct": round(sums[3] / n, 2) if math.isfinite(sums[3]) else None,
+             "exit_reasons": dict(sorted(exit_reasons.items())),
+             "decision_status": status,
+-            "n_to_decision": max(0, threshold - n),
++            "n_to_decision": None if status == "UNVERIFIED_COVERAGE" else max(0, threshold - n),
+         })
++    if not out and dimension == "combined" and coverage["invalid_grade_count"]:
++        out = [{**_empty_segment("ALL", "combined"), "decision_status": "UNVERIFIED_COVERAGE", "n_to_decision": None}]
++    if coverage["invalid_grade_count"]:
++        for row in out:
++            row["invalid_grade_count_in_window"] = coverage["invalid_grade_count"]
+     out.sort(key=lambda r: (r["dimension"] != "combined", -(r.get("n") or 0), -(r.get("ev_per_ticket_pct_haircut") or -999)))
+     return out
+ 
+ 
+ async def truth_board(limit: int = 300) -> dict[str, Any]:
+-    await grade_closed_tickets()
+     db = get_db()
+-    grades = await db.ll_grades.find({}, {"_id": 0}).sort("graded_at", -1).to_list(limit)
+-    combined = _aggregate(grades, "combined")
++    retained = await db.ll_grades.find({}, {"_id": 0}).sort("graded_at", -1).to_list(limit)
++    grades, coverage = validated_grades(retained)
++    coverage["scope"] = "RETAINED_READ_WINDOW"
++    coverage["read_limit"] = limit
++    coverage["window_at_limit"] = len(retained) >= limit
++    combined = _aggregate(grades, "combined", coverage=coverage)
+     dimensions = {
+-        "variant": _aggregate(grades, "variant"),
+-        "regime": _aggregate(grades, "regime"),
+-        "float_tier": _aggregate(grades, "float_tier"),
+-        "catalyst_class": _aggregate(grades, "catalyst_class"),
+-        "score_bucket": _aggregate(grades, "score_bucket"),
+-        "exit_reason": _aggregate(grades, "exit_reason"),
++        "variant": _aggregate(grades, "variant", coverage=coverage),
++        "regime": _aggregate(grades, "regime", coverage=coverage),
++        "float_tier": _aggregate(grades, "float_tier", coverage=coverage),
++        "catalyst_class": _aggregate(grades, "catalyst_class", coverage=coverage),
++        "score_bucket": _aggregate(grades, "score_bucket", coverage=coverage),
++        "exit_reason": _aggregate(grades, "exit_reason", coverage=coverage),
+     }
+-    concentration = _concentration(grades)
++    concentration = _concentration(grades, coverage=coverage)
+     latest_learning = await db.ll_learning_runs.find_one({}, {"_id": 0}, sort=[("ran_at", -1)])
+     learned_config = await db.ll_learned_config.find_one({"_id": "current"}, {"_id": 0})
++    archived_combined = latest_learning.get("combined") if isinstance(latest_learning, dict) else None
++    invalid_archived_ev = (isinstance(archived_combined, dict)
++                           and archived_combined.get("n", 0) not in (None, 0)
++                           and _finite(archived_combined.get("ev_per_ticket_pct_haircut")) is None)
++    if _has_nonfinite(latest_learning) or invalid_archived_ev:
++        latest_learning = {"mode": "SHADOW", "applied": False, "status": "UNVERIFIED_ARCHIVED_LEARNING",
++                           "notes": ["Archived learning has nonfinite evidence; no proposal is validated."]}
++    from .strategy_ideology import valid_lottery_learning_config
++    config_valid = valid_lottery_learning_config(learned_config)
+     return {
+         "ok": True,
+         "grader_version": GRADER_VERSION,
+         "generated_at": _now().isoformat(),
+         "grade_count": len(grades),
++        "grade_coverage": coverage,
+         "combined": combined[0] if combined else _empty_segment("ALL", "combined"),
+         "segments": dimensions,
+         "concentration": concentration,
+-        "latest_grades": grades[:40],
+-        "learning": latest_learning or {},
+-        "learned_config": learned_config or default_learned_config(),
++        "latest_grades": json_safe_view(grades[:40]),
++        "learning": json_safe_view(latest_learning or {}),
++        "learned_config": json_safe_view(learned_config or default_learned_config()),
++        "learned_config_status": "RETAINED" if config_valid else "UNVERIFIED_CONFIG",
+         "rules": {
+             "headline_basis": "haircut_return_pct",
+             "open_ticket_policy": "Open tickets are marks only; closed tickets enter EV.",
+@@ -315,17 +522,27 @@
+     }
+ 
+ 
+-def _concentration(grades: list[dict[str, Any]]) -> dict[str, Any]:
++def _concentration(grades: list[dict[str, Any]], *, coverage=None) -> dict[str, Any]:
++    if coverage is None:
++        grades, coverage = validated_grades(grades)
+     returns = sorted([_num((g.get("truth") or {}).get("haircut_return_pct"), 0) for g in grades], reverse=True)
+     positive = [r for r in returns if r > 0]
+     total = sum(positive)
++    if not math.isfinite(total):
++        return {"top1_pct": None, "top5_pct": None, "positive_return_sum": None,
++                "coverage_status": "UNVERIFIED_COVERAGE"}
+     if not total:
+-        return {"top1_pct": None, "top5_pct": None, "positive_return_sum": 0}
+-    return {
+-        "top1_pct": round((positive[0] / total) * 100, 1) if positive else None,
+-        "top5_pct": round((sum(positive[:5]) / total) * 100, 1),
+-        "positive_return_sum": round(total, 2),
+-    }
++        result = {"top1_pct": None, "top5_pct": None,
++                  "positive_return_sum": None if coverage["invalid_grade_count"] and not grades else 0}
++    else:
++        result = {
++            "top1_pct": round((positive[0] / total) * 100, 1) if positive else None,
++            "top5_pct": round((sum(positive[:5]) / total) * 100, 1),
++            "positive_return_sum": round(total, 2),
++        }
++    if coverage["invalid_grade_count"]:
++        result["coverage_status"] = "INVALID_EXCLUDED"
++    return result
+ 
+ 
+ def default_learned_config() -> dict[str, Any]:
+@@ -343,70 +560,83 @@
+ 
+ async def run_learning_cycle(triggered_by: str = "operator") -> dict[str, Any]:
+     """Grade outcomes and append SHADOW proposals, never promote active config."""
++    grading = await grade_closed_tickets()
+     board = await truth_board(limit=5000)
+-    grades = board["latest_grades"]
+-    all_grades = await get_db().ll_grades.find({}, {"_id": 0}).to_list(5000)
+-    combined = (_aggregate(all_grades, "combined") or [_empty_segment("ALL", "combined")])[0]
++    retained = await get_db().ll_grades.find({}, {"_id": 0}).to_list(5000)
++    all_grades, coverage = validated_grades(retained, excluded_ticket_ids=grading["excluded_ticket_ids"])
++    combined = (_aggregate(all_grades, "combined", coverage=coverage) or [_empty_segment("ALL", "combined")])[0]
+     segments = {
+-        "variant": _aggregate(all_grades, "variant"),
+-        "regime": _aggregate(all_grades, "regime"),
+-        "float_tier": _aggregate(all_grades, "float_tier"),
+-        "catalyst_class": _aggregate(all_grades, "catalyst_class"),
+-        "score_bucket": _aggregate(all_grades, "score_bucket"),
++        "variant": _aggregate(all_grades, "variant", coverage=coverage),
++        "regime": _aggregate(all_grades, "regime", coverage=coverage),
++        "float_tier": _aggregate(all_grades, "float_tier", coverage=coverage),
++        "catalyst_class": _aggregate(all_grades, "catalyst_class", coverage=coverage),
++        "score_bucket": _aggregate(all_grades, "score_bucket", coverage=coverage),
+     }
+     changes: list[dict[str, Any]] = []
+-    active_config = deepcopy(board["learned_config"])
++    active_config = deepcopy(board["learned_config"]) if isinstance(board["learned_config"], dict) else {}
+     config = deepcopy(active_config)
+     config["sample_count"] = combined.get("n", 0)
+ 
+-    retired = [
+-        r["segment"] for r in segments["variant"]
+-        if r.get("n", 0) >= VARIANT_DECISION_N and _num(r.get("ev_per_ticket_pct_haircut"), 0) <= 0
+-    ]
+-    if retired:
+-        config["retired_variants"] = retired
+-        changes.append({"type": "retire_variant", "segments": retired})
+-
+-    preferred = []
+-    penalized = []
+-    for dimension, rows in segments.items():
+-        for row in rows:
+-            n = row.get("n", 0)
+-            ev = row.get("ev_per_ticket_pct_haircut")
+-            if n < 10 or ev is None:
+-                continue
+-            record = {"dimension": dimension, "segment": row["segment"], "n": n, "ev": ev}
+-            if ev >= 20:
+-                preferred.append(record)
+-            elif ev <= -15:
+-                penalized.append(record)
+-    config["preferred_segments"] = preferred[:12]
+-    config["penalized_segments"] = penalized[:12]
+-
+-    score_rows = {r["segment"]: r for r in segments["score_bucket"]}
+-    low = score_rows.get("60-69")
+-    high = score_rows.get("70-79")
+-    if low and low.get("n", 0) >= 10 and _num(low.get("ev_per_ticket_pct_haircut"), 0) <= -10:
+-        config["min_ticket_score"] = 70
+-        changes.append({"type": "raise_min_ticket_score", "from": active_config.get("min_ticket_score", 60), "to": 70, "reason": "60-69 bucket negative EV"})
+-    elif high and high.get("n", 0) >= 10 and _num(high.get("ev_per_ticket_pct_haircut"), 0) >= 15:
+-        config["min_ticket_score"] = 60
+-
+-    gap = _num(combined.get("mfe_vs_realized_gap_pct"), 0)
+-    if combined.get("n", 0) >= 15 and gap >= 45:
+-        config["ladder_bias"] = "loosen_second_ladder_or_trail"
+-        changes.append({"type": "exit_ladder", "action": config["ladder_bias"], "mfe_gap_pct": gap})
+-    elif combined.get("n", 0) >= 15:
+-        config["ladder_bias"] = "baseline"
+-
+-    if combined.get("n", 0) >= LEAGUE_DECISION_N and _num(combined.get("ev_per_ticket_pct_haircut"), 0) <= 0:
+-        config["status"] = "RETIRE_LEAGUE"
+-        changes.append({"type": "retire_league", "reason": "combined EV <= 0 after decision sample"})
+-    elif combined.get("n", 0) >= LEAGUE_DECISION_N:
+-        config["status"] = "VALIDATED_POSITIVE"
++    trustworthy = (coverage["invalid_grade_count"] == 0
++                   and combined.get("decision_status") != "UNVERIFIED_COVERAGE"
++                   and all(row.get("decision_status") != "UNVERIFIED_COVERAGE"
++                           for rows in segments.values() for row in rows)
++                   and board.get("learned_config_status") != "UNVERIFIED_CONFIG")
++    if trustworthy:
++        retired = [
++            r["segment"] for r in segments["variant"]
++            if r.get("n", 0) >= VARIANT_DECISION_N
++            and r.get("ev_per_ticket_pct_haircut") is not None and r["ev_per_ticket_pct_haircut"] <= 0
++        ]
++        if retired:
++            config["retired_variants"] = retired
++            changes.append({"type": "retire_variant", "segments": retired})
++
++        preferred = []
++        penalized = []
++        for dimension, rows in segments.items():
++            for row in rows:
++                n = row.get("n", 0)
++                ev = row.get("ev_per_ticket_pct_haircut")
++                if n < 10 or ev is None:
++                    continue
++                record = {"dimension": dimension, "segment": row["segment"], "n": n, "ev": ev}
++                if ev >= 20:
++                    preferred.append(record)
++                elif ev <= -15:
++                    penalized.append(record)
++        config["preferred_segments"] = preferred[:12]
++        config["penalized_segments"] = penalized[:12]
++
++        score_rows = {r["segment"]: r for r in segments["score_bucket"]}
++        low = score_rows.get("60-69")
++        high = score_rows.get("70-79")
++        if low and low.get("n", 0) >= 10 and low.get("ev_per_ticket_pct_haircut") is not None and low["ev_per_ticket_pct_haircut"] <= -10:
++            config["min_ticket_score"] = 70
++            changes.append({"type": "raise_min_ticket_score", "from": active_config.get("min_ticket_score", 60), "to": 70, "reason": "60-69 bucket negative EV"})
++        elif high and high.get("n", 0) >= 10 and _num(high.get("ev_per_ticket_pct_haircut"), 0) >= 15:
++            config["min_ticket_score"] = 60
++
++        gap = _num(combined.get("mfe_vs_realized_gap_pct"), 0)
++        if combined.get("n", 0) >= 15 and gap >= 45:
++            config["ladder_bias"] = "loosen_second_ladder_or_trail"
++            changes.append({"type": "exit_ladder", "action": config["ladder_bias"], "mfe_gap_pct": gap})
++        elif combined.get("n", 0) >= 15:
++            config["ladder_bias"] = "baseline"
++
++        if combined.get("n", 0) >= LEAGUE_DECISION_N and combined.get("ev_per_ticket_pct_haircut") is not None and combined["ev_per_ticket_pct_haircut"] <= 0:
++            config["status"] = "RETIRE_LEAGUE"
++            changes.append({"type": "retire_league", "reason": "combined EV <= 0 after decision sample"})
++        elif combined.get("n", 0) >= LEAGUE_DECISION_N and combined.get("ev_per_ticket_pct_haircut") is not None:
++            config["status"] = "VALIDATED_POSITIVE"
++        else:
++            config["status"] = "GATHERING"
+     else:
+-        config["status"] = "GATHERING"
+-    config["reason"] = f"{combined.get('n', 0)}/{LEAGUE_DECISION_N} closed tickets; headline EV {combined.get('ev_per_ticket_pct_haircut')}%."
++        # Preserve active policy; no proposal can be supported by an invalid
++        # retained evidence window or an invalid active configuration.
++        config["status"] = "UNVERIFIED_COVERAGE"
++    config["reason"] = (f"{combined.get('n', 0)}/{LEAGUE_DECISION_N} closed tickets; headline EV {combined.get('ev_per_ticket_pct_haircut')}%."
++                        if trustworthy else "Retained evidence or configuration is unverified; no proposal is validated.")
+ 
+     run = stamped({
+         "ran_at": _now().isoformat(),
+@@ -416,13 +646,16 @@
+         "learning_version": LEARNING_VERSION,
+         "grader_version": GRADER_VERSION,
+         "sample_count": combined.get("n", 0),
++        "grade_coverage": coverage,
++        "grading": {k: v for k, v in grading.items() if k != "excluded_ticket_ids"},
+         "combined": combined,
+         "segments": segments,
+         "changes": [],
+         "proposed_changes": changes,
+         "learned_config": active_config,
+         "proposed_learned_config": config,
+-        "notes": _learning_notes(combined, changes),
++        "notes": _learning_notes(combined, changes) if trustworthy else
++                 ["SHADOW only: retained evidence or configuration is unverified; no proposal is validated."],
+     })
+     db = get_db()
+     await db.ll_learning_runs.insert_one(run)
+@@ -433,6 +666,8 @@
+ 
+ def _learning_notes(combined: dict[str, Any], changes: list[dict[str, Any]]) -> list[str]:
+     n = combined.get("n", 0)
++    if combined.get("decision_status") == "UNVERIFIED_COVERAGE":
++        return ["SHADOW only: invalid retained grade coverage excluded; no learning proposal is validated."]
+     if not n:
+         return ["SHADOW only: no closed graded Lottery tickets yet; active config unchanged."]
+     notes = [
+diff --git a/backend/services/public_execution.py b/backend/services/public_execution.py
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -912,6 +912,18 @@
+         return PUBLIC_DEFAULT_MAX_EQUITY_SPREAD_BPS
+ 
+ 
++_INVALID_QUOTE_TRANSPORT = "public_execution_quote_transport_invalid"
++_INVALID_QUOTE_ROW = "public_execution_quote_row_invalid"
++
++
++def _public_quote_transport_valid(row: Any) -> bool:
++    """Only actual Public REST/SDK tags or absent legacy metadata are valid."""
++    if not isinstance(row, dict):
++        return False
++    transport = row.get("quoteTransport")
++    return transport is None or (isinstance(transport, str) and transport in {"REST", "SDK"})
++
++
+ def _execution_quote(row: dict[str, Any], *, side: str, emergency: bool = False) -> tuple[dict[str, Any] | None, str | None]:
+     """Validate a two-sided Public quote and derive a non-chasing limit.
+ 
+@@ -920,8 +932,12 @@
+     exit uses the current bid so the terminal does not promise a protective
+     sale at a price the market is not bidding.
+     """
++    if not isinstance(row, dict):
++        return None, _INVALID_QUOTE_ROW
+     if row.get("outcome") is not None and str(row["outcome"]).upper() != "SUCCESS":
+         return None, "public_quote_provider_reported_failure"
++    if not _public_quote_transport_valid(row):
++        return None, _INVALID_QUOTE_TRANSPORT
+     bid, ask = _quote_sides(row)
+     if not math.isfinite(bid) or not math.isfinite(ask) or bid <= 0 or ask <= 0 or ask < bid:
+         return None, "public_execution_quote_requires_valid_bid_ask"
+@@ -952,8 +968,12 @@
+     resting sell limit when the provider's bid/ask are delayed. Never stamp a
+     stale bid as current or use this sell-only fallback to authorize a buy.
+     """
++    if not isinstance(row, dict):
++        return None, _INVALID_QUOTE_ROW
+     if row.get("outcome") is not None and str(row["outcome"]).upper() != "SUCCESS":
+         return None, "public_quote_outcome_unsuccessful"
++    if not _public_quote_transport_valid(row):
++        return None, _INVALID_QUOTE_TRANSPORT
+     quote, reason = _execution_quote(row, side="SELL", emergency=True)
+     fresh, _age = safety.quote_is_fresh({"ts": _execution_quote_timestamp(row)})
+     if fresh and quote:
+@@ -1196,6 +1216,8 @@
+ 
+ def _execution_quote_timestamp(row: dict[str, Any]) -> Any:
+     """Use the older verified side, never substitute a fresh last/receipt time."""
++    if not _public_quote_transport_valid(row):
++        return None
+     side_keys = ("bidTimestamp", "bid_timestamp", "askTimestamp", "ask_timestamp")
+     if any(row.get(k) is not None for k in side_keys) or row.get("quoteTransport") in {"REST", "SDK"}:
+         bid_time = _public_quote_clock(row, "bidTimestamp", "bid_timestamp")
+diff --git a/backend/services/public_quote_refresh.py b/backend/services/public_quote_refresh.py
+--- a/backend/services/public_quote_refresh.py
++++ b/backend/services/public_quote_refresh.py
+@@ -10,10 +10,44 @@
+ _WIDE_SPREAD = "public_execution_quote_spread_too_wide"
+ 
+ 
++def _unverified(reason, *, received_at=None):
++    """An invalid row must not carry a usable price or timestamp downstream."""
++    from . import public_execution as execution
++    from .scheduler import public_monitor_window_open
++
++    # If the diagnostic failure came from configuration or monitor context,
++    # do not repeat that exception or invent a reassuring value.
++    try:
++        cap = execution._max_equity_spread_bps()
++    except Exception:
++        cap = None
++    try:
++        monitor_open = public_monitor_window_open()
++    except Exception:
++        monitor_open = None
++    return {"fresh": False, "source": "public", "price": None, "bid": None, "ask": None,
++            "spread_bps": None, "spread_cap_bps": cap, "quote_time": None, "age_seconds": None,
++            "quote_reason": reason, "provider_data_state": "PROVIDER_QUOTE_UNVERIFIED", "monitor_window_open": monitor_open,
++            "response_received_at": received_at, "receipt_time_used_for_execution": False}
++
++
+ def diagnose(row, *, received_at=None):
++    """One malformed provider row is unverified, never a batch exception."""
+     from . import public_execution as execution, safety
+     from .scheduler import public_monitor_window_open
+ 
++    if not isinstance(row, dict):
++        return _unverified(execution._INVALID_QUOTE_ROW, received_at=received_at)
++    if not execution._public_quote_transport_valid(row):
++        return _unverified(execution._INVALID_QUOTE_TRANSPORT, received_at=received_at)
++    try:
++        return _diagnose(row, received_at=received_at, execution=execution, safety=safety,
++                         monitor_window=public_monitor_window_open)
++    except Exception as exc:
++        return _unverified("public_quote_diagnose:" + type(exc).__name__, received_at=received_at)
++
++
++def _diagnose(row, *, received_at, execution, safety, monitor_window):
+     quote, reason = execution._execution_quote(row, side="BUY")
+     provider_time = execution._execution_quote_timestamp(row)
+     fresh, age = safety.quote_is_fresh({"ts": provider_time})
+@@ -28,7 +62,7 @@
+             "spread_bps": (ask-bid)/mid*10000 if mid else None,
+             "spread_cap_bps": execution._max_equity_spread_bps(),
+             "quote_time": provider_time, "age_seconds": age, "quote_reason": reason,
+-            "provider_data_state": state, "monitor_window_open": public_monitor_window_open(),
++            "provider_data_state": state, "monitor_window_open": monitor_window(),
+             "response_received_at": received_at, "receipt_time_used_for_execution": False}
+ 
+ 
+@@ -63,15 +97,27 @@
+         received = datetime.now(timezone.utc).isoformat()
+         for ticker in targets:
+             row = by_symbol.get(ticker) or {}
+-            raw[ticker] = row
+-            diagnostics[ticker] = {"ticker": ticker, "attempt": attempt, **diagnose(row, received_at=received)}
+-            if not row:
+-                diagnostics[ticker].update(
++            missing = not row
++            try:
++                diagnostic = diagnose(row, received_at=received)
++            except Exception as exc:
++                # Per-symbol containment even if a diagnostic adapter raises.
++                diagnostic = _unverified("public_quote_diagnose:" + type(exc).__name__, received_at=received)
++            if missing:
++                diagnostic.update(
+                     provider_data_state=("PROVIDER_REQUEST_FAILED" if request_error else
+                                          "PROVIDER_QUOTE_UNVERIFIED" if ticker in invalid else "PROVIDER_QUOTE_MISSING"),
+                     quote_reason=request_error or invalid.get(ticker) or "public_quote_missing_for_symbol",
+                 )
+-            if diagnostics[ticker]["fresh"]: pending.discard(ticker)
++            if diagnostic["provider_data_state"] == "PROVIDER_QUOTE_UNVERIFIED":
++                # Discard any unverified raw row, not just its display price.
++                # The affected symbol remains pending for bounded recovery.
++                row = {}
++            if isinstance(diagnostic.get("quote_reason"), str) and diagnostic["quote_reason"].startswith("public_quote_diagnose:"):
++                errors.append(diagnostic["quote_reason"])
++            raw[ticker] = row
++            diagnostics[ticker] = {"ticker": ticker, "attempt": attempt, **diagnostic}
++            if diagnostic["fresh"]: pending.discard(ticker)
+ 
+     def snapshot(*, deferred=False):
+         result = {"quotes": [raw[t] for t in tickers if raw.get(t)],
+diff --git a/backend/services/strategy_ideology.py b/backend/services/strategy_ideology.py
+--- a/backend/services/strategy_ideology.py
++++ b/backend/services/strategy_ideology.py
+@@ -6,6 +6,7 @@
+ """
+ from __future__ import annotations
+ 
++import math
+ from typing import Any
+ 
+ 
+@@ -219,6 +220,46 @@
+     }
+ 
+ 
++def valid_lottery_learning_config(config):
++    """Malformed retained evidence cannot alter a case badge or score."""
++    if config is None:
++        return True
++    if not isinstance(config, dict):
++        return False
++
++    def number(value, *, integral=False):
++        if isinstance(value, bool):
++            return False
++        try:
++            v = float(value)
++            return math.isfinite(v) and (not integral or (v >= 0 and v.is_integer()))
++        except (TypeError, ValueError, OverflowError):
++            return False
++
++    if config.get("sample_count") is not None and not number(config["sample_count"], integral=True):
++        return False
++    if config.get("min_ticket_score") is not None and not number(config["min_ticket_score"]):
++        return False
++    if config.get("status") in ("UNVERIFIED_COVERAGE", "UNVERIFIED_CONFIG"):
++        return False
++    retired = config.get("retired_variants")
++    if retired is not None and (not isinstance(retired, list) or not all(isinstance(v, str) for v in retired)):
++        return False
++    for field in ("preferred_segments", "penalized_segments"):
++        rows = config.get(field)
++        if rows is None:
++            continue
++        if not isinstance(rows, list):
++            return False
++        for item in rows:
++            if not isinstance(item, dict):
++                return False
++            for key in ("n", "ev"):
++                if key in item and not number(item[key], integral=(key == "n")):
++                    return False
++    return True
++
++
+ def apply_lottery_learning(
+     case: dict[str, Any],
+     *,
+@@ -231,6 +272,8 @@
+     This is deliberately modest. Learning may tune badges and confidence, but it
+     does not create order authority or bypass PM/execution gates.
+     """
++    if not valid_lottery_learning_config(learned_config):
++        return {**case, "learning_adjustment": {"active": False, "badges": ["LEARNING_UNVERIFIED"]}}
+     if not learned_config:
+         return {**case, "learning_adjustment": {"active": False, "badges": ["LEARNING_ARMED"]}}
+ 
+@@ -238,7 +281,7 @@
+     # when it contains zero resolved tickets. It is not evidence. Keep the
+     # prior neutral until there are enough observations for the learning loop
+     # itself to make a segment decision.
+-    sample_count = int(learned_config.get("sample_count") or 0)
++    sample_count = int(float(learned_config.get("sample_count") or 0))
+     if sample_count < 10:
+         return {
+             **case,
+diff --git a/backend/services/truth_review.py b/backend/services/truth_review.py
+--- a/backend/services/truth_review.py
++++ b/backend/services/truth_review.py
+@@ -371,9 +371,10 @@
+     combined = board.get("combined") or {}
+     return {
+         "grade_count": board.get("grade_count", 0),
++        "grade_coverage": board.get("grade_coverage") or {},
+         "combined": combined,
+         "concentration": board.get("concentration") or {},
+-        "learning_status": (board.get("learned_config") or {}).get("status"),
++        "learning_status": "UNVERIFIED_CONFIG" if board.get("learned_config_status") == "UNVERIFIED_CONFIG" else (board.get("learned_config") or {}).get("status"),
+         "grade": combined.get("decision_status") or "GATHERING",
+     }
+ 
+@@ -448,7 +449,10 @@
+         score -= 6
+         holes.append("Kronos forecast truth sample is still small.")
+     lottery = parts.get("lottery") or {}
+-    if (lottery.get("grade_count") or 0) < 30:
++    if lottery.get("grade") == "UNVERIFIED_COVERAGE":
++        score -= 5
++        holes.append("Lottery League retained grade coverage is unverified.")
++    elif (lottery.get("grade_count") or 0) < 30:
+         score -= 5
+         holes.append("Lottery League has not produced enough closed grades.")
+     if not holes:
+diff --git a/backend/tests/test_accountant_research.py b/backend/tests/test_accountant_research.py
+--- a/backend/tests/test_accountant_research.py
++++ b/backend/tests/test_accountant_research.py
+@@ -462,3 +462,156 @@
+     assert result["ok"] is False
+     assert rows == [{"ticker": "AAPL", "pm_routable": True, "case_score": 12}]
+     assert not bridge.calls
++
++
++def _authority_section(bridge, section):
++    if section == "integration":
++        return bridge.integration
++    if section == "packet":
++        return bridge.packet
++    return bridge.packet[section]
++
++
++@pytest.mark.parametrize("section", ["packet", "integration", "operating_mode", "research_controls"])
++@pytest.mark.parametrize("key", ["execution_authority", "decision_authority"])
++@pytest.mark.parametrize("value", ["LIVE", "PM", "none", "", True, False, 0, None, [], {}])
++def test_v2_rejects_explicit_non_none_authority_j100(bridge, section, key, value):
++    _authority_section(bridge, section)[key] = value
++    result = asyncio.run(accountant_research.ticker_research("AAPL"))
++    assert result["ok"] is False
++    assert result["acceptance"]["status"] == "UNVALIDATED"
++    assert result["acceptance"]["accepted"] is False
++    assert "conflicting_research_authority" in result["acceptance"]["reasons"]
++    assert "report" not in result and not bridge.store.rows
++    assert len(bridge.calls) == 2
++
++
++@pytest.mark.parametrize("section", ["integration"])
++@pytest.mark.parametrize("key,value", [
++    ("execution_allowed", True), ("execution_allowed", 0), ("execution_allowed", None),
++    ("research_only", False), ("research_only", 1), ("research_only", None),
++])
++def test_v2_rejects_integration_boolean_conflicts_j100(bridge, section, key, value):
++    _authority_section(bridge, section)[key] = value
++    result = asyncio.run(accountant_research.ticker_research("AAPL"))
++    assert result["ok"] is False and not bridge.store.rows
++    assert "conflicting_research_authority" in result["acceptance"]["reasons"]
++
++
++@pytest.mark.parametrize("explicit", [False, True])
++def test_v2_optional_or_literal_none_authority_preserves_valid_transport_j100(bridge, explicit):
++    for section in ("packet", "integration", "operating_mode", "research_controls"):
++        obj = _authority_section(bridge, section)
++        if explicit:
++            obj.update(execution_authority="NONE", decision_authority="NONE",
++                       execution_allowed=False, research_only=True)
++        else:
++            obj.pop("execution_authority", None)
++            obj.pop("decision_authority", None)
++    before = deepcopy(bridge.packet)
++    response = asyncio.run(accountant_research.ticker_research("AAPL"))
++    assert response["ok"] is True and response["acceptance"]["accepted"] is True
++    assert response["research_only"] is True and response["decision_authority"] == "NONE"
++    assert response["execution_allowed"] is False
++    assert response["report"]["composite_score"] == before["report"]["composite_score"]
++    assert response["research_controls"]["qa_checks"] == before["research_controls"]["qa_checks"]
++    assert response["operating_mode"] == before["operating_mode"]
++    assert bridge.store.rows["AAPL"]["acceptance"]["accepted"] is True
++    assert bridge.packet == before and len(bridge.calls) == 2
++
++
++@pytest.mark.parametrize("current_failure", ["http_403", "contradictory_packet"])
++def test_v2_stale_authority_is_raw_historical_scope_not_active_j100(bridge, current_failure):
++    assert asyncio.run(accountant_research.ticker_research("AAPL"))["ok"] is True
++    old = bridge.store.rows["AAPL"]
++    old.update(execution_authority="LIVE", decision_authority="ORDERS",
++               execution_allowed=True,research_only=False,cache_state="refreshed")
++    old["operating_mode"].update(terminal_handoff_allowed=True,
++                                 execution_authority="LIVE",execution_allowed=True)
++    old["research_controls"].update(execution_authority="LIVE",research_only=False,
++                                     execution_allowed=True)
++    old["integration"].update(ready_for_readonly_integration=True,decision_authority="PM")
++    old["primary_numeric_evidence"].update(decision_authority="LIVE",execution_allowed=True)
++    saved = deepcopy(bridge.store.rows)
++    if current_failure == "http_403":
++        bridge.integration_status = 403
++    else:
++        bridge.packet["research_controls"]["execution_authority"] = "LIVE"
++    result = asyncio.run(accountant_research.ticker_research("AAPL"))
++    assert result["ok"] is False and result["acceptance"]["accepted"] is False
++    assert "report" not in result
++    stale = result["stale_diagnostics"]
++    assert stale["ok"] is False and stale["execution_allowed"] is False
++    assert stale["decision_authority"] == "NONE" and stale["research_only"] is True
++    assert stale["acceptance"]["accepted"] is False
++    assert stale["diagnostic_scope"] == "STALE_UNVERIFIED_NO_AUTHORITY"
++    assert stale["cache_state"] == "stale_diagnostic"
++    assert "execution_authority" not in stale
++    assert "execution_authority" not in stale["operating_mode"]
++    assert "terminal_handoff_allowed" not in stale["operating_mode"]
++    assert "execution_authority" not in stale["research_controls"]
++    assert "execution_allowed" not in stale["research_controls"]
++    assert "research_only" not in stale["research_controls"]
++    assert "decision_authority" not in stale["integration"]
++    assert "ready_for_readonly_integration" not in stale["integration"]
++    assert "decision_authority" not in stale["primary_numeric_evidence"]
++    assert "execution_allowed" not in stale["primary_numeric_evidence"]
++    raw = stale["historical_authority_claims"]
++    assert raw["scope"] == "STALE_UNVERIFIED_RAW"
++    assert raw["accepted"] is False and raw["execution_allowed"] is False
++    assert raw["claims"]["snapshot"]["execution_authority"] == "LIVE"
++    assert raw["claims"]["operating_mode"]["terminal_handoff_allowed"] is True
++    assert raw["claims"]["research_controls"]["research_only"] is False
++    assert raw["claims"]["integration"]["decision_authority"] == "PM"
++    assert raw["claims"]["primary_numeric_evidence"]["decision_authority"] == "LIVE"
++    assert stale["report"] == saved["AAPL"]["report"]  # non-authority evidence remains.
++    assert stale["research_controls"]["qa_status"] == saved["AAPL"]["research_controls"]["qa_status"]
++    assert bridge.store.rows == saved  # no mutation/rewrite of historical evidence.
++
++
++def test_v2_conflicting_controls_do_not_attach_scan_evidence_or_change_pm_j100(bridge):
++    bridge.packet["research_controls"]["execution_authority"] = "LIVE"
++    rows = [{"ticker":"AAPL","pm_routable":True,"case_score":87,"action":"STARTER",
++             "allocation_usd":9,"orders":[{"status":"unchanged"}],
++             "accountant_research":{"ok":True,"acceptance":{"accepted":True}}}]
++    expected = deepcopy(rows)
++    expected[0].pop("accountant_research")
++    output=asyncio.run(accountant_research.enrich_scan_candidates(rows))
++    assert output["requested"] == 1 and output["enriched"] == 0
++    assert rows == expected and not bridge.store.rows
++
++
++def test_v2_mixed_scan_keeps_valid_names_and_pm_allocation_j100(bridge, monkeypatch):
++    symbols = ["VALID", "INVALID", "OPTIONAL"]
++    calls = []
++
++    async def read(_client, path):
++        symbol = path.split("/")[-1]
++        calls.append(path)
++        if "/integration/" in path:
++            return dict(bridge.integration, ticker=symbol), None
++        packet = _packet()
++        packet["ticker"] = packet["report"]["ticker"] = symbol
++        if symbol == "INVALID":
++            packet["research_controls"]["execution_authority"] = "ORDERS"
++        elif symbol == "OPTIONAL":
++            packet.pop("research_controls")
++        return packet, None
++
++    monkeypatch.setattr(accountant_research, "_get_json", read)
++    rows = [dict(ticker=s, pm_routable=True, case_score=90-i, action="STARTER",
++                 allocation_usd=7+i, shares=2, orders=[{"status":"unchanged"}])
++            for i,s in enumerate(symbols)]
++    before = deepcopy(rows)
++    result = asyncio.run(accountant_research.enrich_scan_candidates(rows))
++    assert result["requested"] == 3 and result["enriched"] == 2
++    assert result["tickers"] == ["OPTIONAL", "VALID"]
++    assert result["errors"] == {"INVALID": "conflicting_research_authority"}
++    assert len(calls) == 6 and set(bridge.store.rows) == {"OPTIONAL", "VALID"}
++    for old, new in zip(before, rows):
++        assert {k:v for k,v in new.items() if k != "accountant_research"} == old
++        if new["ticker"] == "INVALID":
++            assert "accountant_research" not in new
++        else:
++            assert new["accountant_research"]["execution_allowed"] is False
++            assert new["accountant_research"]["decision_authority"] == "NONE"
+diff --git a/backend/tests/test_lottery_grade_integrity_j100.py b/backend/tests/test_lottery_grade_integrity_j100.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_lottery_grade_integrity_j100.py
+@@ -0,0 +1,168 @@
++"""Non-finite and duplicate Lottery grade observations are never authority."""
++import json
++from copy import deepcopy
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++
++from services import lottery_grader as g, lottery, db as db_module, strategy_ideology, truth_review
++from test_weekly_learning_shadow import Collection
++
++
++def ticket(i=1, entry=10., exit=12., **changes):
++    return {"ticket_id": f"t-{i}", "ticker": "TEST", "status": "CLOSED",
++            "entry_price": entry, "exit_price": exit, "score": 70,
++            "opened_at": "2026-12-21T13:00:00Z", "closed_at": "2026-12-21T15:00:00Z"} | changes
++
++
++def grade(i=1, **changes):
++    return g._grade_ticket(ticket(i, **changes))
++
++
++@pytest.mark.parametrize("changes", [
++    {"entry_price": "nan"}, {"exit_price": "Infinity"}, {"entry_price": float("inf")},
++    {"exit_price": float("nan")}, {"entry_fill_price": True}, {"exit_fill_price": False},
++    {"entry_fill_price": 0}, {"exit_fill_price": "bad"}, {"entry_fill_price": -1},
++    {"entry_fill_price": None}, {"exit_fill_price": ""}, {"entry_fill_price": ""},
++    {"entry_fill_price": "nan", "filled_avg_price": 10},
++    {"entry_price": 1e-300, "exit_price": 1e300},
++    {"peak_price": "nan"}, {"peak_price": "$Infinity"}, {"trough_price": float("nan")},
++    {"lowest_price_reached": True}, {"ticket_id": ""}, {"ticket_id": False},
++    {"ticker": None}, {"ticket_id":" t-1 "}, {"status":"OPEN"}, {"status":"PENDING"}, {"book":"other"}, {"entry_snapshot": "bad"},
++])
++def test_malformed_financial_ticket_never_graded(changes):
++    assert g._grade_ticket(ticket() | changes) is None
++
++
++@pytest.mark.parametrize("changes", [
++    {"truth": {}}, {"status": "OPEN"}, {"book": "other"}, {"ticket_id": None},
++    {"ticker": ""}, {"learning_tags": "bad"},
++    {"truth": {"haircut_return_pct": 50}},
++])
++def test_retained_malformed_grade_has_unknown_coverage(changes):
++    bad = grade() | changes
++    good = grade(2)
++    result = g._aggregate([bad, good])[0]
++    assert result["n"] == 1
++    assert result["ev_per_ticket_pct_haircut"] == good["truth"]["haircut_return_pct"]
++    assert result["decision_status"] == "UNVERIFIED_COVERAGE"
++    assert result["invalid_grade_count_in_window"] == 1
++
++
++def test_finite_but_forged_payoff_tag_or_excursion_is_not_grade_evidence():
++    for field, value in [("haircut_return_pct", 50), ("mfe_pct", 999), ("mae_pct", -1000)]:
++        bad = grade()
++        bad["truth"][field] = value
++        assert g._aggregate([bad])[0]["decision_status"] == "UNVERIFIED_COVERAGE"
++    bad = grade()
++    bad["learning_tags"]["variant"] = "UNBOUND"
++    assert g._aggregate([bad])[0]["decision_status"] == "UNVERIFIED_COVERAGE"
++
++
++def test_repeated_grade_cannot_validate_threshold_and_conflicting_duplicates_excluded():
++    good = grade()
++    result = g._aggregate([good]*150)[0]
++    assert result["n"] == 1 and result["decision_status"] == "GATHERING"
++    altered = grade(exit=13)
++    result = g._aggregate([good, altered])[0]
++    assert result["n"] == 0 and result["decision_status"] == "UNVERIFIED_COVERAGE"
++
++
++def test_nan_archived_grade_cannot_validate_and_concentration_unknown():
++    bad = grade()
++    bad["truth"]["haircut_return_pct"] = float("nan")
++    result = g._aggregate([bad]*150)[0]
++    assert result["n"] == 0
++    assert result["decision_status"] == "UNVERIFIED_COVERAGE"
++    assert result["ev_per_ticket_pct_haircut"] is None
++    assert g._concentration([bad])["positive_return_sum"] is None
++    assert bad["truth"]["haircut_return_pct"] != bad["truth"]["haircut_return_pct"]
++
++
++def test_finite_individual_returns_can_overflow_sum_but_never_validate():
++    rows = [grade(i, entry=1., exit=1e306) for i in range(3)]
++    assert all(rows)
++    result = g._aggregate(rows)[0]
++    assert result["n"] == 3
++    assert result["ev_per_ticket_pct_haircut"] is None
++    assert result["decision_status"] == "UNVERIFIED_COVERAGE"
++    assert g._concentration(rows)["positive_return_sum"] is None
++    json.dumps(result, allow_nan=False)
++
++
++@pytest.mark.parametrize("key,value", [
++    ("sample_count", "nan"), ("sample_count", True), ("sample_count", -10),
++    ("min_ticket_score", "Infinity"), ("preferred_segments", [{"dimension":"score_bucket","segment":"70-79","n":20,"ev":float("nan")}]),
++    ("penalized_segments", [{"dimension":"score_bucket","segment":"70-79","n":None,"ev":-20}]),
++])
++def test_invalid_active_learning_data_does_not_change_case(key,value):
++    case = {"case_score":40.0,"confidence":.60,"strategy_id":"lottery_day2_continuation"}
++    config = {"sample_count": 10, "min_ticket_score": 60, key:value}
++    result = strategy_ideology.apply_lottery_learning(case,native_score=70,row={},learned_config=config)
++    assert result["case_score"] == 40.0 and result["learning_adjustment"]["active"] is False
++
++
++@pytest.mark.asyncio
++async def test_actual_display_passive_and_learning_corrupt_archive_preserved(monkeypatch):
++    import server
++    good = grade(2)
++    bad = grade()
++    bad["truth"]["haircut_return_pct"] = float("nan")
++    active = {"version":"operator","sample_count":20,"min_ticket_score":60}
++    old_learning = {"ran_at":"2026-12-30T20:00:00Z","mode":"SHADOW","applied":False,
++                    "combined":{"n":150,"ev_per_ticket_pct_haircut":float("nan"),"decision_status":"VALIDATED_POSITIVE"}}
++    db = SimpleNamespace(ll_tickets=Collection([ticket(),ticket(2)]),
++                         ll_grades=Collection([bad,good]),ll_learned_config=Collection([{"_id":"current",**active}],active=True),
++                         ll_learning_runs=Collection([old_learning],append_only=True),activity_log=Collection(append_only=True))
++    for module in (g,db_module,lottery):
++        monkeypatch.setattr(module,"get_db",lambda:db)
++    board = await server.lottery_truth_board(limit=300)
++    assert board["grade_count"] == 1
++    assert board["grade_coverage"]["invalid_grade_count"] == 1
++    assert board["combined"]["decision_status"] == "UNVERIFIED_COVERAGE"
++    assert board["learning"]["status"] == "UNVERIFIED_ARCHIVED_LEARNING"
++    assert board["latest_grades"] == [good]
++    assert not db.ll_grades.writes
++    assert (await server.lottery_learning_status())["grade_count"] == 1
++    assert (await truth_review._lottery_truth())["grade"] == "UNVERIFIED_COVERAGE"
++    assert not db.ll_grades.writes
++    json.dumps(board, allow_nan=False)
++    run = await g.run_learning_cycle("synthetic")
++    assert run["sample_count"] == 1
++    assert run["proposed_learned_config"]["status"] == "UNVERIFIED_COVERAGE"
++    assert run["proposed_changes"] == [] and run["applied"] is False
++    assert db.ll_grades.rows[0]["truth"]["haircut_return_pct"] != db.ll_grades.rows[0]["truth"]["haircut_return_pct"]
++    assert not db.ll_learned_config.writes
++    assert db.ll_learned_config.rows[0] == {"_id":"current",**active}
++    json.dumps(run, allow_nan=False)
++
++
++@pytest.mark.asyncio
++async def test_actual_learning_uses_valid_count_but_withholds_mixed_coverage(monkeypatch):
++    grades = [grade(i) for i in range(150)]
++    bad = grade(151)
++    bad["truth"]["raw_return_pct"] = "Infinity"
++    db = SimpleNamespace(ll_tickets=Collection(),ll_grades=Collection(grades+[bad]),
++                         ll_learned_config=Collection(active=True), ll_learning_runs=Collection(append_only=True),
++                         activity_log=Collection(append_only=True))
++    for module in (g,db_module):
++        monkeypatch.setattr(module,"get_db",lambda:db)
++    run = await g.run_learning_cycle("synthetic")
++    assert run["sample_count"] == 150 and run["combined"]["ev_per_ticket_pct_haircut"] > 0
++    assert run["combined"]["decision_status"] == "UNVERIFIED_COVERAGE"
++    assert run["proposed_learned_config"]["status"] == "UNVERIFIED_COVERAGE"
++    assert run["proposed_changes"] == [] and not db.ll_learned_config.writes
++
++
++@pytest.mark.asyncio
++async def test_legacy_jackpot_excludes_invalid_duplicate_and_paper_settle_rejects_nan(monkeypatch):
++    valid = ticket(raw_return_pct=20.,haircut_return_pct=17.5)
++    bad = ticket(2, raw_return_pct=float("nan"),haircut_return_pct=float("nan"))
++    result = lottery._aggregate_grades([valid]*60+[bad])
++    assert result["closed"] == 1 and result["kill_status"] == "UNVERIFIED_COVERAGE"
++    assert result["grade_coverage"]["invalid_closed_count"] == 1
++    assert result["grade_coverage"]["duplicate_closed_count"] == 59
++    db = SimpleNamespace(ll_tickets=Collection([ticket()]))
++    monkeypatch.setattr(lottery,"get_db",lambda:db)
++    assert (await lottery.settle_ticket("t-1",float("nan")))["ok"] is False
++    assert not db.ll_tickets.writes
+diff --git a/backend/tests/test_public_quote_isolation_j100.py b/backend/tests/test_public_quote_isolation_j100.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_public_quote_isolation_j100.py
+@@ -0,0 +1,116 @@
++"""Offline per-symbol malformed quote isolation and explicit transport guard."""
++from datetime import datetime, timezone, timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++from services import public_execution as ex, public_quote_refresh as qr, pm_ratchet
++
++
++def quote(symbol="GOOD", **extra):
++    now = datetime.now(timezone.utc).isoformat()
++    return {"symbol": symbol, "bid": 2., "ask": 2.01, "quoteTime": now, **extra}
++
++
++@pytest.mark.parametrize("transport", [[], {}, False, True, 1, "", "bad", "rest", "SDK ", ["REST"]])
++@pytest.mark.parametrize("side_clocks", [False, True])
++def test_explicit_malformed_transport_cannot_price_or_claim_freshness(transport, side_clocks):
++    raw = quote(quoteTransport=transport, last=2., lastTimestamp=datetime.now(timezone.utc).isoformat())
++    if side_clocks:
++        raw.update(bidTimestamp=raw["quoteTime"], askTimestamp=raw["quoteTime"])
++    assert ex._execution_quote_timestamp(raw) is None
++    price, reason = ex._execution_quote(raw, side="BUY")
++    assert price is None and reason == "public_execution_quote_transport_invalid"
++    exit_price, reason = ex._protective_exit_quote(raw)
++    assert exit_price is None and reason == "public_execution_quote_transport_invalid"
++    assert pm_ratchet._public_ratchet_mark(raw) is None
++    result = qr.diagnose(raw, received_at=raw["quoteTime"])
++    assert result["provider_data_state"] == "PROVIDER_QUOTE_UNVERIFIED"
++    assert result["quote_reason"] == "public_execution_quote_transport_invalid"
++    assert result["fresh"] is False and result["price"] is None and result["quote_time"] is None
++    assert result["response_received_at"] == raw["quoteTime"]
++    assert result["receipt_time_used_for_execution"] is False
++
++
++@pytest.mark.parametrize("transport", [None, "REST", "SDK"])
++def test_current_transport_and_legacy_quotes_keep_original_valid_behavior(transport):
++    raw = quote(quoteTransport=transport)
++    if transport:
++        raw.update(bidTimestamp=raw["quoteTime"], askTimestamp=raw["quoteTime"])
++    assert qr.diagnose(raw)["fresh"]
++    assert ex._execution_quote(raw, side="BUY")[0]["limit_price"] == round((2.+2.01)/2, 2)
++    assert ex._protective_exit_quote(raw)[0]["price_basis"] == "PUBLIC_FRESH_BID"
++
++
++@pytest.mark.parametrize("transport", ["REST", "SDK"])
++def test_valid_transport_preserves_independent_fresh_last_protective_limit(transport):
++    stale = (datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
++    raw = quote(quoteTransport=transport, bidTimestamp=stale, askTimestamp=stale,
++                last=2.10, lastTimestamp=datetime.now(timezone.utc).isoformat())
++    assert not qr.diagnose(raw)["fresh"]
++    assert ex._protective_exit_quote(raw)[0]["price_basis"] == "PUBLIC_FRESH_LAST_TRADE_LIMIT"
++
++
++@pytest.mark.asyncio
++async def test_actual_malformed_transport_only_quarantines_affected_symbol_and_recovers(monkeypatch):
++    monkeypatch.setenv("EXECUTION_FRESHNESS_RETRY_SECONDS", "0")
++    malformed = quote("BAD", quoteTransport=[])
++    valid = quote("GOOD")
++    replacement = quote("BAD")
++    client = SimpleNamespace(quotes=AsyncMock(side_effect=[{"quotes":[valid,malformed]}, {"quotes":[replacement]}]))
++    async with qr.aclosing(qr.progress(client,["BAD","GOOD"],attempts=2,yield_initial=True)) as stream:
++        first = await anext(stream)
++        assert first["fresh"] == 1 and first["stale"] == 1
++        assert first["pending_recovery_symbols"] == ["BAD"]
++        assert [x["symbol"] for x in first["quotes"]] == ["GOOD"]
++        assert first["rows"][0]["provider_data_state"] == "PROVIDER_QUOTE_UNVERIFIED"
++        assert first["rows"][0]["quote_reason"] == "public_execution_quote_transport_invalid"
++        final = await anext(stream)
++    assert final["fresh"] == 2 and final["stale"] == 0
++    assert [call.args[0] for call in client.quotes.call_args_list] == [["BAD","GOOD"],["BAD"]]
++
++
++@pytest.mark.asyncio
++async def test_per_symbol_generic_diagnosis_exception_never_returns_raw_row(monkeypatch):
++    monkeypatch.setenv("EXECUTION_FRESHNESS_RETRY_SECONDS", "0")
++    original = qr.diagnose
++    def fail_bad(row, **kwargs):
++        if row.get("symbol") == "BAD":
++            raise ValueError("opaque fixture details")
++        return original(row, **kwargs)
++    monkeypatch.setattr(qr,"diagnose",fail_bad)
++    client = SimpleNamespace(quotes=AsyncMock(return_value={"quotes":[quote("GOOD"),quote("BAD")]}))
++    result = await qr.fetch(client,["BAD","GOOD"],attempts=1)
++    assert result["fresh"] == 1 and result["stale"] == 1
++    assert [r["symbol"] for r in result["quotes"]] == ["GOOD"]
++    bad = result["rows"][0]
++    assert bad["provider_data_state"] == "PROVIDER_QUOTE_UNVERIFIED" and bad["price"] is None
++    assert bad["quote_reason"] == "public_quote_diagnose:ValueError"
++    assert "opaque fixture details" not in str(result)
++    assert result["errors"] == ["public_quote_diagnose:ValueError"]
++
++
++@pytest.mark.asyncio
++async def test_bad_config_remains_controlled_unknown_diagnostic(monkeypatch):
++    monkeypatch.setenv("QUOTE_MAX_AGE_S", "bad")
++    client = SimpleNamespace(quotes=AsyncMock(return_value={"quotes":[quote("GOOD"),quote("BAD")]}))
++    result = await qr.fetch(client,["BAD","GOOD"],attempts=1)
++    assert result["fresh"] == 0 and result["stale"] == 2 and result["quotes"] == []
++    assert all(d["provider_data_state"] == "PROVIDER_QUOTE_UNVERIFIED" and not d["fresh"] for d in result["rows"])
++
++
++@pytest.mark.asyncio
++async def test_malformed_transport_does_not_get_illiquidity_special_retry(monkeypatch):
++    monkeypatch.setenv("EXECUTION_FRESHNESS_RETRY_SECONDS", "0")
++    client = SimpleNamespace(quotes=AsyncMock(return_value={"quotes":[quote("BAD",quoteTransport={}),quote("GOOD")]}))
++    result = await qr.fetch(client,["BAD","GOOD"],attempts=1,recover_spread=True)
++    assert result["attempts"] == 1 and result["fresh"] == 1
++    assert [r["symbol"] for r in result["quotes"]] == ["GOOD"]
++    assert result["rows"][0]["quote_reason"] == "public_execution_quote_transport_invalid"
++    client.quotes.assert_awaited_once()
++
++
++def test_raw_non_mapping_direct_diagnostic_is_unknown_not_exception():
++    result = qr.diagnose(["bad"], received_at="receipt")
++    assert result["provider_data_state"] == "PROVIDER_QUOTE_UNVERIFIED"
++    assert result["price"] is None and not result["fresh"] and result["response_received_at"] == "receipt"
+diff --git a/frontend/src/components/KronosBattleReceipt.js b/frontend/src/components/KronosBattleReceipt.js
+--- a/frontend/src/components/KronosBattleReceipt.js
++++ b/frontend/src/components/KronosBattleReceipt.js
+@@ -1,12 +1,11 @@
+ // The battle-card API returns an equity, daily, completed-bar research forecast.
+ // Never derive a new horizon or anchor the forecast to a separate scanner quote.
+ import { reportedNumber, reportedPrice } from "./ScannerEntryEvidence";
++import { canonicalUtcReceiptClock, browserUtcReceiptClock } from "./UtcReceiptClock";
+ 
+ const record = v => v != null && typeof v === "object" && !Array.isArray(v);
+ const sym = v => typeof v === "string" ? v.trim().toUpperCase() : "";
+ const text = v => typeof v === "string" && v.trim() ? v.trim() : null;
+-const stamp = v => typeof v === "string" && /T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(v) && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null;
+-const sameStamp = (a,b) => stamp(a)!=null && stamp(a)===stamp(b);
+ const bounded = (v, min, max) => { const n=reportedNumber(v); return n!=null && n>=min && n<=max?n:null; };
+ const sameNumber = (a,b) => reportedNumber(a)!=null && reportedNumber(a)===reportedNumber(b);
+ const unavailable = reason => ({ok:false,reason});
+@@ -19,9 +18,19 @@
+       !bound(c,ticker,"ticker") || !bound(p,ticker,"symbol") || p.ok!==true || p.error ||
+       c.instrument!=="EQUITY" || p.timeframe!=="1d" || payload.research_only!==true || p.research_only!==true)
+     return unavailable("Forecast identity or source receipt unavailable");
++  // Parse each distinct receipt clock once, preserving microseconds and timezone
++  // equivalence. Native Date.parse alone silently rolls invalid calendar days
++  // and truncates different microsecond instants to the same millisecond.
++  const stamps=new Map();
++  const stamp=v=>{
++    if(!stamps.has(v)) stamps.set(v,canonicalUtcReceiptClock(v));
++    return stamps.get(v);
++  };
++  const sameStamp=(a,b)=>{const clock=stamp(a);return clock!==null && clock===stamp(b);};
++  const nowClock=browserUtcReceiptClock(now);
+   const contract=p.input_contract;
+   const input=stamp(c.input_asof), target=stamp(c.target_at), issued=stamp(p.generated_at), returned=stamp(payload.generated_at);
+-  if (input==null || target==null || issued==null || returned==null || !(input<=issued && issued<=returned && returned<target && returned<=now) ||
++  if (input==null || target==null || issued==null || returned==null || nowClock==null || !(input<=issued && issued<=returned && returned<target && returned<=nowClock) ||
+       !sameStamp(c.input_asof,p.input_asof) || !sameStamp(c.target_at,p.target_at) ||
+       !record(contract) || contract.ok!==true || contract.session!=="XNYS_RTH" ||
+       !sameStamp(contract.input_asof,c.input_asof) || !sameStamp(contract.expected_input_asof,c.input_asof) ||
+@@ -45,7 +54,8 @@
+   let price=reportedPrice(p.features?.last_close);
+   if (p.predicted_next_candle?.open!=null && !sameNumber(price,p.predicted_next_candle.open)) price=null;
+   if (price!=null && [low,base,high].some(v=>!Number.isFinite(price*(1+v/100)))) price=null;
+-  const bias={UP:"BULLISH",DOWN:"BEARISH",FLAT:"CHOP"}[p.direction];
++  const directions={UP:"BULLISH",DOWN:"BEARISH",FLAT:"CHOP"};
++  const bias=typeof p.direction==="string" && Object.prototype.hasOwnProperty.call(directions,p.direction) ? directions[p.direction] : null;
+   const score=sameNumber(c.kronos_score,p.score)?reportedNumber(p.score):null;
+   const confidence=p.confidence_kind==="heuristic_score_not_probability" && sameNumber(c.confidence,p.confidence)?bounded(p.confidence,0,100):null;
+   const probs={};
+@@ -53,7 +63,7 @@
+   if (Object.values(probs).every(v=>v!=null) && Math.abs(probs.up+probs.down+probs.flat-100)>0.2) for (const k of Object.keys(probs)) probs[k]=null;
+   const pm=payload.pm, pmAction=bound(pm,ticker,"ticker") && text(pm.action ?? pm.route)===text(c.pm_action) ? text(c.pm_action):null;
+   return {ok:true,ticker,inputAsOf:c.input_asof,targetAt:c.target_at,issuedAt:p.generated_at,
+-    historical:target<=now, degraded:p.degraded===true, provider:text(p.provider), price,
++    historical:target<=nowClock, degraded:p.degraded===true, provider:text(p.provider), price,
+     bias:bias && c.forecast_bias===bias?bias:"UNKNOWN",score,confidence,probs,pmAction,
+     horizon:{title:h.horizon,targetAt:h.target_at,low_pct:low,base_pct:base,high_pct:high}};
+ }
+diff --git a/frontend/src/components/KronosBattleReceipt.test.js b/frontend/src/components/KronosBattleReceipt.test.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/KronosBattleReceipt.test.js
+@@ -0,0 +1,36 @@
++import {kronosBattleReceipt} from "./KronosBattleReceipt";
++import {battleReceipt} from "./KronosBattleReceiptFixture";
++
++const NOW=Date.parse("2026-10-08T15:00:00Z");
++const clone=x=>JSON.parse(JSON.stringify(x));
++
++test("nested forecast clocks must agree to microsecond, not truncated millisecond",()=>{
++ const r=clone(battleReceipt());
++ r.prediction.input_asof="2026-10-07T20:00:00.000001Z";
++ expect(kronosBattleReceipt(r,"AAA",NOW).ok).toBe(false);
++});
++test("issued later than returned in same millisecond must be rejected",()=>{
++ const r=clone(battleReceipt());
++ r.prediction.generated_at="2026-10-08T13:00:00.000002Z";
++ r.generated_at="2026-10-08T13:00:00.000001Z";
++ expect(kronosBattleReceipt(r,"AAA",NOW).ok).toBe(false);
++});
++test("impossible market date cannot be normalized into a valid receipt",()=>{
++ const r=clone(battleReceipt()); const impossible="2026-09-31T20:00:00Z";
++ r.battle_card.input_asof=impossible;r.prediction.input_asof=impossible;
++ r.prediction.input_contract.input_asof=impossible;r.prediction.input_contract.expected_input_asof=impossible;
++ expect(kronosBattleReceipt(r,"AAA",NOW).ok).toBe(false);
++});
++test("truly equivalent zoned clocks remain valid with original display strings",()=>{
++ const r=clone(battleReceipt());
++ r.prediction.input_asof="2026-10-07T16:00:00.000000-04:00";
++ const a=kronosBattleReceipt(r,"AAA",NOW);
++ expect(a.ok).toBe(true);expect(a.inputAsOf).toBe(r.battle_card.input_asof);
++ expect(a.horizon.base_pct).toBe(2);
++});
++test("malformed direction object cannot crash a complete research receipt or claim bias",()=>{
++ const r=clone(battleReceipt());r.prediction.direction={toString:null,valueOf:null};
++ const shown=kronosBattleReceipt(r,"AAA",NOW);
++ expect(shown.ok).toBe(true);expect(shown.bias).toBe("UNKNOWN");
++ expect(shown.horizon.base_pct).toBe(2);
++});
+diff --git a/frontend/src/components/LearningDisplayEvidence.js b/frontend/src/components/LearningDisplayEvidence.js
+--- a/frontend/src/components/LearningDisplayEvidence.js
++++ b/frontend/src/components/LearningDisplayEvidence.js
+@@ -1,3 +1,4 @@
++import { canonicalUtcReceiptClock } from "./UtcReceiptClock";
+ // Passive display normalization only. Do not convert missing metrics to zeros,
+ // or let legacy malformed rows crash the workspace.
+ const record = v => v !== null && typeof v === "object" && !Array.isArray(v);
+@@ -26,23 +27,6 @@
+   return {rows:[...byId].filter(([id])=>!conflicts.has(id)).map(([,row])=>row),available:true,rejected};
+ }
+ 
+-// Explicit zoned ISO timestamp, retained to microsecond precision. Validate
+-// calendar fields before Date.parse (which can silently roll invalid dates).
+-function canonicalClock(value) {
+-  if (typeof value !== "string") return null;
+-  const m=/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})$/.exec(value);
+-  if (!m) return null;
+-  const [,ys,mos,ds,hs,ms,ss,f="",zone]=m;
+-  const y=+ys,mo=+mos,d=+ds;
+-  if (y < 1000 || mo<1 || mo>12 || d<1 || d>new Date(Date.UTC(y,mo,0)).getUTCDate() ||
+-      +hs>23 || +ms>59 || +ss>59 || (zone!=="Z" && (+zone.slice(1,3)>23 || +zone.slice(4)>59))) return null;
+-  const micros=f.padEnd(6,"0");
+-  const millis=Date.parse(`${ys}-${mos}-${ds}T${hs}:${ms}:${ss}.${micros.slice(0,3)}${zone}`);
+-  if (!Number.isFinite(millis)) return null;
+-  const iso=new Date(millis).toISOString();
+-  if (iso.length!==24) return null;
+-  return iso.slice(0,-1)+micros.slice(3)+"Z";
+-}
+ 
+ export function weightHistory(raw) {
+   if (!Array.isArray(raw)) return {data:[],keys:[],series:{},available:false,verified:0,rejected:0,duplicates:0};
+@@ -50,7 +34,7 @@
+   let rejected=0,duplicates=0;
+   for (const row of raw) {
+     if (!record(row) || !identifier(row.weight_key) || finite(row.new_value)===null) {rejected++;continue;}
+-    const ts=canonicalClock(row.ts);
++    const ts=canonicalUtcReceiptClock(row.ts);
+     if (!ts) {rejected++;continue;}
+     const id=JSON.stringify([ts,row.weight_key]);
+     if (seen.has(id)) {
+diff --git a/frontend/src/components/LotteryGradeCoverage.test.jsx b/frontend/src/components/LotteryGradeCoverage.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/LotteryGradeCoverage.test.jsx
+@@ -0,0 +1,29 @@
++import React, { act } from "react";
++import { createRoot } from "react-dom/client";
++import axios from "axios";
++import LotteryPage from "./LotteryPage";
++import useDisplayResource from "../hooks/useDisplayResource";
++jest.mock("../config", () => ({ API: "/api" }));
++jest.mock("axios", () => ({ get: jest.fn(), post: jest.fn() }));
++jest.mock("../hooks/useDisplayResource", () => ({ __esModule: true, default: jest.fn() }));
++jest.mock("./CrtShell", () => ({ tokens: {}, CrtShell: ({children,title,headerRight}) => <main>{title}{headerRight}{children}</main>, Card: ({children,title}) => <section>{title}{children}</section>, Stat: ({label,value}) => <div>{label}{value}</div> }));
++test("mixed retained grades show excluded coverage and do not validate learning", async () => {
++  global.IS_REACT_ACT_ENVIRONMENT = true;
++  const container=document.createElement("div");document.body.append(container);const root=createRoot(container);
++  useDisplayResource.mockReturnValue({data:{candidates:[],tickets:[],book:{},gate:{},
++    jackpot_board:{kill_status:"UNVERIFIED_COVERAGE",grade_coverage:{invalid_closed_count:2}},
++    truth_board:{ok:true,grade_coverage:{invalid_grade_count:3,duplicate_grade_count:1},
++      combined:{n:150,ev_per_ticket_pct_haircut:7,decision_status:"UNVERIFIED_COVERAGE",n_to_decision:null},
++      learned_config_status:"UNVERIFIED_CONFIG",learned_config:{status:"VALIDATED_POSITIVE"},learning:{notes:[]},segments:{},latest_grades:[]}
++  },loading:false,error:null,refresh:jest.fn()});
++  await act(async()=>{root.render(<LotteryPage/>);});
++  expect(container.textContent).toContain("Lottery grade coverage is unverified.");
++  expect(container.textContent).toContain("3 retained grade rows and 2 closed ticket rows excluded.");
++  expect(container.textContent).toContain("1 duplicate grade rows excluded");
++  const tab=[...container.querySelectorAll("button")].find(x=>x.textContent.trim()==="LEARNING ENGINE");
++  await act(async()=>{tab.click();});
++  expect(container.textContent).toContain("UNVERIFIED_CONFIG");
++  expect(container.textContent).not.toContain("VALIDATED_POSITIVE");
++  expect(axios.post).not.toHaveBeenCalled();
++  await act(async()=>root.unmount());container.remove();
++});
+diff --git a/frontend/src/components/LotteryPage.jsx b/frontend/src/components/LotteryPage.jsx
+--- a/frontend/src/components/LotteryPage.jsx
++++ b/frontend/src/components/LotteryPage.jsx
+@@ -114,7 +114,12 @@
+   const truth = board?.truth_board || {};
+   const truthCombined = truth?.combined || {};
+   const learning = truth?.learning || {};
+-  const learnedConfig = truth?.learned_config || {};
++  const learnedConfig = truth?.learned_config_status === "UNVERIFIED_CONFIG"
++    ? { status: "UNVERIFIED_CONFIG", reason: "Retained learning configuration is unverified; no adjustment is inferred." }
++    : truth?.learned_config || {};
++  const invalidGrades = truth?.grade_coverage?.invalid_grade_count ?? 0;
++  const duplicateGrades = truth?.grade_coverage?.duplicate_grade_count ?? 0;
++  const invalidLegacy = grades?.grade_coverage?.invalid_closed_count ?? 0;
+   const book = board?.book || {};
+   const gate = board?.gate || {};
+   const top = candidates[0] || null;
+@@ -139,6 +144,9 @@
+       <DisplayFreshness {...boardRead} data={board} onRefresh={load} />
+       {loading && <div role="status" style={{ color: muted, marginBottom: 12 }}>Loading Lottery board...</div>}
+       {loadError && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>Lottery display unavailable. Any retained rows are from the previous load, not a new scan.</div>}
++      {(invalidGrades > 0 || invalidLegacy > 0 || truthCombined.decision_status === "UNVERIFIED_COVERAGE" || grades.kill_status === "UNVERIFIED_COVERAGE") && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>Lottery grade coverage is unverified. {invalidGrades} retained grade rows and {invalidLegacy} closed ticket rows excluded. Displayed returns are valid observations only; no validation or retirement inferred.</div>}
++      {truth?.grade_coverage?.status === "NO_RETAINED_GRADES" && <div role="status" style={{ color: muted, marginBottom: 12 }}>No retained closed grades yet. Passive display does not create grades.</div>}
++      {duplicateGrades > 0 && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>{duplicateGrades} duplicate grade rows excluded from the closed-ticket sample.</div>}
+       {incomplete && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>Lottery response is incomplete. Missing observations are unavailable, not zero performance.</div>}
+       <section className="lottery-hero" style={hero}>
+         <div style={{ minWidth: 0 }}>
+@@ -161,7 +169,7 @@
+         <Stat label="OPEN TICKETS" value={ticketsAvailable ? tickets.length : "-"} sub={`${metric(book.max_open_tickets)} MAX`} color="#4ade80" />
+         <Stat label="CAP USAGE" value={fmtPct(book.cap_usage_pct)} sub={`${fmtMoney(book.deployed_dollars)} DEPLOYED`} color={accent} />
+         <Stat label="EV/TICKET" value={fmtPct(truthCombined.ev_per_ticket_pct_haircut ?? grades.ev_per_ticket_pct_haircut)} sub="CLOSED / HAIRCUT" color={returnColor(truthCombined.ev_per_ticket_pct_haircut ?? grades.ev_per_ticket_pct_haircut)} />
+-        <Stat label="KILL STATUS" value={text(truthCombined.decision_status || grades.kill_status || "UNKNOWN")} sub={`${metric(truthCombined.n_to_decision ?? grades.n_to_variant_decision)} TO DECISION`} color={truthCombined.decision_status === "RETIRE" || grades.kill_status === "RETIRE_VARIANT" ? "#f87171" : accent2} />
++        <Stat label="KILL STATUS" value={text(truthCombined.decision_status || grades.kill_status || "UNKNOWN")} sub={`${metric(truthCombined.n_to_decision ?? grades.n_to_variant_decision)} TO DECISION`} color={truthCombined.decision_status === "UNVERIFIED_COVERAGE" || grades.kill_status === "UNVERIFIED_COVERAGE" ? "#fbbf24" : truthCombined.decision_status === "RETIRE" || grades.kill_status === "RETIRE_VARIANT" ? "#f87171" : accent2} />
+       </div>
+ 
+       <div className="lottery-league-grid" style={leagueGrid}>
+diff --git a/frontend/src/components/TickerDisplay.test.jsx b/frontend/src/components/TickerDisplay.test.jsx
+--- a/frontend/src/components/TickerDisplay.test.jsx
++++ b/frontend/src/components/TickerDisplay.test.jsx
+@@ -265,3 +265,18 @@
+   expect(container.textContent).toContain("MIDPOINT RESEARCH ONLY");
+   expect(container.textContent).toContain("MAX PROFIT$400");
+ });
++
++test("same-millisecond conflicting forecast evidence cannot display a ticker price cone",async()=>{
++  const receipt=battleReceipt(); receipt.prediction={...receipt.prediction,input_asof:"2026-10-07T20:00:00.000001Z"};
++  await act(async()=>root.render(<KronosTickerForecastBox data={{ticker:"AAA",price:100}} kronos={receipt}/>));
++  expect(container.textContent).toContain("Forecast input or target chronology unverified");
++  expect(container.textContent).not.toContain("$102.00");
++  expect(container.textContent).not.toContain("NEXT FULL RTH BAR");
++});
++
++test("malformed forecast direction object preserves verified range without claiming bias",async()=>{
++  const receipt=battleReceipt(); receipt.prediction={...receipt.prediction,direction:{toString:null,valueOf:null}};
++  await act(async()=>root.render(<KronosTickerForecastBox data={{ticker:"AAA",price:100}} kronos={receipt}/>));
++  expect(container.textContent).toContain("UNKNOWN");
++  expect(container.textContent).toContain("$102.00");
++});
+diff --git a/frontend/src/components/UtcReceiptClock.js b/frontend/src/components/UtcReceiptClock.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/UtcReceiptClock.js
+@@ -0,0 +1,28 @@
++// Explicit zoned ISO timestamp, retained to microsecond precision. Validate
++// calendar fields before Date.parse (which can silently roll invalid dates).
++export function canonicalUtcReceiptClock(value) {
++  if (typeof value !== "string") return null;
++  const m=/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})$/.exec(value);
++  if (!m) return null;
++  const [,ys,mos,ds,hs,ms,ss,f="",zone]=m;
++  const y=+ys,mo=+mos,d=+ds;
++  if (y < 1000 || mo<1 || mo>12 || d<1 || d>new Date(Date.UTC(y,mo,0)).getUTCDate() ||
++      +hs>23 || +ms>59 || +ss>59 || (zone!=="Z" && (+zone.slice(1,3)>23 || +zone.slice(4)>59))) return null;
++  const micros=f.padEnd(6,"0");
++  const millis=Date.parse(`${ys}-${mos}-${ds}T${hs}:${ms}:${ss}.${micros.slice(0,3)}${zone}`);
++  if (!Number.isFinite(millis)) return null;
++  const iso=new Date(millis).toISOString();
++  if (iso.length!==24) return null;
++  return iso.slice(0,-1)+micros.slice(3)+"Z";
++}
++
++
++// Browser comparison time has millisecond precision; zero-fill to the same
++// canonical microsecond representation without accepting a coercible string.
++export function browserUtcReceiptClock(value) {
++  if (!Number.isSafeInteger(value)) return null;
++  const date=new Date(value);
++  if (!Number.isFinite(date.getTime())) return null;
++  const iso=date.toISOString();
++  return iso.length===24 && iso.slice(0,4)>="1000" ? iso.slice(0,-1)+"000Z" : null;
++}
+diff --git a/frontend/src/components/UtcReceiptClock.test.js b/frontend/src/components/UtcReceiptClock.test.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/UtcReceiptClock.test.js
+@@ -0,0 +1,21 @@
++import {canonicalUtcReceiptClock, browserUtcReceiptClock} from "./UtcReceiptClock";
++
++test.each([
++  ["2026-01-01T00:00:00.000001Z","2026-01-01T00:00:00.000001Z"],
++  ["2026-01-01T01:00:00.1+01:00","2026-01-01T00:00:00.100000Z"],
++  ["2024-02-29T23:59:59.999999-01:00","2024-03-01T00:59:59.999999Z"],
++  ["2026-01-01T00:00:00Z","2026-01-01T00:00:00.000000Z"],
++  ["2026-02-29T01:00:00Z",null],
++  ["2026-01-01T24:00:00Z",null],
++  ["2026-01-01T00:00:60Z",null],
++  ["2026-01-01T00:00:00.0000001Z",null],
++  ["2026-01-01T00:00:00",null],
++  ["2026-01-01T00:00:00+24:00",null],
++  [null,null],[true,null],[20260101,null],
++])("canonical clock preserves receipt chronology %s", (raw,expected)=>expect(canonicalUtcReceiptClock(raw)).toBe(expected));
++test("browser clock requires exact finite millisecond integer",()=>{
++ expect(browserUtcReceiptClock(Date.parse("2026-01-01T00:00:00Z"))).toBe("2026-01-01T00:00:00.000000Z");
++ expect(browserUtcReceiptClock(NaN)).toBeNull();
++ expect(browserUtcReceiptClock("0")).toBeNull();
++ expect(browserUtcReceiptClock(.1)).toBeNull();
++});
