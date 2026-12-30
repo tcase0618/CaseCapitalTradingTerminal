@@ -1,0 +1,1109 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -1701,6 +1701,16 @@
+     if not postgres_store.schema_ready():
+         raise HTTPException(status_code=503, detail="Scan storage unavailable")
+     return await early_finding.read(get_db())
++
++
++@api.get("/scan/decision_diff")
++async def scan_decision_diff(before_cycle_id: str, after_cycle_id: str, ticker: str):
++    """Read two exact retained cycle snapshots; no reruns or PM authority."""
++    from services import decision_diff
++    try:
++        return await decision_diff.read(before_cycle_id, after_cycle_id, ticker)
++    except ValueError:
++        raise HTTPException(status_code=422, detail="Invalid decision comparison scope") from None
+ 
+ 
+ @api.get("/scan/candidate_ledger")
+diff --git a/backend/services/decision_diff.py b/backend/services/decision_diff.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/decision_diff.py
+@@ -0,0 +1,363 @@
++"""Two exact retained Core/PM snapshots, no replay or trading authority."""
++from datetime import datetime, timezone
++import math
++import re
++
++from .db import get_db
++from . import shadow_lineage
++
++VERSION="DECISION_DIFF_V1"
++SCOPE="EXACT_TWO_RETAINED_CYCLES_ONE_TICKER"
++_ID=re.compile(r"[A-Za-z0-9_.:+-]{1,200}\Z")
++_TICKER=re.compile(r"[A-Z0-9][A-Z0-9.-]{0,11}\Z")
++_CODE=re.compile(r"[A-Za-z0-9_.:-]{1,100}\Z")
++_ACTIONS=("WATCH","REJECT","STARTER","ACCUMULATE")
++_FIELD_NAMES=("trade_score","signal_score","learning_score","squeeze_score","risk_score",
++              "case_score","strategy_confidence","price","target","stop")
++
++
++def _map(x):
++    return x if isinstance(x,dict) else {}
++
++
++def _id(x):
++    return x if isinstance(x,str) and _ID.fullmatch(x) else None
++
++
++def _code(x):
++    return x if isinstance(x,str) and _CODE.fullmatch(x) else None
++
++
++def _ticker(x):
++    return x if isinstance(x,str) and _TICKER.fullmatch(x) else None
++
++
++def _num(x, *, positive=False):
++    try:
++        if type(x) in (int,float) and math.isfinite(x) and (x>0 if positive else True):
++            return x
++    except OverflowError:
++        pass
++    return None
++
++
++def _clock(x,now):
++    if not isinstance(x,str) or "T" not in x or len(x)>80:
++        return None
++    try:
++        dt=datetime.fromisoformat(x.replace("Z","+00:00"))
++        return dt.astimezone(timezone.utc) if dt.tzinfo and dt.utcoffset() is not None and dt<=now else None
++    except (ValueError,TypeError,OverflowError):
++        return None
++
++
++def _iso(x):
++    return x.isoformat() if x is not None else None
++
++
++def _labels(x):
++    # Fixed code-like labels only. Do not export narrative or arbitrary
++    # error bodies, which can contain private source context.
++    if not isinstance(x,list) or len(x)>100 or not all(_code(y) for y in x):
++        return None
++    return sorted(set(x))
++
++
++def _action(x):
++    return x if x in _ACTIONS else None
++
++
++def _select(rows,ticker):
++    if not isinstance(rows,list) or len(rows)>10000 or any(not isinstance(r,dict) or not _ticker(r.get("ticker")) for r in rows):
++        return "UNVERIFIED",None
++    matches=[r for r in rows if r["ticker"]==ticker]
++    if not matches:
++        return "NOT_IN_RETAINED_BATCH",None
++    if len(matches)!=1:
++        return "AMBIGUOUS",None
++    return "OBSERVED",matches[0]
++
++
++def _price(row,at,now, *, pm=False):
++    receipt=_map(row.get("price_evidence")) if pm else {}
++    quote=_clock(receipt.get("provider_timestamp") if pm else row.get("price_timestamp"),now)
++    source=_code(receipt.get("source") if pm else row.get("price_source"))
++    price=_num(row.get("price"),positive=True)
++    bound=bool(at and quote and quote<=at and source and price is not None)
++    freshness=row.get("price_fresh") if not pm else None
++    return {"status":"OBSERVED_RETAINED_MARK" if bound else "UNVERIFIED",
++            "value":price if bound else None,"source":source if bound else None,
++            "quote_at":_iso(quote) if bound else None,
++            "provider_fresh":freshness if type(freshness) is bool and bound else None,
++            "basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"}
++
++
++def _core(row,status,clock,ticker,now):
++    row=_map(row)
++    basis=_map(row.get("signal_score_basis"))
++    raw_score=_num(row.get("signal_score"))
++    score_valid=(raw_score is not None and _code(basis.get("version")) is not None
++                 and _code(basis.get("source")) is not None
++                 and (basis.get("ticker") is None or basis.get("ticker")==ticker)
++                 and _num(basis.get("final_scanner_signal_score"))==raw_score)
++    return {"status":status,"basis":"CORE_SNAPSHOT_TICKER_MEMBERSHIP_NOT_FIRST_SEEN",
++            "at":_iso(clock) if status=="OBSERVED" else None,
++            "signals":_labels(row.get("signals")),
++            "score":{"value":raw_score if score_valid else None,
++                     "source":_code(basis.get("source")) if score_valid else None,
++                     "version":_code(basis.get("version")) if score_valid else None,
++                     "scope":_code(basis.get("scope")) if score_valid else None,
++                     "fy_multiplier_applied":basis.get("fy_multiplier_applied") if score_valid and type(basis.get("fy_multiplier_applied")) is bool else None},
++            "price":_price(row,clock,now)}
++
++
++def _specialist(scan,ticker,clock,now):
++    raw=_map(scan.get("strategy_payload"))
++    at=_clock(raw.get("generated_at"),now)
++    bound=bool(at and clock and clock<=at and _clock(raw.get("scan_finished_at"),now)==clock)
++    values=raw.get("candidates")
++    if not bound or not isinstance(values,list) or len(values)>10000 or any(not isinstance(r,dict) or not _ticker(r.get("ticker")) for r in values):
++        return {"status":"UNVERIFIED","basis":"ATTACHED_SPECIALIST_BATCH_NOT_PM_APPROVAL","at":None,"lanes":[]}
++    target=[r for r in values if r["ticker"]==ticker]
++    lanes=[]
++    for row in target:
++        scanner=_map(row.get("strategy_scanner"))
++        sid,family,lane=(_code(scanner.get(k)) for k in ("screener_id","family","lane"))
++        version=_code(scanner.get("version"))
++        if not all((sid,family,lane,version)) or (row.get("source_scan")!=sid
++                or type(row.get("pm_routable")) is not bool or type(row.get("read_only")) is not bool
++                or scanner.get("pm_routable") is not row["pm_routable"]
++                or scanner.get("read_only") is not row["read_only"]):
++            return {"status":"UNVERIFIED","basis":"ATTACHED_SPECIALIST_BATCH_NOT_PM_APPROVAL","at":None,"lanes":[]}
++        lanes.append({"screener_id":sid,"family":family,"lane":lane,"version":version,
++                      "pm_routable":row["pm_routable"],"read_only":row["read_only"],
++                      "numeric_blockers":_labels(_map(row.get("source_numeric_evidence")).get("entry_blockers")),
++                      "signals":_labels(row.get("signals"))})
++    ids=[(r["screener_id"],r["family"],r["lane"]) for r in lanes]
++    if len(ids)!=len(set(ids)) or len(lanes)>100:
++        return {"status":"AMBIGUOUS","basis":"ATTACHED_SPECIALIST_BATCH_NOT_PM_APPROVAL","at":None,"lanes":[]}
++    return {"status":"OBSERVED" if lanes else "NOT_IN_RETAINED_BATCH","basis":"ATTACHED_SPECIALIST_BATCH_NOT_PM_APPROVAL",
++            "at":_iso(at),"lanes":sorted(lanes,key=lambda r:(r["screener_id"],r["family"],r["lane"]))}
++
++
++def _blocker(row):
++    if "equity_execution_blocker" not in row:
++        return "UNVERIFIED"
++    value=row["equity_execution_blocker"]
++    if value is None:
++        return "NONE_RECORDED"
++    known={"already held in Public equity book":"EXISTING_POSITION",
++           "Public cash buying power unavailable":"CASH_UNAVAILABLE",
++           "PM allocation missing, invalid or zero; fresh funded approval required":"INVALID_PM_ALLOCATION"}
++    if isinstance(value,str):
++        if value in known:
++            return known[value]
++        if re.fullmatch(r"Public cash buying power \$-?\d+\.\d{2} is below \$\d+\.\d{2} minimum live allocation",value):
++            return "CASH_INSUFFICIENT"
++    return "UNVERIFIED"
++
++
++def _pm(scan,ticker,clock,now):
++    raw=_map(scan.get("pm_payload")); at=_clock(raw.get("generated_at"),now)
++    bound=bool(at and clock and clock<=at and _clock(raw.get("scan_finished_at"),now)==clock)
++    status,row=_select(raw.get("recommendations"),ticker) if bound else ("UNVERIFIED",None)
++    row=_map(row)
++    action=_action(row.get("action")) if status=="OBSERVED" else None
++    if status=="OBSERVED" and action is None:
++        status="UNVERIFIED"
++    numeric=_map(row.get("numeric_score_evidence"))
++    fields=_map(numeric.get("fields"))
++    statuses={name:value.get("status") if value.get("status") in ("REPORTED","MISSING","INVALID","DEFAULT_PRIOR") else "UNVERIFIED"
++              for name in _FIELD_NAMES if isinstance(value:=fields.get(name),dict)} if numeric.get("version")=="pm_numeric_evidence_v1" else {}
++    lineage=_map(row.get("source_observation_lineage"))
++    ref=_map(lineage.get("reference"))
++    # A write acknowledgement is NOT immutable readback or lane attribution.
++    source_state=_code(lineage.get("status")) or "UNVERIFIED"
++    ref_at=_clock(ref.get("observed_at"),now)
++    ref_valid=(source_state=="WRITE_ACKNOWLEDGED_READBACK_REQUIRED" and ref.get("ticker")==ticker
++               and shadow_lineage._valid_identity(ref) and ref.get("cycle_id") in (scan.get("cycle_id"),scan.get("finished_at"))
++               and ref_at is not None and ref_at==clock and at and ref_at<=at
++               and _num(ref.get("entry_price"),positive=True) is not None
++               and _num(ref.get("entry_price"),positive=True)==_num(row.get("price"),positive=True)
++               and _code(ref.get("entry_price_source"))==_code(_map(row.get("price_evidence")).get("source"))
++               and _code(ref.get("entry_price_source")) is not None
++               and _clock(ref.get("entry_quote_timestamp"),now) is not None
++               and _clock(ref.get("entry_quote_timestamp"),now)==_clock(_map(row.get("price_evidence")).get("provider_timestamp"),now)
++               and _clock(ref.get("entry_quote_timestamp"),now)<=ref_at)
++    lane=_code(ref.get("screener_id")) if ref_valid else None
++    contract=_map(row.get("entry_reprice_contract"))
++    frozen=_clock(contract.get("frozen_at"),now)
++    score=_num(row.get("pm_score"))
++    version=_code(row.get("scoring_version"))
++    ruleset=_code(_map(raw.get("ruleset")).get("ruleset_id"))
++    # Frozen policy metadata is useful for comparing recorded values, not
++    # independent proof of scoring correctness or an executable plan.
++    profile=_map(contract.get("profile"))
++    profile_keys={"starter_score","starter_rr","accumulate_score","accumulate_rr","watch_score"}
++    score_receipt=bool(status=="OBSERVED" and contract.get("schema")=="pm_entry_reprice_v2"
++                       and contract.get("ticker")==ticker and frozen and clock<=frozen<=at
++                       and contract.get("score")==score and type(contract.get("score")) in (int,float)
++                       and version=="pm_points_v1" and ruleset and set(profile)==profile_keys
++                       and all(_num(v) is not None for v in profile.values()))
++    return {"status":status,"basis":"SAVED_ATTACHED_PM_TICKER_DECISION_NOT_LANE_AUTHORITY",
++            "at":_iso(at) if bound else None,"action":action if status=="OBSERVED" else None,
++            "pre_execution_action":_action(row.get("pre_execution_action")) if status=="OBSERVED" else None,
++            "equity_execution_blocker":_blocker(row) if status=="OBSERVED" else "UNVERIFIED",
++            "numeric_entry_blockers":_labels(numeric.get("entry_blockers")) if statuses else None,
++            "numeric_field_states":statuses,"source_lineage":source_state,"reported_source_lane":lane,
++            "source_readback_status":"NOT_CHECKED","source_strategy_version":None,
++            "_reference":ref if ref_valid else None,
++            "score":{"value":score if score_receipt else None,"version":version if score_receipt else None,
++                     "ruleset_id":ruleset if score_receipt else None,
++                     "mode":_code(raw.get("mode")) if score_receipt else None,
++                     "regime":_code(row.get("regime")) if score_receipt else None,
++                     "frozen_profile":profile if score_receipt else None},
++            "price":_price(row,at,now,pm=True),
++            "target_is_proxy":row.get("target_is_proxy") if status=="OBSERVED" and type(row.get("target_is_proxy")) is bool else None}
++
++
++async def _cycle(db,key,now,ticker):
++    try:
++        rows=await db.scan_results.opportunity_read_window(key)
++    except Exception:
++        rows=None
++    if not isinstance(rows,list):
++        return None,{"status":"UNAVAILABLE","rows":None}
++    if len(rows)!=1 or _map(rows[0]).get("cycle_id")!=key:
++        return None,{"status":"AMBIGUOUS" if rows else "NOT_FOUND","rows":len(rows)}
++    scan=rows[0];clock=_clock(scan.get("finished_at"),now)
++    if not clock:
++        return None,{"status":"UNVERIFIED_CLOCK","rows":1}
++    cs,core=_select(scan.get("results"),ticker)
++    return {"cycle_id":key,"scan_finished_at":_iso(clock),"core":_core(core,cs,clock,ticker,now),
++            "specialist":_specialist(scan,ticker,clock,now),"pm":_pm(scan,ticker,clock,now)},{"status":"OBSERVED_RETAINED_EXACT_CYCLE","rows":1}
++
++
++async def _readback(db,before,after,now):
++    paired=[x["pm"] for x in (before,after) if x is not None]
++    refs=[x.pop("_reference",None) for x in paired]
++    ids=list(dict.fromkeys(r["observation_id"] for r in refs if r is not None))
++    if not ids:
++        return {"status":"NOT_REQUESTED","rows":None}
++    try:
++        rows=await db.strategy_observations.decision_diff_observations(ids)
++        if (not isinstance(rows,list) or len(rows)>2*len(ids)
++                or any(not isinstance(r,dict) or r.get("observation_id") not in ids for r in rows)):
++            raise ValueError
++    except Exception:
++        for pm,ref in zip(paired,refs):
++            if ref is not None:pm["source_readback_status"]="UNAVAILABLE"
++        return {"status":"UNAVAILABLE_OR_CAPPED","rows":None}
++    for pm,ref in zip(paired,refs):
++        if ref is None:
++            continue
++        found=[r for r in rows if r.get("observation_id")==ref["observation_id"]]
++        valid=False
++        if len(found)==1:
++            obs=found[0]
++            try:
++                valid=(shadow_lineage._valid_identity(obs) and shadow_lineage._fingerprint(obs)==ref.get("fingerprint")
++                       and all(obs.get(k)==ref.get(k) for k in ("cycle_id","ticker","screener_id","observed_at",
++                                                                "entry_price","entry_quote_timestamp","entry_price_source")))
++            except (ValueError,TypeError,OverflowError):
++                pass
++        pm["source_readback_status"]="VERIFIED" if valid else "AMBIGUOUS_OR_UNVERIFIED"
++        pm["source_strategy_version"]=_code(found[0].get("strategy_version")) if valid else None
++    return {"status":"RETAINED_READBACK_CHECKED","rows":len(rows)}
++
++
++def _change(before,after):
++    if before is None or after is None:
++        return {"status":"UNVERIFIED","before":before,"after":after,"changed":None}
++    return {"status":"OBSERVED_RECORDED_DIFFERENCE","before":before,"after":after,"changed":before!=after}
++
++
++def _delta(b,a, *, basis_keys):
++    before=b.get("value");after=a.get("value")
++    same=all(b.get(k) is not None and b[k]==a.get(k) for k in basis_keys)
++    value=None
++    if same and before is not None and after is not None:
++        value=_num(after-before)
++    return {"status":"OBSERVED_SAME_RECORDED_BASIS" if value is not None else "UNVERIFIED",
++            "before":before,"after":after,"delta":value,"basis":"SAME_RECORDED_METADATA_NOT_CAUSAL_OR_MODEL_VALIDATION"}
++
++
++def _signal_diff(b,a):
++    if b is None or a is None:
++        return {"status":"UNVERIFIED","added":None,"removed":None,"unchanged":None}
++    return {"status":"OBSERVED_RECORDED_LABEL_DIFFERENCE","added":sorted(set(a)-set(b)),
++            "removed":sorted(set(b)-set(a)),"unchanged":sorted(set(a)&set(b))}
++
++
++async def read(before_cycle_id,after_cycle_id,ticker,*,now=None):
++    if not _id(before_cycle_id) or not _id(after_cycle_id) or before_cycle_id==after_cycle_id or not _ticker(ticker):
++        raise ValueError("Invalid exact cycle pair")
++    now=now or datetime.now(timezone.utc)
++    db=get_db()
++    before,bs=await _cycle(db,before_cycle_id,now,ticker)
++    after,as_=await _cycle(db,after_cycle_id,now,ticker)
++    source_readback=await _readback(db,before,after,now)
++    changes=None;review=[];chronology="UNVERIFIED"
++    if before and after:
++        btime=_clock(before["scan_finished_at"],now);atime=_clock(after["scan_finished_at"],now)
++        if btime and atime and btime<atime:
++            chronology="OBSERVED_ORDERED_DISTINCT_CYCLES"
++            bc,ac=before["core"],after["core"];bp,ap=before["pm"],after["pm"]
++            # Core score deltas only when both retain the same explicitly
++            # recorded scoring metadata; Claude model scope required, so
++            # deterministic fallback raw values remain shown without delta.
++            core_delta=_delta(bc["score"],ac["score"],basis_keys=("source","version","scope","fy_multiplier_applied"))
++            # PM score delta additionally requires same reported lane and
++            # same frozen rule metadata. The source ack is not readback.
++            pm_delta=_delta(bp["score"],ap["score"],basis_keys=("version","ruleset_id","mode","regime","frozen_profile"))
++            if (not bp["reported_source_lane"] or bp["reported_source_lane"]!=ap["reported_source_lane"]
++                    or bp["source_readback_status"]!="VERIFIED"
++                    or ap["source_readback_status"]!="VERIFIED"
++                    or not bp["source_strategy_version"] or bp["source_strategy_version"]!=ap["source_strategy_version"]):
++                pm_delta.update(status="UNVERIFIED",delta=None)
++            changes={"core_membership":_change(bc["status"] if bc["status"] in ("OBSERVED","NOT_IN_RETAINED_BATCH") else None,
++                                                ac["status"] if ac["status"] in ("OBSERVED","NOT_IN_RETAINED_BATCH") else None),
++                     "core_signals":_signal_diff(bc["signals"],ac["signals"]),"core_score":core_delta,
++                     "pm_action":_change(bp["action"],ap["action"]),
++                     "pre_execution_action":_change(bp["pre_execution_action"],ap["pre_execution_action"]),
++                     "equity_execution_blocker":_change(bp["equity_execution_blocker"] if bp["equity_execution_blocker"]!="UNVERIFIED" else None,
++                                                         ap["equity_execution_blocker"] if ap["equity_execution_blocker"]!="UNVERIFIED" else None),
++                     "numeric_entry_blockers":_signal_diff(bp["numeric_entry_blockers"],ap["numeric_entry_blockers"]),
++                     "pm_score":pm_delta,
++                     "price_return_pct":None,"price_return_basis":"CORPORATE_ACTION_AND_COMMON_PRICE_BASIS_NOT_VERIFIED",
++                     "specialist_lanes":{"status":"UNVERIFIED","differences":[]}}
++            s1,s2=before["specialist"],after["specialist"]
++            if s1["status"] in ("OBSERVED","NOT_IN_RETAINED_BATCH") and s2["status"] in ("OBSERVED","NOT_IN_RETAINED_BATCH"):
++                keyed=lambda s:{(r["screener_id"],r["family"],r["lane"]):r for r in s["lanes"]}
++                x,y=keyed(s1),keyed(s2);diff=[]
++                for k in sorted(x.keys()|y.keys()):
++                    old=x.get(k);new=y.get(k)
++                    same_version=bool(old and new and old["version"]==new["version"])
++                    diff.append({"screener_id":k[0],"family":k[1],"lane":k[2],
++                                 "before_present":old is not None,"after_present":new is not None,
++                                 "pm_routable":_change(old["pm_routable"] if same_version else None,new["pm_routable"] if same_version else None),
++                                 "read_only":_change(old["read_only"] if same_version else None,new["read_only"] if same_version else None)})
++                changes["specialist_lanes"]={"status":"OBSERVED_RETAINED_LANE_MEMBERSHIP_NOT_UPSTREAM_CENSUS","differences":diff}
++            if changes["pm_action"]["changed"] is True: review.append("RECORDED_PM_ACTION_CHANGED")
++            if changes["equity_execution_blocker"]["changed"] is True: review.append("RECORDED_EQUITY_BLOCKER_CHANGED")
++            if changes["core_signals"]["status"]!="UNVERIFIED" and (changes["core_signals"]["added"] or changes["core_signals"]["removed"]):
++                review.append("REPORTED_CORE_SIGNAL_LABELS_CHANGED")
++            if changes["numeric_entry_blockers"]["status"]!="UNVERIFIED" and (changes["numeric_entry_blockers"]["added"] or changes["numeric_entry_blockers"]["removed"]):
++                review.append("REPORTED_NUMERIC_BLOCKERS_CHANGED")
++        else:
++            chronology="AMBIGUOUS_OR_REVERSED_CYCLE_CLOCKS"
++    complete=bool(changes is not None and before["pm"]["status"]==after["pm"]["status"]=="OBSERVED"
++                  and all(x["core"]["status"] in ("OBSERVED","NOT_IN_RETAINED_BATCH") and
++                          x["specialist"]["status"] in ("OBSERVED","NOT_IN_RETAINED_BATCH") and
++                          x["pm"]["source_readback_status"]=="VERIFIED" for x in (before,after)))
++    status="OBSERVED_SCOPE_ONLY" if complete else "PARTIAL" if before or after else "UNAVAILABLE"
++    return {"ok":bool(before or after),"before_cycle_id":before_cycle_id,"after_cycle_id":after_cycle_id,"ticker":ticker,
++            "display_receipt":{"version":VERSION,"scope":SCOPE,"status":status,"observed_at":now.isoformat(),
++                               "read_only":True,"execution_effect":"none","provider_calls":0,"population_complete":False,
++                               "chronology":chronology,"before_source":bs,"after_source":as_,
++                               "original_lane_readback_verified":bool(before and after and before["pm"]["source_readback_status"]==after["pm"]["source_readback_status"]=="VERIFIED"),
++                               "observation_readback_source":source_readback},
++            "before":before,"after":after,"changes":changes,"review_labels":review,
++            "limitations":["SAVED_OBSERVATIONS_NOT_CURRENT_DECISIONS","REPORTED_DIFFERENCES_NOT_CAUSAL_ATTRIBUTION",
++                           "SOURCE_LINEAGE_WRITE_ACK_REQUIRES_INDEPENDENT_READBACK","NO_PRICE_RETURN_WITHOUT_COMMON_BASIS",
++                           "NO_RECOMMENDATION_OR_AUTOMATED_ACTION"]}
+diff --git a/backend/services/early_finding.py b/backend/services/early_finding.py
+--- a/backend/services/early_finding.py
++++ b/backend/services/early_finding.py
+@@ -2,6 +2,7 @@
+ from datetime import datetime, timezone
+ import math
+ import re
++from collections import Counter
+ from zoneinfo import ZoneInfo
+ 
+ from .market_dates import is_trading_day
+@@ -105,9 +106,26 @@
+     invalid = duplicates = 0
+     snapshots = {}
+     timing_by_snapshot = {}
++    cycle_candidates = {}
++    cycle_counts = Counter()
++    duplicate_hits = set()
+     for doc in scans:
+         at = instant(doc.get("finished_at")) if isinstance(doc, dict) else None
+-        if not at or at > now or not isinstance(doc.get("results"), list):
++        if not at or at > now:
++            invalid += 1
++            continue
++        cycle = doc.get("cycle_id")
++        cycle = cycle if isinstance(cycle,str) and re.fullmatch(r"[A-Za-z0-9_.:+-]{1,200}",cycle) else None
++        if cycle is not None:
++            cycle_counts[cycle] += 1
++        if at in cycle_candidates:
++            # A same-clock duplicate cannot authorize an exact-cycle link,
++            # even if its displayed candidate evidence happens to agree.
++            cycle_candidates[at] = None
++        else:
++            cycle_candidates[at] = cycle
++        if not isinstance(doc.get("results"), list):
++            cycle_candidates[at]=None
+             invalid += 1
+             continue
+         timing = _core_timing(doc.get("core_stage_timing_receipt"), at, now)
+@@ -126,6 +144,7 @@
+             event = evidence(row, at)
+             if ticker in hits:
+                 duplicates += 1
++                duplicate_hits.add((at,ticker))
+                 if event != hits[ticker]:
+                     hits[ticker]["conflict"] = True
+                     hits[ticker]["screen"] = "Unknown"
+@@ -135,6 +154,8 @@
+     for index, at in enumerate(sorted(snapshots, reverse=True)):
+         for ticker, event in snapshots[at].items():
+             day = at.astimezone(ET).date()
++            cycle=cycle_candidates.get(at)
++            event["cycle_id"] = cycle if cycle and cycle_counts[cycle]==1 and (at,ticker) not in duplicate_hits else None
+             event.update(index=index, period="Earlier" if day < today else (
+                 "Current session" if session else "Off session" if session is False else "Unknown"))
+             history.setdefault(ticker, []).append(event)
+@@ -170,6 +191,6 @@
+         scans = await collection.early_finding_window(WINDOW)
+     else:
+         scans = await collection.find(
+-            {}, {"_id": 0, "finished_at": 1, "results": 1, "core_stage_timing_receipt": 1}
++            {}, {"_id": 0, "finished_at": 1, "cycle_id":1, "results": 1, "core_stage_timing_receipt": 1}
+         ).sort("finished_at", -1).limit(WINDOW).to_list(WINDOW)
+     return project(scans, datetime.now(timezone.utc))
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -715,6 +715,28 @@
+             raise ValueError("Loss leak window exceeded")
+         return [_decode_payload(row) for row in rows]
+ 
++    async def decision_diff_observations(self, observation_ids):
++        """Exact readback for at most two immutable observation references."""
++        import re
++        if (self.name!="strategy_observations" or not isinstance(observation_ids,list)
++                or not 1<=len(observation_ids)<=2 or len(set(observation_ids))!=len(observation_ids)
++                or any(not isinstance(i,str) or not re.fullmatch(r"[a-f0-9]{32}",i) for i in observation_ids)):
++            raise ValueError("Invalid decision diff observation scope")
++        if not schema_ready() or _pool is None:
++            raise RuntimeError("Decision diff storage unavailable")
++        pool=_pool
++        params=[self.name]
++        predicate,exact=_sql_filter({"observation_id":{"$in":observation_ids}},params)
++        if not exact:
++            raise RuntimeError("Decision diff observation scope not SQL exact")
++        params.extend([0,2*len(observation_ids)+1])
++        _read_stats["reads"]+=1
++        async with pool.acquire() as conn:
++            rows=await conn.fetch(
++                f"select payload from cc_collection_snapshots where collection=$1 and ({predicate}) "
++                f"offset ${len(params)-1} limit ${len(params)}",*params)
++        return [_decode_payload(row) for row in rows]
++
+     async def opportunity_read_window(self, cycle_id, *, order_ids=None):
+         """Exact bounded passive display read; never initialize/reconnect storage.
+ 
+@@ -808,6 +830,7 @@
+                 select case when jsonb_typeof(s.payload) = 'object' then
+                     jsonb_build_object(
+                         'finished_at', s.payload -> 'finished_at',
++                        'cycle_id', s.payload -> 'cycle_id',
+                         'core_stage_timing_receipt', s.payload -> 'core_stage_timing_receipt',
+                         'results', case when jsonb_typeof(s.payload -> 'results') = 'array' then
+                             coalesce((
+diff --git a/backend/tests/test_decision_diff_j118.py b/backend/tests/test_decision_diff_j118.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_decision_diff_j118.py
+@@ -0,0 +1,164 @@
++from copy import deepcopy
++from datetime import datetime,timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import httpx
++import pytest
++import server
++from services import decision_diff as diff, early_finding, shadow_lineage as sl, postgres_store as store, public_api, portfolio_manager
++from test_audit_logs_passive_projection_j114 import Wire
++
++BEFORE="synthetic-before"
++AFTER="synthetic-after"
++T1="2026-12-01T14:00:00+00:00"
++T2="2026-12-01T15:00:00+00:00"
++NOW=datetime(2026,12,1,18,tzinfo=timezone.utc)
++
++
++def fixture():
++    scans=[];obs=[]
++    for i,(cycle,at,action,score,price,signals) in enumerate([
++        (BEFORE,T1,"WATCH",5,10,["short_interest","news"]),
++        (AFTER,T2,"STARTER",7,12,["news","earnings"])]):
++        observation={"cycle_id":cycle,"ticker":"ABC","screener_id":"CORE","observed_at":at,
++                     "observation_id":sl._identity(cycle,"ABC","CORE"),"entry_price":price,
++                     "entry_quote_timestamp":at,"entry_price_source":"Public","strategy_version":"core-v1",
++                     "signals":signals}
++        ref=sl.write_reference(observation,SimpleNamespace(upserted_id="synthetic"))
++        obs.append(observation)
++        p={"ticker":"ABC","action":action,"pm_score":score*10,"scoring_version":"pm_points_v1",
++           "source_scan":"CORE","signals":signals,"price":price,
++           "price_evidence":{"source":"Public","provider_timestamp":at},
++           "numeric_score_evidence":{"version":"pm_numeric_evidence_v1","fields":{"risk_score":{"status":"MISSING" if i==0 else "REPORTED","value":None if i==0 else 30}},
++                                     "entry_blockers":["risk_score"] if i==0 else []},
++           "source_observation_lineage":{"status":"WRITE_ACKNOWLEDGED_READBACK_REQUIRED","reference":ref},
++           "entry_reprice_contract":{"schema":"pm_entry_reprice_v2","ticker":"ABC","frozen_at":at,"score":score*10,
++                "profile":{"starter_score":60,"starter_rr":2,"accumulate_score":80,"accumulate_rr":3,"watch_score":40}},
++           "equity_execution_blocker":"Public cash buying power unavailable" if i==0 else None,
++           "pre_execution_action":"STARTER","regime":"green","target_is_proxy":False}
++        scanner={"version":"v1","screener_id":"lottery","family":"LOTTERY","lane":"PULLBACK",
++                 "pm_routable":i==1,"read_only":i==0}
++        scans.append({"cycle_id":cycle,"finished_at":at,"results":[{"ticker":"ABC","signals":signals,"price":price,
++             "price_source":"Public","price_timestamp":at,"price_fresh":i==1,"signal_score":score,
++             "signal_score_basis":{"source":"CLAUDE_MODEL","version":"claude_model_receipt_v1","scope":"core",
++                    "ticker":"ABC","final_scanner_signal_score":score,"fy_multiplier_applied":False}}],
++             "strategy_payload":{"scan_finished_at":at,"generated_at":at,"candidates":[{"ticker":"ABC","source_scan":"lottery",
++                  "strategy_scanner":scanner,"signals":signals,"pm_routable":i==1,"read_only":i==0,
++                  "source_numeric_evidence":{"entry_blockers":[]}}]},
++             "pm_payload":{"scan_finished_at":at,"generated_at":at,"mode":"BALANCED","ruleset":{"ruleset_id":"r1"},"recommendations":[p]}})
++    return {"scan_results":scans,"strategy_observations":obs}
++
++
++async def route(m,docs=None,*,query=None,offline=False,fail=None,status=200):
++    w=Wire(m,docs if docs is not None else fixture(),fail)
++    m.setattr(store,"_schema_ready",not offline)
++    init=AsyncMock(side_effect=AssertionError("no schema initialize"));m.setattr(store,"init_schema",init)
++    db=SimpleNamespace(scan_results=store.PostgresCollection("scan_results"),strategy_observations=store.PostgresCollection("strategy_observations"))
++    m.setattr(diff,"get_db",lambda:db);m.setattr(server,"_auth_required",lambda:False)
++    provider=AsyncMock(side_effect=AssertionError("no provider"));m.setattr(public_api.PublicAPIClient,"_request",provider)
++    def prohibited(*args,**kwargs):raise AssertionError("no PM evaluation")
++    m.setattr(portfolio_manager,"evaluate_rows",prohibited)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://test.invalid") as c:
++        r=await c.get("/api/scan/decision_diff",params=query or {"before_cycle_id":BEFORE,"after_cycle_id":AFTER,"ticker":"ABC"})
++    assert r.status_code==status,r.text
++    assert not init.await_count and not provider.await_count
++    assert "_reference" not in r.text and "fingerprint" not in r.text
++    return r.json(),w
++
++
++@pytest.mark.asyncio
++async def test_exact_ordered_cycles_pm_action_and_gates_and_verified_same_source_score(monkeypatch):
++    d,w=await route(monkeypatch)
++    assert d["display_receipt"]["status"]=="OBSERVED_SCOPE_ONLY" and len(w.reads)==3
++    assert d["display_receipt"]["original_lane_readback_verified"] is True
++    assert d["changes"]["pm_action"]=={"status":"OBSERVED_RECORDED_DIFFERENCE","before":"WATCH","after":"STARTER","changed":True}
++    assert d["changes"]["equity_execution_blocker"]["before"]=="CASH_UNAVAILABLE"
++    assert d["changes"]["equity_execution_blocker"]["after"]=="NONE_RECORDED"
++    assert d["changes"]["core_signals"]["added"]==["earnings"] and d["changes"]["core_signals"]["removed"]==["short_interest"]
++    assert d["changes"]["core_score"]["delta"]==2 and d["changes"]["pm_score"]["delta"]==20
++    assert d["changes"]["price_return_pct"] is None
++    assert d["before"]["core"]["price"]["value"]==10 and d["after"]["core"]["price"]["value"]==12
++    assert d["changes"]["specialist_lanes"]["differences"][0]["pm_routable"]["changed"] is True
++
++
++@pytest.mark.asyncio
++async def test_tampered_source_observation_keeps_recorded_actions_but_no_pm_delta(monkeypatch):
++    docs=fixture();docs["strategy_observations"][1]["entry_price"]=99
++    d,w=await route(monkeypatch,docs)
++    assert d["changes"]["pm_action"]["changed"] is True and d["changes"]["pm_score"]["delta"] is None
++    assert d["after"]["pm"]["source_readback_status"]=="AMBIGUOUS_OR_UNVERIFIED"
++
++
++@pytest.mark.asyncio
++async def test_mixed_scoring_source_and_ruleset_no_numeric_delta(monkeypatch):
++    docs=fixture();a=docs["scan_results"][1]
++    a["results"][0]["signal_score_basis"]["source"]="DETERMINISTIC_FALLBACK"
++    a["pm_payload"]["ruleset"]["ruleset_id"]="changed"
++    d,w=await route(monkeypatch,docs)
++    assert d["changes"]["core_score"]["delta"] is None and d["changes"]["pm_score"]["delta"] is None
++    assert d["changes"]["core_score"]["after"]==7 and d["changes"]["pm_score"]["after"]==70
++
++
++@pytest.mark.asyncio
++async def test_wrong_pm_snapshot_clock_and_duplicate_core_no_inferred_decision(monkeypatch):
++    docs=fixture();a=docs["scan_results"][1]
++    a["pm_payload"]["scan_finished_at"]=T1;a["results"].append(deepcopy(a["results"][0]))
++    d,w=await route(monkeypatch,docs)
++    assert d["after"]["core"]["status"]=="AMBIGUOUS" and d["after"]["pm"]["status"]=="UNVERIFIED"
++    assert d["changes"]["pm_action"]["changed"] is None and d["changes"]["core_signals"]["added"] is None
++    assert d["display_receipt"]["status"]=="PARTIAL"
++
++
++@pytest.mark.asyncio
++async def test_duplicate_cycle_and_offline_no_latest_by_ticker(monkeypatch):
++    docs=fixture();docs["scan_results"].append(deepcopy(docs["scan_results"][0]))
++    d,w=await route(monkeypatch,docs)
++    assert d["before"] is None and d["changes"] is None
++    assert d["display_receipt"]["before_source"]["status"]=="AMBIGUOUS"
++
++
++@pytest.mark.asyncio
++async def test_reversed_or_same_cycle_clock_no_comparison(monkeypatch):
++    d,w=await route(monkeypatch,query={"before_cycle_id":AFTER,"after_cycle_id":BEFORE,"ticker":"ABC"})
++    assert d["changes"] is None and d["review_labels"]==[]
++    assert d["display_receipt"]["chronology"]=="AMBIGUOUS_OR_REVERSED_CYCLE_CLOCKS"
++
++
++@pytest.mark.asyncio
++async def test_candidate_absent_does_not_infer_market_exclusion(monkeypatch):
++    docs=fixture();docs["scan_results"][1]["results"]=[];docs["scan_results"][1]["strategy_payload"]["candidates"]=[]
++    d,w=await route(monkeypatch,docs)
++    assert d["after"]["core"]["status"]=="NOT_IN_RETAINED_BATCH"
++    assert d["changes"]["core_membership"]["changed"] is True
++    assert d["changes"]["core_signals"]["removed"] is None
++
++
++@pytest.mark.asyncio
++async def test_offline_and_invalid_scope_no_reads(monkeypatch):
++    d,w=await route(monkeypatch,offline=True)
++    assert d["display_receipt"]["status"]=="UNAVAILABLE" and not w.reads
++
++
++@pytest.mark.asyncio
++async def test_invalid_same_cycle_id_rejected(monkeypatch):
++    d,w=await route(monkeypatch,query={"before_cycle_id":BEFORE,"after_cycle_id":BEFORE,"ticker":"ABC"},status=422)
++    assert not w.reads
++
++
++@pytest.mark.asyncio
++async def test_readback_unavailable_does_not_erase_recorded_actions(monkeypatch):
++    d,w=await route(monkeypatch,fail="strategy_observations")
++    assert d["changes"]["pm_action"]["changed"] is True and d["changes"]["pm_score"]["delta"] is None
++    assert d["display_receipt"]["original_lane_readback_verified"] is False
++
++
++def test_early_finding_cycle_link_unique_or_withheld_not_new_discovery():
++    docs=fixture()["scan_results"]
++    d=early_finding.project(docs,NOW)
++    assert [e["cycle_id"] for e in d["rows"][0]["events"]]==[AFTER,BEFORE]
++    assert len(d["rows"])==1 and d["latest_count"]==1
++    ambiguous=early_finding.project([docs[0],deepcopy(docs[0]),docs[1]],NOW)
++    assert ambiguous["rows"][0]["events"][1]["cycle_id"] is None
++    duplicate=deepcopy(docs[1]);duplicate["results"].append(deepcopy(duplicate["results"][0]))
++    d=early_finding.project([docs[0],duplicate],NOW)
++    assert d["rows"][0]["events"][0]["cycle_id"] is None and d["latest_count"]==1
+diff --git a/backend/tests/test_early_finding.py b/backend/tests/test_early_finding.py
+--- a/backend/tests/test_early_finding.py
++++ b/backend/tests/test_early_finding.py
+@@ -192,5 +192,5 @@
+     collection.find.return_value = cursor
+     result = await read(SimpleNamespace(scan_results=collection))
+     assert result["latest_core_timing"]["elapsed_sec"] == 12.5
+-    collection.find.assert_called_once_with({}, {"_id": 0, "finished_at": 1, "results": 1, "core_stage_timing_receipt": 1})
++    collection.find.assert_called_once_with({}, {"_id": 0, "finished_at": 1, "cycle_id":1, "results": 1, "core_stage_timing_receipt": 1})
+     cursor.to_list.assert_awaited_once_with(WINDOW)
+diff --git a/backend/tests/test_early_finding_window_projection.py b/backend/tests/test_early_finding_window_projection.py
+--- a/backend/tests/test_early_finding_window_projection.py
++++ b/backend/tests/test_early_finding_window_projection.py
+@@ -12,7 +12,7 @@
+ from services import postgres_store as pg
+ 
+ NOW = datetime(2026, 12, 29, 16, tzinfo=timezone.utc)
+-TOP = ("finished_at", "results", "core_stage_timing_receipt")
++TOP = ("finished_at", "cycle_id", "results", "core_stage_timing_receipt")
+ ROW = ("ticker", "symbol", "signals", "signal_score", "price", "price_timestamp",
+        "price_source", "price_warning", "price_fresh", "short_summary")
+ SHORT = ("average_volume", "source", "short_float_pct")
+diff --git a/frontend/src/components/DecisionDiff.jsx b/frontend/src/components/DecisionDiff.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/DecisionDiff.jsx
+@@ -0,0 +1,96 @@
++import {useEffect,useRef,useState} from "react";
++import axios from "axios";
++import {API} from "../config";
++import {displaySessionIdentity} from "../hooks/displaySessionIdentity";
++import {decisionChoices,projectDecisionDiff} from "./DecisionDiffReceipt";
++import {tokens} from "./CrtShell";
++const control={background:tokens.cardBg,color:tokens.labelLight,border:tokens.hairline,padding:"7px 10px",maxWidth:"100%",minWidth:0};
++const grid={display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,175px),1fr))",gap:8};
++const human=v=>typeof v==="string"?v.replaceAll("_"," "):v==null?"Unknown":typeof v==="boolean"?v?"Yes":"No":String(v);
++const tags=v=>v===null?"Unknown":v.length?v.map(human).join(" · "):"None recorded";
++const mark=v=>v?"$"+v.value+" · "+v.source+" · "+v.at+" · freshness "+human(v.fresh):"Unknown";
++const cell={border:tokens.hairline,padding:8,minWidth:0,overflowWrap:"anywhere"};
++function Pair({name,change}){
++ return <div style={cell}><strong>{name}</strong><div>{human(change.before)} → {human(change.after)}</div><div>{human(change.status)}{change.changed!=null?" · "+(change.changed?"Changed":"Unchanged"):""}</div></div>;
++}
++function Labels({name,change}){return <div style={cell}><strong>{name}</strong><div>{human(change.status)}</div><div>Added: {tags(change.added)}</div><div>Removed: {tags(change.removed)}</div><div>Retained: {tags(change.unchanged)}</div></div>}
++function Score({name,change}){return <div style={cell}><strong>{name}</strong><div>{human(change.before)} → {human(change.after)}</div><div>{change.delta==null?"Delta unknown":(change.delta>=0?"+":"")+change.delta+" recorded points"}</div><div>{human(change.status)} · Not model validation</div></div>}
++function Snapshot({title,side}){return <div style={cell}>
++ <b>{title}</b>{!side?<div>Saved cycle unavailable.</div>:<>
++ <div>{side.cycle} · {side.scan}</div>
++ <div>Core membership: {human(side.core.status)}</div>
++ <div>Recorded Core tags: {tags(side.core.signals??null)}</div>
++ <div>Core score: {human(side.core.score?.value)}</div>
++ <div>Core retained mark: {mark(side.core.price)}</div>
++ <div>Specialist membership: {human(side.specialist.status)}</div>
++ <div>PM batch clock: {human(side.pm.at)}</div>
++ <div>Saved PM action: {human(side.pm.action)} · pre-execution: {human(side.pm.pre)}</div>
++ <div>Recorded execution blocker: {human(side.pm.blocker)}</div>
++ <div>PM score: {human(side.pm.score?.value)}</div>
++ <div>PM retained mark: {mark(side.pm.price)}</div>
++ <div>Source readback: {human(side.pm.readback)} · Reported source lane: {human(side.pm.reportedLane)} · version: {human(side.pm.sourceVersion)}</div>
++ <div>Target proxy: {human(side.pm.proxy)}</div>
++ {Object.entries(side.pm.fields||{}).map(([k,v])=><div key={k}>{human(k)}: {human(v)}</div>)}
++ </>}</div>}
++function Result({data}){
++ const d=data.changes;
++ return <div>
++ <div role="status" style={{color:tokens.accent,fontWeight:700}}>{human(data.status)}{data.partial?" · Display projection incomplete":""} · {data.ticker} · as of {data.observed}</div>
++ <div>Read-only saved observations. Not current decisions, individual approvals or causal attribution. No price return (common basis/corporate actions unverified). No order or recommendation.</div>
++ <div>Original source lane readback: {data.readback?"Verified in both retained observations":"Unverified or incomplete"}. Write acknowledgement alone is not proof.</div>
++ <div style={grid}><Snapshot title="BEFORE · SAVED CYCLE" side={data.before}/><Snapshot title="AFTER · SAVED CYCLE" side={data.after}/></div>
++ {!d?<div role="note">Comparison unavailable; distinct ordered cycle evidence not established. No inferred change.</div>:<>
++ <h3 style={{fontSize:12,color:tokens.accent}}>RECORDED DIFFERENCES</h3>
++ <div style={grid}>
++  <Pair name="Core batch membership (not discovery)" change={d.core_membership}/>
++  <Labels name="Core signal labels (not catalyst causality)" change={d.core_signals}/>
++  <Score name="Core score" change={d.core_score}/>
++  <Pair name="Saved PM action" change={d.pm_action}/>
++  <Pair name="Saved pre-execution action" change={d.pre_execution_action}/>
++  <Pair name="Recorded equity execution blocker" change={d.equity_execution_blocker}/>
++  <Labels name="Recorded numeric entry blockers" change={d.numeric_entry_blockers}/>
++  <Score name="PM score" change={d.pm_score}/>
++ </div>
++ <h3 style={{fontSize:12,color:tokens.accent}}>RETAINED SPECIALIST LANES · NOT UPSTREAM CENSUS</h3>
++ {d.specialist_lanes===null?<div>Lane comparison unknown.</div>:d.specialist_lanes.length===0?<div>No matching lanes in the retained scoped batches.</div>:d.specialist_lanes.map(l=><div key={l.name} style={{...cell,marginTop:6}}><b>{l.name}</b><div>Retained membership: {human(l.before)} → {human(l.after)}</div><div style={grid}><Pair name="Recorded PM-routable flag (not approval)" change={l.routable}/><Pair name="Recorded read-only flag" change={l.readOnly}/></div></div>)}
++ </>}
++ <details><summary>Retained source receipts</summary><div style={grid}>{data.sources.map((s,i)=><div key={i} style={cell}>{["Before cycle","After cycle","Original observations"][i]} · {human(s.status)} · {human(s.rows)} row(s)</div>)}</div></details>
++ </div>;
++}
++export default function DecisionDiff({row,receiptClock,blocked,available}){
++ const choices=available?decisionChoices(row,receiptClock,blocked):[];
++ const session=displaySessionIdentity();
++ const identity=JSON.stringify([session,row.ticker,choices]);
++ const [selection,setSelection]=useState({key:null,before:"",after:""}),[view,setView]=useState(null),request=useRef(null);
++ const selected=selection.key===identity?selection:{before:"",after:""},current=view?.key===identity?view:null;
++ const before=choices.find(v=>v.cycle===selected.before),after=choices.find(v=>v.cycle===selected.after);
++ const ordered=before&&after&&before.at<after.at;
++ useEffect(()=>{setSelection({key:null,before:"",after:""});setView(null);return()=>{request.current?.abort();request.current=null;};},[identity]);
++ const close=()=>{request.current?.abort();request.current=null;setView(null);};
++ const choose=(field,value)=>{close();setSelection({...selected,key:identity,[field]:value});};
++ const compare=async()=>{
++  if(!ordered||request.current)return;
++  const controller=new AbortController();request.current=controller;
++  setView({key:identity,loading:true,data:null,error:null});
++  try{
++   const response=await axios.get(API+"/scan/decision_diff",{params:{before_cycle_id:before.cycle,after_cycle_id:after.cycle,ticker:row.ticker},signal:controller.signal,timeout:12000});
++   if(controller.signal.aborted||request.current!==controller||displaySessionIdentity()!==session)return;
++   const data=projectDecisionDiff(response?.data,{before,after,ticker:row.ticker});
++   setView({key:identity,loading:false,data,error:data?null:"Comparison receipt invalid or wrong scope. No change inferred."});
++  }catch{if(!controller.signal.aborted&&request.current===controller&&displaySessionIdentity()===session)setView({key:identity,loading:false,data:null,error:"Saved comparison unavailable. No change inferred."});}
++  finally{if(request.current===controller)request.current=null;}
++ };
++ return <section aria-label={"Decision Diff "+row.ticker} style={{marginTop:12,borderTop:tokens.hairline,paddingTop:8,fontSize:11,lineHeight:1.5,overflowWrap:"anywhere"}}>
++ <strong style={{color:tokens.accent}}>DECISION DIFF · SAVED CYCLES</strong>
++ <div>Choose two exact retained observations from this ticker history, then compare their recorded evidence.</div>
++ {choices.length<2?<div>Fewer than two unambiguous retained cycle links. Comparison unavailable.</div>:<div style={{...grid,marginTop:6}}>
++ {["before","after"].map(k=><label key={k}>{k==="before"?"Before cycle":"After cycle"}<select style={{...control,width:"100%"}} aria-label={k==="before"?"Before cycle":"After cycle"} value={selected[k]} onChange={e=>choose(k,e.target.value)}><option value="">Select saved cycle</option>{choices.map(c=><option key={c.cycle} value={c.cycle}>{c.at} · {c.cycle}</option>)}</select></label>)}
++ <button type="button" style={control} disabled={!ordered||current?.loading} onClick={compare} data-testid="decision-diff-compare">{current?"REFRESH COMPARISON":"COMPARE SAVED CYCLES"}</button>
++ </div>}
++ {before&&after&&!ordered&&<div role="note">Choose distinct cycles with Before earlier than After.</div>}
++ {current&&<div aria-label="Decision Diff comparison" aria-busy={current.loading} style={{marginTop:8}}>
++ {current.loading?<div role="status">Reading two exact saved cycles…</div>:current.error?<div role="alert">{current.error}</div>:<Result data={current.data}/>}
++ <button type="button" style={{...control,marginTop:8}} onClick={close}>CLOSE COMPARISON</button>
++ </div>}
++ </section>;
++}
+diff --git a/frontend/src/components/DecisionDiff.test.jsx b/frontend/src/components/DecisionDiff.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/DecisionDiff.test.jsx
+@@ -0,0 +1,104 @@
++import React,{act} from "react";
++import {createRoot} from "react-dom/client";
++import axios from "axios";
++import {API} from "../config";
++import {displayResource} from "../hooks/useDisplayResource";
++import EarlyFindingPage from "./EarlyFindingPage";
++import {decisionChoices,ambiguousCycleIds,projectDecisionDiff} from "./DecisionDiffReceipt";
++import fixtures from "./DecisionDiffFixture.json";
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn(),defaults:{headers:{common:{}}}}));
++jest.mock("./CrtShell",()=>({tokens:{},CrtShell:({children})=>children,Card:({children,action})=><section>{action}{children}</section>,Stat:({label,value})=><span>{label}: {value}</span>}));
++const early=API+"/scan/early_finding",compare=API+"/scan/decision_diff",now=Date.parse("2026-12-31T00:00:00Z");
++let host,root,serial=0;
++const flush=async()=>{for(let i=0;i<80;i++)await Promise.resolve();};
++const reads=()=>axios.get.mock.calls.filter(([url])=>url===compare);
++const pane=()=>host.querySelector('[aria-label="Decision Diff comparison"]');
++const section=()=>host.querySelector('[aria-label="Decision Diff ABC"]');
++async function render(){await act(async()=>{root.render(<EarlyFindingPage/>);await flush();});}
++async function expand(){
++ const details=[...host.querySelectorAll("details")].find(e=>e.querySelector("summary")?.textContent.includes("ABC"));
++ await act(async()=>{details.open=true;details.dispatchEvent(new Event("toggle",{bubbles:true}));await flush();});
++}
++async function change(label,value){const el=section().querySelector('[aria-label="'+label+'"]');await act(async()=>{el.value=value;el.dispatchEvent(new Event("change",{bubbles:true}));await flush();});}
++async function click(el){await act(async()=>{el.click();await flush();});}
++async function select(before="synthetic-before",after="synthetic-after"){await change("Before cycle",before);await change("After cycle",after);}
++const trigger=()=>section().querySelector('[data-testid="decision-diff-compare"]');
++const scope={ticker:"ABC",before:{cycle:"synthetic-before",at:"2026-12-01T14:00:00.000000Z"},after:{cycle:"synthetic-after",at:"2026-12-01T15:00:00.000000Z"}};
++async function setup(name="full",history=fixtures.early_finding){
++ axios.get.mockImplementation(url=>Promise.resolve({data:url===early?history:fixtures[name]}));
++ await render();
++ expect(reads()).toHaveLength(0);
++ await expand();
++ expect(reads()).toHaveLength(0);
++}
++beforeEach(()=>{
++ jest.useFakeTimers();jest.setSystemTime(now);global.IS_REACT_ACT_ENVIRONMENT=true;localStorage.clear();sessionStorage.clear();
++ axios.defaults.headers.common.Authorization="decision-diff-"+serial++;
++ displayResource("/decision-diff-test-reset").dispose();
++ axios.get.mockReset();axios.post.mockReset();
++ host=document.createElement("div");document.body.append(host);root=createRoot(host);
++});
++afterEach(async()=>{
++ await act(async()=>{root.unmount();await flush();});host.remove();jest.useRealTimers();expect(axios.post).not.toHaveBeenCalled();
++});
++test("actual Early Finding exact selected cycles compare only on explicit click; watch list retained",async()=>{
++ await setup();
++ expect(trigger().disabled).toBe(true);await select();
++ expect(reads()).toHaveLength(0);
++ await click(trigger());
++ expect(reads()).toHaveLength(1);
++ expect(reads()[0][1]).toMatchObject({params:{before_cycle_id:"synthetic-before",after_cycle_id:"synthetic-after",ticker:"ABC"},timeout:12000});
++ const content=pane().textContent;
++ for(const p of ["OBSERVED SCOPE ONLY","WATCH → STARTER","+2 recorded points","+20 recorded points","CASH UNAVAILABLE → NONE RECORDED","Added: earnings","Removed: short interest","No price return","Verified in both retained observations"])expect(content).toContain(p);
++ expect(content).not.toContain("Display projection incomplete");
++ const watch=[...host.querySelectorAll("button")].find(x=>x.textContent==="+ Watch");
++ await click(watch);expect(localStorage.getItem("case-capital.early-finding.watch.v1")).toContain("ABC");
++ await act(async()=>{jest.advanceTimersByTime(60000);await flush();});expect(reads()).toHaveLength(1);
++});
++test.each([["partial","Delta unknown"],["absent_core","NOT IN RETAINED BATCH"],["one_missing","Comparison unavailable"],["unavailable","UNAVAILABLE"]])("actual %s never invents missing changes",async(name,phrase)=>{
++ await setup(name);await select();await click(trigger());expect(pane().textContent).toContain(phrase);
++ expect(pane().textContent).not.toContain("receipt invalid or wrong scope");
++ if(name==="partial")expect(pane().textContent).not.toContain("+20 recorded points");
++ if(name==="absent_core")expect(pane().textContent).toContain("Removed: Unknown");
++});
++test("legacy or duplicate retained identity disabled, no ticker-only fallback",async()=>{
++ const history=JSON.parse(JSON.stringify(fixtures.early_finding));history.rows[0].events[1].cycle_id=null;
++ await setup("full",history);expect(section().textContent).toContain("Comparison unavailable");
++ expect(trigger()).toBeNull();expect(reads()).toHaveLength(0);
++ const row=fixtures.early_finding.rows[0],conflict={...row,events:[...row.events,{...row.events[0]}]};
++ expect(decisionChoices(conflict,fixtures.early_finding.as_of)).toHaveLength(1);
++ const bad=ambiguousCycleIds([row,{ticker:"XYZ",events:[{...row.events[0],at:row.events[1].at}]}]);
++ expect(bad.has("synthetic-after")).toBe(true);
++ expect(decisionChoices(row,fixtures.early_finding.as_of,bad)).toHaveLength(0);
++});
++test("reverse or same pair is disabled and never fetched",async()=>{
++ await setup();await select("synthetic-after","synthetic-before");expect(trigger().disabled).toBe(true);
++ await select("synthetic-before","synthetic-before");expect(trigger().disabled).toBe(true);expect(reads()).toHaveLength(0);
++});
++test("scope change cancels request and ignores late promise; auth A-B-A does not restore comparison",async()=>{
++ await setup();await select();
++ let settle;
++ axios.get.mockImplementation(url=>url===compare?new Promise(resolve=>{settle=resolve;}):Promise.resolve({data:fixtures.early_finding}));
++ await click(trigger());const signal=reads()[0][1].signal;
++ await change("After cycle","synthetic-before");expect(signal.aborted).toBe(true);
++ await act(async()=>{settle({data:fixtures.full});await flush();});expect(pane()).toBeNull();
++ await change("After cycle","synthetic-after");axios.get.mockImplementation(url=>Promise.resolve({data:url===compare?fixtures.full:fixtures.early_finding}));await click(trigger());
++ expect(pane().textContent).toContain("+20 recorded points");
++ const previous=axios.defaults.headers.common.Authorization;axios.defaults.headers.common.Authorization="different";await render();expect(pane()).toBeNull();
++ axios.defaults.headers.common.Authorization=previous;await render();expect(pane()).toBeNull();
++});
++test("failed or wrong exact response explicit unknown; deliberate retry",async()=>{
++ await setup();await select();
++ axios.get.mockImplementation(url=>Promise.resolve({data:url===compare?{...fixtures.full,ticker:"WRONG"}:fixtures.early_finding}));
++ await click(trigger());expect(pane().textContent).toContain("wrong scope");expect(pane().textContent).not.toContain("+20");
++ axios.get.mockImplementation(url=>url===compare?Promise.reject(Error("offline")):Promise.resolve({data:fixtures.early_finding}));
++ await click(trigger());expect(pane().textContent).toContain("Saved comparison unavailable");
++ axios.get.mockImplementation(url=>Promise.resolve({data:url===compare?fixtures.full:fixtures.early_finding}));
++ await click(trigger());expect(pane().textContent).toContain("+20 recorded points");expect(reads()).toHaveLength(3);
++});
++test("receipt exact clocks/read-only and no fabricated price return, with field-level false delta withheld",()=>{
++ const full=fixtures.full;expect(projectDecisionDiff(full,scope,now).partial).toBe(false);
++ for(const v of [{ticker:"BBB"},{after_cycle_id:"wrong"},{display_receipt:{...full.display_receipt,read_only:false}},{display_receipt:{...full.display_receipt,observed_at:"2027-01-01T00:00:00Z"}},{after:{...full.after,scan_finished_at:"2026-12-01T15:00:00.000001Z"}},{changes:{...full.changes,price_return_pct:20}}])expect(projectDecisionDiff({...full,...v},scope,now)).toBeNull();
++ const wrong=projectDecisionDiff({...full,changes:{...full.changes,pm_score:{...full.changes.pm_score,delta:100}}},scope,now);
++ expect(wrong.partial).toBe(true);expect(wrong.changes.pm_score.delta).toBeNull();expect(wrong.changes.core_score.delta).toBe(2);
++});
+diff --git a/frontend/src/components/DecisionDiffFixture.json b/frontend/src/components/DecisionDiffFixture.json
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/DecisionDiffFixture.json
+@@ -0,0 +1 @@
++{"early_finding":{"configured_cadence":{"scope":"SOURCE_CONFIGURATION_ONLY","slots_et":["00:00","08:00","10:00","10:30","12:00","15:00","18:30"],"next_today_at":"2026-12-01T20:00:00+00:00"},"as_of":"2026-12-01T18:00:00+00:00","day":"2026-12-01","session":true,"latest":"2026-12-01T15:00:00+00:00","latest_core_timing":null,"snapshots":2,"invalid":0,"duplicates":0,"latest_count":1,"rows":[{"ticker":"ABC","events":[{"at":"2026-12-01T15:00:00+00:00","signals":["earnings","news"],"screen":"Pass","score":7.0,"price":12.0,"source":"Public","quoted":"2026-12-01T15:00:00+00:00","warning":"","average_volume":null,"volume_source":"","short_float_pct":null,"cycle_id":"synthetic-after","index":0,"period":"Current session"},{"at":"2026-12-01T14:00:00+00:00","signals":["news","short_interest"],"screen":"Pass","score":5.0,"price":10.0,"source":"Public","quoted":"2026-12-01T14:00:00+00:00","warning":"Provider flagged stale","average_volume":null,"volume_source":"","short_float_pct":null,"cycle_id":"synthetic-before","index":1,"period":"Current session"}]}]},"full":{"ok":true,"before_cycle_id":"synthetic-before","after_cycle_id":"synthetic-after","ticker":"ABC","display_receipt":{"version":"DECISION_DIFF_V1","scope":"EXACT_TWO_RETAINED_CYCLES_ONE_TICKER","status":"OBSERVED_SCOPE_ONLY","observed_at":"2026-12-30T23:40:49.595571+00:00","read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"chronology":"OBSERVED_ORDERED_DISTINCT_CYCLES","before_source":{"status":"OBSERVED_RETAINED_EXACT_CYCLE","rows":1},"after_source":{"status":"OBSERVED_RETAINED_EXACT_CYCLE","rows":1},"original_lane_readback_verified":true,"observation_readback_source":{"status":"RETAINED_READBACK_CHECKED","rows":2}},"before":{"cycle_id":"synthetic-before","scan_finished_at":"2026-12-01T14:00:00+00:00","core":{"status":"OBSERVED","basis":"CORE_SNAPSHOT_TICKER_MEMBERSHIP_NOT_FIRST_SEEN","at":"2026-12-01T14:00:00+00:00","signals":["news","short_interest"],"score":{"value":5,"source":"CLAUDE_MODEL","version":"claude_model_receipt_v1","scope":"core","fy_multiplier_applied":false},"price":{"status":"OBSERVED_RETAINED_MARK","value":10,"source":"Public","quote_at":"2026-12-01T14:00:00+00:00","provider_fresh":false,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"}},"specialist":{"status":"OBSERVED","basis":"ATTACHED_SPECIALIST_BATCH_NOT_PM_APPROVAL","at":"2026-12-01T14:00:00+00:00","lanes":[{"screener_id":"lottery","family":"LOTTERY","lane":"PULLBACK","version":"v1","pm_routable":false,"read_only":true,"numeric_blockers":[],"signals":["news","short_interest"]}]},"pm":{"status":"OBSERVED","basis":"SAVED_ATTACHED_PM_TICKER_DECISION_NOT_LANE_AUTHORITY","at":"2026-12-01T14:00:00+00:00","action":"WATCH","pre_execution_action":"STARTER","equity_execution_blocker":"CASH_UNAVAILABLE","numeric_entry_blockers":["risk_score"],"numeric_field_states":{"risk_score":"MISSING"},"source_lineage":"WRITE_ACKNOWLEDGED_READBACK_REQUIRED","reported_source_lane":"CORE","source_readback_status":"VERIFIED","source_strategy_version":"core-v1","score":{"value":50,"version":"pm_points_v1","ruleset_id":"r1","mode":"BALANCED","regime":"green","frozen_profile":{"starter_score":60,"starter_rr":2,"accumulate_score":80,"accumulate_rr":3,"watch_score":40}},"price":{"status":"OBSERVED_RETAINED_MARK","value":10,"source":"Public","quote_at":"2026-12-01T14:00:00+00:00","provider_fresh":null,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"},"target_is_proxy":false}},"after":{"cycle_id":"synthetic-after","scan_finished_at":"2026-12-01T15:00:00+00:00","core":{"status":"OBSERVED","basis":"CORE_SNAPSHOT_TICKER_MEMBERSHIP_NOT_FIRST_SEEN","at":"2026-12-01T15:00:00+00:00","signals":["earnings","news"],"score":{"value":7,"source":"CLAUDE_MODEL","version":"claude_model_receipt_v1","scope":"core","fy_multiplier_applied":false},"price":{"status":"OBSERVED_RETAINED_MARK","value":12,"source":"Public","quote_at":"2026-12-01T15:00:00+00:00","provider_fresh":true,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"}},"specialist":{"status":"OBSERVED","basis":"ATTACHED_SPECIALIST_BATCH_NOT_PM_APPROVAL","at":"2026-12-01T15:00:00+00:00","lanes":[{"screener_id":"lottery","family":"LOTTERY","lane":"PULLBACK","version":"v1","pm_routable":true,"read_only":false,"numeric_blockers":[],"signals":["earnings","news"]}]},"pm":{"status":"OBSERVED","basis":"SAVED_ATTACHED_PM_TICKER_DECISION_NOT_LANE_AUTHORITY","at":"2026-12-01T15:00:00+00:00","action":"STARTER","pre_execution_action":"STARTER","equity_execution_blocker":"NONE_RECORDED","numeric_entry_blockers":[],"numeric_field_states":{"risk_score":"REPORTED"},"source_lineage":"WRITE_ACKNOWLEDGED_READBACK_REQUIRED","reported_source_lane":"CORE","source_readback_status":"VERIFIED","source_strategy_version":"core-v1","score":{"value":70,"version":"pm_points_v1","ruleset_id":"r1","mode":"BALANCED","regime":"green","frozen_profile":{"starter_score":60,"starter_rr":2,"accumulate_score":80,"accumulate_rr":3,"watch_score":40}},"price":{"status":"OBSERVED_RETAINED_MARK","value":12,"source":"Public","quote_at":"2026-12-01T15:00:00+00:00","provider_fresh":null,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"},"target_is_proxy":false}},"changes":{"core_membership":{"status":"OBSERVED_RECORDED_DIFFERENCE","before":"OBSERVED","after":"OBSERVED","changed":false},"core_signals":{"status":"OBSERVED_RECORDED_LABEL_DIFFERENCE","added":["earnings"],"removed":["short_interest"],"unchanged":["news"]},"core_score":{"status":"OBSERVED_SAME_RECORDED_BASIS","before":5,"after":7,"delta":2,"basis":"SAME_RECORDED_METADATA_NOT_CAUSAL_OR_MODEL_VALIDATION"},"pm_action":{"status":"OBSERVED_RECORDED_DIFFERENCE","before":"WATCH","after":"STARTER","changed":true},"pre_execution_action":{"status":"OBSERVED_RECORDED_DIFFERENCE","before":"STARTER","after":"STARTER","changed":false},"equity_execution_blocker":{"status":"OBSERVED_RECORDED_DIFFERENCE","before":"CASH_UNAVAILABLE","after":"NONE_RECORDED","changed":true},"numeric_entry_blockers":{"status":"OBSERVED_RECORDED_LABEL_DIFFERENCE","added":[],"removed":["risk_score"],"unchanged":[]},"pm_score":{"status":"OBSERVED_SAME_RECORDED_BASIS","before":50,"after":70,"delta":20,"basis":"SAME_RECORDED_METADATA_NOT_CAUSAL_OR_MODEL_VALIDATION"},"price_return_pct":null,"price_return_basis":"CORPORATE_ACTION_AND_COMMON_PRICE_BASIS_NOT_VERIFIED","specialist_lanes":{"status":"OBSERVED_RETAINED_LANE_MEMBERSHIP_NOT_UPSTREAM_CENSUS","differences":[{"screener_id":"lottery","family":"LOTTERY","lane":"PULLBACK","before_present":true,"after_present":true,"pm_routable":{"status":"OBSERVED_RECORDED_DIFFERENCE","before":false,"after":true,"changed":true},"read_only":{"status":"OBSERVED_RECORDED_DIFFERENCE","before":true,"after":false,"changed":true}}]}},"review_labels":["RECORDED_PM_ACTION_CHANGED","RECORDED_EQUITY_BLOCKER_CHANGED","REPORTED_CORE_SIGNAL_LABELS_CHANGED","REPORTED_NUMERIC_BLOCKERS_CHANGED"],"limitations":["SAVED_OBSERVATIONS_NOT_CURRENT_DECISIONS","REPORTED_DIFFERENCES_NOT_CAUSAL_ATTRIBUTION","SOURCE_LINEAGE_WRITE_ACK_REQUIRES_INDEPENDENT_READBACK","NO_PRICE_RETURN_WITHOUT_COMMON_BASIS","NO_RECOMMENDATION_OR_AUTOMATED_ACTION"]},"partial":{"ok":true,"before_cycle_id":"synthetic-before","after_cycle_id":"synthetic-after","ticker":"ABC","display_receipt":{"version":"DECISION_DIFF_V1","scope":"EXACT_TWO_RETAINED_CYCLES_ONE_TICKER","status":"PARTIAL","observed_at":"2026-12-30T23:40:49.602261+00:00","read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"chronology":"OBSERVED_ORDERED_DISTINCT_CYCLES","before_source":{"status":"OBSERVED_RETAINED_EXACT_CYCLE","rows":1},"after_source":{"status":"OBSERVED_RETAINED_EXACT_CYCLE","rows":1},"original_lane_readback_verified":false,"observation_readback_source":{"status":"RETAINED_READBACK_CHECKED","rows":2}},"before":{"cycle_id":"synthetic-before","scan_finished_at":"2026-12-01T14:00:00+00:00","core":{"status":"OBSERVED","basis":"CORE_SNAPSHOT_TICKER_MEMBERSHIP_NOT_FIRST_SEEN","at":"2026-12-01T14:00:00+00:00","signals":["news","short_interest"],"score":{"value":5,"source":"CLAUDE_MODEL","version":"claude_model_receipt_v1","scope":"core","fy_multiplier_applied":false},"price":{"status":"OBSERVED_RETAINED_MARK","value":10,"source":"Public","quote_at":"2026-12-01T14:00:00+00:00","provider_fresh":false,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"}},"specialist":{"status":"OBSERVED","basis":"ATTACHED_SPECIALIST_BATCH_NOT_PM_APPROVAL","at":"2026-12-01T14:00:00+00:00","lanes":[{"screener_id":"lottery","family":"LOTTERY","lane":"PULLBACK","version":"v1","pm_routable":false,"read_only":true,"numeric_blockers":[],"signals":["news","short_interest"]}]},"pm":{"status":"OBSERVED","basis":"SAVED_ATTACHED_PM_TICKER_DECISION_NOT_LANE_AUTHORITY","at":"2026-12-01T14:00:00+00:00","action":"WATCH","pre_execution_action":"STARTER","equity_execution_blocker":"CASH_UNAVAILABLE","numeric_entry_blockers":["risk_score"],"numeric_field_states":{"risk_score":"MISSING"},"source_lineage":"WRITE_ACKNOWLEDGED_READBACK_REQUIRED","reported_source_lane":"CORE","source_readback_status":"VERIFIED","source_strategy_version":"core-v1","score":{"value":50,"version":"pm_points_v1","ruleset_id":"r1","mode":"BALANCED","regime":"green","frozen_profile":{"starter_score":60,"starter_rr":2,"accumulate_score":80,"accumulate_rr":3,"watch_score":40}},"price":{"status":"OBSERVED_RETAINED_MARK","value":10,"source":"Public","quote_at":"2026-12-01T14:00:00+00:00","provider_fresh":null,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"},"target_is_proxy":false}},"after":{"cycle_id":"synthetic-after","scan_finished_at":"2026-12-01T15:00:00+00:00","core":{"status":"OBSERVED","basis":"CORE_SNAPSHOT_TICKER_MEMBERSHIP_NOT_FIRST_SEEN","at":"2026-12-01T15:00:00+00:00","signals":["earnings","news"],"score":{"value":7,"source":"CLAUDE_MODEL","version":"claude_model_receipt_v1","scope":"core","fy_multiplier_applied":false},"price":{"status":"OBSERVED_RETAINED_MARK","value":12,"source":"Public","quote_at":"2026-12-01T15:00:00+00:00","provider_fresh":true,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"}},"specialist":{"status":"OBSERVED","basis":"ATTACHED_SPECIALIST_BATCH_NOT_PM_APPROVAL","at":"2026-12-01T15:00:00+00:00","lanes":[{"screener_id":"lottery","family":"LOTTERY","lane":"PULLBACK","version":"v1","pm_routable":true,"read_only":false,"numeric_blockers":[],"signals":["earnings","news"]}]},"pm":{"status":"OBSERVED","basis":"SAVED_ATTACHED_PM_TICKER_DECISION_NOT_LANE_AUTHORITY","at":"2026-12-01T15:00:00+00:00","action":"STARTER","pre_execution_action":"STARTER","equity_execution_blocker":"NONE_RECORDED","numeric_entry_blockers":[],"numeric_field_states":{"risk_score":"REPORTED"},"source_lineage":"WRITE_ACKNOWLEDGED_READBACK_REQUIRED","reported_source_lane":"CORE","source_readback_status":"AMBIGUOUS_OR_UNVERIFIED","source_strategy_version":null,"score":{"value":70,"version":"pm_points_v1","ruleset_id":"r1","mode":"BALANCED","regime":"green","frozen_profile":{"starter_score":60,"starter_rr":2,"accumulate_score":80,"accumulate_rr":3,"watch_score":40}},"price":{"status":"OBSERVED_RETAINED_MARK","value":12,"source":"Public","quote_at":"2026-12-01T15:00:00+00:00","provider_fresh":null,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"},"target_is_proxy":false}},"changes":{"core_membership":{"status":"OBSERVED_RECORDED_DIFFERENCE","before":"OBSERVED","after":"OBSERVED","changed":false},"core_signals":{"status":"OBSERVED_RECORDED_LABEL_DIFFERENCE","added":["earnings"],"removed":["short_interest"],"unchanged":["news"]},"core_score":{"status":"OBSERVED_SAME_RECORDED_BASIS","before":5,"after":7,"delta":2,"basis":"SAME_RECORDED_METADATA_NOT_CAUSAL_OR_MODEL_VALIDATION"},"pm_action":{"status":"OBSERVED_RECORDED_DIFFERENCE","before":"WATCH","after":"STARTER","changed":true},"pre_execution_action":{"status":"OBSERVED_RECORDED_DIFFERENCE","before":"STARTER","after":"STARTER","changed":false},"equity_execution_blocker":{"status":"OBSERVED_RECORDED_DIFFERENCE","before":"CASH_UNAVAILABLE","after":"NONE_RECORDED","changed":true},"numeric_entry_blockers":{"status":"OBSERVED_RECORDED_LABEL_DIFFERENCE","added":[],"removed":["risk_score"],"unchanged":[]},"pm_score":{"status":"UNVERIFIED","before":50,"after":70,"delta":null,"basis":"SAME_RECORDED_METADATA_NOT_CAUSAL_OR_MODEL_VALIDATION"},"price_return_pct":null,"price_return_basis":"CORPORATE_ACTION_AND_COMMON_PRICE_BASIS_NOT_VERIFIED","specialist_lanes":{"status":"OBSERVED_RETAINED_LANE_MEMBERSHIP_NOT_UPSTREAM_CENSUS","differences":[{"screener_id":"lottery","family":"LOTTERY","lane":"PULLBACK","before_present":true,"after_present":true,"pm_routable":{"status":"OBSERVED_RECORDED_DIFFERENCE","before":false,"after":true,"changed":true},"read_only":{"status":"OBSERVED_RECORDED_DIFFERENCE","before":true,"after":false,"changed":true}}]}},"review_labels":["RECORDED_PM_ACTION_CHANGED","RECORDED_EQUITY_BLOCKER_CHANGED","REPORTED_CORE_SIGNAL_LABELS_CHANGED","REPORTED_NUMERIC_BLOCKERS_CHANGED"],"limitations":["SAVED_OBSERVATIONS_NOT_CURRENT_DECISIONS","REPORTED_DIFFERENCES_NOT_CAUSAL_ATTRIBUTION","SOURCE_LINEAGE_WRITE_ACK_REQUIRES_INDEPENDENT_READBACK","NO_PRICE_RETURN_WITHOUT_COMMON_BASIS","NO_RECOMMENDATION_OR_AUTOMATED_ACTION"]},"absent_core":{"ok":true,"before_cycle_id":"synthetic-before","after_cycle_id":"synthetic-after","ticker":"ABC","display_receipt":{"version":"DECISION_DIFF_V1","scope":"EXACT_TWO_RETAINED_CYCLES_ONE_TICKER","status":"OBSERVED_SCOPE_ONLY","observed_at":"2026-12-30T23:40:49.606626+00:00","read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"chronology":"OBSERVED_ORDERED_DISTINCT_CYCLES","before_source":{"status":"OBSERVED_RETAINED_EXACT_CYCLE","rows":1},"after_source":{"status":"OBSERVED_RETAINED_EXACT_CYCLE","rows":1},"original_lane_readback_verified":true,"observation_readback_source":{"status":"RETAINED_READBACK_CHECKED","rows":2}},"before":{"cycle_id":"synthetic-before","scan_finished_at":"2026-12-01T14:00:00+00:00","core":{"status":"OBSERVED","basis":"CORE_SNAPSHOT_TICKER_MEMBERSHIP_NOT_FIRST_SEEN","at":"2026-12-01T14:00:00+00:00","signals":["news","short_interest"],"score":{"value":5,"source":"CLAUDE_MODEL","version":"claude_model_receipt_v1","scope":"core","fy_multiplier_applied":false},"price":{"status":"OBSERVED_RETAINED_MARK","value":10,"source":"Public","quote_at":"2026-12-01T14:00:00+00:00","provider_fresh":false,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"}},"specialist":{"status":"OBSERVED","basis":"ATTACHED_SPECIALIST_BATCH_NOT_PM_APPROVAL","at":"2026-12-01T14:00:00+00:00","lanes":[{"screener_id":"lottery","family":"LOTTERY","lane":"PULLBACK","version":"v1","pm_routable":false,"read_only":true,"numeric_blockers":[],"signals":["news","short_interest"]}]},"pm":{"status":"OBSERVED","basis":"SAVED_ATTACHED_PM_TICKER_DECISION_NOT_LANE_AUTHORITY","at":"2026-12-01T14:00:00+00:00","action":"WATCH","pre_execution_action":"STARTER","equity_execution_blocker":"CASH_UNAVAILABLE","numeric_entry_blockers":["risk_score"],"numeric_field_states":{"risk_score":"MISSING"},"source_lineage":"WRITE_ACKNOWLEDGED_READBACK_REQUIRED","reported_source_lane":"CORE","source_readback_status":"VERIFIED","source_strategy_version":"core-v1","score":{"value":50,"version":"pm_points_v1","ruleset_id":"r1","mode":"BALANCED","regime":"green","frozen_profile":{"starter_score":60,"starter_rr":2,"accumulate_score":80,"accumulate_rr":3,"watch_score":40}},"price":{"status":"OBSERVED_RETAINED_MARK","value":10,"source":"Public","quote_at":"2026-12-01T14:00:00+00:00","provider_fresh":null,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"},"target_is_proxy":false}},"after":{"cycle_id":"synthetic-after","scan_finished_at":"2026-12-01T15:00:00+00:00","core":{"status":"NOT_IN_RETAINED_BATCH","basis":"CORE_SNAPSHOT_TICKER_MEMBERSHIP_NOT_FIRST_SEEN","at":null,"signals":null,"score":{"value":null,"source":null,"version":null,"scope":null,"fy_multiplier_applied":null},"price":{"status":"UNVERIFIED","value":null,"source":null,"quote_at":null,"provider_fresh":null,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"}},"specialist":{"status":"NOT_IN_RETAINED_BATCH","basis":"ATTACHED_SPECIALIST_BATCH_NOT_PM_APPROVAL","at":"2026-12-01T15:00:00+00:00","lanes":[]},"pm":{"status":"OBSERVED","basis":"SAVED_ATTACHED_PM_TICKER_DECISION_NOT_LANE_AUTHORITY","at":"2026-12-01T15:00:00+00:00","action":"STARTER","pre_execution_action":"STARTER","equity_execution_blocker":"NONE_RECORDED","numeric_entry_blockers":[],"numeric_field_states":{"risk_score":"REPORTED"},"source_lineage":"WRITE_ACKNOWLEDGED_READBACK_REQUIRED","reported_source_lane":"CORE","source_readback_status":"VERIFIED","source_strategy_version":"core-v1","score":{"value":70,"version":"pm_points_v1","ruleset_id":"r1","mode":"BALANCED","regime":"green","frozen_profile":{"starter_score":60,"starter_rr":2,"accumulate_score":80,"accumulate_rr":3,"watch_score":40}},"price":{"status":"OBSERVED_RETAINED_MARK","value":12,"source":"Public","quote_at":"2026-12-01T15:00:00+00:00","provider_fresh":null,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"},"target_is_proxy":false}},"changes":{"core_membership":{"status":"OBSERVED_RECORDED_DIFFERENCE","before":"OBSERVED","after":"NOT_IN_RETAINED_BATCH","changed":true},"core_signals":{"status":"UNVERIFIED","added":null,"removed":null,"unchanged":null},"core_score":{"status":"UNVERIFIED","before":5,"after":null,"delta":null,"basis":"SAME_RECORDED_METADATA_NOT_CAUSAL_OR_MODEL_VALIDATION"},"pm_action":{"status":"OBSERVED_RECORDED_DIFFERENCE","before":"WATCH","after":"STARTER","changed":true},"pre_execution_action":{"status":"OBSERVED_RECORDED_DIFFERENCE","before":"STARTER","after":"STARTER","changed":false},"equity_execution_blocker":{"status":"OBSERVED_RECORDED_DIFFERENCE","before":"CASH_UNAVAILABLE","after":"NONE_RECORDED","changed":true},"numeric_entry_blockers":{"status":"OBSERVED_RECORDED_LABEL_DIFFERENCE","added":[],"removed":["risk_score"],"unchanged":[]},"pm_score":{"status":"OBSERVED_SAME_RECORDED_BASIS","before":50,"after":70,"delta":20,"basis":"SAME_RECORDED_METADATA_NOT_CAUSAL_OR_MODEL_VALIDATION"},"price_return_pct":null,"price_return_basis":"CORPORATE_ACTION_AND_COMMON_PRICE_BASIS_NOT_VERIFIED","specialist_lanes":{"status":"OBSERVED_RETAINED_LANE_MEMBERSHIP_NOT_UPSTREAM_CENSUS","differences":[{"screener_id":"lottery","family":"LOTTERY","lane":"PULLBACK","before_present":true,"after_present":false,"pm_routable":{"status":"UNVERIFIED","before":null,"after":null,"changed":null},"read_only":{"status":"UNVERIFIED","before":null,"after":null,"changed":null}}]}},"review_labels":["RECORDED_PM_ACTION_CHANGED","RECORDED_EQUITY_BLOCKER_CHANGED","REPORTED_NUMERIC_BLOCKERS_CHANGED"],"limitations":["SAVED_OBSERVATIONS_NOT_CURRENT_DECISIONS","REPORTED_DIFFERENCES_NOT_CAUSAL_ATTRIBUTION","SOURCE_LINEAGE_WRITE_ACK_REQUIRES_INDEPENDENT_READBACK","NO_PRICE_RETURN_WITHOUT_COMMON_BASIS","NO_RECOMMENDATION_OR_AUTOMATED_ACTION"]},"one_missing":{"ok":true,"before_cycle_id":"synthetic-before","after_cycle_id":"synthetic-after","ticker":"ABC","display_receipt":{"version":"DECISION_DIFF_V1","scope":"EXACT_TWO_RETAINED_CYCLES_ONE_TICKER","status":"PARTIAL","observed_at":"2026-12-30T23:40:49.610617+00:00","read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"chronology":"UNVERIFIED","before_source":{"status":"OBSERVED_RETAINED_EXACT_CYCLE","rows":1},"after_source":{"status":"NOT_FOUND","rows":0},"original_lane_readback_verified":false,"observation_readback_source":{"status":"RETAINED_READBACK_CHECKED","rows":1}},"before":{"cycle_id":"synthetic-before","scan_finished_at":"2026-12-01T14:00:00+00:00","core":{"status":"OBSERVED","basis":"CORE_SNAPSHOT_TICKER_MEMBERSHIP_NOT_FIRST_SEEN","at":"2026-12-01T14:00:00+00:00","signals":["news","short_interest"],"score":{"value":5,"source":"CLAUDE_MODEL","version":"claude_model_receipt_v1","scope":"core","fy_multiplier_applied":false},"price":{"status":"OBSERVED_RETAINED_MARK","value":10,"source":"Public","quote_at":"2026-12-01T14:00:00+00:00","provider_fresh":false,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"}},"specialist":{"status":"OBSERVED","basis":"ATTACHED_SPECIALIST_BATCH_NOT_PM_APPROVAL","at":"2026-12-01T14:00:00+00:00","lanes":[{"screener_id":"lottery","family":"LOTTERY","lane":"PULLBACK","version":"v1","pm_routable":false,"read_only":true,"numeric_blockers":[],"signals":["news","short_interest"]}]},"pm":{"status":"OBSERVED","basis":"SAVED_ATTACHED_PM_TICKER_DECISION_NOT_LANE_AUTHORITY","at":"2026-12-01T14:00:00+00:00","action":"WATCH","pre_execution_action":"STARTER","equity_execution_blocker":"CASH_UNAVAILABLE","numeric_entry_blockers":["risk_score"],"numeric_field_states":{"risk_score":"MISSING"},"source_lineage":"WRITE_ACKNOWLEDGED_READBACK_REQUIRED","reported_source_lane":"CORE","source_readback_status":"VERIFIED","source_strategy_version":"core-v1","score":{"value":50,"version":"pm_points_v1","ruleset_id":"r1","mode":"BALANCED","regime":"green","frozen_profile":{"starter_score":60,"starter_rr":2,"accumulate_score":80,"accumulate_rr":3,"watch_score":40}},"price":{"status":"OBSERVED_RETAINED_MARK","value":10,"source":"Public","quote_at":"2026-12-01T14:00:00+00:00","provider_fresh":null,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"},"target_is_proxy":false}},"after":null,"changes":null,"review_labels":[],"limitations":["SAVED_OBSERVATIONS_NOT_CURRENT_DECISIONS","REPORTED_DIFFERENCES_NOT_CAUSAL_ATTRIBUTION","SOURCE_LINEAGE_WRITE_ACK_REQUIRES_INDEPENDENT_READBACK","NO_PRICE_RETURN_WITHOUT_COMMON_BASIS","NO_RECOMMENDATION_OR_AUTOMATED_ACTION"]},"unavailable":{"ok":false,"before_cycle_id":"synthetic-before","after_cycle_id":"synthetic-after","ticker":"ABC","display_receipt":{"version":"DECISION_DIFF_V1","scope":"EXACT_TWO_RETAINED_CYCLES_ONE_TICKER","status":"UNAVAILABLE","observed_at":"2026-12-30T23:40:49.614779+00:00","read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"chronology":"UNVERIFIED","before_source":{"status":"UNAVAILABLE","rows":null},"after_source":{"status":"UNAVAILABLE","rows":null},"original_lane_readback_verified":false,"observation_readback_source":{"status":"NOT_REQUESTED","rows":null}},"before":null,"after":null,"changes":null,"review_labels":[],"limitations":["SAVED_OBSERVATIONS_NOT_CURRENT_DECISIONS","REPORTED_DIFFERENCES_NOT_CAUSAL_ATTRIBUTION","SOURCE_LINEAGE_WRITE_ACK_REQUIRES_INDEPENDENT_READBACK","NO_PRICE_RETURN_WITHOUT_COMMON_BASIS","NO_RECOMMENDATION_OR_AUTOMATED_ACTION"]},"reversed":{"ok":true,"before_cycle_id":"synthetic-after","after_cycle_id":"synthetic-before","ticker":"ABC","display_receipt":{"version":"DECISION_DIFF_V1","scope":"EXACT_TWO_RETAINED_CYCLES_ONE_TICKER","status":"PARTIAL","observed_at":"2026-12-30T23:40:49.628541+00:00","read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"chronology":"AMBIGUOUS_OR_REVERSED_CYCLE_CLOCKS","before_source":{"status":"OBSERVED_RETAINED_EXACT_CYCLE","rows":1},"after_source":{"status":"OBSERVED_RETAINED_EXACT_CYCLE","rows":1},"original_lane_readback_verified":true,"observation_readback_source":{"status":"RETAINED_READBACK_CHECKED","rows":2}},"before":{"cycle_id":"synthetic-after","scan_finished_at":"2026-12-01T15:00:00+00:00","core":{"status":"OBSERVED","basis":"CORE_SNAPSHOT_TICKER_MEMBERSHIP_NOT_FIRST_SEEN","at":"2026-12-01T15:00:00+00:00","signals":["earnings","news"],"score":{"value":7,"source":"CLAUDE_MODEL","version":"claude_model_receipt_v1","scope":"core","fy_multiplier_applied":false},"price":{"status":"OBSERVED_RETAINED_MARK","value":12,"source":"Public","quote_at":"2026-12-01T15:00:00+00:00","provider_fresh":true,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"}},"specialist":{"status":"OBSERVED","basis":"ATTACHED_SPECIALIST_BATCH_NOT_PM_APPROVAL","at":"2026-12-01T15:00:00+00:00","lanes":[{"screener_id":"lottery","family":"LOTTERY","lane":"PULLBACK","version":"v1","pm_routable":true,"read_only":false,"numeric_blockers":[],"signals":["earnings","news"]}]},"pm":{"status":"OBSERVED","basis":"SAVED_ATTACHED_PM_TICKER_DECISION_NOT_LANE_AUTHORITY","at":"2026-12-01T15:00:00+00:00","action":"STARTER","pre_execution_action":"STARTER","equity_execution_blocker":"NONE_RECORDED","numeric_entry_blockers":[],"numeric_field_states":{"risk_score":"REPORTED"},"source_lineage":"WRITE_ACKNOWLEDGED_READBACK_REQUIRED","reported_source_lane":"CORE","source_readback_status":"VERIFIED","source_strategy_version":"core-v1","score":{"value":70,"version":"pm_points_v1","ruleset_id":"r1","mode":"BALANCED","regime":"green","frozen_profile":{"starter_score":60,"starter_rr":2,"accumulate_score":80,"accumulate_rr":3,"watch_score":40}},"price":{"status":"OBSERVED_RETAINED_MARK","value":12,"source":"Public","quote_at":"2026-12-01T15:00:00+00:00","provider_fresh":null,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"},"target_is_proxy":false}},"after":{"cycle_id":"synthetic-before","scan_finished_at":"2026-12-01T14:00:00+00:00","core":{"status":"OBSERVED","basis":"CORE_SNAPSHOT_TICKER_MEMBERSHIP_NOT_FIRST_SEEN","at":"2026-12-01T14:00:00+00:00","signals":["news","short_interest"],"score":{"value":5,"source":"CLAUDE_MODEL","version":"claude_model_receipt_v1","scope":"core","fy_multiplier_applied":false},"price":{"status":"OBSERVED_RETAINED_MARK","value":10,"source":"Public","quote_at":"2026-12-01T14:00:00+00:00","provider_fresh":false,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"}},"specialist":{"status":"OBSERVED","basis":"ATTACHED_SPECIALIST_BATCH_NOT_PM_APPROVAL","at":"2026-12-01T14:00:00+00:00","lanes":[{"screener_id":"lottery","family":"LOTTERY","lane":"PULLBACK","version":"v1","pm_routable":false,"read_only":true,"numeric_blockers":[],"signals":["news","short_interest"]}]},"pm":{"status":"OBSERVED","basis":"SAVED_ATTACHED_PM_TICKER_DECISION_NOT_LANE_AUTHORITY","at":"2026-12-01T14:00:00+00:00","action":"WATCH","pre_execution_action":"STARTER","equity_execution_blocker":"CASH_UNAVAILABLE","numeric_entry_blockers":["risk_score"],"numeric_field_states":{"risk_score":"MISSING"},"source_lineage":"WRITE_ACKNOWLEDGED_READBACK_REQUIRED","reported_source_lane":"CORE","source_readback_status":"VERIFIED","source_strategy_version":"core-v1","score":{"value":50,"version":"pm_points_v1","ruleset_id":"r1","mode":"BALANCED","regime":"green","frozen_profile":{"starter_score":60,"starter_rr":2,"accumulate_score":80,"accumulate_rr":3,"watch_score":40}},"price":{"status":"OBSERVED_RETAINED_MARK","value":10,"source":"Public","quote_at":"2026-12-01T14:00:00+00:00","provider_fresh":null,"basis":"RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN"},"target_is_proxy":false}},"changes":null,"review_labels":[],"limitations":["SAVED_OBSERVATIONS_NOT_CURRENT_DECISIONS","REPORTED_DIFFERENCES_NOT_CAUSAL_ATTRIBUTION","SOURCE_LINEAGE_WRITE_ACK_REQUIRES_INDEPENDENT_READBACK","NO_PRICE_RETURN_WITHOUT_COMMON_BASIS","NO_RECOMMENDATION_OR_AUTOMATED_ACTION"]}}
+diff --git a/frontend/src/components/DecisionDiffReceipt.js b/frontend/src/components/DecisionDiffReceipt.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/DecisionDiffReceipt.js
+@@ -0,0 +1,155 @@
++import {canonicalUtcReceiptClock,browserUtcReceiptClock} from "./UtcReceiptClock";
++const object=v=>v&&typeof v==="object"&&!Array.isArray(v);
++const id=v=>typeof v==="string"&&/^[A-Za-z0-9_.:+-]{1,200}$/.test(v)?v:null;
++const ticker=v=>typeof v==="string"&&/^[A-Z0-9][A-Z0-9.-]{0,11}$/.test(v)?v:null;
++const code=v=>typeof v==="string"&&/^[A-Za-z0-9_.:-]{1,100}$/.test(v)?v:null;
++const num=v=>typeof v==="number"&&Number.isFinite(v)?v:null;
++const bool=v=>typeof v==="boolean"?v:null;
++const labels=v=>Array.isArray(v)&&v.length<=100&&v.every(code)&&new Set(v).size===v.length?[...v].sort():null;
++const actions=["WATCH","STARTER","ACCUMULATE","REJECT"];
++const action=v=>actions.includes(v)?v:null;
++const known=["OBSERVED","NOT_IN_RETAINED_BATCH"];
++const statusSet=[...known,"UNVERIFIED","AMBIGUOUS"];
++const sourceStates=["OBSERVED_RETAINED_EXACT_CYCLE","AMBIGUOUS","NOT_FOUND","UNAVAILABLE","UNVERIFIED_CLOCK","NOT_REQUESTED","UNAVAILABLE_OR_CAPPED","RETAINED_READBACK_CHECKED"];
++const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
++const scoreBasis="SAME_RECORDED_METADATA_NOT_CAUSAL_OR_MODEL_VALIDATION";
++const priceBasis="RETAINED_MARK_NOT_EXECUTABLE_ORDER_OR_SPLIT_ADJUSTED_RETURN";
++const profileFields=["starter_score","starter_rr","accumulate_score","accumulate_rr","watch_score"];
++export function ambiguousCycleIds(rows){
++ const ids=new Map(),clocks=new Map(),bad=new Set();
++ for(const row of rows){
++  for(const e of row.events||[]){
++   const cycle=id(e?.cycle_id),at=canonicalUtcReceiptClock(e?.at);
++   if(!cycle)continue;
++   if(!at||e.conflict===true){bad.add(cycle);continue;}
++   if(ids.has(cycle)&&ids.get(cycle)!==at)bad.add(cycle);
++   else ids.set(cycle,at);
++   if(clocks.has(at)&&clocks.get(at)!==cycle){bad.add(cycle);bad.add(clocks.get(at));}
++   else clocks.set(at,cycle);
++  }
++ }
++ return bad;
++}
++export function decisionChoices(row,receiptClock,blocked=new Set()){
++ const ceiling=canonicalUtcReceiptClock(receiptClock);
++ if(!ticker(row?.ticker)||!Array.isArray(row?.events)||!ceiling)return [];
++ const candidates=row.events.flatMap(e=>{
++   const at=canonicalUtcReceiptClock(e?.at),cycle=id(e?.cycle_id);
++   return cycle&&at&&at<=ceiling&&!blocked.has(cycle)&&e.conflict!==true?[{cycle,at}]:[];
++ });
++ // Exclude every duplicate cycle or clock even if the retained row otherwise looks valid.
++ return candidates.filter(x=>row.events.filter(y=>id(y?.cycle_id)===x.cycle||canonicalUtcReceiptClock(y?.at)===x.at).length===1).sort((a,b)=>b.at.localeCompare(a.at));
++}
++export function projectDecisionDiff(data,scope,now=Date.now()){
++ const r=data?.display_receipt,observed=canonicalUtcReceiptClock(r?.observed_at),current=browserUtcReceiptClock(now);
++ if(!scope||!object(data)||data.before_cycle_id!==scope.before.cycle||data.after_cycle_id!==scope.after.cycle||data.ticker!==scope.ticker||
++   !object(r)||r.version!=="DECISION_DIFF_V1"||r.scope!=="EXACT_TWO_RETAINED_CYCLES_ONE_TICKER"||!["OBSERVED_SCOPE_ONLY","PARTIAL","UNAVAILABLE"].includes(r.status)||
++   !observed||!current||observed>current||r.read_only!==true||r.execution_effect!=="none"||r.provider_calls!==0||r.population_complete!==false||
++   typeof r.original_lane_readback_verified!=="boolean"||!["OBSERVED_ORDERED_DISTINCT_CYCLES","UNVERIFIED","AMBIGUOUS_OR_REVERSED_CYCLE_CLOCKS"].includes(r.chronology))return null;
++ const source=s=>{
++  if(!object(s)||!sourceStates.includes(s.status))return null;
++  if(["UNAVAILABLE","NOT_REQUESTED","UNAVAILABLE_OR_CAPPED"].includes(s.status)?s.rows!==null:!Number.isSafeInteger(s.rows)||s.rows<0)return null;
++  if(["OBSERVED_RETAINED_EXACT_CYCLE","UNVERIFIED_CLOCK"].includes(s.status)&&s.rows!==1||s.status==="NOT_FOUND"&&s.rows!==0||s.status==="AMBIGUOUS"&&s.rows<2)return null;
++  return {status:s.status,rows:s.rows};
++ };
++ const sources=[source(r.before_source),source(r.after_source),source(r.observation_readback_source)];
++ if(sources.some(x=>!x)||sources.slice(0,2).some(x=>!["OBSERVED_RETAINED_EXACT_CYCLE","AMBIGUOUS","NOT_FOUND","UNAVAILABLE","UNVERIFIED_CLOCK"].includes(x.status))||!["NOT_REQUESTED","UNAVAILABLE_OR_CAPPED","RETAINED_READBACK_CHECKED"].includes(sources[2].status))return null;
++ let partial=false;
++ const safeClock=v=>{const t=canonicalUtcReceiptClock(v);return t&&t<=observed?t:null;};
++ function price(v,at){
++  if(!object(v)||v.basis!==priceBasis||v.status!=="OBSERVED_RETAINED_MARK")return null;
++  const quote=safeClock(v.quote_at);
++  if(!quote||!at||quote>at||!(num(v.value)>0)||!code(v.source)){partial=true;return null;}
++  return {value:v.value,source:v.source,at:quote,fresh:bool(v.provider_fresh)};
++ }
++ function stage(v,basis,scan,kind){
++  if(!object(v)||v.basis!==basis||!statusSet.includes(v.status)){partial=true;return {status:"UNVERIFIED",at:null};}
++  const at=safeClock(v.at);
++  if(v.at!=null&&(!at||at<scan||kind==="core"&&at!==scan)||v.status==="OBSERVED"&&!at){partial=true;return {status:"UNVERIFIED",at:null};}
++  return {status:v.status,at};
++ }
++ const laneKey=l=>JSON.stringify([l.screener_id,l.family,l.lane]);
++ function side(v,link,src){
++  if(v===null)return src.status!=="OBSERVED_RETAINED_EXACT_CYCLE"?null:false;
++  if(!object(v)||v.cycle_id!==link.cycle||safeClock(v.scan_finished_at)!==link.at||src.status!=="OBSERVED_RETAINED_EXACT_CYCLE"||src.rows!==1)return false;
++  const scan=link.at,c=v.core,p=v.pm,s=v.specialist;
++  const core=stage(c,"CORE_SNAPSHOT_TICKER_MEMBERSHIP_NOT_FIRST_SEEN",scan,"core");
++  const specialist=stage(s,"ATTACHED_SPECIALIST_BATCH_NOT_PM_APPROVAL",scan);
++  const pm=stage(p,"SAVED_ATTACHED_PM_TICKER_DECISION_NOT_LANE_AUTHORITY",scan);
++  const cs=c?.score,ps=p?.score;
++  core.signals=core.status==="OBSERVED"?labels(c.signals):null;
++  core.score=core.status==="OBSERVED"&&object(cs)&&code(cs.source)&&code(cs.version)&&num(cs.value)!=null?{value:num(cs.value),source:code(cs.source),version:code(cs.version),scope:code(cs.scope),fy_multiplier_applied:bool(cs.fy_multiplier_applied)}:null;
++  core.price=core.status==="OBSERVED"?price(c.price,core.at):null;
++  specialist.lanes=[];
++  if(known.includes(specialist.status)){
++   const lanes=Array.isArray(s.lanes)&&s.lanes.length<=100?s.lanes.flatMap(l=>object(l)&&["screener_id","family","lane","version"].every(k=>code(l[k]))&&bool(l.pm_routable)!=null&&bool(l.read_only)!=null?[{screener_id:l.screener_id,family:l.family,lane:l.lane,version:l.version,pm_routable:l.pm_routable,read_only:l.read_only}]:[]):null;
++   if(!lanes||lanes.length!==s.lanes.length||new Set(lanes.map(laneKey)).size!==lanes.length||(specialist.status==="OBSERVED")!==(lanes.length>0)){specialist.status="UNVERIFIED";partial=true;}else specialist.lanes=lanes;
++  }
++  pm.action=pm.status==="OBSERVED"?action(p.action):null;
++  if(pm.status==="OBSERVED"&&!pm.action){partial=true;pm.status="UNVERIFIED";}
++  pm.pre=pm.status==="OBSERVED"?action(p.pre_execution_action):null;
++  pm.blocker=pm.status==="OBSERVED"&&["EXISTING_POSITION","CASH_UNAVAILABLE","INVALID_PM_ALLOCATION","CASH_INSUFFICIENT","NONE_RECORDED"].includes(p.equity_execution_blocker)?p.equity_execution_blocker:null;
++  pm.numeric=pm.status==="OBSERVED"?labels(p.numeric_entry_blockers):null;
++  pm.fields=pm.status==="OBSERVED"&&object(p.numeric_field_states)?Object.fromEntries(Object.entries(p.numeric_field_states).filter(([k,v])=>code(k)&&["REPORTED","MISSING","INVALID","DEFAULT_PRIOR","UNVERIFIED"].includes(v))):{};
++  pm.lineage=code(p?.source_lineage);
++  pm.reportedLane=code(p?.reported_source_lane);
++  pm.readback=p?.source_readback_status==="VERIFIED"&&pm.lineage==="WRITE_ACKNOWLEDGED_READBACK_REQUIRED"&&pm.reportedLane&&code(p.source_strategy_version)?"VERIFIED":"UNVERIFIED";
++  pm.sourceVersion=pm.readback==="VERIFIED"?p.source_strategy_version:null;
++  pm.proxy=pm.status==="OBSERVED"?bool(p.target_is_proxy):null;
++  pm.price=pm.status==="OBSERVED"?price(p.price,pm.at):null;
++  pm.score=pm.status==="OBSERVED"&&object(ps)&&ps.version==="pm_points_v1"&&["ruleset_id","mode","regime"].every(k=>code(ps[k]))&&num(ps.value)!=null&&object(ps.frozen_profile)&&Object.keys(ps.frozen_profile).length===profileFields.length&&profileFields.every(k=>num(ps.frozen_profile[k])!=null)?{value:ps.value,version:ps.version,ruleset_id:ps.ruleset_id,mode:ps.mode,regime:ps.regime,frozen_profile:Object.fromEntries(profileFields.map(k=>[k,ps.frozen_profile[k]]))}:null;
++  return {cycle:link.cycle,scan,core,specialist,pm};
++ }
++ const before=side(data.before,scope.before,sources[0]),after=side(data.after,scope.after,sources[1]);
++ if(before===false||after===false||data.ok!==!!(before||after))return null;
++ const ordered=!!(before&&after&&before.scan<after.scan);
++ if((r.chronology==="OBSERVED_ORDERED_DISTINCT_CYCLES")!==ordered||(!ordered&&data.changes!==null)||ordered&&!object(data.changes)||r.status==="UNAVAILABLE"&&!!(before||after))return null;
++ let changes=null;
++ const readback=!!(before&&after&&before.pm.readback==="VERIFIED"&&after.pm.readback==="VERIFIED"&&sources[2].status==="RETAINED_READBACK_CHECKED"&&sources[2].rows>=2&&r.original_lane_readback_verified);
++ if(r.original_lane_readback_verified&&!readback)partial=true;
++ if(ordered){
++  const diff=data.changes,b=before,a=after;
++  if(diff.price_return_pct!==null||diff.price_return_basis!=="CORPORATE_ACTION_AND_COMMON_PRICE_BASIS_NOT_VERIFIED")return null;
++  const safeChange=(raw,x,y)=>{
++   const observed=x!=null&&y!=null;const expected={status:observed?"OBSERVED_RECORDED_DIFFERENCE":"UNVERIFIED",before:x,after:y,changed:observed?x!==y:null};
++   if(!object(raw)||!Object.keys(expected).every(k=>raw[k]===expected[k])){partial=true;return {status:"UNVERIFIED",before:x,after:y,changed:null};}
++   return expected;
++  };
++  const safeLabels=(raw,x,y)=>{
++   const expected=x&&y?{status:"OBSERVED_RECORDED_LABEL_DIFFERENCE",added:y.filter(v=>!x.includes(v)),removed:x.filter(v=>!y.includes(v)),unchanged:x.filter(v=>y.includes(v))}:{status:"UNVERIFIED",added:null,removed:null,unchanged:null};
++   if(!object(raw)||!Object.keys(expected).every(k=>same(raw[k],expected[k]))){partial=true;return {status:"UNVERIFIED",added:null,removed:null,unchanged:null};}
++   return expected;
++  };
++  const safeDelta=(raw,x,y,fields,allowed=true)=>{
++   const comparable=allowed&&x&&y&&fields.every(k=>x[k]!=null&&same(x[k],y[k]));
++   const delta=comparable?num(y.value-x.value):null;
++   const expected={status:delta!=null?"OBSERVED_SAME_RECORDED_BASIS":"UNVERIFIED",before:x?.value??null,after:y?.value??null,delta,basis:scoreBasis};
++   if(!object(raw)||!Object.keys(expected).every(k=>raw[k]===expected[k])){partial=true;return {...expected,status:"UNVERIFIED",delta:null};}
++   return expected;
++  };
++  const knownMembership=v=>known.includes(v.status)?v.status:null;
++  changes={
++   core_membership:safeChange(diff.core_membership,knownMembership(b.core),knownMembership(a.core)),
++   core_signals:safeLabels(diff.core_signals,b.core.signals,a.core.signals),
++   core_score:safeDelta(diff.core_score,b.core.score,a.core.score,["source","version","scope","fy_multiplier_applied"]),
++   pm_action:safeChange(diff.pm_action,b.pm.action,a.pm.action),
++   pre_execution_action:safeChange(diff.pre_execution_action,b.pm.pre,a.pm.pre),
++   equity_execution_blocker:safeChange(diff.equity_execution_blocker,b.pm.blocker,a.pm.blocker),
++   numeric_entry_blockers:safeLabels(diff.numeric_entry_blockers,b.pm.numeric,a.pm.numeric),
++   pm_score:safeDelta(diff.pm_score,b.pm.score,a.pm.score,["version","ruleset_id","mode","regime","frozen_profile"],readback&&b.pm.reportedLane===a.pm.reportedLane&&b.pm.sourceVersion===a.pm.sourceVersion),
++   specialist_lanes:null
++  };
++  const ls=diff.specialist_lanes;
++  if(known.includes(b.specialist.status)&&known.includes(a.specialist.status)&&ls?.status==="OBSERVED_RETAINED_LANE_MEMBERSHIP_NOT_UPSTREAM_CENSUS"&&Array.isArray(ls.differences)){
++   const old=new Map(b.specialist.lanes.map(l=>[laneKey(l),l])),fresh=new Map(a.specialist.lanes.map(l=>[laneKey(l),l])),keys=[...new Set([...old.keys(),...fresh.keys()])];
++   if(ls.differences.length===keys.length&&new Set(ls.differences.map(l=>object(l)?laneKey(l):null)).size===keys.length&&ls.differences.every(l=>object(l)&&keys.includes(laneKey(l))&&l.before_present===old.has(laneKey(l))&&l.after_present===fresh.has(laneKey(l)))){
++    changes.specialist_lanes=ls.differences.map(l=>{const key=laneKey(l),x=old.get(key),y=fresh.get(key),comparable=x&&y&&x.version===y.version;return {name:[l.screener_id,l.family,l.lane].join(" / "),before:l.before_present,after:l.after_present,
++     routable:safeChange(l.pm_routable,comparable?x.pm_routable:null,comparable?y.pm_routable:null),readOnly:safeChange(l.read_only,comparable?x.read_only:null,comparable?y.read_only:null)};});
++   }else partial=true;
++  }
++ }
++ const complete=ordered&&readback&&[before,after].every(x=>x.pm.status==="OBSERVED"&&known.includes(x.core.status)&&known.includes(x.specialist.status));
++ const status=r.status==="OBSERVED_SCOPE_ONLY"&&!complete?"PARTIAL":r.status;
++ if(status!==r.status)partial=true;
++ return {ticker:data.ticker,status,observed,partial,chronology:r.chronology,before,after,changes,readback,sources};
++}
+diff --git a/frontend/src/components/EarlyFindingPage.jsx b/frontend/src/components/EarlyFindingPage.jsx
+--- a/frontend/src/components/EarlyFindingPage.jsx
++++ b/frontend/src/components/EarlyFindingPage.jsx
+@@ -1,6 +1,8 @@
+-import { useEffect, useState } from "react";
++import { useEffect, useMemo, useState } from "react";
+ import { API } from "../config";
+ import useDisplayResource from "../hooks/useDisplayResource";
++import DecisionDiff from "./DecisionDiff";
++import { ambiguousCycleIds } from "./DecisionDiffReceipt";
+ import { Card, CrtShell, Stat, tokens } from "./CrtShell";
+ 
+ const { accent, accent2, labelLight, cardBg, hairline } = tokens;
+@@ -83,7 +85,7 @@
+   </select>;
+ }
+ 
+-function Finding({ row, now, watched, toggle, partial }) {
++function Finding({ row, now, watched, toggle, partial, receiptClock, blockedCycles, comparisonAvailable }) {
+   const [expanded, setExpanded] = useState(false);
+   const [hit, prior] = row.events;
+   const returned = prior && prior.index > hit.index + 1 && !partial;
+@@ -112,6 +114,7 @@
+           {row.events.map(e => <div key={e.at} style={{ borderTop: hairline, marginTop: 8, paddingTop: 8 }}>
+             {clock(e.at)} · {e.period} · {e.screen} · {tags(e)} · Score {e.score ?? "—"} · {price(e)} · Quote {clock(e.quoted)}
+           </div>)}
++          <DecisionDiff row={row} receiptClock={receiptClock} blocked={blockedCycles} available={comparisonAvailable}/>
+         </div>}
+       </details>
+       <button style={{ ...control, color: watched ? accent : labelLight }} aria-pressed={watched} onClick={toggle}>{watched ? "Saved" : "+ Watch"}</button>
+@@ -152,7 +155,9 @@
+   }
+   const valid = Array.isArray(data?.rows) && data.rows.every(r =>
+     typeof r?.ticker === "string" && Array.isArray(r.events) && r.events.length && r.events.every(e => Array.isArray(e?.signals)));
+-  const rows = valid ? data.rows : [];
++  const rawRows = data?.rows;
++  const rows = useMemo(() => valid ? rawRows : [], [valid, rawRows]);
++  const blockedCycles = useMemo(() => ambiguousCycleIds(rows), [rows]);
+   const available = valid && data.latest;
+   const currentRead = available && !error;
+   const lanes = [...new Set(rows.flatMap(row => row.events[0].signals))].sort();
+@@ -198,7 +203,7 @@
+         </div>
+         {available && !visible.length && (rows.length ? "No matches for these filters." : data.invalid ? "No usable rows." : "No hits in the saved window.")}
+         {saved && missing.map(t => <div key={t}>{t} · No observation available <button style={control} onClick={() => toggle(t)}>Remove</button></div>)}
+-        {visible.map(row => <Finding key={row.ticker} row={row} now={ageClock} partial={data.invalid} watched={watch.includes(row.ticker)} toggle={() => toggle(row.ticker)}/>)}
++        {visible.map(row => <Finding key={row.ticker} row={row} now={ageClock} partial={data.invalid} receiptClock={data.as_of} blockedCycles={blockedCycles} comparisonAvailable={!!currentRead} watched={watch.includes(row.ticker)} toggle={() => toggle(row.ticker)}/>)}
+       </Card>
+     </div>
+   </CrtShell>;
