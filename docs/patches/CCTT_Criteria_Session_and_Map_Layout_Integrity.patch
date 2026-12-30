@@ -1,0 +1,685 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -2248,52 +2248,9 @@
+ # ─────── Pipeline Criteria (Settings) ───────
+ @api.get("/admin/pipeline_criteria")
+ async def pipeline_criteria():
+-    """Two-box descriptor for the Settings page.
+-    LEFT: static pre-filter rules.
+-    RIGHT: live final-screener weights from the learning engine."""
+-    from services import learning_engine
+-    weights = await learning_engine.get_weights()
+-    # Static description of the pre-filter rules from scanner._aggregate +
+-    # _finalize_signals_and_filter. Kept hard-coded because they ARE the
+-    # source-of-truth in code and there is no DB row to read.
+-    pre_filter = [
+-        {"rule": "2+ signals required", "detail": "Ticker must hit ≥2 distinct signal types before it's enriched"},
+-        {"rule": "Insider cluster buy", "detail": "≥2 insiders bought in last 90d (OpenInsider)"},
+-        {"rule": "High short interest", "detail": "Short float ≥ 10% (Finviz)"},
+-        {"rule": "Upcoming earnings", "detail": "Earnings within next 14 days (Finviz)"},
+-        {"rule": "Gov contract surge", "detail": "30d award total ≥ 1.4× prior 90d avg (USASpending)"},
+-        {"rule": "Congressional buy", "detail": "Recent Congress purchase (curated + Quiver scrape)"},
+-        {"rule": "Unusual options flow", "detail": "Promoted to signal AFTER pre-filter passes; adds to score"},
+-        {"rule": "Concentration win", "detail": "Single award > $20M to mkt-cap < $2B issuer"},
+-        {"rule": "Momentum stack", "detail": "≥3 distinct agencies in 30d, cumulative > $20M"},
+-        {"rule": "Budget surge", "detail": "Agency monthly obligations ≥ 1.5× 3-mo avg"},
+-    ]
+-    final_screener = [
+-        {"key": k, "weight": v, "description": _WEIGHT_DESCRIPTIONS.get(k, "")}
+-        for k, v in sorted(weights.items(), key=lambda x: -x[1])
+-    ]
+-    return {
+-        "pre_filter": pre_filter,
+-        "final_screener": final_screener,
+-        "axiom_score_formula": "Case Score = Σ (signal × live_weight) + bonuses (UNUSUAL_FLOW +2, CALL_SWEEP +3, NARRATIVE_LOCK +20)",
+-    }
+-
+-
+-_WEIGHT_DESCRIPTIONS = {
+-    "insider_cluster_buy":   "Insiders buying in concert (3+ in 90d, > $500k)",
+-    "high_short_interest":   "Short float > 10% — squeeze fuel",
+-    "CONTRACT_SURGE":        "30d gov spend ≥ 1.4× prior 90d avg, > $10M",
+-    "CONGRESSIONAL_BUY":     "Congress disclosure purchase in last 30 days",
+-    "NEW_WINNER":            "First award from agency in 12 months, > $5M",
+-    "CONCENTRATION_WIN":     "Single award > $20M to mkt-cap < $2B issuer",
+-    "MOMENTUM_STACK":        "≥3 agencies in 30d, cumulative > $20M",
+-    "BUDGET_SURGE":          "Agency monthly obligations ≥ 1.5× 3-mo avg",
+-    "UNUSUAL_FLOW":          "Options volume ≥ 3× OI on any single strike",
+-    "CALL_SWEEP":            "Multi-exchange aggressive call sweep detected",
+-    "upcoming_earnings":     "Earnings within 14 days",
+-    "squeeze_bonus":         "Squeeze score ≥ 65 triggers additional weight",
+-    "committee_match_bonus": "Congressional buyer sits on directly relevant committee",
+-}
++    """Passive Core policy and retained/default weight provenance."""
++    from services import pipeline_criteria_display
++    return await pipeline_criteria_display.overview()
+ 
+ 
+ # ─────── PHARMA endpoints ───────
+diff --git a/backend/services/pipeline_criteria_display.py b/backend/services/pipeline_criteria_display.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/pipeline_criteria_display.py
+@@ -0,0 +1,107 @@
++"""Passive, code-scope description of the Core scanner, not strategy authority."""
++from datetime import datetime, timezone
++import math
++
++from . import learning_engine, system_health
++from .db import get_db
++from .option_flow_policy import FLOW_LABELS
++
++SCOPE = "CORE_SCANNER_POLICY_DESCRIPTION_ONLY"
++READ_LIMIT = 101
++GOV_LABELS = frozenset({"CONTRACT_SURGE", "NEW_WINNER", "CONCENTRATION_WIN", "MOMENTUM_STACK", "BUDGET_SURGE"})
++PRE_FILTER = (
++    ("Core candidate pre-filter", "At least two distinct retained signal labels after finalization. Provisional concentration can trigger fundamentals collection before final filtering; unbound one-character symbols are excluded."),
++    ("Insider cluster buy", "OpenInsider reported purchase groups: at least two distinct insiders within 90 days; bounded source discovery, not a completeness claim."),
++    ("High short interest", "Finviz >10% screen membership or measured numeric short float meeting the minimum; missing measurement is not an exact 10%."),
++    ("Upcoming earnings", "Finviz next-week/this-month discovery plus Yahoo 14-day discovery; membership does not verify a release timestamp or reaction."),
++    ("Government award context", "Research only. Current award-search packets do not prove issuer binding, incremental obligation or announcement time; positive labels withheld."),
++    ("Congressional disclosure context", "No verified active source; research fixtures do not populate the scanner's active by_ticker map."),
++    ("Option activity", "Observed scoped contract counts are not signed buying pressure. Unverified flow labels are removed from Core score inputs."),
++    ("Concentration finalize", "Requires a provisional concentration label and finite positive market cap below $2B; current government research-only packets do not supply that label."),
++    ("Narrative Lock", "Measured option flow score >75 required alongside qualifying evidence. Current producer supplies no validated 0–100 flow score; lock unavailable."),
++    ("Execution boundary", "Core discovery and score description only; separate PM and execution policies decide authority."),
++)
++DESCRIPTIONS = {
++    "insider_cluster_buy": "Reported purchase groups; at least two distinct insiders within 90 days.",
++    "high_short_interest": "Finviz measured or screen-membership evidence; not an exact value when unknown.",
++    "upcoming_earnings": "Calendar discovery; publication time and reaction not established by membership.",
++    "squeeze_bonus": "Core learning score adds configured bonus when squeeze score ≥65.",
++    "committee_match_bonus": "Code-level conditional bonus; current Congress active source unavailable.",
++    "CONGRESSIONAL_BUY": "Current Congress active source unavailable; retained/default weight is not active admission.",
++}
++FORMULA = ("Core signal_score: bound model score or deterministic fallback, then conditional fiscal-year overlay. "
++           "Separate learning_score: sum of configured/default weights for retained eligible labels, plus "
++           "committee-match and squeeze ≥65 bonuses when present. Unsigned option flow labels excluded. "
++           "Narrative Lock score overlay requires unavailable verified flow measurement. No PM approval implied.")
++
++
++def _finite(value):
++    try:
++        return type(value) in (int, float) and math.isfinite(value)
++    except OverflowError:
++        return False
++
++
++def _description(key):
++    if key in FLOW_LABELS:
++        return "Legacy unsigned activity weight; excluded from Core learning score."
++    if key in GOV_LABELS:
++        return "Stored/default reference weight; current government source research only."
++    return DESCRIPTIONS.get(key, "Configured strategy label; strategy-specific qualification is outside this Core descriptor.")
++
++
++async def overview():
++    defaults = learning_engine.DEFAULT_WEIGHTS
++    now = datetime.now(timezone.utc).isoformat()
++    state = "UNAVAILABLE"
++    rows = []
++    if system_health.display_database_initialized():
++        try:
++            result = await get_db().learning_weights.find({}, {"_id": 0, "weight_key": 1, "current_value": 1}).to_list(READ_LIMIT)
++            if isinstance(result, list):
++                rows = result[:READ_LIMIT]
++                state = "PARTIAL" if len(result) >= READ_LIMIT else "RETAINED_READ"
++            else:
++                state = "MALFORMED"
++        except Exception:
++            state = "READ_FAILED"
++    values = {}
++    invalid = set()
++    ignored = 0
++    for row in rows:
++        key = row.get("weight_key") if isinstance(row, dict) else None
++        if not isinstance(key, str) or key not in defaults:
++            ignored += 1
++            continue
++        value = row.get("current_value")
++        if key in values or key in invalid or not _finite(value):
++            values.pop(key, None)
++            invalid.add(key)
++        else:
++            values[key] = value
++    complete = state == "RETAINED_READ"
++    if complete and (invalid or ignored):
++        state = "PARTIAL"
++    final = []
++    for key, policy in defaults.items():
++        # A bounded/failed read cannot establish absence or the absence of duplicates.
++        # A returned value from a complete cohort is either retained or explicitly unknown.
++        if complete and key in values:
++            value = values[key]
++            source = "RETAINED"
++        elif complete and key not in invalid:
++            value = policy["value"]
++            source = "CODE_DEFAULT_NO_RETAINED_ROW"
++        else:
++            value = policy["value"]
++            source = "REFERENCE_DEFAULT_UNVERIFIED"
++        final.append({"key": key, "weight": value, "weight_source": source, "description": _description(key)})
++    return {
++        "scope": SCOPE, "execution_authority": False,
++        "display_receipt": {"scope": SCOPE, "observed_at": now, "state": state,
++                            "read_count": len(rows), "invalid_key_count": len(invalid),
++                            "ignored_row_count": ignored, "execution_authority": False},
++        "pre_filter": [{"rule": key, "detail": value} for key, value in PRE_FILTER],
++        "final_screener": sorted(final, key=lambda row: -row["weight"]),
++        "axiom_score_formula": FORMULA,
++    }
+diff --git a/backend/tests/test_pipeline_criteria_display.py b/backend/tests/test_pipeline_criteria_display.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_pipeline_criteria_display.py
+@@ -0,0 +1,66 @@
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++import pytest
++
++import server
++from services import pipeline_criteria_display as display, scanner, congress, usaspending, conviction, option_flow_policy
++
++@pytest.mark.asyncio
++async def test_policy_descriptor_actual_government_congress_and_flow_source(monkeypatch):
++    monkeypatch.setattr(display.system_health,"display_database_initialized",lambda:False)
++    untouched=Mock(side_effect=AssertionError("must not initialize DB"))
++    monkeypatch.setattr(display,"get_db",untouched)
++    packet=await server.pipeline_criteria()
++    untouched.assert_not_called()
++    assert packet["execution_authority"] is False
++    assert packet["display_receipt"]["state"]=="UNAVAILABLE"
++    assert all(r["weight_source"]=="REFERENCE_DEFAULT_UNVERIFIED" for r in packet["final_screener"])
++    assert "NARRATIVE_LOCK +20" not in packet["axiom_score_formula"]
++    assert "Unsigned option flow labels excluded" in packet["axiom_score_formula"]
++    assert (await congress.detect_congress_signals())["by_ticker"]=={}
++    assert usaspending.research_award_context({"signals":["CONTRACT_SURGE","CONCENTRATION_WIN_PROVISIONAL"]})["signals"]==[]
++    assert scanner._merge_gov_signals({},{"by_ticker":{"ABC":{"signals":["CONTRACT_SURGE","CONCENTRATION_WIN_PROVISIONAL"]}}})["ABC"]["signals"]==[]
++    assert option_flow_policy.without_unverified_flow_labels(["CALL_SWEEP","UNUSUAL_FLOW","insider_cluster_buy"])==["insider_cluster_buy"]
++    assert conviction._flow_evidence({"ticker":"ABC","options":{"flow":{"score":99}}})["flow_score"] is None
++
++def db_fixture(monkeypatch,rows):
++    monkeypatch.setattr(display.system_health,"display_database_initialized",lambda:True)
++    read=AsyncMock(return_value=rows)
++    cursor=SimpleNamespace(to_list=read)
++    find=Mock(return_value=cursor)
++    monkeypatch.setattr(display,"get_db",lambda:SimpleNamespace(learning_weights=SimpleNamespace(find=find)))
++    return read
++
++@pytest.mark.asyncio
++async def test_retained_and_default_differentiated_from_unavailable(monkeypatch):
++    read=db_fixture(monkeypatch,[{"weight_key":"high_short_interest","current_value":2.5}])
++    out=await server.pipeline_criteria()
++    rows={r["key"]:r for r in out["final_screener"]}
++    read.assert_awaited_once_with(101)
++    assert out["display_receipt"]["state"]=="RETAINED_READ"
++    assert rows["high_short_interest"]["weight"]==2.5
++    assert rows["high_short_interest"]["weight_source"]=="RETAINED"
++    assert rows["insider_cluster_buy"]["weight_source"]=="CODE_DEFAULT_NO_RETAINED_ROW"
++    read.side_effect=RuntimeError("SYNTHETIC-CREDENTIAL")
++    out=await server.pipeline_criteria()
++    assert out["display_receipt"]["state"]=="READ_FAILED" and "SYNTHETIC-CREDENTIAL" not in str(out)
++    assert all(r["weight_source"]=="REFERENCE_DEFAULT_UNVERIFIED" for r in out["final_screener"])
++
++@pytest.mark.asyncio
++async def test_partial_duplicate_invalid_unknown_key_and_bounded_read(monkeypatch):
++    read=db_fixture(monkeypatch,[{"weight_key":"high_short_interest","current_value":2.5},
++                                 {"weight_key":"high_short_interest","current_value":3.5},
++                                 {"weight_key":"insider_cluster_buy","current_value":True},
++                                 {"weight_key":"upcoming_earnings","current_value":7.5},
++                                 {"weight_key":"SYNTHETIC-SECRET","current_value":9}])
++    out=await server.pipeline_criteria()
++    rows={r["key"]:r for r in out["final_screener"]}
++    assert out["display_receipt"]["state"]=="PARTIAL"
++    assert rows["high_short_interest"]["weight_source"]=="REFERENCE_DEFAULT_UNVERIFIED"
++    assert rows["insider_cluster_buy"]["weight_source"]=="REFERENCE_DEFAULT_UNVERIFIED"
++    assert rows["upcoming_earnings"]["weight"]==7.5 and rows["upcoming_earnings"]["weight_source"]=="RETAINED"
++    assert "SYNTHETIC-SECRET" not in str(out)
++    read.return_value=[{"weight_key":"upcoming_earnings","current_value":7.5}]*101
++    out=await server.pipeline_criteria()
++    assert out["display_receipt"]["state"]=="PARTIAL"
++    assert all(r["weight_source"]=="REFERENCE_DEFAULT_UNVERIFIED" for r in out["final_screener"])
+diff --git a/frontend/src/components/GeoRiskPage.jsx b/frontend/src/components/GeoRiskPage.jsx
+--- a/frontend/src/components/GeoRiskPage.jsx
++++ b/frontend/src/components/GeoRiskPage.jsx
+@@ -115,6 +115,15 @@
+   const filterEmpty = !loading && events.length > 0 && visibleEvents.length === 0;
+   const pinnedEvents=useMemo(()=>visibleEvents.filter(e=>e.located),[visibleEvents]);
+   const mapEvents=useMemo(()=>groupMapEvents(pinnedEvents),[pinnedEvents]);
++  const mapLayout=useMemo(()=>layoutMapEvents([...mapEvents].sort((a,b)=>severityRank(a.severity)-severityRank(b.severity))),[mapEvents]);
++  const {placedMapEvents,crowdedMapEvents,placedHeadlineCount,crowdedHeadlineCount}=useMemo(()=>{
++    const placedMapEvents=[],crowdedMapEvents=[];let placedHeadlineCount=0,crowdedHeadlineCount=0;
++    for(const event of mapLayout){
++      if(event.map_layout_status==="PLACED"){placedMapEvents.push(event);placedHeadlineCount+=event.map_count;}
++      else {crowdedMapEvents.push(event);crowdedHeadlineCount+=event.map_count;}
++    }
++    return {placedMapEvents,crowdedMapEvents,placedHeadlineCount,crowdedHeadlineCount};
++  },[mapLayout]);
+   const selected=useMemo(()=>{
+     if(!selection||selection.scope!==selectionScope)return null;
+     const current=visibleEvents.find(e=>e.id===selection.id&&e.url===selection.url);
+@@ -190,7 +199,7 @@
+       </div>
+ 
+       <InteractiveMap
+-        events={mapEvents}
++        events={placedMapEvents}
+         selected={selected}
+         onSelect={setSelected}
+         chokepoints={showChokepoints ? data?.chokepoints || [] : []}
+@@ -201,8 +210,20 @@
+         evidenceKnown={visibleKnown}
+       />
+ 
++      <div role="note" style={{color:muted,fontSize:10,margin:"6px 0 12px"}}>Pin offsets are display-only; saved source locations are unchanged.</div>
++      {crowdedMapEvents.length>0&&<Panel title="CROWDED LOCATION GROUPS">
++        <div role="status" data-testid="geo-crowded-note" style={{color:muted,fontSize:11,marginBottom:10}}>
++          {crowdedHeadlineCount} saved headline{crowdedHeadlineCount===1?"":"s"} in {crowdedMapEvents.length} location group{crowdedMapEvents.length===1?"":"s"} could not be placed without overlap. Location evidence is preserved; select a group to inspect its original source and related headlines.
++        </div>
++        <div data-testid="geo-crowded-list" style={{maxHeight:240,overflowY:"auto",display:"grid",gap:6}}>
++          {crowdedMapEvents.map(event=><button key={event.id} type="button" data-testid="geo-crowded-group" aria-label={`Inspect crowded location: ${event.map_title||event.title}`} onClick={()=>setSelected(event)} style={{...timelineRow,outline:selected?.map_group_key===event.map_group_key?`1px solid ${accent}`:"none"}}>
++            <span style={{...dotMini,background:severityColor(event.severity)}}/>
++            <span style={{minWidth:0,overflowWrap:"anywhere"}}><span style={timelineTitle}>{event.map_title||event.title}</span><span style={timelineMeta}>{event.location} · {event.map_count} saved headline{event.map_count===1?"":"s"} · not drawn as a pin</span></span>
++          </button>)}
++        </div>
++      </Panel>}
+       <div style={statsBar}>
+-        <Stat label="PINNED EVENTS" value={loading ? "..." : visibleKnown||data?.usable&&visibleEvents.length>0&&!loadError?pinnedEvents.length:"--"} sub={visibleKnown ? "SAVED LOCATION MATCHES" : "HISTORICAL / INCOMPLETE"} color={accent} accentBar />
++        <Stat label="PINNED EVENTS" value={loading ? "..." : visibleKnown||data?.usable&&visibleEvents.length>0&&!loadError?placedHeadlineCount:"--"} sub={visibleKnown ? "SAVED HEADLINES REPRESENTED BY PINS" : "HISTORICAL / INCOMPLETE"} color={accent} accentBar />
+         <Stat label="CRITICAL" value={visibleKnown||data?.usable&&visibleEvents.length>0&&!loadError&&!loading?severityCounts.CRITICAL:"--"} sub="SAVED HEADLINES" color="#ef4444" />
+         <Stat label="HIGH" value={visibleKnown||data?.usable&&visibleEvents.length>0&&!loadError&&!loading?severityCounts.HIGH:"--"} sub="SAVED HEADLINES" color="#fb923c" />
+         <Stat label="WATCH" value={visibleKnown||data?.usable&&visibleEvents.length>0&&!loadError&&!loading?severityCounts.WATCH:"--"} sub="SAVED HEADLINES" color="#facc15" />
+@@ -237,7 +258,7 @@
+               <div style={subTitle}>IMPACT NOTES</div>
+               {(battle.impact_notes || []).slice(0, 4).map(note => <div key={note} style={noteRow}>{note}</div>)}
+             </>
+-          ) : <div style={emptyText}>Select a map pin to load the battle card.</div>}
++          ) : <div style={emptyText}>Select a map pin or crowded location group to load the battle card.</div>}
+         </Panel>
+ 
+         <Panel title="SAVED HEADLINE TIMELINE">
+@@ -337,7 +358,9 @@
+     return rows;
+   }, []);
+ 
+-  const sortedEvents = useMemo(() => layoutMapEvents([...(events||[])].sort((a,b)=>severityRank(a.severity)-severityRank(b.severity))),[events]);
++  // Parent layout includes both placed and crowded groups; only actual
++  // nonoverlapping pin placements reach this map layer.
++  const sortedEvents = events || [];
+ 
+   function getCoverScale() {
+     const bounds = mapRef.current?.getBoundingClientRect();
+@@ -564,24 +587,27 @@
+ 
+ function layoutMapEvents(events) {
+   const placed = [];
+-  return events.map((event) => {
+-    const base = project(event.lat, event.lon);
+-    let x = base.x;
+-    let y = base.y;
+-    let attempts = 0;
+-
+-    while (placed.some(pin => Math.abs(pin.x - x) < 4.2 && Math.abs(pin.y - y) < 5.2) && attempts < 20) {
+-      attempts += 1;
+-      const ring = Math.ceil(attempts / 8);
+-      const angle = ((attempts - 1) % 8) * (Math.PI / 4);
+-      x = base.x + Math.cos(angle) * ring * 4.8;
+-      y = base.y + Math.sin(angle) * ring * 6;
++  const clamp = (x,y) => ({x:Math.max(2,Math.min(98,x)),y:Math.max(3,Math.min(97,y))});
++  const overlaps = ({x,y}) => placed.some(pin => Math.abs(pin.x-x)<4.2&&Math.abs(pin.y-y)<5.2);
++  return events.map(event => {
++    const base=project(event.lat,event.lon);
++    // Collision must be evaluated at the actual rendered (bounded) point,
++    // not the unclamped proposed coordinate which can shift onto another pin.
++    let point=clamp(base.x,base.y);
++    let attempts=0,collision=overlaps(point);
++    while(collision&&attempts<20){
++      attempts+=1;
++      const ring=Math.ceil(attempts/8);
++      const angle=((attempts-1)%8)*(Math.PI/4);
++      point=clamp(base.x+Math.cos(angle)*ring*4.8,base.y+Math.sin(angle)*ring*6);
++      collision=overlaps(point);
+     }
+-
+-    x = Math.max(2, Math.min(98, x));
+-    y = Math.max(3, Math.min(97, y));
+-    placed.push({ x, y });
+-    return { ...event, map_x: x, map_y: y };
++    // Bounded search is not a promise that every group fits. Keep the
++    // retained location/identity for a selectable crowded group without
++    // drawing a misleading or unselectable overlapping pin.
++    if(collision)return {...event,map_x:null,map_y:null,map_layout_status:"CROWDED"};
++    placed.push(point);
++    return {...event,map_x:point.x,map_y:point.y,map_layout_status:"PLACED"};
+   });
+ }
+ 
+diff --git a/frontend/src/components/GeoRiskScope.test.jsx b/frontend/src/components/GeoRiskScope.test.jsx
+--- a/frontend/src/components/GeoRiskScope.test.jsx
++++ b/frontend/src/components/GeoRiskScope.test.jsx
+@@ -88,3 +88,46 @@
+  await mount();expect(host.textContent).not.toContain("Headline dup");expect(host.textContent).not.toContain("Headline badscore");expect(host.textContent).toContain("Headline valid");
+  expect(host.querySelector('[data-testid="geo-receipt"]').textContent).toContain("SAVED_PARTIAL_OR_STALE");
+ });
++
++const xyHeadline=(id,x,y,score=20,severity="LOW")=>headline(id,{
++  score,severity,lon:x*3.6-180,lat:Math.atan(Math.sinh(Math.PI*(1-2*y/100)))*180/Math.PI,location:"Location "+id
++});
++const position=el=>({x:parseFloat(el.style.left),y:parseFloat(el.style.top)});
++const overlaps=(a,b)=>Math.abs(a.x-b.x)<4.2-1e-8&&Math.abs(a.y-b.y)<5.2-1e-8;
++const mapPins=()=>[...host.querySelectorAll('button[data-map-control="true"][title]')];
++test.each([
++ ["left",5.55,50,0,50],["right",94.45,50,100,50],["top",50,6,50,0],["bottom",50,94,50,100],
++])("J115 actual %s boundary pins avoid post-clamp collision and retain exact selected source",async(_edge,x1,y1,x2,y2)=>{
++  const low=xyHeadline("low",x1,y1),high=xyHeadline("high",x2,y2,75,"HIGH");
++  const originalCoords=[low.lat,low.lon,high.lat,high.lon];payload=fixture([low,high]);
++  await mount();const a=pin("Headline low"),b=pin("Headline high");expect(a).not.toBeNull();expect(b).not.toBeNull();
++  expect(overlaps(position(a),position(b))).toBe(false);
++  for(const el of [a,b]){const point=position(el);expect(point.x).toBeGreaterThanOrEqual(2);expect(point.x).toBeLessThanOrEqual(98);expect(point.y).toBeGreaterThanOrEqual(3);expect(point.y).toBeLessThanOrEqual(97);}
++  await click(b);expect(host.querySelector('a[href="https://example.com/high"]')).not.toBeNull();expect(host.textContent).toContain("Location high");
++  expect([payload.events[0].lat,payload.events[0].lon,payload.events[1].lat,payload.events[1].lon]).toEqual(originalCoords);
++  expect(stat("PINNED EVENTS")).toContain("2");expect(axios.get).toHaveBeenCalledTimes(1);
++});
++test("J115 separated interior pin locations and grouped headline identities remain unchanged",async()=>{
++  payload=fixture([xyHeadline("a",40,40),xyHeadline("b",70,70,75,"HIGH")]);await mount();
++  const a=position(pin("Headline a")),b=position(pin("Headline b"));
++  expect(a.x).toBeCloseTo(40,9);expect(a.y).toBeCloseTo(40,9);expect(b.x).toBeCloseTo(70,9);expect(b.y).toBeCloseTo(70,9);
++  expect(host.querySelector('[data-testid="geo-crowded-list"]')).toBeNull();
++  expect(host.textContent).toContain("Pin offsets are display-only; saved source locations are unchanged.");
++});
++test("J115 crowded bounded layout never draws unresolved overlap; each group remains selectable with original source links",async()=>{
++  const rows=[];
++  for(let y=0;y<=100;y+=5.8)for(let x=0;x<=100;x+=4.6)if(!(x===4.6&&y===0))rows.push(xyHeadline("cell-"+rows.length,x,y));
++  for(let y=0;y<=100;y+=5.8)rows.push(xyHeadline("cell-"+rows.length,100,y));
++  rows.push(xyHeadline("edge-target",2.4,0,75,"HIGH"));
++  payload=fixture(rows);await mount();
++  const crowded=[...host.querySelectorAll('[data-testid="geo-crowded-group"]')];
++  const drawn=mapPins();
++  expect(crowded.length).toBeGreaterThan(0);expect(drawn.length+crowded.length).toBe(rows.length);
++  expect(stat("PINNED EVENTS").startsWith(String(drawn.length))).toBe(true);
++  expect(host.querySelector('[data-testid="geo-crowded-note"]').textContent).toContain("could not be placed without overlap");
++  const points=drawn.map(position);for(let i=0;i<points.length;i++)for(let j=0;j<i;j++)if(overlaps(points[i],points[j]))throw Error("Drawn pins overlap at "+i+"/"+j);
++  const first=crowded[0],title=first.getAttribute("aria-label").replace("Inspect crowded location: ","");
++  const row=rows.find(r=>r.title===title);expect(row).toBeDefined();expect(pin(title)).toBeNull();
++  await click(first);expect(host.querySelector('a[href="'+row.url+'"]')).not.toBeNull();expect(host.textContent).toContain(row.location);
++  expect(axios.get).toHaveBeenCalledTimes(1);
++});
+diff --git a/frontend/src/components/SettingsDisplay.test.jsx b/frontend/src/components/SettingsDisplay.test.jsx
+--- a/frontend/src/components/SettingsDisplay.test.jsx
++++ b/frontend/src/components/SettingsDisplay.test.jsx
+@@ -40,7 +40,7 @@
+   displayResource("/settings-test-reset").dispose();
+   axios.get.mockReset(); axios.post.mockReset();
+   fixtures = {
+-    "/admin/pipeline_criteria": { pre_filter: [{ rule: "VALID RULE", detail: "valid detail" }], final_screener: [{ key: "INSIDER", weight: 1.25, description: "Verified weight" }], axiom_score_formula: "VALID FORMULA" },
++    "/admin/pipeline_criteria": { scope:"CORE_SCANNER_POLICY_DESCRIPTION_ONLY", execution_authority:false, display_receipt:{scope:"CORE_SCANNER_POLICY_DESCRIPTION_ONLY",execution_authority:false,state:"RETAINED_READ",observed_at:"2026-10-08T15:00:00Z"}, pre_filter: [{ rule: "VALID RULE", detail: "valid detail" }], final_screener: [{ key: "INSIDER", weight: 1.25, weight_source:"RETAINED", description: "Verified weight" }], axiom_score_formula: "VALID FORMULA" },
+     "/admin/integration_status": { integrations: [{ key: "market", name: "Market data", ok: true, last: "2026-10-08T14:59:00Z" }], jobs: [{ id: "scan", name: "Core Scan", cron: "Server cadence" }], commands: [{ cmd: "/scan", desc: "Scan report" }] },
+     "/desktop/diagnostics": { ok: true, app: { version: "9.9.9" }, backend: { pid: 12345 }, checklist: [{ key: "backend", label: "Backend", ok: true }] },
+     "/desktop/update_strategy": { channel: "local", current_version: "9.9.9", next_steps: ["Verified next step"] },
+@@ -48,7 +48,7 @@
+     "/telegram/events?limit=20": { events: [], deliveries: [{ created_at: "2026-10-08T14:59:00Z", batch_type: "scan", title: "Stored delivery", sent: true }] },
+     "/data_truth/overview": { truth_grade: "B", decision: "ALLOW" },
+   };
+-  axios.get.mockImplementation(url => Promise.resolve({ data: fixtures[url.slice(4)] }));
++  axios.get.mockImplementation(url => { const data=fixtures[url.slice(4)]; if (url.endsWith("/pipeline_criteria") && data?.display_receipt) data.display_receipt.observed_at=new Date().toISOString(); return Promise.resolve({data}); });
+   container = document.createElement("div");
+   document.body.append(container);
+   root = createRoot(container);
+@@ -150,7 +150,7 @@
+   expect(warning().textContent).toContain("Last loaded values may be outdated");
+   expect(container.textContent).toContain("12345");
+   expect(container.textContent).toContain("VALID RULE");
+-  axios.get.mockImplementation(url => Promise.resolve({ data: fixtures[url.slice(4)] }));
++  axios.get.mockImplementation(url => { const data=fixtures[url.slice(4)]; if (url.endsWith("/pipeline_criteria") && data?.display_receipt) data.display_receipt.observed_at=new Date().toISOString(); return Promise.resolve({data}); });
+   await advance(30000);
+   expect(warning()).toBeNull();
+ });
+@@ -392,3 +392,20 @@
+   expect(payload.installer_on_backend_host).toBe(false);
+   expect(payload.terminal_data_loaded).toBe(false);
+ });
++
++test("legacy pipeline formula cannot claim present option-flow or narrative bonuses", async () => {
++  fixtures["/admin/pipeline_criteria"]={pre_filter:[{rule:"LEGACY BUY",detail:"Unsupported"}],final_screener:[{key:"CALL_SWEEP",weight:12}],axiom_score_formula:"NARRATIVE_LOCK +20"};
++  await renderPage();
++  expect(container.textContent).not.toContain("NARRATIVE_LOCK +20");
++  expect(container.textContent).not.toContain("LEGACY BUY");
++  expect(container.textContent).toContain("Core policy descriptor unavailable or unverified");
++});
++test("current passive descriptor distinctly labels reference defaults", async () => {
++  const packet=fixtures["/admin/pipeline_criteria"];
++  packet.display_receipt.state="UNAVAILABLE";
++  packet.final_screener=[{key:"UNUSUAL_FLOW",weight:5,weight_source:"REFERENCE_DEFAULT_UNVERIFIED",description:"Excluded from Core learning score."}];
++  await renderPage();
++  expect(container.textContent).toContain("REFERENCE DEFAULT UNVERIFIED");
++  expect(container.textContent).toContain("Excluded from Core learning score.");
++  expect(container.querySelector('[data-testid="pipeline-criteria-receipt"]').textContent).toContain("UNAVAILABLE");
++});
+diff --git a/frontend/src/components/SettingsPage.jsx b/frontend/src/components/SettingsPage.jsx
+--- a/frontend/src/components/SettingsPage.jsx
++++ b/frontend/src/components/SettingsPage.jsx
+@@ -82,6 +82,17 @@
+   const [truth, setTruth] = useState(null);
+ 
+   const criteriaDisplay = useSettingsDisplay("/admin/pipeline_criteria", setCriteria);
++  // Reject legacy formula packets and never present retained/default numbers
++  // as current execution proof or a complete strategy specification.
++  const criteriaReceipt = criteria?.display_receipt;
++  const criteriaVerified = !criteriaDisplay.error &&
++    criteria?.scope === "CORE_SCANNER_POLICY_DESCRIPTION_ONLY" &&
++    criteria?.execution_authority === false &&
++    criteriaReceipt?.scope === "CORE_SCANNER_POLICY_DESCRIPTION_ONLY" &&
++    criteriaReceipt?.execution_authority === false &&
++    ["RETAINED_READ", "PARTIAL", "UNAVAILABLE", "MALFORMED", "READ_FAILED"].includes(criteriaReceipt?.state) &&
++    safeClock(criteriaReceipt?.observed_at) !== null &&
++    Date.now() - Date.parse(criteriaReceipt.observed_at) <= 120000;
+   const adminDisplay = useSettingsDisplay("/admin/integration_status", setAdmin);
+   const integrationView = integrationReceiptView(admin, Boolean(adminDisplay.error));
+   const diagnosticsDisplay = useSettingsDisplay("/desktop/diagnostics", setDiagnostics);
+@@ -377,10 +388,10 @@
+       <div className="settings-display-grid" style={{ display: "grid", gridTemplateColumns: responsiveColumns(360), gap: 20, marginBottom: 4 }}>
+         <Card title="PIPELINE CRITERIA · PRE-FILTER SCREENER" accentColor={accent2}>
+           <div style={{ color: muted, fontSize: 11, marginBottom: 12, letterSpacing: "0.04em", lineHeight: 1.6 }}>
+-            What has to be true about a ticker for it to get flagged and passed to the scoring engine.
+-          </div>
+-          {!criteria ? (
+-            <div style={{ color: muted, padding: 10 }}>Loading...</div>
++            Core scanner code description only; not a full strategy or execution rulebook.
++          </div>
++          {!criteriaVerified ? (
++            <div style={{ color: muted, padding: 10 }}>Core policy descriptor unavailable or unverified.</div>
+           ) : (
+             (Array.isArray(criteria.pre_filter) ? criteria.pre_filter : []).filter(isRecord).map((r, i) => (
+               <div key={i} style={{
+@@ -398,10 +409,11 @@
+ 
+         <Card title="PIPELINE CRITERIA · FINAL SCREENER · REPORTED WEIGHTS" accentColor={accent}>
+           <div style={{ color: muted, fontSize: 11, marginBottom: 12, letterSpacing: "0.04em", lineHeight: 1.6 }}>
+-            Case Score formula components — reported retained/default weights, not current strategy execution proof.
+-          </div>
+-          {!criteria ? (
+-            <div style={{ color: muted, padding: 10 }}>Loading...</div>
++            Separate Core learning score weights, not a unified buy score.
++            <div data-testid="pipeline-criteria-receipt">{criteriaVerified ? criteriaReceipt.state : "UNVERIFIED"} · {criteriaVerified ? criteriaReceipt.observed_at : "UNKNOWN"}</div>
++          </div>
++          {!criteriaVerified ? (
++            <div style={{ color: muted, padding: 10 }}>Core policy descriptor unavailable or unverified.</div>
+           ) : (
+             <>
+               {(Array.isArray(criteria.final_screener) ? criteria.final_screener : []).filter(isRecord).map((w, i) => (
+@@ -415,8 +427,8 @@
+                   <span className="num" style={{
+                     color: accent, fontWeight: 700, fontSize: 14, textAlign: "right",
+                     fontFamily: "JetBrains Mono",
+-                  }}>{typeof w.weight === "number" && Number.isFinite(w.weight) ? w.weight.toFixed(2) : "--"}</span>
+-                  <span style={{ color: muted, fontSize: 10, lineHeight: 1.5 }}>{displayText(w.description)}</span>
++                  }}>{typeof w.weight === "number" && Number.isFinite(w.weight) && ["RETAINED","CODE_DEFAULT_NO_RETAINED_ROW","REFERENCE_DEFAULT_UNVERIFIED"].includes(w.weight_source) ? w.weight.toFixed(2) : "--"}</span>
++                  <span style={{ color: muted, fontSize: 10, lineHeight: 1.5 }}>{["RETAINED","CODE_DEFAULT_NO_RETAINED_ROW","REFERENCE_DEFAULT_UNVERIFIED"].includes(w.weight_source) ? w.weight_source.replaceAll("_", " ") : "UNVERIFIED"}<br />{displayText(w.description)}</span>
+                 </div>
+               ))}
+               <div style={{ marginTop: 12, padding: "10px 0", borderTop: `0.5px solid ${accent}33`,
+diff --git a/frontend/src/hooks/DisplaySessionNotify.test.jsx b/frontend/src/hooks/DisplaySessionNotify.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/hooks/DisplaySessionNotify.test.jsx
+@@ -0,0 +1,54 @@
++import React,{act,memo,useMemo,useState} from "react";
++import {createRoot} from "react-dom/client";
++import axios from "axios";
++import CaseCourtPage from "../components/CaseCourtPage";
++import useDisplayResource,{displayResource} from "./useDisplayResource";
++import useDisplayBatch from "./useDisplayBatch";
++
++jest.mock("../config",()=>({API:"/api"}));
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn(),defaults:{headers:{common:{}}}}));
++jest.mock("../components/CrtShell",()=>({tokens:{accent:"#c8a84b",accent2:"#5eead4",dim:"#888",muted:"#999",labelLight:"#fff",hairline:"1px solid #333",cardBg:"#111",cardBgHi:"#222"},CrtShell:({children,headerRight})=><main>{headerRight}{children}</main>,Card:({title,children})=><section><h2>{title}</h2>{children}</section>,Stat:({label,value})=><div>{label}: {value}</div>}));
++jest.mock("../components/Institutional",()=>({DataConfidenceStrip:()=>null}));
++const flush=async()=>{for(let i=0;i<100;i++)await Promise.resolve();};
++const oldAuth="fixture-auth-old",newAuth="fixture-auth-new";
++function court(prefix){const session=prefix+"-session";return {ok:true,mode:"advisory_only",session_id:session,source:"persisted",summary:{authority:"READ_ONLY_NO_EXECUTION",trials:1},trials:[{ticker:prefix,case_id:prefix+"-case",session_id:session,judge:{advisory_posture:"COURT_SUPPORTS_PM"}}]};}
++
++test("actual Case Court session render clears old store snapshots and rebinds sibling resource/batch without React cross-render updates",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;jest.useFakeTimers();const visibility=jest.spyOn(document,"visibilityState","get").mockReturnValue("visible");sessionStorage.clear();axios.defaults.headers.common.Authorization=oldAuth;displayResource("/session-notify-reset").dispose();
++ const observed=[],requests=[];let late,lateSignal;const auth=()=>axios.defaults.headers.common.Authorization;
++ const Probe=memo(function Probe(){const r=useDisplayResource("/api/session-probe",60000);observed.push(["single",auth(),r.data?.value??null]);return <div data-testid="single">{r.data?.value||"pending"}</div>;});
++ const BatchProbe=memo(function BatchProbe(){const [value,setValue]=useState(null);const sources=useMemo(()=>[["/batch",setValue,60000]],[]);const b=useDisplayBatch("/api",sources);observed.push(["batch",auth(),value?.value??null]);return <div data-testid="batch">{value?.value||"pending"}:{b.failed}</div>;});
++ function Harness({pulse}){return <><Probe/><BatchProbe/><CaseCourtPage/><span>{pulse}</span></>;}
++ axios.get.mockImplementation((url,options)=>{
++  const who=auth();requests.push([url,who]);
++  if(url.includes("/case_court/sessions"))return Promise.resolve({data:{sessions:[]}});
++  if(url.includes("/case_court/latest"))return Promise.resolve({data:court(who===oldAuth?"OLDCOURT":"NEWCOURT")});
++  return Promise.resolve({data:{value:who===oldAuth?"OLD ACCOUNT":"NEW ACCOUNT"}});
++ });
++ const container=document.createElement("div");document.body.append(container);const root=createRoot(container);const errors=jest.spyOn(console,"error");
++ try{
++  await act(async()=>{root.render(<Harness pulse={0}/>);await flush();});
++  expect(container.textContent).toContain("OLDCOURT");expect(container.querySelector('[data-testid="single"]').textContent).toBe("OLD ACCOUNT");expect(container.querySelector('[data-testid="batch"]').textContent).toBe("OLD ACCOUNT:0");
++  // Keep an old transport pending while a different component begins a new auth render.
++  const capturedOld=displayResource("/api/session-probe");
++  axios.get.mockImplementationOnce((url,options)=>new Promise(resolve=>{late=resolve;lateSignal=options.signal;}));
++  let oldRead;await act(async()=>{oldRead=capturedOld.refresh(true);await flush();});
++  expect(lateSignal.aborted).toBe(false);
++  axios.defaults.headers.common.Authorization=newAuth;
++  // New data remains pending until its own request resolves. No old store receipt survives.
++  const releases=[];axios.get.mockImplementation((url,options)=>new Promise(resolve=>{requests.push([url,auth()]);releases.push({url,resolve});}));
++  await act(async()=>{root.render(<Harness pulse={1}/>);await flush();});
++  expect(lateSignal.aborted).toBe(true);expect(capturedOld.getSnapshot().data).toBeNull();
++  expect(container.textContent).not.toContain("OLD ACCOUNT");expect(container.textContent).not.toContain("OLDCOURT");
++  expect(observed.filter(([,identity,value])=>identity===newAuth&&value==="OLD ACCOUNT")).toEqual([]);
++  await act(async()=>{late({data:{value:"LATE OLD ACCOUNT"}});await oldRead;await flush();});
++  expect(container.textContent).not.toContain("LATE OLD ACCOUNT");
++  await act(async()=>{for(const r of releases){const data=r.url.includes("/sessions")?{sessions:[]}:r.url.includes("/case_court/latest")?court("NEWCOURT"):{value:"NEW ACCOUNT"};r.resolve({data});}await flush();});
++  expect(container.textContent).toContain("NEWCOURT");expect(container.querySelector('[data-testid="single"]').textContent).toBe("NEW ACCOUNT");expect(container.querySelector('[data-testid="batch"]').textContent).toBe("NEW ACCOUNT:0");
++  expect(requests.filter(([,who])=>who===newAuth).map(([url])=>url).sort()).toEqual(["/api/session-probe","/api/batch","/api/case_court/sessions?limit=16","/api/case_court/latest?limit=30"].sort());
++  expect(axios.post).not.toHaveBeenCalled();
++  const renderWarnings=errors.mock.calls.filter(args=>args.some(a=>typeof a==="string"&&a.includes("Cannot update a component")&&a.includes("while rendering")));
++  console.log("SESSION_NOTIFY_MOUNTED",JSON.stringify({renderWarnings:renderWarnings.length,newReads:4,oldAborted:lateSignal.aborted,oldSnapshot:capturedOld.getSnapshot().data,oldRenderedAfterAuth:observed.filter(([,id,val])=>id===newAuth&&val==="OLD ACCOUNT").length}));
++  expect(renderWarnings).toHaveLength(0);
++ }finally{await act(async()=>{root.unmount();await flush();});container.remove();errors.mockRestore();visibility.mockRestore();jest.useRealTimers();}
++});
+diff --git a/frontend/src/hooks/DisplaySessionNotifyQueue.test.js b/frontend/src/hooks/DisplaySessionNotifyQueue.test.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/hooks/DisplaySessionNotifyQueue.test.js
+@@ -0,0 +1,29 @@
++import axios from "axios";
++import {displayResource} from "./useDisplayResource";
++jest.mock("axios",()=>({get:jest.fn(),defaults:{headers:{common:{}}}}));
++const flush=async()=>{for(let i=0;i<30;i++)await Promise.resolve();};
++
++test("auth invalidates old snapshot synchronously but deferred listener notification respects unsubscribe",async()=>{
++ jest.useFakeTimers();sessionStorage.clear();axios.defaults.headers.common.Authorization="notify-old";displayResource("/notify-reset").dispose();
++ axios.get.mockResolvedValue({data:{private:"old"}});const old=displayResource("/notify",false);const live=jest.fn(),leave=jest.fn();const offLive=old.subscribe(live,false),offLeave=old.subscribe(leave,false);
++ await old.refresh();live.mockClear();leave.mockClear();
++ axios.defaults.headers.common.Authorization="notify-new";const fresh=displayResource("/notify",false);
++ expect(old.getSnapshot().data).toBeNull();expect(fresh.getSnapshot().data).toBeNull();
++ expect(live).not.toHaveBeenCalled();expect(leave).not.toHaveBeenCalled();
++ offLeave();await flush();expect(live).toHaveBeenCalledTimes(1);expect(leave).not.toHaveBeenCalled();
++ offLive();fresh.dispose();jest.useRealTimers();
++});
++
++test("ordinary explicit disposal still notifies synchronously; rapid auth changes retain no old cache",async()=>{
++ jest.useFakeTimers();try{
++  sessionStorage.clear();axios.defaults.headers.common.Authorization="notify-first";displayResource("/notify-reset").dispose();axios.get.mockResolvedValue({data:{private:"first"}});
++  const explicit=displayResource("/notify-explicit",false);const notified=jest.fn();const stop=explicit.subscribe(notified,false);await explicit.refresh();notified.mockClear();
++  explicit.dispose();expect(notified).toHaveBeenCalledTimes(1);expect(explicit.getSnapshot().data).toBeNull();stop();
++  const first=displayResource("/notify-rapid",false);const a=jest.fn();const offA=first.subscribe(a,false);await first.refresh();a.mockClear();
++  axios.defaults.headers.common.Authorization="notify-second";const second=displayResource("/notify-rapid",false);const b=jest.fn();const offB=second.subscribe(b,false);b.mockClear();
++  axios.defaults.headers.common.Authorization="notify-third";const third=displayResource("/notify-rapid",false);
++  expect(first.getSnapshot().data).toBeNull();expect(second.getSnapshot().data).toBeNull();expect(third.getSnapshot().data).toBeNull();
++  expect(a).not.toHaveBeenCalled();expect(b).not.toHaveBeenCalled();offB();await flush();
++  expect(a).toHaveBeenCalledTimes(1);expect(b).not.toHaveBeenCalled();offA();third.dispose();
++ }finally{jest.useRealTimers();}
++});
+diff --git a/frontend/src/hooks/useDisplayResource.js b/frontend/src/hooks/useDisplayResource.js
+--- a/frontend/src/hooks/useDisplayResource.js
++++ b/frontend/src/hooks/useDisplayResource.js
+@@ -117,7 +117,10 @@
+     const previous = [...resources.values()];
+     resources.clear();
+     identity = nextIdentity;
+-    previous.forEach(resource => resource.dispose());
++    // This can run during a different workspace's render. Invalidate old
++    // data and abort its transport synchronously, but notify mounted old
++    // subscribers after the render stack unwinds.
++    previous.forEach(resource => resource.dispose(true));
+   }
+ }
+ 
+@@ -145,6 +148,7 @@
+   let idleAt = Date.now();
+   const listeners = new Map();
+   const priorities = new Map();
++  let deferredDisposalListeners = null;
+   const publish = patch => {
+     if (disposed) return;
+     snapshot = { ...snapshot, ...patch };
+@@ -262,6 +266,9 @@
+       }
+       check();
+       return () => {
++        // A subscription may have unmounted before deferred auth invalidation.
++        deferredDisposalListeners?.delete(listener);
++        if (disposed) return;
+         listeners.delete(listener);
+         priorities.delete(listener);
+         resetTimer();
+@@ -274,7 +281,7 @@
+         }
+       };
+     },
+-    dispose() {
++    dispose(deferSessionNotice = false) {
+       if (disposed) return;
+       disposed = true;
+       if (resources.get(url) === resource) resources.delete(url);
+@@ -283,9 +290,25 @@
+       document.removeEventListener("visibilitychange", check);
+       window.removeEventListener("focus", check);
+       snapshot = { data: null, error: null, updatedAt: null, refreshing: false };
+-      listeners.forEach((period, listener) => listener());
+-      listeners.clear();
+-      priorities.clear();
++      // The old snapshot is already empty even if a React subscriber renders
++      // before this notice. Only auth-triggered disposal is deferred; ordinary
++      // disposal and all transport/publication/session guards stay unchanged.
++      if (deferSessionNotice) {
++        const toNotify = new Set(listeners.keys());
++        listeners.clear();
++        priorities.clear();
++        if (toNotify.size) {
++          deferredDisposalListeners = toNotify;
++          Promise.resolve().then(() => {
++            try { toNotify.forEach(listener => listener()); }
++            finally { toNotify.clear(); deferredDisposalListeners = null; }
++          });
++        }
++      } else {
++        listeners.forEach((period, listener) => listener());
++        listeners.clear();
++        priorities.clear();
++      }
+     },
+   };
+   resources.set(url, resource);
