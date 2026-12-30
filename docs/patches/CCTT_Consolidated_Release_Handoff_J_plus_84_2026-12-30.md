@@ -1,0 +1,33 @@
+# CCTT J+84 consolidated successor handoff
+
+Exact starting point: [J83 consolidated handoff](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/816cf2649a26f6be591462481c9dc70eace45b7e/docs/patches/CCTT_Consolidated_Release_Handoff_J_plus_83_2026-12-30.md). Apply J57 and J58–83 exactly once in the stated order, then apply this single successor patch. Never reapply old component patches; main e1912bf355d35ea90cb60c1aa492509fa64229f4 contains V4.
+
+| Stage | Patch | SHA256 | Git blob | Immutable commit |
+|---|---|---|---|---|
+| J84 | [CCTT_Strategy_Source_Receipts_after_Strategy_Data_Evidence.patch](https://github.com/tcase0618/CaseCapitalTradingTerminal/blob/994f981baf74085f69bbeb05ce7d8cb3e7a87ea4/docs/patches/CCTT_Strategy_Source_Receipts_after_Strategy_Data_Evidence.patch) | `89edff379515e586cad5b216b1a8693b2bcfc619e1db678f8098899f3c7aba4a` | `9dfc8405fff947a6afc729115f5e781e67660172` | `994f981baf74085f69bbeb05ce7d8cb3e7a87ea4` |
+
+Exact predecessor: 344 cumulative path/blob SHA256 75a8a6321397a9ec00a32f7573fc99c16590066502da0d9f70208044b4b37eb7; 828 filtered source SHA256 704ac5a813978ca7aaea9b1f84c485e234c9064ad6b8704c80d187fac48e947b. Changed 27 paths; 354 cumulative entries SHA256 305fc757bc4a4d7d671822f6682bdb6174c9efe1264126b2c95123a61542cee6; 835 nongenerated files SHA256 d56fe8184955a2844d8be0f4ccd233b18665fd3ec528b4f8188afffc184c3b3d. Exact J84 patch independently applied to verified J83; source manifests identical after frontend build. Full regression: 4,751 backend passed (15 skipped,154 deselected,126 subtests passed), 769 frontend passed across 41 suites, optimized production build compiled; 93 additional backend +4 frontend passing tests. No deployment.
+
+## J84 strategy evidence and downstream gate fixes
+
+Scope: all changes are review-only. Preserve discovery universe, conservative dilution precautions and independent evidence. No live market, broker, VPS, settings, order, or permission changes. Each fixture is held constant before vs after; timings are paired controlled workloads, not end-to-end production scan or fill timings, and must not be summed.
+
+| Existing lane / controlled workload | Before | After | Measured median time |
+|---|---|---|---|
+| Lottery dilution, 84 candidates | 84 lookup rows, 28 penalty; document match conflated with active financing | 84 rows, 28 same penalties, 84 issuance unknown; identical ticker/score/tier/eligibility | 594.140 → 651.690 ms (no speed gain) |
+| Government contract, 200 returned award rows across 40 tickers | 60 unsupported scoring labels; accumulated award values and curated recipient names treated as catalyst | 40 tickers retained; 60 research labels, zero unsupported normal scoring labels; overlap dedup, conflict quarantine; no red/downtrend or Lottery authority from unverified context | 1.092 → 2.577 ms CPU processing; same 2 award, 40 history, 1 budget wrapper calls |
+| Congressional, 12 historical fixture records | 12 active signals, two DB writes | 12 research records, zero active signals, zero DB writes, disclosure coverage unknown | 4.599 → 0.115 ms with 2 ms simulated write |
+| Existing SEC companyfacts endpoint, 84 issuers x 120 fact rows | 84 responses; zero strict receipts | 84 same responses / 84 strict receipts, 1,008 observed slots; legacy metrics unchanged | 13.766 → 83.275 ms (0.83 ms per issuer overhead, not scanner path) |
+| Shadow option contracts, 84 candidate rows | 84 nominal SHADOW_VALID with ticker-only joins | 84 retained; 12 geometry-valid pending independent readback, 72 explicitly unverified | 3.145 → 4.007 ms, 200 paired repeats, no extra DB/provider reads |
+
+### Exact defects and corrections
+
+* Lottery S-1/S-3, prospectus, offering communication and keyword rows are retained as distinct precaution evidence. A strict SEC accession/form/role/CIK check and source, local ingestion and acceptance clock separation do not prove actual issuance. A complete census is not available; the previous 25-point precaution remains identical and no legacy literal yields green clearance in the UI.
+* USAspending award search data are accumulated award amounts and performance start windows, not incremental obligation, announcement time, revenue, or proof of an issuer/recipient relationship. Reconcile global IDs or scoped award/agency/recipient keys, deduplicate overlapping pages, quarantine conflicting records, and retain research-only rows. Existing adverse concentrated-contract precaution remains; PM score, anchor and downtrend/red-regime exceptions and Lottery +20 are not supplied by unverified award context. Independent other anchors remain eligible. Do not treat a no-result query as a complete government-activity census.
+* Congressional replay: bundled transactions are unverified fixture evidence, not current disclosures. Keep explicit research replay separate, exact purchase/date/dedup, zero authority; scanner has no signal from it and no stale DB writes. Dashboard and Telegram report unknown vs zero. The synthetic transaction-date backtest is not point-in-time disclosure evidence.
+* SEC issuer-bound primary numeric receipts are derived only from the already-received body: 12 concepts, 17 period slots, CIK, exact unit/tag, accession, form and filing/period dates, prior-day availability policy, conflicting ties unknown. No TTM, cross-currency, market-cap, or missing values inferred. Accountant V2 compact packet still does not expose canonical numeric rows; mark unavailable. No additional requests, storage mutation or change in legacy scoring; not a historical source census.
+* Shadow option contract assessment: require exact strategy/source/time/cycle and native lane/direction, valid positive numbers and OCC identity/strike/type/expiry; target geometry only source-reported, DTE verified independently of a ticker label. Ticker-only, wrong source, duplicate, missing number, wrong cycle or time do not qualify. Legacy v1 nominal valid downgraded for display with no history mutation. Does not change PM, execution or contract selection.
+
+No historical independent per-strategy original raw evidence or broker outcome histories added this run. Existing 137 closed lots and pooled score packets do not support a validated strategy return, 5:1 ratio, or a causal loss explanation. No new edge is claimed.
+
+Live read-only at 03:04 ET: existing signed-in screen still EXECUTION HALTED, GATE BLOCK, REGIME UNKNOWN/HALT, discovery DOWN, scan unavailable and Refresh disabled; sync 01:57 ET, scan age reference Dec29 18:09. No navigation, refresh, provider request, restart, or trading action. Actual deployment and scan-to-fill latency remain unverified.
