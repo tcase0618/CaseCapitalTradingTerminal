@@ -1,0 +1,1630 @@
+diff --git a/backend/services/daily_pnl.py b/backend/services/daily_pnl.py
+--- a/backend/services/daily_pnl.py
++++ b/backend/services/daily_pnl.py
+@@ -3,6 +3,7 @@
+ from datetime import datetime, timedelta, timezone
+ from decimal import Decimal, InvalidOperation
+ import hashlib
++import json
+ 
+ from .public_sessions import ET, exchange
+ from .public_membership import CONSISTENT, UNKNOWN, snapshot_status
+@@ -149,18 +150,33 @@
+     return counts
+ 
+ 
+-def _execution_summary(events, trades):
++def _execution_summary(events, trades, *, account_key=None):
+     buys = {x.get('id'): x for x in events if x.get('type') == 'TRADE' and x.get('side') == 'BUY' and x.get('id')}
+-    sells = {x.get('id') for x in events if x.get('type') == 'TRADE' and x.get('side') == 'SELL' and x.get('id')}
++    sells = {x.get('id'): x for x in events if x.get('type') == 'TRADE' and x.get('side') == 'SELL' and x.get('id')}
+     entries, exits = defaultdict(list), defaultdict(list)
++    def ids(row, field):
++        values = row.get(field)
++        if not isinstance(values, list) or not all(isinstance(x, str) and x for x in values) or len(values) != len(set(values)):
++            return set()
++        return set(values)
++
++    def same_instrument(row, event):
++        symbol = event.get('symbol')
++        return isinstance(symbol, str) and bool(symbol) and row.get('ticker') == symbol
++
+     for row in trades:
++        if not isinstance(row, dict) or (account_key is not None and
++                (row.get('broker_base') != 'public' or row.get('accounting_account_key') != account_key)):
++            continue
+         if row.get('accounting_entry_verified') is True:
+-            for key in set(row.get('broker_entry_transaction_ids') or []) & buys.keys():
+-                entries[key].append(row)
+-        exit_ids = set(row.get('broker_exit_transaction_ids') or [])
++            for key in ids(row, 'broker_entry_transaction_ids') & buys.keys():
++                if same_instrument(row, buys[key]):
++                    entries[key].append(row)
++        exit_ids = ids(row, 'broker_exit_transaction_ids')
+         if row.get('accounting_verified') is True and row.get('broker_exit_verified') is True and len(exit_ids) == 1:
+-            for key in exit_ids & sells:
+-                exits[key].append(row)
++            for key in exit_ids & sells.keys():
++                if same_instrument(row, sells[key]):
++                    exits[key].append(row)
+     drift = []
+     for key, rows in entries.items():
+         if len(rows) != 1:
+@@ -302,6 +318,52 @@
+                       status='PARTIAL' if parts['unexplained_residual'] is None else 'PROVISIONAL' if notes else 'OBSERVED'))
+ 
+ 
++async def _boundary_snapshot(collection, at, account_key):
++    # Stored snapshots use UTC ISO-8601. A seconds-prefix range admits both
++    # Z and +00:00, with or without fractions, including the exact boundary.
++    # Recheck parsed instants to enforce the actual five-minute interval.
++    def prefix(t):
++        return t.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')
++    base = {'equities.broker': 'public', 'snapshot_at': {
++        '$gte': prefix(at-MAX_AGE), '$lt': prefix(at+timedelta(seconds=1))}}
++    for key, label in ((account_key, 'ACCOUNT_BOUND'), (None, 'LEGACY_UNBOUND')):
++        candidates = await collection.find({**base, 'equities.account.account_key': key},
++            {'_id': 0, 'snapshot_at': 1, 'equities': 1}).sort('snapshot_at', -1).to_list(61)
++        if not isinstance(candidates, list) or len(candidates) > 60:
++            return None, 'UNAVAILABLE_OR_CAPPED'
++        if not candidates:
++            continue
++        scoped = []
++        for row in candidates:
++            if not isinstance(row, dict) or not isinstance(row.get('equities'), dict):
++                return None, 'UNVERIFIED_SCOPE'
++            section = row['equities']; account = section.get('account')
++            if (section.get('broker') != 'public' or not isinstance(account, dict) or account.get('account_key') != key):
++                return None, 'UNVERIFIED_SCOPE'
++            t = stamp(row.get('snapshot_at'))
++            if t is not None and at-MAX_AGE <= t <= at:
++                scoped.append((t, row))
++        if not scoped:
++            # A first row in the enlarged seconds-prefix range can be just
++            # outside the boundary. Do not use unbound rows to hide a scoped
++            # receipt that actually exists but is invalid or unreadable.
++            if any(stamp(row.get('snapshot_at')) is None for row in candidates):
++                return None, 'UNVERIFIED_CLOCK'
++            continue
++        latest = max(t for t, _ in scoped)
++        tied = [r for t, r in scoped if t == latest]
++        # Identical retransmissions are harmless; conflicting same-instant
++        # receipts have no trustworthy chronology and must not be chosen by
++        # incidental storage order. Compare JSON type-preserving payloads.
++        try:
++            if len(tied) > 1 and len({json.dumps(r['equities'], sort_keys=True, allow_nan=False) for r in tied}) != 1:
++                return None, 'AMBIGUOUS_RECEIPT'
++        except (TypeError, ValueError):
++            return None, 'UNVERIFIED_SCOPE'
++        return tied[0], label
++    return None, 'NO_MATCH'
++
++
+ async def saved_daily_pnl(day=None):
+     from . import public_api
+     from .db import get_db
+@@ -317,25 +379,27 @@
+         return dict(status='UNAVAILABLE', date=day.isoformat(), notes=['Regular session has not started.'])
+     key = hashlib.sha256(account.encode()).hexdigest()[:20]
+     db = get_db()
+-    async def snapshot(at):
+-        # Always include the fraction for lexical UTC ranges, including :00.
+-        def iso(t):
+-            return t.isoformat(timespec='microseconds')
+-        candidates = await db.live_position_snapshots.find({'equities.broker': 'public', 'snapshot_at': {'$gte': (at-MAX_AGE-timedelta(seconds=1)).isoformat(), '$lte': iso(at)}}, {'_id': 0, 'snapshot_at': 1, 'equities': 1}).sort('snapshot_at', -1).to_list(60)
+-        return max((r for r in candidates if (t := stamp(r.get('snapshot_at'))) and t <= at), key=lambda r: stamp(r['snapshot_at']), default=None)
+-    opening, closing = await snapshot(start), await snapshot(end)
+-    state = await db.bot_state.find_one({'_id': f'public_accounting:{key}'}, {'_id': 0, 'generated_at': 1, 'ok': 1}) or {}
++    opening, opening_status = await _boundary_snapshot(db.live_position_snapshots, start, key)
++    closing, closing_status = await _boundary_snapshot(db.live_position_snapshots, end, key)
++    state = await db.bot_state.find_one({'_id': f'public_accounting:{key}'}, {'_id': 0, 'generated_at': 1, 'ok': 1, 'account_key': 1}) or {}
++    generated = stamp(state.get('generated_at'))
++    if state.get('account_key') not in (None, key) or (generated is not None and generated > now):
++        state = {**state, 'ok': False}
+     lo, hi = stamp((opening or {}).get('snapshot_at')), stamp((closing or {}).get('snapshot_at'))
+     events, lots = [], []
+     if lo and hi and lo < hi:
+         # Filter on date prefixes first: retained Public offsets and Z timestamps differ.
+         events = await db.public_accounting_transactions.find({'account_key': key, 'timestamp': {'$gte': (lo-timedelta(days=1)).date().isoformat(), '$lt': (hi+timedelta(days=2)).date().isoformat()}}, {'_id': 0}).to_list(LIMIT+1)
+         lots = await db.public_accounting_lots.find({'account_key': key}, {'_id': 0}).to_list(LIMIT+1)
++        if any(not isinstance(row, dict) or row.get('account_key') != key for row in events + lots):
++            # A scalar query can match a JSON array containing that scalar.
++            # Never treat a foreign/malformed returned account as verified.
++            state = {**state, 'ok': False}
+     out = bridge(opening, closing, events, lots, state, start, end, capped=max(len(events), len(lots)) > LIMIT, account_key=key)
+     if out['posted_rows'] is not None:
+         lo, hi = stamp(out['opening']['ledger_cutoff']), stamp(out['closing']['ledger_cutoff'])
+         within = [x for x in events if stamp(x.get('timestamp')) and lo < stamp(x['timestamp']) <= hi and x.get('type') == 'TRADE']
+         symbols = sorted({x['symbol'] for x in within if x.get('symbol')})
+-        owners = await db.tf_trades.find({'broker_base': 'public', 'accounting_account_key': key, 'ticker': {'$in': symbols}}, {'_id': 0, 'accounting_entry_verified': 1, 'broker_entry_transaction_ids': 1, 'accounting_verified': 1, 'broker_exit_verified': 1, 'broker_exit_transaction_ids': 1, 'broker_exit_source': 1, 'close_reason': 1, 'execution_quote': 1, 'submitted_at': 1}).to_list(LIMIT+1) if symbols else []
+-        out['execution_summary'] = _execution_summary(within, owners) if len(owners) <= LIMIT else None
+-    return {**out, 'date': day.isoformat(), 'window': 'REGULAR_SESSION_TO_DATE' if end == now else 'REGULAR_SESSION'}
++        owners = await db.tf_trades.find({'broker_base': 'public', 'accounting_account_key': key, 'ticker': {'$in': symbols}}, {'_id': 0, 'ticker': 1, 'broker_base': 1, 'accounting_account_key': 1, 'accounting_entry_verified': 1, 'broker_entry_transaction_ids': 1, 'accounting_verified': 1, 'broker_exit_verified': 1, 'broker_exit_transaction_ids': 1, 'broker_exit_source': 1, 'close_reason': 1, 'execution_quote': 1, 'submitted_at': 1}).to_list(LIMIT+1) if symbols else []
++        out['execution_summary'] = _execution_summary(within, owners, account_key=key) if len(owners) <= LIMIT else None
++    return {**out, 'boundary_snapshot_selection': {'opening': opening_status, 'closing': closing_status}, 'date': day.isoformat(), 'window': 'REGULAR_SESSION_TO_DATE' if end == now else 'REGULAR_SESSION'}
+diff --git a/backend/services/earnings_engine.py b/backend/services/earnings_engine.py
+--- a/backend/services/earnings_engine.py
++++ b/backend/services/earnings_engine.py
+@@ -129,9 +129,15 @@
+ def _reaction_window(ticker: str, earnings_date: str, am_pm: str, evidence: dict[str, Any]):
+     """A scheduled calendar entry is not evidence of an actual release."""
+     from .discovery_evidence import NY, sessions_for, timestamp
+-    if (evidence.get("date_status") != "confirmed" or evidence.get("time_status") != "confirmed"
+-            or evidence.get("identity_conflict") or evidence.get("conflicting_dates")
+-            or not evidence.get("fiscal_date_ending")):
++    if (am_pm not in ("AM", "PM") or not ticker or not earnings_date
++            or evidence.get("date_status") != "confirmed" or evidence.get("time_status") != "confirmed"
++            or evidence.get("identity_conflict") or evidence.get("conflicting_dates")):
++        return None
++    period = evidence.get("fiscal_date_ending")
++    try:
++        if date.fromisoformat(period).isoformat() != period:
++            return None
++    except (TypeError, ValueError):
+         return None
+     sessions = list(sessions_for(earnings_date))
+     idx = next((i for i, session in enumerate(sessions) if session["day"] == earnings_date), None)
+@@ -141,6 +147,8 @@
+     previous, following = sessions[idx - 1], sessions[idx + 1]
+     receipts = []
+     for receipt in evidence.get("release_evidence") or []:
++        if not isinstance(receipt, dict):
++            continue
+         stamp = timestamp(receipt.get("published_at"))
+         if (not stamp or stamp > _now() or stamp.astimezone(NY).date().isoformat() != earnings_date
+                 or receipt.get("ticker") != ticker or receipt.get("earnings_date") != earnings_date
+@@ -148,8 +156,11 @@
+                 or receipt.get("authority") not in ("issuer", "SEC") or not receipt.get("url")):
+             continue
+         observed_slot = "AM" if stamp < report["open"] else "PM" if stamp >= report["close"] else None
++        # Conflicting actual publication times for the same event cannot
++        # be resolved by selecting the subset matching the scheduled slot.
++        # Intraday releases also have no AM/PM close-to-close interpretation.
+         if observed_slot != am_pm:
+-            continue
++            return None
+         receipts.append(receipt)
+     if not receipts:
+         return None
+@@ -185,7 +196,7 @@
+             return {**binding, "status": "unavailable", "reaction_pct": None,
+                     "reaction_label": "PRICE BASIS UNKNOWN", "reason": "price_basis_requires_review"}
+         reaction = round((ratio - 1) * 100, 2)
+-        label = "BULLISH REACTION" if reaction >= 3 else "BEARISH REACTION" if reaction <= -3 else "POSITIVE DRIFT" if reaction > 0 else "NEGATIVE DRIFT" if reaction < 0 else "FLAT"
++        label = _reaction_label(reaction)
+         return {**binding, "status": "complete", "reaction_pct": reaction, "reaction_label": label,
+                 "base_close": base_close, "reaction_close": react_close,
+                 "session_binding": "verified_release_exact_completed_sessions",
+@@ -466,29 +477,73 @@
+             "note": "Verified earnings-call transcript unavailable."}
+ 
+ 
+-def _earnings_divergence(row: dict[str, Any]) -> dict[str, Any]:
+-    tone = ((row.get("earnings_call_tone") or {}).get("tone") or "UNKNOWN").upper()
+-    reaction = _num((row.get("post_earnings_reaction") or {}).get("reaction_pct"))
+-    reaction_status = (row.get("post_earnings_reaction") or {}).get("status")
+-    if reaction_status != "complete" or reaction is None or (row.get("post_earnings_reaction") or {}).get("session_binding") != "verified_release_exact_completed_sessions":
++def _earnings_divergence(row: dict[str, Any], *, review=None) -> dict[str, Any]:
++    review = _validate_reaction(row) if review is None else review
++    if review["status"] != "REPORTED_REACTION_RESEARCH_ONLY":
+         return {"active": False, "type": "PENDING", "label": "Unverified or pending post-print reaction", "severity": "LOW"}
+     # Current configured sources cannot substantiate a call/price divergence.
+     return {"active": False, "type": "UNKNOWN", "label": "Call evidence unavailable", "severity": "LOW"}
+ 
+ 
+-def pead_signal(row: dict[str, Any]) -> dict[str, Any]:
+-    """Preserve price-reaction discovery; no PEAD confirmation from post-print forecasts."""
+-    reaction = row.get("post_earnings_reaction") or {}
+-    reaction_pct = _num(reaction.get("reaction_pct"))
+-    bound = (reaction.get("session_binding") == "verified_release_exact_completed_sessions"
+-             and reaction.get("ticker") == row.get("ticker")
+-             and reaction.get("earnings_date") == row.get("earnings_date")
+-             and reaction.get("fiscal_date_ending") == row.get("fiscal_date_ending"))
+-    complete = bound and reaction.get("status") == "complete" and reaction_pct is not None
++def pead_signal(row: dict[str, Any], *, review=None) -> dict[str, Any]:
++    """Preserve only fully validated price-reaction research, not forward direction."""
++    review = _validate_reaction(row) if review is None else review
++    complete = review["status"] == "REPORTED_REACTION_RESEARCH_ONLY"
+     return {"active": False, "direction": "NONE", "source": "earnings_engine",
+-            "reaction_pct": reaction_pct if complete else None,
+-            "watch_direction": ("BULLISH" if reaction_pct >= 2 else "BEARISH" if reaction_pct <= -2 else "NONE") if complete else "NONE",
++            "reaction_pct": review["reaction_pct"],
++            "watch_direction": review["watch_direction"],
+             "reason": "actual_surprise_or_verified_call_not_available" if complete else "post_print_reaction_not_verified"}
++
++
++def _reaction_label(reaction):
++    return ("BULLISH REACTION" if reaction >= 3 else
++            "BEARISH REACTION" if reaction <= -3 else
++            "POSITIVE DRIFT" if reaction > 0 else
++            "NEGATIVE DRIFT" if reaction < 0 else "FLAT")
++
++
++def _project_retained_reactions(snapshot: dict[str, Any]) -> dict[str, Any]:
++    """Recheck retained display evidence; preserve calendar/score rows, never fetch.
++
++    A same-version saved object is not sufficient evidence of arithmetic,
++    time-slot or row identity. Do not rewrite the stored historical document.
++    """
++    def project(row):
++        if not isinstance(row, dict):
++            return row
++        review = _validate_reaction(row)
++        original = row.get("post_earnings_reaction")
++        valid = review["status"] == "REPORTED_REACTION_RESEARCH_ONLY"
++        if valid:
++            reaction = {**original, "reaction_pct": review["reaction_pct"],
++                        "reaction_label": _reaction_label(review["reaction_pct"])}
++        elif isinstance(original, dict) and original.get("status") in (
++                "pending", "pending_enrichment", "unknown", "unavailable"):
++            label = ("PENDING" if original.get("status") in ("pending", "pending_enrichment") else
++                     "NO PRICE DATA" if original.get("reason") == "exact_session_close_missing" else
++                     "PRICE BASIS UNKNOWN" if original.get("reason") == "price_basis_requires_review" else "UNKNOWN")
++            reaction = {**original, "reaction_pct": None, "reaction_label": label}
++        else:
++            reaction = {"status": "unknown", "reaction_pct": None,
++                        "reaction_label": "UNKNOWN", "reason": review["reason"]}
++        result = {**row, "post_earnings_reaction": reaction,
++                  "pead": pead_signal(row, review=review),
++                  "earnings_divergence": _earnings_divergence(row, review=review)}
++        if isinstance(row.get("battle_card"), dict):
++            result["battle_card"] = {**row["battle_card"], "post_earnings_reaction": reaction,
++                                     "divergence": result["earnings_divergence"]}
++        return result
++
++    result = dict(snapshot)
++    if isinstance(snapshot.get("by_day"), dict):
++        result["by_day"] = {day: [project(row) for row in rows] if isinstance(rows, list) else rows
++                            for day, rows in snapshot["by_day"].items()}
++    if isinstance(snapshot.get("rows"), list):
++        result["rows"] = [project(row) for row in snapshot["rows"]]
++    # No configured call evidence supports a divergence claim.
++    result["earnings_divergences"] = []
++    result["earnings_divergence_count"] = 0
++    return result
+ 
+ 
+ def _battle_card(row: dict[str, Any], hist: list[dict[str, Any]], moves: dict[str, Any],
+@@ -964,15 +1019,16 @@
+             }
+             reaction = await _primary_post_earnings_reaction(t, item.get("earnings_date"), am_pm, evidence=item)
+             row["post_earnings_reaction"] = reaction
++            reaction_review = _validate_reaction(row)
+             row["earnings_call_tone"] = _earnings_call_tone(row, synopsis)
+-            row["earnings_divergence"] = _earnings_divergence(row)
++            row["earnings_divergence"] = _earnings_divergence(row, review=reaction_review)
+             setup = _earnings_setup(row, moves, option_snap)
+             row["setup"] = setup
+             row["earnings_setup_score"] = setup["score"]
+             row["earnings_setup_rating"] = setup["rating"]
+             row["options_pricing_signal"] = setup["pricing_signal"]
+             row["avoid_flags"] = setup["avoid_flags"]
+-            row["pead"] = pead_signal(row)
++            row["pead"] = pead_signal(row, review=reaction_review)
+             row["option_strategy"] = _option_strategy(setup, beat, option_snap)
+             row["battle_card"] = _battle_card(row, hist, moves, option_snap, setup, synopsis)
+             return _json_safe(row)
+@@ -1071,6 +1127,8 @@
+                 _BACKGROUND_REFRESH_KEYS.add(refresh_key)
+                 asyncio.create_task(_refresh_week_snapshot_background(scan_tickers, week_offset, refresh_key))
+             return _json_safe(latest)
++        if latest:
++            latest = _project_retained_reactions(latest)
+         if latest and latest.get("created_at") and latest.get("week_of") == target_week:
+             created = datetime.fromisoformat(str(latest["created_at"]).replace("Z", "+00:00"))
+             age = (_now() - created).total_seconds() / 60.0
+@@ -1177,10 +1235,16 @@
+ 
+ 
+ def _review_reaction(row: dict[str, Any], *, snapshot_status: str) -> dict[str, Any]:
+-    """Validate retained release and session receipt, without another provider pull."""
++    """PM review also requires a current snapshot; never grants buy authority."""
++    if snapshot_status != "CURRENT_SNAPSHOT":
++        return {"status": "UNKNOWN", "watch_direction": "UNKNOWN", "reaction_pct": None,
++                "reason": "snapshot_not_current"}
++    return _validate_reaction(row)
++
++
++def _validate_reaction(row: dict[str, Any]) -> dict[str, Any]:
++    """Single receipt validator for both display and PM research, no provider pull."""
+     unknown = {"status": "UNKNOWN", "watch_direction": "UNKNOWN", "reaction_pct": None}
+-    if snapshot_status != "CURRENT_SNAPSHOT":
+-        return {**unknown, "reason": "snapshot_not_current"}
+     reaction = row.get("post_earnings_reaction")
+     if not isinstance(reaction, dict) or reaction.get("status") != "complete":
+         return {**unknown, "reason": "reaction_incomplete"}
+diff --git a/backend/services/finviz_discovery.py b/backend/services/finviz_discovery.py
+--- a/backend/services/finviz_discovery.py
++++ b/backend/services/finviz_discovery.py
+@@ -125,7 +125,7 @@
+     return f"{local.date()}:{phase}"
+ 
+ 
+-def fresh(row, now=None):
++def fresh(row, now=None, *, session_lookup=None):
+     """A fetch, HTTP Date, or separate live quote cannot date a screen."""
+     now = now or datetime.now(timezone.utc)
+     try:
+@@ -135,8 +135,9 @@
+             return False
+         if (now - provider).total_seconds() > 300:
+             return False
+-        session = session_at(now)
+-        return bool(session and session == session_at(provider) == row["discovery_session"])
++        lookup = session_at if session_lookup is None else session_lookup
++        session = lookup(now)
++        return bool(session and session == lookup(provider) == row["discovery_session"])
+     except (KeyError, ValueError, TypeError, OverflowError):
+         return False
+ 
+diff --git a/backend/services/lottery.py b/backend/services/lottery.py
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -73,7 +73,7 @@
+                     "selected_group_count": len(groups)}
+ 
+ 
+-def lottery_strategy_evaluation(row: dict[str, Any], groups: list[str] | None = None, *, now=None) -> dict[str, Any]:
++def lottery_strategy_evaluation(row: dict[str, Any], groups: list[str] | None = None, *, now=None, serial_calendar=None) -> dict[str, Any]:
+     """Evaluate original strategy receipts exactly once at one observation clock.
+ 
+     The caller receives both fits and the evidence evaluated within this call.
+@@ -105,7 +105,7 @@
+     if _num(components.get("structure"), 0) >= 4 and (has_momentum or has_rotation) and reclaim["qualified"]:
+         fits.append("RED_GREEN")
+     from . import serial_runner_setup
+-    serial = serial_runner_setup.assess(row, now=now)
++    serial = serial_runner_setup.assess(row, now=now, calendar_context=serial_calendar)
+     if serial["qualified"]:
+         fits.append("SERIAL_RUNNER")
+     if not fits and len(groups) >= 2:
+diff --git a/backend/services/portfolio_manager.py b/backend/services/portfolio_manager.py
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -1023,6 +1023,7 @@
+     """One PM row per ticker, with Core rows kept as the base when present."""
+     from . import serial_runner_setup, red_green_setup, day2_setup, catalyst_runner_setup, pharma_event_identity
+     serial_admission_at = serial_admission_at or serial_runner_setup.admission_now()
++    serial_calendar = serial_runner_setup.SerialCalendarContext()
+     merged: dict[str, dict[str, Any]] = {}
+     for row in core_rows or []:
+         ticker = str(row.get("ticker") or "").strip().upper()
+@@ -1042,7 +1043,7 @@
+             continue
+         # Legacy or stale Serial lanes cannot lend their score, target or
+         # unioned signals to another thesis; keep source discovery untouched.
+-        if serial_runner_setup.routed_serial_blocked(row, now=serial_admission_at):
++        if serial_runner_setup.routed_serial_blocked(row, now=serial_admission_at, calendar_context=serial_calendar):
+             continue
+         if pharma_event_identity.routed_calendar_blocked(row, now=serial_admission_at):
+             continue
+diff --git a/backend/services/serial_runner_setup.py b/backend/services/serial_runner_setup.py
+--- a/backend/services/serial_runner_setup.py
++++ b/backend/services/serial_runner_setup.py
+@@ -13,6 +13,47 @@
+ VERSION = "serial-runner-evidence-v1"
+ RUNNER_DEFINITION = "completed_session_close_gain_at_least_20pct"
+ MIN_RELATIVE_VOLUME = 8.0
++
++
++class SerialCalendarContext:
++    """One synchronous scan/PM evaluation only; never cache receipt authority.
++
++    Both the completed-bar calendar and Finviz session label are pure
++    calendar lookups at an exact instant. Reuse successful lookups within a
++    caller-owned cycle, without caching a missing result or an exception.
++    Row identity, receipt contents, dated marks, volume and historical/current
++    qualification are still checked independently for every evaluation.
++    """
++    def __init__(self):
++        self._completed = {}
++        self._session_labels = {}
++
++    @staticmethod
++    def _instant(stamp):
++        # Normalize to UTC, including ambiguous local-wall-clock folds.
++        return stamp.astimezone(timezone.utc) if stamp.tzinfo is not None else None
++
++    def completed(self, now):
++        key = self._instant(now)
++        if key is not None and key in self._completed:
++            return self._completed[key]
++        sessions = daily.sessions_for(str(now.astimezone(daily.NY).date()))
++        completed = tuple(s for s in sessions if s["close"] < now)
++        if (key is not None and len(completed) >= 21
++                and all(isinstance(s, dict) and isinstance(s.get("day"), str)
++                        and isinstance(s.get("close"), datetime) and s["close"].tzinfo is not None
++                        for s in completed)):
++            self._completed[key] = completed
++        return completed
++
++    def session_at(self, stamp):
++        key = self._instant(stamp)
++        if key is not None and key in self._session_labels:
++            return self._session_labels[key]
++        label = finviz_discovery.session_at(stamp)
++        if key is not None and isinstance(label, str) and label:
++            self._session_labels[key] = label
++        return label
+ 
+ 
+ def hint(row):
+@@ -25,13 +66,14 @@
+                 (volume is not None and volume >= MIN_RELATIVE_VOLUME))
+ 
+ 
+-def assess(row, *, now=None, sessions=None):
++def assess(row, *, now=None, sessions=None, calendar_context=None):
+     now = now or datetime.now(timezone.utc)
+     packet = pne.mapping(row.get("discovery_evidence"))
+     raw_events = packet.get("prior_runner_events")
++    discovered = hint(row)
+     out = {"version": VERSION, "qualified": False, "status": "UNVERIFIED",
+-           "basis": "relative_volume_or_trigger_proxy" if hint(row) else "no_runner_hint",
+-           "discovery_candidate": hint(row), "prior_runner_events": [],
++           "basis": "relative_volume_or_trigger_proxy" if discovered else "no_runner_hint",
++           "discovery_candidate": discovered, "prior_runner_events": [],
+            "observed_at": now.isoformat(), "history_observed_at": None,
+            "history_asof_session": None, "wave_observed_at": None}
+     if not out["discovery_candidate"]:
+@@ -47,8 +89,11 @@
+     if not observed or observed > now or prior_close is None or prior_close <= 0:
+         return {**out, "reason": "history_receipt_time_or_close_invalid"}
+     try:
+-        sessions = sessions if sessions is not None else daily.sessions_for(str(now.astimezone(daily.NY).date()))
+-        completed = [s for s in sessions if s["close"] < now]
++        if sessions is None and calendar_context is not None:
++            completed = calendar_context.completed(now)
++        else:
++            sessions = sessions if sessions is not None else daily.sessions_for(str(now.astimezone(daily.NY).date()))
++            completed = [s for s in sessions if s["close"] < now]
+         completed_at_receipt = [s for s in completed if s["close"] < observed]
+         if len(completed) < 21 or len(completed_at_receipt) < 21:
+             return {**out, "reason": "completed_session_calendar_incomplete"}
+@@ -86,7 +131,8 @@
+     if (wave.get("ticker") != ticker or not expected_query or wave.get("discovery_query") != expected_query):
+         return {**out, "reason": "current_wave_receipt_missing"}
+     try:
+-        wave_fresh = finviz_discovery.fresh(wave, now)
++        wave_fresh = (finviz_discovery.fresh(wave, now, session_lookup=calendar_context.session_at)
++                      if calendar_context is not None else finviz_discovery.fresh(wave, now))
+     except Exception:
+         wave_fresh = False
+     if (not wave_at or volume is None or reported is None or
+@@ -96,7 +142,8 @@
+     mark_at = daily.timestamp(row.get("price_timestamp"))
+     mark = pne.number(row.get("price"))
+     try:
+-        mark_session = finviz_discovery.session_at(mark_at) if mark_at else None
++        session_lookup = calendar_context.session_at if calendar_context is not None else finviz_discovery.session_at
++        mark_session = session_lookup(mark_at) if mark_at else None
+     except Exception:
+         mark_session = None
+     if (row.get("price_source") not in {"public_quote", "public_quote_mid"}
+@@ -125,7 +172,7 @@
+             or scanner.get("lane") == "SERIAL_RUNNER")
+ 
+ 
+-def routed_serial_blocked(row, *, now=None):
++def routed_serial_blocked(row, *, now=None, calendar_context=None):
+     """Revalidate the raw scanner receipt at PM admission.
+ 
+     Older saved rows lack the exact v1 receipt. A saved qualification or
+@@ -161,6 +208,6 @@
+         return True
+     # First validate the historical receipt at the scanner's actual clock,
+     # then recheck the same unchanged raw fields at this live admission clock.
+-    old = assess(raw, now=stored_at)
+-    current = assess(raw, now=now)
++    old = assess(raw, now=stored_at, calendar_context=calendar_context)
++    current = assess(raw, now=now, calendar_context=calendar_context)
+     return not (old == receipt and current["qualified"] is True)
+diff --git a/backend/services/strategy_screeners.py b/backend/services/strategy_screeners.py
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -340,6 +340,8 @@
+ def _lottery_family_rows(rows: list[dict[str, Any]], learned_config: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+     out: list[dict[str, Any]] = []
+     from .lottery import reported_signal_groups, lottery_strategy_evaluation
++    from .serial_runner_setup import SerialCalendarContext
++    serial_calendar = SerialCalendarContext()
+     now = _now()
+     for row in rows:
+         ticker = _ticker(row.get("ticker"))
+@@ -359,7 +361,7 @@
+         signal_groups, group_source = reported_signal_groups(row)
+         signal_count = len(signal_groups)
+         # Recompute rather than trusting persisted pre-fix Day-2 labels.
+-        evaluation = lottery_strategy_evaluation(row, signal_groups, now=now)
++        evaluation = lottery_strategy_evaluation(row, signal_groups, now=now, serial_calendar=serial_calendar)
+         serial, strategy_fits = evaluation["serial"], evaluation["fits"]
+         has_confluence = signal_count >= 2
+         eligible = has_confluence and (bool(row.get("eligible")) or (score >= 35 and evidence_score > 0))
+diff --git a/backend/tests/test_daily_pnl.py b/backend/tests/test_daily_pnl.py
+--- a/backend/tests/test_daily_pnl.py
++++ b/backend/tests/test_daily_pnl.py
+@@ -63,8 +63,8 @@
+ 
+ 
+ def test_ledger_label_alone_never_classifies_exit():
+-    sale = {'id':'s','type':'TRADE','side':'SELL'}
+-    r = dict(accounting_verified=True, broker_exit_verified=True, broker_exit_transaction_ids=['s'], close_reason='public_protective_stop_filled')
++    sale = {'id':'s','type':'TRADE','side':'SELL','symbol':'TEST'}
++    r = dict(ticker='TEST', accounting_verified=True, broker_exit_verified=True, broker_exit_transaction_ids=['s'], close_reason='public_protective_stop_filled')
+     assert _execution_summary([sale], [r])['unclassified_exit_postings'] == 1
+     r['broker_exit_source'] = 'public_direct_protective_order_fill'
+     assert _execution_summary([sale], [r])['broker_stop_exit_postings'] == 1
+diff --git a/backend/tests/test_daily_pnl_receipt_binding_j99.py b/backend/tests/test_daily_pnl_receipt_binding_j99.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_daily_pnl_receipt_binding_j99.py
+@@ -0,0 +1,169 @@
++"""Read-only real daily-P&L HTTP flow on a retained PostgreSQL matcher fixture."""
++import hashlib
++from copy import deepcopy
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import Mock
++import pytest
++import server
++from services import daily_pnl as dp, postgres_store as ps, db as db_module, public_api
++from test_daily_pnl import START, END, fixture, snapshot
++
++KEY=hashlib.sha256(b'fixture-account').hexdigest()[:20]
++class Collection:
++    def __init__(self,rows=()):self.rows=list(rows);self.calls=[]
++    def find(self,q,p):
++        self.calls.append(q)
++        class Cursor:
++            def __init__(self,rows):self.rows=rows
++            def sort(self,key,order):
++                self.rows.sort(key=lambda r:r.get(key) or '',reverse=order==-1);return self
++            async def to_list(self,n):return deepcopy(self.rows[:n])
++        return Cursor([ps._project(r,p) for r in self.rows if ps._matches(r,q)])
++    async def find_one(self,q,p):
++        return next(iter(await self.find(q,p).to_list(1)),None)
++
++class Frozen(datetime):
++    @classmethod
++    def now(cls,tz=None):return END+timedelta(hours=1)
++
++def setup(monkeypatch, snaps, events, lots, owners=(), state=None):
++    for row in events:row['account_key']=KEY
++    for row in lots:row['account_key']=KEY
++    state=state or {'generated_at':END.isoformat(),'ok':True}
++    db=SimpleNamespace(live_position_snapshots=Collection(snaps),public_accounting_transactions=Collection(events),public_accounting_lots=Collection(lots),tf_trades=Collection(owners),bot_state=Collection([{'_id':f'public_accounting:{KEY}',**state}]))
++    monkeypatch.setattr(dp,'datetime',Frozen)
++    monkeypatch.setattr(dp,'exchange',lambda _:SimpleNamespace(is_session=lambda _:True,session_open=lambda _:SimpleNamespace(to_pydatetime=lambda:START),session_close=lambda _:SimpleNamespace(to_pydatetime=lambda:END)))
++    monkeypatch.setattr(public_api,'config',lambda:SimpleNamespace(account_id='fixture-account'))
++    monkeypatch.setattr(db_module,'get_db',lambda:db)
++    return db
++
++def shifted(r,at,key=KEY):
++    row=deepcopy(r);row['snapshot_at']=at.isoformat();row['equities']['account']['account_key']=key
++    for p in row['equities']['positions']:p['price_timestamp']=at.isoformat()
++    return row
++
++@pytest.mark.asyncio
++async def test_newer_foreign_account_does_not_hide_current_account_boundary(monkeypatch):
++    a,b,events,lots,_=fixture()
++    exact=[shifted(a,START-timedelta(seconds=1)),shifted(b,END-timedelta(seconds=1))]
++    other=[shifted(a,START,'foreign'),shifted(b,END,'foreign')]
++    db=setup(monkeypatch,exact+other,events,lots)
++    out=await server.public_daily_pnl(START.date())
++    assert out['equity_change']==13 and out['components']['unexplained_residual']==0
++    assert out['opening']['timestamp']==exact[0]['snapshot_at']
++    assert all('foreign' not in str(q) for q in db.live_position_snapshots.calls)
++
++@pytest.mark.asyncio
++async def test_current_account_is_preferred_over_newer_unbound_legacy(monkeypatch):
++    a,b,events,lots,_=fixture()
++    exact=[shifted(a,START-timedelta(seconds=1)),shifted(b,END-timedelta(seconds=1))]
++    legacy=[shifted(a,START,None),shifted(b,END,None)]
++    legacy[1]['equities']['account']['equity']=999
++    setup(monkeypatch,exact+legacy,events,lots)
++    out=await server.public_daily_pnl(START.date())
++    assert out['equity_change']==13 and out['components']['unexplained_residual']==0
++
++@pytest.mark.asyncio
++async def test_exact_utc_z_at_boundary_not_excluded_by_fractional_sort(monkeypatch):
++    a,b,events,lots,_=fixture();snaps=[shifted(a,START),shifted(b,END)]
++    for s in snaps:s['snapshot_at']=s['snapshot_at'].replace('+00:00','Z')
++    setup(monkeypatch,snaps,events,lots)
++    out=await server.public_daily_pnl(START.date())
++    assert out['equity_change']==13 and out['components']['unexplained_residual']==0
++
++@pytest.mark.asyncio
++async def test_conflicting_same_instant_boundary_is_not_resolved_arbitrarily(monkeypatch):
++    a,b,events,lots,_=fixture();a,b=shifted(a,START),shifted(b,END)
++    other=deepcopy(b);other['equities']['account']['equity']=999
++    setup(monkeypatch,[a,b,other],events,lots)
++    out=await server.public_daily_pnl(START.date())
++    assert out['equity_change'] is None and out['components']['unexplained_residual'] is None
++
++@pytest.mark.asyncio
++async def test_legacy_unbound_only_stays_provisional(monkeypatch):
++    a,b,events,lots,_=fixture()
++    setup(monkeypatch,[shifted(a,START,None),shifted(b,END,None)],events,lots)
++    out=await server.public_daily_pnl(START.date())
++    assert out['equity_change']==13 and out['status']=='PROVISIONAL'
++
++
++def closed_book():
++    a=shifted(snapshot(START,100,0,0),START);b=shifted(snapshot(END,102,0,0),END)
++    for x in (a,b):x['equities'].update(positions=[],position_count=0)
++    t=(START+timedelta(hours=1)).isoformat();s=(START+timedelta(hours=2)).isoformat()
++    events=[];lots=[]
++    for symbol in ('TEST','OTHER'):
++        events.extend([{'id':'b'+symbol,'symbol':symbol,'timestamp':t,'type':'TRADE','side':'BUY','quantity':1,'netAmount':-10,'principalAmount':-10,'fees':0}, {'id':'s'+symbol,'symbol':symbol,'timestamp':s,'type':'TRADE','side':'SELL','quantity':1,'netAmount':11,'principalAmount':11,'fees':0}])
++        lots.append({'entry_at':t,'ticker':symbol,'quantity':1,'cash_cost':10,'buy_fees':0,'exit_allocations':[{'sell_id':'s'+symbol,'at':s,'quantity':1}]})
++    valid={'broker_base':'public','accounting_account_key':KEY,'ticker':'TEST','client_order_id':'valid','accounting_entry_verified':True,'broker_entry_transaction_ids':['bTEST'],'accounting_verified':True,'broker_exit_verified':True,'broker_exit_transaction_ids':['sTEST'],'broker_exit_source':'public_direct_protective_order_fill','close_reason':'public_protective_stop_filled','execution_quote':{'mid':9.5,'quote_time':t},'submitted_at':t}
++    wrong=deepcopy(valid);wrong.update(ticker='OTHER',client_order_id='wrong')
++    return [a,b],events,lots,valid,wrong
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('include_valid',[False,True])
++async def test_wrong_instrument_owner_does_not_fabricate_or_hide_real_attribution(monkeypatch,include_valid):
++    snaps,events,lots,valid,wrong=closed_book()
++    db=setup(monkeypatch,snaps,events,lots,[wrong,valid] if include_valid else [wrong])
++    out=await server.public_daily_pnl(START.date())
++    assert out['components']['unexplained_residual']==0
++    summary=out['execution_summary']
++    assert summary['buy_postings']==summary['sell_postings']==2
++    assert summary['drift_count']==summary['broker_stop_exit_postings']==int(include_valid)
++    assert summary['unclassified_exit_postings']==2-int(include_valid)
++
++
++@pytest.mark.asyncio
++async def test_identical_boundary_retransmission_is_not_ambiguous(monkeypatch):
++    a,b,events,lots,_=fixture();a,b=shifted(a,START),shifted(b,END)
++    duplicate=deepcopy(b);duplicate['snapshot_at']=duplicate['snapshot_at'].replace('+00:00','Z')
++    setup(monkeypatch,[a,b,duplicate],events,lots)
++    out=await server.public_daily_pnl(START.date())
++    assert out['equity_change']==13
++    assert out['boundary_snapshot_selection']['closing']=='ACCOUNT_BOUND'
++
++@pytest.mark.asyncio
++async def test_latest_current_bound_conflict_not_hidden_by_older_good_row(monkeypatch):
++    a,b,events,lots,_=fixture();a,b=shifted(a,START),shifted(b,END)
++    older=shifted(b,END-timedelta(seconds=1));b['equities']['account']['account_identity_status']='CONFLICT'
++    setup(monkeypatch,[a,b,older],events,lots)
++    out=await server.public_daily_pnl(START.date())
++    assert out['equity_change'] is None
++    assert out['closing']['account_identity_status']=='CONFLICT'
++
++@pytest.mark.asyncio
++async def test_foreign_accounting_state_and_array_scoped_postings_do_not_certify_residual(monkeypatch):
++    a,b,events,lots,_=fixture();a,b=shifted(a,START),shifted(b,END)
++    db=setup(monkeypatch,[a,b],events,lots,state={'ok':True,'generated_at':END.isoformat(),'account_key':'foreign'})
++    out=await server.public_daily_pnl(START.date())
++    assert out['equity_change']==13 and out['components']['unexplained_residual'] is None
++    db.bot_state.rows[0]['account_key']=KEY
++    db.public_accounting_transactions.rows[0]['account_key']=[KEY,'foreign']
++    out=await server.public_daily_pnl(START.date())
++    assert out['equity_change']==13 and out['components']['unexplained_residual'] is None
++
++@pytest.mark.asyncio
++async def test_scope_query_array_match_cannot_masquerade_as_configured_account(monkeypatch):
++    a,b,events,lots,_=fixture();a,b=shifted(a,START),shifted(b,END,[KEY,'foreign'])
++    setup(monkeypatch,[a,b],events,lots)
++    out=await server.public_daily_pnl(START.date())
++    assert out['equity_change'] is None
++    assert out['boundary_snapshot_selection']['closing']=='UNVERIFIED_SCOPE'
++
++
++@pytest.mark.asyncio
++async def test_future_accounting_generation_cannot_certify_current_bridge(monkeypatch):
++    a,b,events,lots,_=fixture();a,b=shifted(a,START),shifted(b,END)
++    setup(monkeypatch,[a,b],events,lots,state={'ok':True,'account_key':KEY,'generated_at':(END+timedelta(hours=2)).isoformat()})
++    out=await server.public_daily_pnl(START.date())
++    assert out['equity_change']==13 and out['components']['unexplained_residual'] is None
++
++@pytest.mark.asyncio
++async def test_duplicate_exit_and_entry_transaction_ids_not_certified(monkeypatch):
++    snaps,events,lots,valid,_=closed_book()
++    valid['broker_entry_transaction_ids']=['bTEST','bTEST']
++    valid['broker_exit_transaction_ids']=['sTEST','sTEST']
++    setup(monkeypatch,snaps,events,lots,[valid])
++    out=await server.public_daily_pnl(START.date())
++    assert out['execution_summary']['drift_count']==0
++    assert out['execution_summary']['broker_stop_exit_postings']==0
+diff --git a/backend/tests/test_earnings_reaction_integrity_j99.py b/backend/tests/test_earnings_reaction_integrity_j99.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_earnings_reaction_integrity_j99.py
+@@ -0,0 +1,155 @@
++"""Offline mixed issuer evidence and retained snapshot case matrix."""
++from copy import deepcopy
++from datetime import datetime, timezone
++from types import SimpleNamespace as Obj
++from unittest.mock import AsyncMock
++
++import pytest
++
++from services import earnings_engine as e, pricer
++
++NOW = datetime(2026, 12, 29, 18, tzinfo=timezone.utc)
++DAY = "2026-12-23"
++PERIOD = "2026-09-30"
++
++
++def receipt(ticker="TEST", stamp="2026-12-23T12:00:00Z", **kw):
++    return dict(ticker=ticker, earnings_date=DAY, fiscal_date_ending=PERIOD,
++                published_at=stamp, authority="issuer", url="https://example.invalid/actual") | kw
++
++
++def row(ticker="TEST", **kw):
++    proof = receipt(ticker)
++    reaction = dict(ticker=ticker, earnings_date=DAY, fiscal_date_ending=PERIOD,
++                    status="complete", session_binding="verified_release_exact_completed_sessions",
++                    base_date="2026-12-22", reaction_date=DAY, base_close=10,
++                    reaction_close=11, release_evidence=[proof], reaction_pct=10,
++                    reaction_label="BULLISH REACTION")
++    return dict(ticker=ticker, earnings_date=DAY, fiscal_date_ending=PERIOD, am_pm="AM",
++                date_status="confirmed", time_status="confirmed", release_evidence=[proof],
++                post_earnings_reaction=reaction, earnings_setup_score=80,
++                earnings_setup_rating="WATCH",
++                pead={"active":True,"watch_direction":"BULLISH"},
++                earnings_divergence={"active":True,"type":"BULLISH"},
++                battle_card={"rating":"WATCH","post_earnings_reaction":reaction}) | kw
++
++
++@pytest.mark.parametrize("other_stamp", [DAY+"T21:10:00Z", DAY+"T17:00:00Z", DAY+"T14:30:00Z"])
++async def test_conflicting_bound_receipts_cannot_pick_one_slot(monkeypatch, other_stamp):
++    monkeypatch.setattr(e,"_now",lambda: NOW)
++    pull=AsyncMock(return_value={"2026-12-22":10, DAY:11})
++    monkeypatch.setattr(pricer,"get_history_range",pull)
++    proof=[receipt(), receipt(stamp=other_stamp)]
++    item=row(release_evidence=proof)
++    result=await e._primary_post_earnings_reaction("TEST",DAY,"AM",evidence=item)
++    assert result["status"]=="unknown" and result["reaction_pct"] is None
++    pull.assert_not_awaited()
++
++
++async def test_valid_distinct_same_slot_and_unrelated_receipt_remain_discovered(monkeypatch):
++    monkeypatch.setattr(e,"_now",lambda: NOW)
++    pull=AsyncMock(return_value={"2026-12-22":10, DAY:11})
++    monkeypatch.setattr(pricer,"get_history_range",pull)
++    valid=[receipt(),receipt(stamp=DAY+"T13:00:00Z",url="https://example.invalid/another")]
++    item=row(release_evidence=valid+[receipt("OTHER",stamp=DAY+"T21:10:00Z")])
++    result=await e._primary_post_earnings_reaction("TEST",DAY,"AM",evidence=item)
++    assert result["status"]=="complete" and result["reaction_pct"]==10
++    assert result["release_evidence"]==valid
++    pull.assert_awaited_once_with("TEST","2026-12-22",DAY,force=True)
++
++
++@pytest.mark.parametrize("changes", [
++    {"reaction_pct":75}, {"base_close":0}, {"reaction_date":"2026-12-24"},
++    {"release_evidence":[]}, {"reaction_close":100,"reaction_pct":900},
++    {"fiscal_date_ending":"2026-06-30"}, {"session_binding":"unknown"},
++])
++def test_pead_and_divergence_reuse_full_receipt_scope(monkeypatch, changes):
++    monkeypatch.setattr(e,"_now",lambda: NOW)
++    r=row()
++    r["post_earnings_reaction"].update(changes)
++    assert e._review_reaction(r,snapshot_status="CURRENT_SNAPSHOT")["status"]=="UNKNOWN"
++    pead=e.pead_signal(r)
++    assert pead["active"] is False and pead["reaction_pct"] is None
++    assert pead["watch_direction"]=="UNKNOWN"
++    assert e._earnings_divergence(r)["type"]=="PENDING"
++
++
++async def test_read_cached_week_preserves_valid_discovery_and_sanitizes_reaction(monkeypatch):
++    monkeypatch.setattr(e,"_now",lambda: NOW)
++    monkeypatch.setattr(e,"_target_week_window",lambda:(NOW.date(),NOW.date()))
++    valid=row("VALID")
++    invalid=row("INVALID")
++    invalid["post_earnings_reaction"]["reaction_pct"]=99
++    invalid["post_earnings_reaction"]["reaction_label"]="GREAT"
++    not_complete=row("PENDING")
++    not_complete["post_earnings_reaction"]={"status":"pending","reaction_pct":22,"reaction_label":"BULLISH REACTION"}
++    snapshot=dict(week_of=NOW.date().isoformat(),feature_version=e.EARNINGS_FEATURE_VERSION,
++                  created_at=NOW.isoformat(),by_day={"WEDNESDAY":[valid,invalid,not_complete]},
++                  rows=[invalid],total=3,earnings_divergences=[invalid],earnings_divergence_count=1)
++    before=deepcopy(snapshot)
++    monkeypatch.setattr(e,"get_db",lambda:Obj(earnings_snapshots=Obj(find_one=AsyncMock(return_value=snapshot))))
++    refresh=AsyncMock(side_effect=AssertionError("retained read must not refresh"))
++    monkeypatch.setattr(e,"current_week_with_probability",refresh)
++    pull=AsyncMock(side_effect=AssertionError("retained read must not fetch"))
++    monkeypatch.setattr(pricer,"get_history_range",pull)
++    result=await e.current_week_cached()
++    assert snapshot==before
++    valid_out,invalid_out,pending_out=result["by_day"]["WEDNESDAY"]
++    assert result["total"]==3 and [r["ticker"] for r in (valid_out,invalid_out,pending_out)]==["VALID","INVALID","PENDING"]
++    assert valid_out["post_earnings_reaction"]["reaction_pct"]==10
++    assert valid_out["pead"]["watch_direction"]=="BULLISH" and not valid_out["pead"]["active"]
++    assert all(r["earnings_setup_score"]==80 and r["earnings_setup_rating"]=="WATCH" for r in (valid_out,invalid_out,pending_out))
++    for r in (invalid_out,pending_out,result["rows"][0]):
++        assert r["post_earnings_reaction"]["reaction_pct"] is None
++        assert r["pead"]["reaction_pct"] is None and r["pead"]["watch_direction"]=="UNKNOWN"
++        assert r["battle_card"]["post_earnings_reaction"]==r["post_earnings_reaction"]
++        assert not r["earnings_divergence"]["active"]
++    assert result["earnings_divergences"]==[] and result["earnings_divergence_count"]==0
++    refresh.assert_not_awaited()
++    pull.assert_not_awaited()
++
++
++async def test_week_enrichment_mixed_valid_and_conflicting_releases_keeps_research_volume(monkeypatch):
++    from datetime import date
++    monkeypatch.setattr(e,"_now",lambda:NOW)
++    monkeypatch.setattr(e,"_target_week_window",lambda:(date(2026,12,21),date(2026,12,25)))
++    valid=row("VALID")
++    conflicted=row("CONFLICT",release_evidence=[receipt("CONFLICT"),receipt("CONFLICT",stamp=DAY+"T21:10:00Z")])
++    no_release=row("UNVERIFIED",release_evidence=[],date_status="estimated")
++    monkeypatch.setattr(e,"_earnings_calendar_for_week",AsyncMock(return_value=[valid,conflicted,no_release]))
++    monkeypatch.setattr(e,"_fmp_earnings_context",AsyncMock(return_value={}))
++    monkeypatch.setattr(e,"_primary_fundamentals",AsyncMock(return_value={"current_price":10,"average_volume":1000000,"momentum_20d_pct":8,"revenue_accel":9,"short_pct":0.02}))
++    monkeypatch.setattr(e,"_primary_earnings_history",AsyncMock(return_value=[{"quarter":"2026-09-30","surprise_pct":5}]))
++    monkeypatch.setattr(e,"_primary_earnings_moves",AsyncMock(return_value={"avg_abs_move_pct":5,"moves":[]}))
++    monkeypatch.setattr(e,"_primary_news_synopsis",AsyncMock(return_value={"available":False}))
++    monkeypatch.setattr(e,"_options_snapshot",AsyncMock(return_value={"iv_rank":20,"implied_move_pct":3}))
++    prices=AsyncMock(return_value={"2026-12-22":10,DAY:11})
++    monkeypatch.setattr(pricer,"get_history_range",prices)
++    result=await e.current_week_with_probability()
++    assert result["raw_calendar_total"]==result["total"]==result["enriched_total"]==3
++    rows={r["ticker"]:r for r in result["by_day"]["WEDNESDAY"]}
++    assert rows["VALID"]["post_earnings_reaction"]["reaction_pct"]==10
++    assert rows["VALID"]["pead"]["watch_direction"]=="BULLISH"
++    assert rows["CONFLICT"]["post_earnings_reaction"]["reaction_pct"] is None
++    assert rows["UNVERIFIED"]["post_earnings_reaction"]["reaction_pct"] is None
++    assert rows["CONFLICT"]["pead"]["watch_direction"]==rows["UNVERIFIED"]["pead"]["watch_direction"]=="UNKNOWN"
++    assert len({r["earnings_setup_score"] for r in rows.values()})==1
++    assert all(not r["pead"]["active"] and not r["earnings_divergence"]["active"] for r in rows.values())
++    assert all(c["earnings_review"]["execution_allowed"] is False for c in
++               (e.build_pm_candidate(r,snapshot_status="CURRENT_SNAPSHOT") for r in rows.values()))
++    prices.assert_awaited_once_with("VALID","2026-12-22",DAY,force=True)
++
++
++@pytest.mark.parametrize("slot,period,stamp", [
++    (None,PERIOD,DAY+"T17:00:00Z"),
++    ("PM","not-a-period",DAY+"T21:10:00Z"),
++    ("PM","20260930",DAY+"T21:10:00Z"),
++])
++def test_cached_reaction_cannot_invent_session_for_missing_slot_or_invalid_period(monkeypatch,slot,period,stamp):
++    monkeypatch.setattr(e,"_now",lambda:NOW)
++    proof=receipt(stamp=stamp,fiscal_date_ending=period)
++    r=row(am_pm=slot,fiscal_date_ending=period,release_evidence=[proof])
++    r["post_earnings_reaction"].update(fiscal_date_ending=period,base_date=DAY,
++                                       reaction_date="2026-12-24",release_evidence=[proof])
++    assert e._review_reaction(r,snapshot_status="CURRENT_SNAPSHOT")["status"]=="UNKNOWN"
++    assert e.pead_signal(r)["watch_direction"]=="UNKNOWN"
+diff --git a/backend/tests/test_earnings_release_reaction.py b/backend/tests/test_earnings_release_reaction.py
+--- a/backend/tests/test_earnings_release_reaction.py
++++ b/backend/tests/test_earnings_release_reaction.py
+@@ -66,7 +66,7 @@
+     result = await e._primary_post_earnings_reaction("TEST", day, slot, evidence=record)
+     assert result["status"] == "complete" and result["reaction_pct"] == 10
+     assert (result["base_date"],result["reaction_date"]) == (base,react)
+-    row = dict(ticker="TEST", earnings_date=day, fiscal_date_ending=PERIOD,
++    row = dict(record, ticker="TEST", earnings_date=day, fiscal_date_ending=PERIOD, am_pm=slot,
+                post_earnings_reaction=result, beat_probability_pct=90, earnings_setup_score=90)
+     assert e.pead_signal(row)["watch_direction"] == "BULLISH"
+     assert not e.pead_signal(row)["active"]
+diff --git a/backend/tests/test_serial_cycle_calendar_j99.py b/backend/tests/test_serial_cycle_calendar_j99.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_serial_cycle_calendar_j99.py
+@@ -0,0 +1,159 @@
++"""Calendar reuse only: exact raw Serial receipt revalidation in real callers."""
++from copy import deepcopy
++from datetime import datetime, timedelta, timezone
++from zoneinfo import ZoneInfo
++
++import pytest
++
++from services import discovery_evidence as daily, finviz_discovery as fin, serial_runner_setup as serial
++from services import lottery, portfolio_manager as pm, strategy_screeners as ss
++
++NOW = datetime(2026, 12, 11, 16, tzinfo=timezone.utc)
++SOURCE = "finviz_lottery_relvol"
++
++
++def raw(ticker, *, at=NOW):
++    sessions = daily.sessions_for(str(at.astimezone(daily.NY).date()))
++    completed = [s for s in sessions if s["close"] < at][-21:]
++    bars = [{"timestamp": s["day"], "open": 10, "low": 9, "high": 13,
++             "close": 12.5 if i == 5 else 10}
++            for i, s in enumerate(completed)]
++    evidence = daily.daily_evidence({"bars": bars}, at - timedelta(minutes=1), sessions)
++    return {"ticker": ticker, "price": 11., "score": 70, "eligible": True,
++            "relative_volume": 8.2, "components": {"gap_surge": 10, "rvol": 8.0},
++            "triggers": ["GAP/SURGE", "RVOL"], "discovery_evidence": {"ticker": ticker, **evidence},
++            "price_timestamp": (at - timedelta(seconds=10)).isoformat(), "price_source": "public_quote",
++            "serial_wave_receipt": {"ticker": ticker, "source": SOURCE, "relative_volume": 8.2,
++                                    "discovery_query": lottery.FINVIZ_BROAD_UNIVERSE_SCREENS[SOURCE],
++                                    "discovery_provider_at": (at - timedelta(seconds=30)).isoformat(),
++                                    "discovery_fetched_at": (at - timedelta(seconds=20)).isoformat(),
++                                    "discovery_session": fin.session_at(at)}}
++
++
++def test_real_scan_and_pm_reuse_only_calendar(monkeypatch):
++    rows = [raw("AAA"), raw("BBB"), raw("CCC"), raw("DDD")]
++    expected_receipts = [serial.assess(r, now=NOW) for r in rows]
++    monkeypatch.setattr(ss, "_now", lambda: NOW)
++    counts = {"calendar": 0, "session": 0, "assess": 0}
++    base_calendar, base_session, base_assess = daily.sessions_for, fin.session_at, serial.assess
++
++    def calendar(day):
++        counts["calendar"] += 1
++        return base_calendar(day)
++
++    def session(stamp):
++        counts["session"] += 1
++        return base_session(stamp)
++
++    def assess(*args, **kwargs):
++        counts["assess"] += 1
++        return base_assess(*args, **kwargs)
++
++    monkeypatch.setattr(daily, "sessions_for", calendar)
++    monkeypatch.setattr(fin, "session_at", session)
++    monkeypatch.setattr(serial, "assess", assess)
++    built = ss._lottery_family_rows(rows)
++    assert len(built) == 4
++    assert all(r["source_scan"] == "lottery_serial_runner" for r in built)
++    assert [r["serial_runner_evidence"] for r in built] == expected_receipts
++    assert counts == {"calendar": 1, "session": 3, "assess": 4}
++
++    for k in counts:
++        counts[k] = 0
++    admitted = set()
++    merged = pm._merge_strategy_rows([], built, serial_admission_at=NOW + timedelta(seconds=30),
++                                     admitted_serial_rows=admitted)
++    assert {r["ticker"] for r in merged} == {"AAA", "BBB", "CCC", "DDD"}
++    assert admitted == {id(r) for r in built}
++    # Both old and current receipt checks still run, independently for each row.
++    assert counts == {"calendar": 2, "session": 4, "assess": 8}
++
++    # A new cycle obtains its own calendar and session result; no persistent context.
++    for k in counts:
++        counts[k] = 0
++    assert pm._merge_strategy_rows([], built, serial_admission_at=NOW + timedelta(minutes=6)) == []
++    assert counts["calendar"] == 2 and counts["assess"] == 8
++
++
++def test_shared_clock_never_reuses_row_receipt_or_authority(monkeypatch):
++    monkeypatch.setattr(ss, "_now", lambda: NOW)
++    a, b, c, d = ss._lottery_family_rows([raw("AAA"), raw("BBB"), raw("CCC"), raw("DDD")])
++    # Keep valid source AAA and mutate independent exact receipts at same scan clock.
++    b["raw_source"] = deepcopy(b["raw_source"])
++    b["raw_source"]["serial_wave_receipt"]["ticker"] = "AAA"
++    c["serial_runner_evidence"] = {**c["serial_runner_evidence"], "reason": "forged"}
++    c["strategy_scanner"]["serial_runner_evidence"] = deepcopy(c["serial_runner_evidence"])
++    d["raw_source"] = deepcopy(d["raw_source"])
++    d["raw_source"]["serial_wave_receipt"]["relative_volume"] = 7.9999
++    admitted = set()
++    result = pm._merge_strategy_rows([], [a, b, c, d], serial_admission_at=NOW,
++                                     admitted_serial_rows=admitted)
++    assert [r["ticker"] for r in result] == ["AAA"]
++    assert admitted == {id(a)}
++    # Check old receipt still validated after mutation on same raw object.
++    context = serial.SerialCalendarContext()
++    assert serial.assess(a["raw_source"], now=NOW, calendar_context=context)["qualified"]
++    a["raw_source"]["discovery_evidence"]["prior_runner_events"][0]["gain_pct"] = 19.9999
++    assert serial.assess(a["raw_source"], now=NOW, calendar_context=context)["reason"] == "prior_runner_event_unverified"
++
++
++def test_failed_incomplete_and_missing_calendar_results_not_cached(monkeypatch):
++    actual = daily.sessions_for(str(NOW.date()))
++    failed = RuntimeError("calendar unavailable")
++    sequence = iter([failed, actual[-2:], actual])
++    calls = {"calendar": 0, "session": 0}
++
++    def calendar(_):
++        calls["calendar"] += 1
++        value = next(sequence)
++        if isinstance(value, Exception):
++            raise value
++        return value
++
++    labels = iter([None, "", failed, "2026-12-11:REGULAR"])
++
++    def session(_):
++        calls["session"] += 1
++        value = next(labels)
++        if isinstance(value, Exception):
++            raise value
++        return value
++
++    monkeypatch.setattr(daily, "sessions_for", calendar)
++    monkeypatch.setattr(fin, "session_at", session)
++    context = serial.SerialCalendarContext()
++    with pytest.raises(RuntimeError, match="calendar unavailable"):
++        context.completed(NOW)
++    assert len(context.completed(NOW)) < 21
++    assert len(context.completed(NOW)) >= 21
++    assert len(context.completed(NOW)) >= 21
++    assert context.session_at(NOW) is None
++    assert context.session_at(NOW) == ""
++    with pytest.raises(RuntimeError, match="calendar unavailable"):
++        context.session_at(NOW)
++    assert context.session_at(NOW) == context.session_at(NOW) == "2026-12-11:REGULAR"
++    assert calls == {"calendar": 3, "session": 4}
++
++
++def test_explicit_session_input_and_distinct_historical_clock(monkeypatch):
++    row = raw("AAA")
++    context = serial.SerialCalendarContext()
++    assert serial.assess(row, now=NOW, calendar_context=context)["qualified"]
++    assert serial.assess(row, now=NOW, sessions=[], calendar_context=context)["reason"] == "completed_session_calendar_incomplete"
++    assert serial.assess(row, now=NOW + timedelta(minutes=6), calendar_context=context)["reason"] == "current_wave_volume_or_time_unverified"
++    # Adjacent UTC instants from DST fold cannot alias, equivalent offset can.
++    calls = []
++    def session(at):
++        value = at.astimezone(timezone.utc).isoformat()
++        calls.append(value)
++        return value
++    monkeypatch.setattr(fin, "session_at", session)
++    fold_context = serial.SerialCalendarContext()
++    local = ZoneInfo("America/New_York")
++    first = datetime(2026, 11, 1, 1, 30, tzinfo=local, fold=0)
++    second = first.replace(fold=1)
++    a = fold_context.session_at(first)
++    b = fold_context.session_at(second)
++    assert a != b
++    assert fold_context.session_at(first.astimezone(timezone.utc)) == a
++    assert len(calls) == 2
+diff --git a/frontend/src/components/LearningDisplay.test.jsx b/frontend/src/components/LearningDisplay.test.jsx
+--- a/frontend/src/components/LearningDisplay.test.jsx
++++ b/frontend/src/components/LearningDisplay.test.jsx
+@@ -22,3 +22,31 @@
+   expect(useDisplayResource).toHaveBeenCalledTimes(5);
+   expect(useDisplayResource.mock.calls.every(([, period]) => period === 60000)).toBe(true);
+ });
++
++test("malformed retained rows and missing numeric values do not crash or report zero", () => {
++  useDisplayResource.mockImplementation(url => ({error:null,refresh:jest.fn(),data:
++    url.includes("/learning/status") ? {weights:[null,{}, {weight_key:"signal:ZERO", default_value:2,current_value:null,sample_count:null,confidence:null}]}
++    : url.includes("/learning/preview") ? {would_run:true,would_change_count:1,rows:[null,{weight_key:"signal:ZERO",would_change:true,current:"bad",projected:2,delta:0,pct:0,samples:0}]}
++    : url.includes("/learning/weight_history") ? [null,{ts:"invalid",weight_key:"signal:BAD",new_value:1}]
++    : url.includes("/learning/signal_stats") ? [null,{signal:"ALPHA",n:null,avg_live:null}]
++    : [null,{signal_combo:"ALPHA|BETA",trade_count:4,avg_return_30d:null,best_return:-2,worst_return:-4}]
++  }));
++  const html=renderToString(<LearningPage/>);
++  expect(html).toContain("Learning data is incomplete or unavailable");
++  expect(html).toContain("History unavailable or unverified");
++  expect(html).toContain("signal-stat-ALPHA");
++  expect(html).not.toContain("+null%");
++  expect(html).not.toContain("+-2%");
++  expect(html).not.toContain("NaN");
++});
++
++test("missing evidence is not measured empty or a fabricated weight delta",()=>{
++  useDisplayResource.mockImplementation(url=>({data:url.includes("/learning/status")?
++    {weights:[{weight_key:"signal:ZERO",default_value:2,current_value:null,confidence:null,sample_count:null}]}:null,error:null,refresh:jest.fn()}));
++  const html=renderToString(<LearningPage/>);
++  expect(html).toContain("Signal observations unavailable");
++  expect(html).toContain("Combo observations unavailable");
++  expect(html).not.toContain("No completed trades yet.");
++  expect(html).not.toContain("No signal combinations with 3+ trades yet.");
++  expect(html).not.toContain("-2.00");
++});
+diff --git a/frontend/src/components/LearningDisplayEvidence.js b/frontend/src/components/LearningDisplayEvidence.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/LearningDisplayEvidence.js
+@@ -0,0 +1,74 @@
++// Passive display normalization only. Do not convert missing metrics to zeros,
++// or let legacy malformed rows crash the workspace.
++const record = v => v !== null && typeof v === "object" && !Array.isArray(v);
++const identifier = v => typeof v === "string" && v.trim() !== "" && v === v.trim() && v.length <= 300;
++export const finite = v => typeof v === "number" && Number.isFinite(v) ? v : null;
++export const count = v => Number.isSafeInteger(v) && v >= 0 ? v : null;
++export const fraction = v => finite(v) !== null && v >= 0 && v <= 1 ? v : null;
++export const text = v => typeof v === "string" && v.trim() ? v : null;
++export const percent = v => finite(v) !== null ? `${v >= 0 ? "+" : ""}${v.toFixed(1)}%` : "—";
++export const rate = v => fraction(v) !== null ? `${(v*100).toFixed(0)}%` : "—";
++export const decimal = v => finite(v) !== null ? v.toFixed(2) : "—";
++
++export function displayList(raw, identity, sanitize = v=>v) {
++  if (!Array.isArray(raw)) return {rows:[],available:false,rejected:0};
++  const byId = new Map(), conflicts = new Set();
++  let rejected=0;
++  for (const row of raw) {
++    if (!record(row) || !identifier(row[identity])) { rejected++; continue; }
++    const id=row[identity], next=sanitize(row);
++    if (byId.has(id)) {
++      rejected++;
++      if (JSON.stringify(byId.get(id)) !== JSON.stringify(next)) conflicts.add(id);
++    } else byId.set(id,next);
++  }
++  rejected+=conflicts.size;
++  return {rows:[...byId].filter(([id])=>!conflicts.has(id)).map(([,row])=>row),available:true,rejected};
++}
++
++// Explicit zoned ISO timestamp, retained to microsecond precision. Validate
++// calendar fields before Date.parse (which can silently roll invalid dates).
++function canonicalClock(value) {
++  if (typeof value !== "string") return null;
++  const m=/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})$/.exec(value);
++  if (!m) return null;
++  const [,ys,mos,ds,hs,ms,ss,f="",zone]=m;
++  const y=+ys,mo=+mos,d=+ds;
++  if (y < 1000 || mo<1 || mo>12 || d<1 || d>new Date(Date.UTC(y,mo,0)).getUTCDate() ||
++      +hs>23 || +ms>59 || +ss>59 || (zone!=="Z" && (+zone.slice(1,3)>23 || +zone.slice(4)>59))) return null;
++  const micros=f.padEnd(6,"0");
++  const millis=Date.parse(`${ys}-${mos}-${ds}T${hs}:${ms}:${ss}.${micros.slice(0,3)}${zone}`);
++  if (!Number.isFinite(millis)) return null;
++  const iso=new Date(millis).toISOString();
++  if (iso.length!==24) return null;
++  return iso.slice(0,-1)+micros.slice(3)+"Z";
++}
++
++export function weightHistory(raw) {
++  if (!Array.isArray(raw)) return {data:[],keys:[],series:{},available:false,verified:0,rejected:0,duplicates:0};
++  const groups=new Map(), seen=new Map(), conflicts=new Set();
++  let rejected=0,duplicates=0;
++  for (const row of raw) {
++    if (!record(row) || !identifier(row.weight_key) || finite(row.new_value)===null) {rejected++;continue;}
++    const ts=canonicalClock(row.ts);
++    if (!ts) {rejected++;continue;}
++    const id=JSON.stringify([ts,row.weight_key]);
++    if (seen.has(id)) {
++      if (seen.get(id).value===row.new_value) duplicates++;
++      else {rejected++;conflicts.add(id);}
++      continue;
++    }
++    seen.set(id,{ts,key:row.weight_key,value:row.new_value});
++  }
++  const keys=new Set();
++  let verified=0;
++  for (const [id,row] of seen) {
++    if (conflicts.has(id)) {rejected++;continue;}
++    keys.add(row.key);verified++;
++    if (!groups.has(row.ts)) groups.set(row.ts,new Map());
++    groups.get(row.ts).set(row.key,row.value);
++  }
++  const series=Object.fromEntries([...keys].map((key,i)=>[key,`v${i}`]));
++  const data=[...groups].sort(([a],[b])=>a.localeCompare(b)).map(([ts,values])=>({ts,...Object.fromEntries([...values].map(([key,value])=>[series[key],value]))}));
++  return {data,keys:[...keys],series,available:true,verified,rejected,duplicates};
++}
+diff --git a/frontend/src/components/LearningDisplayEvidence.test.js b/frontend/src/components/LearningDisplayEvidence.test.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/LearningDisplayEvidence.test.js
+@@ -0,0 +1,47 @@
++import {weightHistory, displayList, count, finite, fraction, percent, rate} from "./LearningDisplayEvidence";
++
++const row=(ts,key,value)=>({ts,weight_key:key,new_value:value});
++test("same-day weight observations retain distinct UTC and microsecond clocks",()=>{
++  const a=weightHistory([
++    row("2026-12-30T10:00:00.000002-05:00","signal:X",2),
++    row("2026-12-30T15:00:00.000001Z","signal:X",1),
++    row("2026-12-30T15:00:00.000002Z","signal:Y",3)
++  ]);
++  expect(a.data.map(r=>r.ts)).toEqual(["2026-12-30T15:00:00.000001Z","2026-12-30T15:00:00.000002Z"]);
++  expect(a.data.map(r=>r[a.series["signal:X"]])).toEqual([1,2]);
++  expect(a.data[1][a.series["signal:Y"]]).toBe(3);
++  expect(a.verified).toBe(3);
++});
++test("duplicate clocks are deduplicated by signal, conflicts quarantined individually",()=>{
++  const a=weightHistory([
++    row("2026-12-30T15:00:00Z","A",1),
++    row("2026-12-30T10:00:00-05:00","A",1),
++    row("2026-12-30T15:00:00Z","B",1),
++    row("2026-12-30T15:00:00Z","B",2),
++    row("2026-12-30T15:00:01Z","B",0)
++  ]);
++  expect(a.verified).toBe(2);expect(a.rejected).toBe(2);expect(a.duplicates).toBe(1);
++  expect(a.data[0][a.series.B]).toBeUndefined();
++  expect(a.data[1][a.series.B]).toBe(0);
++});
++test("invalid input never becomes chart point or zero",()=>{
++ const a=weightHistory([null,{},row("2026-02-30T00:00:00Z","A",2),row("2026-01-01T00:00:00","A",2),
++ row("2026-01-01T00:00:00Z","A","2"),row("2026-01-01T00:00:00Z","A",true),
++ row("2026-01-01T00:00:00Z","A",NaN)]);
++ expect(a.rejected).toBe(7);expect(a.data).toHaveLength(0);
++ expect(weightHistory(null).available).toBe(false);
++ expect(weightHistory([]).available).toBe(true);
++});
++test("arbitrary identity cannot overwrite chart timestamps or inherited fields",()=>{
++ const a=weightHistory([row("2026-01-01T00:00:00Z","ts",1),row("2026-01-01T00:00:00Z","__proto__",2)]);
++ expect(a.data[0].ts).toBe("2026-01-01T00:00:00.000000Z");
++ expect(a.data[0][a.series.__proto__]).toBe(2);
++ expect(a.data[0][a.series.ts]).toBe(1);
++});
++test("contradictory duplicate row identities withheld, valid zero preserved",()=>{
++ const a=displayList([{signal:"A",n:1},{signal:"A",n:2},{signal:"B",n:0},null],"signal");
++ expect(a.rows).toEqual([{signal:"B",n:0}]);expect(a.rejected).toBe(3);
++ expect(count(null)).toBeNull();expect(count(0)).toBe(0);expect(finite(false)).toBeNull();
++ expect(fraction(1.1)).toBeNull();expect(rate(null)).toBe("—");expect(rate(0)).toBe("0%");
++ expect(percent(-2)).toBe("-2.0%");expect(percent(null)).toBe("—");
++});
+diff --git a/frontend/src/components/LearningHistoryChart.test.jsx b/frontend/src/components/LearningHistoryChart.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/LearningHistoryChart.test.jsx
+@@ -0,0 +1,35 @@
++import React from "react";
++import { renderToString } from "react-dom/server.node";
++import LearningPage from "./LearningPage";
++import useDisplayResource from "../hooks/useDisplayResource";
++
++jest.mock("../hooks/useDisplayResource",()=>({__esModule:true,default:jest.fn()}));
++jest.mock("./CrtShell",()=>({tokens:{accent:"#aaa",muted:"#777",labelLight:"#ddd"},CrtShell:({children})=><main>{children}</main>,Card:({title,children})=><section><h2>{title}</h2>{children}</section>,Stat:({label,value})=><div>{label}{value}</div>}));
++jest.mock("./StrategyEvidencePanel",()=>()=>null);
++jest.mock("sonner",()=>({toast:jest.fn()}));
++jest.mock("recharts",()=>({
++ ResponsiveContainer:({children})=><div>{children}</div>,
++ LineChart:({data,children})=><div data-chart={JSON.stringify(data)}>{children}</div>,
++ Line:({dataKey,name})=><div data-line={dataKey} data-label={name}/>,
++ XAxis:()=>null,YAxis:()=>null,Tooltip:()=>null,ReferenceLine:()=>null,CartesianGrid:()=>null,Legend:()=>null
++}));
++
++test("actual Learning chart receives every valid intraday observation without fake keys",()=>{
++ const history=[
++  {ts:"2026-12-30T12:00:01Z",weight_key:"signal:A",new_value:1},
++  {ts:"2026-12-30T12:00:02Z",weight_key:"signal:A",new_value:2},
++  {ts:"2026-12-30T12:00:02Z",weight_key:"ts",new_value:3},
++  {ts:"invalid",weight_key:"signal:B",new_value:99}
++ ];
++ useDisplayResource.mockImplementation(url=>({data:url.includes("weight_history")?history:url.includes("/status")?{weights:[],last_run:null}:url.includes("/preview")?{rows:[],would_change_count:0,would_run:false,min_required:10,trades_available:0}:[],error:null,refresh:jest.fn()}));
++ const html=renderToString(<LearningPage/>);
++ const doc=new DOMParser().parseFromString(html,"text/html");
++ const values=JSON.parse(doc.querySelector("[data-chart]").getAttribute("data-chart"));
++ expect(values.map(v=>v.ts)).toEqual(["2026-12-30T12:00:01.000000Z","2026-12-30T12:00:02.000000Z"]);
++ const lines=[...doc.querySelectorAll("[data-line]")];
++ const key=lines.find(e=>e.getAttribute("data-label")==="signal:A").getAttribute("data-line");
++ expect(values.map(v=>v[key])).toEqual([1,2]);
++ expect(html).toContain("3 VALID RETAINED OBSERVATIONS");
++ expect(html).toContain("1<!-- --> invalid/conflicting rows");
++ expect(lines.some(e=>e.getAttribute("data-label")==="signal:B")).toBe(false);
++});
+diff --git a/frontend/src/components/LearningPage.jsx b/frontend/src/components/LearningPage.jsx
+--- a/frontend/src/components/LearningPage.jsx
++++ b/frontend/src/components/LearningPage.jsx
+@@ -7,6 +7,7 @@
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ import StrategyEvidencePanel from "./StrategyEvidencePanel";
+ import useDisplayResource from "../hooks/useDisplayResource";
++import { displayList, weightHistory, finite, count, fraction, text, percent, rate, decimal } from "./LearningDisplayEvidence";
+ 
+ const { accent, dim, muted, labelLight, hairline } = tokens;
+ 
+@@ -21,11 +22,18 @@
+   const historyRead = useDisplayResource(`${API}/learning/weight_history?limit=2000`, 60000);
+   const status = statusRead.data;
+   const preview = previewRead.data;
+-  const combos = Array.isArray(combosRead.data) ? combosRead.data : [];
+-  const signalStats = Array.isArray(statsRead.data) ? statsRead.data : [];
+-  const history = useMemo(() => Array.isArray(historyRead.data) ? historyRead.data : [], [historyRead.data]);
+-  const invalidList = [combosRead, statsRead, historyRead].some(read => read.data != null && !Array.isArray(read.data));
+-  const loadFailed = [statusRead, combosRead, previewRead, statsRead, historyRead].some(read => read.error);
++  const comboEvidence = useMemo(() => displayList(combosRead.data, "signal_combo"), [combosRead.data]);
++  const statEvidence = useMemo(() => displayList(statsRead.data, "signal"), [statsRead.data]);
++  const weightEvidence = useMemo(() => displayList(status?.weights, "weight_key"), [status?.weights]);
++  const proposalEvidence = useMemo(() => displayList(preview?.rows, "weight_key"), [preview?.rows]);
++  const historyChart = useMemo(() => weightHistory(historyRead.data), [historyRead.data]);
++  const combos = comboEvidence.rows, signalStats = statEvidence.rows, weights = weightEvidence.rows;
++  const proposalRows = proposalEvidence.rows.filter(r=>r.would_change===true);
++  const proposalCoherent = proposalEvidence.available && proposalEvidence.rejected===0 && proposalEvidence.rows.every(r=>typeof r.would_change==="boolean") && count(preview?.would_change_count)===proposalRows.length;
++  const readEvidence = [[comboEvidence,combosRead],[statEvidence,statsRead],[weightEvidence,statusRead],[proposalEvidence,previewRead],[historyChart,historyRead]];
++  const invalidList = readEvidence.some(([e,read])=>e.rejected>0 || (!e.available && !read.loading))
++    || (!proposalCoherent && !previewRead.loading);
++  const loadFailed = readEvidence.some(([,read])=>read.error);
+   const [running, setRunning] = useState(false);
+   const [selectedSignal, setSelectedSignal] = useState(null);
+ 
+@@ -54,30 +62,14 @@
+   };
+ 
+   const lastRun = status?.last_run;
+-  const weights = useMemo(() => Array.isArray(status?.weights) ? status.weights : [], [status?.weights]);
+-
+-  // Build history chart data: { ts: ..., [signal]: value } grouped by timestamp
+-  const historyChart = useMemo(() => {
+-    if (!history.length) return { data: [], keys: [] };
+-    const byTs = {};
+-    const keys = new Set();
+-    for (const h of history) {
+-      const t = new Date(h.ts).toLocaleDateString();
+-      byTs[t] = byTs[t] || { ts: t };
+-      byTs[t][h.weight_key] = h.new_value;
+-      keys.add(h.weight_key);
+-    }
+-    return {
+-      data: Object.values(byTs).sort((a, b) => new Date(a.ts) - new Date(b.ts)),
+-      keys: Array.from(keys),
+-    };
+-  }, [history]);
+-
++  const lastRunClock = typeof lastRun?.run_at==="string" && Number.isFinite(Date.parse(lastRun.run_at)) ? new Date(lastRun.run_at) : null;
+   // Filter dropdown lists ALL live signals (so user can browse before first cycle)
+   const filterOptions = useMemo(() => {
+     if (historyChart.keys.length > 0) return historyChart.keys;
+     return weights.map(w => w.weight_key);
+   }, [historyChart.keys, weights]);
++  const visibleSelection = filterOptions.includes(selectedSignal) ? selectedSignal : null;
++  const chartKeys = visibleSelection && historyChart.keys.includes(visibleSelection) ? [visibleSelection] : historyChart.keys;
+ 
+   return (
+     <CrtShell title="LEARNING ENGINE / SHADOW"
+@@ -92,33 +84,33 @@
+       <StrategyEvidencePanel />
+       {/* Status strip */}
+       <div style={{ display: "flex", background: tokens.cardBg, border: hairline, marginBottom: 20, flexWrap: "wrap" }}>
+-        <Stat label="LAST RUN" value={lastRun?.run_at && Number.isFinite(new Date(lastRun.run_at).getTime()) ? new Date(lastRun.run_at).toLocaleDateString() : status && !statusRead.error ? "NO RECORDED RUN" : "--"}
+-              sub={lastRun?.run_at ? new Date(lastRun.run_at).toLocaleTimeString() : "—"} color={accent} />
+-        <Stat label="TRADES ANALYZED" value={preview?.trades_available ?? "--"}
+-              sub={preview?.trades_live != null && preview?.trades_30d != null ? `${preview.trades_30d} × 30D + ${preview.trades_live - preview.trades_30d} × LIVE` : "--"} />
+-        <Stat label="OVERALL WIN RATE" value={lastRun?.trades_analyzed > 0 && lastRun?.overall_win_rate != null ? `${(lastRun.overall_win_rate * 100).toFixed(1)}%` : "—"}
+-              color={lastRun?.overall_win_rate == null ? muted : lastRun.overall_win_rate >= 0.5 ? "#4ade80" : "#f87171"} sub="ALL TRADES" />
+-        <Stat label="PENDING CHANGES" value={preview?.would_change_count ?? "--"}
++        <Stat label="LAST RUN" value={lastRunClock ? lastRunClock.toLocaleDateString() : status?.last_run === null && !statusRead.error ? "NO RECORDED RUN" : "--"}
++              sub={lastRunClock ? lastRunClock.toLocaleTimeString() : "—"} color={accent} />
++        <Stat label="OBSERVATIONS ANALYZED" value={count(preview?.trades_available) ?? "--"}
++              sub={count(preview?.trades_live) !== null && count(preview?.trades_30d) !== null && preview.trades_live >= preview.trades_30d ? `${preview.trades_30d} × 30D + ${preview.trades_live - preview.trades_30d} × LIVE` : "--"} />
++        <Stat label="OVERALL WIN RATE" value={count(lastRun?.trades_analyzed) > 0 && fraction(lastRun?.overall_win_rate) !== null ? `${(lastRun.overall_win_rate * 100).toFixed(1)}%` : "—"}
++              color={fraction(lastRun?.overall_win_rate)===null ? muted : lastRun.overall_win_rate >= 0.5 ? "#4ade80" : "#f87171"} sub="RETAINED OBSERVATIONS" />
++        <Stat label="PENDING CHANGES" value={proposalCoherent ? preview.would_change_count : "--"}
+               color={preview?.would_change_count > 0 ? "#fb923c" : muted} sub="IF RUN NOW" />
+         <Stat label="MODE" value="SHADOW" sub="PROPOSALS ONLY" />
+       </div>
+ 
+       {/* PREVIEW — what the next cycle would do */}
+-      <Card title={`SHADOW PROPOSALS — NOT APPLIED${preview?.would_run ? "" : ` · BLOCKED (NEED ${preview?.min_required || 10}+ COMPLETED TRADES)`}`}
++      <Card title={`SHADOW PROPOSALS — NOT APPLIED${preview?.would_run === true ? "" : preview?.would_run === false && count(preview?.min_required)!==null ? ` · BLOCKED (NEED ${preview.min_required}+ COMPLETED OBSERVATIONS)` : " · STATUS UNAVAILABLE"}`}
+         action={preview && (
+           <div style={{ fontSize: 11, color: muted, letterSpacing: "0.1em" }}>
+-            {preview.trades_available} / {preview.min_required} TRADES
++            {count(preview.trades_available) ?? "—"} / {count(preview.min_required) ?? "—"} OBSERVATIONS
+           </div>
+         )}>
+-        {!preview || !preview.rows ? (
+-          <div style={{ color: muted, fontSize: 13 }}>Computing projection...</div>
+-        ) : preview.would_change_count === 0 ? (
++        {!proposalEvidence.available ? (
++          <div style={{ color: muted, fontSize: 13 }}>{previewRead.loading ? "Loading retained projection…" : "Projection unavailable or unverified."}</div>
++        ) : proposalCoherent && preview.would_change_count===0 ? (
+           <div style={{ color: muted, fontSize: 13, padding: "8px 0", letterSpacing: "0.04em" }}>
+-            {preview.would_run
++            {preview.would_run === true
+               ? "No weights would change next cycle — all signals either lack 10+ samples or are within ±0.05 of their current value."
+-              : `Need ${preview.min_required - preview.trades_available} more completed trades (30d returns) before the engine engages. Trades complete automatically 30 days after each scan.`}
+-          </div>
+-        ) : (
++              : count(preview.min_required)!==null && count(preview.trades_available)!==null && preview.min_required>=preview.trades_available ? `Need ${preview.min_required-preview.trades_available} more completed observations (30d returns).` : "Insufficient verified projection data."}
++          </div>
++        ) : proposalRows.length===0 ? <div style={{color:muted}}>No verified proposal rows available.</div> : (
+           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+             <thead>
+               <tr style={{ color: dim, letterSpacing: "0.12em", textAlign: "left" }}>
+@@ -130,20 +122,20 @@
+               </tr>
+             </thead>
+             <tbody>
+-              {(Array.isArray(preview.rows) ? preview.rows : []).filter(r => r.would_change).map(r => (
++              {proposalRows.map(r => (
+                 <tr key={r.weight_key} data-testid={`preview-${r.weight_key}`} style={{ borderTop: hairline }}>
+                   <td style={{ ...td, color: accent, fontSize: 12 }}>{r.weight_key.replace(/_/g, " ").toUpperCase()}</td>
+-                  <td style={td}>{r.current?.toFixed(2)}</td>
+-                  <td style={{ ...td, color: r.delta > 0 ? "#4ade80" : "#f87171", fontWeight: 700 }}>{r.projected?.toFixed(2)}</td>
++                  <td style={td}>{decimal(r.current)}</td>
++                  <td style={{ ...td, color: r.delta > 0 ? "#4ade80" : "#f87171", fontWeight: 700 }}>{decimal(r.projected)}</td>
+                   <td style={{ ...td, color: r.delta > 0 ? "#4ade80" : "#f87171" }}>
+-                    {r.delta > 0 ? "+" : ""}{r.delta?.toFixed(2)} ({r.pct >= 0 ? "+" : ""}{r.pct?.toFixed(1)}%)
+-                  </td>
+-                  <td style={td}>{r.samples > 0 && r.win_rate != null ? `${(r.win_rate * 100).toFixed(0)}%` : "—"}</td>
+-                  <td style={td}>{r.samples}</td>
++                    {finite(r.delta)!==null && r.delta > 0 ? "+" : ""}{decimal(r.delta)} ({percent(r.pct)})
++                  </td>
++                  <td style={td}>{count(r.samples)>0 ? rate(r.win_rate) : "—"}</td>
++                  <td style={td}>{count(r.samples) ?? "—"}</td>
+                   <td style={{ ...td, color: r.basis === "30d" ? "#4ade80" : accent, fontSize: 10 }}>
+-                    {r.basis ? r.basis.toUpperCase() : "—"}
+-                  </td>
+-                  <td style={td}>{r.confidence != null ? `${(r.confidence * 100).toFixed(0)}%` : "—"}</td>
++                    {text(r.basis)?.toUpperCase() ?? "—"}
++                  </td>
++                  <td style={td}>{rate(r.confidence)}</td>
+                 </tr>
+               ))}
+             </tbody>
+@@ -158,7 +150,7 @@
+           </div>
+         ) : (
+           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+-            {lastRun.insights.map((ins, i) => (
++            {lastRun.insights.filter(ins=>typeof ins==="string").map((ins, i) => (
+               <div key={i} data-testid={`insight-${i}`} style={{
+                 padding: "10px 14px", background: "rgba(200,168,75,0.04)",
+                 borderLeft: `2px solid ${accent}`, fontSize: 13, color: "#e5e7eb",
+@@ -170,9 +162,9 @@
+       </Card>
+ 
+       {/* WEIGHT EVOLUTION CHART */}
+-      <Card title={`WEIGHT EVOLUTION OVER TIME · ${historyChart.keys.length} SIGNALS · ${history.length} ADJUSTMENTS`}
++      <Card title={`WEIGHT EVOLUTION OVER TIME · ${historyChart.available ? historyChart.keys.length : "—"} SIGNALS · ${historyChart.available ? historyChart.verified : "—"} VALID RETAINED OBSERVATIONS`}
+         action={
+-          <select data-testid="signal-filter" value={selectedSignal || ""} onChange={e => setSelectedSignal(e.target.value || null)}
++          <select data-testid="signal-filter" value={visibleSelection || ""} onChange={e => setSelectedSignal(e.target.value || null)}
+             style={{
+               background: "transparent", border: `0.5px solid ${dim}`, color: muted,
+               fontFamily: "Courier New", fontSize: 11, padding: "4px 8px",
+@@ -184,16 +176,17 @@
+             ))}
+           </select>
+         }>
++        <div style={{color:muted,fontSize:11}}>Retained bounded history · UTC event order · {historyChart.available ? historyChart.rejected : "—"} invalid/conflicting rows · {historyChart.available ? historyChart.duplicates : "—"} duplicate observations. Not proof of applied changes or a full history.</div>
+         {historyChart.data.length === 0 ? (
+           <div style={{ color: muted, fontSize: 13, padding: "12px 0" }}>
+-            No weight history recorded yet. Shadow proposals do not change active weights.
++            {historyRead.loading ? "Loading retained history… " : !historyChart.available || historyChart.rejected>0 ? "History unavailable or unverified. " : "No weight history in retained response. "}Shadow proposals do not change active weights.
+           </div>
+         ) : (
+           <div style={{ width: "100%", height: 320, marginLeft: -8 }}>
+             <ResponsiveContainer>
+               <LineChart data={historyChart.data} margin={{ top: 10, right: 14, left: 0, bottom: 0 }}>
+                 <CartesianGrid strokeDasharray="2 4" stroke="rgba(255,255,255,0.04)" vertical={false} />
+-                <XAxis dataKey="ts" stroke="#374151"
++                <XAxis dataKey="ts" stroke="#374151" tickFormatter={ts=>ts.slice(5,16).replace("T"," ")}
+                   tick={{ fill: "#4a5568", fontSize: 10, fontFamily: "Courier New" }}
+                   tickLine={false} axisLine={{ stroke: "rgba(255,255,255,0.05)" }}
+                   interval="preserveStartEnd" minTickGap={50} />
+@@ -206,10 +199,10 @@
+                   fontSize: 11, fontFamily: "Courier New", color: "#e5e7eb",
+                 }} />
+                 <Legend wrapperStyle={{ fontSize: 10, fontFamily: "Courier New", letterSpacing: "0.1em" }} />
+-                {(selectedSignal ? [selectedSignal] : historyChart.keys).map((k, i) => (
+-                  <Line key={k} type="monotone" dataKey={k}
++                {chartKeys.map((k, i) => (
++                  <Line key={k} type="monotone" name={k} dataKey={historyChart.series[k]}
+                     stroke={STROKES[i % STROKES.length]} strokeWidth={1.5}
+-                    dot={{ r: 2 }} activeDot={{ r: 4 }} connectNulls />
++                    dot={historyChart.data.length<=200 ? { r: 2 } : false} activeDot={{ r: 4 }} connectNulls />
+                 ))}
+               </LineChart>
+             </ResponsiveContainer>
+@@ -217,7 +210,8 @@
+         )}
+       </Card>
+ 
+-      <Card title="ACTIVE SIGNAL WEIGHTS — CURRENT SCANNER VALUES">
++      <Card title="ACTIVE SIGNAL WEIGHTS — SAVED SCANNER VALUES">
++        {weights.length===0 && <div style={{color:muted}}>{statusRead.loading ? "Loading saved weights…" : weightEvidence.available && weightEvidence.rejected===0 ? "No weight rows in retained response." : "Active weight observations unavailable or unverified."}</div>}
+         <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+           <thead>
+             <tr style={{ color: dim, letterSpacing: "0.12em", textAlign: "left" }}>
+@@ -228,29 +222,29 @@
+           </thead>
+           <tbody>
+             {weights.map((w) => {
+-              const delta = (w.current_value || 0) - (w.default_value || 0);
++              const delta = finite(w.current_value)!==null && finite(w.default_value)!==null ? w.current_value-w.default_value : null;
+               const deltaColor = delta > 0.01 ? "#4ade80" : delta < -0.01 ? "#f87171" : muted;
+               return (
+                 <tr key={w.weight_key} data-testid={`weight-${w.weight_key}`}
+                     style={{ borderTop: hairline }}>
+                   <td style={td}>{w.weight_key.replace(/_/g, " ").toUpperCase()}</td>
+-                  <td style={td}>{w.default_value}</td>
+-                  <td style={{ ...td, color: deltaColor, fontWeight: 700 }}>{w.current_value}</td>
++                  <td style={td}>{finite(w.default_value) ?? "—"}</td>
++                  <td style={{ ...td, color: deltaColor, fontWeight: 700 }}>{finite(w.current_value) ?? "—"}</td>
+                   <td style={{ ...td, color: deltaColor }}>
+-                    {delta > 0 ? "+" : ""}{delta.toFixed(2)}
+-                  </td>
+-                  <td style={td}>{w.sample_count > 0 && w.win_rate != null ? `${(w.win_rate * 100).toFixed(0)}%` : "—"}</td>
+-                  <td style={{ ...td, color: muted }}>{w.sample_count || 0}</td>
++                    {delta===null ? "—" : `${delta>0?"+":""}${delta.toFixed(2)}`}
++                  </td>
++                  <td style={td}>{count(w.sample_count)>0 ? rate(w.win_rate) : "—"}</td>
++                  <td style={{ ...td, color: muted }}>{count(w.sample_count) ?? "—"}</td>
+                   <td style={td}>
+                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                       <div style={{ flex: 1, height: 4, background: "#1a1a2e" }}>
+                         <div style={{
+-                          height: "100%", width: `${(w.confidence || 0) * 100}%`,
++                          height: "100%", width: fraction(w.confidence)===null ? "0%" : `${w.confidence*100}%`,
+                           background: accent, transition: "width 0.4s",
+                         }} />
+                       </div>
+                       <span style={{ color: muted, minWidth: 32 }}>
+-                        {((w.confidence || 0) * 100).toFixed(0)}%
++                        {rate(w.confidence)}
+                       </span>
+                     </div>
+                   </td>
+@@ -264,12 +258,12 @@
+       {/* SIGNAL LIFETIME LEAGUE TABLE — every scanned stock counts as a trade */}
+       <Card title="LEGACY SIGNAL OBSERVATIONS — NOT BROKER TRADES">
+         {signalStats.length === 0 ? (
+-          <div style={{ color: muted, fontSize: 13 }}>No completed trades yet.</div>
++          <div style={{ color: muted, fontSize: 13 }}>{statsRead.loading ? "Loading retained signal observations…" : statEvidence.available && statEvidence.rejected===0 ? "No signal observations in retained response." : "Signal observations unavailable or unverified."}</div>
+         ) : (
+           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+             <thead>
+               <tr style={{ color: dim, letterSpacing: "0.12em", textAlign: "left" }}>
+-                <th style={th}>SIGNAL</th><th style={th}>TRADES</th><th style={th}>WIN%</th>
++                <th style={th}>SIGNAL</th><th style={th}>OBSERVATIONS</th><th style={th}>WIN%</th>
+                 <th style={th}>AVG LIVE</th><th style={th}>AVG 30D</th>
+                 <th style={th}>BEST</th><th style={th}>WORST</th>
+               </tr>
+@@ -280,22 +274,22 @@
+                     style={{ borderTop: hairline, opacity: s.n === 0 ? 0.4 : 1 }}>
+                   <td style={{ ...td, color: accent }}>{s.signal.replace(/_/g, " ").toUpperCase()}</td>
+                   <td style={td}>
+-                    {s.n}
+-                    {s.n_30d > 0 && <span style={{ color: muted, fontSize: 10, marginLeft: 4 }}>
++                    {count(s.n) ?? "—"}
++                    {count(s.n_30d) > 0 && <span style={{ color: muted, fontSize: 10, marginLeft: 4 }}>
+                       ({s.n_30d}×30d)
+                     </span>}
+                   </td>
+                   <td style={{
+                     ...td,
+-                    color: s.win_rate == null ? muted : s.win_rate >= 0.65 ? "#4ade80" : s.win_rate < 0.40 ? "#f87171" : accent,
+-                  }}>{s.n > 0 && s.win_rate != null ? `${(s.win_rate * 100).toFixed(0)}%` : "—"}</td>
+-                  <td style={{ ...td, color: pctColor(s.avg_live) }}>{fmt(s.avg_live)}%</td>
+-                  <td style={{ ...td, color: pctColor(s.avg_30d) }}>{fmt(s.avg_30d)}%</td>
+-                  <td style={{ ...td, color: s.best != null ? "#4ade80" : muted }}>
+-                    {s.best != null ? `+${s.best}%` : "—"}
+-                  </td>
+-                  <td style={{ ...td, color: s.worst != null ? "#f87171" : muted }}>
+-                    {s.worst != null ? `${s.worst}%` : "—"}
++                    color: fraction(s.win_rate)===null ? muted : s.win_rate >= 0.65 ? "#4ade80" : s.win_rate < 0.40 ? "#f87171" : accent,
++                  }}>{count(s.n)>0 ? rate(s.win_rate) : "—"}</td>
++                  <td style={{ ...td, color: pctColor(s.avg_live) }}>{percent(s.avg_live)}</td>
++                  <td style={{ ...td, color: pctColor(s.avg_30d) }}>{percent(s.avg_30d)}</td>
++                  <td style={{ ...td, color: pctColor(s.best) }}>
++                    {percent(s.best)}
++                  </td>
++                  <td style={{ ...td, color: pctColor(s.worst) }}>
++                    {percent(s.worst)}
+                   </td>
+                 </tr>
+               ))}
+@@ -304,16 +298,16 @@
+         )}
+       </Card>
+ 
+-      <Card title={`SIGNAL COMBO PERFORMANCE — ${combos.length} TRACKED COMBINATIONS`}>
++      <Card title={`SIGNAL COMBO PERFORMANCE — ${comboEvidence.available ? combos.length : "—"} RETAINED COMBINATIONS`}>
+         {combos.length === 0 ? (
+           <div style={{ color: muted, fontSize: 13, padding: "8px 0", letterSpacing: "0.05em" }}>
+-            No signal combinations with 3+ trades yet.
++            {combosRead.loading ? "Loading retained combo observations…" : comboEvidence.available && comboEvidence.rejected===0 ? "No qualifying combo observations in retained response." : "Combo observations unavailable or unverified."}
+           </div>
+         ) : (
+           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+             <thead>
+               <tr style={{ color: dim, letterSpacing: "0.12em", textAlign: "left" }}>
+-                <th style={th}>COMBO</th><th style={th}>TRADES</th><th style={th}>WIN%</th>
++                <th style={th}>COMBO</th><th style={th}>OBSERVATIONS</th><th style={th}>WIN%</th>
+                 <th style={th}>AVG 30D</th><th style={th}>BEST</th><th style={th}>WORST</th>
+               </tr>
+             </thead>
+@@ -322,17 +316,17 @@
+                 <tr key={c.signal_combo} data-testid={`combo-${c.signal_combo}`}
+                     style={{ borderTop: hairline }}>
+                   <td style={{ ...td, color: accent }}>{c.signal_combo.replace(/\|/g, " + ").toUpperCase()}</td>
+-                  <td style={td}>{c.trade_count}</td>
++                  <td style={td}>{count(c.trade_count) ?? "—"}</td>
+                   <td style={{
+                     ...td,
+-                    color: c.win_rate >= 0.65 ? "#4ade80" : c.win_rate < 0.40 ? "#f87171" : accent,
+-                  }}>{c.trade_count > 0 && c.win_rate != null ? `${(c.win_rate * 100).toFixed(0)}%` : "—"}</td>
++                    color: fraction(c.win_rate)===null ? muted : c.win_rate >= 0.65 ? "#4ade80" : c.win_rate < 0.40 ? "#f87171" : accent,
++                  }}>{count(c.trade_count)>0 ? rate(c.win_rate) : "—"}</td>
+                   <td style={{
+                     ...td,
+-                    color: c.avg_return_30d >= 0 ? "#4ade80" : "#f87171",
+-                  }}>{c.avg_return_30d >= 0 ? "+" : ""}{c.avg_return_30d}%</td>
+-                  <td style={{ ...td, color: "#4ade80" }}>+{c.best_return}%</td>
+-                  <td style={{ ...td, color: "#f87171" }}>{c.worst_return}%</td>
++                    color: pctColor(c.avg_return_30d),
++                  }}>{percent(c.avg_return_30d)}</td>
++                  <td style={{ ...td, color: pctColor(c.best_return) }}>{percent(c.best_return)}</td>
++                  <td style={{ ...td, color: pctColor(c.worst_return) }}>{percent(c.worst_return)}</td>
+                 </tr>
+               ))}
+             </tbody>
+@@ -343,8 +337,7 @@
+   );
+ }
+ 
+-const fmt = (v) => v == null ? "—" : `${v >= 0 ? "+" : ""}${Number(v).toFixed(1)}`;
+-const pctColor = (v) => v == null ? muted : v > 0 ? "#4ade80" : v < 0 ? "#f87171" : labelLight;
++const pctColor = (v) => finite(v)===null ? muted : v > 0 ? "#4ade80" : v < 0 ? "#f87171" : labelLight;
+ const th = { padding: "10px 8px", fontSize: 10, color: dim, letterSpacing: "0.14em", fontWeight: 400 };
+ const td = { padding: "10px 8px", color: labelLight, letterSpacing: "0.04em" };
+ const btnPrimary = (loading) => ({
