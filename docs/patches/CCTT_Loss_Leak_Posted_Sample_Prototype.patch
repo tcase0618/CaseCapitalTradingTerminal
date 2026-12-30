@@ -1,0 +1,852 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -553,6 +553,13 @@
+     """Posted-fill accounting only; no broker mutations or refresh on reads."""
+     from services import public_accounting
+     return await public_accounting.status()
++
++
++@api.get("/public/loss_leak_scoreboard")
++async def public_loss_leak_scoreboard():
++    """Bounded retained closed Public equity payoff sample, research-only."""
++    from services import loss_leak_scoreboard
++    return await loss_leak_scoreboard.read()
+ 
+ 
+ @api.get("/public/strategy-review")
+diff --git a/backend/services/loss_leak_scoreboard.py b/backend/services/loss_leak_scoreboard.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/loss_leak_scoreboard.py
+@@ -0,0 +1,230 @@
++"""Retained, bounded Public cash payoff sample. Never an account return or policy."""
++from collections import Counter
++from datetime import datetime, timezone
++from decimal import Decimal, InvalidOperation
++import hashlib
++import os
++
++from . import public_accounting as cash, retained_performance as rp
++from .db import get_db
++
++VERSION="LOSS_LEAK_SCOREBOARD_V1"
++SCOPE="CONFIGURED_PUBLIC_ACCOUNT_RETAINED_CLOSED_ENTRY_SAMPLE"
++OWNER_LIMIT=2000
++_ZERO=Decimal(0)
++_CENT_TOL=Decimal("0.000001")
++
++
++def _map(x):
++    return x if isinstance(x,dict) else {}
++
++
++def _time(x, now):
++    try:
++        value=cash.stamp(x) if isinstance(x,str) else None
++        return value if value and value<=now else None
++    except (ValueError,TypeError,OverflowError):
++        return None
++
++
++def _money(x):
++    return cash.dec(x) if not isinstance(x,bool) else None
++
++
++def _json(x):
++    # Do not serialize infinities from extreme retained numeric input.
++    return cash.plain(x) if x is not None else None
++
++
++def _currency(posting):
++    # No implicit USD, no inference from instrument symbol/account country.
++    values=[posting[k] for k in ("currency","currencyCode") if k in posting]
++    if values and all(type(v) is str and v=="USD" for v in values):
++        return "USD"
++    return None
++
++
++async def _fetch(db,collection,account,posting_ids=None):
++    try:
++        rows=await getattr(db,collection).loss_leak_read_window(account,posting_ids=posting_ids)
++        if not isinstance(rows,list):
++            raise ValueError
++        return rows,{"status":"RETAINED_WINDOW","rows":len(rows)}
++    except Exception:
++        return [],{"status":"UNAVAILABLE","rows":None}
++
++
++def _summary(closed,validated,values):
++    # Empty measured scope is different from unknown closed outcomes. No
++    # totals if no currency-qualified sample; counts always carry basis.
++    count=len(values)
++    wins=sum(net>_ZERO for cost,proceeds,net in values)
++    losses=sum(net<_ZERO for cost,proceeds,net in values)
++    flat=count-wins-losses
++    win_gross=sum((net for cost,proceeds,net in values if net>_ZERO),_ZERO)
++    loss_abs=-sum((net for cost,proceeds,net in values if net<_ZERO),_ZERO)
++    cost=sum((c for c,p,n in values),_ZERO)
++    proceeds=sum((p for c,p,n in values),_ZERO)
++    net=proceeds-cost
++    return {"closed_records":closed,"validated_receipt_records":validated,"measured_records":count,
++            "unknown_records":closed-count if type(closed) is int else None,
++            "wins":wins if count or closed==0 else None,
++            "losses":losses if count or closed==0 else None,
++            "flat":flat if count or closed==0 else None,
++            "net_cash_pnl":_json(net) if count else None,
++            "closed_cost":_json(cost) if count else None,"net_proceeds":_json(proceeds) if count else None,
++            "weighted_return_pct":_json(net/cost*100) if count and cost>_ZERO else None,
++            "average_win":_json(win_gross/wins) if wins else None,
++            "average_loss":_json(-loss_abs/losses) if losses else None,
++            "profit_factor":_json(win_gross/loss_abs) if loss_abs>_ZERO else None,
++            "payoff_ratio":_json((win_gross/wins)/(loss_abs/losses)) if wins and losses else None,
++            "expectancy":_json(net/count) if count else None,
++            "gainer_loser_ratio":_json(Decimal(wins)/losses) if losses else None}
++
++
++def _buy_proof(row,key,buy_ids,lots,postings,now):
++    """Validate exact posted buy quantity/net cash, separate from sale allocation."""
++    for bid in buy_ids:
++        lot=lots.get((key[0],bid)) or {}
++        p=postings.get((key[0],bid)) or {}
++        qty=_money(p.get("quantity"));net=_money(p.get("netAmount"))
++        q=_money(lot.get("quantity"));cost=_money(lot.get("cash_cost"))
++        at=_time(p.get("timestamp"),now);entry=_time(lot.get("entry_at"),now)
++        if (p.get("id")!=bid or p.get("type")!="TRADE" or p.get("side")!="BUY"
++                or p.get("securityType","EQUITY")!="EQUITY" or p.get("symbol")!=row.get("ticker")
++                or not qty or qty==_ZERO or q is None or q<=_ZERO or abs(abs(qty)-q)>cash.EPS
++                or net is None or net>=_ZERO or cost is None or cost<=_ZERO or abs(-net-cost)>_CENT_TOL
++                or not at or entry!=at):
++            return False
++    return True
++
++
++async def read(*, now=None):
++    now=now or datetime.now(timezone.utc)
++    # Same account-key derivation as incumbent public_accounting.status.
++    # Only read account identity, never load/return credentials.
++    configured=os.environ.get("PUBLIC_ACCOUNT_ID","").strip()
++    account=hashlib.sha256(configured.encode()).hexdigest()[:20] if configured else None
++    state=_source_receipts()
++    accounting_at=None
++    scope="UNVERIFIED"
++    currency=None
++    currency_status="NOT_MEASURED"
++    closed=None
++    validated=0
++    values=[]
++    capped=False
++    reasons=["SAVED_CLOSED_GROUPED_ENTRY_SAMPLE_NOT_PORTFOLIO_RETURN",
++             "NO_ATOMIC_ACCOUNTING_GENERATION_RECEIPT",
++             "ORIGINAL_PM_STRATEGY_AND_ENTRY_EXIT_TIMING_NOT_BOUND_IN_V1",
++             "NO_DAILY_ACCOUNT_BRIDGE_OR_UNREALIZED_OR_MFE_IN_V1",
++             "POSTED_NET_CASH_FEES_ALREADY_INCLUDED"]
++    if account:
++        db=get_db()
++        states,state["accounting"]=await _fetch(db,"bot_state",account)
++        report=states[0] if len(states)==1 else {}
++        report=_map(report)
++        accounting_at=_time(report.get("generated_at"),now)
++        if (report.get("_id")==f"public_accounting:{account}" and report.get("account_key")==account
++                and report.get("version")==cash.VERSION and report.get("ok") is True
++                and _map(report.get("summary")).get("verified") is True and accounting_at):
++            scope="CONFIGURED_SINGLE_ACCOUNT"
++            state["accounting"]["status"]="VERIFIED_RETAINED_REPORT"
++            rows,state["owners"]=await _fetch(db,"tf_trades",account)
++            capped=len(rows)>OWNER_LIMIT
++            if capped:
++                state["owners"]["status"]="CAPPED"
++                reasons.append("OWNER_WINDOW_CAPPED_NO_COMPLETE_CLAIM_CHECK")
++            elif state["owners"]["status"]!="UNAVAILABLE" and all(
++                    isinstance(r,dict) and r.get("broker_base")=="public" and r.get("accounting_account_key")==account for r in rows):
++                state["owners"]["status"]="OBSERVED_SCOPE_ONLY"
++                prepared=rp._posted_candidates(rows)
++                closed,_,sells,eligible=prepared
++                # Exclude imported/foreign rows from claims; all owners still
++                # included in the incumbent ownership counts before filtering.
++                eligible=[e for e in eligible if e[0].get("broker_imported") is None or e[0].get("broker_imported") is False]
++                # All candidate posting IDs for owner-complete, bounded proof.
++                buy_keys={(k[0],bid) for _,k,bs,_,_,_,_ in eligible for bid in bs}
++                sell_keys={(k[0],sid) for _,k,_,ss,_,_,_ in eligible for sid in ss}
++                keys=buy_keys|sell_keys
++                if eligible and 0<len(keys)<=2000:
++                    lot_ids=sorted(bid for _,bid in buy_keys)
++                    posting_ids=sorted(pid for _,pid in keys)
++                    lot_rows,state["lots"]=await _fetch(db,"public_accounting_lots",account,lot_ids)
++                    posting_rows,state["postings"]=await _fetch(db,"public_accounting_transactions",account,posting_ids)
++                    owner_good=lambda data,field,allowed: all(isinstance(r,dict) and r.get("account_key")==account
++                            and isinstance(r.get(field),str) and (account,r[field]) in allowed for r in data)
++                    if (state["lots"]["status"]!="UNAVAILABLE" and state["postings"]["status"]!="UNAVAILABLE"
++                            and len(lot_rows)<=2*len(buy_keys) and len(posting_rows)<=2*len(keys)
++                            and owner_good(lot_rows,"buy_id",buy_keys) and owner_good(posting_rows,"id",keys)):
++                        lot_index=rp._receipt_index(lot_rows,"buy_id",buy_keys)
++                        post_index=rp._receipt_index(posting_rows,"id",keys)
++                        try:
++                            proof=rp._shared_allocation_proof(eligible,sells,lot_index,post_index,accounting_at,verify_all_sales=True)
++                        except (ValueError,TypeError,ArithmeticError,AttributeError):
++                            proof=set()
++                        currency_known=[]
++                        for row,key,bs,ss,_,_,_ in eligible:
++                            if key not in proof or not _buy_proof(row,key,bs,lot_index,post_index,accounting_at):
++                                continue
++                            cost=_money(row.get("filled_entry_cash_cost"));proceeds=_money(row.get("broker_exit_proceeds"))
++                            if cost is None or cost<=_ZERO or proceeds is None or proceeds<_ZERO:
++                                continue
++                            # Exact Decimal sum of proved retained lot amounts,
++                            # not sum of rounded percentages nor reported net.
++                            exact_cost=sum((_money(lot_index[(account,b)]["cash_cost"]) for b in bs),_ZERO)
++                            exact_proceeds=sum((_money(lot_index[(account,b)]["net_proceeds"]) for b in bs),_ZERO)
++                            if abs(cost-exact_cost)>_CENT_TOL or abs(proceeds-exact_proceeds)>_CENT_TOL:
++                                continue
++                            validated+=1
++                            currency_known.append(all(_currency(post_index[(account,p)])=="USD" for p in bs+ss))
++                            values.append((exact_cost,exact_proceeds,exact_proceeds-exact_cost))
++                        currency_status="EXPLICIT_MATCHED_POSTINGS" if validated and all(currency_known) else "UNVERIFIED" if validated else "NOT_MEASURED"
++                        if currency_status=="EXPLICIT_MATCHED_POSTINGS":
++                            currency="USD"
++                        else:
++                            values=[]
++                            if validated:
++                                reasons.append("MATCHED_POSTING_CURRENCY_UNVERIFIED")
++                        state["lots"]["status"]="RETAINED_RECEIPTS_CHECKED"
++                        state["postings"]["status"]="RETAINED_RECEIPTS_CHECKED"
++                    else:
++                        reasons.append("LOT_OR_POSTING_RECEIPTS_UNAVAILABLE_CAPPED_OR_WRONG_SCOPE")
++                elif eligible:
++                    reasons.append("POSTING_WINDOW_CAPPED")
++            elif state["owners"]["status"]!="UNAVAILABLE":
++                state["owners"]["status"]="WRONG_SCOPE"
++        else:
++            reasons.append("CONFIGURED_ACCOUNT_RETAINED_REPORT_NOT_VERIFIED")
++            if states and state["accounting"]["status"]!="UNAVAILABLE":
++                state["accounting"]["status"]="UNVERIFIED"
++    else:
++        reasons.append("ACCOUNT_NOT_CONFIGURED")
++    if accounting_at and (now-accounting_at).total_seconds()>1200:
++        reasons.append("STALE_RETAINED_ACCOUNTING_REPORT")
++    source_ready=scope=="CONFIGURED_SINGLE_ACCOUNT" and closed is not None
++    # Never call numeric overflow or malformed receipt valid in the new view.
++    try:
++        summary=_summary(closed,validated,values)
++        import math
++        if any(isinstance(v,float) and not math.isfinite(v) for v in summary.values()):
++            raise ArithmeticError
++    except (ArithmeticError,InvalidOperation,ValueError,OverflowError):
++        values=[];currency=None;currency_status="UNVERIFIED"
++        reasons.append("NONFINITE_AGGREGATE_WITHHELD")
++        summary=_summary(closed,validated,values)
++    status=("OBSERVED_SCOPE_ONLY" if source_ready and (closed==0 or len(values)==closed) else
++            "PARTIAL" if scope=="CONFIGURED_SINGLE_ACCOUNT" else "UNAVAILABLE")
++    return {"ok":source_ready,"display_receipt":{"version":VERSION,"scope":SCOPE,"status":status,
++                "observed_at":now.isoformat(),"accounting_at":accounting_at.isoformat() if accounting_at else None,
++                "accounting_stale":(now-accounting_at).total_seconds()>1200 if accounting_at else None,
++                "read_only":True,"execution_effect":"none","provider_calls":0,"population_complete":False,
++                "atomic_generation_verified":False,"source_receipts":state,"account_scope":scope,
++                "currency":currency,"currency_status":currency_status,"owner_limit":OWNER_LIMIT,"owner_capped":capped},
++            "summary":summary,
++            "groups":[{"strategy":"UNATTRIBUTED","pm_action":"UNKNOWN",**summary}] if closed else [],
++            "limitations":reasons}
++
++
++def _source_receipts():
++    return {name:{"status":"NOT_REQUESTED","rows":None} for name in ("accounting","owners","lots","postings")}
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -677,6 +677,43 @@
+             elif isinstance(values[0], dict) and _matches(values[0], queries[symbol]):
+                 output[symbol] = values[0]
+         return output
++
++    async def loss_leak_read_window(self, account_key, *, posting_ids=None):
++        """Passive, bounded one-account receipt reads, no pool init or writes."""
++        import re
++        if not isinstance(account_key,str) or not re.fullmatch(r"[a-f0-9]{20}",account_key):
++            raise ValueError("Invalid loss leak account scope")
++        if self.name=="bot_state":
++            query,limit={"_id":f"public_accounting:{account_key}"},2
++        elif self.name=="tf_trades":
++            # Read the complete bounded ownership scope, including open
++            # records, before selecting closed entries; cap means unknown.
++            query,limit={"broker_base":"public","accounting_account_key":account_key},2001
++        elif self.name in ("public_accounting_lots","public_accounting_transactions"):
++            if (not isinstance(posting_ids,list) or not 1<=len(posting_ids)<=2000
++                    or any(not isinstance(i,str) or not i or len(i)>200 for i in posting_ids)
++                    or len(set(posting_ids))!=len(posting_ids)):
++                raise ValueError("Invalid loss leak posting scope")
++            field="buy_id" if self.name=="public_accounting_lots" else "id"
++            query,limit={"account_key":account_key,field:{"$in":posting_ids}},2*len(posting_ids)+1
++        else:
++            raise ValueError("Unsupported loss leak source")
++        if not schema_ready() or _pool is None:
++            raise RuntimeError("Loss leak storage unavailable")
++        pool=_pool
++        params=[self.name]
++        predicate,exact=_sql_filter(query,params)
++        if not exact:
++            raise RuntimeError("Loss leak scope not SQL bounded")
++        params.extend([0,limit])
++        _read_stats["reads"]+=1
++        async with pool.acquire() as conn:
++            rows=await conn.fetch(
++                f"select payload from cc_collection_snapshots where collection=$1 and ({predicate}) "
++                f"offset ${len(params)-1} limit ${len(params)}",*params)
++        if len(rows)>limit:
++            raise ValueError("Loss leak window exceeded")
++        return [_decode_payload(row) for row in rows]
+ 
+     async def opportunity_read_window(self, cycle_id, *, order_ids=None):
+         """Exact bounded passive display read; never initialize/reconnect storage.
+diff --git a/backend/services/retained_performance.py b/backend/services/retained_performance.py
+--- a/backend/services/retained_performance.py
++++ b/backend/services/retained_performance.py
+@@ -204,7 +204,7 @@
+     return {k:r for k,r in index.items() if counts[k]==1}
+ 
+ 
+-def _shared_allocation_proof(eligible,sells,lots,postings,now):
++def _shared_allocation_proof(eligible,sells,lots,postings,now, *, verify_all_sales=False):
+     """Prove a split against retained per-buy allocations and the actual sale.
+ 
+     This is a bounded saved receipt, not a reconstructed FIFO allocation.
+@@ -225,7 +225,7 @@
+         return abs(qty),net,at
+     candidates={};totals=defaultdict(lambda:[zero,zero]);receipts={};invalid=set()
+     for row,k,buy_ids,sale_ids,_,_,shared in eligible:
+-        if not shared: continue
++        if not shared and not verify_all_sales: continue
+         ticker_id=ticker(row.get("ticker"))
+         if not ticker_id: continue
+         cost=proceeds=zero;all_sells=set();allocations=defaultdict(lambda:[zero,zero]);sale_receipts={};valid=True
+@@ -246,7 +246,7 @@
+                         or size is None or size<=zero or net is None or net<zero or allocated_cost is None or allocated_cost<zero): valid=False;break
+                 part_ids.add(sid);all_sells.add(sid);qty_total+=size;net_total+=net;cost_total+=allocated_cost
+                 sale_key=(k[0],sid)
+-                if sells[sale_key]>1:
++                if verify_all_sales or sells[sale_key]>1:
+                     sale=valid_sale(sale_key,ticker_id)
+                     if sale is None or at!=sale[2]: valid=False;break
+                     posted_qty,posted_net,_=sale
+@@ -258,7 +258,7 @@
+             if (not valid or abs(qty_total-q)>cash.EPS or not money_match(net_total,lot_net)
+                     or not money_match(cost_total,realized_cost)): valid=False;break
+             cost+=lot_cost;proceeds+=lot_net
+-        shared_keys={(k[0],sid) for sid in sale_ids if sells[(k[0],sid)]>1}
++        shared_keys={(k[0],sid) for sid in sale_ids if verify_all_sales or sells[(k[0],sid)]>1}
+         if (not valid or all_sells!=set(sale_ids) or set(allocations)!=shared_keys
+                 or not money_match(cost,cash.dec(row.get("filled_entry_cash_cost")))
+                 or not money_match(proceeds,cash.dec(row.get("broker_exit_proceeds")))): continue
+diff --git a/backend/tests/test_loss_leak_scoreboard_j117.py b/backend/tests/test_loss_leak_scoreboard_j117.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_loss_leak_scoreboard_j117.py
+@@ -0,0 +1,193 @@
++from copy import deepcopy
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import hashlib
++import httpx
++import pytest
++import server
++from services import loss_leak_scoreboard as loss, public_accounting as cash, postgres_store as store, public_api
++from test_audit_logs_passive_projection_j114 import Wire
++
++CONFIGURED="synthetic-account-not-real"
++KEY=hashlib.sha256(CONFIGURED.encode()).hexdigest()[:20]
++AT="2026-12-01T14:00:00+00:00"
++
++
++def fixture():
++    events=[{"id":"deposit","type":"MONEY_MOVEMENT","netAmount":"100","timestamp":"2026-12-01T09:00:00Z"}]
++    def tx(i,side,symbol,qty,net,gross,fee,hour):
++        return {"id":i,"type":"TRADE","side":side,"securityType":"EQUITY","symbol":symbol,"quantity":str(qty),
++                "netAmount":str(net),"principalAmount":str(gross),"fees":str(fee),"currency":"USD",
++                "timestamp":f"2026-12-01T{hour}:00:00Z"}
++    events.extend([tx("a","BUY","ABC",1,-10.05,-10,.05,10),tx("b","SELL","ABC",1,10.95,11,.05,11),
++                   tx("c","BUY","DEF",1,-10.05,-10,.05,10),tx("d","SELL","DEF",1,6.15,6.2,.05,12)])
++    book=cash.build_book(events,{"totalAccountValue":"97","positions":[]})
++    assert book["summary"]["verified"]
++    trades=[];lots=[]
++    for i,lot in enumerate(book["lots"]):
++        client=f"synthetic-client-{i}"
++        l=cash.plain({**lot,"account_key":KEY,"version":cash.VERSION,"terminal_order_id":client})
++        lots.append(l)
++        trades.append({"client_order_id":client,"accounting_account_key":KEY,"broker_base":"public","ticker":l["ticker"],
++                       "status":"CLOSED","accounting_match_status":"MATCHED","accounting_entry_verified":True,
++                       "accounting_verified":True,"accounting_version":cash.VERSION,"realized_pnl_source":cash.VERSION,
++                       "broker_exit_verified":True,"broker_exit_unconfirmed":False,"broker_entry_transaction_ids":[l["buy_id"]],
++                       "broker_exit_transaction_ids":[x["sell_id"] for x in l["exit_allocations"]],
++                       "realized_pnl":l["realized_pnl"],"realized_pl_pct":l["return_pct"],"filled_entry_cash_cost":l["cash_cost"],
++                       "broker_exit_proceeds":l["net_proceeds"],"pm_action":"STARTER","strategy_id":"CORE",
++                       "raw_private":"SYNTHETIC_ONLY_SECRET"})
++    docs={"bot_state":[{"_id":f"public_accounting:{KEY}","account_key":KEY,"version":cash.VERSION,
++                        "ok":True,"summary":book["summary"],"generated_at":AT}],"tf_trades":trades,
++          "public_accounting_lots":lots,"public_accounting_transactions":[{**p,"account_key":KEY} for p in events]}
++    return docs
++
++
++def shared_fixture():
++    docs=fixture()
++    events=[{"id":"deposit","type":"MONEY_MOVEMENT","netAmount":"100","timestamp":"2026-12-01T09:00:00Z"},
++            {"id":"a","type":"TRADE","side":"BUY","securityType":"EQUITY","symbol":"ABC","quantity":"1","netAmount":"-10","principalAmount":"-10","fees":"0","currency":"USD","timestamp":"2026-12-01T10:00:00Z"},
++            {"id":"c","type":"TRADE","side":"BUY","securityType":"EQUITY","symbol":"ABC","quantity":"2","netAmount":"-20","principalAmount":"-20","fees":"0","currency":"USD","timestamp":"2026-12-01T11:00:00Z"},
++            {"id":"s","type":"TRADE","side":"SELL","securityType":"EQUITY","symbol":"ABC","quantity":"3","netAmount":"33","principalAmount":"33","fees":"0","currency":"USD","timestamp":"2026-12-01T12:00:00Z"}]
++    book=cash.build_book(events,{"totalAccountValue":"103","positions":[]})
++    assert book["summary"]["verified"]
++    docs["bot_state"][0]["summary"]=book["summary"]
++    docs["public_accounting_transactions"]=[{**p,"account_key":KEY} for p in events]
++    for i,lot in enumerate(book["lots"]):
++        l=cash.plain({**lot,"account_key":KEY,"version":cash.VERSION,"terminal_order_id":docs["tf_trades"][i]["client_order_id"]})
++        docs["public_accounting_lots"][i]=l
++        docs["tf_trades"][i].update(ticker="ABC",broker_exit_transaction_ids=["s"],filled_entry_cash_cost=l["cash_cost"],
++                broker_exit_proceeds=l["net_proceeds"],realized_pnl=l["realized_pnl"],realized_pl_pct=l["return_pct"])
++    return docs
++
++
++async def route(m,docs=None,*,offline=False,configured=True,fail=None):
++    m.setenv("PUBLIC_ACCOUNT_ID",CONFIGURED if configured else "")
++    w=Wire(m,docs if docs is not None else fixture(),fail)
++    m.setattr(store,"_schema_ready",not offline)
++    init=AsyncMock(side_effect=AssertionError("no storage initialize"));m.setattr(store,"init_schema",init)
++    m.setattr(server,"_auth_required",lambda:False)
++    db=SimpleNamespace(**{name:store.PostgresCollection(name) for name in
++                          ("bot_state","tf_trades","public_accounting_lots","public_accounting_transactions")})
++    m.setattr(loss,"get_db",lambda:db)
++    provider=AsyncMock(side_effect=AssertionError("no provider"));m.setattr(public_api.PublicAPIClient,"_request",provider)
++    reconcile=AsyncMock(side_effect=AssertionError("no reconcile"));m.setattr(cash,"reconcile",reconcile)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://test.invalid") as client:
++        r=await client.get("/api/public/loss_leak_scoreboard")
++    assert r.status_code==200,r.text
++    assert not init.await_count and not provider.await_count and not reconcile.await_count
++    assert KEY not in r.text and CONFIGURED not in r.text and "SYNTHETIC_ONLY_SECRET" not in r.text
++    return r.json(),w
++
++
++@pytest.mark.asyncio
++async def test_exact_cash_payoff_verified_explicit_currency_and_no_double_fees(monkeypatch):
++    data,w=await route(monkeypatch)
++    assert len(w.reads)==4
++    assert data["display_receipt"]["status"]=="OBSERVED_SCOPE_ONLY"
++    assert data["display_receipt"]["currency"]=="USD" and data["display_receipt"]["atomic_generation_verified"] is False
++    s=data["summary"]
++    assert s["closed_records"]==s["validated_receipt_records"]==s["measured_records"]==2
++    assert s["wins"]==s["losses"]==1 and s["flat"]==s["unknown_records"]==0
++    assert s["net_cash_pnl"]==-3 and s["closed_cost"]==20.10 and s["net_proceeds"]==17.10
++    assert s["average_win"]==.9 and s["average_loss"]==-3.9
++    assert s["weighted_return_pct"]==pytest.approx(-3/20.10*100)
++    assert data["groups"][0]["strategy"]=="UNATTRIBUTED" and data["groups"][0]["pm_action"]=="UNKNOWN"
++
++
++@pytest.mark.asyncio
++async def test_missing_currency_preserves_validated_counts_no_aggregated_units(monkeypatch):
++    docs=fixture();docs["public_accounting_transactions"][-1].pop("currency")
++    data,w=await route(monkeypatch,docs)
++    s=data["summary"]
++    assert s["validated_receipt_records"]==2 and s["measured_records"]==0 and s["unknown_records"]==2
++    assert data["display_receipt"]["status"]=="PARTIAL" and data["display_receipt"]["currency"] is None
++    assert s["net_cash_pnl"] is None and s["wins"] is None and s["weighted_return_pct"] is None
++
++
++@pytest.mark.asyncio
++async def test_conflicting_currency_no_usd_claim(monkeypatch):
++    docs=fixture();docs["public_accounting_transactions"][-1]["currencyCode"]="EUR"
++    data,w=await route(monkeypatch,docs)
++    assert data["display_receipt"]["currency_status"]=="UNVERIFIED" and data["summary"]["net_cash_pnl"] is None
++
++
++@pytest.mark.asyncio
++async def test_verified_shared_sale_allocation_once(monkeypatch):
++    data,w=await route(monkeypatch,shared_fixture())
++    s=data["summary"]
++    assert s["measured_records"]==2 and s["wins"]==2 and s["net_cash_pnl"]==3 and s["closed_cost"]==30
++    assert s["losses"]==0 and s["weighted_return_pct"]==10
++    assert s["profit_factor"] is None and s["gainer_loser_ratio"] is None
++
++
++@pytest.mark.asyncio
++async def test_duplicate_sale_overclaim_rejected_even_with_matching_rows(monkeypatch):
++    docs=shared_fixture()
++    for row,lot in zip(docs["tf_trades"],docs["public_accounting_lots"]):
++        row["broker_exit_proceeds"]=33;row["realized_pnl"]=33-row["filled_entry_cash_cost"];row["realized_pl_pct"]=row["realized_pnl"]/row["filled_entry_cash_cost"]*100
++        lot["net_proceeds"]=33;lot["exit_allocations"][0]["net_proceeds"]=33
++    data,w=await route(monkeypatch,docs)
++    assert data["summary"]["validated_receipt_records"]==0 and data["summary"]["net_cash_pnl"] is None
++
++
++@pytest.mark.asyncio
++async def test_owner_duplicate_even_open_claim_blocks_closed_buy(monkeypatch):
++    docs=fixture();duplicate=deepcopy(docs["tf_trades"][0]);duplicate.update(client_order_id="other",status="OPEN")
++    docs["tf_trades"].append(duplicate)
++    data,w=await route(monkeypatch,docs)
++    assert data["summary"]["closed_records"]==2 and data["summary"]["measured_records"]==1
++    assert data["summary"]["net_cash_pnl"]==-3.9 and data["display_receipt"]["status"]=="PARTIAL"
++
++
++@pytest.mark.asyncio
++async def test_wrong_buy_cash_and_wrong_sale_identity_quarantined(monkeypatch):
++    docs=fixture();docs["public_accounting_transactions"][1]["netAmount"]="-11"
++    docs["public_accounting_transactions"][-1]["symbol"]="WRONG"
++    data,w=await route(monkeypatch,docs)
++    assert data["summary"]["validated_receipt_records"]==0 and data["summary"]["unknown_records"]==2
++
++
++@pytest.mark.asyncio
++async def test_posting_after_retained_report_never_borrowed(monkeypatch):
++    docs=fixture();docs["public_accounting_transactions"][-1]["timestamp"]="2026-12-01T15:00:00Z"
++    docs["public_accounting_lots"][1]["exit_allocations"][0]["at"]="2026-12-01T15:00:00Z"
++    data,w=await route(monkeypatch,docs)
++    assert data["summary"]["measured_records"]==1 and data["summary"]["net_cash_pnl"]==.9
++
++
++@pytest.mark.asyncio
++async def test_known_empty_scope_distinct_from_missing_source(monkeypatch):
++    docs=fixture();docs["tf_trades"]=[]
++    data,w=await route(monkeypatch,docs)
++    assert data["display_receipt"]["status"]=="OBSERVED_SCOPE_ONLY" and len(w.reads)==2
++    assert data["summary"]["closed_records"]==0 and data["summary"]["wins"]==0
++    assert data["summary"]["net_cash_pnl"] is None
++
++
++@pytest.mark.asyncio
++async def test_offline_unconfigured_and_no_implicit_init(monkeypatch):
++    data,w=await route(monkeypatch,offline=True)
++    assert data["display_receipt"]["status"]=="UNAVAILABLE" and not w.reads and data["summary"]["closed_records"] is None
++
++
++@pytest.mark.asyncio
++async def test_other_account_excluded(monkeypatch):
++    docs=fixture();foreign=deepcopy(docs["tf_trades"][0]);foreign["accounting_account_key"]="other"
++    docs["tf_trades"].append(foreign)
++    data,w=await route(monkeypatch,docs)
++    assert data["summary"]["closed_records"]==2 and data["summary"]["net_cash_pnl"]==-3
++
++
++@pytest.mark.asyncio
++async def test_missing_posting_receipt_never_labeled_zero(monkeypatch):
++    data,w=await route(monkeypatch,fail="public_accounting_transactions")
++    assert data["display_receipt"]["status"]=="PARTIAL" and data["summary"]["closed_records"]==2
++    assert data["summary"]["net_cash_pnl"] is None
++
++
++@pytest.mark.asyncio
++async def test_owner_window_cap_no_partial_unique_claim(monkeypatch):
++    docs=fixture();docs["tf_trades"]=[{**docs["tf_trades"][0],"client_order_id":f"synthetic-{i}"} for i in range(2001)]
++    data,w=await route(monkeypatch,docs)
++    assert data["display_receipt"]["owner_capped"] is True and data["summary"]["closed_records"] is None
++    assert data["summary"]["net_cash_pnl"] is None and len(w.reads)==2
+diff --git a/frontend/src/components/LossLeakScoreboard.jsx b/frontend/src/components/LossLeakScoreboard.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/LossLeakScoreboard.jsx
+@@ -0,0 +1,91 @@
++import { useEffect,useRef,useState } from "react";
++import axios from "axios";
++import { API } from "../config";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
++import { Card,tokens } from "./CrtShell";
++import { projectLossLeak } from "./LossLeakScoreboardReceipt";
++
++const { accent,muted,hairline }=tokens;
++const grid={display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,155px),1fr))",gap:8};
++const button={background:"transparent",border:hairline,color:accent,padding:"8px 12px",fontSize:11,fontWeight:700,cursor:"pointer"};
++const text=v=>v==null?"Unknown":String(v);
++const usd=v=>v==null?"Unknown":(v<0?"−":"")+"$"+Math.abs(v).toFixed(2);
++const ratio=v=>v==null?"N/A":v.toFixed(2);
++const pct=v=>v==null?"Unknown":v.toFixed(2)+"%";
++const human=v=>v.replaceAll("_"," ");
++function Field({label,value,note,tone}){
++ return <div style={{border:hairline,padding:9,minWidth:0,overflowWrap:"anywhere"}}><div style={{color:muted,fontSize:10}}>{label}</div><strong style={{color:tone||accent,fontSize:16}}>{value}</strong>{note&&<div style={{fontSize:10,color:muted,marginTop:3}}>{note}</div>}</div>;
++}
++function Content({data}){
++ const s=data.summary,n=s.measured_records,unknown=s.closed_records===null;
++ const wlf=s.wins===null?"Unknown":s.wins+" / "+s.losses+" / "+s.flat;
++ const unavailable=n===0,ratioValue=v=>unavailable?"Unknown":ratio(v);
++ return <div style={{fontSize:12,color:tokens.labelLight,lineHeight:1.5,overflowWrap:"anywhere"}}>
++  <div role="status" style={{color:accent,fontWeight:700}}>RETAINED POSTED EQUITY · {human(data.status)}</div>
++  <div>Read completed {data.observedAt}. Accounting report {text(data.accountingAt)}.</div>
++  {data.stale===true&&<div role="note" style={{color:"#fbbf24"}}>Retained accounting report stale as of this read. Not live account data.</div>}
++  {data.capped&&<div role="alert">Bounded owner window capped; complete ownership/claim coverage unavailable.</div>}
++  <div style={{color:muted}}>Saved closed grouped-entry sample for the configured Public account only. These observations are not today's account change, current balance, portfolio return or causal loss attribution.</div>
++  <h3 style={{color:accent,fontSize:12}}>CASH OUTCOME &amp; COVERAGE</h3>
++  <div style={grid}>
++   <Field label="Closed retained records" value={text(s.closed_records)} note="Bounded local owner scope"/>
++   <Field label="Validated receipt records" value={unknown?"Unknown":text(s.validated_receipt_records)} note="Cash and allocation evidence checked"/>
++   <Field label="Currency-qualified measured" value={unknown?"Unknown":text(n)} note={data.currency==="USD"?"Explicit USD on matched postings":"Monetary basis unverified or not measured"}/>
++   <Field label="Unknown closed outcomes" value={text(s.unknown_records)} note="Not zero return"/>
++   <Field label="Net posted cash P&L" value={usd(s.net_cash_pnl)} tone={s.net_cash_pnl<0?"#f87171":s.net_cash_pnl>0?"#4ade80":undefined} note="Recorded fees already included"/>
++   <Field label="Closed sample cash cost" value={usd(s.closed_cost)}/>
++   <Field label="Net posted proceeds" value={usd(s.net_proceeds)}/>
++   <Field label="Cost-weighted sample return" value={pct(s.weighted_return_pct)} note="Not portfolio return"/>
++  </div>
++  {s.closed_records===0&&<div role="note">No closed records in this verified bounded owner window; not proof of no historical trades.</div>}
++  {data.currencyStatus==="UNVERIFIED"&&<div role="note" style={{color:"#fbbf24"}}>Matched-posting currency is unverified. Validated receipts may exist, but W/L and monetary outcomes are withheld.</div>}
++  <h3 style={{color:accent,fontSize:12}}>PAYOFF BALANCE · MEASURED POSTED ROWS</h3>
++  <div style={grid}>
++   <Field label="W / L / FLAT" value={wlf} note="Only currency-qualified measured outcomes"/>
++   <Field label="Gainer : loser" value={s.gainer_loser_ratio==null?ratioValue(null):ratio(s.gainer_loser_ratio)+" : 1"} note="N/A when no measured losses"/>
++   <Field label="Average winning row" value={usd(s.average_win)}/>
++   <Field label="Average losing row (signed)" value={usd(s.average_loss)}/>
++   <Field label="Profit factor" value={ratioValue(s.profit_factor)} note="Gross wins / absolute losses"/>
++   <Field label="Payoff ratio" value={ratioValue(s.payoff_ratio)} note="Average win / absolute average loss"/>
++   <Field label="Net cash expectancy per row" value={usd(s.expectancy)} note="Descriptive retained sample, not a forecast"/>
++  </div>
++  <h3 style={{color:accent,fontSize:12}}>ORIGINAL PM STRATEGY &amp; ACTION</h3>
++  {data.group&&<div style={{border:hairline,padding:8}}>UNATTRIBUTED · PM UNKNOWN · {s.measured_records} measured / {s.closed_records} closed. Original strategy assignment is not established.</div>}
++  <div style={{color:muted}}>Entry timing, exit timing, strategy comparison, peak giveback and daily account attribution are not bound in V1. Do not infer causes or buying authority from the sample.</div>
++  <details><summary>Evidence sources &amp; limitations</summary><div style={grid}>{Object.entries(data.sourceReceipts).map(([k,v])=><Field key={k} label={human(k).toUpperCase()} value={human(v.status)} note={v.rows==null?"Rows unknown":v.rows+" returned local record(s)"}/>)}</div>
++  <ul>{data.limitations.map(v=><li key={v}>{v}</li>)}</ul><div>Read-only. No provider requests or execution effect. Signal and synthetic backtest observations are excluded.</div></details>
++ </div>;
++}
++export default function LossLeakScoreboard(){
++ const session=displaySessionIdentity(),[view,setView]=useState(null),request=useRef(null);
++ const current=view?.session===session?view:null;
++ useEffect(()=>{setView(null);return()=>{request.current?.abort();request.current=null;};},[session]);
++ const close=()=>{request.current?.abort();request.current=null;setView(null);};
++ const open=async()=>{
++  if(request.current)return;
++  const controller=new AbortController();request.current=controller;
++  // Same-session validated retained evidence is shown only with explicit refresh-failed annotation.
++  const retained=current?.data??null;
++  setView({session,loading:true,data:retained,error:null});
++  try{
++   const res=await axios.get(API+"/public/loss_leak_scoreboard",{signal:controller.signal,timeout:12000});
++   if(controller.signal.aborted||request.current!==controller||displaySessionIdentity()!==session)return;
++   const data=projectLossLeak(res?.data);
++   setView({session,loading:false,data:data??retained,error:data?null:"Scoreboard receipt invalid or wrong scope. No new outcome inferred."});
++  }catch{
++   if(!controller.signal.aborted&&request.current===controller&&displaySessionIdentity()===session)setView({session,loading:false,data:retained,error:"Saved scoreboard request failed. No new outcome inferred."});
++  }finally{if(request.current===controller)request.current=null;}
++ };
++ return <Card title="LOSS-LEAK SCOREBOARD · RETAINED POSTED EQUITY">
++  <div style={{padding:12,minWidth:0}}>
++   <div style={{color:muted,fontSize:11}}>Portfolio-wide bounded closed equity sample. Cash outcomes, payoff balance and evidence gaps; no causal inference.</div>
++   <button type="button" style={{...button,marginTop:8}} data-testid="loss-leak-scoreboard-toggle" aria-expanded={!!current} onClick={current?close:open}>{current?"CLOSE SCOREBOARD":"OPEN SCOREBOARD"}</button>
++   {current&&<section aria-label="Loss-Leak Scoreboard" aria-busy={current.loading} style={{marginTop:10}}>
++    {current.loading&&<div role="status" style={{color:muted}}>Reading retained evidence…</div>}
++    {current.error&&<div role="alert" style={{color:"#fbbf24"}}>{current.error}{current.data?" Previous same-session evidence below; may be outdated.":""}</div>}
++    {current.data&&<><Content data={current.data}/>{current.loading&&<div role="note">Previous retained evidence while refresh is pending.</div>}</>}
++    {!current.loading&&<button type="button" style={{...button,marginTop:10}} data-testid="loss-leak-scoreboard-refresh" onClick={open}>REFRESH SAVED SCOREBOARD</button>}
++   </section>}
++  </div>
++ </Card>;
++}
+diff --git a/frontend/src/components/LossLeakScoreboardFixture.json b/frontend/src/components/LossLeakScoreboardFixture.json
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/LossLeakScoreboardFixture.json
+@@ -0,0 +1 @@
++{"full":{"ok":true,"display_receipt":{"version":"LOSS_LEAK_SCOREBOARD_V1","scope":"CONFIGURED_PUBLIC_ACCOUNT_RETAINED_CLOSED_ENTRY_SAMPLE","status":"OBSERVED_SCOPE_ONLY","observed_at":"2026-12-30T23:34:54.955222+00:00","accounting_at":"2026-12-01T14:00:00+00:00","accounting_stale":true,"read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"atomic_generation_verified":false,"source_receipts":{"accounting":{"status":"VERIFIED_RETAINED_REPORT","rows":1},"owners":{"status":"OBSERVED_SCOPE_ONLY","rows":2},"lots":{"status":"RETAINED_RECEIPTS_CHECKED","rows":2},"postings":{"status":"RETAINED_RECEIPTS_CHECKED","rows":4}},"account_scope":"CONFIGURED_SINGLE_ACCOUNT","currency":"USD","currency_status":"EXPLICIT_MATCHED_POSTINGS","owner_limit":2000,"owner_capped":false},"summary":{"closed_records":2,"validated_receipt_records":2,"measured_records":2,"unknown_records":0,"wins":1,"losses":1,"flat":0,"net_cash_pnl":-3.0,"closed_cost":20.1,"net_proceeds":17.1,"weighted_return_pct":-14.925373134328359,"average_win":0.9,"average_loss":-3.9,"profit_factor":0.23076923076923078,"payoff_ratio":0.23076923076923078,"expectancy":-1.5,"gainer_loser_ratio":1.0},"groups":[{"strategy":"UNATTRIBUTED","pm_action":"UNKNOWN","closed_records":2,"validated_receipt_records":2,"measured_records":2,"unknown_records":0,"wins":1,"losses":1,"flat":0,"net_cash_pnl":-3.0,"closed_cost":20.1,"net_proceeds":17.1,"weighted_return_pct":-14.925373134328359,"average_win":0.9,"average_loss":-3.9,"profit_factor":0.23076923076923078,"payoff_ratio":0.23076923076923078,"expectancy":-1.5,"gainer_loser_ratio":1.0}],"limitations":["SAVED_CLOSED_GROUPED_ENTRY_SAMPLE_NOT_PORTFOLIO_RETURN","NO_ATOMIC_ACCOUNTING_GENERATION_RECEIPT","ORIGINAL_PM_STRATEGY_AND_ENTRY_EXIT_TIMING_NOT_BOUND_IN_V1","NO_DAILY_ACCOUNT_BRIDGE_OR_UNREALIZED_OR_MFE_IN_V1","POSTED_NET_CASH_FEES_ALREADY_INCLUDED","STALE_RETAINED_ACCOUNTING_REPORT"]},"unknown_currency":{"ok":true,"display_receipt":{"version":"LOSS_LEAK_SCOREBOARD_V1","scope":"CONFIGURED_PUBLIC_ACCOUNT_RETAINED_CLOSED_ENTRY_SAMPLE","status":"PARTIAL","observed_at":"2026-12-30T23:34:54.963161+00:00","accounting_at":"2026-12-01T14:00:00+00:00","accounting_stale":true,"read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"atomic_generation_verified":false,"source_receipts":{"accounting":{"status":"VERIFIED_RETAINED_REPORT","rows":1},"owners":{"status":"OBSERVED_SCOPE_ONLY","rows":2},"lots":{"status":"RETAINED_RECEIPTS_CHECKED","rows":2},"postings":{"status":"RETAINED_RECEIPTS_CHECKED","rows":4}},"account_scope":"CONFIGURED_SINGLE_ACCOUNT","currency":null,"currency_status":"UNVERIFIED","owner_limit":2000,"owner_capped":false},"summary":{"closed_records":2,"validated_receipt_records":2,"measured_records":0,"unknown_records":2,"wins":null,"losses":null,"flat":null,"net_cash_pnl":null,"closed_cost":null,"net_proceeds":null,"weighted_return_pct":null,"average_win":null,"average_loss":null,"profit_factor":null,"payoff_ratio":null,"expectancy":null,"gainer_loser_ratio":null},"groups":[{"strategy":"UNATTRIBUTED","pm_action":"UNKNOWN","closed_records":2,"validated_receipt_records":2,"measured_records":0,"unknown_records":2,"wins":null,"losses":null,"flat":null,"net_cash_pnl":null,"closed_cost":null,"net_proceeds":null,"weighted_return_pct":null,"average_win":null,"average_loss":null,"profit_factor":null,"payoff_ratio":null,"expectancy":null,"gainer_loser_ratio":null}],"limitations":["SAVED_CLOSED_GROUPED_ENTRY_SAMPLE_NOT_PORTFOLIO_RETURN","NO_ATOMIC_ACCOUNTING_GENERATION_RECEIPT","ORIGINAL_PM_STRATEGY_AND_ENTRY_EXIT_TIMING_NOT_BOUND_IN_V1","NO_DAILY_ACCOUNT_BRIDGE_OR_UNREALIZED_OR_MFE_IN_V1","POSTED_NET_CASH_FEES_ALREADY_INCLUDED","MATCHED_POSTING_CURRENCY_UNVERIFIED","STALE_RETAINED_ACCOUNTING_REPORT"]},"partial":{"ok":true,"display_receipt":{"version":"LOSS_LEAK_SCOREBOARD_V1","scope":"CONFIGURED_PUBLIC_ACCOUNT_RETAINED_CLOSED_ENTRY_SAMPLE","status":"PARTIAL","observed_at":"2026-12-30T23:34:54.969968+00:00","accounting_at":"2026-12-01T14:00:00+00:00","accounting_stale":true,"read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"atomic_generation_verified":false,"source_receipts":{"accounting":{"status":"VERIFIED_RETAINED_REPORT","rows":1},"owners":{"status":"OBSERVED_SCOPE_ONLY","rows":2},"lots":{"status":"RETAINED_RECEIPTS_CHECKED","rows":2},"postings":{"status":"RETAINED_RECEIPTS_CHECKED","rows":4}},"account_scope":"CONFIGURED_SINGLE_ACCOUNT","currency":"USD","currency_status":"EXPLICIT_MATCHED_POSTINGS","owner_limit":2000,"owner_capped":false},"summary":{"closed_records":2,"validated_receipt_records":1,"measured_records":1,"unknown_records":1,"wins":1,"losses":0,"flat":0,"net_cash_pnl":0.9,"closed_cost":10.05,"net_proceeds":10.95,"weighted_return_pct":8.955223880597014,"average_win":0.9,"average_loss":null,"profit_factor":null,"payoff_ratio":null,"expectancy":0.9,"gainer_loser_ratio":null},"groups":[{"strategy":"UNATTRIBUTED","pm_action":"UNKNOWN","closed_records":2,"validated_receipt_records":1,"measured_records":1,"unknown_records":1,"wins":1,"losses":0,"flat":0,"net_cash_pnl":0.9,"closed_cost":10.05,"net_proceeds":10.95,"weighted_return_pct":8.955223880597014,"average_win":0.9,"average_loss":null,"profit_factor":null,"payoff_ratio":null,"expectancy":0.9,"gainer_loser_ratio":null}],"limitations":["SAVED_CLOSED_GROUPED_ENTRY_SAMPLE_NOT_PORTFOLIO_RETURN","NO_ATOMIC_ACCOUNTING_GENERATION_RECEIPT","ORIGINAL_PM_STRATEGY_AND_ENTRY_EXIT_TIMING_NOT_BOUND_IN_V1","NO_DAILY_ACCOUNT_BRIDGE_OR_UNREALIZED_OR_MFE_IN_V1","POSTED_NET_CASH_FEES_ALREADY_INCLUDED","STALE_RETAINED_ACCOUNTING_REPORT"]},"observed_empty":{"ok":true,"display_receipt":{"version":"LOSS_LEAK_SCOREBOARD_V1","scope":"CONFIGURED_PUBLIC_ACCOUNT_RETAINED_CLOSED_ENTRY_SAMPLE","status":"OBSERVED_SCOPE_ONLY","observed_at":"2026-12-30T23:34:54.975152+00:00","accounting_at":"2026-12-01T14:00:00+00:00","accounting_stale":true,"read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"atomic_generation_verified":false,"source_receipts":{"accounting":{"status":"VERIFIED_RETAINED_REPORT","rows":1},"owners":{"status":"OBSERVED_SCOPE_ONLY","rows":0},"lots":{"status":"NOT_REQUESTED","rows":null},"postings":{"status":"NOT_REQUESTED","rows":null}},"account_scope":"CONFIGURED_SINGLE_ACCOUNT","currency":null,"currency_status":"NOT_MEASURED","owner_limit":2000,"owner_capped":false},"summary":{"closed_records":0,"validated_receipt_records":0,"measured_records":0,"unknown_records":0,"wins":0,"losses":0,"flat":0,"net_cash_pnl":null,"closed_cost":null,"net_proceeds":null,"weighted_return_pct":null,"average_win":null,"average_loss":null,"profit_factor":null,"payoff_ratio":null,"expectancy":null,"gainer_loser_ratio":null},"groups":[],"limitations":["SAVED_CLOSED_GROUPED_ENTRY_SAMPLE_NOT_PORTFOLIO_RETURN","NO_ATOMIC_ACCOUNTING_GENERATION_RECEIPT","ORIGINAL_PM_STRATEGY_AND_ENTRY_EXIT_TIMING_NOT_BOUND_IN_V1","NO_DAILY_ACCOUNT_BRIDGE_OR_UNREALIZED_OR_MFE_IN_V1","POSTED_NET_CASH_FEES_ALREADY_INCLUDED","STALE_RETAINED_ACCOUNTING_REPORT"]},"unavailable":{"ok":false,"display_receipt":{"version":"LOSS_LEAK_SCOREBOARD_V1","scope":"CONFIGURED_PUBLIC_ACCOUNT_RETAINED_CLOSED_ENTRY_SAMPLE","status":"UNAVAILABLE","observed_at":"2026-12-30T23:34:54.979273+00:00","accounting_at":null,"accounting_stale":null,"read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"atomic_generation_verified":false,"source_receipts":{"accounting":{"status":"UNAVAILABLE","rows":null},"owners":{"status":"NOT_REQUESTED","rows":null},"lots":{"status":"NOT_REQUESTED","rows":null},"postings":{"status":"NOT_REQUESTED","rows":null}},"account_scope":"UNVERIFIED","currency":null,"currency_status":"NOT_MEASURED","owner_limit":2000,"owner_capped":false},"summary":{"closed_records":null,"validated_receipt_records":0,"measured_records":0,"unknown_records":null,"wins":null,"losses":null,"flat":null,"net_cash_pnl":null,"closed_cost":null,"net_proceeds":null,"weighted_return_pct":null,"average_win":null,"average_loss":null,"profit_factor":null,"payoff_ratio":null,"expectancy":null,"gainer_loser_ratio":null},"groups":[],"limitations":["SAVED_CLOSED_GROUPED_ENTRY_SAMPLE_NOT_PORTFOLIO_RETURN","NO_ATOMIC_ACCOUNTING_GENERATION_RECEIPT","ORIGINAL_PM_STRATEGY_AND_ENTRY_EXIT_TIMING_NOT_BOUND_IN_V1","NO_DAILY_ACCOUNT_BRIDGE_OR_UNREALIZED_OR_MFE_IN_V1","POSTED_NET_CASH_FEES_ALREADY_INCLUDED","CONFIGURED_ACCOUNT_RETAINED_REPORT_NOT_VERIFIED"]},"shared":{"ok":true,"display_receipt":{"version":"LOSS_LEAK_SCOREBOARD_V1","scope":"CONFIGURED_PUBLIC_ACCOUNT_RETAINED_CLOSED_ENTRY_SAMPLE","status":"OBSERVED_SCOPE_ONLY","observed_at":"2026-12-30T23:34:54.981566+00:00","accounting_at":"2026-12-01T14:00:00+00:00","accounting_stale":true,"read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"atomic_generation_verified":false,"source_receipts":{"accounting":{"status":"VERIFIED_RETAINED_REPORT","rows":1},"owners":{"status":"OBSERVED_SCOPE_ONLY","rows":2},"lots":{"status":"RETAINED_RECEIPTS_CHECKED","rows":2},"postings":{"status":"RETAINED_RECEIPTS_CHECKED","rows":3}},"account_scope":"CONFIGURED_SINGLE_ACCOUNT","currency":"USD","currency_status":"EXPLICIT_MATCHED_POSTINGS","owner_limit":2000,"owner_capped":false},"summary":{"closed_records":2,"validated_receipt_records":2,"measured_records":2,"unknown_records":0,"wins":2,"losses":0,"flat":0,"net_cash_pnl":3.0,"closed_cost":30.0,"net_proceeds":33.0,"weighted_return_pct":10.0,"average_win":1.5,"average_loss":null,"profit_factor":null,"payoff_ratio":null,"expectancy":1.5,"gainer_loser_ratio":null},"groups":[{"strategy":"UNATTRIBUTED","pm_action":"UNKNOWN","closed_records":2,"validated_receipt_records":2,"measured_records":2,"unknown_records":0,"wins":2,"losses":0,"flat":0,"net_cash_pnl":3.0,"closed_cost":30.0,"net_proceeds":33.0,"weighted_return_pct":10.0,"average_win":1.5,"average_loss":null,"profit_factor":null,"payoff_ratio":null,"expectancy":1.5,"gainer_loser_ratio":null}],"limitations":["SAVED_CLOSED_GROUPED_ENTRY_SAMPLE_NOT_PORTFOLIO_RETURN","NO_ATOMIC_ACCOUNTING_GENERATION_RECEIPT","ORIGINAL_PM_STRATEGY_AND_ENTRY_EXIT_TIMING_NOT_BOUND_IN_V1","NO_DAILY_ACCOUNT_BRIDGE_OR_UNREALIZED_OR_MFE_IN_V1","POSTED_NET_CASH_FEES_ALREADY_INCLUDED","STALE_RETAINED_ACCOUNTING_REPORT"]}}
+diff --git a/frontend/src/components/LossLeakScoreboardReceipt.js b/frontend/src/components/LossLeakScoreboardReceipt.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/LossLeakScoreboardReceipt.js
+@@ -0,0 +1,73 @@
++import { canonicalUtcReceiptClock,browserUtcReceiptClock } from "./UtcReceiptClock";
++const object=v=>v&&typeof v==="object"&&!Array.isArray(v);
++const count=v=>Number.isSafeInteger(v)&&v>=0;
++const number=v=>typeof v==="number"&&Number.isFinite(v);
++const approx=(v,expected)=>number(v)&&Math.abs(v-expected)<=Math.max(1e-7,Math.abs(expected)*1e-12);
++const keys=["net_cash_pnl","closed_cost","net_proceeds","weighted_return_pct","average_win","average_loss","profit_factor","payoff_ratio","expectancy","gainer_loser_ratio"];
++const countKeys=["closed_records","validated_receipt_records","measured_records","unknown_records","wins","losses","flat"];
++const sources=["accounting","owners","lots","postings"];
++const sourceStates=["NOT_REQUESTED","UNAVAILABLE","RETAINED_WINDOW","VERIFIED_RETAINED_REPORT","UNVERIFIED","OBSERVED_SCOPE_ONLY","RETAINED_RECEIPTS_CHECKED","WRONG_SCOPE","CAPPED"];
++const limitations={
++ SAVED_CLOSED_GROUPED_ENTRY_SAMPLE_NOT_PORTFOLIO_RETURN:"Saved closed grouped-entry sample, not portfolio return.",
++ NO_ATOMIC_ACCOUNTING_GENERATION_RECEIPT:"Cross-collection atomic accounting generation is not verified.",
++ ORIGINAL_PM_STRATEGY_AND_ENTRY_EXIT_TIMING_NOT_BOUND_IN_V1:"Original PM strategy/action and entry/exit timing are not bound in V1.",
++ NO_DAILY_ACCOUNT_BRIDGE_OR_UNREALIZED_OR_MFE_IN_V1:"Daily account bridge, unrealized P&L and peak-to-exit giveback are not measured in V1.",
++ POSTED_NET_CASH_FEES_ALREADY_INCLUDED:"Posted net cash amounts already include recorded fees.",
++ MATCHED_POSTING_CURRENCY_UNVERIFIED:"Matched posting currency is unverified; monetary outcomes are withheld.",
++ STALE_RETAINED_ACCOUNTING_REPORT:"Retained accounting report is stale as of the read.",
++ LOT_OR_POSTING_RECEIPTS_UNAVAILABLE_CAPPED_OR_WRONG_SCOPE:"Lot or posting receipts unavailable, capped or wrong scope.",
++ POSTING_WINDOW_CAPPED:"Posting window capped.",
++ CONFIGURED_ACCOUNT_RETAINED_REPORT_NOT_VERIFIED:"Configured-account retained accounting report not verified.",
++ ACCOUNT_NOT_CONFIGURED:"Configured account not available.",
++ NONFINITE_AGGREGATE_WITHHELD:"Non-finite aggregate withheld.",
++ OWNER_WINDOW_CAPPED_NO_COMPLETE_CLAIM_CHECK:"Owner window capped.",
++ OWNER_SCOPE_UNVERIFIED:"Owner scope unverified."
++};
++export function projectLossLeak(data,now=Date.now()){
++ const r=data?.display_receipt,s=data?.summary,current=browserUtcReceiptClock(now),observed=canonicalUtcReceiptClock(r?.observed_at);
++ if(!object(data)||!object(r)||!object(s)||r.version!=="LOSS_LEAK_SCOREBOARD_V1"||r.scope!=="CONFIGURED_PUBLIC_ACCOUNT_RETAINED_CLOSED_ENTRY_SAMPLE"||
++   !["OBSERVED_SCOPE_ONLY","PARTIAL","UNAVAILABLE"].includes(r.status)||!current||!observed||observed>current||
++   r.read_only!==true||r.execution_effect!=="none"||r.provider_calls!==0||r.population_complete!==false||r.atomic_generation_verified!==false||
++   !["CONFIGURED_SINGLE_ACCOUNT","UNVERIFIED"].includes(r.account_scope)||r.owner_limit!==2000||typeof r.owner_capped!=="boolean"||
++   !["EXPLICIT_MATCHED_POSTINGS","UNVERIFIED","NOT_MEASURED"].includes(r.currency_status)||
++   (r.currency_status==="EXPLICIT_MATCHED_POSTINGS"?r.currency!=="USD":r.currency!==null)||
++   !Array.isArray(data.groups)||!Array.isArray(data.limitations)||!object(r.source_receipts))return null;
++ const configured=r.account_scope==="CONFIGURED_SINGLE_ACCOUNT",accounting=canonicalUtcReceiptClock(r.accounting_at);
++ if((r.accounting_at!==null&&!accounting)||accounting&&accounting>observed||
++   (accounting?typeof r.accounting_stale!=="boolean":r.accounting_stale!==null)||
++   configured&&(!accounting||r.source_receipts.accounting?.status!=="VERIFIED_RETAINED_REPORT"||r.source_receipts.accounting?.rows!==1))return null;
++ const accountingAge=accounting?Date.parse(observed)-Date.parse(accounting):null;
++ if(accountingAge!=null&&Math.abs(accountingAge-1200000)>1&&r.accounting_stale!==(accountingAge>1200000))return null;
++ const src={};
++ for(const key of sources){
++  const row=r.source_receipts[key];
++  if(!object(row)||!sourceStates.includes(row.status)||(row.rows!==null&&!count(row.rows))||
++   (["NOT_REQUESTED","UNAVAILABLE"].includes(row.status)?row.rows!==null:row.rows===null))return null;
++  src[key]={status:row.status,rows:row.rows};
++ }
++ if(r.owner_capped!==(src.owners.status==="CAPPED")||r.owner_capped&&src.owners.rows<=r.owner_limit)return null;
++ const c=s.closed_records,v=s.validated_receipt_records,m=s.measured_records,u=s.unknown_records,w=s.wins,l=s.losses,f=s.flat;
++ if(!count(v)||!count(m)||m>v||v>2000||
++   (c===null?(u!==null||v!==0||m!==0):!count(c)||c>2000||v>c||u!==c-m)||
++   data.ok!==(configured&&c!==null)||r.status==="UNAVAILABLE"&&configured||r.status==="OBSERVED_SCOPE_ONLY"&&(!configured||c===null||u!==0)||
++   r.status==="PARTIAL"&&!configured||c!==null&&(!configured||r.owner_capped||src.owners.status!=="OBSERVED_SCOPE_ONLY"||src.owners.rows<c)||
++   (m>0?(r.currency!=="USD"||m!==v||!count(w)||!count(l)||!count(f)||w+l+f!==m||src.lots.status!=="RETAINED_RECEIPTS_CHECKED"||src.postings.status!=="RETAINED_RECEIPTS_CHECKED"):
++    c===0?(w!==0||l!==0||f!==0):(w!==null||l!==null||f!==null))||
++   (m===0&&keys.some(k=>s[k]!==null))||m===0&&(r.currency!==null||v>0&&r.currency_status!=="UNVERIFIED"))return null;
++ if(m>0){
++  const {net_cash_pnl:net,closed_cost:cost,net_proceeds:proceeds,average_win:aw,average_loss:al,profit_factor:pf,payoff_ratio:pay,gainer_loser_ratio:ratio}=s;
++  if(!number(cost)||cost<=0||!number(proceeds)||proceeds<0||!number(net)||!approx(net,proceeds-cost)||
++   !approx(s.weighted_return_pct,net/cost*100)||!approx(s.expectancy,net/m)||
++   (w>0?(!number(aw)||aw<=0):aw!==null)||(l>0?(!number(al)||al>=0):al!==null)||
++   !approx(net,(w?aw*w:0)+(l?al*l:0))||
++   (l>0?!approx(pf,(w?aw*w:0)/(-al*l)):pf!==null)||
++   (w>0&&l>0?!approx(pay,aw/-al):pay!==null)||
++   (l>0?!approx(ratio,w/l):ratio!==null))return null;
++ }
++ // V1 is only an unattributed aggregate. Reject unsupported attributed groups.
++ if(c>0?(data.groups.length!==1||!object(data.groups[0])||data.groups[0].strategy!=="UNATTRIBUTED"||data.groups[0].pm_action!=="UNKNOWN"||
++   [...keys,...countKeys].some(k=>data.groups[0][k]!==s[k])):data.groups.length!==0)return null;
++ const summary=Object.fromEntries([...countKeys,...keys].map(k=>[k,s[k]]));
++ return {status:r.status,accountScope:r.account_scope,observedAt:observed,accountingAt:configured?accounting:null,stale:configured?r.accounting_stale:null,capped:r.owner_capped,currency:r.currency,currencyStatus:r.currency_status,summary,sourceReceipts:src,
++  group:c>0?"UNATTRIBUTED":null,limitations:[...new Set(data.limitations.map(k=>typeof k==="string"&&Object.hasOwn(limitations,k)?limitations[k]:"Additional unverified limitation."))]};
++}
+diff --git a/frontend/src/components/PerformanceDisplay.test.jsx b/frontend/src/components/PerformanceDisplay.test.jsx
+--- a/frontend/src/components/PerformanceDisplay.test.jsx
++++ b/frontend/src/components/PerformanceDisplay.test.jsx
+@@ -288,3 +288,112 @@
+  expect(container.textContent).toContain("MATCHED ALPHA/SPYUNVERIFIED");
+  expect(container.textContent).not.toContain("AVG ACTUAL");
+ });
++
++const scoreboardFixture=require("./LossLeakScoreboardFixture.json");
++const {projectLossLeak}=require("./LossLeakScoreboardReceipt");
++const scoreReads=()=>axios.get.mock.calls.filter(([url])=>url==="/api/public/loss_leak_scoreboard");
++const scorePane=()=>container.querySelector('[aria-label="Loss-Leak Scoreboard"]');
++const scoreboardNow=Date.parse("2026-12-31T00:00:00Z");
++async function setupScoreboard(name="full"){
++ jest.setSystemTime(scoreboardNow);
++ axios.get.mockImplementation(url=>Promise.resolve({data:url==="/api/public/loss_leak_scoreboard"?scoreboardFixture[name]:fixture(url)}));
++ await renderPage();
++ expect(scoreReads()).toHaveLength(0);
++ expect(axios.get).toHaveBeenCalledTimes(9);
++}
++test("Loss-Leak opens exact producer receipt only on explicit action; no poll or global refresh read",async()=>{
++ await setupScoreboard();
++ await click('[data-testid="loss-leak-scoreboard-toggle"]');
++ expect(scoreReads()).toHaveLength(1);
++ expect(scoreReads()[0][1].timeout).toBe(12000);
++ expect(scoreReads()[0][1].signal.aborted).toBe(false);
++ const content=scorePane().textContent;
++ for(const phrase of ["OBSERVED SCOPE ONLY","−$3.00","−$3.90","-14.93%","1.00 : 1","UNATTRIBUTED · PM UNKNOWN","Not live account data","not today's account change"])expect(content).toContain(phrase);
++ await advance(30000);
++ await click('[data-testid="performance-display-refresh"]');
++ expect(scoreReads()).toHaveLength(1);
++ expect(axios.post).not.toHaveBeenCalled();
++ await click('[data-testid="loss-leak-scoreboard-toggle"]');expect(scorePane()).toBeNull();
++});
++test.each([
++ ["unknown_currency","Matched-posting currency is unverified"],
++ ["partial","PARTIAL"],
++ ["observed_empty","No closed records in this verified bounded owner window"],
++ ["unavailable","UNAVAILABLE"],
++ ["shared","$3.00"]
++])("actual %s scoped response remains honest",async(name,phrase)=>{
++ await setupScoreboard(name);await click('[data-testid="loss-leak-scoreboard-toggle"]');
++ expect(scorePane().textContent).toContain(phrase);
++ expect(scorePane().textContent).not.toContain("receipt invalid or wrong scope");
++ expect(axios.post).not.toHaveBeenCalled();
++ if(["unavailable","unknown_currency","observed_empty"].includes(name)){
++  expect(scorePane().textContent).not.toContain("$0.00");
++  expect(scorePane().textContent).not.toContain("1.00 : 1");
++ }
++});
++test("wrong or malformed receipt, mixed currency or arithmetic cannot paint cash; explicit refresh recovers",async()=>{
++ await setupScoreboard();
++ axios.get.mockImplementation(url=>Promise.resolve({data:url==="/api/public/loss_leak_scoreboard"?{...scoreboardFixture.full,display_receipt:{...scoreboardFixture.full.display_receipt,currency:"EUR"}}:fixture(url)}));
++ await click('[data-testid="loss-leak-scoreboard-toggle"]');
++ expect(scorePane().textContent).toContain("receipt invalid or wrong scope");
++ expect(scorePane().textContent).not.toContain("−$3.00");
++ axios.get.mockImplementation(url=>Promise.resolve({data:url==="/api/public/loss_leak_scoreboard"?scoreboardFixture.full:fixture(url)}));
++ await click('[data-testid="loss-leak-scoreboard-refresh"]');
++ expect(scorePane().textContent).toContain("−$3.00");
++ expect(scoreReads()).toHaveLength(2);
++});
++test("same-session previous valid result explicitly stale on refresh failure",async()=>{
++ await setupScoreboard();await click('[data-testid="loss-leak-scoreboard-toggle"]');
++ axios.get.mockImplementation(url=>url==="/api/public/loss_leak_scoreboard"?Promise.reject(new Error("offline")):Promise.resolve({data:fixture(url)}));
++ await click('[data-testid="loss-leak-scoreboard-refresh"]');
++ expect(scorePane().textContent).toContain("Previous same-session evidence below; may be outdated.");
++ expect(scorePane().textContent).toContain("−$3.00");
++ expect(axios.post).not.toHaveBeenCalled();
++});
++test("closed pending request aborts and late response cannot paint reopened scoreboard",async()=>{
++ await setupScoreboard();
++ let settle;
++ axios.get.mockImplementation(url=>url==="/api/public/loss_leak_scoreboard"?new Promise(resolve=>{settle=resolve;}):Promise.resolve({data:fixture(url)}));
++ await click('[data-testid="loss-leak-scoreboard-toggle"]');
++ const old=scoreReads()[0][1].signal,first=settle;
++ await click('[data-testid="loss-leak-scoreboard-toggle"]');
++ expect(old.aborted).toBe(true);
++ await click('[data-testid="loss-leak-scoreboard-toggle"]');
++ await act(async()=>{first({data:scoreboardFixture.full});await flush();});
++ expect(scorePane().textContent).not.toContain("−$3.00");
++ await act(async()=>{settle({data:scoreboardFixture.unavailable});await flush();});
++ expect(scorePane().textContent).toContain("UNAVAILABLE");
++});
++test("auth scope change aborts old evidence even when promise ignores cancellation",async()=>{
++ await setupScoreboard();
++ let settle;
++ axios.get.mockImplementation(url=>url==="/api/public/loss_leak_scoreboard"?new Promise(resolve=>{settle=resolve;}):Promise.resolve({data:fixture(url)}));
++ await click('[data-testid="loss-leak-scoreboard-toggle"]');
++ const old=scoreReads()[0][1].signal;
++ axios.defaults.headers.common.Authorization="other-operator";
++ await renderPage();
++ expect(old.aborted).toBe(true);
++ await act(async()=>{settle({data:scoreboardFixture.full});await flush();});
++ expect(scorePane()).toBeNull();
++});
++test("projector rejects invalid read scope, clocks, source counts, false divisions and invented groups",()=>{
++ const full=scoreboardFixture.full;
++ expect(projectLossLeak(full,scoreboardNow).summary.net_cash_pnl).toBe(-3);
++ const summaryChanges=[{wins:2},{net_cash_pnl:0},{average_loss:3.9},{profit_factor:1},{closed_cost:0},{closed_records:true},{weighted_return_pct:2},{validated_receipt_records:3}];
++ for(const changes of summaryChanges)expect(projectLossLeak({...full,summary:{...full.summary,...changes},groups:[{...full.groups[0],...changes}]},scoreboardNow)).toBeNull();
++ for(const changes of [{provider_calls:1},{read_only:false},{version:"other"},{observed_at:"2027-01-01T00:00:00Z"},{accounting_at:"2026-12-31T00:00:00Z"},{currency:"EUR"},{owner_capped:true},{atomic_generation_verified:true},{source_receipts:{...full.display_receipt.source_receipts,owners:{status:"OBSERVED_SCOPE_ONLY",rows:0}}}]){
++  expect(projectLossLeak({...full,display_receipt:{...full.display_receipt,...changes}},scoreboardNow)).toBeNull();
++ }
++ expect(projectLossLeak({...full,groups:[{...full.groups[0],strategy:"core",pm_action:"STARTER"}]},scoreboardNow)).toBeNull();
++ expect(projectLossLeak({...full,groups:[{...full.groups[0],net_cash_pnl:12}]},scoreboardNow)).toBeNull();
++});
++test("returning to prior auth identity does not resurrect a previously loaded scoreboard",async()=>{
++ await setupScoreboard();await click('[data-testid="loss-leak-scoreboard-toggle"]');
++ expect(scorePane().textContent).toContain("−$3.00");
++ const previous=axios.defaults.headers.common.Authorization;
++ axios.defaults.headers.common.Authorization="fresh-session";
++ await renderPage();expect(scorePane()).toBeNull();
++ axios.defaults.headers.common.Authorization=previous;
++ await renderPage();expect(scorePane()).toBeNull();
++ expect(scoreReads()).toHaveLength(1);
++});
+diff --git a/frontend/src/components/PerformancePage.jsx b/frontend/src/components/PerformancePage.jsx
+--- a/frontend/src/components/PerformancePage.jsx
++++ b/frontend/src/components/PerformancePage.jsx
+@@ -6,6 +6,7 @@
+ import { API } from "../config";
+ import { toast } from "sonner";
+ import PerformanceRetainedChartSlot from "./PerformanceRetainedChartSlot";
++import LossLeakScoreboard from "./LossLeakScoreboard";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ import { DataConfidenceStrip } from "./Institutional";
+ 
+@@ -195,6 +196,8 @@
+         </div>
+       </Card>
+ 
++      <LossLeakScoreboard/>
++
+       <div data-testid="tracker-receipt" style={{color:muted,fontSize:11,marginBottom:12}}>
+         {trackerRead.error ? "Last read failed; retained data may be outdated. " : ""}
+         {trackerVerified ? "Saved signal reference and price-cache observations only. Cache fetch time is not quote time. Not broker positions, fills, or locked returns." :
