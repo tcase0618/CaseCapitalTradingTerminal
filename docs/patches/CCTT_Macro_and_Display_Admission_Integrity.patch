@@ -1,0 +1,917 @@
+diff --git a/backend/services/macro_intel.py b/backend/services/macro_intel.py
+--- a/backend/services/macro_intel.py
++++ b/backend/services/macro_intel.py
+@@ -202,7 +202,59 @@
+             "limit": limit,
+         },
+     )
+-    return _valid_observations(data.get("observations", [])) if isinstance(data, dict) else []
++    if not isinstance(data, dict):
++        return []
++    envelope_id = data.get("series_id")
++    if envelope_id is not None and envelope_id != series_id:
++        return []
++    raw_rows = data.get("observations")
++    if not isinstance(raw_rows, list):
++        return []
++    retained = []
++    for row in raw_rows:
++        if not isinstance(row, dict) or not isinstance(row.get("date"), str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", row["date"]):
++            continue
++        returned_id = row.get("series_id")
++        if returned_id is not None and returned_id != series_id:
++            continue
++        retained.append({**row, "_macro_identity_bound": envelope_id == series_id or returned_id == series_id})
++    valid_rows = _valid_observations(retained)
++    return [{**row, "_macro_returned_rows": len(raw_rows), "_macro_usable_rows": len(valid_rows)} for row in valid_rows]
++
++
++def _source_receipt(provider, series_id, observation_date, *, country=None, identity_bound=False,
++                    comparison_basis="PREVIOUS_OBSERVED_PERIOD", comparison_date=None,
++                    returned_rows=None, usable_rows=None):
++    return {"version": "MACRO_OBSERVATION_SCOPE_V1", "provider": provider, "requested_series_id": series_id,
++            "requested_country": country, "observation_date": observation_date,
++            "identity_status": "RETURNED_SCOPE_MATCHED" if identity_bound else "REQUEST_SCOPE_ONLY",
++            "comparison_basis": comparison_basis, "comparison_date": comparison_date,
++            "returned_rows": returned_rows, "usable_rows": usable_rows,
++            "response_scope_status": ("OBSERVED_SCOPE_ONLY" if returned_rows is not None and returned_rows == usable_rows
++                                      else "PARTIAL" if returned_rows is not None else "UNVERIFIED"),
++            "population_complete": False, "research_only": True, "execution_effect": "none"}
++
++
++def _world_bank_scope(row, country, indicator):
++    """Reject explicit contrary IDs, but preserve legacy response rows whose
++    provider only supplies request scope. No guessed ISO2->ISO3 conversion.
++    """
++    if not isinstance(row, dict):
++        return False, False
++    returned_indicator = row.get("indicator")
++    if returned_indicator is not None and not isinstance(returned_indicator, dict):
++        return False, False
++    returned_id = returned_indicator.get("id") if isinstance(returned_indicator, dict) else None
++    if returned_id is not None and returned_id != indicator:
++        return False, False
++    returned_country = row.get("countryiso3code")
++    if returned_country in (None, ""):
++        country_obj = row.get("country")
++        candidate = country_obj.get("id") if isinstance(country_obj, dict) else None
++        returned_country = candidate if isinstance(candidate, str) and len(candidate) == 3 else None
++    if returned_country is not None and returned_country != country:
++        return False, False
++    return True, returned_id == indicator and returned_country == country
+ 
+ 
+ async def _world_bank_latest(country: str, indicator: str) -> dict[str, Any] | None:
+@@ -212,31 +264,45 @@
+             {"format": "json", "per_page": 8},
+         )
+         rows = data[1] if isinstance(data, list) and len(data) > 1 and isinstance(data[1], list) else []
+-        numeric_rows = _valid_observations(rows)
++        scoped = []
++        for source_row in rows:
++            valid, bound = _world_bank_scope(source_row, country, indicator)
++            if valid:
++                scoped.append({**source_row, "_macro_identity_bound": bound})
++        numeric_rows = _valid_observations(scoped)
+         if numeric_rows:
+             row = numeric_rows[0]
+             previous = _to_float(numeric_rows[1].get("value")) if len(numeric_rows) > 1 else None
++            prior_date = str(numeric_rows[1].get("date")) if len(numeric_rows) > 1 else None
+             return {
+                 "value": _to_float(row.get("value")),
+                 "previous_value": previous,
+-                "previous_date": str(numeric_rows[1].get("date")) if len(numeric_rows) > 1 else None,
++                "previous_date": prior_date,
+                 "date": str(row.get("date")),
+                 "source": "World Bank",
+                 "raw": row,
++                "source_receipt": _source_receipt("WORLD_BANK", indicator, str(row["date"]), country=country,
++                                                   identity_bound=row.get("_macro_identity_bound") is True and (len(numeric_rows)<2 or numeric_rows[1].get("_macro_identity_bound") is True),
++                                                   comparison_date=prior_date, returned_rows=len(rows), usable_rows=len(numeric_rows)),
+             }
+     except Exception:
+         return None
+     return None
+ 
+ 
+-async def _world_bank_proxy(region: dict[str, Any], indicator_key: str) -> dict[str, Any] | None:
++async def _world_bank_proxy(region: dict[str, Any], indicator_key: str, *, observed=None) -> dict[str, Any] | None:
+     country = region.get("wb")
+     if not country or country == "TWN":
+         return None
+     proxy = REGION_PROXY_SERIES.get((region["key"], indicator_key)) or WB_PROXY_SERIES.get(indicator_key)
+     if not proxy:
+         return None
+-    row = await _world_bank_latest(country, proxy["indicator"])
++    # If the direct query already produced a valid dated observation for the
++    # exact same endpoint, reuse it even when too old to score. None denotes
++    # failed/empty/unusable response; preserve the existing fallback retry.
++    row = (dict(observed[2]) if observed is not None and observed[:2] == (country, proxy["indicator"])
++           and isinstance(observed[2], dict) and (observed[2].get("source_receipt") or {}).get("response_scope_status") == "OBSERVED_SCOPE_ONLY"
++           else await _world_bank_latest(country, proxy["indicator"]))
+     if not row:
+         return None
+     row["source"] = f"World Bank proxy:{proxy['label']}"
+@@ -246,27 +312,59 @@
+     return row
+ 
+ 
+-def _transform_fred(rows: list[dict[str, Any]], transform: str | None) -> float | None:
++def _fred_comparison(rows: list[dict[str, Any]], transform: str | None) -> dict[str, Any] | None:
++    if not rows:
++        return None
++    current_date = _observation_day(rows[0].get("date"))
++    if current_date is None:
++        return None
++    if transform not in ("yoy", "mom_thousands"):
++        return rows[1] if len(rows)>1 else None
++    # Monthly/quarterly rate transformations require their actual calendar
++    # reference period, not the twelfth or previous surviving numeric row.
++    # Multiple usable dates in a single expected month are ambiguous.
++    if not isinstance(rows[0].get("date"), str) or len(rows[0]["date"]) != 10:
++        return None
++    current_month = (current_date.year, current_date.month)
++    if transform == "yoy":
++        wanted = (current_date.year-1, current_date.month)
++    else:
++        wanted = (current_date.year-1, 12) if current_date.month == 1 else (current_date.year, current_date.month-1)
++    matching = []
++    current_prefix = f"{current_month[0]:04d}-{current_month[1]:02d}"
++    wanted_prefix = f"{wanted[0]:04d}-{wanted[1]:02d}"
++    for row in rows[1:]:
++        raw = row.get("date")
++        # Only the two candidate calendar months need date reparsing; the
++        # complete provider response was already normalized before scoring.
++        if not isinstance(raw, str) or len(raw) != 10 or raw[:7] not in (current_prefix, wanted_prefix):
++            continue
++        day = _observation_day(raw)
++        if day is None:
++            continue
++        if raw[:7] == current_prefix:
++            return None
++        matching.append(row)
++    return matching[0] if len(matching) == 1 else None
++
++
++def _fred_transform_value(rows, transform, comparison):
+     if not rows:
+         return None
+     latest = _to_float(rows[0].get("value"))
+     if latest is None:
+         return None
+-    if transform == "yoy":
+-        current_date = str(rows[0].get("date") or "")
+-        target_prefix = current_date[:5]
+-        prior = None
+-        for row in rows[1:]:
+-            if str(row.get("date") or "").startswith(str(int(current_date[:4]) - 1) + current_date[4:7]):
+-                prior = _to_float(row.get("value"))
+-                break
+-        if prior is None and len(rows) > 12:
+-            prior = _to_float(rows[12].get("value"))
+-        return ((latest - prior) / prior * 100.0) if prior not in (None, 0) else None
+-    if transform == "mom_thousands":
+-        previous = _to_float(rows[1].get("value")) if len(rows) > 1 else None
+-        return (latest - previous) if previous is not None else None
++    if transform in ("yoy", "mom_thousands"):
++        prior = _to_float(comparison.get("value")) if comparison is not None else None
++        if transform == "yoy":
++            return _to_float((latest-prior)/prior*100.0) if prior not in (None, 0) else None
++        return _to_float(latest-prior) if prior is not None else None
+     return latest
++
++
++def _transform_fred(rows: list[dict[str, Any]], transform: str | None) -> float | None:
++    comparison = _fred_comparison(rows, transform) if transform in ("yoy", "mom_thousands") else None
++    return _fred_transform_value(rows, transform, comparison)
+ 
+ 
+ def _fred_value_at(rows: list[dict[str, Any]], index: int, transform: str | None) -> float | None:
+@@ -284,16 +382,24 @@
+     try:
+         rows = await _fred_observations(series, limit=30)
+         transform = FRED_REGION_TRANSFORMS.get((region_key, indicator_key), meta.get("transform"))
+-        value = _to_float(_transform_fred(rows, transform))
++        comparison = _fred_comparison(rows, transform)
++        value = _fred_transform_value(rows, transform, comparison)
+         if value is None:
+             return None
++        previous_date = str(rows[1].get("date") or "") if len(rows) > 1 else None
++        prior_date = comparison.get("date") if comparison else None
++        basis = {"yoy": "YOY_SAME_CALENDAR_MONTH", "mom_thousands": "MOM_PREVIOUS_CALENDAR_MONTH"}.get(transform, "PREVIOUS_OBSERVED_PERIOD")
+         return {
+             "value": value,
+             "previous_value": _fred_value_at(rows, 1, transform),
+-            "previous_date": str(rows[1].get("date") or "") if len(rows) > 1 else None,
++            "previous_date": previous_date,
+             "date": str(rows[0].get("date") or ""),
+             "source": f"FRED:{series}",
+             "raw": rows[0],
++            "source_receipt": _source_receipt("FRED", series, rows[0]["date"],
++                                               identity_bound=rows[0].get("_macro_identity_bound") is True and (comparison is None or comparison.get("_macro_identity_bound") is True),
++                                               comparison_basis=basis, comparison_date=prior_date,
++                                               returned_rows=rows[0].get("_macro_returned_rows"), usable_rows=rows[0].get("_macro_usable_rows")),
+         }
+     except Exception:
+         return None
+@@ -356,7 +462,7 @@
+         trend = "unknown"
+     elif abs(delta) >= 0.01:
+         trend = "up" if delta > 0 else "down"
+-    return {
++    result = {
+         "key": indicator_key,
+         "label": meta["label"],
+         "value": round(value, 2) if value is not None else None,
+@@ -371,6 +477,9 @@
+         "bias": bias,
+         "proxy": bool((data or {}).get("proxy")),
+     }
++    if isinstance((data or {}).get("source_receipt"), dict):
++        result["source_receipt"] = dict(data["source_receipt"])
++    return result
+ 
+ 
+ def _row_value(rows_by_key: dict[str, dict[str, Any]], key: str) -> float | None:
+@@ -498,13 +607,14 @@
+             return row
+     wb_code = meta.get("wb")
+     wb_country = region.get("wb")
++    wb = None
+     if wb_code and wb_country and wb_country != "TWN":
+         wb = await _world_bank_latest(wb_country, wb_code)
+         if wb:
+             row = _indicator_row(indicator_key, wb)
+             if row["bias"] != "missing":
+                 return row
+-    proxy = await _world_bank_proxy(region, indicator_key)
++    proxy = await _world_bank_proxy(region, indicator_key, observed=(wb_country, wb_code, wb) if wb is not None else None)
+     if proxy:
+         return _indicator_row(indicator_key, proxy)
+     return _indicator_row(indicator_key, None)
+@@ -592,15 +702,24 @@
+     statuses = [region["signal"]["status"] for region in regions]
+     status = ("unavailable" if not statuses or all(s == "unavailable" for s in statuses)
+               else "available" if all(s == "available" for s in statuses) else "partial")
++    generated_at = _now_iso()
++    providers = {"fred": bool(os.environ.get("FRED_API_KEY", "").strip()), "world_bank": True,
++                 "london_strategic_edge": bool(os.environ.get("LSE_API_KEY", "").strip())}
++    selected = [row for region in regions for category in region["categories"] for row in category["indicators"] if row.get("value") is not None]
++    fred_count = sum(str(row.get("source", "")).startswith("FRED:") for row in selected)
++    wb_count = sum(str(row.get("source", "")).startswith("World Bank") for row in selected)
++    provider_receipt = {"version": "MACRO_PROVIDER_SCOPE_V1", "scope": "SELECTED_DISPLAY_ROWS_ONLY", "observed_at": generated_at,
++                        "population_complete": False, "research_only": True, "execution_effect": "none",
++                        "fred": {"configured": providers["fred"], "display_rows": fred_count,
++                                 "status": "SELECTED_DISPLAY_ROWS" if fred_count else "NO_SELECTED_DISPLAY_ROWS" if providers["fred"] else "NOT_CONFIGURED"},
++                        "world_bank": {"configured": True, "display_rows": wb_count, "status": "SELECTED_DISPLAY_ROWS" if wb_count else "NO_SELECTED_DISPLAY_ROWS"},
++                        "london_strategic_edge": {"configured": providers["london_strategic_edge"], "display_rows": 0, "status": "NOT_REQUESTED"}}
+     return {
+         "ok": status != "unavailable",
+         "status": status,
+-        "generated_at": _now_iso(),
+-        "providers": {
+-            "fred": bool(os.environ.get("FRED_API_KEY", "").strip()),
+-            "world_bank": True,
+-            "london_strategic_edge": bool(os.environ.get("LSE_API_KEY", "").strip()),
+-        },
++        "generated_at": generated_at,
++        "providers": providers,
++        "provider_receipt": provider_receipt,
+         "regions": regions,
+         "indicator_contract": CATEGORIES,
+         "staleness_policy": "Fresh is current year or prior year; watch is 2-3 years old; older rows are stale and do not create bullish signals.",
+diff --git a/backend/tests/test_macro_route_period_binding_j112.py b/backend/tests/test_macro_route_period_binding_j112.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_macro_route_period_binding_j112.py
+@@ -0,0 +1,135 @@
++from datetime import date
++from collections import Counter
++import httpx,pytest,server
++from services import macro_intel as macro
++
++CLIENT=httpx.AsyncClient
++MONTHS=[f'{2026+(10-i)//12:04d}-{(10-i)%12+1:02d}-01' for i in range(30)]
++
++def observations(series,omit=()):
++    return {'series_id':series,'observations':[{'date':month,'value':str(200-i)} for i,month in enumerate(MONTHS) if month not in omit]}
++
++def wb(country,indicator,old=False):
++    years=('2015','2014') if old else ('2025','2024')
++    return [{},[{'date':year,'value':2.5-j/2,'countryiso3code':country,'indicator':{'id':indicator}} for j,year in enumerate(years)]]
++
++class Provider:
++    def __init__(self,m,mode='good'):
++        self.mode=mode;self.calls=Counter();self.payloads=[];self.clients=0
++        async def wire(req):
++            path=req.url.path
++            if 'fred' in path:
++                series=req.url.params['series_id']; key=('fred',series);self.calls[key]+=1;self.payloads.append(key)
++                assert req.url.params['limit']=='30' and req.url.params['sort_order']=='desc'
++                if mode=='stale':return httpx.Response(503)
++                if mode=='gaps' and series=='CPIAUCSL':return httpx.Response(200,json=observations(series,('2025-11-01',)))
++                if mode=='gaps' and series=='PAYEMS':return httpx.Response(200,json=observations(series,('2026-10-01',)))
++                if mode=='mismatch' and series=='UNRATE':return httpx.Response(200,json=observations('WRONG_SERIES'))
++                return httpx.Response(200,json=observations(series))
++            assert '/country/' in path and req.url.params['per_page']=='8'
++            country,indicator=path.split('/country/')[1].split('/indicator/');key=('wb',country,indicator);self.calls[key]+=1;self.payloads.append(key)
++            if mode=='retry' and country=='WLD' and indicator=='GC.DOD.TOTL.GD.ZS' and self.calls[key]==1:
++                return httpx.Response(503)
++            if mode=='mismatch' and country=='DEU' and indicator=='NY.GDP.MKTP.KD.ZG':
++                return httpx.Response(200,json=wb('USA','WRONG_INDICATOR'))
++            if mode=='mixed' and country=='DEU' and indicator=='NY.GDP.MKTP.KD.ZG':
++                packet=wb(country,indicator);packet[1].insert(0,{'date':'2026','value':999,'countryiso3code':'USA','indicator':{'id':indicator}})
++                return httpx.Response(200,json=packet)
++            if mode=='partial_retry' and country=='WLD' and indicator=='GC.DOD.TOTL.GD.ZS' and self.calls[key]==1:
++                packet=wb(country,indicator,old=True);packet[1].insert(0,{'date':'2025','value':None,'countryiso3code':country,'indicator':{'id':indicator}})
++                return httpx.Response(200,json=packet)
++            return httpx.Response(200,json=wb(country,indicator,old=mode=='stale'))
++        def client(**kwargs):
++            self.clients+=1
++            assert kwargs['timeout']==14.0
++            return CLIENT(transport=httpx.MockTransport(wire),timeout=14.,follow_redirects=True)
++        m.setattr(macro.httpx,'AsyncClient',client);m.setenv('FRED_API_KEY','synthetic_fixture_key')
++
++async def route(m,mode='good'):
++    p=Provider(m,mode);m.setattr(server,'_auth_required',lambda:False)
++    async with CLIENT(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url='http://test.invalid') as c:
++        r=await c.get('/api/macro/overview')
++    assert r.status_code==200,r.text
++    result=r.json();assert len(result['regions'])==8 and all(region['coverage']['total']==13 for region in result['regions'])
++    assert p.clients==1
++    return result,p
++
++def item(data,region,key):return next(r for c in next(x for x in data['regions'] if x['key']==region)['categories'] for r in c['indicators'] if r['key']==key)
++
++@pytest.mark.asyncio
++async def test_complete_monthly_period_and_request_scope_keep_valid_math(monkeypatch):
++    data,p=await route(monkeypatch)
++    cpi=item(data,'US','cpi');jobs=item(data,'US','job_creation')
++    assert cpi['value']==round((200-188)/188*100,2) and jobs['value']==1.
++    assert cpi['source_receipt']['comparison_basis']=='YOY_SAME_CALENDAR_MONTH' and cpi['source_receipt']['comparison_date']=='2025-11-01'
++    assert jobs['source_receipt']['comparison_basis']=='MOM_PREVIOUS_CALENDAR_MONTH' and jobs['source_receipt']['comparison_date']=='2026-10-01'
++    assert len(p.payloads)==sum(p.calls.values())
++
++@pytest.mark.asyncio
++async def test_missing_exact_prior_period_is_not_fabricated_growth_or_jobs(monkeypatch):
++    data,p=await route(monkeypatch,'gaps')
++    cpi=item(data,'US','cpi');jobs=item(data,'US','job_creation')
++    assert cpi['source']=='World Bank' and cpi['value']==2.5
++    assert jobs['source'].startswith('World Bank proxy:') and jobs['proxy'] is True and jobs['unit']=='%'
++    assert cpi['source_receipt']['comparison_basis']=='PREVIOUS_OBSERVED_PERIOD' and jobs['source_receipt']['comparison_basis']=='PREVIOUS_OBSERVED_PERIOD'
++
++@pytest.mark.asyncio
++async def test_explicit_wrong_provider_scope_cannot_bind_region_or_series(monkeypatch):
++    data,p=await route(monkeypatch,'mismatch')
++    gdp=item(data,'GERMANY','gdp_growth');unrate=item(data,'US','unemployment')
++    assert gdp['value'] is None and gdp['bias']=='missing'
++    assert unrate['source']=='World Bank' and unrate['value']==2.5
++    assert unrate['source_receipt']['identity_status']=='RETURNED_SCOPE_MATCHED'
++
++@pytest.mark.asyncio
++async def test_same_stale_observed_request_reused_without_masking_unknown(monkeypatch):
++    data,p=await route(monkeypatch,'stale')
++    assert not data['ok'] and data['status']=='unavailable'
++    assert all(r['coverage']['missing']==13 and r['signal']['score'] is None for r in data['regions'])
++    duplicates=[key for key,count in p.calls.items() if count>1]
++    assert duplicates==[]
++    assert p.calls['wb','WLD','BN.CAB.XOKA.GD.ZS']==1 and p.calls['wb','WLD','GC.DOD.TOTL.GD.ZS']==1
++
++@pytest.mark.asyncio
++async def test_failed_duplicate_primary_may_recover_on_existing_proxy_retry(monkeypatch):
++    result,p=await route(monkeypatch,'retry');d=item(result,'WORLD','debt_to_gdp')
++    assert p.calls['wb','WLD','GC.DOD.TOTL.GD.ZS']==2
++    assert d['value']==2.5 and d['proxy'] and d['source'].startswith('World Bank proxy:')
++
++@pytest.mark.asyncio
++async def test_provider_receipt_is_selected_rows_not_configured_uptime(monkeypatch):
++    data,p=await route(monkeypatch,'stale');receipt=data['provider_receipt']
++    assert receipt['version']=='MACRO_PROVIDER_SCOPE_V1' and receipt['scope']=='SELECTED_DISPLAY_ROWS_ONLY'
++    assert receipt['fred']['display_rows']==0 and receipt['world_bank']['display_rows']==0
++    assert receipt['london_strategic_edge']['status']=='NOT_REQUESTED' and receipt['london_strategic_edge']['display_rows']==0
++    assert receipt['population_complete'] is False
++
++
++@pytest.mark.asyncio
++async def test_partial_stale_response_preserves_existing_recovery_retry(monkeypatch):
++    data,p=await route(monkeypatch,'partial_retry');d=item(data,'WORLD','debt_to_gdp')
++    assert p.calls['wb','WLD','GC.DOD.TOTL.GD.ZS']==2
++    assert d['value']==2.5 and d['proxy'] and d['source_receipt']['response_scope_status']=='OBSERVED_SCOPE_ONLY'
++
++@pytest.mark.asyncio
++async def test_wrong_explicit_row_rejected_but_valid_neighbours_retained(monkeypatch):
++    data,p=await route(monkeypatch,'mixed');d=item(data,'GERMANY','gdp_growth')
++    assert d['value']==2.5 and d['date']=='2025' and d['source_receipt']['response_scope_status']=='PARTIAL'
++    assert d['source_receipt']['returned_rows']==3 and d['source_receipt']['usable_rows']==2
++
++@pytest.mark.asyncio
++async def test_legacy_unlabelled_rows_request_scope_not_proof_of_returned_ids(monkeypatch):
++    async def fake(*args):return [{},[{'date':'2025','value':1.},{'date':'2024','value':2.}]]
++    monkeypatch.setattr(macro,'_get_json',fake)
++    row=await macro._world_bank_latest('WLD','SYNTH')
++    assert row['source_receipt']['identity_status']=='REQUEST_SCOPE_ONLY' and row['value']==1.
++
++@pytest.mark.parametrize('rows,transform,expected',[
++ ([{'date':'2026-01-01','value':'10'},{'date':'2025-12-01','value':'9'}],'mom_thousands',1.),
++ ([{'date':'2026-01-01','value':'10'},{'date':'2025-11-01','value':'9'}],'mom_thousands',None),
++ ([{'date':'2026-07-01','value':'110'},{'date':'2025-07-01','value':'100'}],'yoy',10.),
++ ([{'date':'2026-07-01','value':'110'},{'date':'2025-07-01','value':'100'},{'date':'2025-07-15','value':'99'}],'yoy',None),
++ ([{'date':'2026-07-01','value':'110'},{'date':'2026-07-15','value':'111'},{'date':'2025-07-01','value':'100'}],'yoy',None),
++])
++def test_exact_period_year_boundary_and_ambiguous_month(rows,transform,expected):
++    assert macro._transform_fred(rows,transform)==expected
+diff --git a/frontend/src/components/MacroPage.jsx b/frontend/src/components/MacroPage.jsx
+--- a/frontend/src/components/MacroPage.jsx
++++ b/frontend/src/components/MacroPage.jsx
+@@ -4,12 +4,15 @@
+ import { API } from "../config";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
++import { projectMacroModel, projectMacroProviders, projectMacroCalendar } from "./MacroProviderReceipt";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ 
+ const { accent, accent2, dim, muted, labelLight, hairline, cardBg } = tokens;
+ const rowsOf = value => Array.isArray(value) ? value.filter(row => row && typeof row === "object") : [];
+ 
+ export default function MacroPage() {
+   useCalendarClock();
++  const session=displaySessionIdentity();
+   const [active, setActive] = useState("WORLD");
+   const [data, setData] = useState(null);
+   const [calendarFailed,setCalendarFailed]=useState(false);
+@@ -23,6 +26,7 @@
+     requestRef.current?.abort();
+     const controller = new AbortController();
+     requestRef.current = controller;
++    const current=()=>!controller.signal.aborted&&displaySessionIdentity()===session;
+     setLoading(true);
+     setError(false);
+     try {
+@@ -30,47 +34,47 @@
+       // provider overview must not hide an already returned saved calendar.
+       const overview = axios.get(`${API}/macro/overview`, { timeout: 45000, signal: controller.signal })
+         .then(({ data: result }) => {
+-          if (controller.signal.aborted) return;
+-          if (result?.ok !== true || result.status === "unavailable" || !Array.isArray(result.regions) || !result.regions.some(region => region && typeof region === "object" && typeof region.key === "string")) {
++          if (!current()) return;
++          const display=projectMacroModel(result,muted);
++          if (result?.ok !== true || result.status === "unavailable" || !display.regions.length) {
+             setModelFailed(true);
+             setError(true);
+             setData(prev => prev?.ok ? prev : (result?.ok === false && result.status === "unavailable" && Array.isArray(result.regions) ? result : null));
+             return;
+           }
+           setModelFailed(false);
+-          setData(result);
++          setData({...result,projectedDisplay:display});
+           setActive(prev => prev === "EVENTS" || rowsOf(result?.regions).some(r => r.key === prev) ? prev : "WORLD");
+         }).catch(() => {
+-          if (!controller.signal.aborted) {
++          if (current()) {
+             setModelFailed(true);
+             setError(true);
+           }
+         });
+       const events = axios.get(`${API}/v32/macro${explicit === true ? "" : "/saved"}`, { params: { days_ahead: 14 }, timeout: 25000, signal: controller.signal })
+         .then(({ data: result }) => {
+-          if (controller.signal.aborted) return;
++          if (!current()) return;
+           setCalendarFailed(false);
+-          setEventsData(result);
++          const next=projectMacroCalendar(result);
++          setEventsData(prev=>next?.partial_context_events?.length&&!next.last_good_events?.length&&macroView(prev).fresh
++            ? {...next,last_good_events:prev.events}:next);
+         }).catch(() => {
+-          if (controller.signal.aborted) return;
++          if (!current()) return;
+           setCalendarFailed(true);
+           setError(true);
+         });
+       await Promise.allSettled([overview, events]);
+     } finally {
+-      if (!controller.signal.aborted) setLoading(false);
++      if (current()) setLoading(false);
+     }
+-  }, []);
+-
+-  useEffect(() => { load(); return () => requestRef.current?.abort(); }, [load]);
++  }, [session]);
++
++  useEffect(() => { setData(null);setEventsData(null);setModelFailed(false);setCalendarFailed(false);setActive("WORLD");load(); return () => requestRef.current?.abort(); }, [load]);
+   useDisplayRefresh(load);
+ 
+-  const regions = useMemo(() => rowsOf(data?.regions).map(region => ({
+-    ...region, label: String(region.label || region.key || "UNKNOWN"),
+-    signal: region.signal || { color: muted, label: "UNKNOWN", score: "--" },
+-    coverage: region.coverage || { fresh: "--", stale: "--", missing: "--", total: "--" },
+-    categories: rowsOf(region.categories).map(category => ({ ...category, label: String(category.label || category.key || "UNKNOWN"), indicators: rowsOf(category.indicators).map(row => ({ ...row, bias: String(row.bias || "missing"), freshness: String(row.freshness || "unknown"), unit: String(row.unit || "") })) })),
+-  })), [data]);
++  const projected=useMemo(()=>data?.projectedDisplay||projectMacroModel(data,muted),[data]);
++  const regions=projected.regions;
++  const provider=useMemo(()=>projectMacroProviders(data,projected),[data,projected]);
+   const current = regions.find(r => r.key === active) || regions[0] || null;
+   const calendar=macroView(eventsData,calendarFailed);
+   const {events:eventRows,next:nextEvent}=calendar;
+@@ -86,7 +90,7 @@
+   }, [regions]);
+ 
+   const modelStatus = modelFailed ? (data?.ok ? "RETAINED" : "UNAVAILABLE")
+-    : data?.ok ? (data.status === "partial" ? "PARTIAL" : "AVAILABLE")
++    : data?.ok ? (data.status === "partial" || projected.partial ? "PARTIAL" : "AVAILABLE")
+     : loading ? "LOADING" : "UNAVAILABLE";
+   return (
+     <CrtShell
+@@ -94,21 +98,26 @@
+       headerRight={<button onClick={() => load(true)} disabled={loading} style={buttonStyle(accent2)}>{loading ? "SYNCING" : "SYNC MACRO DATA"}</button>}
+     >
+       <MacroCoverage data={eventsData} failed={calendarFailed}/>
++      {eventsData?.partial_context_events?.length>0&&<div role="status" style={{color:muted,marginBottom:12}}>Partial returned calendar rows · timing and coverage unverified{eventsData.partial_context_events.map((e,i)=><div key={i}>{e.name}</div>)}</div>}
+       {modelFailed && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>
+         Macro indicators unavailable.{data?.ok ? ` Last returned model retained${data.generated_at ? ` · ${data.generated_at}` : ""}; not current evidence.` : " No directional evidence."}
+       </div>}
+       {error && <div role="status" style={{ color: "#fbbf24", marginBottom: 12 }}>Macro refresh incomplete. Available prior data is retained; unavailable feeds are not empty results.</div>}
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 20, flexWrap: "wrap" }}>
+-        <Stat label="DATA MODEL" value={modelStatus} sub="FRED + WORLD BANK + LSE" color={modelStatus === "AVAILABLE" ? "#4ade80" : modelStatus === "PARTIAL" || modelStatus === "RETAINED" ? "#fbbf24" : muted} accentBar />
++        <Stat label="DATA MODEL" value={modelStatus} sub="FRED / WORLD BANK SELECTED DISPLAY" color={modelStatus === "AVAILABLE" ? "#4ade80" : modelStatus === "PARTIAL" || modelStatus === "RETAINED" ? "#fbbf24" : muted} accentBar />
+         <Stat label="EVENTS" value={calendar.active?eventRows.length:"—"} sub={(eventsData?.macro_source || "FOREX FACTORY").toUpperCase()} color={calendar.fresh ? "#4ade80" : "#fbbf24"} />
+-        <Stat label="FRESH" value={regions.length ? totals.fresh : "—"} sub={`/ ${totals.total} INDICATORS`} color="#4ade80" />
+-        <Stat label="WATCH" value={regions.length ? totals.watch : "—"} sub="2-3Y OLD" color="#fbbf24" />
+-        <Stat label="STALE" value={regions.length ? totals.stale : "—"} sub="NOT USED AS BULLISH" color="#f87171" />
+-        <Stat label="MISSING" value={regions.length ? totals.missing : "—"} sub="NEEDS BETTER SOURCE" color={totals.missing ? "#fb923c" : "#4ade80"} />
++        <Stat label="FRESH" value={regions.length&&!projected.partial ? totals.fresh : "—"} sub={`/ ${projected.partial?"—":totals.total} INDICATORS`} color="#4ade80" />
++        <Stat label="WATCH" value={regions.length&&!projected.partial ? totals.watch : "—"} sub="2-3Y OLD" color="#fbbf24" />
++        <Stat label="STALE" value={regions.length&&!projected.partial ? totals.stale : "—"} sub="NOT USED AS BULLISH" color="#f87171" />
++        <Stat label="MISSING" value={regions.length&&!projected.partial ? totals.missing : "—"} sub="NEEDS BETTER SOURCE" color={totals.missing ? "#fb923c" : "#4ade80"} />
+       </div>
+ 
+       <div style={sourcePolicy}>
+-        {data?.staleness_policy || "Freshness policy loading."}
++        <div>{provider.fred} · {provider.worldBank}</div>
++        <div>{provider.lse} · SELECTED DISPLAY ROWS ONLY / NOT PROVIDER UPTIME</div>
++        {!provider.verified&&<div>SOURCE SCOPE UNVERIFIED</div>}
++        {projected.partial&&data&&<div>Macro response incomplete; valid neighboring observations retained.</div>}
++        <div>{typeof data?.staleness_policy==="string"?data.staleness_policy:"Freshness policy unavailable."}</div>
+       </div>
+ 
+       <div style={tabsWrap}>
+@@ -150,7 +159,7 @@
+                 {current.signal.reason}
+               </div>
+               <div style={proxyStrip}>
+-                <MiniBox label="MARKET PROXY" value={`$${current.proxy}`} color={accent} />
++                <MiniBox label="MARKET PROXY" value={current.proxy?`$${current.proxy}`:"—"} color={accent} />
+                 <MiniBox label="FRESH" value={current.coverage.fresh} color="#4ade80" />
+                 <MiniBox label="STALE/MISSING" value={`${current.coverage.stale}/${current.coverage.missing}`} color="#f87171" />
+               </div>
+@@ -216,12 +225,14 @@
+             <TrendArrow row={row} />
+           </div>
+           <div style={{ color: muted, fontSize: 10, marginTop: 4 }}>
+-            {row.previous_value != null ? `PRIOR ${formatValue({ ...row, value: row.previous_value })}${row.previous_date ? ` | ${row.previous_date}` : ""}` : "NO PRIOR PRINT"}
++            {row.previous_value != null ? `PRIOR DISPLAYED PRINT ${formatValue({ ...row, value: row.previous_value })}${row.previous_date ? ` | ${row.previous_date}` : ""}` : "NO PRIOR PRINT"}
+           </div>
+         </div>
+         <div style={{ textAlign: "right", color: muted, fontSize: 10, lineHeight: 1.5 }}>
+           <div>{row.date || "NO DATE"}</div>
+           <div>{row.source || "NO SOURCE"}</div>
++          <div>{row.scopeLabel}</div>
++          <div>{row.comparisonLabel}</div>
+           {row.proxy_inputs && <div>Inputs: {Object.entries(row.proxy_inputs).map(([key, input]) => `${key} (${input?.date || "unknown"})`).join(", ")}</div>}
+         </div>
+       </div>
+@@ -243,7 +254,7 @@
+               <td style={td}>{formatValue(row)}</td>
+               <td style={{ ...td, color: trendColor(row.trend) }}>{trendLabel(row)}</td>
+               <td style={td}>{row.date || "-"}</td>
+-              <td style={td}>{row.source}</td>
++              <td style={td}>{row.source || "NO SOURCE"}<div>{row.scopeLabel}</div><div>{row.comparisonLabel}</div></td>
+               <td style={{ ...td, color: muted }}>{explain(row.key)}</td>
+             </tr>
+           ))}
+@@ -417,7 +428,7 @@
+ }
+ 
+ function trendLabel(row) {
+-  if (row.delta == null) return "NO PRIOR";
++  if (row.delta == null) return "COMPARISON UNAVAILABLE";
+   const sign = Number(row.delta) > 0 ? "+" : "";
+   return `${row.trend?.toUpperCase() || "FLAT"} ${sign}${row.delta}`;
+ }
+diff --git a/frontend/src/components/MacroProviderReceipt.js b/frontend/src/components/MacroProviderReceipt.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/MacroProviderReceipt.js
+@@ -0,0 +1,99 @@
++// Passive display of backend-selected observations, not provider uptime or trading authority.
++const record=v=>v&&typeof v==="object"&&!Array.isArray(v);
++const text=v=>typeof v==="string"?v:null;
++const id=v=>typeof v==="string"&&v.trim()===v&&v.length>0?v:null;
++const number=v=>(typeof v==="number"||(typeof v==="string"&&v.trim()!==""))&&Number.isFinite(Number(v))?Number(v):null;
++const count=v=>typeof v==="number"&&Number.isInteger(v)&&v>=0?v:null;
++const dateKey=v=>{
++ if(typeof v!=="string")return null;
++ const full=/^\d{4}$/.test(v)?v+"-01-01":v;
++ if(!/^\d{4}-\d{2}-\d{2}$/.test(full)||!Number.isFinite(Date.parse(full+"T00:00:00Z"))||new Date(full+"T00:00:00Z").toISOString().slice(0,10)!==full)return null;
++ return full;
++};
++const monthIndex=v=>{const d=dateKey(v);return d?Number(d.slice(0,4))*12+Number(d.slice(5,7))-1:null;};
++const stamp=v=>typeof v==="string"&&/(?:Z|[+-]\d\d:\d\d)$/.test(v)&&Number.isFinite(Date.parse(v));
++const comparisonLabels={YOY_SAME_CALENDAR_MONTH:"YEAR-OVER-YEAR / SAME CALENDAR MONTH",MOM_PREVIOUS_CALENDAR_MONTH:"MONTH-OVER-MONTH / PREVIOUS CALENDAR MONTH",PREVIOUS_OBSERVED_PERIOD:"PREVIOUS OBSERVED PERIOD"};
++const unknown={scopeLabel:"SOURCE SCOPE UNVERIFIED",comparisonLabel:"COMPARISON UNAVAILABLE",comparisonKnown:false};
++function observation(row){
++ const r=row.source_receipt;
++ if(row.value==null)return {...unknown,scopeLabel:"OBSERVATION UNAVAILABLE"};
++ if(!record(r)||r.version!=="MACRO_OBSERVATION_SCOPE_V1"||r.population_complete!==false||r.research_only!==true||r.execution_effect!=="none"||!id(r.requested_series_id)||!dateKey(r.observation_date)||r.observation_date!==row.date)return unknown;
++ const bound=r.provider==="FRED"?r.requested_country===null&&row.source==="FRED:"+r.requested_series_id:r.provider==="WORLD_BANK"?!!id(r.requested_country)&&row.source?.startsWith("World Bank"):false;
++ if(!bound||!["RETURNED_SCOPE_MATCHED","REQUEST_SCOPE_ONLY"].includes(r.identity_status))return unknown;
++ const returned=count(r.returned_rows),usable=count(r.usable_rows);
++ const observed=returned!=null&&usable!=null&&usable>0&&usable<=returned&&((r.response_scope_status==="OBSERVED_SCOPE_ONLY"&&usable===returned)||(r.response_scope_status==="PARTIAL"&&usable<returned));
++ if(!observed)return unknown;
++ const identity=r.identity_status==="RETURNED_SCOPE_MATCHED"?"RETURNED SCOPE MATCHED":"REQUEST SCOPE ONLY";
++ const scopeLabel=identity+" · "+(r.response_scope_status==="PARTIAL"?"PARTIAL":"OBSERVED SCOPE ONLY")+" · "+usable+"/"+returned;
++ const prior=dateKey(r.comparison_date),current=dateKey(r.observation_date);
++ let comparisonKnown=!!prior&&prior<current;
++ if(r.comparison_basis==="YOY_SAME_CALENDAR_MONTH"||r.comparison_basis==="MOM_PREVIOUS_CALENDAR_MONTH"){
++  comparisonKnown=comparisonKnown&&r.observation_date.length===10&&r.comparison_date.length===10&&monthIndex(r.observation_date)-monthIndex(r.comparison_date)===(r.comparison_basis==="YOY_SAME_CALENDAR_MONTH"?12:1);
++ }else comparisonKnown=comparisonKnown&&r.comparison_basis==="PREVIOUS_OBSERVED_PERIOD";
++ return {scopeLabel,comparisonKnown,comparisonLabel:comparisonKnown?comparisonLabels[r.comparison_basis]+" · "+r.comparison_date:"COMPARISON UNAVAILABLE"};
++}
++function rows(raw,project,onPartial){
++ if(!Array.isArray(raw)){onPartial();return [];}
++ const valid=raw.map(x=>record(x)&&id(x.key)?project(x):(onPartial(),null)).filter(Boolean);
++ const counts=new Map();for(const x of valid)counts.set(x.key,(counts.get(x.key)||0)+1);
++ return valid.filter(x=>counts.get(x.key)===1||(onPartial(),false));
++}
++export function projectMacroModel(raw,muted){
++ let partial=false;
++ const mark=()=>{partial=true;};
++ const scalar=(v,fn=text)=>{if(v==null)return null;const result=fn(v);if(result==null)mark();return result;};
++ const regionRows=rows(raw?.regions,r=>{
++  const sig=record(r.signal)?r.signal:{},cov=record(r.coverage)?r.coverage:{};
++  if(r.signal!=null&&!record(r.signal)||r.coverage!=null&&!record(r.coverage))mark();
++  const categories=rows(r.categories,c=>({key:c.key,label:scalar(c.label)||c.key,indicators:rows(c.indicators,i=>{
++   const row={key:i.key,label:scalar(i.label)||i.key,value:scalar(i.value,number),previous_value:scalar(i.previous_value,number),previous_date:scalar(i.previous_date),delta:scalar(i.delta,number),trend:scalar(i.trend)||"unknown",unit:scalar(i.unit)||"",date:scalar(i.date),source:scalar(i.source),bias:scalar(i.bias)||"missing",freshness:scalar(i.freshness)||"unknown",proxy:i.proxy===true,source_receipt:i.source_receipt};
++   if(row.previous_date&&!dateKey(row.previous_date)){mark();row.previous_date=null;}
++   if(row.date&&!dateKey(row.date)){mark();row.date=null;}
++   if(row.value==null){row.delta=null;row.previous_value=null;}
++   let obs=observation(row);
++   if(record(i.source_receipt)&&row.value!=null&&obs.scopeLabel===unknown.scopeLabel)mark();
++   if(!["up","down","flat"].includes(row.trend)||!obs.comparisonKnown||row.previous_value==null||!dateKey(row.previous_date)||dateKey(row.previous_date)>=dateKey(row.date)||row.delta==null){row.trend="unknown";row.delta=null;}
++   const inputs=record(i.proxy_inputs)?Object.fromEntries(Object.entries(i.proxy_inputs).map(([k,v])=>[k,{date:scalar(v?.date)}])):null;
++   return {...row,...obs,proxy_inputs:inputs};
++  },mark)}),mark);
++  const color=typeof sig.color==="string"&&/^#[a-f0-9]{3,8}$/i.test(sig.color)?sig.color:muted;
++  const coverage=Object.fromEntries(["fresh","watch","stale","missing","total"].map(k=>[k,scalar(cov[k],count)??"—"]));
++  return {key:r.key,label:scalar(r.label)||r.key,proxy:scalar(r.proxy),signal:{color,label:scalar(sig.label)||"UNKNOWN",score:scalar(sig.score,number),reason:scalar(sig.reason),icon:scalar(sig.icon)},categories,coverage};
++ },mark);
++ return {regions:regionRows,partial};
++}
++export function projectMacroProviders(raw,project){
++ const r=raw?.provider_receipt;
++ const fallback={verified:false,fred:"FRED: SELECTED ROW COUNT UNKNOWN",worldBank:"WORLD BANK: SELECTED ROW COUNT UNKNOWN",lse:"LSE: "+(raw?.providers?.london_strategic_edge===true?"CONFIGURED / ":raw?.providers?.london_strategic_edge===false?"NOT CONFIGURED / ":"CONFIGURATION UNKNOWN / ")+"NOT REQUESTED"};
++ if(!record(r)||r.version!=="MACRO_PROVIDER_SCOPE_V1"||r.scope!=="SELECTED_DISPLAY_ROWS_ONLY"||r.population_complete!==false||r.research_only!==true||r.execution_effect!=="none"||!stamp(r.observed_at)||Date.parse(r.observed_at)>Date.now()+1000||r.observed_at!==raw.generated_at)return fallback;
++ const selected=project.regions.flatMap(v=>v.categories).flatMap(c=>c.indicators).filter(v=>v.value!=null);
++ const bySource={fred:selected.filter(v=>v.source?.startsWith("FRED:")).length,world_bank:selected.filter(v=>v.source?.startsWith("World Bank")).length};
++ const known=(k,value)=>record(value)&&typeof value.configured==="boolean"&&count(value.display_rows)===bySource[k]&&value.status===(value.display_rows>0?"SELECTED_DISPLAY_ROWS":value.configured?"NO_SELECTED_DISPLAY_ROWS":"NOT_CONFIGURED");
++ const lse=record(r.london_strategic_edge)&&typeof r.london_strategic_edge.configured==="boolean"&&r.london_strategic_edge.display_rows===0&&r.london_strategic_edge.status==="NOT_REQUESTED";
++ return {verified:known("fred",r.fred)&&known("world_bank",r.world_bank)&&lse,
++  fred:known("fred",r.fred)?"FRED: "+r.fred.display_rows+" SELECTED DISPLAY ROW(S)":fallback.fred,
++  worldBank:known("world_bank",r.world_bank)?"WORLD BANK: "+r.world_bank.display_rows+" SELECTED DISPLAY ROW(S)":fallback.worldBank,
++  lse:lse?"LSE: "+(r.london_strategic_edge.configured?"CONFIGURED":"NOT CONFIGURED")+" / NOT REQUESTED":fallback.lse};
++}
++function eventProjection(e){
++ if(!record(e)||!id(e.name||e.title))return null;
++ const out={...e,name:e.name||e.title};
++ for(const k of ["name","tag","date","datetime_et","time_et","impact","time_status","title"]){
++  if(out[k]!=null&&typeof out[k]!=="string")return null;
++ }
++ for(const k of ["forecast","actual","previous"]){
++  if(out[k]!=null&&typeof out[k]!=="string"&&!(typeof out[k]==="number"&&Number.isFinite(out[k])))return null;
++  if(out[k]!=null)out[k]=String(out[k]);
++ }
++ return out;
++}
++export function projectMacroCalendar(raw){
++ if(!record(raw))return raw;
++ const events=Array.isArray(raw.events)?raw.events.map(eventProjection).filter(Boolean):null;
++ const prior=Array.isArray(raw.last_good_events)?raw.last_good_events.map(eventProjection).filter(Boolean):[];
++ const invalid=Array.isArray(raw.events)&&events.length!==raw.events.length;
++ const source=record(raw.source)?{...raw.source,source:text(raw.source.source),status:text(raw.source.status),fetched_at:text(raw.source.fetched_at),attempted_at:text(raw.source.attempted_at),coverage_end:text(raw.source.coverage_end),requested_through:text(raw.source.requested_through),warning_coverage:text(raw.source.warning_coverage),meta:record(raw.source.meta)?{source:text(raw.source.meta.source)}:undefined}:raw.source;
++ const safe={...raw,macro_source:text(raw.macro_source),source,events:events??raw.events,last_good_events:prior,next_event:raw.next_event==null?raw.next_event:eventProjection(raw.next_event)};
++ if(invalid)return {...safe,source:{...(record(source)?source:{}),status:"unavailable",fresh:false},last_good_events:prior,partial_context_events:events,events:[],next_event:null};
++ return safe;
++}
+diff --git a/frontend/src/components/MacroSourceReceipt.test.jsx b/frontend/src/components/MacroSourceReceipt.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/MacroSourceReceipt.test.jsx
+@@ -0,0 +1,68 @@
++import React,{act} from "react";
++import {createRoot} from "react-dom/client";
++import axios from "axios";
++import MacroPage from "./MacroPage";
++jest.mock("../config",()=>({API:"/api"}));jest.mock("axios",()=>({get:jest.fn(),defaults:{headers:{common:{}}}}));
++jest.mock("./CrtShell",()=>({tokens:{},CrtShell:({children,headerRight})=><main>{headerRight}{children}</main>,Card:({children,title})=><section>{title}{children}</section>,Stat:({label,value,sub})=><div>{label}{value}<small>{sub}</small></div>}));
++let root,host,payload,calendar;
++const stamp=()=>new Date().toISOString();
++const receipt=(overrides={})=>({version:"MACRO_OBSERVATION_SCOPE_V1",provider:"FRED",requested_series_id:"CPIAUCSL",requested_country:null,observation_date:"2026-11-01",identity_status:"RETURNED_SCOPE_MATCHED",comparison_basis:"YOY_SAME_CALENDAR_MONTH",comparison_date:"2025-11-01",returned_rows:30,usable_rows:30,response_scope_status:"OBSERVED_SCOPE_ONLY",population_complete:false,research_only:true,execution_effect:"none",...overrides});
++const indicator=(overrides={})=>({key:"cpi",label:"CPI",source:"FRED:CPIAUCSL",date:"2026-11-01",value:2.5,previous_value:2.3,previous_date:"2026-10-01",delta:.2,trend:"up",bias:"bearish",freshness:"fresh",unit:"%",source_receipt:receipt(),...overrides});
++const overview=(rows=[indicator()],overrides={})=>{const generated_at=stamp();return {ok:true,status:"available",generated_at,providers:{fred:true,world_bank:true,london_strategic_edge:true},provider_receipt:{version:"MACRO_PROVIDER_SCOPE_V1",scope:"SELECTED_DISPLAY_ROWS_ONLY",observed_at:generated_at,population_complete:false,research_only:true,execution_effect:"none",fred:{configured:true,display_rows:rows.filter(r=>r.value!=null&&typeof r.source==="string"&&r.source.startsWith("FRED:")).length,status:"SELECTED_DISPLAY_ROWS"},world_bank:{configured:true,display_rows:0,status:"NO_SELECTED_DISPLAY_ROWS"},london_strategic_edge:{configured:true,display_rows:0,status:"NOT_REQUESTED"}},regions:[{key:"WORLD",label:"World",proxy:"SPY",signal:{label:"BULLISH",score:58,color:"#aabbcc",reason:"VALID MODEL"},coverage:{fresh:rows.length,watch:0,stale:0,missing:0,total:rows.length},categories:[{key:"inflation",label:"Inflation",indicators:rows}]}],...overrides};};
++const nowEvent=()=>({name:"CPI EVENT",date:new Date(Date.now()+3600000).toISOString().slice(0,10),datetime_et:new Date(Date.now()+3600000).toISOString(),hours_until:1,time_et:"10:00",tag:"CPI",impact:"High",actual:0,forecast:0});
++const freshCalendar=events=>({source:{source:"forex_factory",status:events.length?"fresh":"empty",fresh:true,fetched_at:new Date(Date.now()-1000).toISOString(),coverage_end:new Date(Date.now()+72*3600000).toISOString(),requested_through:new Date(Date.now()+60*3600000).toISOString(),warning_coverage:"partial"},events});
++const mount=()=>act(async()=>root.render(<MacroPage/>));
++const click=async text=>act(async()=>[...host.querySelectorAll("button")].find(b=>b.textContent.trim()===text).click());
++beforeEach(()=>{global.IS_REACT_ACT_ENVIRONMENT=true;jest.clearAllMocks();payload=overview();calendar=freshCalendar([]);axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith("/macro/overview")?payload:calendar}));host=document.createElement("div");document.body.append(host);root=createRoot(host);});
++afterEach(async()=>{await act(async()=>root.unmount());host.remove();});
++test("J113 actual overview labels selected rows and LSE configured but not requested",async()=>{
++ await mount();expect(host.textContent).not.toContain("FRED + WORLD BANK + LSE");
++ expect(host.textContent).toContain("FRED: 1 SELECTED DISPLAY ROW(S)");
++ expect(host.textContent).toContain("WORLD BANK: 0 SELECTED DISPLAY ROW(S)");
++ expect(host.textContent).toContain("LSE: CONFIGURED / NOT REQUESTED");
++ expect(host.textContent).toContain("NOT PROVIDER UPTIME");
++ expect(host.textContent).toContain("YEAR-OVER-YEAR / SAME CALENDAR MONTH");
++ expect(host.textContent).toContain("2025-11-01");expect(host.textContent).toContain("+2.50 %");
++ expect(axios.get).toHaveBeenCalledTimes(2);
++});
++test("J113 mismatched provider count/row series and missing comparison do not become verified trend",async()=>{
++ payload=overview([indicator({source_receipt:receipt({requested_series_id:"OTHER",comparison_date:null})})]);
++ payload.provider_receipt.fred.display_rows=99;
++ await mount();expect(host.textContent).toContain("SOURCE SCOPE UNVERIFIED");
++ expect(host.textContent).toContain("COMPARISON UNAVAILABLE");expect(host.textContent).not.toContain("99 SELECTED");
++ expect(host.querySelector('[title="UP +0.2"]')).toBeNull();
++});
++test("J113 exact source scope distinguishes request-only and partial returned observations",async()=>{
++ payload=overview([indicator({source_receipt:receipt({identity_status:"REQUEST_SCOPE_ONLY",response_scope_status:"PARTIAL",usable_rows:25})})]);
++ await mount();expect(host.textContent).toContain("REQUEST SCOPE ONLY");expect(host.textContent).toContain("PARTIAL · 25/30");
++ expect(host.textContent).toContain("YEAR-OVER-YEAR / SAME CALENDAR MONTH");
++});
++test("J113 malformed region indicator raw objects cannot crash or hide valid neighbor",async()=>{
++ payload=overview([indicator(),indicator({key:"bad",label:{bad:1},date:{bad:2},value:{bad:3},source:{bad:4},trend:{bad:5},proxy_inputs:{a:{date:{bad:6}}}})]);
++ await mount();expect(host.textContent).toContain("CPI");expect(host.textContent).toContain("+2.50 %");
++ expect(host.textContent).toContain("incomplete");expect(host.textContent).not.toContain("[object Object]");
++});
++test("J113 duplicate region identity is unavailable without hiding valid unique region",async()=>{
++ const original=overview();payload={...original,regions:[original.regions[0],{...original.regions[0],signal:{label:"WRONG DONOR"}},{...original.regions[0],key:"US",label:"United States",signal:{label:"VALID OTHER"}}]};
++ await mount();expect(host.textContent).toContain("VALID OTHER");expect(host.textContent).not.toContain("WRONG DONOR");expect(host.textContent).toContain("incomplete");
++});
++test("J113 valid zero macro actual remains zero rather than pending; malformed calendar row is historical context only",async()=>{
++ calendar=freshCalendar([nowEvent()]);await mount();await click("EVENTS");
++ expect(host.textContent).not.toContain("PENDING");expect(host.textContent).toContain("CPI EVENT");
++ calendar=freshCalendar([nowEvent(),{...nowEvent(),name:{bad:1},impact:{bad:2}}]);
++ await act(async()=>window.dispatchEvent(new Event("case-capital:display-refresh")));
++ expect(host.textContent).toContain("Last good");expect(host.textContent).toContain("CPI EVENT");expect(host.textContent).not.toContain("[object Object]");
++});
++test("J113 monthly comparison must be immediately previous month, valid prior displayed print stays context",async()=>{
++ payload=overview([indicator({key:"jobs",label:"Jobs",source:"FRED:PAYEMS",source_receipt:receipt({requested_series_id:"PAYEMS",comparison_basis:"MOM_PREVIOUS_CALENDAR_MONTH",comparison_date:"2026-09-01"})})]);
++ await mount();expect(host.textContent).toContain("COMPARISON UNAVAILABLE");expect(host.textContent).not.toContain("MONTH-OVER-MONTH / PREVIOUS CALENDAR MONTH");
++ expect(host.textContent).toContain("PRIOR DISPLAYED PRINT");
++ payload=overview([indicator({key:"jobs",label:"Jobs",source:"FRED:PAYEMS",source_receipt:receipt({requested_series_id:"PAYEMS",comparison_basis:"MOM_PREVIOUS_CALENDAR_MONTH",comparison_date:"2026-10-01"})})]);
++ await act(async()=>window.dispatchEvent(new Event("case-capital:display-refresh")));
++ expect(host.textContent).toContain("MONTH-OVER-MONTH / PREVIOUS CALENDAR MONTH");
++});
++test("J113 cold partial calendar labels valid current neighbors as partial, not invented last good",async()=>{
++ calendar=freshCalendar([nowEvent(),{...nowEvent(),name:{bad:1}}]);await mount();await click("EVENTS");
++ expect(host.textContent).toContain("Partial returned calendar rows");expect(host.textContent).toContain("CPI EVENT");
++ expect(host.textContent).not.toContain("Last good");expect(host.textContent).not.toContain("NEXT U.S.");
++});
+diff --git a/frontend/src/hooks/DisplayAdmissionMounted.test.jsx b/frontend/src/hooks/DisplayAdmissionMounted.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/hooks/DisplayAdmissionMounted.test.jsx
+@@ -0,0 +1,44 @@
++import React,{act} from "react";
++import {createRoot} from "react-dom/client";
++import axios from "axios";
++import PerformancePage from "../components/PerformancePage";
++import {displayResource} from "./useDisplayResource";
++
++jest.mock("../config",()=>({API:"/api"}));
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn(),defaults:{headers:{common:{}}}}));
++jest.mock("sonner",()=>({toast:jest.fn()}));
++jest.mock("react-router-dom",()=>({Link:({to,children,...props})=><a href={to} {...props}>{children}</a>,useLocation:()=>({pathname:"/performance"}),useNavigate:()=>jest.fn()}));
++jest.mock("../lib/pageRegistry",()=>({pages:[],prefetchPage:jest.fn()}));
++const flush=async()=>{for(let i=0;i<100;i++)await Promise.resolve();};
++const isBackground=url=>url.includes("/v32/dark_horse")||url.includes("/v32/x_factor")||url.includes("/v32/conviction")||url.includes("/v32/lottery/current")||url.includes("/news_intel/latest");
++const fixture=url=>url.includes("/signals/tracker")?{ok:true,display_receipt:{display_only:true,basis:"RETAINED_SIGNAL_MARK_NOT_FILL"},tracked:7,total:7,rows:[]}:url.includes("/admin/trading_status")?{trading_enabled:false}:url.includes("/news_intel/latest")?{articles:[]}:{};
++const pagePaths=["/performance/summary","/backtest/summary","/signals/tracker?limit=200","/signals/curve?days=90","/signals/options_curve?days=90","/signals/benchmark_curve?days=90","/admin/price_source","/edge/overview","/signals/options_gap?limit=500&threshold_pct=50"].map(p=>`/api${p}`);
++
++test("actual mounted Performance + shell dispatch same-turn visible reads ahead of tapes without dropping or repeating GETs",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;jest.useFakeTimers();jest.setSystemTime(new Date("2026-12-30T15:00:00Z"));const visibility=jest.spyOn(document,"visibilityState","get").mockReturnValue("visible");
++ sessionStorage.clear();localStorage.clear();axios.defaults.headers.common.Authorization="display-admission-mounted";displayResource("/display-admission-reset").dispose();
++ const start=Date.now(),started=[],completed=[];let active=0,bgActive=0,peak=0,bgPeak=0,firstUsable=null;
++ axios.get.mockImplementation((url)=>new Promise(resolve=>{
++   const background=isBackground(url);started.push({url,at:Date.now()-start,background});active++;if(background)bgActive++;peak=Math.max(peak,active);bgPeak=Math.max(bgPeak,bgActive);
++   setTimeout(()=>{active--;if(background)bgActive--;completed.push({url,at:Date.now()-start});resolve({data:fixture(url)});},background?3000:200);
++ }));
++ const el=document.createElement("div");document.body.append(el);const root=createRoot(el);
++ try{
++  await act(async()=>{root.render(<PerformancePage/>);await flush();});
++  const firstFour=started.slice(0,4).map(r=>r.url);
++  for(let i=0;i<200;i++){
++   await act(async()=>{jest.advanceTimersByTime(50);await flush();});
++   if(firstUsable===null&&el.textContent.includes("SIGNALS TRACKED")&&el.textContent.includes("7 TOTAL"))firstUsable=Date.now()-start;
++  }
++  const pageCompletions=completed.filter(r=>pagePaths.includes(r.url));const summary={firstFour,firstUsable,allPageMs:Math.max(...pageCompletions.map(r=>r.at)),lastBackgroundMs:Math.max(...completed.filter(r=>isBackground(r.url)).map(r=>r.at)),allCompleteMs:Math.max(...completed.map(r=>r.at)),requests:started.length,unique:new Set(started.map(r=>r.url)).size,completed:completed.length,peak,bgPeak};
++  console.log("DISPLAY_ADMISSION_MOUNTED",JSON.stringify(summary));
++  expect(started.slice(0,4).every(r=>!r.background)).toBe(true);
++  expect(pageCompletions.map(r=>r.url).sort()).toEqual([...pagePaths].sort());
++  expect(started.length).toBe(19);
++  expect(started.length).toEqual(new Set(started.map(r=>r.url)).size);
++  expect(completed.length).toBe(started.length);
++  expect(peak).toBeLessThanOrEqual(4);expect(bgPeak).toBeLessThanOrEqual(2);
++  expect(firstUsable).not.toBeNull();expect(firstUsable).toBeLessThanOrEqual(450);
++  expect(summary.allPageMs).toBeLessThanOrEqual(850);expect(summary.allCompleteMs).toBeLessThanOrEqual(10000);expect(axios.post).not.toHaveBeenCalled();
++ }finally{await act(async()=>{root.unmount();await flush();});el.remove();visibility.mockRestore();jest.useRealTimers();}
++});
+diff --git a/frontend/src/hooks/DisplayAdmissionQueue.test.js b/frontend/src/hooks/DisplayAdmissionQueue.test.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/hooks/DisplayAdmissionQueue.test.js
+@@ -0,0 +1,20 @@
++import axios from "axios";
++import {displayResource} from "./useDisplayResource";
++jest.mock("axios",()=>({get:jest.fn(),defaults:{headers:{common:{}}}}));
++const flush=async()=>{for(let i=0;i<30;i++)await Promise.resolve();};
++let serial=0;
++beforeEach(()=>{jest.useFakeTimers();axios.defaults.headers.common.Authorization=`display-admission-${serial++}`;sessionStorage.clear();displayResource("/display-reset").dispose();axios.get.mockReset();});
++afterEach(()=>jest.useRealTimers());
++
++test("same-turn subscribed priority applies before actual transport dispatch; no timer latency or extra reads",async()=>{
++ const releases=new Map();axios.get.mockImplementation(url=>new Promise(resolve=>releases.set(url,resolve)));
++ const bg=Array.from({length:2},(_,i)=>displayResource(`/bg-${i}`,false));
++ const fg=Array.from({length:4},(_,i)=>displayResource(`/fg-${i}`,false));
++ const pending=[...bg.map(r=>r.refresh(false,-1)),...fg.map(r=>r.refresh(false,1))];
++ await Promise.resolve();
++ expect([...releases.keys()]).toEqual(["/fg-0","/fg-1","/fg-2","/fg-3"]);
++ for(const done of releases.values())done({data:{ok:true}});await flush();
++ expect([...releases.keys()].slice(4)).toEqual(["/bg-0","/bg-1"]);
++ for(const done of releases.values())done({data:{ok:true}});await Promise.all(pending);
++ expect(axios.get).toHaveBeenCalledTimes(6);[...bg,...fg].forEach(r=>r.dispose());
++});
+diff --git a/frontend/src/hooks/useDisplayResource.js b/frontend/src/hooks/useDisplayResource.js
+--- a/frontend/src/hooks/useDisplayResource.js
++++ b/frontend/src/hooks/useDisplayResource.js
+@@ -18,6 +18,20 @@
+ let activeRequests = 0;
+ let activeBackground = 0;
+ const queue = [];
++let drainScheduled = false;
++
++// Collect subscriptions enqueued in the same synchronous commit before
++// assigning transport slots. A later visible consumer can outrank an earlier
++// decorative tape that has not actually been dispatched. No timer/debounce;
++// the existing queue limits, deadlines, priority aging and FIFO stay intact.
++function requestDrain() {
++  if (drainScheduled) return;
++  drainScheduled = true;
++  Promise.resolve().then(() => {
++    drainScheduled = false;
++    drainReads();
++  });
++}
+ 
+ // Keep half the existing transport budget available for visible work when
+ // optional tapes are slow. Never increase total concurrent display reads.
+@@ -51,7 +65,7 @@
+       const error = new Error("Display read canceled");
+       error.name = "AbortError";
+       reject(error);
+-      drainReads();
++      requestDrain();
+     };
+     read.start = () => {
+       signal.removeEventListener("abort", cancel);
+@@ -71,24 +85,29 @@
+       });
+       // Release the logical scheduler slot even if a transport ignores
+       // cancellation. Late responses cannot publish through the signal guard.
+-      Promise.race([Promise.resolve().then(task), aborted]).then(resolve, reject).finally(() => {
++      // The scheduler itself already dispatched in a microtask. Run the
++      // guarded transporter here without adding a second admission tick.
++      let transport;
++      try { transport = task(); }
++      catch (error) { transport = Promise.reject(error); }
++      Promise.race([Promise.resolve(transport), aborted]).then(resolve, reject).finally(() => {
+         signal.removeEventListener("abort", abortRead);
+         activeRequests -= 1;
+         if (background) activeBackground -= 1;
+-        drainReads();
++        requestDrain();
+       });
+     };
+     if (signal.aborted) { cancel(); return; }
+     signal.addEventListener("abort", cancel, { once: true });
+     queue.push(read);
+     sortReads();
+-    drainReads();
++    requestDrain();
+   });
+   return { promise, promote(nextPriority) {
+     if (read.started || read.canceled || nextPriority <= read.priority) return;
+     read.priority = nextPriority;
+     sortReads();
+-    drainReads();
++    requestDrain();
+   } };
+ }
+ 
