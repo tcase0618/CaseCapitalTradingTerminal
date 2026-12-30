@@ -1,0 +1,495 @@
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -1385,6 +1385,117 @@
+ 
+ 
+ class PostgresDatabase:
++    async def publish_research_accounting_generation(self, packet):
++        """Unmounted synthetic prototype: immutable packet + atomic latest head.
++
++        Existing snapshot/journal tables only; no initialization, migration,
++        reconciliation, order writes or authority. Account-scope lock and
++        monotonic head prevent older/equal-conflicting generations replacing it.
++        """
++        from . import accounting_generation_prototype as prototype
++        clean = prototype.validate(packet)
++        head = prototype.head(clean)
++        if not schema_ready() or _pool is None:
++            raise RuntimeError("research_accounting_storage_unavailable")
++        account = clean["account_key"]
++        lock_key = int.from_bytes(hashlib.sha256(("research-accounting-generation:" + account).encode()).digest()[:8],
++                                  "big", signed=True)
++        async with _pool.acquire() as conn, conn.transaction():
++            await conn.execute("select pg_advisory_xact_lock($1::bigint)", lock_key)
++            prior_row = await conn.fetchrow(
++                "select payload from cc_collection_snapshots where collection=$1 and doc_key=$2 for update",
++                prototype.HEAD_COLLECTION, account)
++            old_head = _decode_payload(prior_row) if prior_row is not None else None
++            if old_head is not None:
++                if not isinstance(old_head, dict) or old_head.get("account_key") != account:
++                    raise RuntimeError("research_accounting_head_conflict")
++                old_row = await conn.fetchrow(
++                    "select payload from cc_collection_snapshots where collection=$1 and doc_key=$2",
++                    prototype.GEN_COLLECTION, old_head.get("generation_key"))
++                try:
++                    old_packet = prototype.validate(_decode_payload(old_row))
++                    if prototype.head(old_packet) != old_head:
++                        raise ValueError
++                except (TypeError, ValueError, AttributeError):
++                    raise RuntimeError("research_accounting_head_conflict")
++                old_journal = await conn.fetch(
++                    "select payload from cc_events where collection=$1 and natural_key=$2 limit 2",
++                    prototype.GEN_COLLECTION, old_packet["_id"])
++                if len(old_journal) != 1 or prototype.canonical(_decode_payload(old_journal[0])) != prototype.canonical(old_packet):
++                    raise RuntimeError("research_accounting_head_conflict")
++                old_clock = prototype.incumbent.stamp(old_head["observed_at"])
++                new_clock = prototype.incumbent.stamp(head["observed_at"])
++                if new_clock < old_clock:
++                    return {"status": "OLDER_GENERATION_NOT_PUBLISHED", "writes": 0}
++                if new_clock == old_clock:
++                    if old_head != head or prototype.canonical(old_packet) != prototype.canonical(clean):
++                        raise RuntimeError("research_accounting_generation_conflict")
++                    return {"status": "REPLAY_MATCHED", "generation_id": clean["generation_id"], "writes": 0}
++            # Orphaned packet or journal cannot be silently incorporated.
++            existing = await conn.fetchrow(
++                "select payload from cc_collection_snapshots where collection=$1 and doc_key=$2",
++                prototype.GEN_COLLECTION, clean["_id"])
++            journal = await conn.fetch(
++                "select payload from cc_events where collection=$1 and natural_key=$2 limit 2",
++                prototype.GEN_COLLECTION, clean["_id"])
++            if existing is not None or journal:
++                raise RuntimeError("research_accounting_generation_conflict")
++            raw = prototype.canonical(clean)
++            inserted = await conn.execute(
++                "insert into cc_collection_snapshots(collection,doc_key,payload) values($1,$2,$3::jsonb) on conflict(collection,doc_key) do nothing",
++                prototype.GEN_COLLECTION, clean["_id"], raw)
++            if inserted != "INSERT 0 1":
++                raise RuntimeError("research_accounting_generation_not_acknowledged")
++            event = await conn.execute(
++                "insert into cc_events(collection,natural_key,event_type,source,occurred_at,payload) values($1,$2,$3,$4,$5,$6::jsonb)",
++                prototype.GEN_COLLECTION, clean["_id"], "insert", "research-accounting-synthetic",
++                prototype.incumbent.stamp(head["observed_at"]), raw)
++            if event != "INSERT 0 1":
++                raise RuntimeError("research_accounting_event_not_acknowledged")
++            written = await conn.execute(
++                "insert into cc_collection_snapshots(collection,doc_key,payload) values($1,$2,$3::jsonb) on conflict(collection,doc_key) do update set payload=excluded.payload, updated_at=now()",
++                prototype.HEAD_COLLECTION, account, prototype.canonical(head))
++            if written != "INSERT 0 1":
++                raise RuntimeError("research_accounting_head_not_acknowledged")
++        return {"status": "COMMITTED_SYNTHETIC_RESEARCH_GENERATION", "generation_id": clean["generation_id"], "writes": 3}
++
++    async def read_research_accounting_generation(self, account):
++        """Single SQL observation of head plus exact immutable packet; no init."""
++        from . import accounting_generation_prototype as prototype
++        account = prototype.scope(account)
++        if not schema_ready() or _pool is None:
++            raise RuntimeError("research_accounting_storage_unavailable")
++        async with _pool.acquire() as conn:
++            row = await conn.fetchrow(
++                """select h.payload as head, g.payload as packet, j.payloads as journal
++                from cc_collection_snapshots h
++                left join cc_collection_snapshots g on g.collection=$2
++                    and g.doc_key=h.payload->>'generation_key'
++                left join lateral (
++                    select jsonb_agg(payload) as payloads from (
++                        select payload from cc_events where collection=$2
++                        and natural_key=g.doc_key limit 2
++                    ) matched
++                ) j on true
++                where h.collection=$1 and h.doc_key=$3""",
++                prototype.HEAD_COLLECTION, prototype.GEN_COLLECTION, account)
++        if row is None:
++            return None
++        try:
++            raw_head, raw_packet = row["head"], row["packet"]
++            if isinstance(raw_head, str): raw_head = json.loads(raw_head)
++            if isinstance(raw_packet, str): raw_packet = json.loads(raw_packet)
++            journal = row["journal"]
++            if isinstance(journal, str): journal = json.loads(journal)
++            clean = prototype.validate(raw_packet)
++            if (not isinstance(journal, list) or len(journal) != 1 or
++                    prototype.canonical(journal[0]) != prototype.canonical(clean) or
++                    prototype.head(clean) != raw_head or clean["account_key"] != account):
++                raise ValueError
++            return clean
++        except (TypeError, ValueError, AttributeError):
++            raise RuntimeError("research_accounting_head_conflict")
++
+     async def persist_execution_funnel_cycle(self, cycle_doc, events):
+         """One atomic first-write cycle and append-only event journal.
+ 
+--- /dev/null
++++ b/backend/services/accounting_generation_prototype.py
+@@ -0,0 +1,188 @@
++"""Unmounted synthetic immutable cash-generation prototype.
++
++Never called by Public reconciliation, PM, order handling, or a route. A
++complete synthetic input set is mandatory; no legacy row reconstruction.
++"""
++from datetime import datetime, timezone
++from decimal import Decimal
++import hashlib
++import json
++import re
++
++from . import public_accounting as incumbent
++
++VERSION = "RESEARCH_ACCOUNTING_GENERATION_PROTOTYPE_V1"
++SOURCE = "SYNTHETIC_COMPLETE_INPUT"
++GEN_COLLECTION = "research_accounting_generations"
++HEAD_COLLECTION = "research_accounting_generation_heads"
++MAX_POSTINGS = 2000
++MAX_BYTES = 2_000_000
++POSTING_FIELDS = ("id", "type", "subType", "timestamp", "securityType", "symbol",
++                  "side", "quantity", "netAmount", "principalAmount", "fees",
++                  "currency", "currencyCode")
++POSITION_FIELDS = ("instrument", "ticker", "quantity", "currentValue", "currency", "currencyCode")
++
++
++def canonical(value):
++    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
++
++
++def digest(value):
++    return hashlib.sha256(canonical(value).encode()).hexdigest()
++
++
++def scope(account):
++    if not isinstance(account, str) or not re.fullmatch(r"[a-f0-9]{20}", account):
++        raise ValueError("account_scope_invalid")
++    return account
++
++
++def _clock(value):
++    if not isinstance(value, str):
++        raise ValueError("generation_clock_invalid")
++    parsed = incumbent.stamp(value)
++    if parsed is None:
++        raise ValueError("generation_clock_invalid")
++    return parsed.isoformat()
++
++
++def currency(row):
++    """Explicit matching currency fields only; never infer USD or convert FX."""
++    values = [row[key] for key in ("currency", "currencyCode") if key in row]
++    if (not values or any(not isinstance(v, str) or not re.fullmatch(r"[A-Z]{3}", v) or
++                           v in {"XXX", "XTS"} for v in values) or len(set(values)) != 1):
++        return None
++    return values[0]
++
++
++def _plain_exact(value):
++    if isinstance(value, Decimal):
++        return str(value)
++    if isinstance(value, dict):
++        return {k: _plain_exact(v) for k, v in value.items() if not k.startswith("_")}
++    if isinstance(value, list):
++        return [_plain_exact(v) for v in value]
++    return value
++
++
++def _source_fields(row, fields):
++    if not isinstance(row, dict):
++        raise ValueError("source_row_invalid")
++    out = {}
++    for field in fields:
++        if field not in row:
++            continue
++        value = row[field]
++        if field == "instrument":
++            if not isinstance(value, dict) or not isinstance(value.get("symbol"), str):
++                raise ValueError("position_identity_invalid")
++            value = {"symbol": value["symbol"]}
++        elif value is not None and type(value) not in (str, int, float):
++            raise ValueError("source_field_invalid")
++        out[field] = value
++    return out
++
++
++def prepare(account, *, observed_at, history_cutoff, postings, portfolio, history_complete,
++            source=SOURCE):
++    """Canonicalize one supplied, explicitly synthetic input; no calls or writes."""
++    account = scope(account)
++    observed, cutoff = _clock(observed_at), _clock(history_cutoff)
++    if source != SOURCE or history_complete is not True or incumbent.stamp(cutoff) > incumbent.stamp(observed):
++        raise ValueError("generation_input_unverified")
++    if not isinstance(postings, list) or len(postings) > MAX_POSTINGS:
++        raise ValueError("generation_postings_capped_or_invalid")
++    if len(canonical(postings).encode()) > MAX_BYTES:
++        raise ValueError("generation_source_payload_capped")
++    projected = []
++    seen = {}
++    for raw in postings:
++        row = _source_fields(raw, POSTING_FIELDS)
++        key = row.get("id")
++        if (not isinstance(key, str) or not key or len(key) > 200 or not row.get("timestamp")
++                or incumbent.stamp(_clock(row["timestamp"])) > incumbent.stamp(cutoff)):
++            raise ValueError("posting_identity_or_clock_invalid")
++        if incumbent.dec(row.get("netAmount")) is None:
++            raise ValueError("posting_net_cash_invalid")
++        if row.get("type") == "TRADE" and (
++                incumbent.dec(row.get("quantity")) is None or
++                incumbent.dec(row.get("fees")) is None or
++                incumbent.dec(row.get("principalAmount")) is None):
++            raise ValueError("posting_trade_amounts_incomplete")
++        if key in seen:
++            # Compare original full row, not only projected fields.
++            if canonical(raw) != seen[key]:
++                raise ValueError("posting_identity_conflict")
++            continue
++        seen[key] = canonical(raw)
++        projected.append(row)
++    projected.sort(key=lambda r: (incumbent.stamp(r["timestamp"]), r["id"]))
++    if not isinstance(portfolio, dict) or not isinstance(portfolio.get("positions"), list) or len(portfolio["positions"]) > MAX_POSTINGS:
++        raise ValueError("portfolio_scope_invalid")
++    if len(canonical(portfolio).encode()) > MAX_BYTES:
++        raise ValueError("generation_source_payload_capped")
++    positions = [_source_fields(p, POSITION_FIELDS) for p in portfolio["positions"]]
++    position_ids = set()
++    for position in positions:
++        symbol = (position.get("instrument") or {}).get("symbol") or position.get("ticker")
++        qty, value = incumbent.dec(position.get("quantity")), incumbent.dec(position.get("currentValue"))
++        if (not isinstance(symbol, str) or not symbol or symbol in position_ids
++                or qty is None or qty <= 0 or value is None or value < 0):
++            raise ValueError("position_amount_or_identity_invalid")
++        position_ids.add(symbol)
++    snapshot = _source_fields(portfolio, ("totalAccountValue", "currency", "currencyCode"))
++    snapshot["positions"] = positions
++    if incumbent.dec(snapshot.get("totalAccountValue")) is None:
++        raise ValueError("portfolio_total_invalid")
++    currencies = [currency(row) for row in projected]
++    currencies.extend([currency(snapshot), *(currency(row) for row in positions)])
++    matching = bool(projected and all(currencies) and len(set(currencies)) == 1)
++    source_clock = {"observed_at": observed, "history_cutoff": cutoff}
++    evidence = {"account_key": account, "source": source, "source_clock": source_clock,
++                "postings": projected, "portfolio": snapshot}
++    # Before arithmetic, require explicit single code; no inferred USD or FX.
++    result = incumbent.build_book(projected, snapshot) if matching else None
++    verified = bool(result and result["summary"].get("verified") is True)
++    projection = {
++        "version": VERSION, "scope": "SYNTHETIC_RESEARCH_ONLY", "execution_authority": False,
++        "account_key": account, "source": source, "source_clock": source_clock,
++        "history_input_complete_fixture_only": True, "source_digest": digest(evidence),
++        "currency": currencies[0] if matching else None,
++        "currency_status": "EXPLICIT_CONSISTENT_REPORTED_CODE" if matching else "UNVERIFIED_OR_MIXED",
++        "posting_count": len(projected), "position_count": len(positions),
++        "numeric_basis": "INCUMBENT_FIFO_ORACLE_SYNTHETIC_INPUT_ONLY",
++        "cash_bridge_verified_in_fixture": verified,
++        "summary": result["summary"] if verified else None,
++        "lots": _plain_exact(result["lots"]) if verified else [],
++        "episodes": _plain_exact(result["episodes"]) if verified else [],
++        "inputs": {"postings": projected, "portfolio": snapshot},
++        "limitations": ["No live input source/clock/account entitlement validation.",
++                        "No terminal-order or strategy attribution, no current trading clearance.",
++                        "Currency code is explicitly reported, not independently ISO validated; no FX conversion."],
++    }
++    gid = digest(projection)
++    packet = {**projection, "generation_id": gid, "_id": f"{account}:{gid}"}
++    if len(canonical(packet).encode()) > MAX_BYTES:
++        raise ValueError("generation_payload_capped")
++    return packet
++
++
++def validate(packet):
++    """Recompute exact projection from embedded source inputs; reject arbitrary mutation."""
++    try:
++        rebuilt = prepare(packet["account_key"], observed_at=packet["source_clock"]["observed_at"],
++                          history_cutoff=packet["source_clock"]["history_cutoff"],
++                          postings=packet["inputs"]["postings"], portfolio=packet["inputs"]["portfolio"],
++                          history_complete=packet["history_input_complete_fixture_only"], source=packet["source"])
++        if canonical(rebuilt) != canonical(packet):
++            raise ValueError("generation_digest_conflict")
++        return rebuilt
++    except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError) as exc:
++        raise ValueError("generation_packet_invalid") from exc
++
++
++def head(packet):
++    return {"_id": packet["account_key"], "account_key": packet["account_key"],
++            "version": VERSION, "generation_id": packet["generation_id"],
++            "generation_key": packet["_id"], "observed_at": packet["source_clock"]["observed_at"],
++            "execution_authority": False, "source": SOURCE}
+--- /dev/null
++++ b/backend/tests/test_accounting_generation_prototype.py
+@@ -0,0 +1,181 @@
++import asyncio
++from contextlib import asynccontextmanager
++from copy import deepcopy
++import json
++import pytest
++
++from services import accounting_generation_prototype as p, postgres_store as pg, public_accounting as a
++from test_public_accounting import round_trip, portfolio
++
++ACCOUNT="a"*20
++EARLY="2026-12-01T12:00:00Z"
++LATE="2026-12-01T13:00:00Z"
++
++def make(clock=EARLY,cur="USD"):
++    rows=[{**r,"currency":cur} for r in round_trip()]
++    return p.prepare(ACCOUNT,observed_at=clock,history_cutoff=EARLY,postings=rows,
++                     portfolio={**portfolio(10.47),"currencyCode":cur},history_complete=True)
++
++def test_currency_source_unknown_and_exact_oracle():
++    for cur in ("USD","EUR"):
++        gen=make(cur=cur)
++        assert gen["currency"]==cur
++        assert gen["summary"]==a.build_book(round_trip(),portfolio(10.47))["summary"]
++        assert gen["lots"][0]["realized_pnl"]=="0.47"
++        assert p.validate(gen)==gen
++    rows=[{**r,"currency":"USD"} for r in round_trip()]
++    for edited in (round_trip(),[{**rows[0],"currency":"EUR"},*rows[1:]],
++                   [{**rows[0],"currencyCode":"EUR"},*rows[1:]]):
++        g=p.prepare(ACCOUNT,observed_at=EARLY,history_cutoff=EARLY,postings=edited,
++                    portfolio={**portfolio(10.47),"currency":"USD"},history_complete=True)
++        assert g["currency"] is None and g["summary"] is None and not g["lots"]
++    g=make()
++    g["lots"][0]["realized_pnl"]="900"
++    with pytest.raises(ValueError): p.validate(g)
++
++def test_input_malformed_missing_currency_foreign_clock_conflict():
++    rows=[{**r,"currency":"USD"} for r in round_trip()]
++    for bad in ([*rows,{**rows[1],"netAmount":"-9"}],
++                [{**rows[0],"timestamp":"2026-12-02T12:00:00Z"},*rows[1:]],
++                [{**rows[0],"netAmount":True},*rows[1:]]):
++        with pytest.raises(ValueError): p.prepare(ACCOUNT,observed_at=EARLY,history_cutoff=EARLY,
++            postings=bad,portfolio={**portfolio(10.47),"currency":"USD"},history_complete=True)
++    with pytest.raises(ValueError): p.prepare(ACCOUNT,observed_at=EARLY,history_cutoff=EARLY,
++        postings=rows,portfolio=portfolio(10.47),history_complete=False)
++    protected=[{**r,"accountNumber":"SYNTHETIC-SECRET","anything":"SYNTHETIC-SECRET"} for r in rows]
++    packet=p.prepare(ACCOUNT,observed_at=EARLY,history_cutoff=EARLY,
++        postings=protected,portfolio={**portfolio(10.47),"currency":"USD"},history_complete=True)
++    assert "SYNTHETIC-SECRET" not in str(packet)
++
++class Storage:
++    def __init__(self):
++        self.docs={};self.audit={};self.lock=asyncio.Lock();self.in_tx=False
++        self.fail=None;self.pause=None;self.paused=asyncio.Event();self.writes=0;self.ops=[]
++    @asynccontextmanager
++    async def acquire(self): yield self
++    @asynccontextmanager
++    async def transaction(self):
++        async with self.lock:
++            old=deepcopy(self.docs),deepcopy(self.audit)
++            self.in_tx=True
++            try: yield
++            except BaseException:
++                self.docs,self.audit=old
++                raise
++            finally: self.in_tx=False
++    async def fetchrow(self,sql,*args):
++        if "left join lateral" in sql:
++            assert not self.in_tx and "limit 2" in sql
++            hc,gc,account=args
++            h=self.docs.get((hc,account))
++            if h is None:return None
++            key=h["generation_key"]
++            return {"head":deepcopy(h),"packet":deepcopy(self.docs.get((gc,key))),
++                    "journal":deepcopy(self.audit.get((gc,key)))}
++        assert self.in_tx and "where collection=$1 and doc_key=$2" in sql
++        value=self.docs.get(tuple(args))
++        return {"payload":deepcopy(value)} if value is not None else None
++    async def fetch(self,sql,*args):
++        assert self.in_tx and "limit 2" in sql
++        return [{"payload":deepcopy(x)} for x in self.audit.get(tuple(args),[])][:2]
++    async def execute(self,sql,*args):
++        assert self.in_tx
++        if "pg_advisory_xact_lock" in sql:
++            assert type(args[0]) is int;self.ops.append("lock")
++            return "SELECT 1"
++        assert args[0] in (p.HEAD_COLLECTION,p.GEN_COLLECTION)
++        self.writes+=1
++        if self.fail==self.writes:return "INSERT 0 0"
++        if self.pause==self.writes:
++            self.paused.set()
++            await asyncio.Event().wait()
++        if "cc_events" in sql:
++            c,k,event,source,clock,raw=args
++            assert event=="insert" and source=="research-accounting-synthetic"
++            self.audit.setdefault((c,k),[]).append(json.loads(raw))
++        else:
++            c,k,raw=args
++            if c==p.GEN_COLLECTION and (c,k) in self.docs:return "INSERT 0 0"
++            self.docs[(c,k)]=json.loads(raw)
++        return "INSERT 0 1"
++
++def store(monkeypatch):
++    db=Storage()
++    monkeypatch.setattr(pg,"_pool",db)
++    monkeypatch.setattr(pg,"_schema_ready",True)
++    return db,pg.PostgresDatabase()
++
++@pytest.mark.asyncio
++async def test_actual_adapter_replay_conflict_and_monotonic_head(monkeypatch):
++    d,db=store(monkeypatch)
++    early,late=make(),make(LATE)
++    assert await db.read_research_accounting_generation(ACCOUNT) is None
++    assert (await db.publish_research_accounting_generation(early))["writes"]==3
++    assert await db.read_research_accounting_generation(ACCOUNT)==early
++    assert (await db.publish_research_accounting_generation(early))["writes"]==0
++    with pytest.raises(RuntimeError): await db.publish_research_accounting_generation(make(cur="EUR"))
++    assert (await db.publish_research_accounting_generation(late))["writes"]==3
++    assert (await db.publish_research_accounting_generation(early))["writes"]==0
++    assert await db.read_research_accounting_generation(ACCOUNT)==late
++    assert d.docs[(p.GEN_COLLECTION,early["_id"])]==early
++    assert d.writes==6 and len(d.audit)==2
++    # Missing packet/journal must not become a verified new head.
++    del d.audit[(p.GEN_COLLECTION,late["_id"])]
++    with pytest.raises(RuntimeError): await db.read_research_accounting_generation(ACCOUNT)
++    with pytest.raises(RuntimeError): await db.publish_research_accounting_generation(late)
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("fail_at",[1,2,3])
++async def test_atomic_failure_rolls_back_prior_head(monkeypatch,fail_at):
++    d,db=store(monkeypatch)
++    early,late=make(),make(LATE)
++    await db.publish_research_accounting_generation(early)
++    saved=deepcopy(d.docs),deepcopy(d.audit)
++    d.fail=d.writes+fail_at
++    with pytest.raises(RuntimeError): await db.publish_research_accounting_generation(late)
++    assert (d.docs,d.audit)==saved
++    assert await db.read_research_accounting_generation(ACCOUNT)==early
++
++@pytest.mark.asyncio
++async def test_cancellation_rolls_back_and_retry_clean(monkeypatch):
++    d,db=store(monkeypatch)
++    early,late=make(),make(LATE)
++    await db.publish_research_accounting_generation(early)
++    saved=deepcopy(d.docs),deepcopy(d.audit)
++    d.pause=d.writes+3
++    attempt=asyncio.create_task(db.publish_research_accounting_generation(late))
++    await asyncio.wait_for(d.paused.wait(),timeout=1)
++    attempt.cancel()
++    with pytest.raises(asyncio.CancelledError):await attempt
++    assert (d.docs,d.audit)==saved
++    d.pause=None
++    await db.publish_research_accounting_generation(late)
++    assert await db.read_research_accounting_generation(ACCOUNT)==late
++
++@pytest.mark.asyncio
++async def test_incumbent_refresh_can_leave_old_report_and_new_lot_after_interrupt():
++    """Concrete original writer failure, entirely synthetic; not repaired live."""
++    from datetime import datetime, timezone, timedelta
++    from types import SimpleNamespace
++    from unittest.mock import AsyncMock
++    from test_public_accounting import Collection, trade
++    db=SimpleNamespace(tf_trades=Collection([trade()]), **{name:Collection() for name in (
++        "public_accounting_matches","public_accounting_repairs","public_accounting_lots",
++        "public_accounting_episodes","public_accounting_transactions","bot_state")})
++    old=round_trip()
++    new=deepcopy(old)
++    new[-1]["netAmount"]="5.47"
++    client=SimpleNamespace(history=AsyncMock(return_value={"transactions":old}),
++        portfolio=AsyncMock(return_value=portfolio(10.47)),search_orders=AsyncMock(return_value={"orders":[]}))
++    now=datetime(2026,12,2,tzinfo=timezone.utc)
++    first=await a._refresh(client,db,ACCOUNT,"state",now)
++    assert first["ok"] and db.public_accounting_lots.rows[0]["realized_pnl"]==0.47
++    client.history.return_value={"transactions":new}
++    client.portfolio.return_value=portfolio(10.97)
++    db.public_accounting_transactions.update_one=AsyncMock(side_effect=RuntimeError("synthetic_interruption"))
++    with pytest.raises(RuntimeError,match="synthetic_interruption"):
++        await a._refresh(client,db,ACCOUNT,"state",now+timedelta(minutes=1))
++    assert db.bot_state.rows[0]["generated_at"]==now.isoformat()
++    assert db.bot_state.rows[0]["summary"]["closed_buy_lots"]["realized_pnl"]==0.47
++    assert db.public_accounting_lots.rows[0]["realized_pnl"]==0.97
++    assert next(r for r in db.public_accounting_transactions.rows if r["id"]=="s")["netAmount"]=="4.97"
