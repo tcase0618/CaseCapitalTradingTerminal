@@ -1,0 +1,1641 @@
+diff --git a/backend/services/expectancy_ledger.py b/backend/services/expectancy_ledger.py
+--- a/backend/services/expectancy_ledger.py
++++ b/backend/services/expectancy_ledger.py
+@@ -7,6 +7,7 @@
+ from __future__ import annotations
+ 
+ from collections import Counter
++from decimal import Decimal, InvalidOperation
+ from datetime import datetime, timezone
+ import math
+ from typing import Any
+@@ -40,22 +41,123 @@
+     return "TAIL" if "TAIL" in str(lane).upper() or str(trade_doc.get("lane") or "").upper() == "TAIL" else "GRIND"
+ 
+ 
++def _receipt_number(value: Any) -> float | None:
++    # Broker order quantities and average fill prices may be decimal strings.
++    if isinstance(value, bool):
++        return None
++    try:
++        n = float(value)
++        return n if math.isfinite(n) and n > 0 else None
++    except (TypeError, ValueError, OverflowError):
++        return None
++
++
++def _receipt_qty(value: Any) -> int | None:
++    if isinstance(value, bool):
++        return None
++    try:
++        n = Decimal(str(value))
++        return int(n) if n.is_finite() and 0 < n <= 2**53-1 and n == n.to_integral_value() else None
++    except (InvalidOperation, TypeError, ValueError, OverflowError):
++        return None
++
++
++def _bound_order(order: Any, *, ident: Any, symbol: Any, side: str) -> dict | None:
++    if (not isinstance(order, dict) or not isinstance(ident, str) or not ident.strip()
++            or not isinstance(symbol, str) or not symbol.strip()
++            or order.get("id") != ident or order.get("symbol") != symbol
++            or order.get("side") != side
++            or order.get("status") not in {"filled", "partially_filled", "canceled", "cancelled", "expired"}):
++        return None
++    qty, price = _receipt_qty(order.get("filled_qty")), _receipt_number(order.get("filled_avg_price"))
++    when = _display_timestamp(order.get("filled_at"))
++    if qty is None or price is None or when is None:
++        return None
++    requested = _receipt_qty(order.get("qty"))
++    if order.get("qty") is not None and (requested is None or requested < qty
++            or (order["status"] == "filled" and requested != qty)
++            or (order["status"] == "partially_filled" and requested == qty)):
++        return None
++    return {k: order[k] for k in ("id", "symbol", "side", "status", "qty", "filled_qty",
++                                  "filled_avg_price", "filled_at") if k in order}
++
++
++def _closed_fill_receipt(trade: dict) -> dict | None:
++    trade_id, symbol = trade.get("trade_id"), trade.get("symbol")
++    if (not isinstance(trade_id, str) or not trade_id.strip() or trade.get("status") != "closed"
++            or trade.get("partial_exits") or trade.get("last_partial_exit")):
++        return None
++    entry = _bound_order(trade.get("entry_order"), ident=trade.get("entry_order_id"), symbol=symbol, side="buy")
++    exit = _bound_order(trade.get("exit_order"), ident=trade.get("exit_order_id"), symbol=symbol, side="sell")
++    if not entry or not exit or entry["id"] == exit["id"] or trade_id != f"opt-trade-{entry['id']}":
++        return None
++    qty = _receipt_qty(trade.get("qty"))
++    allocated = _receipt_qty(trade.get("exit_allocated_qty", trade.get("qty")))
++    if (qty is None or allocated != qty or _receipt_qty(entry["filled_qty"]) != qty
++            or _receipt_qty(exit["filled_qty"]) != qty
++            or _receipt_number(entry["filled_avg_price"]) != _receipt_number(trade.get("fill_price"))
++            or _receipt_number(exit["filled_avg_price"]) != _receipt_number(trade.get("exit_premium"))
++            or _display_timestamp(trade.get("closed_at")) is None
++            or not _display_timestamp(entry["filled_at"]) <= _display_timestamp(exit["filled_at"]) <= _display_timestamp(trade["closed_at"])):
++        return None
++    strategy_lane = ((trade.get("strategy_lane") or {}).get("lane")
++                     or (((trade.get("candidate") or {}).get("strategy_lane") or {}).get("lane")) or "UNKNOWN")
++    return {"status": "MATCHED_RETURNED_ORDERS", "trade_id": trade_id, "symbol": symbol,
++            "lane": _lane(trade), "strategy_lane": strategy_lane, "closed_at": trade["closed_at"],
++            "qty": qty, "entry_order_id": entry["id"], "exit_order_id": exit["id"],
++            "entry": entry, "exit": exit}
++
++
++def _receipt_return(receipt: dict | None) -> tuple[float, float] | None:
++    if not receipt or receipt.get("status") != "MATCHED_RETURNED_ORDERS":
++        return None
++    entry = _bound_order(receipt.get("entry"), ident=receipt.get("entry_order_id"), symbol=receipt.get("symbol"), side="buy")
++    exit = _bound_order(receipt.get("exit"), ident=receipt.get("exit_order_id"), symbol=receipt.get("symbol"), side="sell")
++    qty = _receipt_qty(receipt.get("qty"))
++    closed = _display_timestamp(receipt.get("closed_at"))
++    if (entry is None or exit is None or qty is None or closed is None or entry["id"] == exit["id"]
++            or receipt.get("trade_id") != f"opt-trade-{entry['id']}"
++            or _receipt_qty(entry["filled_qty"]) != qty or _receipt_qty(exit["filled_qty"]) != qty
++            or not _display_timestamp(entry["filled_at"]) <= _display_timestamp(exit["filled_at"]) <= closed):
++        return None
++    buy, sell = float(entry["filled_avg_price"]), float(exit["filled_avg_price"])
++    pct, usd = (sell-buy)/buy*100, (sell-buy)*qty*100
++    if not math.isfinite(pct) or not math.isfinite(usd):
++        return None
++    return round(pct, 2), round(usd, 2)
++
++
++def _matched_row_return(row: dict, receipt: Any) -> float | None:
++    if not isinstance(receipt, dict) or any(row.get(k) != receipt.get(k) for k in
++            ("trade_id", "symbol", "lane", "strategy_lane", "closed_at")):
++        return None
++    actual = _receipt_return(receipt)
++    if actual is None or _display_number(row.get("pnl_pct_actual_fill")) != actual[0]:
++        return None
++    if (_display_number(row.get("fill_price")) != _receipt_number(receipt["entry"]["filled_avg_price"])
++            or _display_number(row.get("exit_price")) != _receipt_number(receipt["exit"]["filled_avg_price"])):
++        return None
++    if "pnl_usd" in row and _display_number(row["pnl_usd"]) != actual[1]:
++        return None
++    return actual[0]
++
++
+ async def record_closed_trade(trade_doc: dict[str, Any]) -> dict[str, Any]:
+     db = get_db()
+     if not trade_doc:
+         return {"ok": False, "reason": "missing_trade_doc"}
+-    trade_id = str(trade_doc.get("trade_id") or trade_doc.get("entry_order_id") or trade_doc.get("symbol") or "")
+-    if not trade_id:
++    trade_id = trade_doc.get("trade_id")
++    if not isinstance(trade_id, str) or not trade_id.strip():
+         return {"ok": False, "reason": "missing_trade_id"}
+ 
+     entry_mid = _num(trade_doc.get("mid_at_fill") or trade_doc.get("entry_premium"))
+-    entry_fill = _num(trade_doc.get("fill_price") or trade_doc.get("entry_premium"))
++    entry_fill = _receipt_number(trade_doc.get("fill_price"))
+     exit_mid = _num(trade_doc.get("exit_mid") or trade_doc.get("exit_premium"))
+-    exit_price = _num(trade_doc.get("exit_premium"))
+-    qty = int(_num(trade_doc.get("qty"), 0))
++    exit_price = _receipt_number(trade_doc.get("exit_premium"))
++    receipt = _closed_fill_receipt(trade_doc)
++    actual = _receipt_return(receipt)
+     pnl_pct_mid = ((exit_mid - entry_mid) / entry_mid * 100.0) if entry_mid > 0 and exit_mid > 0 else None
+-    pnl_pct_fill = ((exit_price - entry_fill) / entry_fill * 100.0) if entry_fill > 0 and exit_price > 0 else None
+-    pnl_usd = (exit_price - entry_fill) * qty * 100 if entry_fill > 0 and exit_price > 0 else None
++    pnl_pct_fill, pnl_usd = actual if actual is not None else (None, None)
+     strategy_lane = (
+         ((trade_doc.get("strategy_lane") or {}).get("lane"))
+         or (((trade_doc.get("candidate") or {}).get("strategy_lane") or {}).get("lane"))
+@@ -82,7 +184,8 @@
+         "hold_days": _num(trade_doc.get("hold_days")),
+         "pnl_pct": round(pnl_pct_mid, 2) if pnl_pct_mid is not None else None,
+         "pnl_pct_actual_fill": round(pnl_pct_fill, 2) if pnl_pct_fill is not None else None,
+-        "pnl_usd": round(pnl_usd, 2) if pnl_usd is not None else None,
++        "pnl_usd": pnl_usd,
++        "fill_outcome_receipt": receipt if receipt and actual else {"status": "UNVERIFIED"},
+         "closed_at": trade_doc.get("closed_at") or _now(),
+         "source": "options_desk_sync_fills",
+     })
+@@ -96,8 +199,39 @@
+     if strategy_lane:
+         query["strategy_lane"] = strategy_lane
+     rows = await db.options_expectancy.find(query, {"_id": 0}).sort("closed_at", -1).to_list(window)
+-    vals = [r for r in rows if r.get("pnl_pct_actual_fill") is not None or r.get("pnl_pct") is not None]
+-    pnls = [_num(r.get("pnl_pct_actual_fill") if r.get("pnl_pct_actual_fill") is not None else r.get("pnl_pct")) for r in vals]
++    ids = Counter(r.get("trade_id") for r in rows if isinstance(r, dict) and isinstance(r.get("trade_id"), str))
++    legacy_ids = [r["trade_id"] for r in rows if isinstance(r, dict)
++                  and isinstance(r.get("trade_id"), str) and r["trade_id"].strip()
++                  and ids[r["trade_id"]] == 1 and "fill_outcome_receipt" not in r
++                  and _display_number(r.get("pnl_pct_actual_fill")) is not None]
++    legacy = {}
++    lookup = "NOT_REQUIRED"
++    if legacy_ids:
++        try:
++            sources = await db.options_desk_trades.find({"trade_id": {"$in": legacy_ids}}, {"_id": 0}).to_list(len(legacy_ids)+1)
++            counts = Counter(r.get("trade_id") for r in sources if isinstance(r, dict) and isinstance(r.get("trade_id"), str))
++            legacy = {r["trade_id"]: _closed_fill_receipt(r) for r in sources if isinstance(r, dict)
++                      and r.get("trade_id") in legacy_ids and counts[r["trade_id"]] == 1} if len(sources) <= len(legacy_ids) else {}
++            lookup = "RETAINED_MATCHES" if len(sources) <= len(legacy_ids) else "AMBIGUOUS"
++        except Exception:
++            lookup = "UNAVAILABLE"
++    matched = []
++    for r in rows:
++        if (not isinstance(r, dict) or not isinstance(r.get("trade_id"), str) or not r["trade_id"].strip()
++                or ids[r["trade_id"]] != 1 or r.get("lane") != lane
++                or (strategy_lane and r.get("strategy_lane") != strategy_lane)):
++            continue
++        receipt = r.get("fill_outcome_receipt") if "fill_outcome_receipt" in r else legacy.get(r["trade_id"])
++        pnl = _matched_row_return(r, receipt)
++        if pnl is not None:
++            matched.append((r, pnl, receipt))
++    order_ids = Counter(x for _, _, receipt in matched for x in (receipt["entry_order_id"], receipt["exit_order_id"]))
++    vals, pnls, verified_receipts = [], [], {}
++    for row, pnl, receipt in matched:
++        if order_ids[receipt["entry_order_id"]] == order_ids[receipt["exit_order_id"]] == 1:
++            vals.append(row)
++            pnls.append(pnl)
++            verified_receipts[row["trade_id"]] = receipt
+     wins = [x for x in pnls if x > 0]
+     losses = [abs(x) for x in pnls if x <= 0]
+     sample = len(pnls)
+@@ -122,17 +256,79 @@
+         "lane": lane,
+         "strategy_lane": strategy_lane,
+         "sample_size": sample,
++        "basis": "MATCHED_RETURNED_FILL_ORDERS",
++        "matched_fill_receipts": verified_receipts,
++        "returned_rows": len(rows), "excluded_rows": len(rows)-sample,
++        "legacy_lookup_status": lookup,
++        "broker_account_continuity": "NOT_VERIFIED",
+         "win_rate": round(win_rate * 100, 2),
+         "avg_win_pct": round(avg_win, 2),
+         "avg_loss_pct": round(avg_loss, 2),
+         "avg_spread_cost": round(avg_spread_cost, 4),
+         "avg_spread_cost_pct": round(avg_spread_cost_pct, 2),
+-        "expectancy_pct": round(expectancy, 2),
++        "expectancy_pct": round(expectancy, 2) if sample else None,
+         "recent_10_avg_pct": round(recent_avg, 2),
+         "prior_10_avg_pct": round(prior_avg, 2),
+         "trend_pct": round(recent_avg - prior_avg, 2) if recent and prior else None,
+         "rows": rows,
+     }
++
++
++def operational_saved_throttles(doc: Any) -> dict[str, dict]:
++    """Only internally recomputable retained receipt stats can affect sizing.
++
++    Legacy/unverified records remain visible on the passive display endpoint.
++    A missing operational record retains the incumbent neutral multiplier.
++    """
++    if not isinstance(doc, dict) or _display_timestamp(doc.get("generated_at")) is None:
++        return {}
++    lanes = doc.get("throttles")
++    if not isinstance(lanes, dict):
++        return {}
++    verified = {}
++    for lane, item in lanes.items():
++        if not isinstance(lane, str) or not lane.strip() or not isinstance(item, dict):
++            continue
++        stats = item.get("stats")
++        mult = _display_number(item.get("multiplier"))
++        if (not isinstance(stats, dict) or stats.get("basis") != "MATCHED_RETURNED_FILL_ORDERS"
++                or stats.get("strategy_lane") != lane or stats.get("lane") not in {"GRIND", "TAIL"}
++                or type(stats.get("sample_size")) is not int or not 0 < stats["sample_size"] <= 100
++                or mult not in (0., .5, 1.)):
++            continue
++        rows, receipts = stats.get("rows"), stats.get("matched_fill_receipts")
++        n = stats["sample_size"]
++        if (not isinstance(rows, list) or len(rows)>100 or not isinstance(receipts, dict) or len(receipts)!=n
++                or type(stats.get("returned_rows")) is not int or stats["returned_rows"] != len(rows)
++                or type(stats.get("excluded_rows")) is not int or stats["excluded_rows"] != len(rows)-n):
++            continue
++        counts = Counter(r.get("trade_id") for r in rows if isinstance(r, dict) and isinstance(r.get("trade_id"), str))
++        pnls, spread_pcts, order_ids = [], [], []
++        for row in rows:
++            if not isinstance(row, dict) or not isinstance(row.get("trade_id"), str):
++                continue
++            ident = row["trade_id"]
++            if not ident.strip() or counts[ident] != 1 or ident not in receipts or row.get("strategy_lane") != lane or row.get("lane") != stats["lane"]:
++                continue
++            receipt = receipts[ident]
++            pnl = _matched_row_return(row, receipt)
++            if pnl is not None:
++                pnls.append(pnl)
++                order_ids.extend((receipt["entry_order_id"], receipt["exit_order_id"]))
++                spread, mid = _num(row.get("spread_cost_paid")), _num(row.get("mid_at_fill"))
++                if spread > 0 and mid > 0:
++                    spread_pcts.append(spread/mid*100)
++        if len(pnls) != n or len(set(order_ids)) != 2*n:
++            continue
++        wins, losses = [x for x in pnls if x>0], [abs(x) for x in pnls if x<=0]
++        wr = len(wins)/n
++        expectancy = wr*(sum(wins)/len(wins) if wins else 0) - (1-wr)*(sum(losses)/len(losses) if losses else 0) - (sum(spread_pcts)/len(spread_pcts) if spread_pcts else 0)
++        if _display_number(stats.get("expectancy_pct")) != round(expectancy,2):
++            continue
++        expected = 0. if n>=40 and stats["expectancy_pct"]<0 else .5 if n>=20 and stats["expectancy_pct"]<0 else 1.
++        if mult == expected:
++            verified[lane] = item
++    return verified
+ 
+ 
+ async def check_lane_throttle() -> dict[str, Any]:
+diff --git a/backend/services/options_desk.py b/backend/services/options_desk.py
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -1366,8 +1366,9 @@
+     )
+     out: list[dict[str, Any]] = []
+     alpaca_refreshes = 0
++    from . import expectancy_ledger
+     throttle_doc = await db.options_lane_throttle.find_one({"_id": "latest"}, {"_id": 0}) or {}
+-    lane_throttles = throttle_doc.get("throttles") or {}
++    lane_throttles = expectancy_ledger.operational_saved_throttles(throttle_doc)
+     for row in rows:
+         ticker = str(row.get("ticker") or "").upper()
+         pm_row = by_ticker.get(ticker)
+@@ -1513,6 +1514,7 @@
+                 "max_risk_usd": MAX_RISK_USD,
+                 "flat_grind_budget_usd": _risk_budget("OPTION", pm_row.get("action"), score),
+                 "lane_throttle_multiplier": round(throttle_multiplier, 2),
++                "lane_throttle_receipt_status": "MATCHED_RETURNED_FILL_ORDERS" if throttle is not None else "UNVERIFIED_NEUTRAL_FALLBACK",
+                 "lane_throttle_sample_size": ((throttle or {}).get("stats") or {}).get("sample_size"),
+                 "lane_throttle_expectancy_pct": ((throttle or {}).get("stats") or {}).get("expectancy_pct"),
+                 "daily_premium_cap_usd": OPTIONS_DAILY_PREMIUM_CAP_USD,
+diff --git a/backend/services/options_engine.py b/backend/services/options_engine.py
+--- a/backend/services/options_engine.py
++++ b/backend/services/options_engine.py
+@@ -546,30 +546,16 @@
+             df = chain_data.get("puts")
+             target_strike = spot * 0.97
+             is_call = False
+-        if df is None or len(df) == 0 or "strike" not in df.columns:
+-            return None
+-
+-        df = df.copy()
+-        # A selected contract must be the exact OCC instrument represented by
+-        # its row. Missing/expired dates and a mismatched expiry, strike,
+-        # right or underlying are not a 30-day default.
++        if df is None or len(df) == 0 or "strike" not in df.columns or not df.columns.is_unique:
++            return None
++
++        # Convert the provider frame once. Keep encounter order for exact
++        # ties and select only the five rows needed by the renderer.
+         today = date.today()
+         root = str(chain_data.get("ticker") or "").upper()
+-        def bound(row):
+-            parsed = _parse_occ_symbol(row.get("contractSymbol"))
+-            strike = _safe_float(row.get("strike"))
+-            expiration = row.get("expiration")
+-            dte = _days_to_expiration(expiration, today=today)
+-            return bool(parsed and dte is not None and dte >= 0
+-                        and (not root or parsed["root"] == root)
+-                        and parsed["type"] == ("C" if is_call else "P")
+-                        and parsed["expiration"] == expiration
+-                        and strike > 0 and parsed["strike"] == strike)
+-        df = df[df.apply(bound, axis=1)].copy()
+-        if df.empty:
+-            return None
+         window = chain_data.get("expiration_window")
+         ideal_dte = 35.0
++        lo = hi = None
+         if window is not None:
+             if not isinstance(window, dict):
+                 return None
+@@ -577,79 +563,110 @@
+             hi = _days_to_expiration(window.get("lte"), today=today)
+             if lo is None or hi is None or hi < lo:
+                 return None
+-            dtes = df["expiration"].apply(lambda v: _days_to_expiration(v, today=today))
+-            df = df[(dtes >= lo) & (dtes <= hi)].copy()
+-            if df.empty:
+-                return None
+             ideal_dte = (lo + hi) / 2
+-        df["bid_safe"] = df["bid"].apply(_safe_float) if "bid" in df.columns else 0.0
+-        df["ask_safe"] = df["ask"].apply(_safe_float) if "ask" in df.columns else 0.0
+-        df["last_safe"] = df["lastPrice"].apply(_safe_float) if "lastPrice" in df.columns else 0.0
+-        # Crossed or negative markets cannot yield a valid midpoint/debit.
+-        df = df[(df["ask_safe"] >= df["bid_safe"]) & (df["bid_safe"] >= 0)].copy()
+-        if df.empty:
+-            return None
+-        df["premium_safe"] = df.apply(_premium_from_quote, axis=1)
+-        df = df[df["premium_safe"] > 0].copy()
+-        if len(df) == 0:
+-            return None
+-        df["max_loss_safe"] = df["premium_safe"] * 100
+-        df["spread_safe"] = (df["ask_safe"] - df["bid_safe"]).clip(lower=0.0)
+-        df["oi_safe"] = df["openInterest"].apply(_safe_int) if "openInterest" in df.columns else 0
+-        df["volume_safe"] = df["volume"].apply(_safe_int) if "volume" in df.columns else 0
+-        df["dist"] = (df["strike"] - target_strike).abs()
+-        df["days_to_exp"] = df["expiration"].apply(lambda v: _days_to_expiration(v, today=today))
+-        if "delta" not in df.columns:
+-            df["delta"] = 0.0
+-        df["provider_delta_present"] = df["delta"].apply(lambda v: _safe_float(v) != 0)
+-        # Basic-plan indicative snapshots can omit greeks. Mark and use a
+-        # moneyness estimate for paper contract selection only.
+-        df["delta_estimated"] = ~df["provider_delta_present"]
+-        df.loc[df["delta_estimated"], "delta"] = df.loc[df["delta_estimated"]].apply(
+-            lambda r: _approx_delta(_safe_float(r.get("strike")), spot, is_call), axis=1
+-        )
+-        df = df[df["delta"].apply(_safe_float) != 0].copy()
+-        if len(df) == 0:
+-            return None
+-        df["delta_safe"] = df["delta"].apply(_safe_float).abs()
+-
+-        affordable = df[df["max_loss_safe"] <= float(budget)]
+-        pool = affordable if len(affordable) else df
+-        pool = pool.copy()
++        records = []
++        positions = []
++        for pos, values in enumerate(df.itertuples(index=False, name=None)):
++            row = dict(zip(df.columns, values))
++            parsed = _parse_occ_symbol(row.get("contractSymbol"))
++            strike = _safe_float(row.get("strike"))
++            expiration = row.get("expiration")
++            dte = _days_to_expiration(expiration, today=today)
++            if not (parsed and dte is not None and dte >= 0
++                    and (not root or parsed["root"] == root)
++                    and parsed["type"] == ("C" if is_call else "P")
++                    and parsed["expiration"] == expiration
++                    and strike > 0 and parsed["strike"] == strike
++                    and (lo is None or lo <= dte <= hi)):
++                continue
++            bid = _safe_float(row.get("bid"))
++            ask = _safe_float(row.get("ask"))
++            if ask < bid or bid < 0:
++                continue
++            premium = _premium_from_quote(row)
++            if premium <= 0:
++                continue
++            row.update(
++                source_pos=pos, bid_safe=bid, ask_safe=ask, premium_safe=premium,
++                max_loss_safe=premium * 100, spread_safe=max(0.0, ask - bid),
++                oi_safe=_safe_int(row.get("openInterest")),
++                volume_safe=_safe_int(row.get("volume")), days_to_exp=dte,
++            )
++            records.append(row)
++            positions.append(pos)
++        if not records:
++            return None
++        # Keep legacy numeric dtype semantics (including rejection of
++        # malformed strike columns). Only one narrow vector operation remains.
++        distances = (df["strike"].iloc[positions] - target_strike).abs()
++        distance_penalties = (distances / max(spot, 1.0)).tolist()
++        deltas = [_safe_float(r.get("delta")) for r in records]
++        estimates = [delta == 0 for delta in deltas]
++        replacements = [_approx_delta(_safe_float(r.get("strike")), spot, is_call)
++                        for r, estimate in zip(records, estimates) if estimate]
++        delta_safe_series = None
++        if "delta" in df.columns:
++            delta_column = df["delta"].iloc[positions].copy()
++            # Preserve dtype behavior even with no estimates: malformed
++            # boolean columns cannot receive the empty float assignment.
++            if any(estimates) or str(delta_column.dtype).lower() in {"bool", "boolean"}:
++                delta_column.loc[estimates] = replacements
++            deltas = [_safe_float(v) for v in delta_column.tolist()]
++            if str(delta_column.dtype).lower() == "float32":
++                # Extension float32 arithmetic uses its own rounding;
++                # preserve the original penalty for precise ties.
++                delta_safe_series = delta_column.apply(_safe_float).abs()
++        else:
++            deltas = replacements
++        normalized = []
++        for slot, (row, dist, distance_penalty, delta, estimate) in enumerate(zip(
++            records, distances.tolist(), distance_penalties, deltas, estimates
++        )):
++            if delta == 0:
++                continue
++            row.update(
++                dist=dist, distance_penalty=distance_penalty, delta=delta,
++                provider_delta_present=not estimate, delta_estimated=estimate,
++                delta_safe=abs(delta), slot=slot,
++            )
++            normalized.append(row)
++        if not normalized:
++            return None
++
++        budget_value = float(budget)
++        affordable = [r for r in normalized if r["max_loss_safe"] <= budget_value]
++        pool = affordable or normalized
+         policy = get_policy()
+         data_quality = chain_data.get("data_quality") or "FALLBACK_RESEARCH"
+-        pool["policy_eligible"] = pool.apply(
+-            lambda r: _policy_eligible(r, policy, budget, data_quality), axis=1
+-        )
+-        # Prefer contracts that can actually pass the desk's current policy.
+-        # If none qualify, retain the best affordable/cheapest fallback for
+-        # diagnostics instead of returning no contract context.
+-        if bool(pool["policy_eligible"].any()):
+-            pool = pool[pool["policy_eligible"]].copy()
+-        pool["spread_pct"] = pool["spread_safe"] / pool["premium_safe"].replace(0, 0.01)
+-        target_delta = policy.target_delta
+-        pool["delta_penalty"] = (pool["delta_safe"] - target_delta).abs()
+-        pool["expiry_penalty"] = (pool["days_to_exp"] - ideal_dte).abs() / max(ideal_dte, 1.0)
+-        pool["liquidity_penalty"] = (
+-            (pool["oi_safe"] < policy.min_open_interest).astype(int) * 4
+-            + (pool["volume_safe"] < policy.min_volume_when_low_oi).astype(int) * 2
+-            + ((pool["spread_safe"] > policy.max_spread_abs) | (pool["spread_pct"] > policy.max_spread_pct)).astype(int) * 4
+-            + (pool["ask_safe"] <= 0).astype(int) * 10
+-            + (pool["bid_safe"] <= 0).astype(int) * 2
+-        )
+-        pool["budget_penalty"] = (pool["max_loss_safe"] > float(budget)).astype(int) * 8
+-        pool["score"] = (
+-            pool["budget_penalty"]
+-            + pool["liquidity_penalty"]
+-            + pool["expiry_penalty"]
+-            + pool["delta_penalty"] * 2
+-            + (pool["dist"] / max(spot, 1.0))
+-        )
+-        ranked = pool.sort_values(["score", "dist"])
+-        df = ranked.head(1)
+-        if not len(df):
+-            return None
+-        row = df.iloc[0]
++        for row in pool:
++            row["policy_eligible"] = _policy_eligible(row, policy, budget, data_quality)
++        eligible = [r for r in pool if r["policy_eligible"]]
++        if eligible:
++            pool = eligible
++        delta_penalties = (
++            (delta_safe_series - policy.target_delta).abs() * 2
++        ).tolist() if delta_safe_series is not None else None
++        for row in pool:
++            spread_pct = row["spread_safe"] / row["premium_safe"]
++            liquidity_penalty = (
++                (row["oi_safe"] < policy.min_open_interest) * 4
++                + (row["volume_safe"] < policy.min_volume_when_low_oi) * 2
++                + (row["spread_safe"] > policy.max_spread_abs or spread_pct > policy.max_spread_pct) * 4
++                + (row["ask_safe"] <= 0) * 10
++                + (row["bid_safe"] <= 0) * 2
++            )
++            row["score"] = (
++                (row["max_loss_safe"] > budget_value) * 8
++                + liquidity_penalty
++                + abs(row["days_to_exp"] - ideal_dte) / max(ideal_dte, 1.0)
++                + (delta_penalties[row["slot"]] if delta_penalties is not None
++                   else abs(row["delta_safe"] - policy.target_delta) * 2)
++                + row["distance_penalty"]
++            )
++        ranked = sorted(pool, key=lambda r: (r["score"], r["dist"]))[:5]
++        row = ranked[0]
++        # Retrieve the selected source scalars unchanged for renderer metadata.
++        source = df.iloc[row["source_pos"]]
+ 
+         strike = _safe_float(row.get("strike"))
+         if strike <= 0:
+@@ -673,7 +690,7 @@
+         delta = _safe_float(row.get("delta"))
+         affordable = max(0, int(budget // (premium * 100))) if premium > 0 else 0
+         alternatives = []
+-        for _, alt in ranked.head(5).iterrows():
++        for alt in ranked:
+             alt_bid = _safe_float(alt.get("bid"))
+             alt_ask = _safe_float(alt.get("ask"))
+             alt_premium = _safe_float(alt.get("premium_safe"))
+@@ -693,15 +710,15 @@
+         return {
+             "symbol": str(row.get("contractSymbol") or ""),
+             "contractSymbol": str(row.get("contractSymbol") or ""),
+-            "data_provider": chain_data.get("data_provider") or row.get("dataProvider") or "UNAVAILABLE",
+-            "data_feed": chain_data.get("data_feed") or row.get("dataFeed"),
++            "data_provider": chain_data.get("data_provider") or source.get("dataProvider") or "UNAVAILABLE",
++            "data_feed": chain_data.get("data_feed") or source.get("dataFeed"),
+             "data_quality": chain_data.get("data_quality") or "FALLBACK_RESEARCH",
+-            "open_interest_source": row.get("openInterestSource") or ("reported" if oi >= 0 else "unavailable"),
++            "open_interest_source": source.get("openInterestSource") or ("reported" if oi >= 0 else "unavailable"),
+             "strike": round(strike, 2),
+             "expiration": str(row.get("expiration") or chain_data.get("expiration") or ""),
+             "days_to_expiration": _safe_int(row.get("days_to_exp")),
+             "premium": round(premium, 2),
+-            "quote_time": row.get("executableQuoteTime") if chain_data.get("data_provider") == "PUBLIC_OPTIONS" else row.get("quoteTime"),
++            "quote_time": source.get("executableQuoteTime") if chain_data.get("data_provider") == "PUBLIC_OPTIONS" else source.get("quoteTime"),
+             "bid": round(bid, 2),
+             "ask": round(ask, 2),
+             "iv": round(iv, 4),
+diff --git a/backend/services/pharma_event_identity.py b/backend/services/pharma_event_identity.py
+--- a/backend/services/pharma_event_identity.py
++++ b/backend/services/pharma_event_identity.py
+@@ -1,5 +1,5 @@
+ """Exact FDA event identity. Old ticker/date snapshots cannot prove lineage."""
+-from datetime import date
++from datetime import date, datetime
+ import hashlib
+ import json
+ 
+@@ -29,3 +29,48 @@
+ 
+ def receipt_bound(row, receipt):
+     return isinstance(receipt, dict) and bound(row) and bound(receipt) and event_key(row) == event_key(receipt)
++
++def calendar_admission_blockers(row, *, now):
++    """Reapply the existing Pharma hard event-date and evaluation-clock gates.
++
++    A valid calendar schedule is still only research evidence. Missing optional
++    evaluation clocks remain warnings (the existing Pharma rule); an explicit
++    future clock, invalid date, or contradictory event identity cannot be
++    converted into a current source qualification by refreshing its price.
++    """
++    blockers = []
++    day = row.get("pdufa_date")
++    try:
++        day = date.fromisoformat(day) if isinstance(day, str) and len(day) == 10 else None
++    except ValueError:
++        day = None
++    if day is None:
++        blockers.append("missing_pdufa_date")
++    elif day < now.date():
++        blockers.append("pdufa_date_elapsed")
++    key = event_key(row)
++    if (key is None or row.get("pharma_event_key") not in (None, key)
++            or row.get("event_identity_status") in ("UNKNOWN_EVENT", "LEGACY_UNVERIFIED")):
++        blockers.append("event_identity_unverified")
++    stamp = row.get("evaluated_at")
++    if isinstance(stamp, str):
++        try:
++            evaluated = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
++            if evaluated.tzinfo is not None and evaluated > now:
++                blockers.append("future_evaluation_timestamp")
++        except (ValueError, OverflowError):
++            pass
++    return blockers
++
++
++def routed_calendar_blocked(row, *, now):
++    """Check an attached native Pharma calendar source at PM handoff."""
++    scanner = row.get("strategy_scanner") or {}
++    if not isinstance(scanner, dict):
++        scanner = {}
++    if "pharma_calendar" not in (scanner.get("screener_id"), row.get("source_scan")):
++        return False
++    raw = row.get("raw_source")
++    return (not isinstance(raw, dict)
++            or raw.get("ticker") != row.get("ticker")
++            or bool(calendar_admission_blockers(raw, now=now)))
+diff --git a/backend/services/portfolio_manager.py b/backend/services/portfolio_manager.py
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -1021,7 +1021,7 @@
+ 
+ def _merge_strategy_rows(core_rows: list[dict[str, Any]], strategy_rows: list[dict[str, Any]], *, serial_admission_at=None, admitted_serial_rows=None, admitted_rebound_rows=None) -> list[dict[str, Any]]:
+     """One PM row per ticker, with Core rows kept as the base when present."""
+-    from . import serial_runner_setup, red_green_setup, day2_setup, catalyst_runner_setup
++    from . import serial_runner_setup, red_green_setup, day2_setup, catalyst_runner_setup, pharma_event_identity
+     serial_admission_at = serial_admission_at or serial_runner_setup.admission_now()
+     merged: dict[str, dict[str, Any]] = {}
+     for row in core_rows or []:
+@@ -1043,6 +1043,8 @@
+         # Legacy or stale Serial lanes cannot lend their score, target or
+         # unioned signals to another thesis; keep source discovery untouched.
+         if serial_runner_setup.routed_serial_blocked(row, now=serial_admission_at):
++            continue
++        if pharma_event_identity.routed_calendar_blocked(row, now=serial_admission_at):
+             continue
+         raw_source = pne.mapping(row.get("raw_source"))
+         if pne.evidence(row)["entry_blockers"] or (raw_source and pne.evidence(raw_source)["entry_blockers"]):
+diff --git a/backend/services/strategy_screeners.py b/backend/services/strategy_screeners.py
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -874,13 +874,20 @@
+             row.update(price=None, current_price=None, last=None)
+     await discovery_evidence.enrich(rows)
+     calendar_tickers = {_ticker(row.get("ticker")) for row in rows if _ticker(row.get("ticker"))}
++    from .pharma_event_identity import calendar_admission_blockers
++    admission_at = _now()
+     for row in rows:
+         ticker = _ticker(row.get("ticker"))
+         if not ticker:
+             continue
+         score = _num(row.get("binary_event_score") or row.get("score") or row.get("materiality_score"), 55)
+         notes = ["outside_core_scan"] if scan_tickers and ticker not in scan_tickers else []
+-        out.append(_base_row(row=row, screener_id="pharma_calendar", family="PHARMA", lane=str(row.get("event_type") or "FDA_CALENDAR"), score=score, notes=notes))
++        blockers = calendar_admission_blockers(row, now=admission_at)
++        if blockers:
++            notes.append("FDA calendar source research only: " + ", ".join(blockers))
++        out.append(_base_row(row=row, screener_id="pharma_calendar", family="PHARMA",
++                             lane=str(row.get("event_type") or "FDA_CALENDAR"), score=score, notes=notes,
++                             pm_routable=not blockers, read_only=bool(blockers)))
+     for row in scan_rows:
+         if _ticker(row.get("ticker")) in calendar_tickers or "PHARMA" in _text_blob(row) or "PDUFA" in _text_blob(row) or row.get("pharma"):
+             out.append(_base_row(
+diff --git a/backend/services/trade_floor.py b/backend/services/trade_floor.py
+--- a/backend/services/trade_floor.py
++++ b/backend/services/trade_floor.py
+@@ -67,6 +67,28 @@
+     if paper_only():
+         return {"$or": [scope, {"broker_base": {"$exists": False}}]}
+     return scope
++
++
++def _broker_row_filter(row: dict[str, Any], *, status: str) -> dict[str, Any] | None:
++    """Bind a historical update to the exact selected broker namespace.
++
++    Paper-only compatibility allows rows without a broker_base on reads, but a
++    write must not match an identically named Public/live or explicit paper row.
++    """
++    client_id = row.get("client_order_id")
++    if not isinstance(client_id, str) or not client_id.strip():
++        return None
++    if "broker_base" in row:
++        if row["broker_base"] != ALPACA_TRADE_BASE:
++            return None
++        scope = {"broker_base": row["broker_base"]}
++    elif paper_only():
++        scope = {"broker_base": {"$exists": False}}
++    else:
++        return None
++    return {"$and": [{"client_order_id": client_id, "status": status}, scope]}
++
++
+ ALPACA_DATA_BASE = "https://data.alpaca.markets/v2"
+ ALPACA_24H_EQUITY_ENABLED = os.environ.get("ALPACA_24H_EQUITY_ENABLED", "true").strip().lower() in {
+     "1", "true", "yes", "on",
+@@ -1507,6 +1529,9 @@
+     for t in open_trades:
+         if t.get("status") != "OPEN":
+             continue
++        row_filter = _broker_row_filter(t, status="OPEN")
++        if row_filter is None:
++            continue
+         ticker = t.get("ticker", "").upper()
+         p = pos_by_t.get(ticker)
+         # ── Mark fill timing once ──
+@@ -1521,7 +1546,7 @@
+             qty_filled = float(o.get("filled_qty") or 0)
+             avg_fill = float(o.get("filled_avg_price") or t.get("limit_price") or 0)
+             await db.tf_trades.update_one(
+-                {"client_order_id": t["client_order_id"]},
++                row_filter,
+                 {"$set": {
+                     "fill_status": "FILLED",
+                     "filled_at": o.get("filled_at"),
+@@ -1545,7 +1570,7 @@
+             if existing_low is not None and cur > 0:
+                 new_low = min(float(existing_low), cur)
+             await db.tf_trades.update_one(
+-                {"client_order_id": t["client_order_id"]},
++                row_filter,
+                 {"$set": {
+                     "current_mark": cur,
+                     "qty": live_qty,
+@@ -1568,7 +1593,7 @@
+                 fallback_price=cur_price,
+             )
+             await db.tf_trades.update_one(
+-                {"client_order_id": t["client_order_id"]},
++                row_filter,
+                 {"$set": {
+                     "status": "CLOSED",
+                     "qty_remaining": 0,
+@@ -1611,7 +1636,7 @@
+ 
+     orders = orders if orders is not None else await list_orders(status="all", limit=500)
+     cutoff = _now() - timedelta(days=max(1, int(days)))
+-    rows = await db.tf_trades.find({"status": "CLOSED"}, {"_id": 0}).sort("closed_at", -1).to_list(1000)
++    rows = await db.tf_trades.find({"$and": [{"status": "CLOSED"}, _broker_scope()]}, {"_id": 0}).sort("closed_at", -1).to_list(1000)
+     checked = 0
+     updated = 0
+     marked_unverified = 0
+@@ -1627,14 +1652,14 @@
+         if ts and ts < cutoff:
+             skipped_old += 1
+             continue
++        row_filter = _broker_row_filter(row, status="CLOSED")
++        if row_filter is None:
++            continue
+         checked += 1
+         truth = trade_truth.resolve_equity_close_from_alpaca_sells(row, orders)
+-        client_order_id = row.get("client_order_id")
+-        if not client_order_id:
+-            continue
+         if truth.get("fill_truth_status") == "verified_alpaca_sell_fill":
+             await db.tf_trades.update_one(
+-                {"client_order_id": client_order_id},
++                row_filter,
+                 {
+                     "$set": {
+                         **truth,
+@@ -1646,7 +1671,7 @@
+             updated += 1
+         elif not row.get("fill_truth_status"):
+             await db.tf_trades.update_one(
+-                {"client_order_id": client_order_id},
++                row_filter,
+                 {"$set": {
+                     "fill_truth_status": truth["fill_truth_status"],
+                     "fill_truth_source": truth["fill_truth_source"],
+diff --git a/backend/services/trade_floor_learning.py b/backend/services/trade_floor_learning.py
+--- a/backend/services/trade_floor_learning.py
++++ b/backend/services/trade_floor_learning.py
+@@ -11,6 +11,7 @@
+ from __future__ import annotations
+ from copy import deepcopy
+ import logging
++import math
+ import os
+ from datetime import datetime, timezone, timedelta
+ from typing import Any
+@@ -124,12 +125,21 @@
+     db = get_db()
+     for t in closed_trades:
+         try:
++            client_id = t.get("client_order_id")
++            if not isinstance(client_id, str) or not client_id.strip():
++                continue
++            if "broker_base" in t:
++                if t["broker_base"] != _broker_base():
++                    continue
++                exact_scope = {"broker_base": t["broker_base"]}
++            elif "paper-api.alpaca.markets" in _broker_base():
++                exact_scope = {"broker_base": {"$exists": False}}
++            else:
++                continue
+             truth_status = t.get("fill_truth_status")
+-            learning_excluded = bool(t.get("learning_excluded")) or (
+-                bool(truth_status) and truth_status != "verified_alpaca_sell_fill"
+-            )
++            learning_excluded = not _verified_learning_trade(t)
+             await db.tf_trade_decisions.update_one(
+-                {"$and": [{"client_order_id": t.get("client_order_id")}, _trade_scope()]},
++                {"$and": [{"client_order_id": client_id}, exact_scope]},
+                 {"$set": {
+                     "fill_status": t.get("fill_status"),
+                     "fill_seconds": t.get("fill_seconds"),
+@@ -141,7 +151,8 @@
+                     "fill_truth_status": truth_status,
+                     "fill_truth_source": t.get("fill_truth_source"),
+                     "learning_excluded": learning_excluded,
+-                    "learning_excluded_reason": t.get("learning_excluded_reason"),
++                    "learning_excluded_reason": (t.get("learning_excluded_reason") or
++                        "unverified_or_invalid_realized_outcome") if learning_excluded else None,
+                 }},
+             )
+         except Exception as e:
+@@ -158,19 +169,65 @@
+     return "20-24"
+ 
+ 
++LEARNING_SOURCE_LIMIT = 1000
++
++
++def _realized_value(value: Any) -> float | None:
++    if isinstance(value, bool) or not isinstance(value, (int, float)):
++        return None
++    try:
++        value = float(value)
++    except (ValueError, OverflowError):
++        return None
++    return value if math.isfinite(value) else None
++
++
++def _verified_learning_trade(row: dict[str, Any]) -> bool:
++    return (
++        row.get("fill_truth_status") == "verified_alpaca_sell_fill"
++        and row.get("fill_truth_source") == "alpaca_orders"
++        and row.get("learning_excluded") is False
++        and _realized_value(row.get("realized_pct")) is not None
++    )
++
++
++async def _learning_sample(*, narrow: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any]]:
++    """Use one bounded, explicitly scoped, verified cohort for a proposal.
++    Legacy/unavailable marks remain in retained trade history, not training.
++    """
++    db = get_db()
++    query = _trade_query({
++        "status": "CLOSED",
++        "fill_truth_status": "verified_alpaca_sell_fill",
++        "fill_truth_source": "alpaca_orders",
++        "learning_excluded": False,
++    })
++    projection = {"_id": 0}
++    if narrow:
++        projection.update({"realized_pct": 1, "fill_truth_status": 1,
++                           "fill_truth_source": 1, "learning_excluded": 1, "closed_at": 1})
++    rows = await db.tf_trades.find(query, projection).sort("closed_at", -1).to_list(LEARNING_SOURCE_LIMIT + 1)
++    reported = await db.tf_trades.count_documents(_trade_query({"status": "CLOSED"}))
++    bounded = rows[:LEARNING_SOURCE_LIMIT]
++    trades = [row for row in bounded if _verified_learning_trade(row)]
++    # Existing risk-tier code takes trades[-20:] as the most recent.
++    trades.reverse()
++    return trades, {
++        "closed_trades": len(trades), "observed": len(bounded),
++        "reported_closed_trades": reported,
++        "source_limit": LEARNING_SOURCE_LIMIT,
++        "source_limit_reached": len(rows) > LEARNING_SOURCE_LIMIT,
++        "invalid_realized_observations": len(bounded) - len(trades),
++        "outcome_basis": "verified_alpaca_sell_fill_only",
++    }
++
++
+ async def closed_trade_count() -> int:
+-    db = get_db()
+-    return await db.tf_trades.count_documents(_trade_query(
+-        {"status": "CLOSED"},
+-        {"$or": [
+-            {"learning_excluded": {"$ne": True}},
+-            {"fill_truth_status": "verified_alpaca_sell_fill"},
+-        ]},
+-    ))
+-
+-
+-async def phase() -> str:
+-    n = await closed_trade_count()
++    trades, _ = await _learning_sample(narrow=True)
++    return len(trades)
++
++
++def _sample_phase(n: int) -> str:
+     if n < PRE_ADJUSTMENT_MIN:
+         return "pre_adjustment"
+     if n < FULL_PHASE_MIN:
+@@ -178,12 +235,17 @@
+     return "full_adjustment"
+ 
+ 
++async def phase() -> str:
++    return _sample_phase(await closed_trade_count())
++
++
+ async def status() -> dict[str, Any]:
+     """Aggregate status for the Trade Floor Engine tab."""
+     db = get_db()
+     weights = await get_weights()
+-    n_closed = await closed_trade_count()
+-    p = await phase()
++    trades, coverage = await _learning_sample(narrow=True)
++    n_closed = len(trades)
++    p = _sample_phase(n_closed)
+     try:
+         _, combo_count = await combo_generation.current(db.tf_combo_stats, scope=_broker_base(), limit=200)
+     except combo_generation.ComboUnavailable:
+@@ -205,6 +267,7 @@
+         "applied": False,
+         "phase": p,
+         "closed_trades": n_closed,
++        "learning_coverage": coverage,
+         "combos_with_data": combo_count,
+         "inherited_weight_count": inherited_count,
+         "weights": weights,
+@@ -224,28 +287,23 @@
+ async def recalibrate() -> dict[str, Any]:
+     """Append weekly proposals; never mutate active weights or execution config."""
+     db = get_db()
+-    n = await closed_trade_count()
+-    p = await phase()
++    trades, coverage = await _learning_sample()
++    n = len(trades)
++    p = _sample_phase(n)
+     if p == "pre_adjustment":
+-        await combo_generation.publish(db.tf_combo_stats, [], scope=_broker_base(), limit=200, sort_key="wins", coverage={"closed_trades": n, "reason": "below_recalibration_threshold"})
++        await combo_generation.publish(db.tf_combo_stats, [], scope=_broker_base(), limit=200, sort_key="wins", coverage={**coverage, "reason": "below_recalibration_threshold"})
+         await db.tf_recalibration_log.insert_one(stamped({
+             "ran_at": _now().isoformat(),
+             "phase": p, "closed_trades": n,
+             "mode": "SHADOW", "applied": False,
+             "changes": [], "proposed_changes": [],
++            "learning_coverage": coverage,
+             "note": "below 5-trade threshold; no proposals",
+         }))
+         return {"phase": p, "changes": 0, "mode": "SHADOW", "applied": False,
+                 "proposed_change_count": 0}
+ 
+-    # Build combo stats from closed trades
+-    trades = await db.tf_trades.find(_trade_query(
+-        {"status": "CLOSED"},
+-        {"$or": [
+-            {"learning_excluded": {"$ne": True}},
+-            {"fill_truth_status": "verified_alpaca_sell_fill"},
+-        ]},
+-    ), {"_id": 0}).to_list(1000)
++    # Build proposals from the same verified sample used for the phase count.
+     combos: dict[tuple, dict[str, Any]] = {}
+     eligible_signal_trades = [t for t in trades if not flow_contaminated(t, "signal_combo")]
+     for t in eligible_signal_trades:
+@@ -273,8 +331,7 @@
+                 "avg_return_pct": round(avg, 2),
+             })
+     await combo_generation.publish(db.tf_combo_stats, generation, scope=_broker_base(), limit=200,
+-        sort_key="wins", coverage={"closed_trades": n, "observed": len(trades), "source_limit": 1000,
+-        "source_limit_reached": len(trades) >= 1000})
++        sort_key="wins", coverage=coverage)
+ 
+     # Sample phases qualify proposals only; active documents remain untouched.
+     weights_doc = await db.tf_weights.find_one({"_id": "current"}) or {}
+@@ -317,7 +374,7 @@
+     for name, calculate, args in (
+         ("stop_engine", _propose_stop_engine, (trades,)),
+         ("entry_price", _propose_entry_price, (eligible_signal_trades,)),
+-        ("phase_engine", _propose_phase_engine, ()),
++        ("phase_engine", _propose_phase_engine, (trades,)),
+     ):
+         try:
+             proposal = await calculate(*args)
+@@ -334,6 +391,7 @@
+         "changes": [], "proposed_changes": changes,
+         "proposals": proposals, "proposal_errors": proposal_errors,
+         "combos_with_data": len(combos),
++        "learning_coverage": coverage,
+         "attribution_policy": ATTRIBUTION_POLICY,
+         "unverified_flow_observations": len(trades) - len(eligible_signal_trades),
+     }))
+@@ -465,7 +523,7 @@
+ 
+ 
+ 
+-async def _propose_phase_engine() -> dict[str, Any] | None:
++async def _propose_phase_engine(trades: list[dict[str, Any]]) -> dict[str, Any] | None:
+     """Propose three-phase exit parameters per signal combo, based on
+     actual phase outcomes (tf_phase_outcomes collection).
+ 
+@@ -482,11 +540,38 @@
+     ±0.1 (phase2_multiplier) and ±0.10 (trail_pct).
+     """
+     db = get_db()
+-    outcomes = await db.tf_phase_outcomes.find({}, {"_id": 0}).to_list(2000)
+-    if len(outcomes) < 5:
++    outcomes = await db.tf_phase_outcomes.find({"broker_base": _broker_base()}, {"_id": 0}).to_list(2000)
++    # A legacy phase record without an explicit broker/parent receipt cannot
++    # validate realized returns or a trailing-stop proposal.
++    parents: dict[str, list[dict[str, Any]]] = {}
++    for trade in trades:
++        cid = trade.get("client_order_id")
++        if isinstance(cid, str) and cid:
++            parents.setdefault(cid, []).append(trade)
++    counts: dict[str, int] = {}
++    for outcome in outcomes:
++        cid = outcome.get("parent_client_order_id")
++        if isinstance(cid, str) and cid:
++            counts[cid] = counts.get(cid, 0) + 1
++    matched = []
++    for outcome in outcomes:
++        cid = outcome.get("parent_client_order_id")
++        rows = parents.get(cid, []) if isinstance(cid, str) else []
++        if len(rows) != 1 or counts.get(cid) != 1:
++            continue
++        trade = rows[0]
++        actual = _realized_value(trade.get("realized_pct"))
++        reported = _realized_value(outcome.get("final_realized_pct"))
++        if (actual is None or reported is None or not math.isclose(actual, reported, abs_tol=0.0001, rel_tol=0)
++                or not trade.get("ticker") or trade.get("ticker") != outcome.get("ticker")
++                or trade.get("signal_combo") != outcome.get("signal_combo")
++                or outcome.get("broker_base") != trade.get("broker_base")):
++            continue
++        matched.append(outcome)
++    if len(matched) < 5:
+         return
+     buckets: dict[str, dict[str, Any]] = {}
+-    for o in outcomes:
++    for o in matched:
+         if flow_contaminated(o, "signal_combo"):
+             continue
+         key = "+".join(sorted(o.get("signal_combo") or []))
+@@ -502,12 +587,13 @@
+         if o.get("phase2_hit"):
+             b["p2"] += 1
+         b["ret_sum"] += float(o.get("final_realized_pct") or 0)
+-        peak_pct = float(o.get("peak_gain_pct") or 0)
+-        b["peak_sum"] += peak_pct
+-        # How much of the peak did we give back on the phase-3 close?
+-        p3 = o.get("phase3") or {}
+-        p3_pct = float(p3.get("realized_pct_on_slice") or 0)
+-        if peak_pct > 0:
++        peak_pct = _realized_value(o.get("peak_gain_pct"))
++        if peak_pct is not None:
++            b["peak_sum"] += peak_pct
++        # Missing phase-3 data is not a zero-percent exit.
++        p3 = o.get("phase3")
++        p3_pct = _realized_value(p3.get("realized_pct_on_slice")) if isinstance(p3, dict) else None
++        if peak_pct is not None and peak_pct > 0 and p3_pct is not None:
+             given_back = (peak_pct - p3_pct) / peak_pct
+             b["given_back_sum"] += given_back
+             b["given_back_n"] += 1
+diff --git a/backend/tests/test_expectancy_j96.py b/backend/tests/test_expectancy_j96.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_expectancy_j96.py
+@@ -0,0 +1,125 @@
++"""No-network returned-fill provenance regression tests."""
++import unittest
++from copy import deepcopy
++from types import SimpleNamespace
++from unittest.mock import patch, AsyncMock
++from services import expectancy_ledger as ledger
++
++SYMBOL='AAA261218C00100000'
++STAMP='2026-10-08T14:00:00Z'
++EXIT='2026-10-08T15:00:00Z'
++
++def trade(i, *, price=2.0, **kw):
++    id=f'buy-{i}'
++    eid=f'sell-{i}'
++    return {'trade_id':f'opt-trade-{id}','symbol':SYMBOL,'ticker':'AAA','status':'closed',
++            'entry_order_id':id,'exit_order_id':eid,'qty':2,'exit_allocated_qty':2,
++            'entry_order':{'id':id,'side':'buy','symbol':SYMBOL,'status':'filled','qty':'2','filled_qty':'2','filled_avg_price':'1.25','filled_at':STAMP},
++            'exit_order':{'id':eid,'side':'sell','symbol':SYMBOL,'status':'filled','qty':'2','filled_qty':'2','filled_avg_price':str(price),'filled_at':EXIT},
++            'fill_price':1.25,'entry_premium':1.2,'mid_at_fill':1.2,'exit_premium':price,'exit_mid':2.1,
++            'closed_at':EXIT,'strategy_lane':{'lane':'SWING'}, **kw}
++
++def reported(i, *, value=60.0, **kw):
++    return {'trade_id':f'opt-trade-buy-{i}','symbol':SYMBOL,'ticker':'AAA','lane':'GRIND','strategy_lane':'SWING',
++            'closed_at':EXIT,'fill_price':1.25,'exit_price':2.0,'pnl_pct_actual_fill':value,'pnl_pct':75.0,**kw}
++
++class Cursor:
++    def __init__(self,rows): self.rows=rows
++    def sort(self,*a): return self
++    async def to_list(self,n): return deepcopy(self.rows[:n])
++class Collection:
++    def __init__(self,rows=()): self.rows=list(rows);self.reads=0;self.update_one=AsyncMock(side_effect=self.update)
++    def find(self,q,*a):
++        self.reads+=1
++        return Cursor([r for r in self.rows if all(r.get(k) in v['$in'] if isinstance(v,dict) else r.get(k)==v for k,v in q.items())])
++    async def update(self,q,update,**kw):
++        self.rows=[r for r in self.rows if r.get('trade_id')!=q.get('trade_id')]+[deepcopy(update['$set'])]
++    async def distinct(self,k): return list(set(r.get(k) for r in self.rows))
++
++def book(rows=(), trades=()):
++    return SimpleNamespace(options_expectancy=Collection(rows),options_desk_trades=Collection(trades),options_lane_throttle=Collection())
++
++class TestProvenance(unittest.IsolatedAsyncioTestCase):
++    async def test_mid_only_and_unbound_reported_cannot_throttle(self):
++        db=book([reported(i,value=None,pnl_pct=-60) for i in range(20)]+[reported(100,value=-50)])
++        with patch.object(ledger,'get_db',return_value=db):
++            result=await ledger.check_lane_throttle()
++        s=result['throttles']['SWING']['stats']
++        self.assertEqual(s['sample_size'],0)
++        self.assertIsNone(s['expectancy_pct'])
++        self.assertEqual(result['throttles']['SWING']['multiplier'],1)
++
++    async def test_missing_real_fill_is_not_written_as_actual(self):
++        db=book()
++        with patch.object(ledger,'get_db',return_value=db):
++            result=await ledger.record_closed_trade(trade(1,fill_price=None,entry_order=None))
++        self.assertEqual(result['ledger']['pnl_pct'],75.0)
++        self.assertIsNone(result['ledger']['pnl_pct_actual_fill'])
++        self.assertIsNone(result['ledger']['pnl_usd'])
++
++    async def test_valid_sync_receipts_and_legacy_reconciliation(self):
++        db=book([reported(0)], [trade(0)])
++        with patch.object(ledger,'get_db',return_value=db):
++            result=await ledger.record_closed_trade(trade(1))
++            self.assertEqual(result['ledger']['pnl_pct_actual_fill'],60)
++            self.assertEqual(result['ledger']['pnl_usd'],150)
++            self.assertEqual(result['ledger']['fill_outcome_receipt']['status'],'MATCHED_RETURNED_ORDERS')
++            stats=await ledger.lane_expectancy()
++        self.assertEqual(stats['sample_size'],2)
++        self.assertEqual(stats['expectancy_pct'],60)
++        self.assertEqual(db.options_desk_trades.reads,1)
++
++    async def test_mutated_or_repeated_receipts_and_malformed_legacy_are_excluded(self):
++        db=book([reported(0,value='garbage'),reported(1,value=True),reported(2,value=float('nan')),reported(3),reported(3),reported(4,value=500)], [trade(i) for i in range(5)])
++        with patch.object(ledger,'get_db',return_value=db):
++            await ledger.record_closed_trade(trade(5))
++            db.options_expectancy.rows[-1]['fill_outcome_receipt']['exit']['id']='foreign'
++            s=await ledger.lane_expectancy()
++        self.assertEqual(s['sample_size'],0)
++
++    async def test_partial_allocation_is_not_full_lot_performance(self):
++        db=book()
++        t=trade(1,qty=1,exit_allocated_qty=1,partial_exits=[{'qty':1}])
++        with patch.object(ledger,'get_db',return_value=db):
++            res=await ledger.record_closed_trade(t)
++            self.assertIsNone(res['ledger']['pnl_pct_actual_fill'])
++            self.assertEqual((await ledger.lane_expectancy())['sample_size'],0)
++
++    async def test_proven_actual_rows_keep_existing_negative_throttle_threshold(self):
++        db=book()
++        with patch.object(ledger,'get_db',return_value=db):
++            for i in range(20): await ledger.record_closed_trade(trade(i,price=1.0))
++            r=await ledger.weekly_expectancy_report()
++        s=r['throttle']['throttles']['SWING']
++        self.assertEqual(s['stats']['sample_size'],20)
++        self.assertEqual(s['stats']['expectancy_pct'],-20)
++        self.assertEqual(s['multiplier'],.5)
++
++    async def test_two_rows_claiming_same_exit_do_not_double_count(self):
++        db=book([reported(0),reported(1)], [trade(0),trade(1,exit_order_id='sell-0',exit_order=trade(0)['exit_order'])])
++        with patch.object(ledger,'get_db',return_value=db):
++            self.assertEqual((await ledger.lane_expectancy())['sample_size'],0)
++
++    async def test_transplanted_receipt_cannot_be_relabelled_as_new_trade(self):
++        db=book()
++        with patch.object(ledger,'get_db',return_value=db):
++            await ledger.record_closed_trade(trade(0))
++            clone=deepcopy(db.options_expectancy.rows[0])
++            clone['trade_id']=clone['fill_outcome_receipt']['trade_id']='opt-trade-new'
++            db.options_expectancy.rows.append(clone)
++            self.assertEqual((await ledger.lane_expectancy())['sample_size'],1)
++
++    async def test_duplicate_or_malformed_legacy_source_is_not_a_match(self):
++        malformed=trade(1,entry_order=None)
++        db=book([reported(0),reported(1)], [trade(0),trade(0),malformed])
++        with patch.object(ledger,'get_db',return_value=db):
++            s=await ledger.lane_expectancy()
++        self.assertEqual(s['sample_size'],0)
++        self.assertEqual(s['excluded_rows'],2)
++
++    async def test_legacy_lookup_outage_is_unknown_not_a_mid_fallback(self):
++        db=book([reported(0)], [trade(0)])
++        with patch.object(ledger,'get_db',return_value=db), patch.object(db.options_desk_trades,'find',side_effect=RuntimeError('fixture outage')):
++            s=await ledger.lane_expectancy()
++        self.assertEqual(s['sample_size'],0)
++        self.assertEqual(s['legacy_lookup_status'],'UNAVAILABLE')
+diff --git a/backend/tests/test_j96_trade_floor_truth.py b/backend/tests/test_j96_trade_floor_truth.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_j96_trade_floor_truth.py
+@@ -0,0 +1,107 @@
++"""Historical Alpaca outcome provenance; never call a broker."""
++import asyncio
++from copy import deepcopy
++from datetime import datetime, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++from services import trade_floor as tf, trade_floor_learning as floor
++from test_weekly_learning_shadow import Collection, db, floor_samples, active_bytes
++
++PAPER="https://paper-api.alpaca.markets"
++LIVE="https://api.alpaca.markets"
++
++def test_repair_does_not_cross_public_or_live_broker_scope(monkeypatch):
++    now=datetime.now(timezone.utc).isoformat()
++    local={"status":"CLOSED","client_order_id":"same-id","ticker":"TEST",
++           "filled_at":now,"closed_at":now,"filled_avg_price":10}
++    rows=[{**local,"broker_base":"public","realized_pct":7,"public_marker":True},
++          {**local,"broker_base":LIVE,"realized_pct":-1},
++          {**local,"broker_base":PAPER,"realized_pct":2}]
++    trades=Collection(rows)
++    monkeypatch.setattr(tf,"_alpaca_ready",lambda:True)
++    monkeypatch.setattr(tf,"ALPACA_TRADE_BASE",PAPER)
++    monkeypatch.setattr(tf,"get_db",lambda:SimpleNamespace(tf_trades=trades))
++    monkeypatch.setattr(tf,"log_activity",AsyncMock())
++    order={"id":"sell-1","symbol":"TEST","side":"sell","filled_at":now,
++           "filled_avg_price":"11","filled_qty":"4","client_order_id":"tf-sell-TEST-close-1"}
++    result=asyncio.run(tf.repair_recent_closed_trade_truth(orders=[order]))
++    assert result["checked"]==1
++    assert trades.rows[:2]==rows[:2]
++    assert trades.rows[2]["fill_truth_status"]=="verified_alpaca_sell_fill"
++    assert trades.rows[2]["realized_pct"]==10
++
++def test_unverified_and_excluded_rows_cannot_raise_learning_sample(db):
++    floor_samples(db,42)
++    del db.tf_trades.rows[42:]
++    for i,t in enumerate(db.tf_trades.rows):
++        t.update(client_order_id=f"floor-{i}",broker_base=PAPER,
++                 fill_truth_status="verified_alpaca_sell_fill",fill_truth_source="alpaca_orders",
++                 learning_excluded=False)
++    invalid=[]
++    for i in range(42):
++        row=deepcopy(db.tf_trades.rows[i])
++        row.update(client_order_id=f"invalid-{i}")
++        mode=i%3
++        if mode==0:
++            row.pop("fill_truth_status"); row.pop("fill_truth_source")
++        elif mode==1:
++            row.update(fill_truth_status="unverified_no_alpaca_sell_fill",fill_truth_source="fallback_mark")
++        else:
++            row.update(learning_excluded=True)
++        invalid.append(row)
++    db.tf_trades.rows.extend(invalid)
++    assert asyncio.run(floor.closed_trade_count())==42
++    before=active_bytes(db)
++    out=asyncio.run(floor.recalibrate())
++    assert out["applied"] is False
++    assert db.tf_recalibration_log.rows[-1]["closed_trades"]==42
++    assert asyncio.run(floor.combo_stats())[0]["n"]==42
++    assert active_bytes(db)==before
++
++
++def test_phase_proposal_requires_one_matching_broker_and_parent(db):
++    floor_samples(db,30)
++    # Foreign and mismatched outcomes cannot override the 30 verified paper closes.
++    for row in db.tf_phase_outcomes.rows:
++        row["final_realized_pct"] = 90
++    assert asyncio.run(floor._propose_phase_engine(asyncio.run(floor._learning_sample())[0])) is None
++    for row in db.tf_phase_outcomes.rows:
++        row["final_realized_pct"] = -20
++    db.tf_phase_outcomes.rows.extend([{**row,"broker_base":"public"} for row in db.tf_phase_outcomes.rows[:15]])
++    proposal=asyncio.run(floor._propose_phase_engine(asyncio.run(floor._learning_sample())[0]))
++    assert proposal is not None
++    assert all(change["n"]==30 for change in proposal["changes"])
++    # Duplicate parent outcomes within the same scope are unknown, not extra observations.
++    db.tf_phase_outcomes.rows.extend(deepcopy(db.tf_phase_outcomes.rows[:30]))
++    assert asyncio.run(floor._propose_phase_engine(asyncio.run(floor._learning_sample())[0])) is None
++
++def test_missing_and_nonfinite_returns_do_not_become_losses(db):
++    floor_samples(db,5)
++    del db.tf_trades.rows[5:]
++    for index,value in enumerate([None,float("nan"),float("inf"),True]):
++        invalid=deepcopy(db.tf_trades.rows[0])
++        invalid.update(client_order_id=f"unknown-{index}",realized_pct=value)
++        db.tf_trades.rows.append(invalid)
++    trades,coverage=asyncio.run(floor._learning_sample())
++    assert len(trades)==5
++    assert coverage["invalid_realized_observations"]==4
++    result=asyncio.run(floor.recalibrate())
++    assert result["phase"]=="signal_weight_adjustment"
++    assert asyncio.run(floor.combo_stats())[0]["n"]==5
++
++def test_outcome_writeback_respects_explicit_broker_and_unknown_return(db):
++    db.tf_trade_decisions = Collection([
++        {"client_order_id":"same", "broker_base":"public","realized_pct":12},
++        {"client_order_id":"same", "broker_base":PAPER,"realized_pct":2},
++        {"client_order_id":"same","realized_pct":3},
++    ])
++    before=deepcopy(db.tf_trade_decisions.rows)
++    asyncio.run(floor.log_trade_outcomes([
++        {"client_order_id":"same","broker_base":"public","realized_pct":99},
++        {"client_order_id":"same","broker_base":PAPER,"realized_pct":99},
++    ]))
++    assert db.tf_trade_decisions.rows[0]==before[0]
++    assert db.tf_trade_decisions.rows[2]==before[2]
++    assert db.tf_trade_decisions.rows[1]["learning_excluded"] is True
++    assert db.tf_trade_decisions.rows[1]["realized_pct"] is None
+diff --git a/backend/tests/test_options_expectancy_display.py b/backend/tests/test_options_expectancy_display.py
+--- a/backend/tests/test_options_expectancy_display.py
++++ b/backend/tests/test_options_expectancy_display.py
+@@ -75,7 +75,14 @@
+ 
+ @pytest.mark.asyncio
+ async def test_existing_internal_weekly_writer_still_updates_once(monkeypatch):
+-    book,saved=fixture(monkeypatch,[row(str(i),-2) for i in range(60)],None)
++    from test_expectancy_j96 import trade
++    # Seed the same valid broker-bound evidence the real writer persists; raw
++    # reported percent fields alone no longer qualify for operational sizing.
++    rows=[]
++    book,saved=fixture(monkeypatch,rows,None)
++    book.update_one=AsyncMock(side_effect=lambda q,u,**kw:rows.append(deepcopy(u["$set"])))
++    for i in range(60):
++        await ledger.record_closed_trade(trade(i,price=1.225))
+     r=await ledger.weekly_expectancy_report()
+     saved.update_one.assert_awaited_once()
+     assert r["throttle"]["throttles"]["SWING"]["multiplier"]==.5
+diff --git a/backend/tests/test_options_fill_replay_integrity.py b/backend/tests/test_options_fill_replay_integrity.py
+--- a/backend/tests/test_options_fill_replay_integrity.py
++++ b/backend/tests/test_options_fill_replay_integrity.py
+@@ -174,3 +174,23 @@
+     result=await desk.sync_fills()
+     assert not result["ok"] and result["upserted"]==0
+     assert not db.options_desk_trades.rows
++
++
++@pytest.mark.asyncio
++async def test_real_expectancy_writer_receives_exact_sync_fill_receipts(monkeypatch):
++    from services import expectancy_ledger
++    from test_expectancy_j96 import Collection as ExpectancyCollection
++    record = expectancy_ledger.record_closed_trade
++    db,_=setup(monkeypatch,[lot()], [BUY1,SELL],[])
++    db.options_expectancy=ExpectancyCollection()
++    monkeypatch.setattr(expectancy_ledger,"record_closed_trade",record)
++    monkeypatch.setattr(expectancy_ledger,"get_db",lambda:db)
++    first=await desk.sync_fills()
++    assert first["closed"]==1
++    saved=db.options_expectancy.rows[0]
++    assert saved["fill_outcome_receipt"]["status"]=="MATCHED_RETURNED_ORDERS"
++    assert saved["pnl_pct_actual_fill"]==60 and saved["pnl_usd"]==150
++    stats=await expectancy_ledger.lane_expectancy()
++    assert stats["sample_size"]==1 and stats["expectancy_pct"]==60
++    await desk.sync_fills()
++    assert len(db.options_expectancy.rows)==1
+diff --git a/backend/tests/test_options_selection_resident_j96.py b/backend/tests/test_options_selection_resident_j96.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_options_selection_resident_j96.py
+@@ -0,0 +1,164 @@
++"""Golden output and workload regressions for the J96 selection hot path."""
++from datetime import date, timedelta
++import hashlib
++import json
++import math
++import os
++import unittest
++from unittest.mock import patch
++
++import pandas as pd
++
++from services import options_engine
++
++
++class FrozenDate(date):
++    @classmethod
++    def today(cls):
++        return cls(2026, 12, 30)
++
++
++def quote(strike=10.0, dte=35, cp="C", **changes):
++    expires = FrozenDate.today() + timedelta(days=dte)
++    return {
++        "contractSymbol": f"TEST{expires:%y%m%d}{cp}{int(round(strike*1000)):08d}",
++        "strike": strike, "expiration": expires.isoformat(), "bid": 1.0,
++        "ask": 1.1, "lastPrice": 1.05, "volume": 350, "openInterest": 350,
++        "delta": .55 if cp == "C" else -.55, "impliedVolatility": .45,
++        "quoteTime": "2026-12-30T13:00:00Z",
++        "executableQuoteTime": "2026-12-30T13:01:00Z",
++        "dataProvider": "ROWPROVIDER", "dataFeed": "ROWFEED",
++        "openInterestSource": "snapshot",
++    } | changes
++
++
++def chain(rows, cp="C", **changes):
++    return {
++        "ticker": "TEST", "price": 10.,
++        ("calls" if cp == "C" else "puts"): pd.DataFrame(rows),
++        "data_provider": "PUBLIC_OPTIONS", "data_feed": "TESTFEED",
++        "data_quality": "INDICATIVE", "atm_iv": .65,
++    } | changes
++
++
++def golden_cases():
++    for cp in ("C", "P"):
++        first = quote(cp=cp)
++        second = quote(11.0, cp=cp)
++        yield chain([first, second, quote(12., cp=cp, bid=.94, ask=1.06)], cp), cp, 300
++        # The exact first five alternatives, tied rows and non-unique indices
++        # must remain stable, including the chosen row's quote receipt.
++        tied = chain([quote(cp=cp, executableQuoteTime=str(i)) for i in range(7)], cp)
++        tied["calls" if cp == "C" else "puts"].index = [9, 1, 1, 8, 0, 9, 4]
++        yield tied, cp, 300
++        for fields in (
++            {"bid": 0, "ask": 1.0}, {"bid": 1.1, "ask": 1.0},
++            {"bid": -.1, "ask": 1.0}, {"bid": None, "ask": None},
++            {"bid": 0.0, "ask": 0.0, "lastPrice": 0},
++            {"delta": None}, {"delta": float("inf")}, {"delta": .35},
++            {"delta": .75}, {"delta": .25}, {"delta": .8},
++            {"openInterest": 299, "volume": 100}, {"openInterest": 300, "volume": 0},
++            {"openInterest": -1, "volume": 99}, {"openInterest": 100, "volume": 50},
++            {"strike": "10.0"}, {"expiration": None}, {"contractSymbol": "WRONG"},
++            {"openInterestSource": None}, {"impliedVolatility": 0},
++        ):
++            yield chain([first | fields, second], cp), cp, 300
++            yield chain([first | fields], cp), cp, 300
++        for budget in (4.99, 5., 104.99, 105., 105.01, 300):
++            yield chain([first, quote(11., cp=cp, bid=.049, ask=.051)], cp), cp, budget
++        yield chain([quote(cp=cp, dte=d) for d in (-1,0,1,35,365,400,600,730,731)], cp,
++              expiration_window={"gte":"2027-12-30", "lte":"2028-12-29"}), cp, 300
++        yield chain([first], cp, expiration_window={"gte":"bad", "lte":"bad"}), cp, 300
++        yield chain([first | {"bid": .9, "ask": 1.1}], cp, data_quality="EXECUTION_GRADE"), cp, 300
++        yield chain([first], cp, data_provider=None, data_feed=None), cp, 300
++
++
++def canonical(value):
++    if isinstance(value, float):
++        if math.isnan(value):
++            return "NaN"
++        return round(value, 12)
++    if isinstance(value, list):
++        return [canonical(v) for v in value]
++    if isinstance(value, dict):
++        return {k:canonical(v) for k,v in value.items()}
++    return value
++
++
++def digest_cases(selector):
++    values = [
++        canonical(selector(c, "BULL" if cp == "C" else "BEAR", budget))
++        for c, cp, budget in golden_cases()
++    ]
++    return len(values), hashlib.sha256(
++        json.dumps(values, sort_keys=True, separators=(",", ":")).encode()
++    ).hexdigest()
++
++
++class TestOptionsSelectionResident(unittest.TestCase):
++    def setUp(self):
++        for context in (patch.object(options_engine, "date", FrozenDate),
++                        patch.dict(os.environ, {}, clear=True)):
++            context.start()
++            self.addCleanup(context.stop)
++
++    def test_complete_legacy_renderer_and_selection_golden(self):
++        # Computed from exact J95 public entry point, not J96.
++        # pandas 3 changed inferred string/null semantics; retain the exact
++        # oracle for both supported dependency generations.
++        digests = {
++            "standard": (
++                "efca2abe32c6483587fc43083f981482a2fe2a449440e530399bcdcb3f738626",
++                "2b1765f5322664dc4c286799c96824423c7129bb319046353296e448efe5a82d",
++            ),
++            "paper_scout": (
++                "a1909987de591103cf9107ba54e1b5498484856d5863413908dedfa4bdfcd2a1",
++                "49e34e5aed26cc8f4faae76bfdac8060f26d3e282db4e1328762f6a2be4b2576",
++            ),
++        }
++        generation = int(pd.__version__.split(".")[0]) >= 3
++        for mode, digest in digests.items():
++            with self.subTest(mode=mode):
++                os.environ["OPTIONS_FILTER_POLICY"] = mode
++                self.assertEqual(digest_cases(options_engine.find_best_contract), (104, digest[generation]))
++
++    def test_84_contract_selection_does_not_use_frame_apply_or_sort(self):
++        rows = [quote(round(8+j*.05, 2), dte=(21,28,35,42,49)[j%5])
++                for j in range(84)]
++        with patch.object(pd.DataFrame, "apply", side_effect=RuntimeError("avoidable frame traversal")),              patch.object(pd.DataFrame, "sort_values", side_effect=RuntimeError("avoidable full sort")):
++            result = options_engine.find_best_contract(chain(rows), "BULL")
++        self.assertIsNotNone(result)
++        self.assertEqual(len(result["selection_alternatives"]), 5)
++        self.assertEqual(result["selection_tier"], "POLICY_ELIGIBLE")
++
++    def test_nullable_integer_greeks_preserve_fail_closed(self):
++        c = chain([quote(delta=0), quote(11., delta=1)])
++        c["calls"]["delta"] = c["calls"]["delta"].astype("Int64")
++        self.assertIsNone(options_engine.find_best_contract(c, "BULL"))
++
++    def test_extension_float32_greeks_keep_original_score_precision(self):
++        c = chain([quote(delta=0), quote(11., delta=1)])
++        c["calls"]["delta"] = c["calls"]["delta"].astype("Float32")
++        result = options_engine.find_best_contract(c, "BULL")
++        expected = .130000023841858 if int(pd.__version__.split(".")[0]) >= 3 else .13000000000000017
++        self.assertAlmostEqual(result["selection_score"], expected, places=12)
++
++    def test_boolean_greek_preserves_legacy_malformed_behavior(self):
++        c = chain([quote(delta=True)])
++        result = options_engine.find_best_contract(c, "BULL")
++        if int(pd.__version__.split(".")[0]) >= 3:
++            self.assertIsNone(result)
++        else:
++            self.assertIsNotNone(result)
++
++    def test_original_frames_and_quote_receipts_unchanged(self):
++        c = chain([quote(delta=0), quote(11., delta=None)])
++        original = c["calls"].copy(deep=True)
++        result = options_engine.find_best_contract(c, "BULL")
++        self.assertEqual(result["quote_time"], "2026-12-30T13:01:00Z")
++        self.assertTrue(result["delta_estimated"])
++        pd.testing.assert_frame_equal(c["calls"], original)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/backend/tests/test_options_throttle_provenance_j96.py b/backend/tests/test_options_throttle_provenance_j96.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_options_throttle_provenance_j96.py
+@@ -0,0 +1,36 @@
++"""Exercise real candidate allocation against saved legacy/verified throttle rows."""
++import pytest
++from datetime import datetime,timezone
++from test_options_pm_structure_j95 import state
++from services import options_desk as desk, expectancy_ledger
++from test_expectancy_j96 import trade, book
++from unittest.mock import patch
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('variant,expected', [('legacy',1.),('wrong_lane',1.),('bad_sample',1.),('wrong_policy',1.),('forged_basis',1.),('mutated_order',1.),('valid',.5)])
++async def test_saved_throttle_provenance_cannot_change_candidate_budget_without_matched_fills(monkeypatch,variant,expected):
++    scan,pm,db,_=state(monkeypatch,['CALL_ALLOWED']*3)
++    first=await desk.build_candidates(limit=84,persist=False,scan=scan,pm_recommendations=pm)
++    lane=first['candidates'][0]['strategy_lane']['lane']
++    saved_db=book()
++    with patch.object(expectancy_ledger,'get_db',return_value=saved_db):
++        for i in range(20):
++            await expectancy_ledger.record_closed_trade(trade(i,price=1.225,strategy_lane={'lane':lane}))
++        generated=await expectancy_ledger.check_lane_throttle()
++    item=generated['throttles'][lane]
++    samples=item['stats']
++    multiplier=item['multiplier']
++    if variant=='legacy': samples.pop('basis')
++    if variant=='wrong_lane': samples['strategy_lane']='FOREIGN'
++    if variant=='bad_sample': samples['sample_size']=True
++    if variant=='wrong_policy': multiplier=0.
++    if variant=='forged_basis': samples.pop('matched_fill_receipts')
++    if variant=='mutated_order': next(iter(samples['matched_fill_receipts'].values()))['exit']['id']='foreign'
++    db.options_lane_throttle.rows.append({'_id':'latest','generated_at':datetime.now(timezone.utc).isoformat(),
++                                         'throttles':{lane:{'multiplier':multiplier,'stats':samples}}})
++    result=await desk.build_candidates(limit=84,persist=False,scan=scan,pm_recommendations=pm)
++    assert len(result['candidates'])==len(first['candidates'])==3
++    for old,new in zip(first['candidates'],result['candidates']):
++        assert new['risk_budget']==old['risk_budget']*expected
++        assert new['risk_policy']['lane_throttle_multiplier']==expected
++        assert new['risk_policy']['lane_throttle_receipt_status']==('MATCHED_RETURNED_FILL_ORDERS' if variant=='valid' else 'UNVERIFIED_NEUTRAL_FALLBACK')
+diff --git a/backend/tests/test_pharma_admission_j96.py b/backend/tests/test_pharma_admission_j96.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_pharma_admission_j96.py
+@@ -0,0 +1,69 @@
++"""Native calendar rows are discovery records, not timeless authorizations."""
++from datetime import datetime, timedelta, timezone
++from unittest.mock import AsyncMock
++import pytest
++from services import discovery_evidence as de, strategy_screeners as ss, portfolio_manager as pm
++from services.pharma_event_identity import event_key
++
++NOW=datetime(2026,12,30,16,tzinfo=timezone.utc)
++
++def row(ticker="SYN", day="2027-01-20", **extra):
++    item={"ticker":ticker,"drug":"TrialDrug","pdufa_date":day,"binary_event_score":80,
++          "price":10,"current_price":10,"source":"fixture","target_blended":15,"stop_loss":9,
++          "signals":["PHARMA_PDUFA"],"evaluated_at":NOW.isoformat(),**extra}
++    item.setdefault("pharma_event_key",event_key(item))
++    return item
++
++async def make(rows):
++    return await ss._pharma_rows([],pharma_result={"results":rows})
++
++@pytest.fixture(autouse=True)
++def offline(monkeypatch):
++    monkeypatch.setattr(ss,"_now",lambda:NOW)
++    async def marks(rows):
++        for entry in rows:
++            entry.update(price=10,mark_refresh_status="VERIFIED_PUBLIC_MARK",
++                         price_source="public_quote",price_timestamp=NOW.isoformat(),quote_age_seconds=0)
++    monkeypatch.setattr(de,"refresh_marks",marks)
++    monkeypatch.setattr(de,"enrich",AsyncMock())
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad",[
++    row(day="2026-12-29"),
++    row(day="2027-01-20junk"),
++    row(day=None),
++    row(pharma_event_key="contradictory"),
++    row(event_identity_status="LEGACY_UNVERIFIED"),
++    row(evaluated_at=(NOW+timedelta(seconds=1)).isoformat()),
++])
++async def test_blocked_calendar_remains_discovery_but_cannot_lend_score(bad):
++    built,=await make([bad])
++    assert built["ticker"]==bad["ticker"] and built["read_only"] and not built["pm_routable"]
++    assert built["strategy_scanner"]["read_only"] and not built["strategy_scanner"]["pm_routable"]
++    assert pm._merge_strategy_rows([], [built],serial_admission_at=NOW)==[]
++
++@pytest.mark.asyncio
++async def test_valid_current_calendar_and_cross_lane_isolation():
++    valid,=await make([row()])
++    assert valid["pm_routable"] and not valid["read_only"]
++    assert pm._merge_strategy_rows([], [valid],serial_admission_at=NOW)
++    late=datetime(2027,1,21,16,tzinfo=timezone.utc)
++    assert pm._merge_strategy_rows([], [valid],serial_admission_at=late)==[]
++    core={"ticker":"SYN","price":10,"trade_score":8,"signals":["CORE"]}
++    merged,=pm._merge_strategy_rows([core],[valid],serial_admission_at=late)
++    assert merged["signals"]==["CORE"] and merged["trade_score"]==8
++
++@pytest.mark.asyncio
++async def test_legacy_attached_flag_cannot_bypass_existing_gate():
++    old=ss._base_row(row=row(day="2026-12-29"),family="PHARMA",lane="FDA_CALENDAR",
++                     screener_id="pharma_calendar",score=90)
++    assert old["pm_routable"]
++    assert pm._merge_strategy_rows([], [old],serial_admission_at=NOW)==[]
++
++@pytest.mark.asyncio
++async def test_same_day_unbound_but_exact_calendar_shape_and_missing_clock_are_not_new_vetoes():
++    raw=row(day=NOW.date().isoformat(),evaluated_at=None)
++    raw.pop("pharma_event_key")
++    built,=await make([raw])
++    assert built["pm_routable"] and not built["read_only"]
++    assert pm._merge_strategy_rows([], [built],serial_admission_at=NOW)
+diff --git a/backend/tests/test_weekly_learning_shadow.py b/backend/tests/test_weekly_learning_shadow.py
+--- a/backend/tests/test_weekly_learning_shadow.py
++++ b/backend/tests/test_weekly_learning_shadow.py
+@@ -135,14 +135,19 @@
+     for i in range(count):
+         db.tf_trades.rows.append({
+             "ticker": f"TEST{i}", "status": "CLOSED", "signal_combo": ["SIGNAL"],
++            "client_order_id": f"floor-{i}", "broker_base": "https://paper-api.alpaca.markets",
++            "fill_truth_status": "verified_alpaca_sell_fill", "fill_truth_source": "alpaca_orders",
++            "learning_excluded": False, "closed_at": f"2026-09-01T00:{i%60:02}:00Z",
+             "realized_pct": -20, "limit_price": 100, "trade_score": 22,
+             "fill_status": "FILLED", "fill_seconds": 5,
+             "stop_breakdown": {"sector": "tech", "score_tier": "20-24"},
+             "entry_price_ref": 100, "lowest_price_reached": 80, "stop_pct": 0.05,
+         })
+         db.tf_phase_outcomes.rows.append({
+-            "signal_combo": ["SIGNAL"], "phase2_hit": True,
+-            "final_realized_pct": 30, "peak_gain_pct": 100,
++            "signal_combo": ["SIGNAL"], "phase2_hit": False,
++            "parent_client_order_id": f"floor-{i}", "ticker": f"TEST{i}",
++            "broker_base": "https://paper-api.alpaca.markets",
++            "final_realized_pct": -20, "peak_gain_pct": 100,
+             "phase3": {"realized_pct_on_slice": 20},
+         })
+     db.tf_trades.rows.extend([
