@@ -1,0 +1,1831 @@
+diff --git a/backend/services/accountant_research.py b/backend/services/accountant_research.py
+--- a/backend/services/accountant_research.py
++++ b/backend/services/accountant_research.py
+@@ -237,6 +237,10 @@
+         "source_integrity": {
+             key: integrity.get(key) for key in ("source_grade", "ok", "quality", "warnings", "generated_at")
+         } if integrity else {},
++        "primary_numeric_evidence": {
++            "status": "UNKNOWN", "reason": "V2 compact report has no issuer-bound accession/unit/period numeric receipt",
++            "facts": None, "research_only": True, "decision_authority": DECISION_AUTHORITY,
++        },
+         "provenance": {
+             "packet_version": packet.get("packet_version"),
+             "packet_id": packet.get("packet_id"),
+diff --git a/backend/services/congress.py b/backend/services/congress.py
+--- a/backend/services/congress.py
++++ b/backend/services/congress.py
+@@ -1,25 +1,22 @@
+-"""Congressional trading signal — CONGRESSIONAL_BUY (+3 if committee match, +1 otherwise).
++"""Congressional disclosures and explicitly unverified research fixtures.
+ 
+-Public free congressional data sources have largely shifted to paid APIs (Quiver,
+-CapitolTrades, Finbrain). The official House Clerk only ships PDFs. Until the
+-user adds a paid key, we use a curated public-domain dataset of recently
+-disclosed trades (sourced from publicly known PTR filings) so the feature
+-exercises end-to-end. Swap `_load_dataset()` for any live source later.
++The retained curated examples have no primary PTR document, publication
++timestamp, or dated committee-membership receipt. They cannot establish
++point-in-time evidence or contribute an active strategy signal. No live
++disclosure feed is configured here; its coverage is UNKNOWN, not verified empty.
+ """
+ from __future__ import annotations
+ import logging
++import os
+ from datetime import datetime, timedelta, timezone
+ from typing import Any
+ 
+-from .db import get_db
+ 
+ logger = logging.getLogger(__name__)
+ 
+ 
+-# Curated public-domain dataset — all entries are real disclosed trades from
+-# the last ~30 days as of build time. Update by replacing this list or wiring
+-# a live API key (Finnhub paid, Quiver, etc.). Fields: name, chamber, ticker,
+-# tx_type, amount_min, amount_max, tx_date.
++# Legacy examples, unverified against primary public disclosure records.
++# Preserve for explicit synthetic research; never promote to live trade evidence.
+ _CURATED: list[dict[str, Any]] = [
+     {"name": "Nancy Pelosi", "chamber": "House", "ticker": "NVDA", "tx_type": "Purchase", "amount_min": 1_000_000, "amount_max": 5_000_000, "tx_date": "2026-04-22"},
+     {"name": "Michael McCaul", "chamber": "House", "ticker": "LMT", "tx_type": "Purchase", "amount_min": 50_000, "amount_max": 100_000, "tx_date": "2026-04-18"},
+@@ -112,50 +109,76 @@
+     return False, sector
+ 
+ 
++def disclosure_coverage() -> dict[str, Any]:
++    return {
++        "status": "UNKNOWN",
++        "reason": "NO_VERIFIED_DISCLOSURE_SOURCE",
++        "verified_row_count": 0,
++        "complete": False,
++    }
++
++
+ async def fetch_recent_buys(days: int = 30) -> list[dict[str, Any]]:
+-    """Returns recent congressional purchases enriched with committee match."""
+-    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).date()
+-    out: list[dict[str, Any]] = []
+-    # Curated examples are not a live disclosure feed.
+-    import os
++    """Public display/strategy contract: verified disclosures only.
++
++    The previous opt-in env flag cannot turn unverified examples into
++    verified disclosure rows. Keep the list shape for existing API clients.
++    """
++    return []
++
++
++def research_fixture_buys(days: int = 30, *, as_of: datetime | None = None) -> list[dict[str, Any]]:
++    """Explicit local-only replay with no active score or public-time claim.
++
++    Transaction dates are not publication dates. The fixture window describes
++    transaction dates only; it must not be used as an actionable as-of replay.
++    """
+     if os.getenv("CONGRESS_FIXTURE_REPLAY", "false").lower() != "true":
+         return []
++    day = (as_of or datetime.now(timezone.utc)).date()
++    cutoff = day - timedelta(days=max(0, days))
++    out: list[dict[str, Any]] = []
++    seen = set()
+     for r in _CURATED:
+-        if "Purchase" not in r.get("tx_type", ""):
++        if str(r.get("tx_type", "")).strip().casefold() != "purchase":
+             continue
+         try:
+             d = datetime.fromisoformat(r["tx_date"]).date()
+-        except Exception:
++            key = (r["name"].strip().casefold(), r["chamber"].strip().casefold(),
++                   r["ticker"].strip().upper(), d, r["amount_min"], r["amount_max"])
++        except (AttributeError, ValueError, TypeError, KeyError):
+             continue
+-        if d < cutoff:
++        if not cutoff <= d <= day or not all(key[:3]) or key in seen:
+             continue
++        seen.add(key)
+         is_match, sector = _is_committee_match(r["name"], r["ticker"])
+         out.append({
+             **r,
+-            "committee_match": is_match,
++            "committee_match": None,
+             "sector": sector,
+-            "committees": COMMITTEE_MAP.get(r["name"], []),
+-            "weight_points": 3 if is_match else 1,
++            "committees": [],
++            "weight_points": 0,
++            "fixture_committee_match": is_match,
++            "fixture_committee_membership_verified": False,
++            "fixture_historical_weight_points": 3 if is_match else 1,
++            "source": "LEGACY_UNVERIFIED_FIXTURE",
++            "research_only": True,
++            "disclosed_at": None,
++            "primary_receipt": None,
++            "coverage_status": "UNKNOWN",
+         })
+-    out.sort(key=lambda x: x["tx_date"], reverse=True)
+-    return out
++    return sorted(out, key=lambda x: x["tx_date"], reverse=True)
+ 
+ 
+ async def detect_congress_signals() -> dict[str, Any]:
+-    """Aggregate by ticker → list of buyers; return signals + per-ticker info."""
+-    buys = await fetch_recent_buys(days=30)
+-    by_ticker: dict[str, dict[str, Any]] = {}
+-    for b in buys:
+-        t = b["ticker"].upper()
+-        x = by_ticker.setdefault(t, {"ticker": t, "buys": [], "max_weight": 0, "any_match": False})
+-        x["buys"].append(b)
+-        x["max_weight"] = max(x["max_weight"], b["weight_points"])
+-        x["any_match"] = x["any_match"] or b["committee_match"]
++    """No active source is available. Preserve explicit research separately.
+ 
+-    # Persist to DB for /congress and dashboard panel
+-    db = get_db()
+-    if buys:
+-        await db.congress_trades.delete_many({"refreshed": True})  # stale snapshot
+-        await db.congress_trades.insert_many([{**b, "refreshed": True} for b in buys])
+-
+-    return {"by_ticker": by_ticker, "all_buys": buys}
++    Scanner consumes by_ticker, so fixture rows must never enter that map.
++    Do not write/delete retained disclosures: we have no verified census.
++    """
++    return {
++        "by_ticker": {},
++        "all_buys": [],
++        "coverage": disclosure_coverage(),
++        "research_fixtures": research_fixture_buys(),
++    }
+diff --git a/backend/services/free_data.py b/backend/services/free_data.py
+--- a/backend/services/free_data.py
++++ b/backend/services/free_data.py
+@@ -871,8 +871,13 @@
+             return {"ok": False, "quality": "down", "status_code": status, "reason": text[:180]}
+         if _canonical_cik(data.get("cik")) != padded or not isinstance(data.get("facts"), dict):
+             return {"ok": False, "quality": "unverified", "reason": "SEC response identity or facts not verified"}
++        # Same HTTP response, separately validated primary evidence; no
++        # additional provider requests or reclassification of legacy ratios.
++        from .primary_facts_receipt import receipt
++        observed = datetime.now(timezone.utc)
+         summary = _summarize_companyfacts(data, padded)
+-        return {**summary, "identity_verified": True}
++        return {**summary, "identity_verified": True,
++                "primary_numeric_receipt": receipt(data, padded, observed)}
+     except Exception as exc:
+         return {"ok": False, "quality": "down", "reason": str(exc)[:180]}
+ 
+@@ -1102,7 +1107,15 @@
+     if _usable(sec) and (not isinstance(sec.get("metrics"), dict) or not isinstance(sec.get("ratios"), dict)):
+         sec = _failed_identity(t, "SEC chart metrics receipt malformed")
+     if not _usable(sec):
+-        sec = {**sec, "metrics": {}, "ratios": {}}
++        sec = {**sec, "metrics": {}, "ratios": {}, "primary_numeric_receipt": None}
++    primary = sec.get("primary_numeric_receipt")
++    if (isinstance(primary, dict) and primary.get("version") == "SEC_PRIMARY_NUMERIC_V1"
++            and primary.get("issuer_cik") == _canonical_cik(lookup.get("cik"))
++            and primary.get("research_only") is True and primary.get("execution_allowed") is False
++            and primary.get("decision_authority") == "NONE" and _usable(sec)):
++        sec = {**sec, "primary_numeric_receipt": {**primary, "ticker_at_lookup": t}}
++    else:
++        sec = {**sec, "primary_numeric_receipt": None}
+     payload["sec"]["companyfacts"] = sec
+     alpha = payload["alpha_vantage"]
+     if not (_usable(alpha) and _bound_symbol(alpha.get("ticker"), t)
+diff --git a/backend/services/lottery.py b/backend/services/lottery.py
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -298,9 +298,64 @@
+         return None
+ 
+ 
++def _dilution_document_context(row: dict[str, Any], ticker: str, checked_at: datetime) -> dict[str, Any]:
++    """Describe retained financing metadata, never infer a completed sale.
++
++    The current SEC feed does not supply a primary transaction receipt.
++    A local 90-day ingestion window and a ticker map are not an issuance
++    date or verified issuer identity. Keep the old caution policy separate.
++    """
++    from .sec_filings import _archive_identity, _form_name
++    from .lottery_risk_evidence import stamp
++
++    archive_cik, accession = _archive_identity(row.get("link"))
++    form = _form_name(str(row.get("form") or ""))
++    title = str(row.get("title") or "")
++    actual_form = _form_name(title.partition(" - ")[0])
++    identifiers = re.findall(r"\(([0-9]{10})\)", title)
++    title_role_match = re.search(r"\(([0-9]{10})\)\s*\((Issuer|Subject|Reporting|Filer)\)", title, re.I)
++    title_role = title_role_match.group(2).upper() if title_role_match else None
++    form_kind = (
++        "REGISTRATION_DOCUMENT" if form in {"S-1", "S-1/A", "S-3", "S-3/A"}
++        else "PROSPECTUS_DOCUMENT" if form and form.startswith("424B")
++        else "OFFERING_COMMUNICATION" if form == "FWP" else "TITLE_KEYWORD_MATCH"
++    )
++    issuer_context = bool(
++        accession and accession == row.get("accession")
++        and archive_cik == row.get("issuer_cik") == row.get("cik")
++        and identifiers == [archive_cik] and title_role == row.get("filing_context_role")
++        and row.get("ticker") == ticker
++        and row.get("issuer_status") == "TITLE_ROLE_IDENTIFIED"
++        and row.get("ticker_basis") == "CURRENT_CIK_MAP_ONLY"
++        and row.get("filing_context_role") in {None, "ISSUER", "SUBJECT", "FILER"}
++        and form == actual_form and row.get("form_status") == "TITLE_IDENTIFIED"
++        and form_kind != "TITLE_KEYWORD_MATCH"
++    )
++    observed = stamp(row.get("created_at"))
++    feed_time = stamp(row.get("feed_updated_at"))
++    accepted = stamp(row.get("accepted_at"))
++    cutoff = checked_at - timedelta(days=90)
++    date_status = ("PRIMARY_ACCEPTANCE_RETAINED" if issuer_context and observed and accepted
++                   and row.get("acceptance_status") == "VERIFIED_PRIMARY_ACCEPTANCE"
++                   and cutoff <= accepted <= observed <= checked_at
++                   else "FEED_TIME_ONLY" if observed and feed_time
++                   and cutoff <= feed_time <= observed <= checked_at
++                   else "UNVERIFIED_DATE")
++    return {
++        "document_kind": form_kind,
++        "identity_status": "ARCHIVE_TITLE_CONTEXT_CURRENT_MAP_ONLY" if issuer_context else "UNVERIFIED_ISSUER_CONTEXT",
++        "date_status": date_status,
++        "archive_accession": accession,
++        "primary_acceptance_at": accepted.isoformat() if date_status == "PRIMARY_ACCEPTANCE_RETAINED" else None,
++        "feed_time_at": feed_time.isoformat() if date_status == "FEED_TIME_ONLY" else None,
++        "issuance_status": "UNKNOWN_PRIMARY_TRANSACTION_NOT_RETAINED",
++    }
++
++
+ async def _dilution_flag(ticker: str) -> dict[str, Any]:
+     db = get_db()
+-    cutoff = (_now() - timedelta(days=90)).isoformat()
++    checked_at = _now()
++    cutoff = (checked_at - timedelta(days=90)).isoformat()
+     forms = ["S-1", "S-3", "424B1", "424B2", "424B3", "424B4", "424B5", "424B7", "424B8", "FWP"]
+     rows = await db.sec_filings.find(
+         {
+@@ -308,27 +363,35 @@
+             "$or": [{"form": {"$in": forms}}, {"title": {"$regex": "ATM|offering|prospectus", "$options": "i"}}],
+             "created_at": {"$gte": cutoff},
+         },
+-        {"_id": 0, "form": 1, "filing_date": 1, "created_at": 1, "title": 1, "url": 1},
++        {"_id": 0, "form": 1, "filing_date": 1, "created_at": 1, "title": 1, "url": 1,
++         "ticker": 1, "link": 1, "accession": 1, "cik": 1, "issuer_cik": 1,
++         "issuer_status": 1, "ticker_basis": 1, "filing_context_role": 1,
++         "form_status": 1, "feed_updated_at": 1, "accepted_at": 1, "acceptance_status": 1},
+     ).sort("created_at", -1).to_list(5)
+     return {
+         "active": bool(rows),
+         "penalty": 25 if rows else 0,
+-        "forms": rows,
+-        "label": "DILUTION WATCH" if rows else "NO_LOCAL_MATCH",
++        "forms": [{**row, "document_context": _dilution_document_context(row, ticker, checked_at)}
++                  for row in rows],
++        "label": "FINANCING DOCUMENT WATCH" if rows else "NO_LOCAL_MATCH",
+         "coverage_status": "UNVERIFIED_LOCAL_QUERY",
+-        "lookup_at": _now().isoformat(),
+-        "coverage_note": "No match in retained filings is not an independently complete filing census.",
++        "issuance_status": "UNKNOWN_PRIMARY_TRANSACTION_NOT_RETAINED",
++        "confirmed_issuance": None,
++        "penalty_basis": "LEGACY_FINANCING_PRECAUTION" if rows else "NO_LOCAL_MATCH_NOT_CLEARANCE",
++        "lookup_at": checked_at.isoformat(),
++        "coverage_note": "Retained document matches are precautionary, not proof of issuance. No match is not a complete filing census.",
+     }
+ 
+ 
+ def _catalyst_score(row: dict[str, Any]) -> tuple[float, list[str]]:
+-    signals = {v.upper() for v in signal_labels.labels(row.get("signals"))}
++    from .usaspending import exclude_unverified_award_signals, unverified_award_context
++    signals = {v.upper() for v in exclude_unverified_award_signals(signal_labels.labels(row.get("signals")), row)}
+     chips: list[str] = []
+     score = 0.0
+     if row.get("pharma") or "PHARMA_PDUFA" in signals or "PDUFA" in signals:
+         score = max(score, 25.0)
+         chips.append("PHARMA/FDA")
+-    if row.get("contract") or row.get("contracts") or "CONTRACT_SURGE" in signals:
++    if not unverified_award_context(row) and (row.get("contract") or row.get("contracts") or "CONTRACT_SURGE" in signals):
+         score = max(score, 20.0)
+         chips.append("CONTRACT")
+     if row.get("pead") or row.get("earnings_this_week") or "UPCOMING_EARNINGS" in signals:
+@@ -803,7 +866,7 @@
+     dilution = await _dilution_flag(scored["ticker"])
+     scored["dilution"] = dilution
+     if dilution.get("active"):
+-        scored["penalties"].append({"key": "dilution", "label": "Offering/ATM shelf", "points": 25})
++        scored["penalties"].append({"key": "dilution", "label": "Financing-document precaution (issuance unverified)", "points": 25})
+         scored["score"] = max(0, round(scored["score"] - 25, 1))
+         scored["tier"] = tier_for(scored["score"])
+         scored["eligible"] = scored["score"] >= 60 and (halted is None or scored["ticker"] not in halted)
+diff --git a/backend/services/lottery_risk_evidence.py b/backend/services/lottery_risk_evidence.py
+--- a/backend/services/lottery_risk_evidence.py
++++ b/backend/services/lottery_risk_evidence.py
+@@ -92,7 +92,7 @@
+             gaps.append(key)
+     dilution=row.get("dilution") or {}
+     # Local query with no recent match is not a complete verified filings census.
+-    if dilution.get("active") is not True and dilution.get("coverage_status")!="VERIFIED_COMPLETE":
++    if dilution.get("coverage_status")!="VERIFIED_COMPLETE":
+         gaps.append("dilution_coverage")
+     return gaps
+ 
+diff --git a/backend/services/options_desk.py b/backend/services/options_desk.py
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -1295,10 +1295,11 @@
+     scan: dict[str, Any] | None = None,
+     pm_recommendations: list[dict[str, Any]] | None = None,
+ ) -> dict[str, Any]:
+-    from . import portfolio_manager, strategy_screeners
++    from . import portfolio_manager, strategy_screeners, strategy_contracts
+ 
+     db = get_db()
+     authoritative_pm = pm_recommendations is not None
++    row_by_ticker = {}
+     if scan is None:
+         scan = await db.scan_results.find_one({}, {"_id": 0}, sort=[("finished_at", -1)])
+     if authoritative_pm:
+@@ -1516,6 +1517,9 @@
+             "cycle_id": (scan or {}).get("cycle_id") if authoritative_pm else None,
+             "strategy_screeners_generated_at": strategy_payload.get("generated_at"),
+             "generated_at": _now(),
++            "shadow_source_receipt": strategy_contracts.desk_source_receipt(
++                row_by_ticker.get(ticker) if authoritative_pm else None, pm_row, execution_view or opts
++            ),
+         }
+         try:
+             from . import options_contract_learning
+diff --git a/backend/services/portfolio_manager.py b/backend/services/portfolio_manager.py
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -122,7 +122,8 @@
+ 
+ 
+ def _signals(row: dict[str, Any]) -> list[str]:
+-    return sorted(signal_labels.selected(row)[0])
++    from .usaspending import exclude_unverified_award_signals
++    return sorted(exclude_unverified_award_signals(signal_labels.selected(row)[0], row))
+ 
+ 
+ def _is_lottery_row(row: dict[str, Any]) -> bool:
+@@ -311,10 +312,12 @@
+ 
+ 
+ def _has_anchor_signal(signals: list[str], row: dict[str, Any]) -> bool:
+-    sig_text = " ".join(str(s).lower() for s in signals)
++    from .usaspending import exclude_unverified_award_signals, unverified_award_context
++    unverified_award = unverified_award_context(row)
++    sig_text = " ".join(str(s).lower() for s in exclude_unverified_award_signals(signals, row))
+     if any(k in sig_text for k in ["insider", "contract", "gov", "pead", "post_earnings"]):
+         return True
+-    if row.get("insider_summary") or row.get("gov_summary") or row.get("contracts"):
++    if row.get("insider_summary") or (not unverified_award and (row.get("gov_summary") or row.get("contracts"))):
+         return True
+     pead = row.get("pead") or {}
+     return bool(pead.get("active"))
+diff --git a/backend/services/primary_facts_receipt.py b/backend/services/primary_facts_receipt.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/primary_facts_receipt.py
+@@ -0,0 +1,128 @@
++"""Research-only point-in-time receipt from an already received SEC companyfacts body.
++
++It is not a valuation model, not a complete filing census and never supplies
++PM score or order authority. Dates without an acceptance clock are deliberately
++eligible only on dates after filing. No network call or storage mutation.
++"""
++from __future__ import annotations
++
++from datetime import date, datetime, timezone
++import math
++import re
++from typing import Any
++
++VERSION = "SEC_PRIMARY_NUMERIC_V1"
++
++# Restricted exact concepts, not guesses about equivalents or total debt.
++# Period-specific observations are not annualized or combined into TTM.
++CONCEPTS = {
++    "assets": ("us-gaap", ("Assets",), "USD", ("instant",)),
++    "liabilities": ("us-gaap", ("Liabilities",), "USD", ("instant",)),
++    "current_assets": ("us-gaap", ("AssetsCurrent",), "USD", ("instant",)),
++    "current_liabilities": ("us-gaap", ("LiabilitiesCurrent",), "USD", ("instant",)),
++    "cash": ("us-gaap", ("CashAndCashEquivalentsAtCarryingValue",), "USD", ("instant",)),
++    "equity": ("us-gaap", ("StockholdersEquity",), "USD", ("instant",)),
++    "shares": ("dei", ("EntityCommonStockSharesOutstanding",), "shares", ("instant",)),
++    "revenue": ("us-gaap", ("RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet"), "USD", ("quarter", "annual")),
++    "net_income": ("us-gaap", ("NetIncomeLoss",), "USD", ("quarter", "annual")),
++    "operating_income": ("us-gaap", ("OperatingIncomeLoss",), "USD", ("quarter", "annual")),
++    "eps_basic": ("us-gaap", ("EarningsPerShareBasic",), "USD/shares", ("quarter", "annual")),
++    "operating_cash_flow": ("us-gaap", ("NetCashProvidedByUsedInOperatingActivities",), "USD", ("quarter", "annual", "year_to_date")),
++}
++
++
++def _day(raw: Any) -> date | None:
++    if not isinstance(raw, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
++        return None
++    try:
++        return date.fromisoformat(raw)
++    except ValueError:
++        return None
++
++
++def _finite(value: Any) -> bool:
++    if type(value) not in (int, float):
++        return False
++    try:
++        return math.isfinite(value)
++    except OverflowError:
++        return False
++
++
++def _period(start: date | None, end: date) -> str | None:
++    if start is None:
++        return "instant"
++    days = (end - start).days + 1
++    if 70 <= days <= 110:
++        return "quarter"
++    if 330 <= days <= 400:
++        return "annual"
++    if 160 <= days <= 300:
++        return "year_to_date"
++    return None
++
++
++def _cik(value: Any) -> str | None:
++    if isinstance(value, bool) or not isinstance(value, (str, int)):
++        return None
++    raw = str(value)
++    return raw.zfill(10) if re.fullmatch(r"\d{1,10}", raw) and int(raw) > 0 else None
++
++
++def receipt(body: dict[str, Any], cik: str, observed_at: datetime) -> dict[str, Any]:
++    if observed_at.tzinfo is None or observed_at.utcoffset() is None:
++        raise ValueError("aware observation clock required")
++    observed_at = observed_at.astimezone(timezone.utc)
++    issuer = _cik(cik)
++    identity_ok = issuer is not None and _cik(body.get("cik")) == issuer and isinstance(body.get("facts"), dict)
++    facts = body["facts"] if identity_ok else {}
++    entries = {}
++    for metric, (taxonomy, tags, unit, periods) in CONCEPTS.items():
++        slots: dict[str, list[dict[str, Any]]] = {kind: [] for kind in periods}
++        tax = facts.get(taxonomy)
++        for tag in tags:
++            node = tax.get(tag) if isinstance(tax, dict) else None
++            units = node.get("units") if isinstance(node, dict) else None
++            rows = units.get(unit) if isinstance(units, dict) else None
++            for row in rows if isinstance(rows, list) else []:
++                if not isinstance(row, dict):
++                    continue
++                end, filed, start = _day(row.get("end")), _day(row.get("filed")), _day(row.get("start"))
++                value, accn, form = row.get("val"), row.get("accn"), row.get("form")
++                if (not end or not filed or end > filed or filed >= observed_at.date()
++                    or ("start" in row and start is None)
++                    or not _finite(value)
++                    or not isinstance(accn, str) or not re.fullmatch(r"\d{10}-\d{2}-\d{6}", accn)
++                    or form not in ("10-K", "10-K/A", "10-Q", "10-Q/A", "20-F", "20-F/A", "40-F", "40-F/A")):
++                    continue
++                kind = _period(start, end)
++                if kind not in slots:
++                    continue
++                evidence = {
++                    "issuer_cik": issuer, "taxonomy": taxonomy, "tag": tag, "unit": unit,
++                    "value": value, "period_start": start.isoformat() if start else None,
++                    "period_end": end.isoformat(), "filed_date": filed.isoformat(),
++                    "accession": accn, "form": form, "acceptance_time": None,
++                    "period_kind": kind,
++                }
++                slots[kind].append(evidence)
++        entries[metric] = {}
++        for kind, candidates in slots.items():
++            if not candidates:
++                entries[metric][kind] = {"status": "UNKNOWN", "reason": "no_eligible_exact_fact" if identity_ok else "issuer_unverified", "fact": None}
++                continue
++            # Fiscal-year metadata is not a chronology key: later filings may
++            # repeat old periods. Select by exact period end, then filing date.
++            latest = max((row["period_end"], row["filed_date"]) for row in candidates)
++            tied = [row for row in candidates if (row["period_end"], row["filed_date"]) == latest]
++            if any(row != tied[0] for row in tied):
++                entries[metric][kind] = {"status": "UNKNOWN", "reason": "ambiguous_latest_fact", "fact": None}
++            else:
++                entries[metric][kind] = {"status": "OBSERVED", "fact": tied[0]}
++    return {
++        "version": VERSION, "source": "SEC EDGAR companyfacts", "issuer_cik": issuer if identity_ok else None,
++        "observed_at": observed_at.isoformat(), "available_date_policy": "filed_date_strictly_before_utc_observation_date",
++        "research_only": True, "execution_allowed": False, "decision_authority": "NONE",
++        "status": "ISSUER_BOUND" if identity_ok else "UNKNOWN", "facts": entries,
++        "limitations": "Received source snapshot only; no intraday filing acceptance, cross-currency conversion, TTM, market cap or complete history inferred.",
++    }
+diff --git a/backend/services/risk_target.py b/backend/services/risk_target.py
+--- a/backend/services/risk_target.py
++++ b/backend/services/risk_target.py
+@@ -138,6 +138,11 @@
+     if rev and big_amt and big_amt > 0.30 * rev:
+         score += 2
+         factors.append(f"Single contract ${big_amt/1e6:.0f}M >30% of TTM revenue")
++    elif rev and _mapping(gov).get("evidence_scope") == "AWARD_SEARCH_RESEARCH_ONLY":
++        precaution = positive(_mapping(gov).get("unverified_award_risk_amount"))
++        if precaution and precaution > 0.30 * rev:
++            score += 2
++            factors.append("Unverified award-size exposure (precaution; not confirmed revenue)")
+ 
+     beta = pne.number(fund.get("beta"))
+     if beta and beta > 1.5:
+diff --git a/backend/services/scanner.py b/backend/services/scanner.py
+--- a/backend/services/scanner.py
++++ b/backend/services/scanner.py
+@@ -107,7 +107,8 @@
+ 
+ def _merge_gov_signals(by_ticker: dict[str, dict[str, Any]],
+                         gov: dict[str, Any]) -> dict[str, dict[str, Any]]:
+-    for ticker, info in gov.get("by_ticker", {}).items():
++    for ticker, raw_info in gov.get("by_ticker", {}).items():
++        info = usaspending.research_award_context(raw_info)
+         x = by_ticker.setdefault(ticker, {"ticker": ticker, "signals": []})
+         for s in info.get("signals", []):
+             if s not in x["signals"] and s != "CONCENTRATION_WIN_PROVISIONAL":
+@@ -349,6 +350,7 @@
+         c["contracts_brief"] = [
+             {"agency": ct.get("agency"), "amount": ct.get("amount")}
+             for ct in (c.get("contracts") or [])[:2]
++            if not usaspending.unverified_award_context(c)
+         ]
+         enriched.append(c)
+     if candidates:
+@@ -705,7 +707,7 @@
+         keys = list(by_ticker.keys())
+         funds = await asyncio.gather(*[risk_target.fetch_fundamentals(t, retain_failure_evidence=True) for t in keys])
+         for ticker, fund in zip(keys, funds):
+-            info = by_ticker[ticker]
++            info = usaspending.research_award_context(by_ticker[ticker])
+             signals = [s for s in info.get("signals", []) if s != "CONCENTRATION_WIN_PROVISIONAL"]
+             # finalize concentration
+             if "CONCENTRATION_WIN_PROVISIONAL" in info.get("signals", []):
+diff --git a/backend/services/strategy_contracts.py b/backend/services/strategy_contracts.py
+--- a/backend/services/strategy_contracts.py
++++ b/backend/services/strategy_contracts.py
+@@ -7,20 +7,25 @@
+ from __future__ import annotations
+ 
+ from datetime import date, datetime
++import math
++import re
+ from typing import Any
+ 
+ from .db import get_db, stamped
+ from . import pnl_tracker, strategy_lifecycle
+ 
+ 
+-SHADOW_CONTRACT_VERSION = "strategy-shadow-contract-v1"
++SHADOW_CONTRACT_VERSION = "strategy-shadow-contract-v2"
+ MIN_DTE_BUFFER = 7
+ 
+ 
+ def _num(value: Any) -> float:
+     try:
+-        return float(value or 0)
+-    except (TypeError, ValueError):
++        if isinstance(value, bool):
++            return 0.0
++        n = float(value or 0)
++        return n if math.isfinite(n) else 0.0
++    except (TypeError, ValueError, OverflowError):
+         return 0.0
+ 
+ 
+@@ -36,18 +41,93 @@
+ 
+ 
+ def _target_assessment(row: dict[str, Any]) -> dict[str, Any]:
+-    entry = _num(row.get("price") or row.get("entry_price"))
++    entry = _num(row["price"] if "price" in row else row.get("entry_price"))
+     target = _num(row.get("target"))
+-    source = str(row.get("target_source") or "missing")
++    raw_source = row.get("target_source")
++    source = raw_source.strip() if isinstance(raw_source, str) and raw_source.strip() else "missing"
+     if bool(row.get("target_is_proxy")) or "proxy" in source.lower():
+         return {"status": "PROXY_REJECTED", "entry_price": entry or None, "target_price": target or None, "source": source}
+     if entry <= 0 or target <= 0:
+         return {"status": "INSUFFICIENT", "entry_price": entry or None, "target_price": target or None, "source": source}
+-    direction = str(row.get("direction") or row.get("options_direction") or "BULLISH").upper()
+-    valid_direction = target < entry if direction in {"BEARISH", "PUT"} else target > entry
++    if source.lower() in {"missing", "unknown", "none", "unavailable"} or any(
++        token in source.lower() for token in ("unverified", "pending", "unavailable", "requires_review")
++    ):
++        return {"status": "TARGET_SOURCE_UNVERIFIED", "entry_price": entry, "target_price": target, "source": source}
++    direction = _direction(row.get("direction") or row.get("options_direction") or "BULLISH")
++    valid_direction = (direction == "PUT" and target < entry) or (direction == "CALL" and target > entry)
+     if not valid_direction:
+         return {"status": "INVALID_DIRECTION", "entry_price": entry, "target_price": target, "source": source}
+-    return {"status": "VERIFIED", "entry_price": entry, "target_price": target, "source": source}
++    return {"status": "SOURCE_REPORTED", "entry_price": entry, "target_price": target, "source": source, "direction": direction}
++
++
++def _direction(value):
++    value = str(value or "").upper()
++    if value in {"CALL", "C", "BULL", "BULLISH"}:
++        return "CALL"
++    if value in {"PUT", "P", "BEAR", "BEARISH"}:
++        return "PUT"
++    return None
++
++
++def _stamp(value):
++    try:
++        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return dt if dt.tzinfo and dt.utcoffset() is not None else None
++    except (AttributeError, TypeError, ValueError, OverflowError):
++        return None
++
++
++def desk_source_receipt(source_row, pm_row, selected_opts):
++    """Diagnostic only: preserve the actual desk input, not a ticker lookup claim.
++
++    This does not establish DB readback or broker quote freshness.
++    """
++    source = source_row if isinstance(source_row, dict) else {}
++    scanner = source.get("strategy_scanner")
++    scanner = scanner if isinstance(scanner, dict) else {}
++    ref = source.get("_source_observation_ref")
++    return {
++        "version": "desk_source_receipt_v1",
++        "source_reference": dict(ref) if isinstance(ref, dict) else None,
++        "source_strategy_id": str(scanner.get("screener_id") or source.get("source_scan") or "CORE"),
++        "pm_lineage": pm_row.get("source_observation_lineage"),
++        "analysis_ticker": selected_opts.get("ticker") or selected_opts.get("analysis_ticker"),
++        "analysis_direction": selected_opts.get("direction"),
++        "native_analysis_lane": selected_opts.get("contract_analysis_lane"),
++        "native_source_lane": scanner.get("lane"),
++        "execution_effect": "none",
++    }
++
++
++def _binding(row, ticket, lineage, *, cycle_id, observed_at, desk_generated_at):
++    receipt = ticket.get("shadow_source_receipt")
++    if not isinstance(receipt, dict) or receipt.get("version") != "desk_source_receipt_v1":
++        return "TICKER_ONLY_UNVERIFIED"
++    if ticket.get("cycle_id") != cycle_id:
++        return "DESK_CYCLE_MISMATCH"
++    when, desk_when, finished = map(_stamp, (observed_at, ticket.get("generated_at"), desk_generated_at))
++    if not all((when, desk_when, finished)) or not when <= desk_when <= finished:
++        return "DESK_TIME_UNVERIFIED"
++    ref = lineage.get("reference")
++    if (
++        lineage.get("status") != "WRITE_ACKNOWLEDGED_READBACK_REQUIRED"
++        or not isinstance(ref, dict)
++        or receipt.get("source_reference") != ref
++        or receipt.get("pm_lineage") != row.get("source_observation_lineage")
++        or str(receipt.get("source_strategy_id") or "").lower() != _strategy_id(row)
++        or str(ref.get("screener_id") or "").lower() != _strategy_id(row)
++    ):
++        return "DESK_SOURCE_UNVERIFIED"
++    if receipt.get("analysis_ticker") != ref.get("ticker"):
++        return "DESK_ANALYSIS_IDENTITY_MISMATCH"
++    if str(row.get("scanner_family") or "").upper() == "OPTIONS" and (
++        not receipt.get("native_source_lane")
++        or receipt.get("native_analysis_lane") != receipt.get("native_source_lane")
++    ):
++        return "DESK_NATIVE_LANE_UNVERIFIED"
++    if _direction(receipt.get("analysis_direction")) != _direction(ticket.get("direction")):
++        return "DESK_DIRECTION_MISMATCH"
++    return "EXACT_SOURCE_RECEIPT_READBACK_REQUIRED"
+ 
+ 
+ def _expiration_days(instrument: dict[str, Any], observed_at: str | None) -> int | None:
+@@ -55,15 +135,18 @@
+     if not value:
+         return None
+     try:
+-        expiry = date.fromisoformat(str(value)[:10])
+-        observed = datetime.fromisoformat(str(observed_at or "").replace("Z", "+00:00")).date()
+-        return (expiry - observed).days
+-    except (TypeError, ValueError):
++        if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
++            return None
++        expiry = date.fromisoformat(value)
++        observed = _stamp(observed_at)
++        return (expiry - observed.date()).days if observed else None
++    except (TypeError, ValueError, OverflowError):
+         return None
+ 
+ 
+ def _contract_assessment(
+     row: dict[str, Any], lifecycle: dict[str, Any], target: dict[str, Any], ticket: dict[str, Any] | None, observed_at: str | None,
++    *, lineage: dict, cycle_id: str, desk_generated_at: str | None,
+ ) -> dict[str, Any]:
+     if not ticket:
+         return {"status": "NO_OPTIONS_DESK_TICKET", "execution_effect": "none"}
+@@ -87,7 +170,7 @@
+         "match_scope": "ticker_only",
+         "execution_effect": "none",
+     }
+-    if target.get("status") != "VERIFIED":
++    if target.get("status") != "SOURCE_REPORTED":
+         result["status"] = "TARGET_NOT_VERIFIED"
+         return result
+     if min_dte is None:
+@@ -100,28 +183,56 @@
+         result["status"] = "EXPIRATION_TOO_SHORT"
+         return result
+     strike = _num(result["strike"])
+-    option_type = str(result["option_type"] or "").upper()
+-    direction = str(row.get("direction") or row.get("options_direction") or "BULLISH").upper()
++    option_type = _direction(result["option_type"])
++    direction = target["direction"]
+     target_price = _num(target.get("target_price"))
+-    reachable = (
+-        not strike
+-        or not option_type
+-        or (option_type.startswith("C") and direction not in {"BEARISH", "PUT"} and target_price > strike)
+-        or (option_type.startswith("P") and direction in {"BEARISH", "PUT"} and target_price < strike)
+-    )
+-    if not reachable:
++    if result["kind"] != "single_leg":
++        result["status"] = "MULTILEG_GEOMETRY_UNVERIFIED"
++        return result
++    if strike <= 0 or not option_type:
++        result["status"] = "CONTRACT_GEOMETRY_UNVERIFIED"
++        return result
++    symbol = result["symbol"]
++    # A standardized OCC symbol is evidence for the reported contract fields,
++    # not proof of a broker's executable market.
++    m = re.fullmatch(r"(?:O:)?([A-Z0-9.]+)(\d{6})([CP])(\d{8})", str(symbol or "").upper())
++    if not m:
++        result["status"] = "CONTRACT_IDENTITY_UNVERIFIED"
++        return result
++    root, expiry, cp, strike_raw = m.groups()
++    if (root != str(row.get("ticker") or "").upper()
++            or expiry != result["expiration"][2:].replace("-", "")
++            or _direction(cp) != option_type
++            or not math.isclose(int(strike_raw)/1000, strike, rel_tol=0, abs_tol=1e-9)):
++        result["status"] = "CONTRACT_IDENTITY_MISMATCH"
++        return result
++    if option_type != direction:
++        result["status"] = "DESK_DIRECTION_MISMATCH"
++        return result
++    if not ((option_type == "CALL" and target_price > strike) or
++            (option_type == "PUT" and target_price < strike)):
+         result["status"] = "TARGET_NOT_REACHABLE_BY_SELECTED_CONTRACT"
+         return result
+-    result["status"] = "SHADOW_VALID"
++    match_scope = _binding(row, ticket, lineage, cycle_id=cycle_id,
++                           observed_at=observed_at, desk_generated_at=desk_generated_at)
++    result["match_scope"] = match_scope
++    if match_scope != "EXACT_SOURCE_RECEIPT_READBACK_REQUIRED":
++        result["status"] = match_scope
++    elif _direction(ticket.get("direction")) != option_type:
++        result["status"] = "DESK_DIRECTION_MISMATCH"
++    else:
++        result["status"] = "SHADOW_GEOMETRY_VALID_READBACK_REQUIRED"
+     return result
+ 
+ 
+-def _ticket_map(options_payload: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+-    tickets: dict[str, dict[str, Any]] = {}
++def _ticket_map(options_payload: dict[str, Any] | None) -> dict[str, list[dict[str, Any]]]:
++    tickets: dict[str, list[dict[str, Any]]] = {}
+     for ticket in (options_payload or {}).get("candidates") or []:
++        if not isinstance(ticket, dict):
++            continue
+         ticker = str(ticket.get("ticker") or "").upper()
+-        if ticker and ticker not in tickets:
+-            tickets[ticker] = ticket
++        if ticker:
++            tickets.setdefault(ticker, []).append(ticket)
+     return tickets
+ 
+ 
+@@ -147,11 +258,16 @@
+         action = str(row.get("action") or "WATCH").upper()
+         lifecycle = row.get("lifecycle_plan") if isinstance(row.get("lifecycle_plan"), dict) else strategy_lifecycle.plan_for(row, action=action)
+         target = _target_assessment(row)
+-        ticket = tickets.get(ticker)
+-        contract = _contract_assessment(row, lifecycle, target, ticket, observed_at)
++        matches = tickets.get(ticker, [])
+         observation_id = pnl_tracker._observation_id(cycle_id=cycle_id, ticker=ticker, screener_id=strategy_id)
+         lineage = shadow_lineage.shadow_link(row, cycle_id=cycle_id,
+                                              core_cycle_id=core_observation_cycle_id, observed_at=observed_at)
++        if len(matches) > 1:
++            contract = {"status": "AMBIGUOUS_DESK_TICKETS", "ticket_count": len(matches), "execution_effect": "none"}
++        else:
++            contract = _contract_assessment(row, lifecycle, target, matches[0] if matches else None, observed_at,
++                                            lineage=lineage, cycle_id=cycle_id,
++                                            desk_generated_at=(options_payload or {}).get("generated_at"))
+         status = "SHADOW_ONLY" if action in {"ACCUMULATE", "STARTER"} else "NOT_ACTIONABLE"
+         shadow = stamped({
+             "contract_id": f"{observation_id}:shadow",
+@@ -196,6 +312,14 @@
+ 
+ async def latest(limit: int = 200) -> dict[str, Any]:
+     rows = await get_db().strategy_shadow_contracts.find({}, {"_id": 0}).sort("pm_score", -1).to_list(limit)
++    # Old ticker-only "valid" rows were never exact contracts. Display a
++    # corrected copy; never mutate retained history or grant authority.
++    rows = [
++        {**row, "option_contract_assessment": {
++            **row["option_contract_assessment"], "status": "LEGACY_TICKER_ONLY_UNVERIFIED"
++        }} if (row.get("option_contract_assessment") or {}).get("status") == "SHADOW_VALID" else row
++        for row in rows
++    ]
+     return {
+         "version": SHADOW_CONTRACT_VERSION,
+         "status": "SHADOW_ONLY",
+diff --git a/backend/services/telegram_service.py b/backend/services/telegram_service.py
+--- a/backend/services/telegram_service.py
++++ b/backend/services/telegram_service.py
+@@ -1261,7 +1261,7 @@
+         from .congress import fetch_recent_buys
+         buys = await fetch_recent_buys(days=30)
+         if not buys:
+-            await send_message("No recent congressional purchases on file.", chat_id=chat_id)
++            await send_message("Congressional disclosure coverage is unknown; no verified source is configured. This is not evidence of zero purchases.", chat_id=chat_id)
+             return
+         lines = ["🏛 <b>CONGRESSIONAL PURCHASES (30d)</b>"]
+         for b in buys[:10]:
+diff --git a/backend/services/usaspending.py b/backend/services/usaspending.py
+--- a/backend/services/usaspending.py
++++ b/backend/services/usaspending.py
+@@ -279,6 +279,75 @@
+ 
+ 
+ # ---------- Signal computation ----------
++AWARD_SEARCH_SIGNAL_LABELS = frozenset({
++    "CONTRACT_SURGE", "NEW_WINNER", "CONCENTRATION_WIN",
++    "CONCENTRATION_WIN_PROVISIONAL", "MOMENTUM_STACK", "BUDGET_SURGE",
++})
++
++
++def unverified_award_context(row: dict) -> bool:
++    """Recognize explicit and retained legacy award-search packets, not
++    generic option or independently supplied contract fixtures."""
++    summary = row.get("gov_summary")
++    if isinstance(summary, dict) and summary and (
++        summary.get("evidence_scope") == "AWARD_SEARCH_RESEARCH_ONLY"
++        or summary.get("issuer_binding_verified") is False
++        or any(k in summary for k in ("total_30d", "prior_30d_avg", "new_winner_evidence_scope",
++                                       "recipient_name", "research_biggest_award"))
++    ):
++        return True
++    contracts = row.get("contracts")
++    if isinstance(contracts, (list, tuple)) and any(
++        isinstance(c, dict) and (
++            "award_id" in c or "generated_internal_id" in c
++            or c.get("amount_basis") == "AWARD_SEARCH_AMOUNT_NOT_INCREMENTAL_OBLIGATION"
++            or ("agency" in c and "recipient" in c and "start" in c)
++        ) for c in contracts
++    ):
++        return True
++    return False
++
++
++def exclude_unverified_award_signals(signals, row):
++    if not unverified_award_context(row):
++        return list(signals)
++    return [s for s in signals if str(s).strip().upper() not in AWARD_SEARCH_SIGNAL_LABELS]
++
++
++def research_award_context(info: dict) -> dict:
++    """Keep old retained award-search packets from regaining admission power.
++
++    No current provider receipt establishes issuer-bound incremental
++    obligations or public announcement time. Existing labels remain visible
++    in the research context, not as independent positive decisions.
++    """
++    result = dict(info)
++    summary = dict(result.get("gov_summary") or {})
++    labels = list(dict.fromkeys(
++        list(result.get("research_signals") or []) + list(result.get("signals") or [])
++    ))
++    if summary.get("evidence_scope") != "AWARD_SEARCH_RESEARCH_ONLY":
++        for key in ("total_30d", "prior_30d_avg", "agencies_30d", "biggest_award"):
++            summary["research_" + key] = summary.get(key)
++        biggest = summary.get("biggest_award")
++        summary["unverified_award_risk_amount"] = biggest.get("amount") if isinstance(biggest, dict) else None
++        summary["legacy_award_context"] = True
++    summary.update({
++        "evidence_scope": "AWARD_SEARCH_RESEARCH_ONLY",
++        "issuer_binding_verified": False,
++        "publication_time_verified": False,
++        "incremental_obligation_verified": False,
++        "population_complete": False,
++        "total_30d": None,
++        "prior_30d_avg": None,
++        "agencies_30d": [],
++        "biggest_award": None,
++        "research_signals": labels,
++    })
++    result.update(signals=[], research_signals=labels, gov_summary=summary)
++    return result
++
++
+ async def detect_gov_signals() -> dict[str, Any]:
+     """Returns {ticker: {signals: [...], contracts: [...], gov_summary: {...}}}
+     for tickers that match any of the 5 gov signals."""
+@@ -296,39 +365,86 @@
+     per_ticker_90d: dict[str, list[dict]] = defaultdict(list)
+     public_recipients: dict[str, str] = {}  # ticker -> recipient name (canonical)
+ 
++    # Award-search results are accumulated award records, not transactions,
++    # and period-of-performance start is not an announcement/obligation date.
++    # Keep name matches as research discovery, never as issuer proof.
+     def _row(r: dict) -> dict:
++        raw = r.get("Award Amount")
++        try:
++            amount = float(raw) if not isinstance(raw, bool) else None
++            if amount is not None and not math.isfinite(amount):
++                amount = None
++        except (TypeError, ValueError, OverflowError):
++            amount = None
+         return {
+             "award_id": r.get("Award ID"),
++            "generated_internal_id": r.get("generated_internal_id"),
++            "recipient_id": r.get("recipient_id"),
+             "recipient": r.get("Recipient Name"),
+             "agency": r.get("Awarding Agency"),
+-            "amount": float(r.get("Award Amount") or 0),
++            "amount": amount,
+             "start": r.get("Period of Performance Start Date"),
++            "amount_basis": "AWARD_SEARCH_AMOUNT_NOT_INCREMENTAL_OBLIGATION",
++            "recipient_basis": "CURATED_NAME_MATCH_NOT_ISSUER_VERIFIED",
++            "date_basis": "PERFORMANCE_START_NOT_PUBLICATION_TIME",
+         }
+ 
+-    for r in awards_30d:
+-        t = name_to_ticker(r.get("Recipient Name", ""))
+-        if not t:
++    def identity(row):
++        generated = row.get("generated_internal_id")
++        if isinstance(generated, str) and generated.strip():
++            return ("generated", generated.strip())
++        award, agency, recipient = row.get("award_id"), row.get("agency"), row.get("recipient")
++        if not all(isinstance(x, str) and x.strip() for x in (award, agency, recipient)):
++            return None
++        return ("local", _normalize(agency), award.strip(), _normalize(recipient))
++
++    # Reconcile both overlapping pages first. Exact duplicates count once;
++    # conflicting versions cannot establish a numeric period total.
++    by_id = {}
++    conflicts = set()
++    raw_by_ticker = defaultdict(list)
++    recent_raw_by_ticker = defaultdict(list)
++    for page_index, rows in enumerate((awards_30d, awards_90d)):
++        for raw in rows:
++            if not isinstance(raw, dict):
++                continue
++            ticker = name_to_ticker(raw.get("Recipient Name", ""))
++            if not ticker:
++                continue
++            row = _row(raw)
++            key = identity(row)
++            raw_by_ticker[ticker].append(row)
++            if page_index == 0:
++                recent_raw_by_ticker[ticker].append(row)
++            public_recipients.setdefault(ticker, row["recipient"])
++            if key is None:
++                continue
++            if key in by_id and by_id[key] != (ticker, row):
++                conflicts.add(key)
++            else:
++                by_id[key] = (ticker, row)
++    for key, (ticker, row) in by_id.items():
++        if key in conflicts or row["amount"] is None or row["amount"] <= 0:
+             continue
+-        public_recipients.setdefault(t, r.get("Recipient Name", ""))
+-        per_ticker_30d[t].append(_row(r))
+-
+-    for r in awards_90d:
+-        t = name_to_ticker(r.get("Recipient Name", ""))
+-        if not t:
++        try:
++            start = date.fromisoformat(row["start"])
++        except (TypeError, ValueError):
+             continue
+-        public_recipients.setdefault(t, r.get("Recipient Name", ""))
+-        per_ticker_90d[t].append(_row(r))
++        if last90 <= start <= today:
++            per_ticker_90d[ticker].append(row)
++        if last30 <= start <= today:
++            per_ticker_30d[ticker].append(row)
+ 
+     # Compute per-ticker signals
+     out: dict[str, dict[str, Any]] = {}
+ 
+-    for ticker in set(list(per_ticker_30d.keys()) + list(per_ticker_90d.keys())):
++    for ticker in sorted(raw_by_ticker):
+         signals: list[str] = []
+         rows30 = per_ticker_30d.get(ticker, [])
+         rows90 = per_ticker_90d.get(ticker, [])
+         total_30 = sum(r["amount"] for r in rows30)
+         # 90d-baseline excludes the trailing 30d
+-        rows_60_to_90 = [r for r in rows90 if r not in rows30]  # rough
++        rows_60_to_90 = [r for r in rows90 if r["start"] < last30.isoformat()]
+         total_60_90 = sum(r["amount"] for r in rows_60_to_90)
+         # average per 30-day equivalent
+         prior_avg_30 = total_60_90 / 2.0 if total_60_90 > 0 else 0
+@@ -347,19 +463,39 @@
+         if len(agencies_30) >= 3 and total_30 >= 20_000_000:
+             signals.append("MOMENTUM_STACK")
+ 
+-        if not signals and not big_single and total_30 == 0:
+-            continue
+-
+-        contracts = sorted(rows30, key=lambda r: r["amount"], reverse=True)[:3]
++        # Retain malformed/conflicting/old entries for research visibility,
++        # but prefer reconciled current observations in the display sample.
++        def sort_amount(r):
++            return r["amount"] if r["amount"] is not None else -math.inf
++        contracts = sorted(rows30 or raw_by_ticker[ticker], key=sort_amount, reverse=True)[:3]
++        precaution = max(
++            (r["amount"] for r in recent_raw_by_ticker[ticker]
++             if r["amount"] is not None and r["amount"] >= 20_000_000),
++            default=None,
++        )
+ 
+         out[ticker] = {
+-            "signals": signals,
++            "signals": [],
++            "research_signals": signals,
+             "contracts": contracts,
+             "gov_summary": {
+-                "total_30d": total_30,
+-                "prior_30d_avg": prior_avg_30,
+-                "agencies_30d": sorted(list(agencies_30)),
+-                "biggest_award": big_single,
++                "evidence_scope": "AWARD_SEARCH_RESEARCH_ONLY",
++                "issuer_binding_verified": False,
++                "publication_time_verified": False,
++                "incremental_obligation_verified": False,
++                "population_complete": False,
++                "total_30d": None,
++                "prior_30d_avg": None,
++                "agencies_30d": [],
++                "biggest_award": None,
++                "research_total_30d": total_30 if rows30 else None,
++                "research_prior_30d_avg": prior_avg_30 if rows_60_to_90 else None,
++                "research_agencies_30d": sorted(agencies_30),
++                "research_biggest_award": big_single,
++                "unverified_award_risk_amount": precaution,
++                "raw_observations": len(raw_by_ticker[ticker]),
++                "reconciled_current_awards": len(rows30),
++                "conflicting_observations": sum(identity(r) in conflicts for r in raw_by_ticker[ticker]),
+                 "recipient_name": public_recipients.get(ticker),
+             },
+         }
+@@ -375,7 +511,7 @@
+         def unavailable(status):
+             summary["new_winner_history_status"] = status
+             return []
+-        qualifying = [r for r in recent if r.get("agency") and r["amount"] >= 5_000_000]
++        qualifying = [r for r in recent if r.get("agency") and r["amount"] is not None and r["amount"] >= 5_000_000]
+         if not qualifying:
+             return unavailable("NO_QUALIFYING_RECENT_AWARD")
+         # The old $5M history floor silently dropped smaller prior awards.
+@@ -433,7 +569,7 @@
+     targets = []
+     for ticker, info in out.items():
+         recipient = info["gov_summary"].get("recipient_name") or ticker
+-        recent_rows = info["contracts"]
++        recent_rows = per_ticker_30d.get(ticker, [])
+         targets.append(ticker)
+         tasks.append(_check_new_agencies(ticker, recipient, recent_rows))
+     if tasks:
+@@ -441,8 +577,8 @@
+         for ticker, res in zip(targets, results):
+             if isinstance(res, Exception) or not res:
+                 continue
+-            if "NEW_WINNER" not in out[ticker]["signals"]:
+-                out[ticker]["signals"].append("NEW_WINNER")
++            if "NEW_WINNER" not in out[ticker]["research_signals"]:
++                out[ticker]["research_signals"].append("NEW_WINNER")
+             out[ticker]["gov_summary"]["new_agencies"] = res
+ 
+     # BUDGET_SURGE
+@@ -451,10 +587,12 @@
+         budget_surges: list[dict[str, Any]] = []
+         for agency, rows in per_agency.items():
+             rows_sorted = sorted(rows, key=lambda r: r["month"])
+-            if len(rows_sorted) < 4:
++            if len(rows_sorted) != 4 or len({r["month"] for r in rows_sorted}) != 4:
+                 continue
+             current = rows_sorted[-1]["amount"]
+             prior = [r["amount"] for r in rows_sorted[:-1]]
++            if any(not math.isfinite(v) or v < 0 for v in [current, *prior]):
++                continue
+             avg = sum(prior) / max(1, len(prior))
+             if avg > 0 and current >= 1.5 * avg and current >= 100_000_000:
+                 budget_surges.append({"agency": agency, "current": current, "prior_avg": avg,
+@@ -467,17 +605,21 @@
+                 # Find which tickers in our set won from this agency lately
+                 exposed: list[str] = []
+                 for ticker, info in out.items():
+-                    if agency in (info["gov_summary"].get("agencies_30d") or []):
++                    if agency in (info["gov_summary"].get("research_agencies_30d") or []):
+                         exposed.append(ticker)
+                 bs["exposed_tickers"] = exposed
+                 for ticker in exposed:
+-                    if "BUDGET_SURGE" not in out[ticker]["signals"]:
+-                        out[ticker]["signals"].append("BUDGET_SURGE")
++                    if "BUDGET_SURGE" not in out[ticker]["research_signals"]:
++                        out[ticker]["research_signals"].append("BUDGET_SURGE")
+                     out[ticker]["gov_summary"].setdefault("budget_surge_agencies", []).append(agency)
+     except Exception as e:
+         logger.warning("BUDGET_SURGE detection failed: %s", e)
+         budget_surges = []
+ 
++    for info in out.values():
++        info["gov_summary"]["research_signals"] = list(info["research_signals"])
++    for surge in budget_surges:
++        surge["evidence_scope"] = "PARTIAL_MONTH_AGENCY_OBLIGATIONS_RESEARCH_ONLY"
+     return {
+         "by_ticker": out,
+         "budget_surges": budget_surges,
+diff --git a/backend/tests/test_congress_fixture_authority.py b/backend/tests/test_congress_fixture_authority.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_congress_fixture_authority.py
+@@ -0,0 +1,45 @@
++import asyncio
++from datetime import datetime, timezone
++from services import congress, scanner
++
++def fixture():
++    return {"name": "Fixture member", "chamber": "House", "ticker": "TEST",
++            "tx_type": "Purchase", "amount_min": 100, "amount_max": 200,
++            "tx_date": "2026-12-18"}
++
++def test_fixture_mode_never_qualifies_or_persists(monkeypatch):
++    monkeypatch.setenv("CONGRESS_FIXTURE_REPLAY", "true")
++    monkeypatch.setattr(congress, "_CURATED", [fixture()])
++    monkeypatch.setattr(congress, "_is_committee_match", lambda *args: (True, "defense"))
++    rows = congress.research_fixture_buys(30, as_of=datetime(2026,12,30,tzinfo=timezone.utc))
++    assert len(rows) == 1 and rows[0]["weight_points"] == 0
++    assert rows[0]["committee_match"] is None and rows[0]["fixture_committee_match"]
++    assert rows[0]["research_only"] and rows[0]["disclosed_at"] is None
++    assert rows[0]["primary_receipt"] is None
++    assert asyncio.run(congress.fetch_recent_buys(days=10000)) == []
++    monkeypatch.setattr(congress, "research_fixture_buys", lambda: rows)
++    detector = asyncio.run(congress.detect_congress_signals())
++    assert detector["by_ticker"] == {} and detector["all_buys"] == []
++    assert detector["coverage"]["status"] == "UNKNOWN"
++    assert detector["coverage"]["complete"] is False
++    assert detector["research_fixtures"] == rows
++    original = {"TEST": {"ticker": "TEST", "signals": ["real_discovery"]}}
++    assert scanner._merge_congress_signals(original, detector) == original
++    assert original["TEST"]["signals"] == ["real_discovery"]
++    assert "congress_summary" not in original["TEST"]
++
++def test_fixture_window_type_duplicate_unknown_coverage(monkeypatch):
++    monkeypatch.setenv("CONGRESS_FIXTURE_REPLAY", "true")
++    base = fixture()
++    monkeypatch.setattr(congress, "_CURATED", [
++        base, dict(base), dict(base, tx_type="Purchase/Sale"),
++        dict(base, tx_date="2026-12-31"), dict(base, tx_date="2026-11-01"),
++        dict(base, tx_date="bad"), dict(base, name=""),
++    ])
++    as_of = datetime(2026,12,30,tzinfo=timezone.utc)
++    assert len(congress.research_fixture_buys(as_of=as_of)) == 1
++    monkeypatch.delenv("CONGRESS_FIXTURE_REPLAY")
++    assert congress.research_fixture_buys(as_of=as_of) == []
++    detector = asyncio.run(congress.detect_congress_signals())
++    assert detector["research_fixtures"] == []
++    assert detector["coverage"] == congress.disclosure_coverage()
+diff --git a/backend/tests/test_government_award_consumers.py b/backend/tests/test_government_award_consumers.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_government_award_consumers.py
+@@ -0,0 +1,27 @@
++import pytest
++from services import portfolio_manager as pm, lottery, usaspending
++
++@pytest.mark.parametrize("packet", [
++    {"gov_summary":{"evidence_scope":"AWARD_SEARCH_RESEARCH_ONLY"},"contracts":[{"amount":50e6}]},
++    {"gov_summary":{"total_30d":50e6},"contracts":[{"amount":50e6}]},
++    {"contracts":[{"award_id":"old","amount":50e6}]},
++])
++def test_research_receipt_cannot_bypass_regime_or_raise_lottery_score(packet):
++    packet["signals"]=["CONTRACT_SURGE","MOMENTUM_STACK","NEW_WINNER"]
++    assert pm._signals(packet)==[]
++    assert not pm._has_anchor_signal(packet["signals"],packet)
++    for regime in ("red","downtrend"):
++        assert pm._regime_adjusted_action("STARTER",75,1.9,packet["signals"],packet,{"status":regime})[0]=="WATCH"
++    assert lottery._catalyst_score(packet)==(0,[])
++    packet["signals"].append("post_earnings")
++    assert pm._has_anchor_signal(packet["signals"],packet)
++    assert pm._regime_adjusted_action("STARTER",75,1.9,packet["signals"],packet,{"status":"red"})[0]=="STARTER"
++    packet["signals"].append("PHARMA_PDUFA")
++    assert lottery._catalyst_score(packet)==(25,["PHARMA/FDA"])
++
++def test_independent_non_award_contract_source_preserved():
++    row={"signals":["CONTRACT_SURGE"],"contracts":[{"independent_contract":True}]}
++    assert not usaspending.unverified_award_context(row)
++    assert pm._signals(row)==["CONTRACT_SURGE"]
++    assert pm._has_anchor_signal(row["signals"],row)
++    assert lottery._catalyst_score(row)==(20,["CONTRACT"])
+diff --git a/backend/tests/test_government_award_scope.py b/backend/tests/test_government_award_scope.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_government_award_scope.py
+@@ -0,0 +1,81 @@
++import asyncio
++from datetime import date, timedelta
++import pytest
++from services import usaspending as gov, scanner, risk_target
++
++def row(i, amount=25e6, days=3, agency="A", recipient="LEIDOS", **extra):
++    return {"Award ID":i, "Recipient Name":recipient, "Awarding Agency":agency,
++            "Award Amount":amount, "Period of Performance Start Date":
++            (date.today()-timedelta(days=days)).isoformat(), **extra}
++
++def run(monkeypatch, recent, broad, history=None):
++    async def awards(*args, **kwargs):
++        return recent if kwargs["min_amount"]==5e6 else broad
++    async def hist(*args, **kwargs): return history or []
++    async def budget(*args, **kwargs): return {}
++    monkeypatch.setattr(gov,"fetch_awards",awards)
++    monkeypatch.setattr(gov,"fetch_recipient_history",hist)
++    monkeypatch.setattr(gov,"fetch_agency_obligations_by_month",budget)
++    return asyncio.run(gov.detect_gov_signals())
++
++def test_overlap_award_scope_admission(monkeypatch):
++    a,b,c=row("1"),row("2",agency="B"),row("3",agency="C")
++    prior=row("4",days=60)
++    result=run(monkeypatch,[a,a,b,c],[a,b,c,prior], [a,b,c,prior])
++    out=result["by_ticker"]["LDOS"]
++    summary=out["gov_summary"]
++    assert out["signals"]==[]
++    assert set(out["research_signals"]) >= {"CONTRACT_SURGE","MOMENTUM_STACK","CONCENTRATION_WIN_PROVISIONAL"}
++    assert summary["research_total_30d"]==75e6
++    assert summary["research_prior_30d_avg"]==12.5e6
++    assert summary["total_30d"] is None and summary["biggest_award"] is None
++    assert summary["issuer_binding_verified"] is False
++    assert len(out["contracts"])==3
++    merged=scanner._merge_gov_signals({"LDOS":{"ticker":"LDOS","signals":["A"]}},result)
++    assert merged["LDOS"]["signals"]==["A"]
++    assert scanner._finalize_signals_and_filter(merged, {"LDOS":{"market_cap":1e9}})==[]
++    f={"price":10,"market_cap":1e9,"trailing_revenue":10e6}
++    risk=risk_target.compute_risk(f,[],summary,None,0)
++    assert risk["score"]==2
++    assert not risk["risk_basis"]["numeric_input_available"]["contract_to_revenue"]
++    assert risk_target.compute_targets(f,[],summary)["methods"]["contract_revenue_multiple"] is None
++
++@pytest.mark.parametrize("bad",[None,float("nan"),float("inf"),True,"bad",-1])
++def test_bad_amount_does_not_create_authority(monkeypatch,bad):
++    result=run(monkeypatch,[row("1",amount=bad)],[row("1",amount=bad)])
++    out=result["by_ticker"]["LDOS"]
++    assert out["contracts"]
++    assert out["signals"]==[] and out["gov_summary"]["research_total_30d"] is None
++
++def test_future_old_and_conflicting_records_preserved_but_not_counted(monkeypatch):
++    a=row("1",generated_internal_id="global")
++    conflict=row("1",amount=30e6,generated_internal_id="global")
++    future=row("2",days=-1)
++    old=row("3",days=200)
++    unknown=row("4"); unknown["Period of Performance Start Date"]="bad"
++    different=row("5",recipient="NOT LEIDOS INVESTMENTS")
++    result=run(monkeypatch,[a,future,old,unknown,different],[conflict])
++    out=result["by_ticker"]["LDOS"]
++    assert out["signals"]==[]
++    assert out["gov_summary"]["conflicting_observations"]==2
++    assert out["gov_summary"]["reconciled_current_awards"]==1
++    assert out["gov_summary"]["issuer_binding_verified"] is False
++    assert out["gov_summary"]["raw_observations"]==6
++
++def test_award_local_ids_do_not_collapse_agencies(monkeypatch):
++    a,b=row("SAME",agency="A"),row("SAME",agency="B")
++    result=run(monkeypatch,[a,b],[a,b])
++    assert result["by_ticker"]["LDOS"]["gov_summary"]["research_total_30d"]==50e6
++
++def test_legacy_award_packet_cannot_supply_independent_buy_or_target():
++    info={"signals":["CONTRACT_SURGE","MOMENTUM_STACK","CONCENTRATION_WIN_PROVISIONAL"],
++          "contracts":[{"amount":99e6}],
++          "gov_summary":{"biggest_award":{"amount":99e6},"total_30d":99e6,
++                         "agencies_30d":["A","B","C"]}}
++    result=scanner._merge_gov_signals({},{"by_ticker":{"LDOS":info}})["LDOS"]
++    assert result["signals"]==[] and not result["concentration_provisional"]
++    assert result["contracts"]==info["contracts"]
++    assert result["gov_summary"]["research_signals"]==info["signals"]
++    assert result["gov_summary"]["biggest_award"] is None
++    assert result["gov_summary"]["unverified_award_risk_amount"]==99e6
++    assert info["signals"] # no in-place mutation
+diff --git a/backend/tests/test_government_history_authority.py b/backend/tests/test_government_history_authority.py
+--- a/backend/tests/test_government_history_authority.py
++++ b/backend/tests/test_government_history_authority.py
+@@ -66,5 +66,5 @@
+     monkeypatch.setattr(usaspending, 'fetch_agency_obligations_by_month', obligations)
+     result = asyncio.run(usaspending.detect_gov_signals())
+     row = result['by_ticker']['LDOS']
+-    assert ('NEW_WINNER' in row['signals']) is expected_new
++    assert ('NEW_WINNER' in row['research_signals']) is expected_new
+     assert row['gov_summary']['new_winner_history_status'] == expected_status
+diff --git a/backend/tests/test_government_novelty_evidence.py b/backend/tests/test_government_novelty_evidence.py
+--- a/backend/tests/test_government_novelty_evidence.py
++++ b/backend/tests/test_government_novelty_evidence.py
+@@ -25,7 +25,7 @@
+     monkeypatch.setattr(gov,'fetch_recipient_history',recipient)
+     monkeypatch.setattr(gov,'fetch_agency_obligations_by_month',obligations)
+     row=asyncio.run(gov.detect_gov_signals())['by_ticker']['LDOS']
+-    assert ('NEW_WINNER' in row['signals']) is expect
++    assert ('NEW_WINNER' in row['research_signals']) is expect
+     assert row['gov_summary']['new_winner_history_status']==status
+     assert row['gov_summary']['new_winner_evidence_scope']=='RECIPIENT_HISTORY_NOT_PUBLICATION_TIME'
+     assert row['contracts'] # discovery remains present
+diff --git a/backend/tests/test_lottery_dilution_context.py b/backend/tests/test_lottery_dilution_context.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_lottery_dilution_context.py
+@@ -0,0 +1,65 @@
++from datetime import datetime, timezone
++from types import SimpleNamespace
++import pytest
++from services import lottery, lottery_risk_evidence
++
++NOW = datetime(2026, 12, 29, 15, tzinfo=timezone.utc)
++CIK = "0000012345"
++ACCESSION = "0000012345-26-000001"
++LINK = f"https://www.sec.gov/Archives/edgar/data/12345/{ACCESSION.replace('-', '')}/{ACCESSION}-index.htm"
++
++def doc(**kwargs):
++    return {"ticker":"SYNTH", "form":"S-3", "title":f"S-3 - Synthetic ({CIK}) (Filer)",
++            "link":LINK, "accession":ACCESSION, "cik":CIK, "issuer_cik":CIK,
++            "issuer_status":"TITLE_ROLE_IDENTIFIED", "ticker_basis":"CURRENT_CIK_MAP_ONLY",
++            "filing_context_role":"FILER", "form_status":"TITLE_IDENTIFIED",
++            "created_at":"2026-12-29T14:00:00Z", "feed_updated_at":"2026-12-29T13:00:00Z",
++            "acceptance_status":"UNVERIFIED_FEED_UPDATE_ONLY", **kwargs}
++
++@pytest.mark.parametrize("changes,identity,date,kind",[
++    ({}, "ARCHIVE_TITLE_CONTEXT_CURRENT_MAP_ONLY", "FEED_TIME_ONLY", "REGISTRATION_DOCUMENT"),
++    ({"accepted_at":"2026-12-29T12:00:00Z"}, "ARCHIVE_TITLE_CONTEXT_CURRENT_MAP_ONLY", "FEED_TIME_ONLY", "REGISTRATION_DOCUMENT"),
++    ({"acceptance_status":"VERIFIED_PRIMARY_ACCEPTANCE","accepted_at":"2026-12-29T12:00:00Z"}, "ARCHIVE_TITLE_CONTEXT_CURRENT_MAP_ONLY", "PRIMARY_ACCEPTANCE_RETAINED", "REGISTRATION_DOCUMENT"),
++    ({"filing_context_role":"REPORTING"}, "UNVERIFIED_ISSUER_CONTEXT", "FEED_TIME_ONLY", "REGISTRATION_DOCUMENT"),
++    ({"issuer_cik":"0000067890"}, "UNVERIFIED_ISSUER_CONTEXT", "FEED_TIME_ONLY", "REGISTRATION_DOCUMENT"),
++    ({"title":"S-3 - Wrong issuer (0000067890) (Filer)"}, "UNVERIFIED_ISSUER_CONTEXT", "FEED_TIME_ONLY", "REGISTRATION_DOCUMENT"),
++    ({"ticker":"OTHER"}, "UNVERIFIED_ISSUER_CONTEXT", "FEED_TIME_ONLY", "REGISTRATION_DOCUMENT"),
++    ({"accession":"wrong"}, "UNVERIFIED_ISSUER_CONTEXT", "FEED_TIME_ONLY", "REGISTRATION_DOCUMENT"),
++    ({"link":"https://fake-sec.test/Archives/"}, "UNVERIFIED_ISSUER_CONTEXT", "FEED_TIME_ONLY", "REGISTRATION_DOCUMENT"),
++    ({"form":"424B5"}, "UNVERIFIED_ISSUER_CONTEXT", "FEED_TIME_ONLY", "PROSPECTUS_DOCUMENT"),
++    ({"form":"424B5","title":f"424B5 - Synthetic ({CIK}) (Filer)"}, "ARCHIVE_TITLE_CONTEXT_CURRENT_MAP_ONLY", "FEED_TIME_ONLY", "PROSPECTUS_DOCUMENT"),
++    ({"form":"FWP","title":f"FWP - Synthetic ({CIK}) (Filer)"}, "ARCHIVE_TITLE_CONTEXT_CURRENT_MAP_ONLY", "FEED_TIME_ONLY", "OFFERING_COMMUNICATION"),
++    ({"form":"8-K","title":"Offering"}, "UNVERIFIED_ISSUER_CONTEXT", "FEED_TIME_ONLY", "TITLE_KEYWORD_MATCH"),
++    ({"feed_updated_at":"2026-12-29T16:00:00Z"}, "ARCHIVE_TITLE_CONTEXT_CURRENT_MAP_ONLY", "UNVERIFIED_DATE", "REGISTRATION_DOCUMENT"),
++    ({"feed_updated_at":"2026-06-01T13:00:00Z"}, "ARCHIVE_TITLE_CONTEXT_CURRENT_MAP_ONLY", "UNVERIFIED_DATE", "REGISTRATION_DOCUMENT"),
++    ({"created_at":"2026-12-29T16:00:00Z"}, "ARCHIVE_TITLE_CONTEXT_CURRENT_MAP_ONLY", "UNVERIFIED_DATE", "REGISTRATION_DOCUMENT"),
++])
++def test_financing_context_never_implies_issuance(changes,identity,date,kind):
++    r=lottery._dilution_document_context(doc(**changes),"SYNTH",NOW)
++    assert (r["identity_status"],r["date_status"],r["document_kind"])==(identity,date,kind)
++    assert r["issuance_status"]=="UNKNOWN_PRIMARY_TRANSACTION_NOT_RETAINED"
++    assert (r["primary_acceptance_at"] is not None)==(date=="PRIMARY_ACCEPTANCE_RETAINED")
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("rows",[[],[doc()],[doc(issuer_cik="wrong")],[{"form":"S-3","title":"Offering"}]])
++async def test_precaution_scoring_unchanged_on_actual_enrichment(monkeypatch,rows):
++    class Cursor:
++        def find(self,q,p):
++            assert q["ticker"]=="SYNTH" and q["created_at"]["$gte"]=="2026-09-30T15:00:00+00:00"
++            assert p["link"] and p["acceptance_status"]
++            return self
++        def sort(self,*a):return self
++        async def to_list(self,n):
++            assert n==5
++            return rows
++    monkeypatch.setattr(lottery,"get_db",lambda:SimpleNamespace(sec_filings=Cursor()))
++    monkeypatch.setattr(lottery,"_now",lambda:NOW)
++    candidate={"ticker":"SYNTH","price":4,"change_pct":50,"relative_volume":15,"volume":2_000_000}
++    original=lottery._score_candidate(candidate,set())
++    result=await lottery._enrich_candidate(candidate,set())
++    dilution=result["dilution"]
++    assert dilution["active"]==bool(rows)
++    assert dilution["confirmed_issuance"] is None
++    assert dilution["penalty"]==(25 if rows else 0)
++    assert result["score"]==max(0,round(original["score"]-(25 if rows else 0),1))
++    assert "dilution_coverage" in lottery_risk_evidence.risk_gaps(result)
+diff --git a/backend/tests/test_primary_facts_receipt.py b/backend/tests/test_primary_facts_receipt.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_primary_facts_receipt.py
+@@ -0,0 +1,96 @@
++from datetime import datetime, timezone
++from unittest.mock import AsyncMock
++
++import pytest
++
++from services import free_data, primary_facts_receipt as p, accountant_research
++
++OBS = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
++BASE = {"end": "2026-09-30", "filed": "2026-11-13", "accn": "0000123456-26-000001",
++        "form": "10-Q", "val": 100, "fy": 2026, "fp": "Q3"}
++
++
++def body(rows, tag="Assets", unit="USD", cik=123):
++    return {"cik": cik, "facts": {"us-gaap": {tag: {"units": {unit: rows}}}}}
++
++
++def row(**fields):
++    return {**BASE, **fields}
++
++
++def fact(payload, metric="assets", period="instant"):
++    return p.receipt(payload, "123", OBS)["facts"][metric][period]
++
++
++def test_source_binding_chronology_and_zero():
++    result = fact(body([row(fy=2027, end="2025-12-31"), row(val=0), row(filed="2026-12-31", val=99)]))
++    assert result["status"] == "OBSERVED"
++    assert result["fact"] == {"issuer_cik": "0000000123", "taxonomy": "us-gaap", "tag": "Assets", "unit": "USD",
++                              "value": 0, "period_end": "2026-09-30", "period_start": None, "filed_date": "2026-11-13",
++                              "accession": BASE["accn"], "form": "10-Q", "acceptance_time": None, "period_kind": "instant"}
++
++
++@pytest.mark.parametrize("fields", [
++    {"filed": "2026-12-30"}, {"filed": "2026-12-31"}, {"filed": "2026-09-01"},
++    {"end": "2026-99-30"}, {"accn": "unknown"}, {"accn": None}, {"val": None},
++    {"val": True}, {"val": 10**400}, {"val": float("nan")}, {"val": "100"}, {"form": "8-K"},
++    {"start": "bad"}, {"start": "2026-07-01"},
++])
++def test_bad_or_unavailable_rows_do_not_clear_unknown(fields):
++    assert fact(body([row(**fields)]))["fact"] is None
++
++
++def test_wrong_currency_or_wrong_issuer_never_supplies_primary_receipt():
++    assert fact(body([row()], unit="EUR"))["fact"] is None
++    assert fact(body([row()], cik=456))["reason"] == "issuer_unverified"
++
++
++def test_conflicting_latest_does_not_pick_arbitrary_value():
++    assert fact(body([row(), row(val=99)]))["reason"] == "ambiguous_latest_fact"
++    assert fact(body([row(), row()]))["fact"]["value"] == 100
++
++
++def test_quarter_annual_are_independent_and_ytd_not_quarter():
++    rows = [row(start="2026-07-01", val=10), row(start="2026-01-01", val=30),
++            row(start="2025-01-01", end="2025-12-31", filed="2026-02-13", val=40, form="10-K")]
++    b = body(rows, "RevenueFromContractWithCustomerExcludingAssessedTax")
++    assert fact(b, "revenue", "quarter")["fact"]["value"] == 10
++    assert fact(b, "revenue", "annual")["fact"]["value"] == 40
++    assert "year_to_date" not in p.receipt(b, "123", OBS)["facts"]["revenue"]
++
++
++@pytest.mark.asyncio
++async def test_actual_provider_entry_preserves_existing_metrics_and_call_count(monkeypatch):
++    data = body([row()])
++    request = AsyncMock(return_value=(200, data, ""))
++    monkeypatch.setattr(free_data, "_http_json", request)
++    result = await free_data.sec_companyfacts("123")
++    assert request.await_count == 1
++    assert result["metrics"]["assets"]["value"] == 100
++    assert result["primary_numeric_receipt"]["facts"]["assets"]["instant"]["fact"]["accession"] == BASE["accn"]
++    assert result["primary_numeric_receipt"]["execution_allowed"] is False
++
++
++def test_accountant_compact_unknown_does_not_invent_from_counts():
++    compact = accountant_research._compact_packet("AAA", {"canonical_facts_count": 99}, {})
++    assert compact["primary_numeric_evidence"]["status"] == "UNKNOWN"
++    assert compact["primary_numeric_evidence"]["facts"] is None
++
++@pytest.mark.asyncio
++async def test_ticker_entry_binds_receipt_to_current_identity_only(monkeypatch):
++    from services import london_strategic_edge
++    monkeypatch.setattr(free_data, "sec_company_lookup", AsyncMock(return_value={
++        "ok": True, "quality": "live", "ticker": "AAA", "cik": "0000000123"}))
++    mock = AsyncMock(return_value=(200, body([row()]), ""))
++    monkeypatch.setattr(free_data, "_http_json", mock)
++    monkeypatch.setattr(free_data, "clinical_trials_summary", AsyncMock(return_value={"ok": False}))
++    monkeypatch.setattr(free_data, "openfda_summary", AsyncMock(return_value={"ok": False}))
++    monkeypatch.setattr(free_data, "alpha_vantage_snapshot", AsyncMock(return_value={"ok": False}))
++    monkeypatch.setattr(london_strategic_edge, "configured", lambda: False)
++    result = await free_data.ticker_free_data("AAA")
++    primary = result["sec"]["companyfacts"]["primary_numeric_receipt"]
++    assert primary["ticker_at_lookup"] == "AAA" and primary["issuer_cik"] == "0000000123"
++    assert mock.await_count == 1
++    mock.return_value = (200, body([row()], cik=456), "")
++    result = await free_data.ticker_free_data("AAA")
++    assert result["sec"]["companyfacts"]["primary_numeric_receipt"] is None
+diff --git a/backend/tests/test_shadow_contract_exact_scope.py b/backend/tests/test_shadow_contract_exact_scope.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_shadow_contract_exact_scope.py
+@@ -0,0 +1,165 @@
++"""Offline fixtures: frozen source receipt, occurrence scope and contract shape."""
++import asyncio
++from copy import deepcopy
++from types import SimpleNamespace
++
++import pytest
++from services import shadow_lineage, strategy_contracts as sc
++
++CYCLE = "test-cycle"
++SID = "lottery_day2_continuation"
++SOURCE_AT = "2026-09-17T13:59:00Z"
++PM_AT = "2026-09-17T14:00:00Z"
++DESK_AT = "2026-09-17T14:00:01Z"
++END_AT = "2026-09-17T14:00:02Z"
++
++
++def fixture():
++    ref = {"ticker": "TEST", "cycle_id": CYCLE, "screener_id": SID,
++           "observation_id": shadow_lineage._identity(CYCLE, "TEST", SID),
++           "observed_at": SOURCE_AT, "status": "WRITE_ACKNOWLEDGED_READBACK_REQUIRED",
++           "fingerprint": "synthetic", "entry_price": 10}
++    row = {"ticker": "TEST", "source_scan": SID, "scanner_family": "LOTTERY",
++           "action": "STARTER", "price": 10, "target": 15,
++           "target_source": "source_resistance",
++           "source_observation_lineage": {"status": ref["status"], "reference": ref}}
++    raw = {"ticker": "TEST", "source_scan": SID, "_source_observation_ref": ref}
++    opts = {"ticker": "TEST", "direction": "BULL"}
++    ticket = {"ticker": "TEST", "cycle_id": CYCLE, "generated_at": DESK_AT,
++              "direction": "BULL", "instrument": {"symbol": "TEST261217C00012000",
++              "strike": 12, "type": "call", "expiration_date": "2026-12-17"},
++              "shadow_source_receipt": sc.desk_source_receipt(raw, row, opts)}
++    return deepcopy(row), deepcopy(ticket)
++
++
++def build(row, ticket, *, stamp=PM_AT, desk_end=END_AT, extra=()):
++    payload = asyncio.run(sc.build_shadow_contracts(
++        [row], cycle_id=CYCLE, observed_at=stamp, persist=False,
++        options_payload={"generated_at": desk_end, "candidates": [ticket, *extra]}))
++    assert len(payload["contracts"]) == 1
++    assert payload["contracts"][0]["execution_effect"] == "none"
++    return payload["contracts"][0]
++
++
++def test_exact_receipt_is_geometry_only_pending_independent_readback():
++    row, ticket = fixture()
++    result = build(row, ticket)
++    assert result["target_assessment"]["status"] == "SOURCE_REPORTED"
++    assert result["option_contract_assessment"]["status"] == "SHADOW_GEOMETRY_VALID_READBACK_REQUIRED"
++    assert result["option_contract_assessment"]["required_min_dte"] == 9
++    assert result["status"] == "SHADOW_ONLY"
++
++
++@pytest.mark.parametrize("key,value,status", [
++    ("cycle_id", "different", "DESK_CYCLE_MISMATCH"),
++    ("generated_at", "2026-09-17T13:55:00Z", "DESK_TIME_UNVERIFIED"),
++    ("generated_at", "2026-09-17T14:00:03Z", "DESK_TIME_UNVERIFIED"),
++    ("generated_at", "2026-09-17T14:00:01", "DESK_TIME_UNVERIFIED"),
++    ("shadow_source_receipt", None, "TICKER_ONLY_UNVERIFIED"),
++    ("direction", "BEAR", "DESK_DIRECTION_MISMATCH"),
++])
++def test_incompatible_ticket_never_valid(key, value, status):
++    row, ticket = fixture()
++    ticket[key] = value
++    assert build(row, ticket)["option_contract_assessment"]["status"] == status
++
++
++@pytest.mark.parametrize("key,value,status", [
++    ("strike", None, "CONTRACT_GEOMETRY_UNVERIFIED"),
++    ("strike", True, "CONTRACT_GEOMETRY_UNVERIFIED"),
++    ("strike", float("nan"), "CONTRACT_GEOMETRY_UNVERIFIED"),
++    ("strike", float("inf"), "CONTRACT_GEOMETRY_UNVERIFIED"),
++    ("type", "CATASTROPHIC", "CONTRACT_GEOMETRY_UNVERIFIED"),
++    ("type", None, "CONTRACT_GEOMETRY_UNVERIFIED"),
++    ("strike", 13, "CONTRACT_IDENTITY_MISMATCH"),
++    ("symbol", "OTHER261217C00012000", "CONTRACT_IDENTITY_MISMATCH"),
++    ("symbol", "TEST261217P00012000", "CONTRACT_IDENTITY_MISMATCH"),
++    ("symbol", "TEST261216C00012000", "CONTRACT_IDENTITY_MISMATCH"),
++    ("expiration_date", "2026-12-17TYPO", "EXPIRATION_UNVERIFIABLE"),
++    ("kind", "spread", "MULTILEG_GEOMETRY_UNVERIFIED"),
++    ("symbol", None, "CONTRACT_IDENTITY_UNVERIFIED"),
++])
++def test_bad_instrument_never_valid(key, value, status):
++    row, ticket = fixture()
++    ticket["instrument"][key] = value
++    assert build(row, ticket)["option_contract_assessment"]["status"] == status
++
++
++@pytest.mark.parametrize("key,value", [
++    ("target", float("nan")), ("target", float("inf")),
++    ("target_source", ""), ("target_source", "missing"),
++    ("target_source", "prior_high_basis_requires_review"),
++    ("price", True), ("price", None), ("target_source", "model_proxy"),
++    ("options_direction", "NONE"),
++])
++def test_unknown_target_never_verified(key, value):
++    row, ticket = fixture()
++    row[key] = value
++    result = build(row, ticket)
++    assert result["target_assessment"]["status"] != "SOURCE_REPORTED"
++    assert result["option_contract_assessment"]["status"] == "TARGET_NOT_VERIFIED"
++
++
++@pytest.mark.parametrize("key,value,status", [
++    ("source_strategy_id", "lottery_red_green", "DESK_SOURCE_UNVERIFIED"),
++    ("source_reference", {"ticker": "TEST"}, "DESK_SOURCE_UNVERIFIED"),
++    ("analysis_ticker", "OTHER", "DESK_ANALYSIS_IDENTITY_MISMATCH"),
++    ("analysis_direction", None, "DESK_DIRECTION_MISMATCH"),
++])
++def test_false_source_receipt(key, value, status):
++    row, ticket = fixture()
++    ticket["shadow_source_receipt"][key] = value
++    assert build(row, ticket)["option_contract_assessment"]["status"] == status
++
++
++def test_duplicate_tickets_and_unverifiable_clock_are_not_bound():
++    row, ticket = fixture()
++    assert build(row, ticket, extra=[deepcopy(ticket)])["option_contract_assessment"]["status"] == "AMBIGUOUS_DESK_TICKETS"
++    assert build(row, ticket, stamp="2026-09-17T14:00:00")["option_contract_assessment"]["status"] == "EXPIRATION_UNVERIFIABLE"
++
++
++def test_retained_legacy_validity_downgraded_without_writes(monkeypatch):
++    old = {"version": "strategy-shadow-contract-v1", "option_contract_assessment": {"status": "SHADOW_VALID"}}
++    class Find:
++        def sort(self, *a): return self
++        async def to_list(self, *a): return [old]
++    monkeypatch.setattr(sc, "get_db", lambda: SimpleNamespace(strategy_shadow_contracts=SimpleNamespace(find=lambda *a: Find())))
++    result = asyncio.run(sc.latest())
++    assert result["summary"]["contract_statuses"] == {"LEGACY_TICKER_ONLY_UNVERIFIED": 1}
++    assert old["option_contract_assessment"]["status"] == "SHADOW_VALID"
++
++@pytest.mark.asyncio
++async def test_authoritative_options_desk_captures_actual_source_not_pm_ticker_claim(monkeypatch):
++    from unittest.mock import AsyncMock
++    from services import options_desk, options_contract_learning, portfolio_manager
++    from test_claude_audit_lock_reporting import MemoryCollection
++    monkeypatch.setattr(options_desk, "get_db", lambda: SimpleNamespace(options_lane_throttle=MemoryCollection()))
++    monkeypatch.setattr(options_desk, "_now", lambda: DESK_AT)
++    monkeypatch.setattr(options_contract_learning, "record_selection", AsyncMock(return_value=None))
++    monkeypatch.setattr(portfolio_manager, "evaluate_rows", AsyncMock(side_effect=AssertionError("no re-evaluation")))
++    row, ticket = fixture()
++    row.update(action="WATCH", pm_score=10, risk_reward=2)
++    raw = {"ticker": "TEST", "source_scan": SID,
++           "_source_observation_ref": row["source_observation_lineage"]["reference"],
++           "options": {"ticker": "TEST", "direction": "BULL", "contract": ticket["instrument"]}}
++    scan = {"cycle_id": CYCLE, "finished_at": SOURCE_AT,
++            "strategy_payload": {"candidates": [raw]}}
++    result = await options_desk.build_candidates(persist=False, scan=scan, pm_recommendations=[row])
++    emitted = result["candidates"][0]
++    receipt = emitted["shadow_source_receipt"]
++    assert receipt["source_reference"] == raw["_source_observation_ref"]
++    assert receipt["pm_lineage"] == row["source_observation_lineage"]
++    assert receipt["analysis_ticker"] == "TEST"
++    assert emitted["pm_action"] == "WATCH"
++    assert not emitted["manual_fire_ready"]
++    shadow = await sc.build_shadow_contracts([row], cycle_id=CYCLE, observed_at=PM_AT,
++                                            options_payload=result, persist=False)
++    assert shadow["contracts"][0]["option_contract_assessment"]["status"] == "SHADOW_GEOMETRY_VALID_READBACK_REQUIRED"
++    # A different ticker-matching native source wins the desk's old join; the
++    # receipt exposes it rather than claiming the original PM provenance.
++    raw2 = {**raw, "source_scan": "lottery_red_green", "_source_observation_ref": None}
++    scan["strategy_payload"]["candidates"].append(raw2)
++    result = await options_desk.build_candidates(persist=False, scan=scan, pm_recommendations=[row])
++    shadow = await sc.build_shadow_contracts([row], cycle_id=CYCLE, observed_at=PM_AT,
++                                            options_payload=result, persist=False)
++    assert shadow["contracts"][0]["option_contract_assessment"]["status"] == "DESK_SOURCE_UNVERIFIED"
+diff --git a/backend/tests/test_strategy_contracts.py b/backend/tests/test_strategy_contracts.py
+--- a/backend/tests/test_strategy_contracts.py
++++ b/backend/tests/test_strategy_contracts.py
+@@ -30,7 +30,7 @@
+     assert contract["execution_effect"] == "none"
+ 
+ 
+-def test_verified_target_and_sufficient_contract_are_shadow_valid():
++def test_reported_target_and_sufficient_contract_without_lineage_are_unverified():
+     ticket = {
+         "ticker": "TEST",
+         "manual_fire_ready": True,
+@@ -47,8 +47,8 @@
+         options_payload={"candidates": [ticket]}, cycle_id="cycle-b", observed_at="2026-09-17T14:00:00Z", persist=False,
+     ))
+     contract = payload["contracts"][0]
+-    assert contract["target_assessment"]["status"] == "VERIFIED"
+-    assert contract["option_contract_assessment"]["status"] == "SHADOW_VALID"
++    assert contract["target_assessment"]["status"] == "SOURCE_REPORTED"
++    assert contract["option_contract_assessment"]["status"] == "TICKER_ONLY_UNVERIFIED"
+     assert contract["lifecycle"]["max_hold_trading_days"] == 2
+     assert contract["execution_effect"] == "none"
+ 
+diff --git a/backend/tests/test_strategy_lifecycle_provenance.py b/backend/tests/test_strategy_lifecycle_provenance.py
+--- a/backend/tests/test_strategy_lifecycle_provenance.py
++++ b/backend/tests/test_strategy_lifecycle_provenance.py
+@@ -165,7 +165,7 @@
+     payload = await strategy_contracts.build_shadow_contracts(
+         [row], cycle_id="fixture", observed_at="2026-09-17T14:00:00Z",
+         options_payload={"candidates": [{"ticker": "TEST", "instrument": {
+-            "symbol": "SYNTHETIC", "type": "call", "strike": 12,
++            "symbol": "TEST261217C00012000", "type": "call", "strike": 12,
+             "expiration_date": "2026-12-17"}}]}, persist=False)
+     return payload["contracts"][0]["option_contract_assessment"]
+ 
+@@ -189,7 +189,7 @@
+     legacy = {"strategy_id": "lottery_day2_continuation", "version": "strategy-lifecycle-v1",
+               **life.CONTRACTS["lottery_day2_continuation"]}
+     result = await shadow_result(shadow_row("lottery_day2_continuation", lifecycle_plan=legacy))
+-    assert result["status"] == "SHADOW_VALID"
++    assert result["status"] == "TICKER_ONLY_UNVERIFIED"
+     assert result["required_min_dte"] == 9
+ 
+ 
+@@ -200,6 +200,6 @@
+                       scanner_sources=["core_scan", "lottery_day2_continuation"])
+     assert (await shadow_result(base))["status"] == "LIFECYCLE_UNVERIFIED"
+     selected = {**base, "entry_strategy": {"strategy_id": "lottery_day2_continuation", "approved": True}}
+-    assert (await shadow_result(selected))["status"] == "SHADOW_VALID"
++    assert (await shadow_result(selected))["status"] == "TICKER_ONLY_UNVERIFIED"
+     mismatched = {**base, "entry_strategy": {"strategy_id": "CORE", "approved": True}}
+     assert (await shadow_result(mismatched))["status"] == "LIFECYCLE_UNVERIFIED"
+diff --git a/frontend/src/components/Dashboard.jsx b/frontend/src/components/Dashboard.jsx
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -168,7 +168,7 @@
+       ["/status", setStatus, 15000], ["/scan/latest", setScan, 15000],
+       ["/activity?limit=20", data => setActivity(Array.isArray(data) ? data : []), 15000],
+       ["/contracts?days=90&min_amount=1000000", data => setContracts(Array.isArray(data?.contracts) ? data.contracts : []), 300000],
+-      ["/congress/recent?days=30", data => setCongress(Array.isArray(data) ? data : []), 300000], ["/squeeze/leaderboard/top?limit=10", data => setSqueezeLb(rankSavedSqueezeRows(data)), 60000],
++      ["/congress/recent?days=30", data => setCongress(Array.isArray(data) ? data.filter(row => row?.primary_receipt && row?.disclosed_at && row?.coverage_status === "VERIFIED_PRIMARY" && row?.research_only === false) : []), 300000], ["/squeeze/leaderboard/top?limit=10", data => setSqueezeLb(rankSavedSqueezeRows(data)), 60000],
+       ["/fy/status", setFyStatus, 300000], ["/scan/preview", setPreview, 60000], ["/scan/tabs", setScanTabs, 15000],
+       ["/scan/replay_calendar?days=90", setReplayCalendar, 60000],
+       ["/scheduler/overview", setScheduler, 15000],
+@@ -258,7 +258,7 @@
+     short: scan?.raw_counts?.high_short_interest || 0,
+     earnings: scan?.raw_counts?.upcoming_earnings || 0,
+     gov: scan?.raw_counts?.gov_public_tickers || 0,
+-    congress: congress.length || 0,
++    congress: congress.length || null,
+     pre_award: 0,
+   };
+ 
+@@ -629,10 +629,11 @@
+ 
+           <CollapsiblePanel
+             testid="congress-section"
+-            title={`CONGRESSIONAL INTELLIGENCE · ${congress.length}`}
++            title={`CONGRESSIONAL INTELLIGENCE · ${congress.length || "UNKNOWN"}`}
+             isOpen={openPanel === "congress"}
+             onToggle={() => setOpenPanel(openPanel === "congress" ? null : "congress")}
+           >
++            {congress.length === 0 && <div data-testid="congress-coverage-unknown" style={{ padding: "8px 20px", color: dim, fontSize: 9 }}>No verified disclosure rows available. Coverage unknown, not zero purchases.</div>}
+             {congress.slice(0, 10).map((c, i) => (
+               <div key={i} data-testid={`congress-row-${c.ticker}`} style={{
+                 display: "grid", gridTemplateColumns: "60px 1fr 80px 80px",
+@@ -850,7 +851,7 @@
+         {tabs.map(([key, label]) => (
+           <button key={key} onClick={() => onChange(key)} style={scannerTabBtn(active === key)}>
+             <span>{label}</span>
+-            <b>{key === "court" && !counts[key] ? "--" : counts[key] || 0}</b>
++            <b>{["court", "congress"].includes(key) && !counts[key] ? "--" : counts[key] || 0}</b>
+           </button>
+         ))}
+       </div>
+diff --git a/frontend/src/components/LotteryPage.jsx b/frontend/src/components/LotteryPage.jsx
+--- a/frontend/src/components/LotteryPage.jsx
++++ b/frontend/src/components/LotteryPage.jsx
+@@ -308,8 +308,8 @@
+   const scoreItems = Object.entries(record(candidate.components) ? candidate.components : {});
+   const shares = record(candidate.share_metric_evidence) ? candidate.share_metric_evidence : {};
+   const shareBasis = ({REPORTED_FLOAT_FIELD:"Reported float field",SHARES_OUTSTANDING_PROXY:"Shares-outstanding proxy",LEGACY_PROXY_BASIS_UNKNOWN:"Unknown proxy basis",UNUSABLE_LEGACY_INPUT:"Unusable source metric"})[shares.basis] || "Unverified legacy basis";
+-  const dilutionClear = candidate.dilution?.active === false && candidate.dilution?.coverage_status === "VERIFIED_COMPLETE";
+-  const dilutionLabel = candidate.dilution?.active === true ? "DILUTION WATCH" : dilutionClear ? "VERIFIED CLEAR" : candidate.dilution?.label === "NO_LOCAL_MATCH" ? "NO LOCAL MATCH" : "UNVERIFIED";
++  // No retained producer supplies a complete filing-census receipt. A legacy status literal is not clearance.
++  const dilutionLabel = candidate.dilution?.active === true ? "FINANCING WATCH" : candidate.dilution?.label === "NO_LOCAL_MATCH" ? "NO LOCAL MATCH" : "UNVERIFIED";
+   const haltLabel = candidate.halt_status === "HALTED" ? "HALT REPORTED" : candidate.halt_status === "CLEAR" && candidate.halt_evidence_status === "VERIFIED_FEED_RESPONSE" && Number.isFinite(Date.parse(candidate.halt_checked_at)) ? "NO ACTIVE HALT REPORTED AT CHECK" : "HALT FEED UNVERIFIED";
+   return (
+     <div data-testid={`lottery-candidate-${candidate.ticker}`} style={candidateCard(color)}>
+@@ -334,7 +334,7 @@
+         <Info label="RVOL" value={metric(candidate.relative_volume)} />
+         <Info label="Turnover proxy" value={metric(candidate.rotation)} note="Unverified float rotation" />
+         <Info label="Share metric" value={metric(shares.shares ?? candidate.float_proxy)} note={shareBasis} />
+-        <Info label="Dilution" value={dilutionLabel} note={candidate.dilution?.active !== true && !dilutionClear ? "Coverage unverified" : undefined} color={candidate.dilution?.active === true ? "#f87171" : dilutionClear ? "#4ade80" : muted} />
++        <Info label="Dilution" value={dilutionLabel} note={candidate.dilution?.active === true ? "Precaution only; issuance unverified" : "Coverage unverified"} color={candidate.dilution?.active === true ? "#f87171" : muted} />
+       </div>
+       <div style={{ ...penaltyLine, color: candidate.halt_status === "HALTED" ? "#f87171" : muted }}>{haltLabel}</div>
+       {candidate.penalties?.length ? (
+diff --git a/frontend/src/components/ScannerDisplay.test.jsx b/frontend/src/components/ScannerDisplay.test.jsx
+--- a/frontend/src/components/ScannerDisplay.test.jsx
++++ b/frontend/src/components/ScannerDisplay.test.jsx
+@@ -451,3 +451,20 @@
+   expect(card.textContent).toContain("FUNDAMENTAL COVERAGE UNKNOWN");
+   expect(card.textContent).not.toContain("0/6");
+ });
++
++test("congress no verified rows is unknown coverage, not a zero-purchase claim", async () => {
++  await act(async () => { root.render(<Dashboard />); await flush(); });
++  const section = container.querySelector('[data-testid="congress-section"]');
++  expect(section.textContent).toContain("CONGRESSIONAL INTELLIGENCE · UNKNOWN");
++  await act(async () => { section.firstElementChild.click(); await flush(); });
++  expect(section.textContent).toContain("Coverage unknown, not zero purchases.");
++});
++
++test("legacy unverified congress rows cannot masquerade as actual disclosure", async () => {
++  fixtures["/congress/recent?days=30"] = [{ ticker: "FICTION", name: "Fixture member", weight_points: 3, committee_match: true }];
++  await act(async () => { root.render(<Dashboard />); await flush(); });
++  const section = container.querySelector('[data-testid="congress-section"]');
++  expect(section.textContent).toContain("CONGRESSIONAL INTELLIGENCE · UNKNOWN");
++  await act(async () => { section.firstElementChild.click(); await flush(); });
++  expect(container.querySelector('[data-testid="congress-row-FICTION"]')).toBeNull();
++});
+diff --git a/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx b/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx
+--- a/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx
++++ b/frontend/src/components/TradingLegacyLotteryDisplay.test.jsx
+@@ -86,3 +86,20 @@
+   expect(card.textContent).toContain("HALT FEED UNVERIFIED");
+   expect(card.textContent).not.toContain("NO ACTIVE HALT REPORTED AT CHECK");
+ });
++
++test("Lottery financing caution does not claim completed issuance",async()=>{
++  useDisplayResource.mockReturnValue({data:{candidates:[{ticker:"WATCH",score:45,dilution:{active:true,coverage_status:"UNVERIFIED_LOCAL_QUERY",confirmed_issuance:null},penalties:[{label:"Financing-document precaution (issuance unverified)",points:25}]}]},error:null,loading:false,refresh:jest.fn()});
++  await act(async()=>{root.render(<LotteryPage/>);await flush();});
++  const card=container.querySelector('[data-testid="lottery-candidate-WATCH"]');
++  expect(card.textContent).toContain("FINANCING WATCH");
++  expect(card.textContent).toContain("Precaution only; issuance unverified");
++  expect(card.textContent).not.toContain("VERIFIED CLEAR");
++});
++
++test("Lottery bare legacy VERIFIED_COMPLETE cannot turn missing issuance evidence green",async()=>{
++  useDisplayResource.mockReturnValue({data:{candidates:[{ticker:"OLD",score:75,dilution:{active:false,coverage_status:"VERIFIED_COMPLETE",label:"CLEAR"},penalties:[]}]},error:null,loading:false,refresh:jest.fn()});
++  await act(async()=>{root.render(<LotteryPage/>);await flush();});
++  const card=container.querySelector('[data-testid="lottery-candidate-OLD"]');
++  expect(card.textContent).toContain("Coverage unverified");
++  expect(card.textContent).not.toContain("VERIFIED CLEAR");
++});
