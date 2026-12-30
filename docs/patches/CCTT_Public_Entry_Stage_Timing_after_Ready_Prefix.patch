@@ -1,0 +1,361 @@
+diff --git a/backend/services/public_api.py b/backend/services/public_api.py
+--- a/backend/services/public_api.py
++++ b/backend/services/public_api.py
+@@ -14,6 +14,8 @@
+ import time
+ import uuid
+ from collections import deque
++from contextvars import ContextVar
++from contextlib import contextmanager
+ from dataclasses import dataclass, replace
+ from datetime import datetime, timezone
+ from decimal import Decimal, InvalidOperation
+@@ -36,6 +38,50 @@
+ _REQUEST_BACKOFF_LOCK = asyncio.Lock()
+ _NEXT_REQUEST_AT = 0.0
+ _REQUEST_WAITERS: deque[asyncio.Event] = deque()
++
++
++# Scope receipts to one PM order and the originating task/client. No URLs,
++# tokens, order IDs, payloads, or broker timestamps are captured.
++_ENTRY_TIMING = ContextVar("public_entry_timing", default=None)
++
++
++@contextmanager
++def entry_request_timing(client):
++    started = time.monotonic()
++    receipt = {"schema": 1, "clock": "local_monotonic_ms",
++               "observed_at_utc": datetime.now(timezone.utc).isoformat(),
++               "attempts": []}
++    token = _ENTRY_TIMING.set((client, asyncio.current_task(), started, receipt))
++    try:
++        yield receipt
++    finally:
++        receipt["elapsed_ms"] = round((time.monotonic() - started) * 1000, 3)
++        receipt["transport_evidence"] = (
++            "OBSERVED" if any(row["state"] != "NO_TRANSPORT_INVOCATION" for row in receipt["attempts"])
++            else "NO_TRANSPORT_INVOCATION" if receipt["attempts"] else "UNKNOWN"
++        )
++        _ENTRY_TIMING.reset(token)
++
++
++def _entry_attempt(client, method, path, attempt):
++    scope = _ENTRY_TIMING.get()
++    if not scope or scope[0] is not client or scope[1] is not asyncio.current_task():
++        return None
++    if method.upper() != "POST":
++        return None
++    phase = ("preflight" if path.endswith("/preflight/single-leg") else
++             "placement" if path.rstrip("/").endswith("/order") else None)
++    if phase is None:
++        return None
++    row = {"phase": phase, "request_attempt": attempt + 1,
++           "offset_ms": round((time.monotonic() - scope[2]) * 1000, 3),
++           "state": "NO_TRANSPORT_INVOCATION"}
++    scope[3]["attempts"].append(row)
++    return row
++
++
++def _timing_ms(start):
++    return round((time.monotonic() - start) * 1000, 3)
+ 
+ 
+ def _request_interval_seconds() -> float:
+@@ -527,13 +573,23 @@
+         refreshed = False
+         placement = method.upper() == "POST" and path.rstrip("/").endswith("/order")
+         for attempt in range(1 if placement else 3):
+-            await _wait_for_request_slot()
++            timing = _entry_attempt(self, method, path, attempt)
++            queue_started = time.monotonic() if timing is not None else None
++            try:
++                await _wait_for_request_slot()
++            finally:
++                if timing is not None:
++                    timing["queue_ms"] = _timing_ms(queue_started)
++            check_started = time.monotonic() if timing is not None else None
+             if dispatch_check:
+                 try:
+                     dispatch_check()
+                 except Exception as exc:
+                     exc.order_phase = "preflight"
+                     raise
++                finally:
++                    if timing is not None:
++                        timing["dispatch_check_ms"] = _timing_ms(check_started)
+             client = self._mutation_client() if mutation else self._client()
+             request = getattr(client, method.lower())
+             # Bind a 401 to the token actually used for this request.
+@@ -544,13 +600,22 @@
+                 kwargs["json"] = payload
+             if params:
+                 kwargs["params"] = params
++            transport_started = time.monotonic() if timing is not None else None
++            if timing is not None:
++                timing["state"] = "TRANSPORT_INVOKED_OUTCOME_UNKNOWN"
+             try:
+                 response = await request(f"{self.cfg.api_base}{path}", **kwargs)
++                if timing is not None:
++                    timing["state"] = "HTTP_RESPONSE_RECEIVED"
++                    timing["http_status"] = response.status_code
+             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
+                 if not mutation and attempt < 2:
+                     await _apply_transient_read_backoff(attempt)
+                     continue
+                 raise PublicAPIError(f"Public API transport failure: {exc.__class__.__name__}") from exc
++            finally:
++                if timing is not None:
++                    timing["transport_ms"] = _timing_ms(transport_started)
+             if placement:
+                 if response.status_code == 429:
+                     await _apply_rate_limit_backoff(response, attempt)
+diff --git a/backend/services/public_execution.py b/backend/services/public_execution.py
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -3826,10 +3826,11 @@
+                 rejected.append({"ticker": ticker, "reason": claim.get("reason") or "duplicate_execution_intent"})
+                 continue
+             try:
+-                result, order_shape = await _submit_pm_entry(
+-                    client, ticker=ticker, price=price, amount=amount, buying_power=buying_power,
+-                    order_shape=order_shape, client_id=client_id, deadline=deadline, final_quote=final_quote,
+-                )
++                with public_api.entry_request_timing(client) as entry_timing:
++                    result, order_shape = await _submit_pm_entry(
++                        client, ticker=ticker, price=price, amount=amount, buying_power=buying_power,
++                        order_shape=order_shape, client_id=client_id, deadline=deadline, final_quote=final_quote,
++                    )
+             except Exception as exc:
+                 amount_restricted = (
+                     order_shape.get("amount") is not None
+@@ -3844,7 +3845,8 @@
+                 uncertain = getattr(exc, "order_phase", None) == "placement" and not (
+                     isinstance(exc, public_api.PublicHTTPError) and exc.status_code == 400)
+                 await execution_safety.mark_execution_intent(client_id, "placement_unknown" if uncertain else "broker_rejected",
+-                    {"error": detail, "reason": reason, "expected_order_id": _public_order_uuid(client_id)})
++                    {"error": detail, "reason": reason, "expected_order_id": _public_order_uuid(client_id),
++                     "entry_request_timing": entry_timing})
+                 if uncertain:
+                     # A sent request may still consume the approved allocation.
+                     # The earlier portfolio snapshot cannot clear that risk.
+@@ -3858,7 +3860,8 @@
+             order_id, ack_reason = _pm_buy_ack(result, expected_order_id, ticker)
+             if not order_id:
+                 await execution_safety.mark_execution_intent(client_id, "placement_unknown",
+-                    {"reason": ack_reason, "expected_order_id": expected_order_id})
++                    {"reason": ack_reason, "expected_order_id": expected_order_id,
++                     "entry_request_timing": entry_timing})
+                 pending_buys.add(ticker)
+                 buying_power -= amount
+                 rejected.append({"ticker": ticker, "reason": ack_reason, "placement_unknown": True,
+@@ -3891,6 +3894,7 @@
+             entry_decision["entry_plan_check"] = plan_check
+             dispatch_quote = result.get("entry_dispatch_quote")
+             entry_decision["entry_dispatch_quote"] = dispatch_quote
++            entry_decision["entry_request_timing"] = entry_timing
+             await get_db().tf_trades.insert_one(stamped({
+                 "client_order_id": client_id, "public_order_id": order_id, "broker_base": BROKER_BASE,
+                 "ticker": ticker, "instrument": "EQUITY", "notional": amount, "allocation_usd": amount,
+diff --git a/backend/tests/test_insider_purchase_source.py b/backend/tests/test_insider_purchase_source.py
+--- a/backend/tests/test_insider_purchase_source.py
++++ b/backend/tests/test_insider_purchase_source.py
+@@ -12,6 +12,14 @@
+     return "<tr>"+"".join(f"<td>{c}</td>" for c in cells)+"</tr>"
+ 
+ def mock_page(monkeypatch,rows):
++    # Rows in parameterization are built at collection time. Keep the
++    # source observation clock on the same UTC day if tests cross midnight.
++    class FixtureDateTime(datetime):
++        @classmethod
++        def now(cls, tz=None):
++            instant = cls(TODAY.year, TODAY.month, TODAY.day, 12, tzinfo=timezone.utc)
++            return instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
++    monkeypatch.setattr(scrapers, "datetime", FixtureDateTime)
+     class Resp:
+         status_code=200
+         text='<table class="tinytable"><tbody>'+''.join(rows)+'</tbody></table>'
+diff --git a/backend/tests/test_public_entry_stage_timing.py b/backend/tests/test_public_entry_stage_timing.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_public_entry_stage_timing.py
+@@ -0,0 +1,180 @@
++"""Local mock transport only; timing is not a broker fill receipt."""
++import asyncio
++import json
++from datetime import datetime, timezone
++from collections import deque
++
++import httpx
++import pytest
++from services import public_api as api
++
++
++@pytest.fixture(autouse=True)
++def pacer(monkeypatch):
++    monkeypatch.setattr(api, "_NEXT_REQUEST_AT", 0.0)
++    monkeypatch.setattr(api, "_REQUEST_BACKOFF_LOCK", asyncio.Lock())
++    monkeypatch.setattr(api, "_REQUEST_WAITERS", deque())
++    monkeypatch.setenv("PUBLIC_API_MIN_REQUEST_INTERVAL_SECONDS", ".10")
++
++
++def config():
++    return api.PublicAPIConfig(enabled=True, api_base="https://mock.invalid",
++        secret="dummy-secret", access_token="dummy-token", account_id="dummy-account",
++        research_only=False, live_equity_enabled=True, max_account_usd=100,
++        max_order_usd=10, timeout_seconds=2)
++
++
++async def test_preflight_and_placement_distinct_queue_transport(monkeypatch):
++    from services import public_sessions
++    monkeypatch.setattr(public_sessions, "session_now", lambda: "CORE")
++    calls = []
++    async def handler(req):
++        calls.append((req.url.path.rsplit("/", 1)[-1], json.loads(req.content)))
++        await asyncio.sleep(.012)
++        return httpx.Response(200, json={"estimatedCost": "4", "buyingPowerRequirement": "4",
++                                        "orderId": calls[-1][1]["orderId"]})
++    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
++        async with api.PublicAPIClient(config(), http, use_sdk=False) as c:
++            with api.entry_request_timing(c) as receipt:
++                result = await c.submit_equity_order(symbol="TEST", side="BUY", quantity=2,
++                    limit_price=2, client_order_id="dummy-order", preflight_spend_cap=5,
++                    quote_time=datetime.now(timezone.utc).isoformat(), require_entry_quote=True)
++    assert [x[0] for x in calls] == ["single-leg", "order"]
++    assert calls[0][1] == calls[1][1] == result["payload"]
++    p, q = receipt["attempts"]
++    assert [p["phase"], q["phase"]] == ["preflight", "placement"]
++    assert p["transport_ms"] >= 10 and q["transport_ms"] >= 10
++    assert q["queue_ms"] >= 60 and q["dispatch_check_ms"] >= 0
++    assert p["state"] == q["state"] == "HTTP_RESPONSE_RECEIVED"
++    assert receipt["elapsed_ms"] >= q["offset_ms"] + q["transport_ms"]
++    assert receipt["transport_evidence"] == "OBSERVED"
++    serialized = json.dumps(receipt)
++    for secret in ("dummy-account", "dummy-order", "dummy-secret", "dummy-token", "TEST", "mock.invalid"):
++        assert secret not in serialized
++
++
++async def test_guard_denies_before_transport():
++    calls = []
++    async def handler(req):
++        calls.append(req)
++        return httpx.Response(200, json={})
++    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
++        async with api.PublicAPIClient(config(), http, use_sdk=False) as c:
++            def deny():
++                raise api.PublicTradingBlocked("freshness")
++            with api.entry_request_timing(c) as receipt:
++                with pytest.raises(api.PublicTradingBlocked) as exc:
++                    await c._request("POST", "/userapigateway/trading/dummy-account/order",
++                        mutation=True, dispatch_check=deny)
++    assert exc.value.order_phase == "preflight"
++    assert not calls
++    assert receipt["attempts"][0]["state"] == "NO_TRANSPORT_INVOCATION"
++    assert "transport_ms" not in receipt["attempts"][0]
++    assert receipt["transport_evidence"] == "NO_TRANSPORT_INVOCATION"
++
++
++async def test_transport_exception_is_not_a_broker_receipt():
++    async def handler(req):
++        raise httpx.ReadTimeout("dummy-secret")
++    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
++        async with api.PublicAPIClient(config(), http, use_sdk=False) as c:
++            with api.entry_request_timing(c) as receipt:
++                with pytest.raises(api.PublicAPIError):
++                    await c._request("POST", "/userapigateway/trading/dummy-account/order",
++                        mutation=True)
++    assert len(receipt["attempts"]) == 1
++    row = receipt["attempts"][0]
++    assert row["state"] == "TRANSPORT_INVOKED_OUTCOME_UNKNOWN"
++    assert "http_status" not in row and row["transport_ms"] >= 0
++    assert "dummy-secret" not in json.dumps(receipt)
++
++
++async def test_task_scope_and_cancel_wait(monkeypatch):
++    gate = asyncio.Event()
++    async def wait():
++        await gate.wait()
++    monkeypatch.setattr(api, "_wait_for_request_slot", wait)
++    async def handler(req):
++        pytest.fail("transport must not run")
++    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
++        async with api.PublicAPIClient(config(), http, use_sdk=False) as c:
++            data = []
++            async def action():
++                with api.entry_request_timing(c) as receipt:
++                    data.append(receipt)
++                    await c._request("POST", "/userapigateway/trading/dummy-account/order",
++                        mutation=True)
++            task = asyncio.create_task(action())
++            await asyncio.sleep(0)
++            task.cancel()
++            with pytest.raises(asyncio.CancelledError):
++                await task
++            row = data[0]["attempts"][0]
++            assert row["state"] == "NO_TRANSPORT_INVOCATION" and row["queue_ms"] >= 0
++            assert "transport_ms" not in row
++            assert api._ENTRY_TIMING.get() is None
++            with api.entry_request_timing(c) as unknown:
++                pass
++            assert unknown["transport_evidence"] == "UNKNOWN"
++
++
++async def test_preflight_retry_distinct_from_placement(monkeypatch):
++    codes = iter([401, 200, 400])
++    calls = []
++    async def handler(req):
++        code = next(codes)
++        calls.append(req.url.path.rsplit("/", 1)[-1])
++        return httpx.Response(code, json={"code": 125})
++    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
++        async with api.PublicAPIClient(config(), http, use_sdk=False) as c:
++            async def refresh(*_):
++                pass
++            monkeypatch.setattr(c, "_refresh_access_token", refresh)
++            with api.entry_request_timing(c) as receipt:
++                await c.preflight_single_leg({})
++                with pytest.raises(api.PublicHTTPError):
++                    await c._request("POST", "/userapigateway/trading/dummy-account/order",
++                        mutation=True)
++    assert calls == ["single-leg", "single-leg", "order"]
++    assert [(r["phase"], r["request_attempt"], r["http_status"]) for r in receipt["attempts"]] == [
++         ("preflight", 1, 401), ("preflight", 2, 200), ("placement", 1, 400)]
++
++
++async def test_child_task_does_not_leak_into_parent_receipt():
++    async def handler(req):
++        return httpx.Response(200, json={})
++    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
++        async with api.PublicAPIClient(config(), http, use_sdk=False) as c:
++            with api.entry_request_timing(c) as receipt:
++                await asyncio.create_task(c.preflight_single_leg({}))
++    assert receipt["attempts"] == [] and receipt["transport_evidence"] == "UNKNOWN"
++
++
++async def test_fallback_retains_original_rejection_and_second_preflight(monkeypatch):
++    from services import public_execution, public_quote_refresh, public_sessions
++    from unittest.mock import AsyncMock
++    now = datetime.now(timezone.utc).isoformat()
++    monkeypatch.setattr(public_sessions, "session_now", lambda: "CORE")
++    monkeypatch.setattr(public_execution, "_public_session_now", lambda: "CORE")
++    monkeypatch.setattr(public_quote_refresh, "fetch", AsyncMock(return_value={
++        "quotes": [{"symbol": "TEST", "bid": 2.00, "ask": 2.02, "quoteTime": now}]}))
++    calls = []
++    async def handler(req):
++        data = json.loads(req.content)
++        calls.append((req.url.path.rsplit("/", 1)[-1], data))
++        if len(calls) == 1:
++            return httpx.Response(400, json={"code": 125})
++        return httpx.Response(200, json={"estimatedCost": "4.02",
++            "buyingPowerRequirement": "4.02", "orderId": data["orderId"]})
++    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
++        async with api.PublicAPIClient(config(), http, use_sdk=False) as c:
++            with api.entry_request_timing(c) as receipt:
++                result, shape = await public_execution._submit_pm_entry(c, ticker="TEST",
++                    price=2.01, amount=6, buying_power=10, order_shape={"amount": 6, "session":"CORE"},
++                    client_id="dummy-order", final_quote={"limit_price":2.01,"quote_time":now})
++    assert shape["fallback"] == "amount_not_supported"
++    assert [x[0] for x in calls] == ["single-leg", "single-leg", "order"]
++    assert len({x[1]["orderId"] for x in calls}) == 1
++    assert [x["http_status"] for x in receipt["attempts"]] == [400,200,200]
++    assert [x["phase"] for x in receipt["attempts"]] == ["preflight","preflight","placement"]
++    assert result["order"]["orderId"] == calls[2][1]["orderId"]
