@@ -1,0 +1,2016 @@
+diff --git a/backend/services/catalyst_runner_setup.py b/backend/services/catalyst_runner_setup.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/catalyst_runner_setup.py
+@@ -0,0 +1,76 @@
++"""Catalyst hypothesis provenance, not a calendar-to-event promotion.
++
++The existing Lottery producer supplies a retained PDUFA calendar, not a
++verified event release. Keep that observation visible without claiming
++materiality, novelty, or issuer release time. No provider reads.
++"""
++from datetime import date, datetime, timezone
++
++from . import pm_numeric_evidence as pne, signal_labels
++from .discovery_evidence import timestamp
++
++VERSION = "lottery-catalyst-evidence-v1"
++
++
++def _day(value):
++    try:
++        return date.fromisoformat(value) if isinstance(value, str) and len(value) == 10 else None
++    except ValueError:
++        return None
++
++
++def calendar_context(row, *, observed_at):
++    """Called only by Lottery's calendar reader; observation != publication."""
++    source = row.get("source")
++    return {"ticker": str(row.get("ticker") or "").strip().upper(),
++            "calendar_date": row.get("pdufa_date"), "drug": row.get("drug"),
++            "calendar_source": source, "data_quality": row.get("data_quality"),
++            "source_list": signal_labels.labels(row.get("source_list")),
++            "retained_calendar_read_at": observed_at.isoformat()}
++
++
++def assess(row, *, now=None):
++    now = now or datetime.now(timezone.utc)
++    context = pne.mapping(row.get("lottery_calendar_context"))
++    ticker = str(row.get("ticker") or "").strip().upper()
++    observed = timestamp(context.get("retained_calendar_read_at"))
++    event_day = _day(context.get("calendar_date"))
++    basis = "UNVERIFIED_CATALYST_HINT"
++    if context:
++        if (ticker and context.get("ticker") == ticker and observed is not None
++                and observed <= now and event_day is not None):
++            basis = ("RETAINED_CALENDAR_SCHEDULE" if event_day >= now.date()
++                     else "PAST_CALENDAR_DATE_OUTCOME_UNKNOWN")
++        else:
++            basis = "CALENDAR_CONTEXT_UNBOUND"
++    return {"version": VERSION, "status": basis, "authority": "RESEARCH_ONLY",
++            "qualified": False, "ticker": ticker,
++            "calendar_context": dict(context) if context else None,
++            "issuer_event_status": "UNVERIFIED", "event_publication_at": None,
++            "materiality_status": "UNVERIFIED", "novelty_status": "UNVERIFIED",
++            "reason": "No verified issuer-specific released event is produced by the Lottery calendar or tag inputs."}
++
++
++def _identifiers(row):
++    scanner = pne.mapping(row.get("strategy_scanner"))
++    return {str(value).strip().upper() for value in (
++        scanner.get("screener_id"), scanner.get("lane"), row.get("source_scan"),
++        row.get("screener_id"), row.get("strategy_id")) if value is not None}
++
++
++def catalyst_lane(row):
++    return bool(_identifiers(row) & {"LOTTERY_CATALYST_RUNNER", "CATALYST_RUNNER"})
++
++
++def confluence_lane(row):
++    return bool(_identifiers(row) & {"LOTTERY_SIGNAL_CONFLUENCE", "SIGNAL_CONFLUENCE"})
++
++
++def blocks_normal_pm(row):
++    """Reject legacy or fresh generic/catalyst lane as a standalone thesis."""
++    return catalyst_lane(row) or confluence_lane(row)
++
++
++def blocks_rebound(row):
++    """Catalyst is not in the explicit rebound authorization; generic is."""
++    return catalyst_lane(row)
+diff --git a/backend/services/day2_setup.py b/backend/services/day2_setup.py
+--- a/backend/services/day2_setup.py
++++ b/backend/services/day2_setup.py
+@@ -12,10 +12,12 @@
+ 
+ 
+ def number(value):
++    if isinstance(value, bool):
++        return None
+     try:
+         value = float(value)
+         return value if math.isfinite(value) and value > 0 else None
+-    except (TypeError, ValueError):
++    except (TypeError, ValueError, OverflowError):
+         return None
+ 
+ 
+@@ -23,7 +25,7 @@
+     try:
+         result = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+         return result.astimezone(timezone.utc) if result.tzinfo else None
+-    except (TypeError, ValueError):
++    except (TypeError, ValueError, OverflowError):
+         return None
+ 
+ 
+@@ -92,7 +94,71 @@
+     price = number(row.get("price"))
+     if not price or price < previous["close"]:
+         return {**result, "status": "NOT_DAY2", "reason": "not_holding_prior_close"}
+-    return {**result, "status": "VERIFIED", "qualified": True, "reason": "prior_run_and_next_session_hold"}
++    return {**result, "status": "VERIFIED", "qualified": True, "reason": "prior_run_and_next_session_hold",
++            "ticker": str(row.get("ticker") or "").strip().upper(), "mark_price": price,
++            "mark_timestamp": quote_at.isoformat(), "mark_source": row.get("price_source"),
++            "prior_bar": {k: number(previous[k]) for k in ("open", "high", "low", "close")},
++            "baseline_close": number(base["close"])}
++
++
++def retained_sequence(row, *, now=None, sessions=None):
++    """Recheck a retained receipt against the source, not a stored boolean.
++
++    The daily bars remain valid for the exact continuation session only.
++    Intraday price freshness at final execution is a separate diagnostic.
++    """
++    now = now or datetime.now(timezone.utc)
++    receipt = row.get("day2_setup")
++    if not isinstance(receipt, dict) or receipt.get("version") != VERSION or receipt.get("qualified") is not True or receipt.get("status") != "VERIFIED":
++        return False
++    observed = timestamp(receipt.get("observed_at"))
++    if not observed or observed > now or not receipt.get("ticker"):
++        return False
++    prior_bar = receipt.get("prior_bar")
++    baseline_close = number(receipt.get("baseline_close"))
++    if not isinstance(prior_bar, dict) or not baseline_close:
++        return False
++    try:
++        book = {receipt["prior_session"]: prior_bar, receipt["baseline_session"]: {"close": baseline_close}}
++        original = classify(row, book, observed, sessions)
++        if original != receipt:
++            return False
++        current = context(now, sessions)
++        return current is not None and [s["day"] for s in current] == [
++            receipt["continuation_session"], receipt["prior_session"], receipt["baseline_session"]]
++    except Exception:
++        # An unavailable calendar or malformed retained packet is unverified.
++        return False
++
++
++def routed_day2(row):
++    scanner = row.get("strategy_scanner")
++    scanner = scanner if isinstance(scanner, dict) else {}
++    return (row.get("source_scan") == "lottery_day2_continuation"
++            or scanner.get("screener_id") == "lottery_day2_continuation"
++            or scanner.get("lane") == "DAY2_CONTINUATION")
++
++
++def routed_day2_blocked(row, *, now=None):
++    """Optional exact-source PM admission check, no provider calls."""
++    if not routed_day2(row):
++        return False
++    scanner, raw = row.get("strategy_scanner"), row.get("raw_source")
++    if not isinstance(scanner, dict) or not isinstance(raw, dict):
++        return True
++    if (row.get("source_scan") != "lottery_day2_continuation"
++            or scanner.get("screener_id") != "lottery_day2_continuation"
++            or scanner.get("lane") != "DAY2_CONTINUATION" or scanner.get("family") != "LOTTERY"
++            or row.get("ticker") != str(raw.get("ticker") or "").strip().upper()
++            or row.get("day2_setup") != raw.get("day2_setup")
++            or number(row.get("price")) is None or number(raw.get("price")) is None
++            or round(number(row["price"]), 4) != round(number(raw["price"]), 4)
++            or row.get("price_timestamp") != raw.get("price_timestamp")
++            or row.get("price_source") != raw.get("price_source")
++            or row.get("read_only") or scanner.get("read_only")
++            or row.get("pm_routable") is not True or scanner.get("pm_routable") is not True):
++        return True
++    return not retained_sequence(raw, now=now)
+ 
+ 
+ async def enrich(rows, *, now=None):
+@@ -140,3 +206,59 @@
+         for row in potential:
+             row["day2_setup"] = {"version": VERSION, "qualified": False, "status": "UNVERIFIED", "reason": f"public_client_unavailable:{type(exc).__name__}"}
+     return rows
++
++
++
++def final_quote_review(row, quote, *, now=None, sessions=None):
++    """Shadow-only same-sequence review using the actual final two-sided quote.
++
++    A higher mark can still satisfy the hold but is not proof of remaining
++    upside. Existing PM entry band and stop/target reviews own extension risk.
++    Never create a new authority or reconsider independent non-Day2 routes.
++    """
++    selected = row.get("entry_strategy")
++    selected = selected if isinstance(selected, dict) and selected.get("approved") is True and selected.get("equity_route") is True and selected in (row.get("strategy_approvals") or []) else {}
++    identity = str(selected.get("strategy_id") or row.get("source_scan") or "").lower()
++    out = {"authority": "SHADOW_ONLY", "status": "NOT_APPLICABLE", "reason": None, "prior_close": None,
++           "final_extension_pct": None}
++    if identity != "lottery_day2_continuation":
++        return out
++    def unknown(reason):
++        return {**out, "status": "UNKNOWN", "reason": reason}
++    if row.get("rebound_entry_policy"):
++        return unknown("rebound_policy_has_separate_authority")
++    contract = row.get("entry_reprice_contract")
++    if not isinstance(contract, dict):
++        return unknown("day2_receipt_missing_or_changed_after_freeze")
++    saved = contract.get("day2_setup")
++    if not isinstance(saved, dict) or not saved or saved != row.get("day2_setup"):
++        return unknown("day2_receipt_missing_or_changed_after_freeze")
++    quote = quote if isinstance(quote, dict) else {}
++    now = now or datetime.now(timezone.utc)
++    frozen, quote_at = timestamp(contract.get("frozen_at")), timestamp(quote.get("quote_time"))
++    mark_at, observed = timestamp(saved.get("mark_timestamp")), timestamp(saved.get("observed_at"))
++    limit, bid, ask = (number(quote.get(k)) for k in ("limit_price", "bid", "ask"))
++    if not all((frozen, quote_at, mark_at, observed, limit, bid, ask)) or not bid <= limit <= ask:
++        return unknown("day2_quote_or_frozen_clock_unverified")
++    if not (mark_at <= observed <= frozen <= quote_at <= now and now - quote_at <= timedelta(seconds=90)):
++        return unknown("day2_quote_chronology_or_freshness_unverified")
++    # Bind the exact original mark; the adapter rounds the source mark to
++    # four decimals, so only that documented normalization is allowed.
++    original_mark = number(contract.get("price"))
++    raw_mark = number(saved.get("mark_price"))
++    if (original_mark is None or raw_mark is None or round(original_mark, 4) != round(raw_mark, 4)
++            or number(row.get("price")) != original_mark
++            or timestamp(contract.get("price_timestamp")) != mark_at
++            or contract.get("price_source") != saved.get("mark_source")):
++        return unknown("day2_mark_changed_after_freeze")
++    source = {"ticker": row.get("ticker"), "price": raw_mark, "price_timestamp": saved.get("mark_timestamp"),
++              "price_source": saved.get("mark_source"), "day2_setup": saved}
++    if not retained_sequence(source, now=now, sessions=sessions):
++        return unknown("day2_sequence_no_longer_current_or_verified")
++    previous = number(saved.get("prior_close"))
++    out.update(prior_close=previous, final_extension_pct=round((limit / previous - 1) * 100, 4))
++    if ask < previous:
++        return {**out, "status": "REVALIDATE", "reason": "day2_prior_close_hold_failed_at_final_two_sided_quote"}
++    if bid >= previous:
++        return {**out, "status": "KEEP", "reason": "day2_prior_close_holds_not_new_volume_or_upside_confirmation"}
++    return {**out, "status": "UNKNOWN", "reason": "day2_two_sided_quote_straddles_prior_close"}
+diff --git a/backend/services/discovery_evidence.py b/backend/services/discovery_evidence.py
+--- a/backend/services/discovery_evidence.py
++++ b/backend/services/discovery_evidence.py
+@@ -146,7 +146,9 @@
+     went_red = False
+     reclaimed_at = None
+     for at, bar in bars:
+-        if went_red and bar["close"] > opening:
++        if bar["close"] <= opening:
++            reclaimed_at = None
++        elif went_red and reclaimed_at is None:
+             reclaimed_at = at + timedelta(minutes=1)
+         went_red = went_red or bar["low"] < opening
+     return {
+@@ -158,7 +160,11 @@
+         "day_low": min(b["low"] for _, b in bars),
+         "session_open": opening,
+         "last_bar_at": bars[-1][0].isoformat(),
+-        "qualified": bool(reclaimed_at and bars[-1][1]["close"] > opening),
++        "last_bar_close": bars[-1][1]["close"],
++        "observed_at": now.isoformat(),
++        "qualified": bool(reclaimed_at and bars[-1][1]["close"] > opening
++                          and now < session["close"]
++                          and now - (bars[-1][0] + timedelta(minutes=1)) <= timedelta(minutes=5)),
+         "reclaimed_at": reclaimed_at.isoformat() if reclaimed_at else None,
+     }
+ 
+@@ -174,6 +180,9 @@
+ 
+     if not rows:
+         return rows
++    if include_intraday:
++        for row in rows:
++            row.pop("red_green_setup", None)
+     now = now or datetime.now(timezone.utc)
+     try:
+         sessions = sessions_for(str(now.astimezone(NY).date()))
+@@ -247,7 +256,7 @@
+                     )
+                     intraday = intraday_evidence(raw, now, sessions)
+                     for row in group:
+-                        row["red_green_setup"] = dict(intraday)
++                        row["red_green_setup"] = {**intraday, "ticker": symbol}
+                         mark_at = timestamp(row.get("price_timestamp"))
+                         verified_mark = bool(
+                             mark_at
+@@ -260,12 +269,8 @@
+                                 intraday["day_high"],
+                                 intraday["day_low"],
+                             )
+-                        if (
+-                            not verified_mark
+-                            or not number(row.get("price"))
+-                            or float(row["price"])
+-                            <= (intraday.get("session_open") or float("inf"))
+-                        ):
++                        from . import red_green_setup
++                        if not red_green_setup.assess(row, now=now)["qualified"]:
+                             row["red_green_setup"].update(
+                                 qualified=False,
+                                 reason="current_reclaim_mark_unverified_or_failed",
+diff --git a/backend/services/lottery.py b/backend/services/lottery.py
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -86,14 +86,15 @@
+     has_attention = "ATTENTION" in groups
+     if has_catalyst:
+         fits.append("CATALYST_RUNNER")
+-    day2 = row.get("day2_setup") or {}
+-    if has_momentum and (has_volume or has_rotation) and day2.get("qualified") is True and day2.get("version") == "day2-sequence-v1":
++    from . import day2_setup
++    if has_momentum and (has_volume or has_rotation) and day2_setup.retained_sequence(row, now=now):
+         fits.append("DAY2_CONTINUATION")
+     if (has_volume and _num(components.get("rvol"), 0) >= 9) or _num(components.get("rotation"), 0) >= 6:
+         if has_momentum or has_short or has_attention:
+             fits.append("SUPERNOVA")
+-    reclaim = row.get("red_green_setup") or {}
+-    if _num(components.get("structure"), 0) >= 4 and (has_momentum or has_rotation) and reclaim.get("qualified") is True and reclaim.get("version") == "public-discovery-evidence-v1":
++    from . import red_green_setup
++    reclaim = red_green_setup.assess(row, now=now)
++    if _num(components.get("structure"), 0) >= 4 and (has_momentum or has_rotation) and reclaim["qualified"]:
+         fits.append("RED_GREEN")
+     from . import serial_runner_setup
+     serial = serial_runner_setup.assess(row, now=now) if serial_assessment is None else serial_assessment
+@@ -734,9 +735,11 @@
+         ticker = _clean_ticker(row.get("ticker"))
+         if not ticker:
+             continue
++        from .catalyst_runner_setup import calendar_context
+         out.append({
+             **row,
+             "ticker": ticker,
++            "lottery_calendar_context": calendar_context(row, observed_at=_now()),
+             "source": "pharma_catalyst_lottery_screen",
+             "signals": list(dict.fromkeys([*signal_labels.labels(row.get("signals")), "PHARMA_PDUFA"])),
+             "relative_volume": row.get("relative_volume"),
+diff --git a/backend/services/lottery_risk_evidence.py b/backend/services/lottery_risk_evidence.py
+--- a/backend/services/lottery_risk_evidence.py
++++ b/backend/services/lottery_risk_evidence.py
+@@ -120,8 +120,10 @@
+          "legacy_share_metric":row.get("share_metric_evidence") or share_metric(row),
+          "legacy_rotation":row.get("rotation"),"verified_rotation":None,
+          "verified_rotation_points":None,"status":"UNKNOWN","reason":None}
+-    f=row.get("float_receipt") or {}
+-    v=row.get("volume_receipt") or {}
++    f=row.get("float_receipt")
++    v=row.get("volume_receipt")
++    f=f if isinstance(f,dict) else {}
++    v=v if isinstance(v,dict) else {}
+     # as-of date may precede trading date; observed_at must be point in time.
+     amount=numeric(f.get("shares"));vol=numeric(v.get("shares"))
+     fa,fo,vo,va,start=[stamp(t) for t in (f.get("as_of"),f.get("observed_at"),v.get("observed_at"),v.get("as_of"),v.get("session_start"))]
+@@ -175,3 +177,78 @@
+             "verified_rotation_branch":rotation_branch,
+             "setup_review":"VOLUME_BRANCH_RESEARCH" if volume_branch else "VERIFIED_ROTATION_RESEARCH" if rotation_branch else "ROTATION_UNVERIFIED_RESEARCH_ONLY",
+             "execution_effect":"none"}
++
++
++def supernova_route_evidence(row, now, groups):
++    """Isolate the setup at the Supernova lane boundary, not the universe.
++
++    A legacy ratio can remain in the discovery record but cannot be an
++    independent confirmation or supply native points to this lane.
++    """
++    review = supernova_review(row, now)
++    components = row.get("components") or {}
++    legacy_float = numeric(components.get("float_tier")) or 0
++    legacy_rotation = numeric(components.get("rotation")) or 0
++    rotation = review["verified_rotation_points"] or 0
++    shares = numeric((row.get("float_receipt") or {}).get("shares")) if review["verified_rotation"] is not None else None
++    float_points = 15 if shares and shares < 10_000_000 else 10 if shares and shares < 30_000_000 else 5 if shares and shares < 60_000_000 else 0
++    # Do not make the repaired lane more permissive than the old score.
++    # A partial legacy record cannot establish a complete score decomposition;
++    # only explicitly recorded component credits can be removed.
++    removed = max(0, legacy_float - float_points) + max(0, legacy_rotation - rotation)
++    score = numeric(row.get("score"))
++    corrected = min(100, max(0, score - removed)) if score is not None else None
++    groups = list(dict.fromkeys(groups))
++    if not rotation:
++        groups = [g for g in groups if g != "ROTATION"]
++    volume_branch = "VOLUME" in groups and (numeric(components.get("rvol")) or 0) >= 9
++    rotation_branch = "ROTATION" in groups and rotation >= 6
++    qualified = (len(groups) >= 2 and bool(set(groups) & {"MOMENTUM", "SHORT", "ATTENTION"})
++                 and (volume_branch or rotation_branch) and corrected is not None and corrected >= 35)
++    return {**review, "version": "supernova-route-evidence-v1",
++            "authority": "SOURCE_QUALIFICATION_ONLY", "qualified": qualified,
++            "volume_branch": volume_branch, "rotation_branch": rotation_branch,
++            "effective_groups": groups, "legacy_score": score,
++            "effective_score": corrected, "removed_unsupported_points": removed,
++            "effective_float_points": min(max(legacy_float, 0), float_points),
++            "effective_rotation_points": min(max(legacy_rotation, 0), rotation),
++            "status": review["status"], "evaluated_at": now.isoformat()}
++
++
++def routed_supernova(row):
++    scanner = row.get("strategy_scanner") or {}
++    return (scanner.get("screener_id") == "lottery_supernova"
++            or row.get("source_scan") == "lottery_supernova"
++            or scanner.get("lane") == "SUPERNOVA")
++
++
++def routed_supernova_blocked(row, *, now):
++    """Recheck an attached lane source; never trust a legacy score/flag."""
++    if not routed_supernova(row):
++        return False
++    from .lottery import reported_signal_groups
++    raw = row.get("raw_source")
++    scanner = row.get("strategy_scanner") or {}
++    receipt = row.get("supernova_route_evidence")
++    if (not isinstance(raw, dict) or not isinstance(receipt, dict)
++            or scanner.get("family") != "LOTTERY" or scanner.get("lane") != "SUPERNOVA"
++            or scanner.get("screener_id") != "lottery_supernova" or row.get("source_scan") != "lottery_supernova"
++            or row.get("read_only") or scanner.get("read_only")
++            or row.get("pm_routable") is not True or scanner.get("pm_routable") is not True
++            or str(raw.get("ticker") or "").strip().upper() != str(row.get("ticker") or "").strip().upper()):
++        return True
++    when = stamp(receipt.get("evaluated_at"))
++    if not when or when > now:
++        return True
++    groups, _ = reported_signal_groups(raw)
++    original = supernova_route_evidence(raw, when, groups)
++    current = supernova_route_evidence(raw, now, groups)
++    return (receipt != original or not original["qualified"] or not current["qualified"]
++            or original["effective_groups"] != current["effective_groups"]
++            or original["effective_score"] != current["effective_score"]
++            or row.get("signal_groups") != original["effective_groups"]
++            or row.get("signals") != original["effective_groups"]
++            or row.get("evidence_signals") != original["effective_groups"]
++            or scanner.get("native_score") != round(original["effective_score"], 1)
++            or row.get("signal_score") != round(original["effective_score"] / 10, 2)
++            or row.get("trade_score") != round(original["effective_score"] / 2.5, 2))
+diff --git a/backend/services/options_desk.py b/backend/services/options_desk.py
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -873,8 +873,23 @@
+ 
+ 
+ def _historical_iv_rank(value: Any) -> float | None:
++    if isinstance(value, bool):
++        return None
+     rank = _safe_float(value, None)
+     return rank if rank is not None and 0 <= rank <= 100 else None
++
++
++def _contract_direction_conflict(direction: Any, instrument: dict[str, Any]) -> bool:
++    # Legacy packets without a direction or contract type remain unknown;
++    # explicit contrary evidence must never be treated as the same thesis.
++    declared = str(direction or "").upper()
++    kind = str(instrument.get("type") or "").upper()
++    observed = str(instrument.get("direction") or "").upper()
++    bullish = {"BULL", "BULLISH"}
++    bearish = {"BEAR", "BEARISH"}
++    return ((declared in bullish and (kind in {"P", "PUT", "PUT_SPREAD"} or observed in bearish))
++            or (declared in bearish and (kind in {"C", "CALL", "CALL_SPREAD"} or observed in bullish))
++            or (declared == "NONE" and kind in {"C", "CALL", "P", "PUT", "CALL_SPREAD", "PUT_SPREAD"}))
+ 
+ 
+ def _legacy_strategy_lane(row: dict[str, Any], instrument: dict[str, Any]) -> dict[str, Any]:
+@@ -886,10 +901,6 @@
+         lane = "NO_OPTION_TRADE"
+         posture = "NONE"
+         preferred = "stock_or_pass"
+-    elif dte >= 180:
+-        lane = "LEAPS_CORE"
+-        posture = "LONG_DURATION_DEFINED_PREMIUM"
+-        preferred = "long_call_leap_or_diagonal_overlay"
+     elif "EARNING" in strategy or "EVENT" in strategy:
+         lane = "EVENT_DEFINED_RISK"
+         posture = "BINARY_EVENT"
+@@ -898,10 +909,14 @@
+         lane = "HIGH_IV_SPREAD_OR_PASS"
+         posture = "VOL_EXPENSIVE"
+         preferred = "debit_spread"
+-    elif "PUT" in strategy or str(row.get("direction") or "").upper() == "BEARISH":
++    elif "PUT" in strategy or str(row.get("direction") or "").upper() in {"BEAR", "BEARISH"} or str(instrument.get("type") or "").upper() in {"P", "PUT"}:
+         lane = "BEARISH_PUT_MOMENTUM"
+         posture = "DOWNSIDE_MOMENTUM"
+         preferred = "long_put_or_debit_put_spread"
++    elif dte >= 180:
++        lane = "LEAPS_CORE"
++        posture = "LONG_DURATION_DEFINED_PREMIUM"
++        preferred = "long_call_leap_or_diagonal_overlay"
+     else:
+         lane = "TACTICAL_MOMENTUM_CALL"
+         posture = "SHORT_TO_MEDIUM_CONVEXITY"
+@@ -942,6 +957,8 @@
+     )
+ 
+     if route in {"OPTION", "BOTH"}:
++        if _contract_direction_conflict(row.get("direction"), instrument):
++            _add_block(blocked, "option contract contradicts research direction")
+         if not OPTIONS_EXECUTION_ENABLED:
+             _add_block(blocked, "options execution is disabled")
+         if not paper_only():
+@@ -1139,12 +1156,7 @@
+             "preferred_structure": "stock_or_pass",
+             "reasons": ["PM route does not require an options contract."],
+         }
+-    if dte >= 180 or action == "ACCUMULATE" and route == "BOTH":
+-        reasons.append("Longer-duration PM-approved setup can support a LEAPS sleeve review.")
+-        lane = "LEAPS_CORE"
+-        posture = "LONG_DURATION_DEFINED_PREMIUM"
+-        preferred = "long_call_leap_or_diagonal_overlay"
+-    elif "UPCOMING_EARNINGS" in signals or strategy in {"EARNINGS_CALL", "EVENT_CALL", "EVENT_PUT"}:
++    if "UPCOMING_EARNINGS" in signals or "EVENT" in strategy or "EARNING" in strategy or "EVENT_DEFINED_RISK" in signals:
+         reasons.append("Event/binary catalyst requires defined premium risk and smaller sizing.")
+         lane = "EVENT_DEFINED_RISK"
+         posture = "BINARY_EVENT"
+@@ -1154,11 +1166,16 @@
+         lane = "HIGH_IV_SPREAD_OR_PASS"
+         posture = "VOL_EXPENSIVE"
+         preferred = "debit_spread"
+-    elif strategy in {"BEAR_PUT", "PUT", "DEBIT_PUT_SPREAD"} or str(opts.get("direction") or "").upper() == "BEARISH":
++    elif "PUT" in strategy or str(opts.get("direction") or "").upper() in {"BEAR", "BEARISH"} or str(instrument.get("type") or "").upper() in {"P", "PUT"}:
+         reasons.append("Bearish PM/options setup routes to put-defined premium.")
+         lane = "BEARISH_PUT_MOMENTUM"
+         posture = "DOWNSIDE_MOMENTUM"
+         preferred = "long_put_or_debit_put_spread"
++    elif dte >= 180:
++        reasons.append("Selected contract has a long-dated expiration suitable for LEAPS review.")
++        lane = "LEAPS_CORE"
++        posture = "LONG_DURATION_DEFINED_PREMIUM"
++        preferred = "long_call_leap_or_diagonal_overlay"
+     elif "UNUSUAL_FLOW" in signals or "CALL_SWEEP" in signals or "MOMENTUM_STACK" in signals:
+         reasons.append("Flow or momentum stack favors tactical convexity.")
+         lane = "TACTICAL_MOMENTUM_CALL"
+@@ -1392,6 +1409,8 @@
+         data_quality = execution_view.get("data_quality") or instrument.get("data_quality") or opts.get("data_quality")
+         quality_state = "EXECUTION_GRADE" if data_provider == "ALPACA_OPTIONS" and _execution_grade_allowed(data_quality) else "RESEARCH_ONLY"
+         if route in {"OPTION", "BOTH"}:
++            if _contract_direction_conflict(opts.get("direction"), instrument):
++                blocked.append("option contract contradicts research direction")
+             if str(pm_row.get("action") or "").upper() not in PM_EXECUTABLE_ACTIONS:
+                 blocked.append("pm_action_not_risk_add")
+             if not OPTIONS_EXECUTION_ENABLED:
+diff --git a/backend/services/options_engine.py b/backend/services/options_engine.py
+--- a/backend/services/options_engine.py
++++ b/backend/services/options_engine.py
+@@ -714,6 +714,15 @@
+ 
+     # Rule order matters.
+     # Unknown rank is neutral for existing selection rules, not a new gate.
++    if risk_level == "EXTREME" and score < 70:
++        return {"strategy": "AVOID_OPTIONS", "direction": "NONE",
++                "reason": "Extreme setup needs stronger PM score before the Options Desk can scout it"}
++    if is_bearish:
++        if iv_rank is not None and iv_rank > 75 and score < 70:
++            return {"strategy": "AVOID_OPTIONS", "direction": "NONE",
++                    "reason": "Bearish setup has expensive IV without enough score for a paper scout"}
++        return {"strategy": "LONG_PUT", "direction": "BEAR",
++                "reason": "Bearish evidence detected - PM should express with puts only if liquidity clears"}
+     if is_earnings and iv_rank is not None and iv_rank > 80:
+         if has_bullish_anchor and score >= 55 and rr >= 1.5:
+             return {"strategy": "LONG_CALL_EVENT_SCOUT", "direction": "BULL",
+@@ -723,15 +732,6 @@
+                     "reason": "Elevated earnings IV without enough PM evidence for a capped event scout"}
+         return {"strategy": "AVOID_OPTIONS", "direction": "NONE",
+                 "reason": "Binary event is inside 48h with extreme IV; single-leg premium is not a clean paper scout"}
+-    if risk_level == "EXTREME" and score < 70:
+-        return {"strategy": "AVOID_OPTIONS", "direction": "NONE",
+-                "reason": "Extreme setup needs stronger PM score before the Options Desk can scout it"}
+-    if is_bearish:
+-        if iv_rank is not None and iv_rank > 75 and score < 70:
+-            return {"strategy": "AVOID_OPTIONS", "direction": "NONE",
+-                    "reason": "Bearish setup has expensive IV without enough score for a paper scout"}
+-        return {"strategy": "LONG_PUT", "direction": "BEAR",
+-                "reason": "Bearish evidence detected - PM should express with puts only if liquidity clears"}
+     if sq_score > 75 and days < 14 and (iv_rank is None or iv_rank < 75):
+         return {"strategy": "LONG_CALL", "direction": "BULL",
+                 "reason": "High squeeze probability with a near catalyst - directional call candidate"}
+@@ -1007,6 +1007,7 @@
+         # Don't carry dataframes downstream — they're huge and unnecessary
+         return {
+             "strategy": selected["strategy"],
++            "ticker": flow["ticker"],
+             "direction": selected["direction"],
+             "strategy_reason": selected["reason"],
+             "data_provider": chain.get("data_provider"),
+diff --git a/backend/services/pm_entry_reprice.py b/backend/services/pm_entry_reprice.py
+--- a/backend/services/pm_entry_reprice.py
++++ b/backend/services/pm_entry_reprice.py
+@@ -3,6 +3,7 @@
+ No broker calls and no order authority. The live execution integration only
+ records the candidate decision. Existing PM thresholds are not modified.
+ """
++from copy import deepcopy
+ from math import isfinite
+ from datetime import datetime, timedelta, timezone
+ 
+@@ -47,7 +48,8 @@
+             "price_timestamp": source.get("price_timestamp") or source.get("quote_time"),
+             "target_source": source.get("target_source"),
+             "entry_low": numeric(source.get("entry_low")), "entry_high": numeric(source.get("entry_high")),
+-            "red_green_setup": {k:(source.get("red_green_setup") or {}).get(k) for k in ("status","version","source","session","qualified","session_open","last_bar_at","reclaimed_at")},
++            "red_green_setup": {k:(source.get("red_green_setup") or {}).get(k) for k in ("status","version","source","session","qualified","session_open","last_bar_at","reclaimed_at","ticker","last_bar_close","observed_at")},
++            "day2_setup": deepcopy(source.get("day2_setup")) if isinstance(source.get("day2_setup"), dict) else None,
+             "proxy": bool(source.get("target_is_proxy") or source.get("target_source")=="thesis_lane_proxy_pending_validation")}
+ 
+ 
+@@ -185,6 +187,11 @@
+         return unknown("reclaim_quote_chronology_or_freshness_unverified")
+     if setup.get("session")!=qt.astimezone(ET).date().isoformat() or setup.get("session")!=reclaim.astimezone(ET).date().isoformat() or session_now(qt)!="CORE":
+         return unknown("reclaim_not_same_regular_session")
++    # A fresh quote alone cannot refresh the original minute path.
++    from .red_green_setup import valid_packet
++    ticker = str(row.get("ticker") or "").strip().upper()
++    if not ticker or not valid_packet(setup, ticker, now=dt) or not valid_packet(setup, ticker, now=now):
++        return unknown("reclaim_bar_path_stale_or_identity_unverified")
+     out["opening_level"]=level
+     if ask<=level:
+         return {**out,"status":"REVALIDATE","reason":"verified_red_green_reclaim_failed_at_final_two_sided_quote"}
+@@ -197,8 +204,10 @@
+     repriced=review(row,price)
+     band=entry_band_review(row,price)
+     reclaim=reclaim_review(row,quote,now=now)
++    from .day2_setup import final_quote_review
++    day2=final_quote_review(row,quote,now=now)
+     # All tests are conservative proposal logic, not an executable gate.
+-    action=("WAIT_FOR_FRESH_PM" if "REVALIDATE" in (repriced["status"],band["status"],reclaim["status"])
+-            else "ORIGINAL_ACTION_STILL_ELIGIBLE" if repriced["status"]=="KEEP" and band["status"]=="KEEP" and reclaim["status"] in ("KEEP","NOT_APPLICABLE")
++    action=("WAIT_FOR_FRESH_PM" if "REVALIDATE" in (repriced["status"],band["status"],reclaim["status"],day2["status"])
++            else "ORIGINAL_ACTION_STILL_ELIGIBLE" if repriced["status"]=="KEEP" and band["status"]=="KEEP" and reclaim["status"] in ("KEEP","NOT_APPLICABLE") and day2["status"] in ("KEEP","NOT_APPLICABLE")
+             else "INSUFFICIENT_EVIDENCE")
+-    return {**repriced,"entry_band":band,"red_green_reclaim":reclaim,"proposed_execution_action":action}
++    return {**repriced,"entry_band":band,"red_green_reclaim":reclaim,"day2_continuation":day2,"proposed_execution_action":action}
+diff --git a/backend/services/portfolio_manager.py b/backend/services/portfolio_manager.py
+--- a/backend/services/portfolio_manager.py
++++ b/backend/services/portfolio_manager.py
+@@ -985,9 +985,32 @@
+     }
+ 
+ 
+-def _merge_strategy_rows(core_rows: list[dict[str, Any]], strategy_rows: list[dict[str, Any]], *, serial_admission_at=None, admitted_serial_rows=None) -> list[dict[str, Any]]:
++def _with_rebound_baselines(rows, rebound_candidates):
++    rows = list(rows)
++    # An independently authorized pilot rebound can still be considered
++    # even when no ordinary thesis exists. The empty baseline cannot approve
++    # by itself, and supplies no generic score/target/stop to any other lane.
++    existing_tickers = {str(r.get("ticker") or "").strip().upper() for r in rows}
++    for ticker, eligible in rebound_candidates.items():
++        if ticker in existing_tickers:
++            continue
++        # Only an existing independently authorized pilot candidate can
++        # populate this baseline. Ordinary lane gates do not define the
++        # separately authorized rebound setup (e.g. Day2 rebound after a loss).
++        from . import rebound_live_pilot
++        source = next((c["source"] for c in eligible if
++                       (pne.mapping(c["source"].get("strategy_scanner")).get("screener_id") or c["source"].get("source_scan"))
++                       in rebound_live_pilot.STRATEGIES), None)
++        if source is not None:
++            rows.append({"ticker": ticker, "price": source.get("price"), "risk": {},
++                         "signals": [], "source_scan": "rebound_research_placeholder",
++                         "scanner_family":"LOTTERY", "research_only_baseline":True})
++    return rows
++
++
++def _merge_strategy_rows(core_rows: list[dict[str, Any]], strategy_rows: list[dict[str, Any]], *, serial_admission_at=None, admitted_serial_rows=None, admitted_rebound_rows=None) -> list[dict[str, Any]]:
+     """One PM row per ticker, with Core rows kept as the base when present."""
+-    from . import serial_runner_setup
++    from . import serial_runner_setup, red_green_setup, day2_setup, catalyst_runner_setup
+     serial_admission_at = serial_admission_at or serial_runner_setup.admission_now()
+     merged: dict[str, dict[str, Any]] = {}
+     for row in core_rows or []:
+@@ -1018,6 +1041,15 @@
+             continue
+         scanner = row.get("strategy_scanner") or {}
+         screener_id = str(scanner.get("screener_id") or row.get("source_scan") or "strategy_screener")
++        if admitted_rebound_rows is not None and not catalyst_runner_setup.blocks_rebound(row):
++            admitted_rebound_rows.add(id(row))
++        if (red_green_setup.routed_red_green_blocked(row, now=serial_admission_at)
++                or day2_setup.routed_day2_blocked(row, now=serial_admission_at)
++                or lottery_risk_evidence.routed_supernova_blocked(row, now=serial_admission_at)
++                or catalyst_runner_setup.blocks_normal_pm(row)):
++            # Preserve discovery, and permit only the existing independently
++            # authorized rebound policy to consider the generic source.
++            continue
+         if admitted_serial_rows is not None and serial_runner_setup.routed_serial(row):
+             admitted_serial_rows.add(id(row))
+         if ticker not in merged:
+@@ -1272,9 +1304,9 @@
+             "error": str(exc),
+             "summary": {"pm_rows": 0, "case_court_active_routing": False, "sec_bearish_veto_enabled": False},
+         }
+-    from . import serial_runner_setup
+-    admitted_serial_rows = set()
+-    rows = _merge_strategy_rows(core_rows, strategy_rows, admitted_serial_rows=admitted_serial_rows)
++    from . import catalyst_runner_setup
++    admitted_rebound_rows = set()
++    rows = _merge_strategy_rows(core_rows, strategy_rows, admitted_rebound_rows=admitted_rebound_rows)
+     equity_book, regime = await _read_pm_market_context()
+     account_equity = _num(equity_book.get("equity"))
+     equity_source = str(equity_book.get("broker") or "fallback")
+@@ -1302,11 +1334,12 @@
+             from . import rebound_entry_policy
+             # The separate rebound lane may otherwise resurrect a Serial
+             # source that the PM merge rejected, via another ticker thesis.
+-            rebound_sources = [row for row in strategy_rows if not serial_runner_setup.routed_serial(row) or id(row) in admitted_serial_rows]
++            rebound_sources = [row for row in strategy_rows if id(row) in admitted_rebound_rows]
+             rebound_candidates, rebound_policy_status = await asyncio.wait_for(
+                 rebound_entry_policy.candidates(rebound_sources, cycle_id=str((scan or {}).get("cycle_id") or "")), timeout=3.0)
+         except Exception as exc:
+             rebound_policy_status = {"enabled": False, "reason": "entry_policy_unavailable", "error_type": type(exc).__name__}
++    rows = _with_rebound_baselines(rows, rebound_candidates)
+     recommendations = evaluate_rows(rows, equity=equity_basis, mode=active_mode, profile_override=profile_override, regime=regime,
+                                     rebound_candidates=rebound_candidates, sizing_policy=sizing_policy)
+     equity_execution_context = _apply_equity_book_constraints(recommendations, equity_book) if not equity else {"applied": False, "reason": "manual_equity_override"}
+diff --git a/backend/services/pricer.py b/backend/services/pricer.py
+--- a/backend/services/pricer.py
++++ b/backend/services/pricer.py
+@@ -26,6 +26,8 @@
+ import os
+ from datetime import date, datetime, timedelta, timezone
+ from dataclasses import dataclass
++from contextlib import asynccontextmanager
++from contextvars import ContextVar
+ from typing import Any
+ 
+ import httpx
+@@ -762,11 +764,63 @@
+     return dict(sorted(out.items()))
+ 
+ 
++# Per-task, per-bounded scan read optimization only. Never cache misses,
++# and never reuse a prefetched document if the exact current scope or TTL fails.
++_HISTORY_PREFETCH = ContextVar("strategy_history_prefetch", default=None)
++_HISTORY_PREFETCH_CHUNK = 64
++
++
++@asynccontextmanager
++async def prefetch_strategy_history(tickers):
++    """One bounded batch read per group of distinct research symbols.
++
++    Only a uniquely identified document can be used. Malformed, duplicate,
++    absent, expired or out-of-scope rows fall back to the existing per-symbol
++    read and provider path. No changed provider concurrency, no new writes.
++    """
++    symbols = sorted({t.strip().upper() for t in tickers if isinstance(t, str) and t.strip()})
++    prefetched = {}
++    if len(symbols) > 1:
++        for start in range(0, len(symbols), _HISTORY_PREFETCH_CHUNK):
++            chunk = symbols[start:start + _HISTORY_PREFETCH_CHUNK]
++            try:
++                cursor = get_db().price_history_cache.find({"ticker": {"$in": chunk}}, {"_id": 0})
++                docs = await asyncio.wait_for(cursor.to_list(len(chunk) + 1), timeout=1.0)
++                if not isinstance(docs, list) or len(docs) > len(chunk):
++                    continue
++                found, duplicate = {}, set()
++                for doc in docs:
++                    ticker = doc.get("ticker") if isinstance(doc, dict) else None
++                    if not isinstance(ticker, str) or ticker not in chunk:
++                        continue
++                    if ticker in found:
++                        duplicate.add(ticker)
++                    found[ticker] = doc
++                prefetched.update({ticker: doc for ticker, doc in found.items() if ticker not in duplicate})
++            except Exception:
++                # Read optimization may not fail the original scan.
++                break
++    token = _HISTORY_PREFETCH.set(prefetched)
++    try:
++        yield
++    finally:
++        _HISTORY_PREFETCH.reset(token)
++
++
+ async def _cached_history(ticker: str, days: int, scope: dict[str, str] | None) -> dict[str, float] | None:
+     if scope is None:
+         return None
++    prefetched = _HISTORY_PREFETCH.get() or {}
++    if ticker in prefetched:
++        closes = _validate_cached_history(prefetched[ticker], ticker, days, scope)
++        if closes:
++            return closes
+     db = get_db()
+     doc = await db.price_history_cache.find_one({"ticker": ticker}, {"_id": 0})
++    return _validate_cached_history(doc, ticker, days, scope)
++
++
++def _validate_cached_history(doc, ticker: str, days: int, scope: dict[str, str]) -> dict[str, float] | None:
+     if not isinstance(doc, dict):
+         return None
+     try:
+diff --git a/backend/services/red_green_setup.py b/backend/services/red_green_setup.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/red_green_setup.py
+@@ -0,0 +1,72 @@
++"""Timestamped Red Green discovery qualification; no execution authority."""
++from datetime import datetime, timedelta, timezone
++
++from . import discovery_evidence as evidence, pm_numeric_evidence as pne
++
++WINDOW = timedelta(minutes=5)  # existing Public research-mark freshness window
++SOURCE = "Public_DAY_ONE_MINUTE_REGULAR_HOURS"
++
++
++def valid_packet(packet, ticker, *, now):
++    if (packet.get("version") != evidence.VERSION or packet.get("status") != "VERIFIED"
++            or packet.get("source") != SOURCE or packet.get("ticker") != ticker
++            or packet.get("qualified") is not True):
++        return False
++    captured, last, reclaim = (evidence.timestamp(packet.get(k)) for k in
++                                ("observed_at", "last_bar_at", "reclaimed_at"))
++    level, close = (pne.number(packet.get(k)) for k in ("session_open", "last_bar_close"))
++    if not all((captured, last, reclaim, level, close)) or not 0 < level < close:
++        return False
++    session = packet.get("session")
++    if not isinstance(session, str) or session != str(now.astimezone(evidence.NY).date()):
++        return False
++    try:
++        exchange = next(s for s in evidence.sessions_for(session) if s["day"] == session)
++    except Exception:  # calendar unavailable is unknown evidence
++        return False
++    return bool(exchange["open"] < reclaim <= last + timedelta(minutes=1)
++                <= captured <= now < exchange["close"]
++                and now - (last + timedelta(minutes=1)) <= WINDOW
++                and not any(x.second or x.microsecond for x in (last, reclaim)))
++
++
++def assess(row, *, now=None):
++    now = now or datetime.now(timezone.utc)
++    p = pne.mapping(row.get("red_green_setup"))
++    ticker = str(row.get("ticker") or "").strip().upper()
++    candidate = bool(p.get("qualified") is True or p.get("reclaimed_at"))
++    result = {"qualified": False, "discovery_candidate": candidate, "reason": "opening_reclaim_unverified"}
++    if not candidate or not ticker or not valid_packet(p, ticker, now=now):
++        return result
++    mark, reclaim = (evidence.timestamp(v) for v in (row.get("price_timestamp"), p.get("reclaimed_at")))
++    price = pne.number(row.get("price"))
++    if (row.get("price_source") not in {"public_quote", "public_quote_mid"} or not mark or not reclaim
++            or not reclaim <= mark <= now or now - mark > WINDOW or price is None
++            or price <= pne.number(p.get("session_open"))):
++        return {**result, "reason": "current_reclaim_mark_unverified_or_failed"}
++    return {"qualified": True, "discovery_candidate": True, "reason": "verified_current_reclaim"}
++
++
++def routed_red_green(row):
++    scanner = pne.mapping(row.get("strategy_scanner"))
++    return (row.get("source_scan") == "lottery_red_green" or
++            scanner.get("screener_id") == "lottery_red_green" or scanner.get("lane") == "RED_GREEN")
++
++
++def routed_red_green_blocked(row, *, now=None):
++    if not routed_red_green(row):
++        return False
++    scanner = pne.mapping(row.get("strategy_scanner"))
++    raw = pne.mapping(row.get("raw_source"))
++    ticker = str(row.get("ticker") or "").strip().upper()
++    price, raw_price = pne.number(row.get("price")), pne.number(raw.get("price"))
++    if (not ticker or str(raw.get("ticker") or "").strip().upper() != ticker
++            or row.get("source_scan") != "lottery_red_green" or scanner.get("screener_id") != "lottery_red_green"
++            or scanner.get("family") != "LOTTERY" or scanner.get("lane") != "RED_GREEN"
++            or row.get("read_only") or scanner.get("read_only")
++            or row.get("pm_routable") is not True or scanner.get("pm_routable") is not True
++            or not row.get("red_green_setup") or row["red_green_setup"] != raw.get("red_green_setup")
++            or price is None or raw_price is None or round(price, 4) != round(raw_price, 4)
++            or any(row.get(k) != raw.get(k) for k in ("price_source", "price_timestamp"))):
++        return True
++    return not assess(raw, now=now)["qualified"]
+diff --git a/backend/services/scanner.py b/backend/services/scanner.py
+--- a/backend/services/scanner.py
++++ b/backend/services/scanner.py
+@@ -262,7 +262,8 @@
+     keys = sorted(needs_fund)
+     if keys:
+         t0 = time.monotonic()
+-        vals = await asyncio.gather(*[_bounded(k) for k in keys], return_exceptions=True)
++        async with pricer.prefetch_strategy_history(keys):
++            vals = await asyncio.gather(*[_bounded(k) for k in keys], return_exceptions=True)
+         for k, v in zip(keys, vals):
+             if isinstance(v, Exception):
+                 fundamentals[k] = {}
+diff --git a/backend/services/strategy_screeners.py b/backend/services/strategy_screeners.py
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -286,7 +286,7 @@
+         signal_count = len(signal_groups)
+         # Recompute rather than trusting persisted pre-fix Day-2 labels.
+         serial = serial_runner_setup.assess(row, now=now)
+-        strategy_fits = lottery_strategy_fits(row, signal_groups, serial_assessment=serial)
++        strategy_fits = lottery_strategy_fits(row, signal_groups, now=now, serial_assessment=serial)
+         has_confluence = signal_count >= 2
+         eligible = has_confluence and (bool(row.get("eligible")) or (score >= 35 and evidence_score > 0))
+         if not eligible:
+@@ -315,23 +315,73 @@
+         # confluence lane that the previous classifier did not expose.
+         if not serial["qualified"] and serial["discovery_candidate"]:
+             lanes.append("SERIAL_RUNNER")
++        from . import red_green_setup, day2_setup
++        reclaim = red_green_setup.assess(row, now=now)
++        if not reclaim["qualified"] and reclaim["discovery_candidate"] and _num(comps.get("structure"), 0) >= 4 and ({"MOMENTUM", "ROTATION"} & set(signal_groups)):
++            lanes.append("RED_GREEN")
++        day2_qualified = day2_setup.retained_sequence(row, now=now)
++        # Preserve a prior qualified label as a research hypothesis, not
++        # standalone authority, when the original receipt cannot be verified.
++        if not day2_qualified and (pne.mapping(row.get("day2_setup")).get("qualified") is True) and {"MOMENTUM"} <= set(signal_groups) and ({"VOLUME","ROTATION"} & set(signal_groups)):
++            lanes.append("DAY2_CONTINUATION")
+         if not lanes:
+             lanes = ["SIGNAL_CONFLUENCE"]
+         for lane in lanes:
+             screener_id = f"lottery_{lane.lower()}"
+             native_for_adapter = row.get("score") if pne.field(row.get("score"))["status"]=="INVALID" else score
+             serial_research = lane == "SERIAL_RUNNER" and not serial["qualified"]
+-            built = _base_row(row={**row,"signal_groups":signal_groups,"signal_group_source":group_source}, screener_id=screener_id, family="LOTTERY", lane=lane, score=native_for_adapter, learned_config=learned_config,
+-                              pm_routable=not serial_research, read_only=serial_research,
+-                              notes=["Serial Runner hypothesis only: " + serial["reason"]] if serial_research else None)
++            lane_row = {**row,"signal_groups":signal_groups,"signal_group_source":group_source}
++            lane_groups = signal_groups
++            supernova = None
++            from . import catalyst_runner_setup
++            catalyst_research = lane == "CATALYST_RUNNER"
++            generic_research = lane == "SIGNAL_CONFLUENCE"
++            day2_research = lane == "DAY2_CONTINUATION" and not day2_qualified
++            reclaim_research = lane == "RED_GREEN" and not reclaim["qualified"]
++            research = serial_research or catalyst_research or day2_research or reclaim_research
++            notes = ["Serial Runner hypothesis only: " + serial["reason"]] if serial_research else []
++            if day2_research:
++                notes.append("Day2 hypothesis only: original sequence receipt unverified.")
++            if reclaim_research:
++                notes.append("Red Green hypothesis only: " + reclaim["reason"])
++            if catalyst_research:
++                notes.append("Catalyst hypothesis only: calendar/tag is not a verified released issuer event.")
++            if generic_research:
++                notes.append("Confluence is research-only for normal PM; separate explicitly governed rebound policy may evaluate it.")
++            if lane == "SUPERNOVA":
++                supernova = lottery_risk_evidence.supernova_route_evidence(row, now, signal_groups)
++                lane_groups = supernova["effective_groups"]
++                lane_row = {**lane_row, "signal_groups": lane_groups,
++                            "components": {**comps, "rotation": supernova["effective_rotation_points"],
++                                           "float_tier": supernova["effective_float_points"]}}
++                if "ROTATION" not in lane_groups:
++                    for key in ("signals", "triggers", "evidence_signals"):
++                        lane_row[key] = [v for v in signal_labels.labels(row.get(key)) if v.upper() != "ROTATION"]
++                native_for_adapter = supernova["effective_score"]
++                research = not supernova["qualified"]
++                notes = ["Supernova hypothesis only: standalone float/rotation evidence or score insufficient."] if research else None
++            built = _base_row(row=lane_row, screener_id=screener_id, family="LOTTERY", lane=lane, score=native_for_adapter, learned_config=learned_config,
++                              pm_routable=not research, read_only=research, notes=notes or None)
++            if supernova is not None:
++                built["supernova_route_evidence"] = supernova
++            if catalyst_research:
++                evidence = catalyst_runner_setup.assess(row, now=now)
++                built["catalyst_runner_evidence"] = evidence
++                built["strategy_scanner"]["catalyst_runner_evidence"] = dict(evidence)
++            if catalyst_research or generic_research:
++                admission = {"version": catalyst_runner_setup.VERSION, "normal_pm": "RESEARCH_ONLY",
++                             "explicit_rebound_policy": "MAY_EVALUATE_SEPARATELY" if generic_research else "NOT_AUTHORIZED"}
++                built["strategy_admission"] = admission
++                built["strategy_scanner"]["strategy_admission"] = dict(admission)
+             built["serial_runner_evidence"] = serial
+             if lane == "SERIAL_RUNNER":
+                 built["strategy_scanner"]["serial_runner_evidence"] = serial
+             built["raw_source"] = row
+-            built["signal_groups"] = signal_groups
+-            built["independent_signal_count"] = signal_count
+-            built["signal_band"] = f"{signal_count} SIGNALS" if signal_count < 5 else "5+ SIGNALS"
+-            built["signal_gate"] = "PASS_2_PLUS"
++            built["signal_groups"] = lane_groups
++            lane_count = len(lane_groups)
++            built["independent_signal_count"] = lane_count
++            built["signal_band"] = f"{lane_count} SIGNALS" if lane_count < 5 else "5+ SIGNALS"
++            built["signal_gate"] = "PASS_2_PLUS" if lane_count >= 2 else "WATCH_1_SIGNAL"
+             built["strategy_fits"] = strategy_fits
+             out.append(built)
+         if dilution.get("active") or any(str((p or {}).get("key") or "").lower() == "dilution" for p in (row.get("penalties") or [])):
+@@ -408,7 +458,13 @@
+                 continue
+             source, spec, rows = result
+             for row in rows:
+-                change = abs(_num(row.get("change_pct") or row.get("change"), 0))
++                # These screens discover bullish call setups. A negative move
++                # cannot create positive momentum credit; explicit zero must
++                # not fall through to an older nonzero alias.
++                reported_change = row.get("change_pct")
++                if reported_change is None:
++                    reported_change = row.get("change")
++                change = max(0.0, _num(reported_change, 0))
+                 rel_vol = _num(row.get("relative_volume") or row.get("rel_volume"), 0)
+                 volume = _num(row.get("volume"), 0)
+                 score = min(82, float(spec["base_score"]) + min(10, change * 0.45) + min(8, rel_vol * 1.2) + (4 if volume >= 1_000_000 else 0))
+@@ -564,14 +620,32 @@
+             "LONG_CALL_SCOUT"
+         )
+         built = _base_row(row=row, screener_id=screener_id, family="OPTIONS", lane=lane, score=max(score, 50))
++        analysis = row.get("options_analysis") or {}
++        contract = analysis.get("contract") or {}
++        analysis_direction = str(analysis.get("direction") or "").upper()
++        contract_type = str(contract.get("type") or "").upper()
++        conflicting_direction = analysis_direction in {"BEAR", "BEARISH"} or contract_type in {"P", "PUT"}
++        conflicting_ticker = bool(analysis.get("ticker") and analysis["ticker"] != ticker)
++        iv_rank = pne.number(analysis.get("iv_rank"))
++        # IV is observed chain evidence, never a neutral default or raw
++        # screener field; it must be bound to this underlying.
++        if analysis.get("ticker") != ticker or iv_rank is None or not 0 <= iv_rank <= 100:
++            iv_rank = None
+         built["options"] = {
+-            "strategy": strategy,
+-            "direction": "BULL",
++            "strategy": analysis.get("strategy") or strategy,
++            "strategy_intent": strategy,
++            "direction": analysis_direction if analysis_direction in {"BULL", "BEAR", "NONE"} else None,
++            "intended_direction": "BULL",
++            "direction_evidence": "CONFLICTING_CALL_LANE" if conflicting_direction else (
++                "ANALYSIS_REPORTED" if analysis_direction in {"BULL", "BEAR", "NONE"} else "UNAVAILABLE"),
+             "options_intent": True,
+             "preferred_route": "OPTION",
+             "strategy_reason": "Independent options screener candidate; contract still must clear Alpaca chain and liquidity checks.",
+-            "iv_rank": row.get("iv_rank", 50),
+-            "iv_label": row.get("iv_label", "UNKNOWN"),
++            "iv_rank": iv_rank,
++            "iv_label": (analysis.get("iv_label") or "UNKNOWN") if iv_rank is not None else "UNKNOWN",
++            "iv_rank_history": analysis.get("iv_rank_history") if iv_rank is not None else None,
++            "expiration": analysis.get("expiration"),
++            "analysis_ticker": analysis.get("ticker"),
+             "screener_lanes": lanes,
+             "screener_sources": row.get("option_discovery_sources") or [],
+             "selected_lane_sources": row.get("sources") or [],
+@@ -594,6 +668,16 @@
+                 f"Underlying quote stale or unverifiable; PM blocked until refreshed (>{_quote_age_limit_seconds()}s).",
+             ]
+             built["stale_data_reason"] = "underlying_quote_stale_or_unverifiable"
++        if conflicting_direction or conflicting_ticker:
++            built["pm_routable"] = False
++            built["read_only"] = True
++            built["strategy_scanner"].update(pm_routable=False, read_only=True)
++            built["strategy_scanner"]["notes"] = [
++                *built["strategy_scanner"].get("notes", []),
++                ("Selected chain belongs to another underlying; no cross-ticker routing." if conflicting_ticker else
++                 "Call-lane discovery retained, but the selected analysis or contract is bearish; no cross-direction routing."),
++            ]
++            built["options"]["contract_readiness"] = "BLOCKED_CONFLICTING_TICKER" if conflicting_ticker else "BLOCKED_CONFLICTING_DIRECTION"
+         built["strategy_scanner"]["badges"] = _strategy_badges(built["strategy_case"], {"options": built["options"], **row})
+         out.append(built)
+     return out
+diff --git a/backend/tests/test_catalyst_runner_evidence.py b/backend/tests/test_catalyst_runner_evidence.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_catalyst_runner_evidence.py
+@@ -0,0 +1,86 @@
++from datetime import datetime, timezone
++from copy import deepcopy
++
++import pytest
++
++from services import catalyst_runner_setup as catalyst, lottery, strategy_screeners, pharma
++
++NOW = datetime(2026, 12, 30, 15, 0, tzinfo=timezone.utc)
++
++
++def row(symbol="CAT", **changes):
++    return {"ticker": symbol, "price": 5, "score": 70, "eligible": True,
++            "target_blended": 8, "stop_loss": 4.5, "components": {"gap_surge": 13, "catalyst": 25},
++            "signal_groups": ["MOMENTUM", "CATALYST"], "triggers": ["GAP/SURGE", "PHARMA/FDA"], **changes}
++
++
++@pytest.mark.parametrize("evidence, expected", [
++    ({}, "UNVERIFIED_CATALYST_HINT"),
++    ({"ticker": "CAT", "retained_calendar_read_at": NOW.isoformat(), "calendar_date": "2027-01-05"}, "RETAINED_CALENDAR_SCHEDULE"),
++    ({"ticker": "CAT", "retained_calendar_read_at": NOW.isoformat(), "calendar_date": "2026-12-29"}, "PAST_CALENDAR_DATE_OUTCOME_UNKNOWN"),
++    ({"ticker": "OTHER", "retained_calendar_read_at": NOW.isoformat(), "calendar_date": "2027-01-05"}, "CALENDAR_CONTEXT_UNBOUND"),
++    ({"ticker": "CAT", "retained_calendar_read_at": "2026-12-31T15:00:00Z", "calendar_date": "2027-01-05"}, "CALENDAR_CONTEXT_UNBOUND"),
++    ({"ticker": "CAT", "retained_calendar_read_at": NOW.isoformat(), "calendar_date": "nonsense"}, "CALENDAR_CONTEXT_UNBOUND"),
++])
++def test_calendar_and_tag_are_hypotheses(monkeypatch, evidence, expected):
++    monkeypatch.setattr(strategy_screeners, "_now", lambda: NOW)
++    source = row(lottery_calendar_context=evidence)
++    before = deepcopy(source)
++    out = strategy_screeners._lottery_family_rows([source])
++    assert len(out) == 1
++    result = out[0]
++    assert result["source_scan"] == "lottery_catalyst_runner"
++    assert not result["pm_routable"] and result["read_only"]
++    assert result["catalyst_runner_evidence"]["status"] == expected
++    assert result["catalyst_runner_evidence"]["event_publication_at"] is None
++    assert result["catalyst_runner_evidence"]["novelty_status"] == "UNVERIFIED"
++    assert result["strategy_scanner"]["native_score"] == 70
++    assert source == before
++
++
++def test_independent_supernova_and_generic_pilot_geometry_preserved():
++    mixed = row(components={"gap_surge": 13, "catalyst": 25, "rvol": 12},
++                signal_groups=["MOMENTUM", "CATALYST", "VOLUME"])
++    plain = row("GEN", components={"gap_surge": 9, "short_interest": 4},
++                signal_groups=["MOMENTUM", "SHORT"], triggers=["GAP/SURGE", "HIGH_SHORT"])
++    rows = strategy_screeners._lottery_family_rows([mixed, plain])
++    by_id = {(r["ticker"], r["source_scan"]): r for r in rows}
++    assert by_id[("CAT", "lottery_supernova")]["pm_routable"]
++    assert not by_id[("CAT", "lottery_catalyst_runner")]["pm_routable"]
++    generic = by_id[("GEN", "lottery_signal_confluence")]
++    assert generic["pm_routable"] and not generic["read_only"]
++    assert generic["strategy_admission"]["normal_pm"] == "RESEARCH_ONLY"
++    assert not catalyst.blocks_rebound(generic)
++    assert catalyst.blocks_normal_pm(generic)
++
++
++@pytest.mark.parametrize("key", ["source_scan", "screener_id", "strategy_id"])
++def test_legacy_identity_cannot_become_normal_pm(key):
++    assert catalyst.blocks_normal_pm({key: "lottery_catalyst_runner"})
++    assert catalyst.blocks_rebound({key: "lottery_catalyst_runner"})
++    assert catalyst.blocks_normal_pm({key: "lottery_signal_confluence"})
++    assert not catalyst.blocks_rebound({key: "lottery_signal_confluence"})
++    assert not catalyst.blocks_normal_pm({key: "lottery_red_green"})
++
++
++def test_conflicting_nested_identity_also_excluded():
++    assert catalyst.blocks_normal_pm({"source_scan": "core_scan", "strategy_scanner": {"lane": "CATALYST_RUNNER"}})
++    assert not catalyst.blocks_normal_pm({"source_scan": "core_scan", "signals": ["CATALYST_RUNNER"]})
++
++
++@pytest.mark.asyncio
++async def test_existing_pharma_calendar_capture(monkeypatch):
++    source = {"ticker": "CAT", "pdufa_date": "2027-01-08", "drug": "Fixture",
++              "source": "curated_seed", "data_quality": "fallback_calendar",
++              "source_list": ["curated_seed"]}
++    async def payload(days):
++        assert days == 90
++        return [source]
++    monkeypatch.setattr(pharma, "get_pdufa_within_days", payload)
++    monkeypatch.setattr(lottery, "_now", lambda: NOW)
++    row = (await lottery._pharma_catalyst_candidates())[0]
++    context = row["lottery_calendar_context"]
++    assert row["source"] == "pharma_catalyst_lottery_screen"
++    assert context["calendar_source"] == "curated_seed"
++    assert context["retained_calendar_read_at"] == NOW.isoformat()
++    assert catalyst.assess(row, now=NOW)["qualified"] is False
+diff --git a/backend/tests/test_day2_sequence_and_attribution.py b/backend/tests/test_day2_sequence_and_attribution.py
+--- a/backend/tests/test_day2_sequence_and_attribution.py
++++ b/backend/tests/test_day2_sequence_and_attribution.py
+@@ -26,11 +26,11 @@
+ 
+ def test_day2_requires_prior_run_not_generic_momentum_and_volume():
+     row = mark()
+-    assert "DAY2_CONTINUATION" not in lottery.lottery_strategy_fits(row)
++    assert "DAY2_CONTINUATION" not in lottery.lottery_strategy_fits(row, now=NOW)
+     row["day2_setup"] = day2.classify(row, BOOK, NOW, SESSIONS)
+     assert row["day2_setup"]["qualified"]
+-    assert "DAY2_CONTINUATION" in lottery.lottery_strategy_fits(row)
+-    assert "SUPERNOVA" in lottery.lottery_strategy_fits(row)
++    assert "DAY2_CONTINUATION" in lottery.lottery_strategy_fits(row, now=NOW)
++    assert "SUPERNOVA" in lottery.lottery_strategy_fits(row, now=NOW)
+ 
+ 
+ @pytest.mark.parametrize("mutation,reason", [
+@@ -73,15 +73,25 @@
+ 
+ 
+ def source(lane, *, score=90, target=16, read_only=False):
+-    raw = {"ticker": "ABC", "price": 10, "stop_loss": 9, "prior_high": target,
++    raw = {"ticker": "ABC", "price": 10, "stop_loss": 9, "prior_high": target, "score": score,
++           "price_source":"public_quote","price_timestamp":NOW.isoformat(),
+            "signals": ["MOMENTUM", "VOLUME", "ATTENTION"], "signal_groups": ["MOMENTUM", "VOLUME", "ATTENTION"],
+            "components": {"gap_surge": 13, "rvol": 9}, "risk": {"score": 30}}
+-    return strategy_screeners._base_row(row=raw, screener_id=f"lottery_{lane.lower()}",
++    if lane == "DAY2_CONTINUATION":
++        book = {day:{k:v*.8 for k,v in bar.items()} for day,bar in BOOK.items()}
++        raw["day2_setup"] = day2.classify(raw,book,NOW,SESSIONS)
++    built = strategy_screeners._base_row(row=raw, screener_id=f"lottery_{lane.lower()}",
+                                        family="LOTTERY", lane=lane, score=score, read_only=read_only)
++    if lane == "SUPERNOVA":
++        from services import lottery_risk_evidence
++        groups,_=lottery.reported_signal_groups(raw)
++        evidence=lottery_risk_evidence.supernova_route_evidence(raw,NOW,groups)
++        built.update(supernova_route_evidence=evidence,signal_groups=groups)
++    return built
+ 
+ 
+ def pipeline(sources, core=None, **kwargs):
+-    merged = pm._merge_strategy_rows(core or [], sources)
++    merged = pm._merge_strategy_rows(core or [], sources, serial_admission_at=NOW)
+     return pm.evaluate_rows(merged, equity=100, mode="BALANCED", regime={"status": "green"}, **kwargs)[0]
+ 
+ 
+@@ -121,7 +131,7 @@
+ 
+ 
+ def test_failed_regime_and_zero_equity_never_authorize_an_alternative():
+-    merged = pm._merge_strategy_rows([], [source("DAY2_CONTINUATION"), source("SUPERNOVA")])
++    merged = pm._merge_strategy_rows([], [source("DAY2_CONTINUATION"), source("SUPERNOVA")], serial_admission_at=NOW)
+     for equity, regime in [(100, {"status": "unknown"}), (0, {"status": "green"})]:
+         row = pm.evaluate_rows(merged, equity=equity, regime=regime)[0]
+         assert not row.get("entry_strategy")
+@@ -242,8 +252,8 @@
+     row = mark()
+     await day2.enrich([row], now=NOW)
+     assert row["day2_setup"]["status"] == "UNVERIFIED"
+-    assert "DAY2_CONTINUATION" not in lottery.lottery_strategy_fits(row)
+-    assert "SUPERNOVA" in lottery.lottery_strategy_fits(row)
++    assert "DAY2_CONTINUATION" not in lottery.lottery_strategy_fits(row, now=NOW)
++    assert "SUPERNOVA" in lottery.lottery_strategy_fits(row, now=NOW)
+ 
+ 
+ @pytest.mark.asyncio
+@@ -264,4 +274,57 @@
+     row = mark()
+     await day2.enrich([row], now=NOW)
+     assert row["day2_setup"]["qualified"] is False
+-    assert "SUPERNOVA" in lottery.lottery_strategy_fits(row)
++    assert "SUPERNOVA" in lottery.lottery_strategy_fits(row, now=NOW)
++
++
++def test_retained_day2_requires_original_source_and_current_session():
++    clean = mark()
++    clean["day2_setup"] = day2.classify(clean, BOOK, NOW, SESSIONS)
++    assert day2.retained_sequence(clean, now=NOW, sessions=SESSIONS)
++    for change in ({"ticker":"WRONG"},{"price":14},{"price_timestamp":"2026-12-11T15:01:00Z"},
++                   {"day2_setup":{"status":"VERIFIED","version":day2.VERSION,"qualified":True}}):
++        invalid = {**clean, **change}
++        assert not day2.retained_sequence(invalid, now=NOW, sessions=SESSIONS)
++        assert "DAY2_CONTINUATION" not in lottery.lottery_strategy_fits(invalid, now=NOW)
++        assert "SUPERNOVA" in lottery.lottery_strategy_fits(invalid, now=NOW)
++    assert not day2.retained_sequence(clean, now=datetime(2026,12,14,15,tzinfo=timezone.utc))
++    bad = deepcopy(clean)
++    bad["day2_setup"]["prior_bar"]["close"] = True
++    assert not day2.retained_sequence(bad, now=NOW, sessions=SESSIONS)
++
++
++def test_exact_adapter_day2_receipt_rechecked_before_pm():
++    clean = mark(score=80, eligible=True)
++    clean["day2_setup"] = day2.classify(clean, BOOK, NOW, SESSIONS)
++    source = strategy_screeners._base_row(row=clean, screener_id="lottery_day2_continuation",
++                                          family="LOTTERY", lane="DAY2_CONTINUATION", score=80)
++    assert day2.routed_day2(source)
++    assert not day2.routed_day2_blocked(source, now=NOW)
++    assert day2.routed_day2_blocked({**source,"price":14}, now=NOW)
++    assert day2.routed_day2_blocked({**source,"raw_source":{}}, now=NOW)
++    assert not day2.routed_day2_blocked({"source_scan":"lottery_supernova"}, now=NOW)
++
++
++@pytest.mark.parametrize("bid,ask,limit,expected", [(12.1,12.3,12.2,"KEEP"),(11.7,11.9,11.8,"REVALIDATE"),
++                                                    (11.9,12.1,12.0,"UNKNOWN"),(13.5,13.6,13.55,"KEEP")])
++def test_final_quote_reprice_detects_day2_hold_independently(bid,ask,limit,expected):
++    from services import pm_entry_reprice
++    from datetime import timedelta
++    clean = mark()
++    clean["day2_setup"] = day2.classify(clean, BOOK, NOW, SESSIONS)
++    row = {**clean, "source_scan":"lottery_day2_continuation",
++           "entry_reprice_contract":{"price":13,"price_timestamp":NOW.isoformat(),"price_source":None,
++                                    "day2_setup":deepcopy(clean["day2_setup"]),"frozen_at":NOW.isoformat()}}
++    now = NOW + timedelta(seconds=1)
++    quote = {"bid":bid,"ask":ask,"limit_price":limit,"quote_time":now.isoformat()}
++    result = day2.final_quote_review(row, quote, now=now, sessions=SESSIONS)
++    assert result["status"] == expected and result["authority"] == "SHADOW_ONLY"
++    assert result["prior_close"] == 12
++    assert result["final_extension_pct"] == round((limit/12-1)*100,4)
++    preview = pm_entry_reprice.preview(row,limit,quote,now=now)
++    assert preview["day2_continuation"]["status"] == expected
++    if expected=="REVALIDATE":
++        assert preview["proposed_execution_action"]=="WAIT_FOR_FRESH_PM"
++    assert day2.final_quote_review({**row,"rebound_entry_policy":{"version":"rebound-entry-v2"}},quote,now=now)["status"]=="UNKNOWN"
++    assert day2.final_quote_review({**row,"source_scan":"lottery_supernova"},quote,now=now)["status"]=="NOT_APPLICABLE"
++    assert day2.final_quote_review(row,quote,now=now+timedelta(minutes=5))["status"]=="UNKNOWN"
+diff --git a/backend/tests/test_discovery_contract_audit.py b/backend/tests/test_discovery_contract_audit.py
+--- a/backend/tests/test_discovery_contract_audit.py
++++ b/backend/tests/test_discovery_contract_audit.py
+@@ -87,7 +87,7 @@
+ 
+ 
+ def test_strategy_counts_are_lane_rows_but_pm_deduplicates_ticker():
+-    rows = strategy_screeners._dedupe(qualified_rows() * 2)
++    rows = strategy_screeners._dedupe(qualified_rows(relative_volume=10, change_pct=40) * 2)
+     assert len(rows) >= 2
+     assert len({row["ticker"] for row in rows}) == 1
+     summary = strategy_screeners._summary(rows)
+@@ -104,12 +104,12 @@
+ 
+ 
+ def test_standalone_lottery_provenance_survives_strategy_and_pm():
+-    rows = qualified_rows()
++    rows = qualified_rows(relative_volume=10, change_pct=40)
+     assert rows
+-    row = rows[0]
++    row = next(r for r in rows if r["pm_routable"])
+     assert row["price_timestamp"] == candidate()["price_timestamp"]
+     assert row["discovery_fetched_at"] == candidate()["discovery_fetched_at"]
+-    assert row["raw_source"]["relative_volume"] == 8
++    assert row["raw_source"]["relative_volume"] == 10
+     pm = portfolio_manager.evaluate_rows(portfolio_manager._merge_strategy_rows([], rows))[0]
+     assert pm["price_evidence"]["provider_timestamp"] == candidate()["price_timestamp"]
+     assert pm["independent_signal_count"] == row["independent_signal_count"]
+@@ -117,7 +117,7 @@
+ 
+ 
+ def test_pm_core_price_fallback_keeps_matching_quote_metadata():
+-    specialist = qualified_rows()[0]
++    specialist = next(r for r in qualified_rows(relative_volume=10, change_pct=40) if r["pm_routable"])
+     core = {"ticker": "TEST", "price": None, "signals": []}
+     merged = portfolio_manager._merge_strategy_rows([core], [specialist])[0]
+     assert merged["price"] == specialist["price"]
+@@ -126,7 +126,7 @@
+ 
+ 
+ def test_pm_core_overlay_preserves_lottery_discovery_contract():
+-    specialist = qualified_rows()[0]
++    specialist = next(r for r in qualified_rows(relative_volume=10, change_pct=40) if r["pm_routable"])
+     core = {"ticker": "TEST", "price": 5, "signals": ["insider_cluster_buy"]}
+     merged = portfolio_manager._merge_strategy_rows([core], [specialist])[0]
+     pm = portfolio_manager.evaluate_rows([merged])[0]
+@@ -143,7 +143,7 @@
+ 
+ 
+ def test_pm_core_evidence_signals_do_not_hide_specialist_groups():
+-    specialist = qualified_rows()[0]
++    specialist = next(r for r in qualified_rows(relative_volume=10, change_pct=40) if r["pm_routable"])
+     core = {"ticker": "TEST", "price": 5, "signals": ["insider_cluster_buy"],
+             "evidence_signals": ["insider_cluster_buy"]}
+     merged = portfolio_manager._merge_strategy_rows([core], [specialist])[0]
+@@ -187,7 +187,7 @@
+         monkeypatch.setattr(strategy_screeners, name, no_rows)
+     monkeypatch.setattr(lottery, "latest_dedicated_lottery", no_rows)
+     monkeypatch.setattr(stop_engine, "compute_stop", stop)
+-    scored = lottery.annotate_lottery_candidate(lottery._score_candidate(candidate(target_blended=6), set()))
++    scored = lottery.annotate_lottery_candidate(lottery._score_candidate(candidate(target_blended=6, relative_volume=10, change_pct=40), set()))
+     payload = asyncio.run(strategy_screeners.run_all(
+         scan={"finished_at": "fixture-cycle", "results": []}, persist=False,
+         lottery_result={"candidates": [scored]}))
+diff --git a/backend/tests/test_lottery_halt_qualification.py b/backend/tests/test_lottery_halt_qualification.py
+--- a/backend/tests/test_lottery_halt_qualification.py
++++ b/backend/tests/test_lottery_halt_qualification.py
+@@ -58,10 +58,10 @@
+     assert ss._lottery_family_rows([blocked])
+     fresh_rows = ss._lottery_family_rows([fresh])
+     assert any(r["pm_routable"] for r in fresh_rows)
+-    # Halt clearance does not supply the independently required Serial evidence.
+-    assert all(r["pm_routable"] == (r["source_scan"] != "lottery_serial_runner")
++    # Halt clearance does not supply independent Serial or released Catalyst evidence.
++    assert all(r["pm_routable"] == (r["source_scan"] not in {"lottery_serial_runner", "lottery_catalyst_runner"})
+                for r in fresh_rows)
+-    low = {**fresh,"score":42,"eligible":False}
++    low = {**fresh,"score":42,"eligible":False, "components":{**fresh["components"],"float_tier":0,"rotation":0}}
+     assert any(r["pm_routable"] for r in ss._lottery_family_rows([low]))
+ 
+ 
+@@ -88,7 +88,7 @@
+     old["strategy_scanner"].update(pm_routable=True,read_only=False)
+     assert pm._merge_strategy_rows([], [old]) == []
+     core={"ticker":"SYNTH","price":5,"signals":["CORE_ONLY"],"trade_score":10}
+-    good=ss._lottery_family_rows([scored("OTHER",halted=False)])[0]
++    good=next(r for r in ss._lottery_family_rows([scored("OTHER",halted=False)]) if r["pm_routable"])
+     merged=pm._merge_strategy_rows([core],[old,good])
+     assert {r["ticker"] for r in merged}=={"SYNTH","OTHER"}
+     same=next(r for r in merged if r["ticker"]=="SYNTH")
+diff --git a/backend/tests/test_options_direction_integrity.py b/backend/tests/test_options_direction_integrity.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_options_direction_integrity.py
+@@ -0,0 +1,75 @@
++"""Signed bullish discovery, chain-bound IV and contract posture."""
++from unittest.mock import AsyncMock
++import pytest
++from services import strategy_screeners as ss, lottery, scrapers, x_factor, pharma, pricer, options_engine, options_desk
++
++@pytest.mark.asyncio
++async def test_signed_momentum_and_ticker_bound_analysis(monkeypatch):
++    async def fetch(url, source, limit):
++        if "momentum" not in source:
++            return []
++        return [
++            {"ticker":"UP","price":10,"change_pct":40,"relative_volume":5,"volume":2_000_000,"iv_rank":22},
++            {"ticker":"DOWN","price":10,"change_pct":-40,"relative_volume":5,"volume":2_000_000},
++            {"ticker":"ZERO","price":10,"change_pct":0,"change":40,"relative_volume":5,"volume":2_000_000},
++            {"ticker":"WRONG","price":10,"change_pct":20,"relative_volume":5,"volume":2_000_000},
++        ]
++    monkeypatch.setattr(lottery,"_fetch_finviz_url",fetch)
++    monkeypatch.setattr(scrapers,"fetch_finviz_high_short_interest",AsyncMock(return_value=[]))
++    monkeypatch.setattr(x_factor,"yahoo_trending_set",AsyncMock(return_value=set()))
++    monkeypatch.setattr(pharma,"get_pdufa_within_days",AsyncMock(return_value=[]))
++    marks=AsyncMock(side_effect=lambda tickers,**kw:{t:{"price":10,"age_seconds":1,"source":"synthetic"} for t in tickers})
++    monkeypatch.setattr(pricer,"batch_live_price_meta",marks)
++    async def analyze(row,**kw):
++        t=row["ticker"]
++        return {"ticker":"UNRELATED" if t=="WRONG" else t,
++                "direction":"BEAR" if t=="DOWN" else "BULL",
++                "strategy":"LONG_PUT" if t=="DOWN" else "LONG_CALL",
++                "contract":{"type":"P" if t=="DOWN" else "C","symbol":"SYNTH"},
++                "iv_rank":0 if t=="UP" else (None if t=="ZERO" else 60),"iv_label":"LOW",
++                "iv_rank_history":{"sample_count":30}}
++    analysis=AsyncMock(side_effect=analyze)
++    monkeypatch.setattr(options_engine,"analyze_ticker",analysis)
++    rows={r["ticker"]:r for r in await ss._independent_options_rows()}
++    assert set(rows)=={"UP","DOWN","ZERO","WRONG"}
++    assert marks.await_count==1 and analysis.await_count==4
++    assert rows["UP"]["strategy_scanner"]["native_score"]==78
++    assert rows["DOWN"]["strategy_scanner"]["native_score"]==68
++    assert rows["ZERO"]["strategy_scanner"]["native_score"]==68
++    assert rows["UP"]["options"]["iv_rank"]==0
++    assert rows["ZERO"]["options"]["iv_rank"] is None
++    assert rows["WRONG"]["options"]["iv_rank"] is None
++    assert rows["WRONG"]["read_only"] and not rows["WRONG"]["pm_routable"]
++    assert rows["ZERO"]["options"]["iv_label"]=="UNKNOWN"
++    assert rows["DOWN"]["read_only"] and not rows["DOWN"]["pm_routable"]
++    assert rows["DOWN"]["options"]["direction"]=="BEAR"
++    assert rows["DOWN"]["options"]["contract_readiness"]=="BLOCKED_CONFLICTING_DIRECTION"
++
++@pytest.mark.parametrize("score,expected",[(60,"NONE"),(75,"BEAR")])
++def test_bearish_earnings_never_selects_call(score,expected):
++    stock={"score":score,"risk_reward":2,"signals":["UPCOMING_EARNINGS","NEGATIVE_CATALYST"]}
++    result=options_engine.select_strategy(stock,{"iv_rank":85})
++    assert result["direction"]==expected
++
++@pytest.mark.parametrize("strategy,direction,dte,rank,expected",[
++    ("LONG_CALL_EVENT_SCOUT","BULL",365,80,"EVENT_DEFINED_RISK"),
++    ("LONG_PUT","BEAR",365,50,"BEARISH_PUT_MOMENTUM"),
++    ("LONG_CALL","BULL",30,50,"GENERAL_DEFINED_PREMIUM"),
++    ("LONG_CALL","BULL",365,50,"LEAPS_CORE"),
++    ("LONG_CALL","BULL",365,80,"HIGH_IV_SPREAD_OR_PASS"),
++])
++def test_actual_posture_precedence(strategy,direction,dte,rank,expected):
++    opts={"strategy":strategy,"direction":direction,"iv_rank":rank}
++    lane=options_desk._strategy_lane({"action":"ACCUMULATE"},{},opts,{"dte":dte},"BOTH")
++    assert lane["lane"]==expected
++    if expected!="GENERAL_DEFINED_PREMIUM":
++        assert options_desk._legacy_strategy_lane({**opts,"route":"BOTH"},{"dte":dte})["lane"]==expected
++
++@pytest.mark.parametrize("direction,kind,conflict",[
++    ("BULL","P",True),("BEAR","C",True),("NONE","C",True),("BEAR","P",False),("BULL","C",False),(None,"P",False),
++])
++def test_contract_direction_conflict(direction,kind,conflict):
++    assert options_desk._contract_direction_conflict(direction,{"type":kind}) is conflict
++
++def test_bool_iv_is_not_rank():
++    assert options_desk._historical_iv_rank(True) is None
+diff --git a/backend/tests/test_options_lane_identity.py b/backend/tests/test_options_lane_identity.py
+--- a/backend/tests/test_options_lane_identity.py
++++ b/backend/tests/test_options_lane_identity.py
+@@ -38,7 +38,7 @@
+     assert set(inputs["OVERLAP"]["signals"])==set(mixed["signals"])
+     assert mixed["targets"]["target_blended"]==12 and mixed["target_is_proxy"]
+     assert mixed["stop_loss"] is None
+-    assert mixed["options"]["discovery_rank_score"]==78
++    assert mixed["options"]["discovery_rank_score"]==68
+     assert len(mixed["options"]["discovery_lane_observations"])==3
+     assert mixed["options"]["contract_analysis_lane"]=="EVENT_DEFINED_RISK"
+     assert single["source_scan"]=="options_tactical_momentum_call"
+diff --git a/backend/tests/test_pm_entry_reprice.py b/backend/tests/test_pm_entry_reprice.py
+--- a/backend/tests/test_pm_entry_reprice.py
++++ b/backend/tests/test_pm_entry_reprice.py
+@@ -97,6 +97,7 @@
+     row=approval(source_scan="lottery_red_green",scanner_family="LOTTERY",red_green_setup={
+         "status":"VERIFIED","qualified":True,"source":"Public_DAY_ONE_MINUTE_REGULAR_HOURS",
+         "version":"public-discovery-evidence-v1","session":"2026-12-21","session_open":10,
++        "ticker":"SYNTH","last_bar_close":10.1,"observed_at":"2026-12-21T15:02:05Z",
+         "reclaimed_at":"2026-12-21T15:00:00Z","last_bar_at":"2026-12-21T15:01:00Z"})
+     row["entry_reprice_contract"]["frozen_at"]="2026-12-21T15:02:10Z"
+     now=datetime(2026,12,21,15,2,45,tzinfo=timezone.utc)
+diff --git a/backend/tests/test_pm_independent_theses.py b/backend/tests/test_pm_independent_theses.py
+--- a/backend/tests/test_pm_independent_theses.py
++++ b/backend/tests/test_pm_independent_theses.py
+@@ -6,8 +6,8 @@
+     common=dict(ticker="SYNTH",price=10,stop_loss=9,target_blended=12,source_scan="core",
+                 scanner_family="CORE",risk={"score":20},trade_score=20,signal_score=5,price_timestamp="2026-12-21T15:00:00Z")
+     core={**common,"signals":["MOMENTUM","VOLUME"]}
+-    lot={**common,"source_scan":"lottery_red_green","scanner_family":"LOTTERY",
+-         "strategy_scanner":{"screener_id":"lottery_red_green","lane":"RED_GREEN","family":"LOTTERY"},
++    lot={**common,"source_scan":"lottery_synthetic_qualification","scanner_family":"LOTTERY",
++         "strategy_scanner":{"screener_id":"lottery_synthetic_qualification","lane":"SYNTHETIC_QUALIFICATION","family":"LOTTERY"},
+          "signals":["ATTENTION","STRUCTURE"]}
+     return core,lot
+ 
+diff --git a/backend/tests/test_rebound_entry_policy.py b/backend/tests/test_rebound_entry_policy.py
+--- a/backend/tests/test_rebound_entry_policy.py
++++ b/backend/tests/test_rebound_entry_policy.py
+@@ -49,7 +49,7 @@
+ 
+ 
+ def evaluate(row, choices=None, **kwargs):
+-    return pm.evaluate_rows(pm._merge_strategy_rows([], [row]), equity=1000, mode="BALANCED",
++    return pm.evaluate_rows(pm._with_rebound_baselines(pm._merge_strategy_rows([], [row]), choices or {}), equity=1000, mode="BALANCED",
+         regime={"status": "green"}, rebound_candidates=choices, **kwargs)[0]
+ 
+ 
+@@ -205,13 +205,15 @@
+     monkeypatch.setattr(trade_floor, "regime_status", AsyncMock(return_value={"status": "green", "halt_new_entries": False}))
+     monkeypatch.setattr(pm_rules, "get_ruleset", AsyncMock(return_value={"ruleset_id": "test"}))
+     monkeypatch.setattr(pm_rules, "profile_override_for", AsyncMock(return_value={}))
+-    baseline = pm.evaluate_rows(pm._merge_strategy_rows([], [row]), equity=1000, regime={"status": "green"})[0]
++    baseline = pm.evaluate_rows([row], equity=1000, regime={"status": "green"})[0]
+     assert baseline["action"] in {"WATCH", "REJECT"}
+     plan = await pm.latest_portfolio_plan(scan={"results": [], "cycle_id": "cycle", "finished_at": now.isoformat()},
+         strategy_payload={"rows": [row]})
+-    recommendation = plan["recommendations"][0]
+     policy_allowed = enabled and (sid != "lottery_day2_continuation" or day2_scope)
+-    assert recommendation["action"] == ("STARTER" if policy_allowed else baseline["action"])
++    if policy_allowed:
++        assert plan["recommendations"][0]["action"] == "STARTER"
++    else:
++        assert all(r["action"] in {"WATCH","REJECT"} for r in plan["recommendations"])
+     await pilot.prepare([row], plan["recommendations"], cycle_id="cycle", now=now)
+     submitted = AsyncMock(side_effect=lambda **kw: {"order": {"orderId": public_execution._public_order_uuid(kw["client_order_id"])}, "preflight": {"orderValue": 6}})
+     class Client:
+diff --git a/backend/tests/test_rebound_lifecycle_dry.py b/backend/tests/test_rebound_lifecycle_dry.py
+--- a/backend/tests/test_rebound_lifecycle_dry.py
++++ b/backend/tests/test_rebound_lifecycle_dry.py
+@@ -223,7 +223,7 @@
+     source = strategy_screeners._base_row(row=raw, screener_id=sid, family="LOTTERY", lane=lane, score=10)
+     if sid == "lottery_serial_runner":
+         bind_adapter(source, serial_at)
+-    baseline = pm.evaluate_rows(pm._merge_strategy_rows([], [source]), equity=equity, regime={"status": "green"})[0]
++    baseline = pm.evaluate_rows([source], equity=equity, regime={"status": "green"})[0]
+     assert baseline["action"] in {"WATCH", "REJECT"}
+     plan = await pm.latest_portfolio_plan(scan={"results": [], "cycle_id": "dry-cycle", "finished_at": now.isoformat()}, strategy_payload={"rows": [source]})
+     await pilot.prepare([source], plan["recommendations"], cycle_id="dry-cycle", now=now)
+diff --git a/backend/tests/test_red_green_freshness.py b/backend/tests/test_red_green_freshness.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_red_green_freshness.py
+@@ -0,0 +1,59 @@
++from copy import deepcopy
++from datetime import datetime,timedelta,timezone
++from unittest.mock import patch
++
++import pytest
++
++from services import discovery_evidence as ev, lottery, strategy_screeners as ss, red_green_setup as rg, pm_entry_reprice as reprice
++from test_zero_buy_repairs import minute_payload
++from test_pm_entry_reprice import approval
++
++NOW=datetime(2026,12,11,14,32,30,tzinfo=timezone.utc)
++
++def row(**changes):
++    setup=ev.intraday_evidence(minute_payload(),NOW,ev.sessions_for("2026-12-11"))
++    return {"ticker":"SYNTH","price":10.1,"price_source":"public_quote","price_timestamp":NOW.isoformat(),
++            "red_green_setup":{**setup,"ticker":"SYNTH"},"score":70,"eligible":True,
++            "components":{"structure":10,"gap_surge":9,"rvol":10},"relative_volume":5,
++            "signal_groups":["STRUCTURE","MOMENTUM","VOLUME"],"signals":["STRUCTURE","MOMENTUM","VOLUME"],**changes}
++
++def test_stale_contiguous_minute_path_is_not_current_reclaim():
++    p=ev.intraday_evidence(minute_payload(),NOW+timedelta(hours=1),ev.sessions_for("2026-12-11"))
++    assert p["status"]=="VERIFIED" and not p["qualified"] and p["reclaimed_at"]
++
++@pytest.mark.parametrize("changes", [
++    {"price_source":"finviz"}, {"price":10}, {"price_timestamp":(NOW-timedelta(minutes=2)).isoformat()},
++    {"price_timestamp":(NOW+timedelta(seconds=1)).isoformat()}, {"price":True},
++])
++def test_valid_reclaim_needs_verified_mark_after_crossing(changes):
++    assert rg.assess(row(),now=NOW)["qualified"]
++    assert not rg.assess(row(**changes),now=NOW)["qualified"]
++
++def test_ticker_scope_and_stale_reclaim_rejected():
++    r=row()
++    assert not rg.assess(r,now=NOW+timedelta(minutes=6))["qualified"]
++    r["red_green_setup"]["ticker"]="OTHER"
++    assert not rg.assess(r,now=NOW)["qualified"]
++
++def test_adapter_retains_stale_hypothesis_as_research_and_other_lane(monkeypatch):
++    import services.strategy_screeners as ss
++    monkeypatch.setattr(ss,"_now",lambda:NOW)
++    r=row()
++    valid=ss._lottery_family_rows([r])
++    # Existing test generation may normalize groups with reported_signal_groups.
++    fresh=[x for x in valid if x["source_scan"]=="lottery_red_green"]
++    assert fresh and fresh[0]["pm_routable"] and rg.routed_red_green_blocked(fresh[0],now=NOW) is False
++    monkeypatch.setattr(ss,"_now",lambda:NOW+timedelta(minutes=6))
++    stale=ss._lottery_family_rows([r])
++    assert len(stale)==len(valid)
++    assert any(x["source_scan"]=="lottery_red_green" and x["read_only"] and not x["pm_routable"] for x in stale)
++    assert {x["source_scan"] for x in valid if x["source_scan"]!="lottery_red_green"}=={x["source_scan"] for x in stale if x["source_scan"]!="lottery_red_green"}
++    assert rg.routed_red_green_blocked(fresh[0],now=NOW+timedelta(minutes=6))
++
++def test_final_fresh_quote_cannot_refresh_old_minute_path():
++    r=row()
++    approved=approval(source_scan="lottery_red_green",scanner_family="LOTTERY",red_green_setup=r["red_green_setup"])
++    approved["entry_reprice_contract"]["frozen_at"]=NOW.isoformat()
++    assert reprice.reclaim_review(approved,{"bid":10.1,"ask":10.2,"quote_time":NOW.isoformat()},now=NOW)["status"]=="KEEP"
++    future=NOW+timedelta(minutes=6)
++    assert reprice.reclaim_review(approved,{"bid":10.1,"ask":10.2,"quote_time":future.isoformat()},now=future)["status"]=="UNKNOWN"
+diff --git a/backend/tests/test_serial_runner_setup.py b/backend/tests/test_serial_runner_setup.py
+--- a/backend/tests/test_serial_runner_setup.py
++++ b/backend/tests/test_serial_runner_setup.py
+@@ -170,9 +170,9 @@
+     from services import portfolio_manager as pm
+     row = routed(candidate(), monkeypatch)[0]
+     row["serial_runner_evidence"]["qualified"] = False
+-    other = strategy_screeners._base_row(row={"ticker": "ABC", "price": 11,
+-        "signals": ["RVOL"], "risk": {"score": 35}, "stop_loss": 10, "target_blended": 13},
+-        screener_id="lottery_supernova", family="LOTTERY", lane="SUPERNOVA", score=42)
++    other_raw = candidate(discovery_evidence={},components={"gap_surge":20,"rvol":12},
++                          score=70,risk={"score":35},stop_loss=10,target_blended=13)
++    other = next(r for r in routed(other_raw,monkeypatch) if r["source_scan"]=="lottery_supernova")
+     merged = pm._merge_strategy_rows([], [row, other], serial_admission_at=NOW)[0]
+     assert merged["scanner_sources"] == ["lottery_supernova"]
+     assert merged["case_score"] == other["case_score"]
+diff --git a/backend/tests/test_shadow_observation_lineage.py b/backend/tests/test_shadow_observation_lineage.py
+--- a/backend/tests/test_shadow_observation_lineage.py
++++ b/backend/tests/test_shadow_observation_lineage.py
+@@ -56,7 +56,7 @@
+             observed_at=PM,persist=persist,core_observation_cycle_id=CORE))["contracts"]
+ 
+ def evaluate(core,specialist):
+-    return pm.evaluate_rows(pm._merge_strategy_rows(core,specialist),equity=1000,mode="BALANCED",regime={"status":"green"})
++    return pm.evaluate_rows(pm._merge_strategy_rows(core,specialist,serial_admission_at=datetime.fromisoformat(CORE)),equity=1000,mode="BALANCED",regime={"status":"green"})
+ 
+ async def scenario(monkeypatch):
+     f=fixture(monkeypatch)
+@@ -89,6 +89,14 @@
+ @pytest.mark.asyncio
+ async def test_selected_alternative_carries_own_observation(monkeypatch):
+     f=fixture(monkeypatch)
++    import test_day2_sequence_and_attribution as fixture_source
++    from services import day2_setup
++    now=datetime.fromisoformat(CORE)
++    sessions=day2_setup.sessions_for("2026-12-29")
++    ctx=day2_setup.context(now,sessions)
++    monkeypatch.setattr(fixture_source,"NOW",now)
++    monkeypatch.setattr(fixture_source,"SESSIONS",sessions)
++    monkeypatch.setattr(fixture_source,"BOOK",{ctx[2]["day"]:{"open":9,"low":8,"high":11,"close":10},ctx[1]["day"]:{"open":10,"low":10,"high":12,"close":12}})
+     a,b=day2_source("DAY2_CONTINUATION",target=20),day2_source("SUPERNOVA",target=15)
+     await record([], [a,b])
+     rec=evaluate([], [a,b])[0]
+diff --git a/backend/tests/test_strategy_admission_j82.py b/backend/tests/test_strategy_admission_j82.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_strategy_admission_j82.py
+@@ -0,0 +1,42 @@
++from copy import deepcopy
++import pytest
++from services import portfolio_manager as pm, strategy_screeners as ss
++from test_supernova_route_evidence import raw as snraw, adapter as snbuild, NOW as SN_NOW
++from test_day2_sequence_and_attribution import mark, BOOK, NOW as D2_NOW, SESSIONS, day2
++from test_red_green_freshness import row as rgraw, NOW as RG_NOW
++from test_catalyst_runner_evidence import row as catraw
++
++@pytest.mark.parametrize("lane",["lottery_red_green","lottery_day2_continuation","lottery_supernova","lottery_catalyst_runner","lottery_signal_confluence"])
++def test_legacy_lane_does_not_lend_score_or_signals(lane):
++    raw={"ticker":"A","price":10,"score":99,"signals":["FAKE"],"stop_loss":9,"target_blended":20}
++    saved=ss._base_row(row=raw,screener_id=lane,family="LOTTERY",lane=lane.removeprefix("lottery_").upper(),score=99)
++    core={"ticker":"A","price":10,"signals":["CORE"],"trade_score":10}
++    before=deepcopy((core,saved))
++    assert pm._merge_strategy_rows([], [saved])==[]
++    merged=pm._merge_strategy_rows([core],[saved])
++    assert len(merged)==1 and merged[0]["signals"]==["CORE"] and merged[0]["trade_score"]==10
++    assert (core,saved)==before
++
++def test_current_native_recipes_keep_qualified_rows(monkeypatch):
++    sn=snbuild(snraw(rvol=10),monkeypatch)
++    assert pm._merge_strategy_rows([], [sn],serial_admission_at=SN_NOW)[0]["ticker"]==sn["ticker"]
++    st=mark(score=80,eligible=True)
++    st["day2_setup"]=day2.classify(st,BOOK,D2_NOW,SESSIONS)
++    d2=ss._base_row(row=st,screener_id="lottery_day2_continuation",family="LOTTERY",lane="DAY2_CONTINUATION",score=80)
++    assert pm._merge_strategy_rows([], [d2],serial_admission_at=D2_NOW)
++    monkeypatch.setattr(ss,"_now",lambda:RG_NOW)
++    rg=next(r for r in ss._lottery_family_rows([rgraw()]) if r["source_scan"]=="lottery_red_green")
++    assert pm._merge_strategy_rows([], [rg],serial_admission_at=RG_NOW)
++
++def test_generic_rebound_does_not_pool_and_placeholder_has_no_allocation():
++    generic=ss._base_row(row={"ticker":"A","price":10,"signals":["VOLUME","MOMENTUM"]},
++       screener_id="lottery_signal_confluence",family="LOTTERY",lane="SIGNAL_CONFLUENCE",score=90)
++    admitted=set()
++    assert pm._merge_strategy_rows([], [generic],admitted_rebound_rows=admitted)==[]
++    assert id(generic) in admitted and pm._with_rebound_baselines([], {})==[]
++    # A placeholder is only an unsized baseline; verified policy must
++    # independently approve before any allocation, never the generic score.
++    rows=pm._with_rebound_baselines([],{"A":[{"source":generic}]})
++    result=pm.evaluate_rows(rows,equity=1000)
++    assert result[0]["action"] in {"WATCH","REJECT"} and result[0]["allocation_usd"]==0
++    assert not result[0]["signals"]
+diff --git a/backend/tests/test_strategy_evidence.py b/backend/tests/test_strategy_evidence.py
+--- a/backend/tests/test_strategy_evidence.py
++++ b/backend/tests/test_strategy_evidence.py
+@@ -105,19 +105,17 @@
+ 
+ def test_production_merge_pm_observation_to_episode_contract():
+     from services import portfolio_manager, pm_brain, strategy_screeners
+-    row = strategy_screeners._base_row(
+-        row={'ticker': 'TEST', 'price': 10, 'target_blended': 14, 'stop_loss': 9,
+-             'signals': ['GAP/SURGE', 'RVOL']},
+-        screener_id='lottery_day2_continuation', family='LOTTERY', lane='DAY2_CONTINUATION', score=80)
+-    merged = portfolio_manager._merge_strategy_rows([], [row])
++    from test_day2_sequence_and_attribution import source, NOW
++    row = source("DAY2_CONTINUATION",score=80,target=14)
++    merged = portfolio_manager._merge_strategy_rows([], [row],serial_admission_at=NOW)
+     recommendation = portfolio_manager.evaluate_rows(merged)[0]
+-    observation = pm_brain.build_observation(recommendation, cycle_id='fixture', observed_at='2026-10-07T14:00:00Z')
++    observation = pm_brain.build_observation(recommendation, cycle_id='fixture', observed_at=NOW.isoformat())
+     rows, _ = evidence.episodes([observation])
+     assert rows
+     assert {r['strategy_id'] for r in rows} == {'LOTTERY_DAY2_CONTINUATION'}
+     assert {r['scoring_version'] for r in rows} == {'pm_points_v1'}
+     assert all(r['entry_mark'] == 10 and r['pm_score'] > 0 for r in rows)
+-    assert all(r['price_evidence']['status'] == 'UNVERIFIED_MARK' for r in rows)
++    assert all(r['price_evidence']['status'] == 'PROVIDER_TIMESTAMP_PRESENT' for r in rows)
+ 
+ 
+ @pytest.mark.parametrize("price", [None, 0, -1, float("nan"), float("inf")])
+diff --git a/backend/tests/test_strategy_history_prefetch.py b/backend/tests/test_strategy_history_prefetch.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_strategy_history_prefetch.py
+@@ -0,0 +1,117 @@
++import asyncio
++from copy import deepcopy
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import pricer as p, public_api, risk_target
++
++NOW=datetime(2026,12,29,21,30,tzinfo=timezone.utc)
++SCOPE={"request_date":"2026-12-29","last_completed_session":"2026-12-29"}
++
++class Cache:
++    def __init__(self,docs,delay=0): self.docs=docs; self.reads=[]; self.writes=[]; self.delay=delay; self.extra=[]; self.fail=False
++    def find(self,query,projection):
++        chunk=query["ticker"]["$in"]
++        self.reads.append(("batch",tuple(chunk)))
++        async def fetch(n):
++            assert n==len(chunk)+1
++            await asyncio.sleep(self.delay)
++            if self.fail: raise TimeoutError("mock unavailable")
++            return deepcopy([self.docs[t] for t in chunk if t in self.docs]+self.extra)
++        return SimpleNamespace(to_list=fetch)
++    async def find_one(self,query,projection):
++        self.reads.append(("one",query["ticker"]))
++        await asyncio.sleep(self.delay)
++        return deepcopy(self.docs.get(query["ticker"]))
++    async def update_one(self,*args,**kwargs): self.writes.append((args,kwargs))
++
++def doc(t,**changes):
++    closes={(NOW.date()-timedelta(days=i)).isoformat():30-i/2 for i in range(25)}
++    return {"ticker":t,"closes":closes,"source":"public","request_basis":"DAILY_BAR_CAP",
++            "requested_days":25,"public_period":public_api.daily_bar_period_name(25),
++            "fetched_at":NOW.isoformat(),"history_scope":SCOPE,**changes}
++
++def setup(monkeypatch,docs):
++    cache=Cache(docs)
++    clock=[NOW]
++    monkeypatch.setattr(p,"get_db",lambda: SimpleNamespace(price_history_cache=cache))
++    monkeypatch.setattr(p,"_now",lambda:clock[0])
++    monkeypatch.setattr(p,"_public_configured",lambda:False)
++    fallback=AsyncMock(return_value={"2026-12-29":99})
++    monkeypatch.setattr(p,"_massive_range",fallback)
++    return cache,clock,fallback
++
++async def read(symbols):
++    sem=asyncio.Semaphore(2)
++    async def one(t):
++        async with sem: return await risk_target.fetch_fundamentals(t)
++    return await asyncio.gather(*(one(t) for t in symbols))
++
++@pytest.mark.asyncio
++async def test_84_same_fundamentals_and_bounded_reads(monkeypatch):
++    symbols=[f"T{i:03}" for i in range(84)]
++    cache,_,fallback=setup(monkeypatch,{t:doc(t) for t in symbols})
++    before=await read(symbols)
++    assert len(cache.reads)==84
++    cache.reads.clear()
++    async with p.prefetch_strategy_history(symbols):
++        after=await read(symbols)
++    assert before==after and len(after)==84
++    assert [len(x[1]) for x in cache.reads]==[64,20]
++    assert all(x[0]=="batch" for x in cache.reads)
++    assert not cache.writes and fallback.await_count==0
++    await p.get_history(symbols[0],25)
++    assert cache.reads[-1]==("one",symbols[0])
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("problem",["duplicate","invalid","missing","unknown_scope","expired","failed","overfull"])
++async def test_uncertain_rows_use_original_read_path(monkeypatch,problem):
++    cache,_,fallback=setup(monkeypatch,{"A":doc("A"),"B":doc("B")})
++    if problem=="duplicate":cache.extra=[doc("A")]
++    if problem=="invalid":cache.docs["A"]["closes"]={"bad":7}
++    if problem=="missing":cache.docs.pop("A")
++    if problem=="unknown_scope":cache.docs["A"]["history_scope"]={"bad":"scope"}
++    if problem=="expired":cache.docs["A"]["fetched_at"]=(NOW-timedelta(hours=25)).isoformat()
++    if problem=="failed":cache.fail=True
++    if problem=="overfull":cache.extra=[doc("X"),doc("Y")]
++    before=await read(["A","B"])
++    n=fallback.await_count
++    cache.reads.clear()
++    async with p.prefetch_strategy_history(["A","B"]):
++        after=await read(["A","B"])
++    assert before==after
++    assert ("one","A") in cache.reads
++    assert fallback.await_count==2*n
++
++@pytest.mark.asyncio
++async def test_scope_checked_at_each_use_force_and_context_isolation(monkeypatch):
++    cache,clock,_=setup(monkeypatch,{"A":doc("A"),"B":doc("B")})
++    async with p.prefetch_strategy_history(["A","B"]):
++        got=await p.get_history("A",25)
++        got.clear()
++        assert len(await p.get_history("A",25))==25
++        await p.get_history("A",25,force=True)
++        assert not any(x==("one","A") for x in cache.reads)
++        clock[0]=NOW+timedelta(days=1)
++        await p.get_history("B",25)
++        assert ("one","B") in cache.reads
++    assert p._HISTORY_PREFETCH.get() is None
++
++@pytest.mark.asyncio
++async def test_cancelled_scope_is_discarded(monkeypatch):
++    cache,_,_=setup(monkeypatch,{"A":doc("A"),"B":doc("B")})
++    async def task():
++        async with p.prefetch_strategy_history(["A","B"]):
++            raise asyncio.CancelledError
++    with pytest.raises(asyncio.CancelledError): await task()
++    assert p._HISTORY_PREFETCH.get() is None
++
++def test_postgres_filter_is_exact_bounded_and_indexable():
++    from services.postgres_store import _sql_filter, _matches
++    symbols=[f"T{i:03}" for i in range(64)]
++    q={"ticker":{"$in":symbols}}
++    params=["price_history_cache"]
++    sql,exact=_sql_filter(q,params)
++    assert exact and "payload @>" in sql and 0<len(params)<=260
++    assert _matches(doc("T000"),q) and not _matches(doc("EXCLUDED"),q)
+diff --git a/backend/tests/test_strategy_lifecycle_provenance.py b/backend/tests/test_strategy_lifecycle_provenance.py
+--- a/backend/tests/test_strategy_lifecycle_provenance.py
++++ b/backend/tests/test_strategy_lifecycle_provenance.py
+@@ -129,10 +129,10 @@
+ 
+ 
+ def test_mixed_source_plan_unspecified_and_independent_lane_keeps_own_lifecycle():
+-    core = {"ticker": "X", "price": 10, "signals": ["CORE_SIGNAL"], "risk": {"score": 20}}
+-    red = screens._base_row(row={"ticker": "X", "price": 10, "signals": ["RVOL", "ROTATION"]},
+-                           screener_id="lottery_red_green", family="LOTTERY", lane="RED_GREEN", score=70)
+-    merged = pm._merge_strategy_rows([core], [red])[0]
++    from test_red_green_freshness import row as red_raw,NOW
++    core = {"ticker": "SYNTH", "price": 10, "signals": ["CORE_SIGNAL"], "risk": {"score": 20}}
++    red = screens._base_row(row=red_raw(),screener_id="lottery_red_green",family="LOTTERY",lane="RED_GREEN",score=70)
++    merged = pm._merge_strategy_rows([core], [red],serial_admission_at=NOW)[0]
+     row = pm.evaluate_rows([merged], regime={"status": "green"}, _resolve_entry_strategy=False)[0]
+     assert row["lifecycle_plan"]["contract_status"] == "AMBIGUOUS_IDENTITY"
+     assert set(row["lifecycle_plan"]["candidate_strategy_ids"]) == {"CORE", "lottery_red_green"}
+diff --git a/backend/tests/test_strategy_screeners.py b/backend/tests/test_strategy_screeners.py
+--- a/backend/tests/test_strategy_screeners.py
++++ b/backend/tests/test_strategy_screeners.py
+@@ -258,9 +258,9 @@
+     core = [{"ticker": "MIX", "price": 10, "signals": ["CORE_SIGNAL"], "risk": {"score": 30}}]
+     lottery = strategy_screeners._base_row(
+         row={"ticker": "MIX", "price": 10, "signals": ["RVOL", "ROTATION"]},
+-        screener_id="lottery_day2_continuation",
+-        family="LOTTERY",
+-        lane="DAY2_CONTINUATION",
++        screener_id="lottery_synthetic_a",
++        family="LOTTERY",
++        lane="SYNTHETIC_A",
+         score=70,
+     )
+ 
+@@ -316,9 +316,9 @@
+ def test_portfolio_plan_does_not_skip_strategy_payload(monkeypatch):
+     strategy_row = strategy_screeners._base_row(
+         row={"ticker": "LOTTO", "price": 4},
+-        screener_id="lottery_day2_continuation",
+-        family="LOTTERY",
+-        lane="DAY2_CONTINUATION",
++        screener_id="lottery_synthetic_a",
++        family="LOTTERY",
++        lane="SYNTHETIC_A",
+         score=70,
+     )
+ 
+@@ -418,9 +418,9 @@
+     }]
+     strategy = [strategy_screeners._base_row(
+         row={"ticker": "LDOS", "price": 101, "signals": ["LOTTERY_SIGNAL"]},
+-        screener_id="lottery_supernova",
+-        family="LOTTERY",
+-        lane="SUPERNOVA",
++        screener_id="lottery_synthetic_b",
++        family="LOTTERY",
++        lane="SYNTHETIC_B",
+         score=70,
+     )]
+ 
+@@ -431,10 +431,10 @@
+     assert merged[0]["price"] == 100
+     assert "CORE_SIGNAL" in merged[0]["signals"]
+     assert "LOTTERY_SIGNAL" in merged[0]["signals"]
+-    assert "lottery_supernova" in merged[0]["scanner_sources"]
++    assert "lottery_synthetic_b" in merged[0]["scanner_sources"]
+     assert merged[0]["case_score"] == strategy[0]["case_score"]
+     assert merged[0]["strategy_confidence"] == strategy[0]["strategy_confidence"]
+-    assert merged[0]["strategy_views"][0]["screener_id"] == "lottery_supernova"
++    assert merged[0]["strategy_views"][0]["screener_id"] == "lottery_synthetic_b"
+     assert merged[0]["strategy_views"][0]["case_score"] == strategy[0]["case_score"]
+ 
+ 
+@@ -442,16 +442,16 @@
+     rows = [
+         strategy_screeners._base_row(
+             row={"ticker": "SAME", "price": 10, "signals": ["A"]},
+-            screener_id="lottery_day2_continuation",
++            screener_id="lottery_synthetic_a",
+             family="LOTTERY",
+-            lane="DAY2_CONTINUATION",
++            lane="SYNTHETIC_A",
+             score=70,
+         ),
+         strategy_screeners._base_row(
+             row={"ticker": "SAME", "price": 10, "signals": ["B"]},
+-            screener_id="lottery_supernova",
++            screener_id="lottery_synthetic_b",
+             family="LOTTERY",
+-            lane="SUPERNOVA",
++            lane="SYNTHETIC_B",
+             score=80,
+         ),
+     ]
+@@ -460,7 +460,7 @@
+ 
+     assert len(merged) == 1
+     assert {v["screener_id"] for v in merged[0]["strategy_views"]} == {
+-        "lottery_day2_continuation", "lottery_supernova",
++        "lottery_synthetic_a", "lottery_synthetic_b",
+     }
+ 
+ 
+@@ -479,9 +479,9 @@
+     }]
+     strategy = [strategy_screeners._base_row(
+         row={"ticker": "LOTTO", "price": 5, "signals": ["LOTTERY_SIGNAL"]},
+-        screener_id="lottery_day2_continuation",
+-        family="LOTTERY",
+-        lane="DAY2_CONTINUATION",
++        screener_id="lottery_synthetic_a",
++        family="LOTTERY",
++        lane="SYNTHETIC_A",
+         score=75,
+     )]
+ 
+@@ -497,7 +497,7 @@
+     merged = asyncio.run(trade_floor._merge_pm_routable_strategy_rows(core))
+ 
+     assert {row["ticker"] for row in merged} == {"CORE", "LOTTO"}
+-    assert any(row.get("strategy_scanner", {}).get("screener_id") == "lottery_day2_continuation" for row in merged)
++    assert any(row.get("strategy_scanner", {}).get("screener_id") == "lottery_synthetic_a" for row in merged)
+ 
+ 
+ def test_dedicated_lottery_scan_does_not_merge_latest_core_scan(monkeypatch):
+diff --git a/backend/tests/test_supernova_route_evidence.py b/backend/tests/test_supernova_route_evidence.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_supernova_route_evidence.py
+@@ -0,0 +1,59 @@
++from copy import deepcopy
++from datetime import datetime, timedelta, timezone
++import pytest
++from services import lottery, lottery_risk_evidence as risk, strategy_screeners as ss
++from test_lottery_risk_evidence import receipts
++
++NOW = datetime(2026,12,23,15,tzinfo=timezone.utc)
++
++def raw(rvol=1, **kwargs):
++    return lottery.annotate_lottery_candidate(lottery._score_candidate({
++        "ticker":"SYNTH", "price":5, "volume":2_000_000, "relative_volume":rvol,
++        "change_pct":40, "shares_outstanding":1_000_000, "source":"finviz_lottery_relvol",
++        "short_float_pct":35, **kwargs}, set()), now=NOW)
++
++def adapter(row, monkeypatch):
++    monkeypatch.setattr(ss, "_now", lambda: NOW)
++    return next(r for r in ss._lottery_family_rows([row]) if r["source_scan"]=="lottery_supernova")
++
++@pytest.mark.parametrize("denominator", [{"shares_outstanding":1_000_000}, {"float_shares":1_000_000},
++                                         {"float_proxy":1_000_000}, {"float":1_000_000}])
++def test_unverified_rotation_discovery_only(denominator,monkeypatch):
++    row=raw(**denominator)
++    old=deepcopy(row)
++    built=adapter(row,monkeypatch)
++    assert row==old and built["raw_source"]==row
++    assert "ROTATION" in row["signal_groups"]
++    assert not built["pm_routable"] and built["read_only"]
++    assert "ROTATION" not in built["signals"]
++    assert built["supernova_route_evidence"]["removed_unsupported_points"]==30
++    assert risk.routed_supernova_blocked(built,now=NOW)
++
++def test_valid_rvol_preserved_without_proxy_credit(monkeypatch):
++    row=raw(rvol=10)
++    built=adapter(row,monkeypatch)
++    assert built["pm_routable"] and not built["read_only"]
++    assert built["supernova_route_evidence"]["volume_branch"]
++    assert not built["supernova_route_evidence"]["rotation_branch"]
++    assert built["strategy_scanner"]["native_score"]==row["score"]-30
++    assert not risk.routed_supernova_blocked(built,now=NOW)
++    legacy={**built};legacy.pop("supernova_route_evidence")
++    assert risk.routed_supernova_blocked(legacy,now=NOW)
++    changed={**built,"signals":[*built["signals"],"ROTATION"]}
++    assert risk.routed_supernova_blocked(changed,now=NOW)
++
++def test_verified_typed_rotation_keeps_lane_and_stale_blocks(monkeypatch):
++    row=raw(**receipts(NOW))
++    built=adapter(row,monkeypatch)
++    assert built["pm_routable"] and built["supernova_route_evidence"]["rotation_branch"]
++    assert built["strategy_scanner"]["native_score"]==row["score"]
++    assert not risk.routed_supernova_blocked(built,now=NOW)
++    assert risk.routed_supernova_blocked(built,now=NOW+timedelta(seconds=61))
++
++def test_other_lanes_discovery_score_unchanged(monkeypatch):
++    row=raw(rvol=10, earnings_this_week=True)
++    adapter(row,monkeypatch)
++    other=next(r for r in ss._lottery_family_rows([row]) if r["source_scan"]=="lottery_catalyst_runner")
++    assert other["strategy_scanner"]["native_score"]==row["score"]
++    assert "ROTATION" in other["signal_groups"]
++    assert not risk.routed_supernova_blocked(other,now=NOW)
+diff --git a/backend/tests/test_zero_buy_repairs.py b/backend/tests/test_zero_buy_repairs.py
+--- a/backend/tests/test_zero_buy_repairs.py
++++ b/backend/tests/test_zero_buy_repairs.py
+@@ -78,7 +78,7 @@
+ 
+ def test_reclaim_requires_red_before_a_later_close_above_open():
+     result = evidence.intraday_evidence(
+-        minute_payload(), NOW, evidence.sessions_for("2026-12-11")
++        minute_payload(), datetime(2026,12,11,14,32,tzinfo=timezone.utc), evidence.sessions_for("2026-12-11")
+     )
+     assert result["qualified"]
+     assert result["session_open"] == 10
+@@ -341,7 +341,8 @@
+         row, ["STRUCTURE", "MOMENTUM"]
+     )
+     row["red_green_setup"]["qualified"] = True
+-    assert "RED_GREEN" in lottery.lottery_strategy_fits(row, ["STRUCTURE", "MOMENTUM"])
++    # A persisted boolean without the dated, ticker-bound bar and mark is not confirmation.
++    assert "RED_GREEN" not in lottery.lottery_strategy_fits(row, ["STRUCTURE", "MOMENTUM"])
+ 
+ 
+ @pytest.mark.asyncio
