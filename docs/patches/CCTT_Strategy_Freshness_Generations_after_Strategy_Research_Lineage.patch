@@ -1,0 +1,1440 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -1288,12 +1288,11 @@
+ 
+ @api.get("/learning/combos")
+ async def learning_combos():
+-    db = get_db()
+-    from services.option_flow_policy import ATTRIBUTION_POLICY
+-    rows = await db.combo_stats.find(
+-        {"trade_count": {"$gte": 2}, "attribution_policy": ATTRIBUTION_POLICY}, {"_id": 0},
+-    ).sort("avg_return_30d", -1).to_list(100)
+-    return rows
++    from services import learning_engine, combo_generation
++    try:
++        return await learning_engine.current_combo_stats()
++    except combo_generation.ComboUnavailable as exc:
++        raise HTTPException(status_code=503, detail=str(exc)) from exc
+ 
+ 
+ @api.get("/learning/runs")
+@@ -2684,7 +2683,11 @@
+ @api.get("/trade_floor/engine/combos")
+ async def tf_engine_combos():
+     from services import trade_floor_learning
+-    return {"combos": await trade_floor_learning.combo_stats()}
++    from services.combo_generation import ComboUnavailable
++    try:
++        return {"combos": await trade_floor_learning.combo_stats()}
++    except ComboUnavailable as exc:
++        raise HTTPException(status_code=503, detail=str(exc)) from exc
+ 
+ 
+ @api.post("/trade_floor/engine/recalibrate")
+diff --git a/backend/services/combo_generation.py b/backend/services/combo_generation.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/combo_generation.py
+@@ -0,0 +1,73 @@
++"""Atomic bounded display generations; legacy rows are never deleted or reused."""
++from datetime import datetime, timezone
++from functools import wraps
++import hashlib
++import json
++
++from .option_flow_policy import ATTRIBUTION_POLICY
++from .db import stamped
++
++KEY = "_complete_combo_generation_v1"
++
++
++def _key(scope):
++    return KEY + ":" + hashlib.sha256(scope.encode()).hexdigest()[:24]
++
++
++class ComboUnavailable(RuntimeError):
++    pass
++
++
++def _digest(rows):
++    raw = json.dumps(rows, sort_keys=True, separators=(",", ":"), allow_nan=False)
++    return hashlib.sha256(raw.encode()).hexdigest()
++
++
++async def publish(collection, rows, *, scope, limit, sort_key, coverage, complete=True):
++    # One bounded packet avoids exposing a mixture of individually updated rows.
++    visible = sorted(rows, key=lambda r: r[sort_key], reverse=True)[:limit] if complete else []
++    packet = stamped({"attribution_policy": ATTRIBUTION_POLICY, "scope": scope,
++                      "status": "COMPLETE_BOUNDED" if complete else "UNAVAILABLE",
++                      "coverage": coverage, "total": len(rows) if complete else None,
++                      "display_limit": limit, "rows": visible, "digest": _digest(visible),
++                      "completed_at": datetime.now(timezone.utc).isoformat()})
++    await collection.update_one({"_id": _key(scope)}, {"$set": packet}, upsert=True)
++    return len(rows)
++
++
++async def current(collection, *, scope, limit):
++    packet = await collection.find_one({"_id": _key(scope)}, {"_id": 0})
++    if not isinstance(packet, dict) or packet.get("scope") != scope or packet.get("attribution_policy") != ATTRIBUTION_POLICY or packet.get("status") != "COMPLETE_BOUNDED":
++        raise ComboUnavailable("No complete combination generation for this scope")
++    rows, total = packet.get("rows"), packet.get("total")
++    try:
++        valid = (type(total) is int and total >= 0 and packet["display_limit"] == limit
++                 and isinstance(rows, list) and len(rows) == min(total, limit)
++                 and isinstance(packet.get("coverage"), dict)
++                 and packet["digest"] == _digest(rows)
++                 and datetime.fromisoformat(packet["completed_at"]).tzinfo is not None
++                 and all(isinstance(row, dict) and row.get("attribution_policy") == ATTRIBUTION_POLICY for row in rows))
++    except (TypeError, KeyError, ValueError):
++        valid = False
++    if not valid:
++        raise ComboUnavailable("Combination generation receipt invalid")
++    return [{**row, "generation_completed_at": packet["completed_at"],
++             "generation_scope": scope, "generation_coverage": packet["coverage"]} for row in rows], total
++
++
++def invalidate_on_failure(collection_name, db_getter, scope_getter, limit, sort_key):
++    """The caller still sees the original error; never turn outages into empty results."""
++    def decorate(fn):
++        @wraps(fn)
++        async def wrapped(*args, **kwargs):
++            try:
++                return await fn(*args, **kwargs)
++            except Exception:
++                try:
++                    await publish(getattr(db_getter(), collection_name), [], scope=scope_getter(),
++                                  limit=limit, sort_key=sort_key, coverage={"reason": "refresh_failed"}, complete=False)
++                except Exception:
++                    pass  # storage outage means no successful new receipt
++                raise
++        return wrapped
++    return decorate
+diff --git a/backend/services/discovery_evidence.py b/backend/services/discovery_evidence.py
+--- a/backend/services/discovery_evidence.py
++++ b/backend/services/discovery_evidence.py
+@@ -328,48 +328,57 @@
+ 
+ 
+ async def refresh_marks(rows, *, now=None):
+-    """One Public-only quote batch; a research mark is never execution authority."""
+-    from . import public_api
++    """One exact Public-only research quote per symbol; no execution authority."""
++    from . import public_api, pricer
++    from .pm_numeric_evidence import number as finite_number
+ 
+     requested_now = now
+-    symbols = list(
+-        dict.fromkeys(
+-            str(r.get("ticker") or "").upper() for r in rows if r.get("ticker")
+-        )
+-    )
+-    if not symbols:
++    grouped = {}
++    for row in rows:
++        symbol = str(row.get("ticker") or "").strip().upper()
++        # Clear prior verification every attempt, not the original discovery
++        # observation, which is useful for research and explicitly unverified.
++        row["mark_refresh_status"] = "PUBLIC_LAST_MARK_STALE_OR_UNAVAILABLE"
++        row["quote_age_seconds"] = None
++        if symbol:
++            grouped.setdefault(symbol, []).append(row)
++    if not grouped:
+         return rows
++
++    def price(q, key, alternate):
++        raw = q.get(key)
++        if raw is None:
++            raw = q.get(alternate)
++        value = finite_number(raw)
++        return value if value is not None and value > 0 else None
++
+     try:
+         async with public_api.PublicAPIClient(use_sdk=False) as client:
+-            payload = await asyncio.wait_for(client.quotes(symbols), timeout=8)
++            payload = await asyncio.wait_for(client.quotes(list(grouped)), timeout=8)
+         now = requested_now or datetime.now(timezone.utc)
+-        quotes = {
+-            str(q.get("symbol") or q.get("ticker") or "").upper(): q
+-            for q in payload.get("quotes") or []
+-        }
+-        for row in rows:
+-            q = quotes.get(str(row.get("ticker") or "").upper(), {})
+-            at = timestamp(q.get("lastTimestamp") or q.get("timestamp"))
+-            px = number(q.get("lastPrice") or q.get("last"))
++        quotes = pricer._equity_quote_index(pricer._quotes(payload), set(grouped))
++        for symbol, group in grouped.items():
++            q = quotes.get(symbol, {})
++            if str(q.get("outcome", "SUCCESS")).upper() != "SUCCESS":
++                continue
++            at = timestamp(q.get("lastTimestamp"))
++            if not q.get("lastTimestamp") and not (q.get("bidTimestamp") or q.get("askTimestamp")):
++                at = timestamp(q.get("timestamp"))
++            px = price(q, "lastPrice", "last")
+             basis = "public_quote"
+             if not (px and at and timedelta(0) <= now - at <= timedelta(minutes=30)):
+-                bid, ask = number(q.get("bid") or q.get("bidPrice")), number(q.get("ask") or q.get("askPrice"))
++                bid, ask = price(q, "bid", "bidPrice"), price(q, "ask", "askPrice")
+                 bid_at, ask_at = timestamp(q.get("bidTimestamp")), timestamp(q.get("askTimestamp"))
+                 if bid and ask and ask >= bid and bid_at and ask_at and all(timedelta(0) <= now - t <= timedelta(minutes=30) for t in (bid_at, ask_at)):
+                     px, at, basis = (bid+ask)/2, min(bid_at, ask_at), "public_quote_mid"
+             if px and at and timedelta(0) <= now - at <= timedelta(minutes=30):
+-                row.update(
+-                    price=px,
+-                    price_timestamp=at.isoformat(),
+-                    price_source=basis,
+-                    mark_refresh_status="VERIFIED_PUBLIC_MARK",
+-                    quote_age_seconds=(now - at).total_seconds(),
+-                )
+-            else:
+-                row["mark_refresh_status"] = "PUBLIC_LAST_MARK_STALE_OR_UNAVAILABLE"
++                observation = {"price": px, "price_timestamp": at.isoformat(),
++                               "price_source": basis, "mark_refresh_status": "VERIFIED_PUBLIC_MARK",
++                               "quote_age_seconds": (now - at).total_seconds()}
++                for row in group:
++                    row.update(observation)
+     except Exception as exc:
+         for row in rows:
+-            row["mark_refresh_status"] = (
+-                f"PUBLIC_REFRESH_UNAVAILABLE:{type(exc).__name__}"
+-            )
++            row["mark_refresh_status"] = f"PUBLIC_REFRESH_UNAVAILABLE:{type(exc).__name__}"
++            row["quote_age_seconds"] = None
+     return rows
+diff --git a/backend/services/learning_engine.py b/backend/services/learning_engine.py
+--- a/backend/services/learning_engine.py
++++ b/backend/services/learning_engine.py
+@@ -9,7 +9,7 @@
+ from typing import Any
+ 
+ from .db import get_db, log_activity, stamped
+-from . import pricer
++from . import pricer, combo_generation
+ from .option_flow_policy import ATTRIBUTION_POLICY, FLOW_LABELS, flow_contaminated
+ 
+ logger = logging.getLogger(__name__)
+@@ -58,6 +58,10 @@
+ MIN_SAMPLES_LIVE = 10  # minimum scanned marks before any live-basis adjustment
+ 
+ 
++class _LiveTrades(list):
++    missing_combo_marks = 0
++
++
+ async def _collect_live_trades() -> list[dict[str, Any]]:
+     """Build display-only live marks for surfaced tickers.
+ 
+@@ -67,12 +71,12 @@
+     db = get_db()
+     rows = await db.signal_first_seen.find({}, {"_id": 0}).to_list(5000)
+     if not rows:
+-        return []
++        return _LiveTrades()
+     tickers = sorted({r["ticker"] for r in rows if r.get("ticker")})
+     cur_prices = await pricer.batch_latest_closes(tickers)
+     now = datetime.now(timezone.utc).date()
+ 
+-    trades: list[dict[str, Any]] = []
++    trades = _LiveTrades()
+     for r in rows:
+         t = r.get("ticker")
+         entry = r.get("first_seen_price")
+@@ -80,6 +84,8 @@
+             continue
+         cur = cur_prices.get(t)
+         if cur is None or cur <= 0:
++            if len(r.get("first_signals") or []) >= 2:
++                trades.missing_combo_marks += 1
+             continue
+         try:
+             d = datetime.fromisoformat(r["first_seen_date"]).date()
+@@ -163,6 +169,18 @@
+     return n
+ 
+ 
++async def current_combo_stats():
++    return (await combo_generation.current(get_db().combo_stats, scope="signal", limit=100))[0]
++
++
++async def _publish_combos(db, rows, live, perf):
++    missing = getattr(live, "missing_combo_marks", 0)
++    return await combo_generation.publish(db.combo_stats, rows, scope="signal", limit=100,
++        sort_key="avg_return_30d", coverage={"live": len(live), "30d": len(perf),
++        "missing_combo_marks": missing, "source_limit": 5000}, complete=missing == 0)
++
++
++@combo_generation.invalidate_on_failure("combo_stats", lambda: get_db(), lambda: "signal", 100, "avg_return_30d")
+ async def refresh_combo_stats_live() -> int:
+     """Cheap data refresh: recompute combo_stats from live trades (every scan
+     counts as a trade). Does NOT adjust weights. Called after every scan so the
+@@ -173,6 +191,10 @@
+         {"return_30d": {"$ne": None}}, {"_id": 0},
+     ).to_list(5000)
+ 
++    return await _refresh_combos(db, live_trades, perf_docs)
++
++
++async def _refresh_combos(db, live_trades, perf_docs):
+     combo_map: dict[str, list[dict]] = {}
+     combo_basis: dict[str, str] = {}
+     for d in _attribution_rows(perf_docs):
+@@ -196,7 +218,7 @@
+                 combo_map.setdefault(key, []).append({**t, "_ret": t["return_live"]})
+                 combo_basis.setdefault(key, "live")
+ 
+-    written = 0
++    generation = []
+     now = datetime.now(timezone.utc).isoformat()
+     for key, trades in combo_map.items():
+         if len(trades) < 2:
+@@ -205,9 +227,7 @@
+         avg_ret = sum(tr["_ret"] for tr in trades) / len(trades)
+         best = max(tr["_ret"] for tr in trades)
+         worst = min(tr["_ret"] for tr in trades)
+-        await db.combo_stats.update_one(
+-            {"signal_combo": key},
+-            {"$set": stamped({
++        generation.append({
+                 "signal_combo": key,
+                 "attribution_policy": ATTRIBUTION_POLICY,
+                 "trade_count": len(trades),
+@@ -218,13 +238,11 @@
+                 "best_return": round(best, 2),
+                 "worst_return": round(worst, 2),
+                 "last_updated": now,
+-            })},
+-            upsert=True,
+-        )
+-        written += 1
+-    return written
+-
+-
++            })
++    return await _publish_combos(db, generation, live_trades, perf_docs)
++
++
++@combo_generation.invalidate_on_failure("combo_stats", lambda: get_db(), lambda: "signal", 100, "avg_return_30d")
+ async def run_learning_cycle() -> dict[str, Any]:
+     """Append a SHADOW proposal report without writing active weights.
+ 
+@@ -246,6 +264,7 @@
+     eligible_live = _attribution_rows(live_trades)
+     eligible_perf = _attribution_rows(perf_docs)
+     attribution = _attribution_summary(live_trades, perf_docs, eligible_live, eligible_perf)
++    await _refresh_combos(db, live_trades, perf_docs)
+     if len(live_trades) < MIN_SAMPLES_LIVE and len(perf_docs) < MIN_SAMPLES:
+         msg = (f"Learning skipped — only {len(live_trades)} scanned stocks "
+                 f"(need {MIN_SAMPLES_LIVE}+)")
+@@ -316,31 +335,6 @@
+                 combo_map.setdefault(key, []).append({**t, "_ret": t["return_live"]})
+                 combo_source.setdefault(key, "live")
+ 
+-    # Persist combo stats
+-    for key, trades in combo_map.items():
+-        if len(trades) < 3:
+-            continue
+-        wins = sum(1 for tr in trades if (tr.get("_ret") or 0) > 0)
+-        avg_ret = sum(tr["_ret"] for tr in trades) / len(trades)
+-        best = max(tr["_ret"] for tr in trades)
+-        worst = min(tr["_ret"] for tr in trades)
+-        await db.combo_stats.update_one(
+-            {"signal_combo": key},
+-            {"$set": stamped({
+-                "signal_combo": key,
+-                "attribution_policy": ATTRIBUTION_POLICY,
+-                "trade_count": len(trades),
+-                "win_count": wins,
+-                "win_rate": round(wins / len(trades), 3),
+-                "avg_return_30d": round(avg_ret, 2),
+-                "basis": combo_source.get(key, "live"),
+-                "best_return": round(best, 2),
+-                "worst_return": round(worst, 2),
+-                "last_updated": datetime.now(timezone.utc).isoformat(),
+-            })},
+-            upsert=True,
+-        )
+-
+     # Propose weights only; even metadata writes would mutate the active baseline.
+     changes: dict[str, dict] = {}
+     snapshot = dict(active_snapshot)
+diff --git a/backend/services/pharma.py b/backend/services/pharma.py
+--- a/backend/services/pharma.py
++++ b/backend/services/pharma.py
+@@ -47,6 +47,7 @@
+ 
+ from . import options_engine, pricer
+ from .db import get_db, log_activity, stamped
++from .pharma_event_identity import event_key, bound, receipt_bound
+ from .scrapers import (
+     fetch_finviz_short_for_ticker,
+     fetch_openinsider_for_ticker,
+@@ -70,6 +71,92 @@
+         await postgres_store.mirror_document(collection, doc, source="pharma")
+     except Exception:
+         pass
++
++def _bind_event(row):
++    key = event_key(row)
++    row["pharma_event_key"] = key
++    row["event_identity_status"] = "EXACT_EVENT" if key else "UNKNOWN_EVENT"
++    return key
++
++
++async def _persist_event(collection, row, fields=None):
++    key = _bind_event(row)
++    if collection == "pharma_pdufa":
++        for field in ("pm_decision","option_snapshot"):
++            if field in row and not receipt_bound(row,row[field]):
++                row.pop(field)
++    if key is None:
++        return False
++    payload = dict(row) if fields is None else {**{k:v for k,v in fields.items() if k not in {"pm_decision","option_snapshot"} or receipt_bound(row,v)}, "pharma_event_key": key,
++                                             "event_identity_status": "EXACT_EVENT"}
++    # Never merge a historical ticker/date-only row into a verified event.
++    query = {"ticker":row["ticker"], "pdufa_date":row["pdufa_date"], "drug":row["drug"],
++             "pharma_event_key":key}
++    update = {"$set": stamped(payload)}
++    if collection == "pharma_pdufa":
++        # Full refresh must not silently inherit a previous evaluation or
++        # nested receipt (the old mirror used to replace the whole document).
++        # Clear only derived fields absent from this new observation.
++        derived = {"pm_decision","pm_routed_at","option_snapshot","option_snapshot_at",
++                   "binary_event_score","score_components","score_evidence","tier","current_price",
++                   "trial","insider_summary","short_pct","iv_rank","prevalence","evaluated_at",
++                   "data_gate","strategy_read","scenario","research_priority","auto_entered",
++                   "play_authority"}
++        stale = derived - payload.keys() if fields is None else {
++            k for k in ("pm_decision","option_snapshot") if k in fields and k not in payload
++        }
++        if "pm_decision" in stale:
++            stale.add("pm_routed_at")
++            payload.pop("pm_routed_at", None)
++        if "option_snapshot" in stale:
++            stale.add("option_snapshot_at")
++            payload.pop("option_snapshot_at", None)
++        if stale:
++            update = {"$set": stamped(payload), "$unset": {k: "" for k in stale}}
++    await getattr(get_db(), collection).update_one(query, update, upsert=True)
++    # get_db is PostgreSQL-only; the former mirror rewrote the same snapshot
++    # outside the primary update and could race with partial receipt updates.
++    return True
++
++
++async def _event_rows(collection, query, sort, direction, limit):
++    """Bounded current and legacy reads; current exact identity supersedes legacy.
++
++    Legacy rows remain stored and explicitly unverified; a current record only
++    supersedes its own exact tuple, never a different drug.
++    """
++    current = await collection.find({**query, "pharma_event_key":{"$exists":True}}, {"_id":0}).sort(sort,direction).to_list(limit)
++    legacy = await collection.find({**query, "pharma_event_key":{"$exists":False}}, {"_id":0}).sort(sort,direction).to_list(limit)
++    valid = [dict(row) for row in current if bound(row)]
++    keys = {event_key(row) for row in valid}
++    # A lower-ranking current event may be outside the current top-N window.
++    # Resolve the exact legacy keys in one bounded query before projection.
++    missing = list({event_key(row) for row in legacy} - keys - {None})
++    if missing:
++        matched = await collection.find({**query,"pharma_event_key":{"$in":missing}}, {"_id":0}).to_list(len(missing))
++        valid.extend(dict(row) for row in matched if bound(row) and event_key(row) not in keys)
++        keys = {event_key(row) for row in valid}
++    for row in [*legacy, *(row for row in current if not bound(row))]:
++        if event_key(row) is not None and event_key(row) in keys:
++            continue
++        valid.append({**row, "event_identity_status":"LEGACY_UNVERIFIED"})
++    def sort_value(row):
++        value = row.get(sort)
++        if sort == "binary_event_score":
++            return _as_float(value, -1)
++        return value if isinstance(value, str) else ""
++    valid.sort(key=sort_value, reverse=direction<0)
++    seen = set()
++    projected = []
++    for row in valid:
++        key = event_key(row)
++        if key and key in seen:
++            continue
++        if key:
++            seen.add(key)
++        projected.append(row)
++    return projected[:limit]
++
+ 
+ PHARMA_COMPANY_ALIASES: dict[str, str] = {
+     "MODERNA": "MRNA",
+@@ -689,20 +776,8 @@
+     imported = 0
+     if persist and rows:
+         db = get_db()
+-        live_dates = sorted(
+-            str(row.get("pdufa_date") or "")[:10]
+-            for row in rows
+-            if str(row.get("pdufa_date") or "")[:10]
+-        )
+-        if live_dates and not summary["fallback_used"]:
+-            await db.pharma_pdufa.delete_many({
+-                "pdufa_date": {"$gte": live_dates[0], "$lte": live_dates[-1]},
+-                "$or": [
+-                    {"data_quality": "fallback_calendar"},
+-                    {"source": "curated_seed"},
+-                    {"source_list": "curated_seed"},
+-                ],
+-            })
++        # Retain old fallback receipts for research/provenance; exact event
++        # projection supersedes only the equivalent tuple.
+         await db.pharma_pdufa_cache.update_one(
+             {"_id": "calendar"},
+             {"$set": {
+@@ -721,17 +796,8 @@
+                 "calendar_imported_by": triggered_by,
+                 "calendar_source_summary": summary,
+             }
+-            await db.pharma_pdufa.update_one(
+-                {
+-                    "ticker": doc.get("ticker"),
+-                    "pdufa_date": doc.get("pdufa_date"),
+-                    "drug": doc.get("drug"),
+-                },
+-                {"$set": stamped(doc)},
+-                upsert=True,
+-            )
+-            await _mirror_pg("pharma_pdufa", doc)
+-            imported += 1
++            imported += int(await _persist_event("pharma_pdufa", doc))
++
+         await log_activity(
+             f"FDA calendar import complete - {imported} row(s)",
+             "success",
+@@ -1174,15 +1240,12 @@
+             logger.warning("Pharma option snapshot failed for %s: %s", ticker, exc)
+             snap = {**base, "ok": False, "status": "SNAPSHOT_ERROR", "reason": str(exc)}
+ 
++    _bind_event(snap)
+     if persist and ticker:
+         try:
+             db = get_db()
+-            await db.pharma_option_snapshots.update_one(
+-                {"ticker": ticker, "pdufa_date": pdufa_date, "drug": drug},
+-                {"$set": stamped(snap)},
+-                upsert=True,
+-            )
+-            await _mirror_pg("pharma_option_snapshots", snap)
++            if not await _persist_event("pharma_option_snapshots", snap):
++                snap["persist_error"] = "event_identity_unknown"
+         except Exception as exc:
+             logger.warning("Persist pharma option snapshot failed for %s: %s", ticker, exc)
+             snap["persist_error"] = str(exc)
+@@ -1288,6 +1351,9 @@
+     """Ask PM for a ruling on a pharma candidate without executing anything."""
+     from . import portfolio_manager
+ 
++    row = dict(row)
++    if not receipt_bound(row,row.get("option_snapshot")):
++        row.pop("option_snapshot",None)
+     candidate = build_pm_candidate(row)
+     decisions = portfolio_manager.evaluate_rows(
+         [candidate],
+@@ -1305,19 +1371,12 @@
+         "decision": decision,
+         "option_snapshot": row.get("option_snapshot"),
+     }
++    _bind_event(docket)
+     if persist and candidate.get("ticker"):
+         try:
+             db = get_db()
+-            await db.pharma_pm_decisions.update_one(
+-                {
+-                    "ticker": candidate["ticker"],
+-                    "pdufa_date": row.get("pdufa_date"),
+-                    "drug": row.get("drug"),
+-                },
+-                {"$set": stamped(docket)},
+-                upsert=True,
+-            )
+-            await _mirror_pg("pharma_pm_decisions", docket)
++            if not await _persist_event("pharma_pm_decisions", docket):
++                docket["persist_error"] = "event_identity_unknown"
+         except Exception as exc:
+             logger.warning("Persist pharma PM decision failed for %s: %s", candidate.get("ticker"), exc)
+             docket["persist_error"] = str(exc)
+@@ -1355,6 +1414,8 @@
+     ticker = str(row.get("ticker") or "").upper().strip()
+     if not ticker:
+         blockers.append("missing_ticker")
++    if row.get("event_identity_status") in {"UNKNOWN_EVENT","LEGACY_UNVERIFIED"}:
++        blockers.append("event_identity_unverified")
+     sources.append({"key": "ticker_match", "status": "PASS" if ticker else "BLOCK", "detail": ticker or "-"})
+ 
+     pdufa_date = str(row.get("pdufa_date") or "").strip()
+@@ -1506,8 +1567,20 @@
+     }
+ 
+ 
++def _project_event_receipt(row):
++    if bound(row):
++        return row
++    return {**row, "event_identity_status":"LEGACY_UNVERIFIED", "authority":"RESEARCH_ONLY",
++            "decision":{}, "candidate":{}, "option_snapshot":None,
++            "contract":None, "ok":False, "status":"LEGACY_UNVERIFIED"}
++
++
+ def _hydrate_pharma_row(row: dict[str, Any]) -> dict[str, Any]:
+     hydrated = dict(row)
++    hydrated["event_identity_status"] = "EXACT_EVENT" if bound(row) else "LEGACY_UNVERIFIED"
++    for field in ("pm_decision", "option_snapshot"):
++        if not receipt_bound(row, row.get(field)):
++            hydrated.pop(field, None)
+     hydrated["auto_entered"] = False
+     score = _finite_score_number(row.get("binary_event_score"), maximum=100)
+     hydrated["research_priority"] = score is not None and score >= AUTO_ENTER_SCORE
+@@ -1562,10 +1635,7 @@
+             triggered_by="fda_calendar_refresh",
+         )
+ 
+-    rows = await db.pharma_pdufa.find(
+-        {"pdufa_date": {"$gte": start.isoformat(), "$lte": end.isoformat()}},
+-        {"_id": 0},
+-    ).sort("pdufa_date", 1).to_list(500)
++    rows = await _event_rows(db.pharma_pdufa, {"pdufa_date":{"$gte":start.isoformat(),"$lte":end.isoformat()}}, "pdufa_date", 1, 500)
+     hydrated = [_hydrate_pharma_row(r) for r in rows]
+     days: list[dict[str, Any]] = []
+     for day in range(1, end.day + 1):
+@@ -1770,17 +1840,16 @@
+             "play_authority": "RESEARCH_ONLY",
+             "evaluated_at": _now().isoformat(),
+         }
++        _bind_event(row)
++        for field in ("pm_decision","option_snapshot"):
++            if not receipt_bound(row,row.get(field)):
++                row.pop(field,None)
+         row["data_gate"] = pharma_data_gate(row)
+         row["strategy_read"] = pharma_strategy_read(row)
+         row["scenario"] = pharma_scenario_model(row)
+         enriched.append(row)
+         # Persist to pdufa collection
+-        await db.pharma_pdufa.update_one(
+-            {"ticker": t, "pdufa_date": p["pdufa_date"], "drug": p["drug"]},
+-            {"$set": stamped(row)},
+-            upsert=True,
+-        )
+-        await _mirror_pg("pharma_pdufa", row)
++        await _persist_event("pharma_pdufa", row)
+     enriched.sort(key=lambda x: -x["binary_event_score"])
+ 
+     hot_for_options = [r for r in enriched if r["binary_event_score"] >= PHARMA_OPTION_SNAPSHOT_THRESHOLD]
+@@ -1802,18 +1871,11 @@
+             row["strategy_read"] = pharma_strategy_read(row)
+             row["scenario"] = pharma_scenario_model(row)
+             try:
+-                await db.pharma_pdufa.update_one(
+-                    {"ticker": row["ticker"], "pdufa_date": row["pdufa_date"], "drug": row["drug"]},
+-                    {"$set": {
+-                        "option_snapshot": snap,
+-                        "option_snapshot_at": snap.get("snapshot_at"),
+-                        "data_gate": row["data_gate"],
+-                        "strategy_read": row["strategy_read"],
+-                        "scenario": row["scenario"],
+-                    }},
+-                    upsert=True,
+-                )
+-                await _mirror_pg("pharma_pdufa", row)
++                await _persist_event("pharma_pdufa", row, {
++                    "option_snapshot":snap, "option_snapshot_at":snap.get("snapshot_at"),
++                    "data_gate":row["data_gate"], "strategy_read":row["strategy_read"],
++                    "scenario":row["scenario"],
++                })
+             except Exception as exc:
+                 logger.warning("Attach pharma option snapshot failed for %s: %s", row.get("ticker"), exc)
+ 
+@@ -1837,12 +1899,7 @@
+             row, docket = pair
+             row["pm_decision"] = docket
+             try:
+-                await db.pharma_pdufa.update_one(
+-                    {"ticker": row["ticker"], "pdufa_date": row["pdufa_date"], "drug": row["drug"]},
+-                    {"$set": {"pm_decision": docket, "pm_routed_at": docket.get("routed_at")}},
+-                    upsert=True,
+-                )
+-                await _mirror_pg("pharma_pdufa", row)
++                await _persist_event("pharma_pdufa", row, {"pm_decision":docket, "pm_routed_at":docket.get("routed_at")})
+             except Exception as exc:
+                 logger.warning("Attach pharma PM decision failed for %s: %s", row.get("ticker"), exc)
+ 
+@@ -2085,10 +2142,7 @@
+     db = get_db()
+     horizon = (_now().date() + timedelta(days=days)).isoformat()
+     today = _today_iso()
+-    rows = await db.pharma_pdufa.find(
+-        {"pdufa_date": {"$gte": today, "$lte": horizon}},
+-        {"_id": 0},
+-    ).sort("binary_event_score", -1).to_list(500)
++    rows = await _event_rows(db.pharma_pdufa, {"pdufa_date":{"$gte":today,"$lte":horizon}}, "binary_event_score", -1, 500)
+     for row in rows:
+         row.setdefault("source", "curated_seed")
+         row.setdefault("data_quality", "fallback_calendar")
+@@ -2101,7 +2155,7 @@
+     query: dict[str, Any] = {}
+     if ticker:
+         query["ticker"] = str(ticker).upper().strip()
+-    return await db.pharma_option_snapshots.find(query, {"_id": 0}).sort("snapshot_at", -1).to_list(safe_limit)
++    return [_project_event_receipt(row) for row in await _event_rows(db.pharma_option_snapshots,query,"snapshot_at",-1,safe_limit)]
+ 
+ 
+ async def get_pm_decisions(limit: int = 100, ticker: str | None = None) -> list[dict[str, Any]]:
+@@ -2110,7 +2164,7 @@
+     query: dict[str, Any] = {}
+     if ticker:
+         query["ticker"] = str(ticker).upper().strip()
+-    return await db.pharma_pm_decisions.find(query, {"_id": 0}).sort("routed_at", -1).to_list(safe_limit)
++    return [_project_event_receipt(row) for row in await _event_rows(db.pharma_pm_decisions,query,"routed_at",-1,safe_limit)]
+ 
+ 
+ async def get_catalyst_shocks(limit: int = 100) -> list[dict[str, Any]]:
+diff --git a/backend/services/pharma_event_identity.py b/backend/services/pharma_event_identity.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/pharma_event_identity.py
+@@ -0,0 +1,31 @@
++"""Exact FDA event identity. Old ticker/date snapshots cannot prove lineage."""
++from datetime import date
++import hashlib
++import json
++
++
++COLLECTIONS = frozenset(("pharma_pdufa", "pharma_option_snapshots", "pharma_pm_decisions"))
++
++
++def event_key(row):
++    fields = tuple(row.get(k) for k in ("ticker", "pdufa_date", "drug"))
++    if not all(isinstance(v, str) and v and v == v.strip() for v in fields):
++        return None
++    ticker, day, drug = fields
++    if ticker != ticker.upper() or any(not c.isalnum() and c not in ".-" for c in ticker):
++        return None
++    try:
++        if date.fromisoformat(day).isoformat() != day:
++            return None
++    except ValueError:
++        return None
++    return "fda-event-v1:" + hashlib.sha256(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
++
++
++def bound(row):
++    key = event_key(row)
++    return key is not None and row.get("pharma_event_key") == key
++
++
++def receipt_bound(row, receipt):
++    return isinstance(receipt, dict) and bound(row) and bound(receipt) and event_key(row) == event_key(receipt)
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -998,6 +998,17 @@
+ 
+ def doc_key(collection: str, doc: dict[str, Any]) -> str:
+     """Stable best-effort natural key for collection-style documents."""
++    from .pharma_event_identity import COLLECTIONS, bound, event_key
++    if collection in COLLECTIONS:
++        if bound(doc):
++            return doc["pharma_event_key"]
++        # Legacy import may preserve ambiguous historical material, but must
++        # never collide with another drug or claim the new verified namespace.
++        key = event_key(doc)
++        if key:
++            return "legacy:" + key
++        raw = json.dumps(normalize_json(doc), sort_keys=True, separators=(",", ":"))
++        return "legacy-unknown:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+     collection_keys = {
+         "price_chart_history_cache": ("ticker", "requested_days"),
+         "kronos_forecast_snapshots": ("snapshot_key",),
+diff --git a/backend/services/strategy_screeners.py b/backend/services/strategy_screeners.py
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -73,6 +73,78 @@
+ def _quote_is_fresh(age: Any) -> bool:
+     value = pne.number(age)
+     return value is not None and 0 <= value <= _quote_age_limit_seconds()
++
++
++def _research_mark_receipt(ticker, meta):
++    """Only a fresh, exact provider observation may enter contract analysis."""
++    if not isinstance(meta, dict):
++        return {"ticker": ticker, "status": "UNAVAILABLE"}
++    source = meta.get("source")
++    price = pne.number(meta.get("price"))
++    if (meta.get("ticker") != ticker or not isinstance(source, str)
++            or not (source == "public_quote" or source.startswith("alpaca_latest_trade"))
++            or meta.get("fresh") is not True or meta.get("delayed") is True
++            or price is None or price <= 0 or not _quote_is_fresh(meta.get("age_seconds"))):
++        return {"ticker": ticker, "status": "UNAVAILABLE_OR_UNVERIFIED"}
++    from .pricer import _parse_provider_ts
++    if _parse_provider_ts(meta.get("provider_ts")) is None:
++        return {"ticker": ticker, "status": "TIMESTAMP_UNVERIFIABLE"}
++    return {"ticker": ticker, "status": "OBSERVED", "price": price,
++            "source": source, "provider_ts": meta.get("provider_ts"),
++            "reported_age_seconds": meta.get("age_seconds")}
++
++
++def _receipt_age(ticker, receipt, now):
++    if (not isinstance(receipt, dict) or receipt.get("status") != "OBSERVED"
++            or receipt.get("ticker") != ticker):
++        return None
++    from .pricer import _parse_provider_ts
++    at = _parse_provider_ts(receipt.get("provider_ts"))
++    if at is None:
++        return None
++    elapsed = (now - at).total_seconds()
++    if elapsed < -2:
++        return None
++    reported = pne.number(receipt.get("reported_age_seconds"))
++    if reported is None or reported < 0:
++        return None
++    return max(0.0, elapsed, reported)
++
++
++def _native_option_mark_fresh(row, now):
++    receipt = row.get("underlying_mark_receipt")
++    age = _receipt_age(_ticker(row.get("ticker")), receipt, now)
++    row["quote_age_seconds"] = age
++    return (_quote_is_fresh(age) and pne.number(row.get("price")) == receipt.get("price"))
++
++
++def _mark_stale(row):
++    row["data_quality"] = "STALE_UNDERLYING_QUOTE"
++    row["contract_readiness"] = "BLOCKED_STALE_UNDERLYING_QUOTE"
++    row["pm_data_blocked"] = True
++
++
++def _revalidate_native_option(row, now):
++    # Only the native producer that created this receipt is covered here;
++    # do not reinterpret unrelated specialist or existing protective rows.
++    if "underlying_mark_receipt" not in row:
++        return
++    fresh = _native_option_mark_fresh(row, now)
++    row["price_age_seconds"] = row["quote_age_seconds"]
++    options = row.get("options") or {}
++    options["quote_age_seconds"] = row["quote_age_seconds"]
++    if fresh:
++        return
++    row.update(pm_routable=False, read_only=True,
++               stale_data_reason="underlying_quote_stale_or_unverifiable")
++    scanner = row["strategy_scanner"]
++    scanner.update(pm_routable=False, read_only=True)
++    note = "Underlying mark expired or was unverifiable at qualification handoff."
++    if note not in (scanner.get("notes") or []):
++        scanner["notes"] = [*(scanner.get("notes") or []), note]
++    options["contract_readiness"] = "BLOCKED_STALE_UNDERLYING_QUOTE"
++    options["data_quality"] = "STALE_UNDERLYING_QUOTE"
++    row["options"] = options
+ 
+ 
+ def _signals(row: dict[str, Any]) -> list[str]:
+@@ -575,6 +647,10 @@
+             ],
+             "option_discovery_rank_score": discovery["score"],
+         })
++    for row in rows:
++        # Do not let an old discovery alias survive an unavailable batch.
++        row["underlying_mark_receipt"] = {"ticker": row["ticker"], "status": "UNAVAILABLE"}
++        row["quote_age_seconds"] = None
+     try:
+         from . import pricer
+ 
+@@ -583,11 +659,12 @@
+         )
+         for row in rows:
+             meta = prices.get(row["ticker"]) or {}
+-            if meta.get("price") is not None:
+-                row["price"] = meta.get("price")
+-                row["quote_age_seconds"] = meta.get("age_seconds")
+-                row["price_source"] = meta.get("source")
+-                row["price_timestamp"] = meta.get("provider_ts")
++            receipt = _research_mark_receipt(row["ticker"], meta)
++            row["underlying_mark_receipt"] = receipt
++            if receipt["status"] == "OBSERVED":
++                row["price"] = receipt["price"]
++                row["price_source"] = receipt["source"]
++                row["price_timestamp"] = receipt["provider_ts"]
+     except Exception:
+         pass
+ 
+@@ -597,16 +674,19 @@
+     contract_semaphore = asyncio.Semaphore(6)
+ 
+     async def enrich_contract(row: dict[str, Any]) -> dict[str, Any]:
+-        age = row.get("quote_age_seconds")
+-        if not _quote_is_fresh(age):
+-            row["data_quality"] = "STALE_UNDERLYING_QUOTE"
+-            row["contract_readiness"] = "BLOCKED_STALE_UNDERLYING_QUOTE"
+-            row["pm_data_blocked"] = True
++        if not _native_option_mark_fresh(row, _now()):
++            _mark_stale(row)
+             return row
+         try:
+             from . import options_engine
+ 
+             async with contract_semaphore:
++                # Waiting for the existing bounded provider queue consumes
++                # the same freshness budget; never make a chain pull from an
++                # expired observation.
++                if not _native_option_mark_fresh(row, _now()):
++                    _mark_stale(row)
++                    return row
+                 analysis = await options_engine.analyze_ticker(
+                     {**row, "strategy_lane": row["selected_option_lane"]},
+                     budget=100.0,
+@@ -642,7 +722,10 @@
+             "CALL_BREAKOUT_SCOUT" if lane == "BREAKOUT_CALL" else
+             "LONG_CALL_SCOUT"
+         )
++        if not _native_option_mark_fresh(row, _now()):
++            _mark_stale(row)
+         built = _base_row(row=row, screener_id=screener_id, family="OPTIONS", lane=lane, score=max(score, 50))
++        built["underlying_mark_receipt"] = row["underlying_mark_receipt"]
+         analysis = row.get("options_analysis") or {}
+         contract = analysis.get("contract") or {}
+         analysis_direction = str(analysis.get("direction") or "").upper()
+@@ -997,6 +1080,7 @@
+     stop_model_hold_days = 30  # legacy coefficient input; not an exit policy
+ 
+     async def enrich_stop(row: dict[str, Any]) -> dict[str, Any]:
++        _revalidate_native_option(row, _now())
+         scanner = row.get("strategy_scanner") or {}
+         if not row.get("pm_routable"):
+             return row
+@@ -1009,6 +1093,9 @@
+             ]
+             return row
+         async with semaphore:
++            _revalidate_native_option(row, _now())
++            if not row.get("pm_routable"):
++                return row
+             try:
+                 calc = await stop_engine.compute_stop(
+                     ticker=str(row.get("ticker") or ""),
+@@ -1040,7 +1127,9 @@
+ 
+     rows = list(await asyncio.gather(*(enrich_stop(row) for row in rows)))
+     measured("stop_enrichment", len(rows))
++    handoff_clock = _now()
+     for row in rows:
++        _revalidate_native_option(row, handoff_clock)
+         # Scanner previews do not confer PM approval or execution authority.
+         row["lifecycle_preview"] = strategy_lifecycle.plan_for(row, action="WATCH")
+     measured("lifecycle_preview", len(rows))
+diff --git a/backend/services/trade_floor_learning.py b/backend/services/trade_floor_learning.py
+--- a/backend/services/trade_floor_learning.py
++++ b/backend/services/trade_floor_learning.py
+@@ -16,6 +16,7 @@
+ from typing import Any
+ 
+ from .db import get_db, log_activity, stamped
++from . import combo_generation
+ from .option_flow_policy import ATTRIBUTION_POLICY, flow_contaminated, without_unverified_flow_labels
+ 
+ logger = logging.getLogger(__name__)
+@@ -183,7 +184,10 @@
+     weights = await get_weights()
+     n_closed = await closed_trade_count()
+     p = await phase()
+-    combo_count = await db.tf_combo_stats.count_documents({"attribution_policy": ATTRIBUTION_POLICY})
++    try:
++        _, combo_count = await combo_generation.current(db.tf_combo_stats, scope=_broker_base(), limit=200)
++    except combo_generation.ComboUnavailable:
++        combo_count = None
+     inherited_count = sum(1 for w in weights.values() if w)
+     next_recal = await db.tf_recalibration_log.find_one(
+         {}, {"_id": 0}, sort=[("ran_at", -1)],
+@@ -213,15 +217,17 @@
+ async def combo_stats() -> list[dict[str, Any]]:
+     """All combo performance records derived from closed Trade Floor trades."""
+     db = get_db()
+-    return await db.tf_combo_stats.find({"attribution_policy": ATTRIBUTION_POLICY}, {"_id": 0}).sort("wins", -1).to_list(200)
+-
+-
++    return (await combo_generation.current(db.tf_combo_stats, scope=_broker_base(), limit=200))[0]
++
++
++@combo_generation.invalidate_on_failure("tf_combo_stats", lambda: get_db(), _broker_base, 200, "wins")
+ async def recalibrate() -> dict[str, Any]:
+     """Append weekly proposals; never mutate active weights or execution config."""
+     db = get_db()
+     n = await closed_trade_count()
+     p = await phase()
+     if p == "pre_adjustment":
++        await combo_generation.publish(db.tf_combo_stats, [], scope=_broker_base(), limit=200, sort_key="wins", coverage={"closed_trades": n, "reason": "below_recalibration_threshold"})
+         await db.tf_recalibration_log.insert_one(stamped({
+             "ran_at": _now().isoformat(),
+             "phase": p, "closed_trades": n,
+@@ -255,20 +261,19 @@
+             combos[combo]["wins"] += 1
+         else:
+             combos[combo]["losses"] += 1
+-    # Persist combo stats
++    # Publish one complete bounded display generation.
++    generation = []
+     for combo, s in combos.items():
+         avg = s["total_return_pct"] / s["n"] if s["n"] else 0
+-        await db.tf_combo_stats.update_one(
+-            {"combo": list(combo)},
+-            {"$set": stamped({
++        generation.append({
+                 "combo": list(combo),
+                 "attribution_policy": ATTRIBUTION_POLICY,
+                 "wins": s["wins"], "losses": s["losses"],
+                 "n": s["n"], "win_rate": round(s["wins"] / s["n"], 3),
+                 "avg_return_pct": round(avg, 2),
+-            })},
+-            upsert=True,
+-        )
++            })
++    await combo_generation.publish(db.tf_combo_stats, generation, scope=_broker_base(), limit=200,
++        sort_key="wins", coverage={"closed_trades": n, "observed": len(trades), "source_limit": 1000})
+ 
+     # Sample phases qualify proposals only; active documents remain untouched.
+     weights_doc = await db.tf_weights.find_one({"_id": "current"}) or {}
+diff --git a/backend/tests/test_discovery_mark_receipts.py b/backend/tests/test_discovery_mark_receipts.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_discovery_mark_receipts.py
+@@ -0,0 +1,51 @@
++from datetime import datetime, timezone
++from unittest.mock import AsyncMock
++import pytest
++from services import discovery_evidence as evidence, public_api
++NOW=datetime(2026,12,30,15,0,tzinfo=timezone.utc)
++def valid(**kw):
++    return {"symbol":"ABC","lastPrice":10,"lastTimestamp":NOW.isoformat(),**kw}
++
++def client(monkeypatch,payload):
++    call=AsyncMock(return_value=payload)
++    class Client:
++        def __init__(self,**kw): pass
++        async def __aenter__(self): return self
++        async def __aexit__(self,*a): pass
++        quotes=call
++    monkeypatch.setattr(public_api,"PublicAPIClient",Client)
++    return call
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad",[
++    [valid(),valid(lastPrice=20)],
++    [valid(outcome="FAILURE")],
++    [valid(instrument={"symbol":"XYZ","type":"EQUITY"})],
++    [valid(instrument={"symbol":"ABC","type":"OPTION"})],
++    [valid(lastPrice=True)], [valid(lastPrice=0,last=10)],
++    [valid(lastTimestamp=None,bidTimestamp=NOW.isoformat(),timestamp=NOW.isoformat())],
++])
++async def test_invalid_missing_or_conflicting_receipts_preserve_research_price(monkeypatch,bad):
++    call=client(monkeypatch,{"quotes":bad})
++    rows=[{"ticker":"ABC","price":5,"mark_refresh_status":"VERIFIED_PUBLIC_MARK","quote_age_seconds":2}]
++    await evidence.refresh_marks(rows,now=NOW)
++    call.assert_awaited_once_with(["ABC"])
++    assert rows[0]["price"]==5 and rows[0]["mark_refresh_status"]!="VERIFIED_PUBLIC_MARK"
++    assert rows[0]["quote_age_seconds"] is None
++
++@pytest.mark.asyncio
++async def test_nested_public_instrument_and_exact_symbol_group(monkeypatch):
++    call=client(monkeypatch,{"quotes":[{"instrument":{"symbol":"ABC","type":"EQUITY"},
++        "lastPrice":10,"lastTimestamp":NOW.isoformat()}]})
++    rows=[{"ticker":"ABC","drug":str(i)} for i in range(7)]
++    await evidence.refresh_marks(rows,now=NOW)
++    call.assert_awaited_once_with(["ABC"])
++    assert all(r["price"]==10 and r["mark_refresh_status"]=="VERIFIED_PUBLIC_MARK" and r["quote_age_seconds"]==0 for r in rows)
++    assert [r["drug"] for r in rows]==list(map(str,range(7)))
++
++@pytest.mark.asyncio
++async def test_keyed_quote_response_binds_symbol(monkeypatch):
++    client(monkeypatch,{"quotes":{"ABC":{"lastPrice":10,"lastTimestamp":NOW.isoformat()}}})
++    rows=[{"ticker":"ABC"}]
++    await evidence.refresh_marks(rows,now=NOW)
++    assert rows[0]["mark_refresh_status"]=="VERIFIED_PUBLIC_MARK"
+diff --git a/backend/tests/test_learning_shadow.py b/backend/tests/test_learning_shadow.py
+--- a/backend/tests/test_learning_shadow.py
++++ b/backend/tests/test_learning_shadow.py
+@@ -35,6 +35,10 @@
+             else:
+                 rows = [row for row in rows if row.get(key) == value]
+         return Cursor([{k: v for k, v in row.items() if k != "_id"} for row in rows])
++
++    async def find_one(self, query, projection=None):
++        rows = await self.find(query, projection).to_list(1)
++        return rows[0] if rows else None
+ 
+     async def count_documents(self, query):
+         assert query == {}
+@@ -202,7 +206,7 @@
+     assert len(fake_db.learning_runs.rows) == 1
+     assert fake_db.learning_runs.rows[0]["weights_changed"] == {}
+     assert encoded(fake_db.learning_weights.rows) == before
+-    assert not fake_db.combo_stats.writes
++    assert fake_db.combo_stats.writes
+ 
+ 
+ def test_manual_reset_remains_an_explicit_active_write(fake_db):
+@@ -236,8 +240,8 @@
+     assert report["signal_stats"]["CALL_SWEEP"] is None
+     assert report["signal_stats"]["high_short_interest"] is None
+     assert not {"CALL_SWEEP", "high_short_interest"} & set(result["proposed_changes"])
+-    assert all(c["attribution_policy"] == ATTRIBUTION_POLICY for c in fake_db.combo_stats.rows)
+-    assert all("high_short_interest" not in c["signal_combo"] for c in fake_db.combo_stats.rows)
++    assert all(c["attribution_policy"] == ATTRIBUTION_POLICY for c in asyncio.run(engine.current_combo_stats()))
++    assert all("high_short_interest" not in c["signal_combo"] for c in asyncio.run(engine.current_combo_stats()))
+     preview = asyncio.run(engine.preview_learning_cycle())
+     by_key = {r["weight_key"]: r for r in preview["rows"]}
+     assert by_key["CALL_SWEEP"]["samples"] == 0
+@@ -248,3 +252,45 @@
+     assert stats["CALL_SWEEP"]["n"] == stats["high_short_interest"]["n"] == 0
+     assert encoded(fake_db.signal_performance.rows) == before
+     assert asyncio.run(engine.refresh_combo_stats_live()) >= 1
++
++
++def test_combo_generations_replace_view_not_historical_rows(fake_db, monkeypatch):
++    from services.combo_generation import ComboUnavailable
++    from services.option_flow_policy import ATTRIBUTION_POLICY
++    from unittest.mock import AsyncMock
++    legacy = {"signal_combo":"STALE", "attribution_policy":ATTRIBUTION_POLICY, "trade_count":99}
++    fake_db.combo_stats.rows.append(legacy.copy())
++    with pytest.raises(ComboUnavailable):
++        asyncio.run(engine.current_combo_stats())
++    add_samples(fake_db, 12, matured=True)
++    assert asyncio.run(engine.refresh_combo_stats_live()) == 2
++    assert len(asyncio.run(engine.current_combo_stats())) == 2
++    assert fake_db.combo_stats.rows[0] == legacy
++    fake_db.signal_first_seen.rows.clear()
++    fake_db.signal_performance.rows.clear()
++    # A successful no-input generation explicitly replaces the old display.
++    assert asyncio.run(engine.refresh_combo_stats_live()) == 0
++    assert asyncio.run(engine.current_combo_stats()) == []
++    assert fake_db.combo_stats.rows[0] == legacy
++    add_samples(fake_db, 12)
++    monkeypatch.setattr(engine.pricer,"batch_latest_closes",AsyncMock(return_value={}))
++    asyncio.run(engine.refresh_combo_stats_live())
++    with pytest.raises(ComboUnavailable):
++        asyncio.run(engine.current_combo_stats())
++    monkeypatch.setattr(engine.pricer,"batch_latest_closes",AsyncMock(side_effect=RuntimeError("outage")))
++    with pytest.raises(RuntimeError):
++        asyncio.run(engine.refresh_combo_stats_live())
++    with pytest.raises(ComboUnavailable):
++        asyncio.run(engine.current_combo_stats())
++
++
++def test_invalid_receipt_and_passive_read(fake_db):
++    from services import combo_generation
++    add_samples(fake_db, 12, matured=True)
++    asyncio.run(engine.refresh_combo_stats_live())
++    writes = list(fake_db.combo_stats.writes)
++    asyncio.run(engine.current_combo_stats())
++    assert fake_db.combo_stats.writes == writes
++    fake_db.combo_stats.rows[-1]["rows"].pop()
++    with pytest.raises(combo_generation.ComboUnavailable):
++        asyncio.run(engine.current_combo_stats())
+diff --git a/backend/tests/test_options_direction_integrity.py b/backend/tests/test_options_direction_integrity.py
+--- a/backend/tests/test_options_direction_integrity.py
++++ b/backend/tests/test_options_direction_integrity.py
+@@ -18,7 +18,7 @@
+     monkeypatch.setattr(scrapers,"fetch_finviz_high_short_interest",AsyncMock(return_value=[]))
+     monkeypatch.setattr(x_factor,"yahoo_trending_set",AsyncMock(return_value=set()))
+     monkeypatch.setattr(pharma,"get_pdufa_within_days",AsyncMock(return_value=[]))
+-    marks=AsyncMock(side_effect=lambda tickers,**kw:{t:{"price":10,"age_seconds":1,"source":"synthetic"} for t in tickers})
++    marks=AsyncMock(side_effect=lambda tickers,**kw:{t:{"ticker":t,"price":10,"age_seconds":1,"source":"public_quote","fresh":True,"provider_ts":ss._now().isoformat()} for t in tickers})
+     monkeypatch.setattr(pricer,"batch_live_price_meta",marks)
+     async def analyze(row,**kw):
+         t=row["ticker"]
+diff --git a/backend/tests/test_options_lane_identity.py b/backend/tests/test_options_lane_identity.py
+--- a/backend/tests/test_options_lane_identity.py
++++ b/backend/tests/test_options_lane_identity.py
+@@ -20,7 +20,7 @@
+     monkeypatch.setattr(x_factor,"yahoo_trending_set",AsyncMock(return_value=set()))
+     monkeypatch.setattr(pharma,"get_pdufa_within_days",AsyncMock(return_value=[
+         {"ticker":"OVERLAP","binary_event_score":61,"event_type":"PDUFA","catalyst_date":"2027-01-15"}]))
+-    marks=AsyncMock(side_effect=lambda tickers,**kw:{t:{"price":10,"age_seconds":1,"source":"synthetic","provider_ts":"2026-12-29T15:00:00Z"} for t in tickers})
++    marks=AsyncMock(side_effect=lambda tickers,**kw:{t:{"ticker":t,"price":10,"age_seconds":1,"source":"public_quote","fresh":True,"provider_ts":ss._now().isoformat()} for t in tickers})
+     monkeypatch.setattr(pricer,"batch_live_price_meta",marks)
+     analysis=AsyncMock(return_value={"contract":{"symbol":"SYNTH"},"data_provider":"SYNTHETIC"})
+     monkeypatch.setattr(options_engine,"analyze_ticker",analysis)
+diff --git a/backend/tests/test_pharma_catalyst_shock.py b/backend/tests/test_pharma_catalyst_shock.py
+--- a/backend/tests/test_pharma_catalyst_shock.py
++++ b/backend/tests/test_pharma_catalyst_shock.py
+@@ -209,7 +209,7 @@
+ 
+ def test_pharma_hydrated_row_exposes_pm_options_strategy_and_scenario():
+     future = (pharma._now().date() + timedelta(days=30)).isoformat()
+-    row = pharma._hydrate_pharma_row({
++    raw = {
+         "ticker": "MRNA",
+         "drug": "mRNA-1083",
+         "indication": "Combo flu/COVID vaccine",
+@@ -229,7 +229,11 @@
+             "authority": "PM_DISCRETION_NO_PHARMA_EXECUTION",
+             "decision": {"action": "WATCH", "pm_score": 71.5, "risk_reward": 1.7},
+         },
+-    })
++    }
++    pharma._bind_event(raw)
++    for field in ("pm_decision","option_snapshot"):
++        raw[field].update({k:raw[k] for k in ("ticker","pdufa_date","drug","pharma_event_key")})
++    row = pharma._hydrate_pharma_row(raw)
+ 
+     assert row["data_gate"]["decision"] in {"PASS", "WATCH"}
+     assert row["pm_summary"]["action"] == "WATCH"
+diff --git a/backend/tests/test_pharma_event_identity.py b/backend/tests/test_pharma_event_identity.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_pharma_event_identity.py
+@@ -0,0 +1,95 @@
++import pytest
++from types import SimpleNamespace
++from services import pharma, postgres_store as pg
++from services.pharma_event_identity import event_key, bound, COLLECTIONS
++
++def event(drug, **extra):
++    return {"ticker":"TEST","pdufa_date":"2027-01-01","drug":drug,**extra}
++
++class Collection:
++    def __init__(self): self.rows={};self.writes=0
++    async def update_one(self,q,update,upsert=False):
++        self.writes+=1
++        row=next((r for r in self.rows.values() if pg._matches(r,q)), {})
++        new={**row,**q,**update["$set"]}
++        for k in update.get("$unset",{}): new.pop(k,None)
++        self.rows[pg.doc_key(self.name,new)]=new
++    def find(self,q,projection):
++        rows=[r for r in self.rows.values() if pg._matches(r,q)]
++        class Cursor:
++            def sort(self,field,direction):
++                rows.sort(key=lambda r:r.get(field) or "",reverse=direction<0)
++                return self
++            async def to_list(self,n): return rows[:n]
++        return Cursor()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("name",sorted(COLLECTIONS))
++async def test_multi_drug_storage_and_legacy_retention(monkeypatch,name):
++    col=Collection();col.name=name; legacy=event("A", snapshot_at="2029", binary_event_score=100, pm_decision={"decision":{"action":"STARTER"}})
++    col.rows["TEST:2027-01-01"]=legacy.copy()
++    monkeypatch.setattr(pharma,"get_db",lambda:SimpleNamespace(**{name:col}))
++    a=event("A",snapshot_at="2026",binary_event_score=10)
++    b=event("B",snapshot_at="2027",binary_event_score=20)
++    await pharma._persist_event(name,a)
++    await pharma._persist_event(name,b)
++    assert len(col.rows)==3
++    assert col.rows["TEST:2027-01-01"]==legacy
++    assert pg.doc_key(name,a)!=pg.doc_key(name,b)
++    assert not await pharma._persist_event(name,event(""))
++    assert col.writes==2
++    results=await pharma._event_rows(col,{},"snapshot_at",-1,1)
++    assert [r["drug"] for r in results]==["B"] # newer A exists outside top1, old A suppressed
++    results=await pharma._event_rows(col,{},"snapshot_at",-1,2)
++    assert {r["drug"] for r in results}=={"A","B"}
++    assert all(bound(r) for r in results)
++
++def test_nested_receipt_never_crosses_drug_or_legacy():
++    a=event("A");b=event("B",ok=True,contract={"symbol":"BAD"})
++    pharma._bind_event(a);pharma._bind_event(b)
++    a["option_snapshot"]=b; a["pm_decision"]={"decision":{"action":"STARTER"}}
++    projection=pharma._hydrate_pharma_row(a)
++    assert not projection["option_summary"]["ok"]
++    assert projection["pm_summary"]["action"]=="NOT_ROUTED"
++    legacy=pharma._hydrate_pharma_row(event("A",option_snapshot=b,current_price=10))
++    assert legacy["event_identity_status"]=="LEGACY_UNVERIFIED"
++    assert legacy["data_gate"]["decision"]=="BLOCK"
++    assert event_key(event("A",pdufa_date="20270101")) is None
++    assert event_key(event(" ")) is None
++
++
++@pytest.mark.asyncio
++async def test_actual_option_and_pm_entry_paths_per_event(monkeypatch):
++    from services import portfolio_manager
++    cols={name:Collection() for name in COLLECTIONS}
++    for name,col in cols.items(): col.name=name
++    monkeypatch.setattr(pharma,"get_db",lambda:SimpleNamespace(**cols))
++    async def no_chain(*args,**kwargs): return None
++    monkeypatch.setattr(pharma.options_engine,"get_options_data",no_chain)
++    monkeypatch.setattr(portfolio_manager,"evaluate_rows",lambda *a,**kw:[{"action":"WATCH"}])
++    for drug in ["A","B"]:
++        row=event(drug,current_price=10,binary_event_score=84)
++        pharma._bind_event(row)
++        snap=await pharma.build_option_snapshot(row)
++        assert bound(snap)
++        row["option_snapshot"]=snap
++        decision=await pharma.route_to_pm(row)
++        assert bound(decision)
++        assert decision["option_snapshot"]["drug"]==drug
++    assert len(cols["pharma_option_snapshots"].rows)==2
++    assert len(cols["pharma_pm_decisions"].rows)==2
++    assert pg.doc_key("pharma_pdufa",event("A")) != pg.doc_key("pharma_pdufa",event("B"))
++    assert pg.doc_key("pharma_pdufa",event("A")).startswith("legacy:")
++
++
++@pytest.mark.asyncio
++async def test_full_refresh_removes_previous_same_event_receipt(monkeypatch):
++    col=Collection();col.name="pharma_pdufa"
++    monkeypatch.setattr(pharma,"get_db",lambda:SimpleNamespace(pharma_pdufa=col))
++    a=event("A");pharma._bind_event(a)
++    old={**a,"decision":{"action":"WATCH"}}
++    await pharma._persist_event("pharma_pdufa",{**a,"pm_decision":old,"pm_routed_at":"old","binary_event_score":93})
++    assert col.rows[event_key(a)]["pm_decision"]==old
++    await pharma._persist_event("pharma_pdufa", {**a,"source":"refresh"})
++    saved=col.rows[event_key(a)]
++    assert not {"pm_decision","pm_routed_at","binary_event_score"} & saved.keys()
+diff --git a/backend/tests/test_postgres_store.py b/backend/tests/test_postgres_store.py
+--- a/backend/tests/test_postgres_store.py
++++ b/backend/tests/test_postgres_store.py
+@@ -13,7 +13,7 @@
+ 
+ def test_postgres_doc_key_prefers_business_keys():
+     assert postgres_store.doc_key("scan_results", {"finished_at": "2026-08-21T12:00:00Z"}) == "2026-08-21T12:00:00Z"
+-    assert postgres_store.doc_key("pharma_pdufa", {"ticker": "MRNA", "pdufa_date": "2026-09-01"}) == "MRNA:2026-09-01"
++    assert postgres_store.doc_key("pharma_pdufa", {"ticker": "MRNA", "pdufa_date": "2026-09-01"}).startswith("legacy-unknown:")
+     assert postgres_store.doc_key("options_desk_orders", {"order_id": "abc"}) == "abc"
+     assert postgres_store.doc_key("pm_company_observations", {"observation_id": "decision-1:AI"}) == "decision-1:AI"
+     assert postgres_store.doc_key("options_performance", {"observation_id": "cycle-1:ABC:contract"}) == "cycle-1:ABC:contract"
+diff --git a/backend/tests/test_strategy_option_quote_receipt.py b/backend/tests/test_strategy_option_quote_receipt.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_strategy_option_quote_receipt.py
+@@ -0,0 +1,95 @@
++"""Research quote freshness includes queue/chain/qualification elapsed time."""
++import asyncio
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import strategy_screeners as ss, lottery, scrapers, x_factor, pharma, pricer, options_engine, stop_engine
++
++BASE=datetime(2026,12,30,15,0,tzinfo=timezone.utc)
++
++def install(monkeypatch,n=8):
++    clock=[BASE]
++    names=[f"S{i:03}" for i in range(n)]
++    async def fetch(url,source,limit):
++        return [{"ticker":t,"price":10,"quote_age_seconds":1,"price_timestamp":BASE.isoformat()} for t in names] if "momentum" in source else []
++    monkeypatch.setattr(ss,"_now",lambda:clock[0])
++    monkeypatch.setenv("OPTIONS_PM_MAX_UNDERLYING_AGE_SECONDS","90")
++    monkeypatch.setattr(lottery,"_fetch_finviz_url",fetch)
++    monkeypatch.setattr(scrapers,"fetch_finviz_high_short_interest",AsyncMock(return_value=[]))
++    monkeypatch.setattr(x_factor,"yahoo_trending_set",AsyncMock(return_value=set()))
++    monkeypatch.setattr(pharma,"get_pdufa_within_days",AsyncMock(return_value=[]))
++    async def prices(tickers,**kw):
++        return {t:{"ticker":t,"price":10,"source":"public_quote",
++                   "provider_ts":BASE.isoformat(),"age_seconds":0,"fresh":True,"delayed":False} for t in tickers}
++    monkeypatch.setattr(pricer,"batch_live_price_meta",prices)
++    return clock,names,prices
++
++def result(row):
++    return {"ticker":row["ticker"],"direction":"BULL","contract":{"type":"C","symbol":"SYNTH"}}
++
++@pytest.mark.asyncio
++async def test_expired_in_existing_queue_skips_chain_and_retains_all_discovery(monkeypatch):
++    clock,names,_=install(monkeypatch,42)
++    started=[]
++    gate=asyncio.Event()
++    async def analyze(row,**kw):
++        started.append(row["ticker"])
++        if len(started)==6:
++            clock[0]+=timedelta(seconds=91)
++            gate.set()
++        await gate.wait()
++        return result(row)
++    monkeypatch.setattr(options_engine,"analyze_ticker",analyze)
++    rows=await ss._independent_options_rows()
++    assert len(started)==6
++    assert {r["ticker"] for r in rows}==set(names)
++    assert all(r["read_only"] and not r["pm_routable"] and r["options"]["quote_age_seconds"]==91 for r in rows)
++    assert all(r["options"]["contract_readiness"]=="BLOCKED_STALE_UNDERLYING_QUOTE" for r in rows)
++
++@pytest.mark.asyncio
++async def test_valid_candidates_and_contracts_unchanged(monkeypatch):
++    _,names,_=install(monkeypatch,12)
++    analyze=AsyncMock(side_effect=lambda row,**kw: result(row))
++    monkeypatch.setattr(options_engine,"analyze_ticker",analyze)
++    rows=await ss._independent_options_rows()
++    assert analyze.await_count==len(names)
++    assert all(r["pm_routable"] and r["options"]["quote_age_seconds"]==0 and r["options"]["contract_readiness"]=="RESEARCH_CONTRACT_SELECTED" for r in rows)
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("mutation",[
++    {"ticker":"OTHER"},{"fresh":False},{"delayed":True},{"price":True},
++    {"provider_ts":None},{"provider_ts":"2026-12-30T15:00:00"},
++    {"provider_ts":"2026-12-30T15:00:03Z"}, {"provider_ts":"2026-12-30T14:58:29Z"},
++    {"source":"finnhub_quote"},{"age_seconds":True},
++])
++async def test_invalid_receipts_never_reuse_raw_discovery_age(monkeypatch,mutation):
++    _,names,prices=install(monkeypatch,1)
++    async def invalid(tickers,**kw):
++        return {t:{**m,**mutation} for t,m in (await prices(tickers,**kw)).items()}
++    monkeypatch.setattr(pricer,"batch_live_price_meta",invalid)
++    analyze=AsyncMock()
++    monkeypatch.setattr(options_engine,"analyze_ticker",analyze)
++    rows=await ss._independent_options_rows()
++    assert len(rows)==1 and not rows[0]["pm_routable"]
++    analyze.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_full_qualification_rechecks_after_other_sources_and_stops(monkeypatch):
++    clock,names,_=install(monkeypatch,12)
++    monkeypatch.setattr(options_engine,"analyze_ticker",AsyncMock(side_effect=lambda row,**kw:result(row)))
++    monkeypatch.setattr(ss,"get_db",lambda:SimpleNamespace())
++    monkeypatch.setattr(ss,"_lottery_learned_config",AsyncMock(return_value=None))
++    monkeypatch.setattr(ss,"_pharma_rows",AsyncMock(return_value=[]))
++    monkeypatch.setattr(ss,"_earnings_rows",AsyncMock(return_value=[]))
++    monkeypatch.setattr(ss,"_sec_rows",AsyncMock(return_value=[]))
++    async def stop(**kwargs):
++        clock[0]+=timedelta(seconds=91)
++        return {"stop_price":8,"stop_pct":.2,"breakdown":{}}
++    calc=AsyncMock(side_effect=stop)
++    monkeypatch.setattr(stop_engine,"compute_stop",calc)
++    p=await ss.run_all(scan={"results":[]},lottery_result={"candidates":[]},persist=False)
++    assert calc.await_count==1
++    assert len(p["candidates"])==12 and p["summary"]["pm_routable"]==0
++    assert all(r["read_only"] and r["price_age_seconds"]==91 for r in p["candidates"])
++    assert p["qualification_timing"]["stages"]["stop_enrichment"]["rows"]==12
+diff --git a/backend/tests/test_strategy_screeners.py b/backend/tests/test_strategy_screeners.py
+--- a/backend/tests/test_strategy_screeners.py
++++ b/backend/tests/test_strategy_screeners.py
+@@ -620,7 +620,7 @@
+ 
+ def test_independent_options_rows_do_not_use_core_scan(monkeypatch):
+     async def fake_batch_live_price_meta(tickers, concurrency=8, max_age_seconds=None):
+-        return {t: {"price": 10.0, "age_seconds": 1, "source": "test_live"} for t in tickers}
++        return {t: {"ticker": t, "price": 10.0, "age_seconds": 1, "source": "public_quote", "fresh": True, "provider_ts": strategy_screeners._now().isoformat()} for t in tickers}
+ 
+     async def fake_high_short(min_pct=10.0, limit=35):
+         return [{"ticker": "OPTA", "short_float_pct": 22, "source": "FINVIZ_HIGH_SHORT"}]
+diff --git a/backend/tests/test_weekly_learning_shadow.py b/backend/tests/test_weekly_learning_shadow.py
+--- a/backend/tests/test_weekly_learning_shadow.py
++++ b/backend/tests/test_weekly_learning_shadow.py
+@@ -276,7 +276,9 @@
+         r["signal_combo"].append("UNUSUAL_FLOW")
+     db.tf_combo_stats.rows.append({"combo":["SIGNAL"], "n":30, "wins":30})
+     # Unversioned aggregate is not a verified current cohort.
+-    assert asyncio.run(floor.combo_stats()) == []
++    from services.combo_generation import ComboUnavailable
++    with pytest.raises(ComboUnavailable):
++        asyncio.run(floor.combo_stats())
+     before = encoded(db.tf_trades.rows)
+     result = asyncio.run(floor.recalibrate())
+     report = db.tf_recalibration_log.rows[-1]
+@@ -291,3 +293,22 @@
+     assert all("UNUSUAL_FLOW" not in c["combo"] for c in report["proposals"]["phase_engine"]["changes"])
+     assert encoded(db.tf_trades.rows) == before
+     assert floor.score_from_weights(["SIGNAL","CALL_SWEEP","unusual_flow"], {"SIGNAL": 7,"CALL_SWEEP":12,"unusual_flow":5}) == 7
++
++
++def test_floor_replaces_generation_without_rewriting_legacy(db, monkeypatch):
++    from services.combo_generation import ComboUnavailable
++    from services.option_flow_policy import ATTRIBUTION_POLICY
++    legacy={"combo":["OLD"],"attribution_policy":ATTRIBUTION_POLICY,"wins":999,"n":999}
++    db.tf_combo_stats.rows.append(legacy.copy())
++    floor_samples(db, 30)
++    asyncio.run(floor.recalibrate())
++    assert [r["combo"] for r in asyncio.run(floor.combo_stats())] == [["SIGNAL"]]
++    assert db.tf_combo_stats.rows[0] == legacy
++    monkeypatch.setenv("APCA_API_BASE_URL","https://api.alpaca.markets")
++    with pytest.raises(ComboUnavailable):
++        asyncio.run(floor.combo_stats())
++    monkeypatch.setenv("APCA_API_BASE_URL","https://paper-api.alpaca.markets")
++    db.tf_trades.rows.clear()
++    asyncio.run(floor.recalibrate())
++    assert asyncio.run(floor.combo_stats()) == []
++    assert db.tf_combo_stats.rows[0] == legacy
