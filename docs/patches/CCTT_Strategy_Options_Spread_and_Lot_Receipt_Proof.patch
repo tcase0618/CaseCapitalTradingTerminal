@@ -1,0 +1,1137 @@
+diff --git a/backend/services/options_engine.py b/backend/services/options_engine.py
+--- a/backend/services/options_engine.py
++++ b/backend/services/options_engine.py
+@@ -828,65 +828,178 @@
+ 
+ # ---------------- spread builder (Part 6) ----------------
+ def build_spread(chain_data: dict, direction: str, width: float = 5.0, budget: float = 300.0) -> dict | None:
+-    if not chain_data:
++    """Quote-midpoint research for a same-expiry vertical debit spread.
++
++    Missing quote or OCC identity evidence is not a tradeable spread. Keep
++    independent single-leg discovery intact and never invent a minimum debit.
++    """
++    try:
++        if not chain_data or direction not in {"BULL", "BEAR"}:
++            return None
++        if isinstance(width, bool) or _safe_float(width) <= 0:
++            return None
++        root = chain_data.get("ticker")
++        if not isinstance(root, str) or not root:
++            return None
++        root = root.upper()
++        primary = find_best_contract(chain_data, direction, budget=budget)
++        if not primary:
++            return None
++        cp = "C" if direction == "BULL" else "P"
++        frame = chain_data.get("calls" if cp == "C" else "puts")
++        if frame is None or len(frame) == 0 or not frame.columns.is_unique:
++            return None
++        buy_symbol = primary.get("contractSymbol") or primary.get("symbol")
++        parsed_buy = _parse_occ_symbol(buy_symbol)
++        buy_occ = OCC_SYMBOL_RE.fullmatch(buy_symbol.upper()) if isinstance(buy_symbol, str) else None
++        if (not buy_occ or not parsed_buy or parsed_buy["root"] != root or parsed_buy["type"] != cp
++                or parsed_buy["expiration"] != primary.get("expiration")):
++            return None
++        expiration = parsed_buy["expiration"]
++        dte = _days_to_expiration(expiration, today=date.today())
++        if dte is None or dte < 0:
++            return None
++        buy_strike = parsed_buy["strike"]
++        target = buy_strike + _safe_float(width) * (1 if cp == "C" else -1)
++        if not math.isfinite(target):
++            return None
++        from pandas import NA, NaT
++
++        def missing(value):
++            return value is None or value is NA or value is NaT or (
++                isinstance(value, float) and math.isnan(value)
++            )
++
++        quote_field = ("executableQuoteTime" if chain_data.get("data_provider") == "PUBLIC_OPTIONS"
++                       else "quoteTime")
++
++        # Bind both raw rows to their OCC identity and expiration before doing
++        # any payoff math. Neither a last price nor a one-sided market proves
++        # a two-sided midpoint. Do not let a conflicting alias replace OCC.
++        def leg(row):
++            symbol = row.get("contractSymbol")
++            row_expiration = row.get("expiration")
++            if not isinstance(symbol, str) or not isinstance(row_expiration, str) or row_expiration != expiration:
++                return None
++            # The long leg already parsed the date. Compare the short's
++            # exact OCC date component with it rather than reparsing the same
++            # expiration repeatedly through datetime.strptime.
++            occ = OCC_SYMBOL_RE.fullmatch(symbol.upper())
++            strike = _safe_float(row.get("strike"))
++            alias = row.get("symbol")
++            row_type = row.get("type")
++            if (not occ or occ.group(1) != root or occ.group(3) != cp
++                    or occ.group(2) != buy_occ.group(2)
++                    or isinstance(row.get("strike"), bool) or strike <= 0 or int(occ.group(4)) / 1000.0 != strike):
++                return None
++            if not missing(alias) and not isinstance(alias, str):
++                return None
++            if isinstance(alias, str) and alias and alias.upper() != symbol.upper():
++                return None
++            if isinstance(row_type, str):
++                if row_type and row_type.upper() not in {cp, "CALL" if cp == "C" else "PUT"}:
++                    return None
++            elif not missing(row_type):
++                return None
++            source_provider, source_feed = row.get("dataProvider"), row.get("dataFeed")
++            for actual, declared in ((source_provider, chain_data.get("data_provider")),
++                                     (source_feed, chain_data.get("data_feed"))):
++                if not missing(actual):
++                    if not isinstance(actual, str):
++                        return None
++                    if actual and declared and actual != declared:
++                        return None
++            source_provider = source_provider if isinstance(source_provider, str) else None
++            source_feed = source_feed if isinstance(source_feed, str) else None
++            if isinstance(row.get("bid"), bool) or isinstance(row.get("ask"), bool):
++                return None
++            bid, ask = _safe_float(row.get("bid")), _safe_float(row.get("ask"))
++            if not 0 < bid <= ask:
++                return None
++            mid = (bid + ask) / 2
++            if not math.isfinite(mid) or mid <= 0:
++                return None
++            quote_time = row.get(quote_field)
++            if isinstance(quote_time, datetime):
++                quote_time = quote_time.isoformat() if quote_time is not None and str(quote_time) != "NaT" else None
++            elif not isinstance(quote_time, str):
++                quote_time = None
++            return (symbol, strike, bid, ask, mid, quote_time, source_provider, source_feed)
++
++        # Conflicting duplicate receipts for one leg cannot establish its
++        # price. Equivalent duplicate rows remain valid and preserve order.
++        legs = {}
++        ambiguous = set()
++        for values in frame.itertuples(index=False, name=None):
++            bound = leg(dict(zip(frame.columns, values)))
++            if bound is None:
++                continue
++            key = bound[0].upper()
++            if key in legs and legs[key][1:] != bound[1:]:
++                ambiguous.add(key)
++            else:
++                legs.setdefault(key, bound)
++        buy_key = buy_symbol.upper()
++        buy = legs.get(buy_key)
++        if not buy or buy_key in ambiguous:
++            return None
++        # Ensure this is the same quote used in the selected long contract.
++        if (round(buy[2], 2) != primary.get("bid") or round(buy[3], 2) != primary.get("ask")
++                or round(buy[4], 2) != primary.get("premium")):
++            return None
++
++        def debit(short):
++            spread_width = abs(short[1] - buy_strike)
++            raw = buy[4] - short[4]
++            rounded = round(raw, 2)
++            if not math.isfinite(raw) or not (0 < raw < spread_width and 0 < rounded < spread_width):
++                return None
++            return rounded
++
++        valid_shorts = [short for key, short in legs.items()
++                        if key not in ambiguous and key != buy_key
++                        and (short[1] > buy_strike if cp == "C" else short[1] < buy_strike)
++                        and all(not buy[i] or not short[i] or buy[i] == short[i] for i in (6, 7))
++                        and debit(short) is not None]
++        if not valid_shorts:
++            return None
++        short = min(valid_shorts, key=lambda row: abs(row[1] - target))
++        sell_strike = short[1]
++        net_debit = debit(short)
++        spread_width = abs(sell_strike - buy_strike)
++        max_profit = round(spread_width * 100 - net_debit * 100, 2)
++        max_loss = round(net_debit * 100, 2)
++        if not (math.isfinite(max_profit) and math.isfinite(max_loss) and max_profit > 0 and max_loss > 0):
++            return None
++        rr = round(max_profit / max_loss, 1)
++        breakeven = round(buy_strike + net_debit if cp == "C" else buy_strike - net_debit, 2)
++        return {
++            "direction": direction,
++            "type": "CALL_SPREAD" if cp == "C" else "PUT_SPREAD",
++            "data_provider": chain_data.get("data_provider"),
++            "data_feed": chain_data.get("data_feed"),
++            "data_quality": chain_data.get("data_quality"),
++            "buy_symbol": buy[0],
++            "sell_symbol": short[0],
++            "base_symbol": chain_data.get("ticker"),
++            "buy_strike": buy_strike,
++            "sell_strike": sell_strike,
++            "buy_premium": round(buy[4], 2),
++            "sell_premium": round(short[4], 2),
++            "net_debit": net_debit,
++            "max_profit": max_profit,
++            "max_loss": max_loss,
++            "risk_reward": rr,
++            "break_even": breakeven,
++            "expiration": expiration,
++            "width": spread_width,
++            "quote_basis": "MIDPOINT_RESEARCH_ONLY",
++            "buy_bid": buy[2], "buy_ask": buy[3], "sell_bid": short[2], "sell_ask": short[3],
++            "buy_quote_time": buy[5], "sell_quote_time": short[5],
++        }
++    except Exception as exc:
++        logger.warning("build_spread failed: %s", exc)
+         return None
+-    primary = find_best_contract(chain_data, direction, budget=budget)
+-    if not primary:
+-        return None
+-    df = chain_data["calls"] if direction == "BULL" else chain_data["puts"]
+-    if df is None or len(df) == 0:
+-        return None
+-
+-    if direction == "BULL":
+-        sell_target = primary["strike"] + width
+-    else:
+-        sell_target = primary["strike"] - width
+-
+-    df = df.copy()
+-    if direction == "BULL":
+-        df = df[df["strike"].apply(_safe_float) > float(primary["strike"])]
+-    else:
+-        df = df[df["strike"].apply(_safe_float) < float(primary["strike"])]
+-    if df is None or len(df) == 0:
+-        return None
+-    df["dist"] = (df["strike"] - sell_target).abs()
+-    sell_row = df.sort_values("dist").iloc[0]
+-    sell_strike = float(sell_row["strike"])
+-    sell_premium = _premium_from_quote(sell_row)
+-    if sell_premium <= 0:
+-        sell_premium = 0.05
+-
+-    buy_premium = primary["premium"]
+-    net_debit = round(buy_premium - sell_premium, 2)
+-    if net_debit <= 0:
+-        net_debit = 0.05
+-    spread_width = abs(sell_strike - primary["strike"])
+-    max_profit = round(spread_width * 100 - net_debit * 100, 2)
+-    max_loss = round(net_debit * 100, 2)
+-    rr = round(max_profit / max_loss, 1) if max_loss > 0 else 0.0
+-    breakeven = round(primary["strike"] + net_debit, 2) if direction == "BULL" else round(primary["strike"] - net_debit, 2)
+-
+-    return {
+-        "direction": direction,
+-        "type": "CALL_SPREAD" if direction == "BULL" else "PUT_SPREAD",
+-        "data_provider": chain_data.get("data_provider"),
+-        "data_feed": chain_data.get("data_feed"),
+-        "data_quality": chain_data.get("data_quality"),
+-        "buy_symbol": primary.get("symbol") or primary.get("contractSymbol"),
+-        "sell_symbol": sell_row.get("symbol") or sell_row.get("contractSymbol"),
+-        "base_symbol": chain_data.get("ticker"),
+-        "buy_strike": primary["strike"],
+-        "sell_strike": sell_strike,
+-        "buy_premium": round(buy_premium, 2),
+-        "sell_premium": round(sell_premium, 2),
+-        "net_debit": net_debit,
+-        "max_profit": max_profit,
+-        "max_loss": max_loss,
+-        "risk_reward": rr,
+-        "break_even": breakeven,
+-        "expiration": primary["expiration"],
+-        "width": spread_width,
+-    }
+ 
+ # ---------------- unusual flow (Part 7) ----------------
+ def _detect_unusual_flow_from_chain(ticker: str, chain: dict | None) -> dict[str, Any]:
+@@ -1023,6 +1136,11 @@
+         elif selected["strategy"] == "BEAR_PUT_SPREAD":
+             spread = build_spread(chain, "BEAR", budget=budget)
+ 
++        # A provider chain from another underlying is not a spread for the
++        # requested stock, even if its legs agree with each other.
++        if spread and str(spread.get("base_symbol") or "").upper() != str(ticker).upper():
++            spread = None
++
+         # Public supplies a combined strategy quote for research. Keep this
+         # separate from the Alpaca execution view and tolerate provider
+         # outages because the chain itself remains usable.
+diff --git a/backend/services/trade_floor.py b/backend/services/trade_floor.py
+--- a/backend/services/trade_floor.py
++++ b/backend/services/trade_floor.py
+@@ -1669,7 +1669,9 @@
+                 },
+             )
+             updated += 1
+-        elif not row.get("fill_truth_status"):
++        elif not trade_truth.has_verified_close_receipt(row):
++            # Old ticker-level verified labels are not a full-lot receipt.
++            # Preserve displayed historical prices/returns but stop learning.
+             await db.tf_trades.update_one(
+                 row_filter,
+                 {"$set": {
+diff --git a/backend/services/trade_floor_learning.py b/backend/services/trade_floor_learning.py
+--- a/backend/services/trade_floor_learning.py
++++ b/backend/services/trade_floor_learning.py
+@@ -17,7 +17,7 @@
+ from typing import Any
+ 
+ from .db import get_db, log_activity, stamped
+-from . import combo_generation
++from . import combo_generation, trade_truth
+ from .option_flow_policy import ATTRIBUTION_POLICY, flow_contaminated, without_unverified_flow_labels
+ 
+ logger = logging.getLogger(__name__)
+@@ -188,6 +188,7 @@
+         and row.get("fill_truth_source") == "alpaca_orders"
+         and row.get("learning_excluded") is False
+         and _realized_value(row.get("realized_pct")) is not None
++        and trade_truth.has_verified_close_receipt(row)
+     )
+ 
+ 
+@@ -201,11 +202,14 @@
+         "fill_truth_status": "verified_alpaca_sell_fill",
+         "fill_truth_source": "alpaca_orders",
+         "learning_excluded": False,
++        "fill_truth_receipt_version": trade_truth.ALPACA_CLOSE_RECEIPT,
+     })
+     projection = {"_id": 0}
+     if narrow:
+-        projection.update({"realized_pct": 1, "fill_truth_status": 1,
+-                           "fill_truth_source": 1, "learning_excluded": 1, "closed_at": 1})
++        projection.update({k: 1 for k in ("realized_pct", "fill_truth_status", "fill_truth_source",
++            "fill_truth_receipt_version", "learning_excluded", "closed_at", "ticker", "symbol",
++            "order_id", "client_order_id", "qty_total", "filled_avg_price", "filled_at",
++            "entry_fill_receipt", "exit_fills", "exit_order_ids", "exit_client_order_ids", "exit_price")})
+     rows = await db.tf_trades.find(query, projection).sort("closed_at", -1).to_list(LEARNING_SOURCE_LIMIT + 1)
+     reported = await db.tf_trades.count_documents(_trade_query({"status": "CLOSED"}))
+     bounded = rows[:LEARNING_SOURCE_LIMIT]
+@@ -218,7 +222,7 @@
+         "source_limit": LEARNING_SOURCE_LIMIT,
+         "source_limit_reached": len(rows) > LEARNING_SOURCE_LIMIT,
+         "invalid_realized_observations": len(bounded) - len(trades),
+-        "outcome_basis": "verified_alpaca_sell_fill_only",
++        "outcome_basis": trade_truth.ALPACA_CLOSE_RECEIPT,
+     }
+ 
+ 
+diff --git a/backend/services/trade_truth.py b/backend/services/trade_truth.py
+--- a/backend/services/trade_truth.py
++++ b/backend/services/trade_truth.py
+@@ -1,31 +1,45 @@
+-"""Broker-fill truth helpers for Trade Floor outcomes.
+-
+-Alpaca filled orders are the source of truth for realized P/L. Display marks
+-and latest-price fallbacks are useful for open risk, but they must not train
+-the learning engine as realized outcomes.
++"""Broker-fill truth helpers for historical Trade Floor outcomes.
++
++A displayed estimate or ticker-level sale history is not an actual lot receipt.
++Historical Alpaca equity execution is retired; no code here can place orders.
+ """
+ from __future__ import annotations
+ 
+ from datetime import datetime, timezone
++from decimal import Decimal, InvalidOperation
++from fractions import Fraction
++import math
+ from typing import Any
+ 
+-
+-def _num(value: Any, default: float = 0.0) -> float:
++ALPACA_CLOSE_RECEIPT = "alpaca-equity-close-v2"
++
++
++def _positive(value: Any) -> Decimal | None:
++    if isinstance(value, bool) or value is None:
++        return None
+     try:
+-        if value in (None, ""):
+-            return default
+-        return float(value)
+-    except Exception:
+-        return default
++        result = Decimal(str(value))
++        numeric = float(result)
++        if (result.is_finite() and result > 0 and math.isfinite(numeric) and numeric > 0
++                and len(result.as_tuple().digits) <= 24):
++            return result
++    except (InvalidOperation, ValueError, TypeError, OverflowError):
++        pass
++    return None
+ 
+ 
+ def _dt(value: Any) -> datetime | None:
+-    if not value:
++    if not isinstance(value, str) or not value:
+         return None
+     try:
+-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+-    except Exception:
+-        return None
++        result = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return result.astimezone(timezone.utc) if result.tzinfo is not None else None
++    except (ValueError, TypeError, OverflowError):
++        return None
++
++
++def _ident(value: Any) -> str | None:
++    return value if isinstance(value, str) and value.strip() and value == value.strip() else None
+ 
+ 
+ def parse_trade_floor_sell_reason(client_order_id: str | None, ticker: str) -> str | None:
+@@ -39,6 +53,121 @@
+         return rest or None
+     reason, maybe_ts = rest.rsplit("-", 1)
+     return reason or maybe_ts or None
++
++
++def _decimal_string(value: Decimal) -> str:
++    # Exact, context-independent canonicalization, not Decimal.normalize's
++    # current precision. Broker decimal scale is preserved mathematically.
++    result = format(value, "f")
++    return result.rstrip("0").rstrip(".") if "." in result else result
++
++
++def _fill(order: dict[str, Any], ticker: str) -> dict[str, Any] | None:
++    """Normalize a returned fill, not requested quantity or an indicative mark."""
++    order_id, client_id = _ident(order.get("id")), _ident(order.get("client_order_id"))
++    side = order.get("side")
++    status = order.get("status")
++    qty, price = _positive(order.get("filled_qty")), _positive(order.get("filled_avg_price"))
++    clock = _dt(order.get("filled_at"))
++    if (not order_id or not client_id or side not in ("buy", "sell")
++            or status not in {"filled", "partially_filled", "canceled", "cancelled", "expired"}
++            or str(order.get("symbol") or "").upper() != ticker or qty is None
++            or price is None or clock is None):
++        return None
++    if order.get("qty") is not None:
++        requested = _positive(order["qty"])
++        if (requested is None or requested < qty or (status == "filled" and requested != qty)
++                or (status == "partially_filled" and requested <= qty)):
++            return None
++    return {
++        "order_id": order_id, "client_order_id": client_id, "symbol": ticker,
++        "side": side, "status": status, "filled_at": clock.isoformat(),
++        "qty": float(qty), "price": float(price),
++        "qty_decimal": _decimal_string(qty), "price_decimal": _decimal_string(price),
++    }
++
++
++def _receipt_values(row: Any, *, ticker: str, side: str) -> tuple[Decimal, Decimal, datetime] | None:
++    if (not isinstance(row, dict) or not _ident(row.get("order_id")) or not _ident(row.get("client_order_id"))
++            or row.get("symbol") != ticker or row.get("side") != side
++            or row.get("status") not in {"filled", "partially_filled", "canceled", "cancelled", "expired"}):
++        return None
++    q, p = _positive(row.get("qty_decimal")), _positive(row.get("price_decimal"))
++    clock = _dt(row.get("filled_at"))
++    if (q is None or p is None or clock is None
++            or isinstance(row.get("qty"), bool) or isinstance(row.get("price"), bool)
++            or row.get("qty") != float(q) or row.get("price") != float(p)):
++        return None
++    return q, p, clock
++
++
++def _outcome(entry: dict[str, Any], exits: list[dict[str, Any]], ticker: str) -> tuple[float, float] | None:
++    """Revalidate actual entry and complete, unambiguous sale coverage."""
++    e = _receipt_values(entry, ticker=ticker, side="buy")
++    if not e or not isinstance(exits, list) or not exits:
++        return None
++    qty, price, clock = e
++    ids = {entry["order_id"]}
++    clients = {entry["client_order_id"]}
++    total = Fraction(0)
++    gross_value = Fraction(0)
++    prev = clock
++    try:
++        for sale in exits:
++            v = _receipt_values(sale, ticker=ticker, side="sell")
++            if (v is None or sale["order_id"] in ids or sale["client_order_id"] in clients
++                    or v[2] <= clock or v[2] < prev):
++                return None
++            ids.add(sale["order_id"]); clients.add(sale["client_order_id"])
++            q, p, prev = v
++            total += Fraction(q)
++            gross_value += Fraction(q)*Fraction(p)
++        if total != Fraction(qty):
++            return None
++        avg = float(gross_value/Fraction(qty))
++        basis = Fraction(price)*Fraction(qty)
++        pnl = float((gross_value-basis)/basis*100)
++    except (ArithmeticError, ValueError, OverflowError):
++        return None
++    return (round(avg, 6), round(pnl, 4)) if math.isfinite(avg) and round(avg, 6) > 0 and math.isfinite(pnl) else None
++
++
++def _row_entry_matches(trade: dict[str, Any], entry: dict[str, Any]) -> bool:
++    if trade.get("client_order_id") != entry["client_order_id"]:
++        return False
++    if trade.get("order_id") is not None and trade.get("order_id") != entry["order_id"]:
++        return False
++    for field, receipt_field in (("qty_total", "qty_decimal"), ("filled_avg_price", "price_decimal")):
++        if trade.get(field) is not None and _positive(trade[field]) != _positive(entry[receipt_field]):
++            return False
++    if trade.get("filled_at") is not None and _dt(trade["filled_at"]) != _dt(entry["filled_at"]):
++        return False
++    return True
++
++
++def has_verified_close_receipt(trade: dict[str, Any]) -> bool:
++    """Only complete persisted receipts participate in shadow learning."""
++    if (trade.get("fill_truth_receipt_version") != ALPACA_CLOSE_RECEIPT
++            or trade.get("fill_truth_status") != "verified_alpaca_sell_fill"
++            or trade.get("fill_truth_source") != "alpaca_orders" or trade.get("learning_excluded") is not False):
++        return False
++    ticker = str(trade.get("ticker") or trade.get("symbol") or "").upper()
++    entry, exits = trade.get("entry_fill_receipt"), trade.get("exit_fills")
++    if not ticker or not isinstance(entry, dict) or not isinstance(exits, list) or not exits:
++        return False
++    outcome = _outcome(entry, exits, ticker)
++    if outcome is None or not _row_entry_matches(trade, entry):
++        return False
++    price, pnl = outcome
++    return (
++        trade.get("exit_order_ids") == [o["order_id"] for o in exits]
++        and trade.get("exit_client_order_ids") == [o["client_order_id"] for o in exits]
++        and _dt(trade.get("closed_at")) == _dt(exits[-1]["filled_at"])
++        and _positive(trade.get("exit_price")) == _positive(price)
++        and isinstance(trade.get("realized_pct"), (int, float))
++        and not isinstance(trade.get("realized_pct"), bool)
++        and trade.get("realized_pct") == pnl
++    )
+ 
+ 
+ def resolve_equity_close_from_alpaca_sells(
+@@ -48,86 +177,129 @@
+     fallback_price: float | None = None,
+     fallback_reason: str = "broker_position_missing_unverified",
+ ) -> dict[str, Any]:
+-    """Resolve a closed equity trade from Alpaca sell fills.
+-
+-    Returns a payload that can be persisted directly to `tf_trades`. If no
+-    Alpaca sell fills can be matched, the result is explicitly unverified and
+-    marked learning-excluded.
++    """Bind returned buys/sells to one historical equity position cycle.
++
++    The retained order window cannot prove invisible account history. Require
++    a unique returned entry, no visible pre-existing overlapping quantity,
++    unambiguous time/IDs and *exact* full-lot exits before the next buy. An
++    unsupported or incomplete receipt remains a diagnostic, never actual P/L.
+     """
+     ticker = str(trade.get("ticker") or trade.get("symbol") or "").upper()
+-    entry = _num(trade.get("filled_avg_price") or trade.get("entry_price_ref") or trade.get("limit_price"))
+-    entry_time = _dt(trade.get("filled_at") or trade.get("submitted_at"))
+-    if entry_time and entry_time.tzinfo is None:
+-        entry_time = entry_time.replace(tzinfo=timezone.utc)
+-
+-    matched: list[dict[str, Any]] = []
+-    for order in orders or []:
+-        if str(order.get("symbol") or "").upper() != ticker:
++    # Only for the explicitly unverified display fallback.
++    estimate_entry = _positive(trade.get("filled_avg_price")) or _positive(trade.get("entry_price_ref")) or _positive(trade.get("limit_price"))
++    def unverified(reason: str = "missing_verified_alpaca_sell_fill") -> dict[str, Any]:
++        exit_price = _positive(fallback_price)
++        realized = None
++        if estimate_entry is not None and exit_price is not None:
++            try:
++                realized = float((exit_price-estimate_entry)/estimate_entry*100)
++            except ArithmeticError:
++                pass
++        return {
++            "exit_price": float(exit_price) if exit_price is not None else None,
++            "realized_pct": round(realized, 4) if realized is not None and math.isfinite(realized) else None,
++            "close_reason": trade.get("close_reason") or fallback_reason,
++            "closed_at": datetime.now(timezone.utc).isoformat(),
++            "fill_truth_status": "unverified_no_alpaca_sell_fill",
++            "fill_truth_source": "fallback_mark",
++            "learning_excluded": True,
++            "learning_excluded_reason": reason,
++        }
++
++    cid = _ident(trade.get("client_order_id"))
++    if not ticker or not cid or not isinstance(orders, list):
++        return unverified("missing_verified_entry_fill_identity")
++    by_id: dict[str, dict[str, Any]] = {}
++    client_ids: dict[str, str] = {}
++    for order in orders:
++        if not isinstance(order, dict) or str(order.get("symbol") or "").upper() != ticker:
+             continue
+-        if str(order.get("side") or "").lower() != "sell":
++        # Unfilled requests do not provide outcome evidence. A returned
++        # execution indication with missing fill values *is* ambiguous.
++        if not (order.get("filled_at") or _positive(order.get("filled_qty")) is not None
++                or order.get("status") in {"filled", "partially_filled"}):
+             continue
+-        if not order.get("filled_at") or not order.get("filled_avg_price"):
++        fill = _fill(order, ticker)
++        if fill is None:
++            return unverified("malformed_returned_fill")
++        oid, cli = fill["order_id"], fill["client_order_id"]
++        if oid in by_id:
++            if by_id[oid] != fill:
++                return unverified("conflicting_returned_fill_identity")
+             continue
+-        filled_at = _dt(order.get("filled_at"))
+-        if entry_time and filled_at and filled_at < entry_time:
++        if cli in client_ids and client_ids[cli] != oid:
++            return unverified("conflicting_returned_fill_identity")
++        by_id[oid], client_ids[cli] = fill, oid
++
++    entry = by_id.get(client_ids.get(cid, ""))
++    if not entry or entry["side"] != "buy" or not _row_entry_matches(trade, entry):
++        return unverified("missing_verified_entry_fill_identity")
++    e = _receipt_values(entry, ticker=ticker, side="buy")
++    if e is None:
++        return unverified("malformed_returned_entry_fill")
++    expected_qty, _, entry_time = e
++    close_limit = _dt(trade.get("closed_at"))
++    if trade.get("closed_at") is not None and (close_limit is None or close_limit <= entry_time):
++        return unverified("invalid_close_clock")
++    fills = sorted(by_id.values(), key=lambda o: _dt(o["filled_at"]))
++    if any(_dt(fill["filled_at"]) == entry_time and fill["order_id"] != entry["order_id"] for fill in fills):
++        return unverified("ambiguous_entry_clock")
++    before = Fraction(0)
++    for fill in fills:
++        when = _dt(fill["filled_at"])
++        if when >= entry_time:
++            break
++        q = Fraction(_positive(fill["qty_decimal"]))
++        # A bounded window may start with a previous position's sale; it
++        # cannot create negative inventory or authorize an overlapping buy.
++        before = before + q if fill["side"] == "buy" else max(Fraction(0), before-q)
++    if before > 0:
++        return unverified("overlapping_prior_buy_quantity")
++    exits = []
++    sold = Fraction(0)
++    known_exit_ids = set()
++    if trade.get("fill_truth_receipt_version") == ALPACA_CLOSE_RECEIPT:
++        prior_ids = trade.get("exit_order_ids")
++        if not isinstance(prior_ids, list) or not prior_ids or not all(_ident(v) for v in prior_ids):
++            return unverified("invalid_saved_exit_identity")
++        known_exit_ids = set(prior_ids)
++        if len(known_exit_ids) != len(prior_ids):
++            return unverified("invalid_saved_exit_identity")
++    for fill in fills:
++        when = _dt(fill["filled_at"])
++        if when <= entry_time:
+             continue
+-        cid = str(order.get("client_order_id") or "")
+-        if cid and not cid.startswith(f"tf-sell-{ticker}-"):
+-            continue
+-        qty = _num(order.get("filled_qty") or order.get("qty"))
+-        price = _num(order.get("filled_avg_price"))
+-        if qty <= 0 or price <= 0:
+-            continue
+-        matched.append(order)
+-
+-    if matched and entry > 0:
+-        matched.sort(key=lambda o: str(o.get("filled_at") or ""))
+-        total_qty = sum(_num(o.get("filled_qty") or o.get("qty")) for o in matched)
+-        gross = sum(
+-            (_num(o.get("filled_avg_price")) - entry) * _num(o.get("filled_qty") or o.get("qty"))
+-            for o in matched
+-        )
+-        exit_price = (
+-            sum(_num(o.get("filled_avg_price")) * _num(o.get("filled_qty") or o.get("qty")) for o in matched)
+-            / total_qty
+-        ) if total_qty > 0 else _num(matched[-1].get("filled_avg_price"))
+-        reasons = [
+-            parse_trade_floor_sell_reason(o.get("client_order_id"), ticker)
+-            for o in matched
+-        ]
+-        reasons = [r for r in reasons if r]
+-        close_reason = reasons[-1] if len(set(reasons)) == 1 else "+".join(dict.fromkeys(reasons))
+-        return {
+-            "exit_price": round(exit_price, 6),
+-            "realized_pct": round((gross / (entry * total_qty)) * 100.0, 4) if total_qty > 0 else None,
+-            "close_reason": close_reason or "alpaca_sell_fill",
+-            "closed_at": matched[-1].get("filled_at"),
+-            "fill_truth_status": "verified_alpaca_sell_fill",
+-            "fill_truth_source": "alpaca_orders",
+-            "learning_excluded": False,
+-            "exit_order_ids": [o.get("id") for o in matched if o.get("id")],
+-            "exit_client_order_ids": [o.get("client_order_id") for o in matched if o.get("client_order_id")],
+-            "exit_fills": [
+-                {
+-                    "order_id": o.get("id"),
+-                    "client_order_id": o.get("client_order_id"),
+-                    "filled_at": o.get("filled_at"),
+-                    "qty": _num(o.get("filled_qty") or o.get("qty")),
+-                    "price": _num(o.get("filled_avg_price")),
+-                }
+-                for o in matched
+-            ],
+-        }
+-
+-    exit_price = _num(fallback_price)
+-    realized = ((exit_price - entry) / entry * 100.0) if (entry > 0 and exit_price > 0) else None
++        if close_limit is not None and when > close_limit:
++            break
++        if fill["side"] == "buy":
++            if sold != expected_qty or (exits and when == _dt(exits[-1]["filled_at"])):
++                return unverified("intervening_or_ambiguous_buy")
++            break
++        if not fill["client_order_id"].startswith(f"tf-sell-{ticker}-") and fill["order_id"] not in known_exit_ids:
++            return unverified("unbound_sell_identity")
++        sold += Fraction(_positive(fill["qty_decimal"]))
++        if sold > expected_qty:
++            return unverified("exit_quantity_exceeds_entry")
++        exits.append(fill)
++    if sold != expected_qty:
++        return unverified("incomplete_verified_exit_quantity")
++    if known_exit_ids and known_exit_ids != {o["order_id"] for o in exits}:
++        return unverified("conflicting_saved_exit_identity")
++    outcome = _outcome(entry, exits, ticker)
++    if outcome is None:
++        return unverified("invalid_lot_outcome")
++    exit_price, realized_pct = outcome
++    reasons = [parse_trade_floor_sell_reason(o["client_order_id"], ticker) for o in exits]
++    reasons = [r for r in reasons if r]
++    close_reason = reasons[-1] if len(set(reasons)) == 1 else "+".join(dict.fromkeys(reasons))
+     return {
+-        "exit_price": exit_price or None,
+-        "realized_pct": round(realized, 4) if realized is not None else None,
+-        "close_reason": trade.get("close_reason") or fallback_reason,
+-        "closed_at": datetime.now(timezone.utc).isoformat(),
+-        "fill_truth_status": "unverified_no_alpaca_sell_fill",
+-        "fill_truth_source": "fallback_mark",
+-        "learning_excluded": True,
+-        "learning_excluded_reason": "missing_verified_alpaca_sell_fill",
++        "exit_price": exit_price, "realized_pct": realized_pct,
++        "close_reason": close_reason or "alpaca_sell_fill",
++        "closed_at": exits[-1]["filled_at"],
++        "fill_truth_status": "verified_alpaca_sell_fill", "fill_truth_source": "alpaca_orders",
++        "fill_truth_receipt_version": ALPACA_CLOSE_RECEIPT, "learning_excluded": False,
++        "entry_fill_receipt": entry,
++        "exit_order_ids": [o["order_id"] for o in exits],
++        "exit_client_order_ids": [o["client_order_id"] for o in exits],
++        "exit_fills": exits,
+     }
+diff --git a/backend/tests/test_j96_trade_floor_truth.py b/backend/tests/test_j96_trade_floor_truth.py
+--- a/backend/tests/test_j96_trade_floor_truth.py
++++ b/backend/tests/test_j96_trade_floor_truth.py
+@@ -1,7 +1,7 @@
+ """Historical Alpaca outcome provenance; never call a broker."""
+ import asyncio
+ from copy import deepcopy
+-from datetime import datetime, timezone
++from datetime import datetime, timezone, timedelta
+ from types import SimpleNamespace
+ from unittest.mock import AsyncMock
+ 
+@@ -12,9 +12,11 @@
+ LIVE="https://api.alpaca.markets"
+ 
+ def test_repair_does_not_cross_public_or_live_broker_scope(monkeypatch):
+-    now=datetime.now(timezone.utc).isoformat()
+-    local={"status":"CLOSED","client_order_id":"same-id","ticker":"TEST",
+-           "filled_at":now,"closed_at":now,"filled_avg_price":10}
++    now=datetime.now(timezone.utc)
++    then=(now-timedelta(minutes=5)).isoformat()
++    now=now.isoformat()
++    local={"status":"CLOSED","client_order_id":"same-id","order_id":"buy-1","ticker":"TEST",
++           "filled_at":then,"closed_at":now,"filled_avg_price":10,"qty_total":4}
+     rows=[{**local,"broker_base":"public","realized_pct":7,"public_marker":True},
+           {**local,"broker_base":LIVE,"realized_pct":-1},
+           {**local,"broker_base":PAPER,"realized_pct":2}]
+@@ -23,9 +25,11 @@
+     monkeypatch.setattr(tf,"ALPACA_TRADE_BASE",PAPER)
+     monkeypatch.setattr(tf,"get_db",lambda:SimpleNamespace(tf_trades=trades))
+     monkeypatch.setattr(tf,"log_activity",AsyncMock())
+-    order={"id":"sell-1","symbol":"TEST","side":"sell","filled_at":now,
+-           "filled_avg_price":"11","filled_qty":"4","client_order_id":"tf-sell-TEST-close-1"}
+-    result=asyncio.run(tf.repair_recent_closed_trade_truth(orders=[order]))
++    buy={"id":"buy-1","symbol":"TEST","side":"buy","status":"filled","filled_at":then,
++         "filled_avg_price":"10","filled_qty":"4","qty":"4","client_order_id":"same-id"}
++    order={"id":"sell-1","symbol":"TEST","side":"sell","status":"filled","filled_at":now,
++           "filled_avg_price":"11","filled_qty":"4","qty":"4","client_order_id":"tf-sell-TEST-close-1"}
++    result=asyncio.run(tf.repair_recent_closed_trade_truth(orders=[buy,order]))
+     assert result["checked"]==1
+     assert trades.rows[:2]==rows[:2]
+     assert trades.rows[2]["fill_truth_status"]=="verified_alpaca_sell_fill"
+@@ -105,3 +109,41 @@
+     assert db.tf_trade_decisions.rows[2]==before[2]
+     assert db.tf_trade_decisions.rows[1]["learning_excluded"] is True
+     assert db.tf_trade_decisions.rows[1]["realized_pct"] is None
++
++def test_legacy_verified_labels_without_lot_receipts_do_not_train(db):
++    floor_samples(db,5)
++    del db.tf_trades.rows[5:]
++    legacy=deepcopy(db.tf_trades.rows[0])
++    legacy.update(client_order_id="legacy",realized_pct=99)
++    legacy.pop("fill_truth_receipt_version")
++    db.tf_trades.rows.append(legacy)
++    assert asyncio.run(floor.closed_trade_count())==5
++    result=asyncio.run(floor.recalibrate())
++    assert result["applied"] is False
++    assert asyncio.run(floor.combo_stats())[0]["n"]==5
++    assert db.tf_trades.rows[-1]==legacy
++
++def test_repair_does_not_overwrite_durable_complete_receipt_when_current_window_lacks_orders(monkeypatch):
++    from services import trade_truth
++    entry=datetime.now(timezone.utc)-timedelta(minutes=5); exit=entry+timedelta(minutes=1)
++    t={"status":"CLOSED","broker_base":PAPER,"client_order_id":"buy-cli","order_id":"buy",
++       "ticker":"TEST","filled_at":entry.isoformat(),"filled_avg_price":10,"qty_total":1,"closed_at":exit.isoformat()}
++    buy={"id":"buy","symbol":"TEST","side":"buy","status":"filled","filled_at":entry.isoformat(),
++         "filled_avg_price":"10","qty":"1","filled_qty":"1","client_order_id":"buy-cli"}
++    sell={"id":"sell","symbol":"TEST","side":"sell","status":"filled","filled_at":exit.isoformat(),
++         "filled_avg_price":"12","qty":"1","filled_qty":"1","client_order_id":"tf-sell-TEST-close-1"}
++    durable={**t,**trade_truth.resolve_equity_close_from_alpaca_sells(t,[buy,sell])}
++    assert trade_truth.has_verified_close_receipt(durable)
++    old={**t,"client_order_id":"unknown","realized_pct":33,
++         "fill_truth_status":"verified_alpaca_sell_fill","fill_truth_source":"alpaca_orders","learning_excluded":False}
++    trades=Collection([durable,old])
++    monkeypatch.setattr(tf,"_alpaca_ready",lambda:True)
++    monkeypatch.setattr(tf,"ALPACA_TRADE_BASE",PAPER)
++    monkeypatch.setattr(tf,"get_db",lambda:SimpleNamespace(tf_trades=trades))
++    monkeypatch.setattr(tf,"log_activity",AsyncMock())
++    result=asyncio.run(tf.repair_recent_closed_trade_truth(orders=[]))
++    assert trades.rows[0]==durable
++    assert result["marked_unverified"]==1
++    assert trades.rows[1]["realized_pct"]==33 # retain diagnostic, no fabricated correction
++    assert trades.rows[1]["learning_excluded"] is True
++    assert not trade_truth.has_verified_close_receipt(trades.rows[1])
+diff --git a/backend/tests/test_j97_alpaca_lot_truth.py b/backend/tests/test_j97_alpaca_lot_truth.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_j97_alpaca_lot_truth.py
+@@ -0,0 +1,107 @@
++"""Synthetic historical Alpaca lot receipts, no broker or order calls."""
++from datetime import datetime, timezone, timedelta
++from copy import deepcopy
++from services import trade_truth as truth
++
++NOW=datetime(2026,12,1,15,tzinfo=timezone.utc)
++def receipt(i,side,price,qty,at, cid=None, **changes):
++    return {"id":i,"client_order_id":cid or f"tf-sell-TEST-close-{i}",
++            "symbol":"TEST","side":side,"status":"filled","filled_avg_price":str(price),
++            "filled_qty":str(qty),"qty":str(qty),"filled_at":(NOW+timedelta(minutes=at)).isoformat(),**changes}
++
++def fixture():
++    t={"ticker":"TEST","symbol":"TEST","client_order_id":"tf-buy-TEST-1","order_id":"buy",
++       "filled_avg_price":10,"qty_total":4,"filled_at":NOW.isoformat()}
++    orders=[receipt("buy","buy",10,4,0,cid=t["client_order_id"]),
++            receipt("sell-a","sell",12,2,3),receipt("sell-b","sell",11,2,4)]
++    return t,orders
++
++def test_close_cycle_does_not_absorb_next_same_symbol_lot():
++    t,orders=fixture()
++    orders.extend([receipt("buy-next","buy",20,4,5,cid="tf-buy-TEST-next"),
++                   receipt("sell-next","sell",25,4,6)])
++    result=truth.resolve_equity_close_from_alpaca_sells(t,orders)
++    assert result["fill_truth_status"]=="verified_alpaca_sell_fill"
++    assert result["realized_pct"]==15
++    assert result["exit_order_ids"]==["sell-a","sell-b"]
++
++def test_partial_quantity_cannot_be_called_realized_full_trade():
++    t,orders=fixture()
++    result=truth.resolve_equity_close_from_alpaca_sells(t,orders[:2],fallback_price=9)
++    assert result["learning_excluded"] is True
++
++def test_replayed_identical_receipt_is_not_double_counted_and_conflict_excluded():
++    t,orders=fixture()
++    repeated=truth.resolve_equity_close_from_alpaca_sells(t,orders+[deepcopy(orders[1])])
++    assert repeated["exit_order_ids"]==["sell-a","sell-b"]
++    assert repeated["realized_pct"]==15
++    conflicting={**orders[1],"filled_avg_price":"99"}
++    assert truth.resolve_equity_close_from_alpaca_sells(t,orders+[conflicting])["learning_excluded"] is True
++
++def test_limit_price_cannot_replace_unavailable_entry_fill():
++    t,orders=fixture()
++    t.pop("filled_avg_price")
++    t["entry_price_ref"]=10
++    assert truth.resolve_equity_close_from_alpaca_sells(t,orders[1:])["learning_excluded"] is True
++
++def test_intervening_buy_and_ambiguous_sell_block_full_lot():
++    t,orders=fixture()
++    intervening=orders[:2]+[receipt("buy-next","buy",10,2,3.5,cid="tf-buy-TEST-next")]+orders[2:]
++    assert truth.resolve_equity_close_from_alpaca_sells(t,intervening)["learning_excluded"] is True
++    manual={**orders[2],"client_order_id":"manual-sell"}
++    assert truth.resolve_equity_close_from_alpaca_sells(t,orders[:2]+[manual])["learning_excluded"] is True
++
++def test_fractional_full_lot_receipt_and_persisted_arithmetic_validation():
++    t,orders=fixture()
++    t["qty_total"]=0.3
++    orders[0].update(qty="0.3",filled_qty="0.3")
++    orders[1].update(qty="0.1",filled_qty="0.1")
++    orders[2].update(qty="0.2",filled_qty="0.2")
++    result=truth.resolve_equity_close_from_alpaca_sells(t,orders)
++    row={**t,**result}
++    assert truth.has_verified_close_receipt(row)
++    assert result["realized_pct"]==13.3333
++    assert result["exit_price"]==11.333333
++    # The row must not gain authority through a stored label or tampered return.
++    old={**row}
++    old.pop("fill_truth_receipt_version")
++    assert not truth.has_verified_close_receipt(old)
++    assert not truth.has_verified_close_receipt({**row,"realized_pct":99})
++    assert not truth.has_verified_close_receipt({**row,"exit_fills":[result["exit_fills"][0]]})
++    assert not truth.has_verified_close_receipt({**row,"client_order_id":"other"})
++    corrupted=deepcopy(row)
++    corrupted["exit_fills"][0]["qty"]=True
++    assert not truth.has_verified_close_receipt(corrupted)
++
++def test_visible_previous_position_overlap_and_same_time_receipt_excluded():
++    t,orders=fixture()
++    prior=receipt("earlier","buy",7,5,-1,cid="tf-buy-TEST-earlier")
++    assert truth.resolve_equity_close_from_alpaca_sells(t,[prior]+orders)["learning_excluded"] is True
++    same=receipt("same-clock","sell",9,1,0)
++    for rows in ([same]+orders,orders+[same]):
++        assert truth.resolve_equity_close_from_alpaca_sells(t,rows)["learning_excluded"] is True
++
++def test_invalid_broker_receipt_never_substitutes_requested_qty():
++    t,orders=fixture()
++    for changes in ({"filled_qty":None},{"filled_qty":"NaN"},{"status":"new"},
++                    {"filled_avg_price":True},{"filled_at":"2026-12-01T15:03:00"}):
++        altered=deepcopy(orders)
++        altered[1].update(changes)
++        assert truth.resolve_equity_close_from_alpaca_sells(t,altered)["learning_excluded"] is True
++
++def test_older_closed_boundary_excludes_new_trade_receipt():
++    t,orders=fixture()
++    t["closed_at"]=orders[2]["filled_at"]
++    orders.extend([receipt("extra","sell",100,100,8),
++                   receipt("buy-new","buy",50,4,9,cid="tf-buy-TEST-next")])
++    result=truth.resolve_equity_close_from_alpaca_sells(t,orders)
++    assert result["exit_order_ids"]==["sell-a","sell-b"] and result["realized_pct"]==15
++
++def test_saved_receipt_not_promoted_on_nan_or_forged_numeric_labels():
++    t,orders=fixture()
++    result=truth.resolve_equity_close_from_alpaca_sells(t,orders)
++    row={**t,**result}
++    assert truth.has_verified_close_receipt(row)
++    for x in (float("nan"),float("inf"),True,"15"):
++        assert not truth.has_verified_close_receipt({**row,"realized_pct":x})
++    assert not truth.has_verified_close_receipt({**row,"exit_order_ids":["sell-b","sell-a"]})
+diff --git a/backend/tests/test_options_vertical_spread_j97.py b/backend/tests/test_options_vertical_spread_j97.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_options_vertical_spread_j97.py
+@@ -0,0 +1,157 @@
++"""J97 same-expiry, identity-bound vertical spread regression."""
++from datetime import date, timedelta
++from unittest.mock import AsyncMock
++
++import pandas as pd
++import pytest
++
++from services import options_engine as engine
++
++
++def row(strike, dte=35, cp="C", root="ABC", **changes):
++    expiration = date.today() + timedelta(days=dte)
++    return {
++        "strike": strike, "expiration": expiration.isoformat(),
++        "contractSymbol": f"{root}{expiration:%y%m%d}{cp}{int(round(strike * 1000)):08d}",
++        "bid": 1., "ask": 1.1, "lastPrice": 1.05,
++        "delta": .55 if cp == "C" else -.55, "openInterest": 1000, "volume": 500,
++        "type": cp, "quoteTime": "2026-12-30T13:00:00Z",
++    } | changes
++
++
++def chain(rows, cp="C", **changes):
++    return {
++        "ticker": "ABC", "price": 10.,
++        ("calls" if cp == "C" else "puts"): pd.DataFrame(rows),
++        "expiration_window": {
++            "gte": (date.today() + timedelta(days=14)).isoformat(),
++            "lte": (date.today() + timedelta(days=70)).isoformat(),
++        },
++        "data_provider": "ALPACA_OPTIONS", "data_quality": "EXECUTION_GRADE",
++    } | changes
++
++
++def short(strike=15., cp="C", **changes):
++    return row(strike, cp=cp, **({"bid": .30, "ask": .40, "delta": .25 if cp == "C" else -.25} | changes))
++
++
++@pytest.mark.parametrize("cp,direction,target,valid", [
++    ("C", "BULL", 15., 16.), ("P", "BEAR", 5., 4.),
++])
++def test_wrong_expiration_nearest_strike_never_selected(cp, direction, target, valid):
++    buy = row(10., cp=cp)
++    wrong = short(target, cp, dte=90)
++    good = short(valid, cp)
++    c = chain([buy, wrong, good], cp)
++    spread = engine.build_spread(c, direction)
++    assert spread["buy_symbol"] == buy["contractSymbol"]
++    assert spread["sell_symbol"] == good["contractSymbol"]
++    assert spread["expiration"] == buy["expiration"] == good["expiration"]
++    assert spread["width"] == 6.
++    assert spread["net_debit"] == .7
++    assert spread["max_loss"] == 70.
++    assert spread["max_profit"] == 530.
++    assert spread["risk_reward"] == 7.6
++    assert spread["break_even"] == (10.7 if cp == "C" else 9.3)
++    assert spread["quote_basis"] == "MIDPOINT_RESEARCH_ONLY"
++    assert engine.find_best_contract(c, direction)["symbol"] == buy["contractSymbol"]
++
++
++@pytest.mark.parametrize("bad", [
++    {"contractSymbol": "not-an-occ-symbol"},
++    {"contractSymbol": row(15., root="XYZ")["contractSymbol"]},
++    {"contractSymbol": row(15., cp="P")["contractSymbol"]},
++    {"contractSymbol": row(14.)["contractSymbol"]},
++    {"expiration": None},
++    {"expiration": row(15., dte=36)["expiration"]},
++    {"symbol": row(15., root="XYZ")["contractSymbol"]},
++    {"type": "P"}, {"type": 123}, {"dataProvider": "PUBLIC_OPTIONS"},
++    {"bid": None}, {"ask": None}, {"bid": 0.}, {"bid": -.1},
++    {"bid": .5, "ask": .4}, {"bid": float("inf")}, {"bid": True},
++    {"bid": 1.1, "ask": 1.2}, # negative debit
++    {"bid": 1.048, "ask": 1.05}, # debit rounds to zero
++])
++def test_invalid_nearest_short_skipped_without_losing_long_or_valid_short(bad):
++    buy = row(10.)
++    invalid = short() | bad
++    good = short(16.)
++    c = chain([buy, invalid, good])
++    spread = engine.build_spread(c, "BULL")
++    assert spread["sell_symbol"] == good["contractSymbol"]
++    assert engine.find_best_contract(c, "BULL")["symbol"] == buy["contractSymbol"]
++    c2 = chain([buy, invalid])
++    assert engine.build_spread(c2, "BULL") is None
++    assert engine.find_best_contract(c2, "BULL") is not None
++
++
++def test_conflicting_explicit_leg_quote_sources_not_combined():
++    buy = row(10., dataProvider="ALPACA_OPTIONS", dataFeed="opra")
++    bad = short(dataProvider="PUBLIC_OPTIONS", dataFeed="public")
++    good = short(16., dataProvider="ALPACA_OPTIONS", dataFeed="opra")
++    c = chain([buy, bad, good], data_provider=None)
++    assert engine.build_spread(c, "BULL")["sell_symbol"] == good["contractSymbol"]
++    assert engine.build_spread(chain([buy, bad], data_provider=None), "BULL") is None
++
++
++def test_debit_equal_or_greater_than_width_not_a_profitable_vertical():
++    buy = row(10.)
++    near = short(10.5, bid=.25, ask=.35)
++    assert engine.build_spread(chain([buy, near]), "BULL", width=.5) is None
++    assert engine.build_spread(chain([buy, short(10.5, bid=.50, ask=.60)]), "BULL", width=.5) is None
++
++
++def test_invalid_buy_quote_does_not_create_midpoint_spread():
++    buy = row(10., bid=0., ask=1.1)
++    other = short()
++    c = chain([buy, other])
++    assert engine.find_best_contract(c, "BULL") is not None
++    assert engine.build_spread(c, "BULL") is None
++
++
++def test_conflicting_duplicate_short_quotes_excluded_but_equivalent_keep_order():
++    buy, first, good = row(10.), short(), short(16.)
++    assert engine.build_spread(chain([buy, first, first, good]), "BULL")["sell_symbol"] == first["contractSymbol"]
++    conflict = first | {"bid": .32}
++    assert engine.build_spread(chain([buy, first, conflict, good]), "BULL")["sell_symbol"] == good["contractSymbol"]
++    assert engine.build_spread(chain([buy, first, conflict]), "BULL") is None
++
++
++def test_malformed_width_direction_missing_ticker_return_none_not_exception():
++    c = chain([row(10.), short()])
++    for width in (0., -1., None, "bad", True, float("inf")):
++        assert engine.build_spread(c, "BULL", width=width) is None
++    assert engine.build_spread(c, "SIDEWAYS") is None
++    assert engine.build_spread(c | {"ticker": None}, "BULL") is None
++
++
++def test_fractional_strike_receipt_uses_actual_occ_strike_and_raw_midpoint():
++    buy = row(10.005, bid=1., ask=1.11)
++    other = short(15.005, bid=.30, ask=.31)
++    s = engine.build_spread(chain([buy, other]), "BULL")
++    assert s["buy_strike"] == 10.005
++    assert s["sell_strike"] == 15.005
++    assert s["width"] == pytest.approx(5.)
++    assert s["net_debit"] == round((1.+1.11)/2-(.3+.31)/2, 2)
++    assert (s["buy_bid"],s["buy_ask"],s["sell_bid"],s["sell_ask"]) == (1.,1.11,.30,.31)
++
++
++@pytest.mark.asyncio
++async def test_public_quote_request_only_exact_bound_spread_legs(monkeypatch):
++    from services import public_api
++    buy, wrong, good = row(10.), short(dte=90), short(16.)
++    c = chain([buy,wrong,good], data_provider="PUBLIC_OPTIONS")
++    monkeypatch.setattr(engine, "get_options_data", AsyncMock(return_value=c))
++    monkeypatch.setattr(engine, "select_strategy", lambda *a: {"strategy":"BULL_CALL_SPREAD","direction":"BULL","reason":"synthetic"})
++    mock = AsyncMock()
++    client = AsyncMock()
++    client.__aenter__.return_value = mock
++    monkeypatch.setattr(public_api, "PublicAPIClient", lambda:client)
++    result = await engine.analyze_ticker({"ticker":"ABC","price":10.})
++    assert result["spread"]["sell_symbol"] == good["contractSymbol"]
++    request = mock.strategy_quote.await_args.args[0]
++    assert request["baseSymbol"] == "ABC"
++    assert [leg["instrument"]["symbol"] for leg in request["optionLegs"]] == [buy["contractSymbol"],good["contractSymbol"]]
++    mock.strategy_quote.reset_mock()
++    wrong_stock = await engine.analyze_ticker({"ticker":"XYZ","price":10.})
++    assert wrong_stock["spread"] is None
++    mock.strategy_quote.assert_not_awaited()
+diff --git a/backend/tests/test_trade_truth.py b/backend/tests/test_trade_truth.py
+--- a/backend/tests/test_trade_truth.py
++++ b/backend/tests/test_trade_truth.py
+@@ -17,14 +17,19 @@
+ def test_resolves_weighted_alpaca_sell_fills():
+     trade = {
+         "ticker": "BKKT",
++        "client_order_id": "tf-buy-BKKT-1", "order_id": "buy",
++        "qty_total": 3,
+         "filled_avg_price": 7.85,
+         "filled_at": "2026-08-13T13:30:00+00:00",
+     }
+     orders = [
++        {"id":"buy","symbol":"BKKT","side":"buy","status":"filled",
++         "client_order_id":"tf-buy-BKKT-1","filled_qty":"3","qty":"3",
++         "filled_avg_price":"7.85","filled_at":"2026-08-13T13:30:00+00:00"},
+         {
+             "id": "old",
+             "symbol": "BKKT",
+-            "side": "sell",
++            "side": "sell", "status":"filled",
+             "filled_at": "2026-08-13T13:00:00+00:00",
+             "filled_avg_price": "9.99",
+             "filled_qty": "1",
+@@ -33,7 +38,7 @@
+         {
+             "id": "a",
+             "symbol": "BKKT",
+-            "side": "sell",
++            "side": "sell", "status":"filled",
+             "filled_at": "2026-08-13T14:00:00+00:00",
+             "filled_avg_price": "6.85",
+             "filled_qty": "2",
+@@ -42,7 +47,7 @@
+         {
+             "id": "b",
+             "symbol": "BKKT",
+-            "side": "sell",
++            "side": "sell", "status":"filled",
+             "filled_at": "2026-08-13T14:02:00+00:00",
+             "filled_avg_price": "7.00",
+             "filled_qty": "1",
+@@ -77,5 +82,5 @@
+     assert truth["fill_truth_status"] == "unverified_no_alpaca_sell_fill"
+     assert truth["fill_truth_source"] == "fallback_mark"
+     assert truth["learning_excluded"] is True
+-    assert truth["learning_excluded_reason"] == "missing_verified_alpaca_sell_fill"
++    assert truth["learning_excluded_reason"] == "missing_verified_entry_fill_identity"
+     assert truth["realized_pct"] == -8.461
+diff --git a/backend/tests/test_weekly_learning_shadow.py b/backend/tests/test_weekly_learning_shadow.py
+--- a/backend/tests/test_weekly_learning_shadow.py
++++ b/backend/tests/test_weekly_learning_shadow.py
+@@ -143,6 +143,22 @@
+             "stop_breakdown": {"sector": "tech", "score_tier": "20-24"},
+             "entry_price_ref": 100, "lowest_price_reached": 80, "stop_pct": 0.05,
+         })
++        # A proved synthetic full-lot receipt, generated through the actual resolver.
++        from services import trade_truth
++        from datetime import datetime, timedelta, timezone
++        t = db.tf_trades.rows[-1]
++        entry = datetime(2026, 9, 1, tzinfo=timezone.utc) + timedelta(minutes=i)
++        exit = entry + timedelta(minutes=5)
++        t.update(order_id=f"buy-{i}", filled_avg_price=100, qty_total=1, filled_at=entry.isoformat(), closed_at=exit.isoformat())
++        t.update(trade_truth.resolve_equity_close_from_alpaca_sells(t, [
++            {"id":f"buy-{i}", "symbol":t["ticker"], "side":"buy", "status":"filled",
++             "client_order_id":t["client_order_id"], "filled_qty":"1", "qty":"1",
++             "filled_avg_price":"100", "filled_at":entry.isoformat()},
++            {"id":f"sell-{i}", "symbol":t["ticker"], "side":"sell", "status":"filled",
++             "client_order_id":f"tf-sell-{t['ticker']}-close-{i}", "filled_qty":"1", "qty":"1",
++             "filled_avg_price":"80", "filled_at":exit.isoformat()},
++        ]))
++        assert trade_truth.has_verified_close_receipt(t)
+         db.tf_phase_outcomes.rows.append({
+             "signal_combo": ["SIGNAL"], "phase2_hit": False,
+             "parent_client_order_id": f"floor-{i}", "ticker": f"TEST{i}",
