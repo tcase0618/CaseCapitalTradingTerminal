@@ -1,0 +1,1688 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -1289,8 +1289,9 @@
+ @api.get("/learning/combos")
+ async def learning_combos():
+     db = get_db()
++    from services.option_flow_policy import ATTRIBUTION_POLICY
+     rows = await db.combo_stats.find(
+-        {"trade_count": {"$gte": 2}}, {"_id": 0},
++        {"trade_count": {"$gte": 2}, "attribution_policy": ATTRIBUTION_POLICY}, {"_id": 0},
+     ).sort("avg_return_30d", -1).to_list(100)
+     return rows
+ 
+@@ -2319,9 +2320,9 @@
+ 
+ 
+ @api.post("/pharma/close")
+-async def pharma_close_play(ticker: str, pdufa_date: str, exit_price: float | None = None):
++async def pharma_close_play(ticker: str, pdufa_date: str | None = None, exit_price: float | None = None, drug: str | None = None):
+     from services import pharma
+-    ok = await pharma.close_play(ticker, pdufa_date, exit_price)
++    ok = await pharma.close_play(ticker, pdufa_date, exit_price, drug=drug)
+     return {"closed": ok}
+ 
+ 
+diff --git a/backend/services/learning_engine.py b/backend/services/learning_engine.py
+--- a/backend/services/learning_engine.py
++++ b/backend/services/learning_engine.py
+@@ -10,8 +10,20 @@
+ 
+ from .db import get_db, log_activity, stamped
+ from . import pricer
++from .option_flow_policy import ATTRIBUTION_POLICY, FLOW_LABELS, flow_contaminated
+ 
+ logger = logging.getLogger(__name__)
++
++
++def _attribution_rows(rows):
++    return [r for r in rows if not flow_contaminated(r, "signals", "strategy_lanes")]
++
++
++def _attribution_summary(live, perf, eligible_live, eligible_perf):
++    return {"attribution_policy": ATTRIBUTION_POLICY,
++            "unverified_flow_live_observations": len(live) - len(eligible_live),
++            "unverified_flow_30d_observations": len(perf) - len(eligible_perf)}
++
+ 
+ 
+ DEFAULT_WEIGHTS = {
+@@ -163,7 +175,7 @@
+ 
+     combo_map: dict[str, list[dict]] = {}
+     combo_basis: dict[str, str] = {}
+-    for d in perf_docs:
++    for d in _attribution_rows(perf_docs):
+         sigs = sorted(d.get("signals", []) or [])
+         for size in (2, 3):
+             if len(sigs) < size:
+@@ -172,7 +184,7 @@
+                 key = "|".join(combo)
+                 combo_map.setdefault(key, []).append({**d, "_ret": d["return_30d"]})
+                 combo_basis[key] = "30d"
+-    for t in live_trades:
++    for t in _attribution_rows(live_trades):
+         sigs = sorted(t.get("signals", []) or [])
+         for size in (2, 3):
+             if len(sigs) < size:
+@@ -197,6 +209,7 @@
+             {"signal_combo": key},
+             {"$set": stamped({
+                 "signal_combo": key,
++                "attribution_policy": ATTRIBUTION_POLICY,
+                 "trade_count": len(trades),
+                 "win_count": wins,
+                 "win_rate": round(wins / len(trades), 3),
+@@ -230,12 +243,15 @@
+         {"return_30d": {"$ne": None}}, {"_id": 0},
+     ).to_list(5000)
+ 
++    eligible_live = _attribution_rows(live_trades)
++    eligible_perf = _attribution_rows(perf_docs)
++    attribution = _attribution_summary(live_trades, perf_docs, eligible_live, eligible_perf)
+     if len(live_trades) < MIN_SAMPLES_LIVE and len(perf_docs) < MIN_SAMPLES:
+         msg = (f"Learning skipped — only {len(live_trades)} scanned stocks "
+                 f"(need {MIN_SAMPLES_LIVE}+)")
+         await log_activity(msg, "warn")
+         report = {
+-            "run_at": now, "mode": "SHADOW", "applied": False,
++            "run_at": now, "mode": "SHADOW", "applied": False, **attribution,
+             "skipped": True, "reason": msg,
+             "trades_analyzed": len(live_trades),
+             "trades_30d": len(perf_docs), "trades_live": len(live_trades),
+@@ -250,8 +266,8 @@
+     # Per-signal performance: prefer 30d basis when available, fall back to live
+     signal_stats: dict[str, dict | None] = {}
+     for key in DEFAULT_WEIGHTS.keys():
+-        perf_rel = [d for d in perf_docs if key in (d.get("signals") or []) or key in (d.get("strategy_lanes") or [])]
+-        live_rel = [t for t in live_trades if key in (t.get("signals") or []) or key in (t.get("strategy_lanes") or [])]
++        perf_rel = [d for d in eligible_perf if key in (d.get("signals") or []) or key in (d.get("strategy_lanes") or [])]
++        live_rel = [t for t in eligible_live if key in (t.get("signals") or []) or key in (t.get("strategy_lanes") or [])]
+         if len(perf_rel) >= MIN_SAMPLES:
+             wins = [d for d in perf_rel if (d.get("return_30d") or 0) > 0]
+             signal_stats[key] = {
+@@ -278,7 +294,7 @@
+     # include 30d trades as well
+     combo_map: dict[str, list[dict]] = {}
+     combo_source: dict[str, str] = {}
+-    for d in perf_docs:
++    for d in eligible_perf:
+         sigs = sorted(d.get("signals", []) or [])
+         for size in (2, 3):
+             if len(sigs) < size:
+@@ -287,7 +303,7 @@
+                 key = "|".join(combo)
+                 combo_map.setdefault(key, []).append({**d, "_ret": d["return_30d"]})
+                 combo_source[key] = "30d"
+-    for t in live_trades:
++    for t in eligible_live:
+         sigs = sorted(t.get("signals", []) or [])
+         for size in (2, 3):
+             if len(sigs) < size:
+@@ -312,6 +328,7 @@
+             {"signal_combo": key},
+             {"$set": stamped({
+                 "signal_combo": key,
++                "attribution_policy": ATTRIBUTION_POLICY,
+                 "trade_count": len(trades),
+                 "win_count": wins,
+                 "win_rate": round(wins / len(trades), 3),
+@@ -373,6 +390,7 @@
+ 
+     await db.learning_runs.insert_one(stamped({
+         "run_at": now,
++        **attribution,
+         "mode": "SHADOW",
+         "applied": False,
+         "trades_analyzed": len(docs_for_insights),
+@@ -392,7 +410,7 @@
+         f"{len(changes)} changes proposed, 0 applied, WR={overall_wr:.1%}", "info",
+     )
+ 
+-    return {"mode": "SHADOW", "applied": False,
++    return {"mode": "SHADOW", "applied": False, **attribution,
+              "trades": len(docs_for_insights), "changes": 0,
+              "proposed_change_count": len(changes), "proposed_changes": changes,
+              "win_rate": overall_wr, "insights": insights}
+@@ -445,12 +463,14 @@
+     ).to_list(5000)
+     weight_rows = await db.learning_weights.find({}, {"_id": 0}).to_list(100)
+     weights_by_key = {w["weight_key"]: w for w in weight_rows}
++    eligible_live = _attribution_rows(live_trades)
++    eligible_perf = _attribution_rows(perf_docs)
+ 
+     # Per-signal stats: LIVE basis (every scanned stock) with optional 30d enhancement
+     signal_stats: dict[str, dict] = {}
+     for key in DEFAULT_WEIGHTS.keys():
+-        live_rel = [t for t in live_trades if key in (t.get("signals") or [])]
+-        perf_rel = [d for d in perf_docs if key in (d.get("signals") or [])]
++        live_rel = [t for t in eligible_live if key in (t.get("signals") or [])]
++        perf_rel = [d for d in eligible_perf if key in (d.get("signals") or [])]
+         # Prefer 30d data when we have enough; fall back to live
+         if len(perf_rel) >= MIN_SAMPLES:
+             wins = [d for d in perf_rel if (d.get("return_30d") or 0) > 0]
+@@ -488,8 +508,10 @@
+             "would_change": False,
+             "blocked_reason": None,
+         }
+-        if not stats:
+-            live_count = sum(1 for t in live_trades if key in (t.get("signals") or []))
++        if str(key).strip().upper() in FLOW_LABELS:
++            row["blocked_reason"] = "Unsigned option activity is not verified directional evidence"
++        elif not stats:
++            live_count = sum(1 for t in eligible_live if key in (t.get("signals") or []))
+             row["blocked_reason"] = (
+                 f"need {MIN_SAMPLES_LIVE}+ scanned stocks "
+                 f"({live_count} so far)"
+@@ -515,6 +537,7 @@
+     eligible_changes = sum(1 for p in preview if p["would_change"])
+     total_trades = len(live_trades)
+     return {
++        **_attribution_summary(live_trades, perf_docs, eligible_live, eligible_perf),
+         "trades_available": total_trades,
+         "trades_30d": len(perf_docs),
+         "trades_live": len(live_trades),
+@@ -541,10 +564,12 @@
+     perf_docs = await db.signal_performance.find(
+         {"return_30d": {"$ne": None}}, {"_id": 0},
+     ).to_list(5000)
++    live = _attribution_rows(live)
++    eligible_perf = _attribution_rows(perf_docs)
+     out: list[dict[str, Any]] = []
+     for key in DEFAULT_WEIGHTS.keys():
+         live_rel = [t for t in live if key in (t.get("signals") or []) or key in (t.get("strategy_lanes") or [])]
+-        perf_rel = [d for d in perf_docs if key in (d.get("signals") or []) or key in (d.get("strategy_lanes") or [])]
++        perf_rel = [d for d in eligible_perf if key in (d.get("signals") or []) or key in (d.get("strategy_lanes") or [])]
+         if not live_rel and not perf_rel:
+             out.append({
+                 "signal": key, "n": 0, "n_live": 0,
+diff --git a/backend/services/option_flow_policy.py b/backend/services/option_flow_policy.py
+--- a/backend/services/option_flow_policy.py
++++ b/backend/services/option_flow_policy.py
+@@ -9,3 +9,25 @@
+ 
+ def without_unverified_flow_labels(signals):
+     return [s for s in signals if str(s).strip().upper() not in FLOW_LABELS]
++
++
++# Version the reporting projection: legacy cached combinations can contain
++# contaminated samples even when their key does not itself name option flow.
++ATTRIBUTION_POLICY = "UNSIGNED_OPTION_FLOW_QUARANTINE_V1"
++
++
++def flow_contaminated(row, *fields):
++    """Reject mixed legacy observations for attribution, not for P&L retention.
++
++    Removing the flow label and crediting the remaining combination would
++    falsely assign an outcome to an independently unobserved setup.
++    """
++    from .signal_labels import labels
++    for field in fields:
++        raw = row.get(field)
++        if isinstance(raw, str):
++            if has_unverified_flow_labels(raw.replace("+", "|").split("|")):
++                return True
++        elif has_unverified_flow_labels(labels(raw)):
++            return True
++    return False
+diff --git a/backend/services/pharma.py b/backend/services/pharma.py
+--- a/backend/services/pharma.py
++++ b/backend/services/pharma.py
+@@ -25,12 +25,14 @@
+ score-evidence packet records supplied-input points and coverage; neither
+ is a calibrated clinical probability.
+ 
+-Tiers:  STRONG ≥80 (auto-enter) · WATCH ≥65 · NEUTRAL ≥40 · WEAK <40.
++Tiers:  STRONG ≥80 (research priority) · WATCH ≥65 · NEUTRAL ≥40 · WEAK <40.
+ Telegram alerts fire on score ≥ 70.
+ """
+ from __future__ import annotations
+ import asyncio
+ import hashlib
++import json
++import uuid
+ import logging
+ import math
+ import os
+@@ -1506,6 +1508,10 @@
+ 
+ def _hydrate_pharma_row(row: dict[str, Any]) -> dict[str, Any]:
+     hydrated = dict(row)
++    hydrated["auto_entered"] = False
++    score = _finite_score_number(row.get("binary_event_score"), maximum=100)
++    hydrated["research_priority"] = score is not None and score >= AUTO_ENTER_SCORE
++    hydrated["play_authority"] = "RESEARCH_ONLY"
+     # Historical scores must not be retroactively described as evidence-backed.
+     if not isinstance(hydrated.get("score_evidence"), dict):
+         hydrated["score_evidence"] = {
+@@ -1759,7 +1765,9 @@
+             "tier": score["tier"],
+             "score_components": score["components"],
+             "score_evidence": score["score_evidence"],
+-            "auto_entered": score["score"] >= AUTO_ENTER_SCORE,
++            "auto_entered": False,
++            "research_priority": score["score"] >= AUTO_ENTER_SCORE,
++            "play_authority": "RESEARCH_ONLY",
+             "evaluated_at": _now().isoformat(),
+         }
+         row["data_gate"] = pharma_data_gate(row)
+@@ -1773,28 +1781,6 @@
+             upsert=True,
+         )
+         await _mirror_pg("pharma_pdufa", row)
+-        # Auto-enter into active plays if score >= 80
+-        if row["auto_entered"]:
+-            active_play = {
+-                "ticker": t,
+-                "pdufa_date": p["pdufa_date"],
+-                "drug": p["drug"],
+-                "indication": p.get("indication"),
+-                "entry_score": row["binary_event_score"],
+-                "score_evidence": row["score_evidence"],
+-                "entry_price": prices.get(t),
+-                "entry_date": _today_iso(),
+-                "source": "auto",
+-                "tier": row["tier"],
+-                "prevalence_pct": prevalence["pct"],
+-            }
+-            await db.pharma_active_plays.update_one(
+-                {"ticker": t, "pdufa_date": p["pdufa_date"]},
+-                {"$setOnInsert": stamped(active_play)},
+-                upsert=True,
+-            )
+-            await _mirror_pg("pharma_active_plays", active_play)
+-
+     enriched.sort(key=lambda x: -x["binary_event_score"])
+ 
+     hot_for_options = [r for r in enriched if r["binary_event_score"] >= PHARMA_OPTION_SNAPSHOT_THRESHOLD]
+@@ -1864,7 +1850,7 @@
+     duration = round((finished - started).total_seconds(), 2)
+     await log_activity(
+         f"Pharma scan complete — {len(enriched)} PDUFA in 90d, "
+-        f"{sum(1 for r in enriched if r['auto_entered'])} auto-entered ({duration}s)",
++        f"{sum(1 for r in enriched if r['research_priority'])} high-priority research candidates ({duration}s)",
+         "success",
+     )
+ 
+@@ -2136,89 +2122,135 @@
+     ).sort("detected_at", -1).to_list(safe_limit)
+ 
+ 
++def _positive_play_price(value: Any) -> float | None:
++    price = _finite_score_number(value)
++    return price if price is not None and price > 0 else None
++
++
++def _research_return(entry: Any, exit_price: Any) -> float | None:
++    a, b = _positive_play_price(entry), _positive_play_price(exit_price)
++    if a is None or b is None:
++        return None
++    result = (b / a - 1) * 100
++    return round(result, 2) if math.isfinite(result) else None
++
++
++def _project_play(row: dict[str, Any], *, closed: bool = False) -> dict[str, Any]:
++    """No broker fill evidence exists in this collection. Never project it as P&L."""
++    projected = dict(row)
++    projected.pop("_id", None)
++    manual = row.get("play_authority") == "RESEARCH_ONLY" and row.get("source") == "manual"
++    projected["play_authority"] = "RESEARCH_ONLY"
++    projected["outcome_status"] = "MANUAL_RESEARCH" if manual else "LEGACY_UNVERIFIED"
++    projected["broker_outcome_verified"] = False
++    projected["current_price"] = None
++    projected["gain_pct"] = None
++    projected["realized_pct"] = None
++    projected["research_return_pct"] = (
++        _research_return(row.get("entry_price"), row.get("exit_price"))
++        if closed and manual and row.get("entry_price_source") == "USER_INPUT"
++        and row.get("exit_price_source") == "USER_INPUT" else None
++    )
++    return projected
++
++
+ async def get_active_plays() -> list[dict[str, Any]]:
+     db = get_db()
+     rows = await db.pharma_active_plays.find({}, {"_id": 0}).sort("entry_date", -1).to_list(200)
+-    # Attach current price for each
+-    if not rows:
+-        return []
+-    tickers = sorted({r["ticker"] for r in rows})
+-    prices = await pricer.batch_latest_closes(tickers)
+-    for r in rows:
+-        cur = prices.get(r["ticker"])
+-        if cur and r.get("entry_price"):
+-            r["current_price"] = cur
+-            r["gain_pct"] = round((cur - r["entry_price"]) / r["entry_price"] * 100, 2)
+-        else:
+-            r["current_price"] = cur
+-            r["gain_pct"] = None
+-    return rows
++    # Passive inspection only. Neither a current mark nor an actual fill receipt
++    # is retained on this collection; a provider close would fabricate P&L.
++    return [_project_play(r) for r in rows]
+ 
+ 
+ async def add_manual_play(ticker: str, drug: str | None, pdufa_date: str | None,
+                           entry_price: float | None, notes: str | None = None) -> dict[str, Any]:
+-    """User-added play (score < 80)."""
++    """User-added research observation, never a broker position."""
+     db = get_db()
+-    cur = entry_price
+-    if cur is None:
+-        cur = await pricer.get_latest_close(ticker)
++    cur = _positive_play_price(entry_price)
+     doc = stamped({
+-        "ticker": ticker.upper(),
+-        "drug": drug or "",
++        "ticker": ticker.upper().strip(),
++        "drug": (drug or "").strip(),
+         "pdufa_date": pdufa_date,
+         "indication": "",
+         "entry_score": None,
+         "entry_price": cur,
++        "entry_price_source": "USER_INPUT" if cur is not None else "UNKNOWN",
+         "entry_date": _today_iso(),
+         "source": "manual",
++        "play_authority": "RESEARCH_ONLY",
+         "tier": "MANUAL",
+         "notes": notes or "",
+     })
+-    await db.pharma_active_plays.update_one(
+-        {"ticker": doc["ticker"], "pdufa_date": pdufa_date or "manual"},
+-        {"$set": doc},
+-        upsert=True,
+-    )
+-    return doc
++    key = {k: doc[k] for k in ("ticker", "drug", "pdufa_date")}
++    # Do not overwrite legacy or same-event observations.
++    doc["_id"] = "pharma-manual:" + uuid.uuid4().hex
++    await db.pharma_active_plays.update_one(key, {"$setOnInsert": doc}, upsert=True)
++    saved = await db.pharma_active_plays.find_one(key, {"_id": 0})
++    if saved is None:
++        raise RuntimeError("Research observation not retained")
++    return _project_play(saved)
+ 
+ 
+ async def track_record() -> dict[str, Any]:
+-    """Closed/settled pharma plays (track record fully isolated from main)."""
++    """Retain all research history, excluding unverified records from performance."""
+     db = get_db()
+     rows = await db.pharma_track_record.find({}, {"_id": 0}).sort("settled_at", -1).to_list(500)
+     plays = await get_active_plays()
+-    realized = [r for r in rows if r.get("realized_pct") is not None]
+-    winners = [r for r in realized if (r["realized_pct"] or 0) > 0]
+-    unrealized = [p["gain_pct"] for p in plays if p.get("gain_pct") is not None]
++    history = [_project_play(r, closed=True) for r in rows]
++    hypothetical = [r["research_return_pct"] for r in history if r["research_return_pct"] is not None]
+     return {
+-        "settled": len(realized),
+-        "winners": len(winners),
++        "settled": 0,
++        "winners": 0,
+         "open": len(plays),
+-        "hit_rate": round(len(winners) / len(realized), 3) if realized else None,
+-        "avg_realized_pct": round(sum(r["realized_pct"] for r in realized) / len(realized), 2) if realized else None,
+-        "avg_unrealized_pct": round(sum(unrealized) / len(unrealized), 2) if unrealized else None,
+-        "history": rows,
+-    }
+-
+-
+-async def close_play(ticker: str, pdufa_date: str, exit_price: float | None) -> bool:
+-    """Move active play → track record."""
++        "hit_rate": None,
++        "avg_realized_pct": None,
++        "avg_unrealized_pct": None,
++        "broker_outcomes_verified": False,
++        "research_settled": len(hypothetical),
++        "research_winners": sum(x > 0 for x in hypothetical),
++        "research_avg_return_pct": round(sum(hypothetical) / len(hypothetical), 2) if hypothetical else None,
++        "unverified_closed": len(history) - len(hypothetical),
++        "history": history,
++    }
++
++
++async def close_play(ticker: str, pdufa_date: str | None, exit_price: float | None,
++                     drug: str | None = None) -> bool:
++    """Archive a unique research observation; never imply a broker sale."""
+     db = get_db()
+-    play = await db.pharma_active_plays.find_one(
+-        {"ticker": ticker.upper(), "pdufa_date": pdufa_date}, {"_id": 0},
+-    )
+-    if not play:
++    query = {"ticker": ticker.upper().strip(), "pdufa_date": pdufa_date}
++    if drug is not None:
++        query["drug"] = drug.strip()
++    # Legacy ticker/date can refer to several different clinical events.
++    matches = await db.pharma_active_plays.find(query).to_list(2)
++    if len(matches) != 1:
+         return False
+-    exit_p = exit_price if exit_price is not None else await pricer.get_latest_close(ticker)
+-    entry = play.get("entry_price")
+-    realized_pct = None
+-    if entry and exit_p:
+-        realized_pct = round((exit_p - entry) / entry * 100, 2)
+-    await db.pharma_track_record.insert_one(stamped({
++    play = dict(matches[0])
++    row_id = play.pop("_id", None)
++    if row_id is not None:
++        delete_query = {"_id": row_id}
++    else:
++        # The native PostgreSQL adapter has legacy payloads without a Mongo ID.
++        # Bind deletion to the exact selected observation instead.
++        delete_query = {k: play.get(k) for k in (
++            "ticker", "pdufa_date", "drug", "entry_date", "created_at", "source",
++        )}
++        if len(await db.pharma_active_plays.find(delete_query).to_list(2)) != 1:
++            return False
++        row_id = "legacy:" + hashlib.sha256(json.dumps(delete_query, sort_keys=True).encode()).hexdigest()
++    exit_p = _positive_play_price(exit_price)
++    record = {
+         **play,
+         "exit_price": exit_p,
+-        "realized_pct": realized_pct,
++        "exit_price_source": "USER_INPUT" if exit_p is not None else "UNKNOWN",
++        "realized_pct": None,
+         "settled_at": _now().isoformat(),
+-    }))
+-    await db.pharma_active_plays.delete_one({"ticker": ticker.upper(), "pdufa_date": pdufa_date})
++    }
++    # Stable source-row identity makes archive retries idempotent.
++    await db.pharma_track_record.update_one(
++        {"source_play_id": str(row_id)}, {"$setOnInsert": stamped({
++            **record, "_id": "pharma-archive:" + str(row_id), "source_play_id": str(row_id),
++        })}, upsert=True,
++    )
++    await db.pharma_active_plays.delete_one(delete_query)
+     return True
+diff --git a/backend/services/pm_learning.py b/backend/services/pm_learning.py
+--- a/backend/services/pm_learning.py
++++ b/backend/services/pm_learning.py
+@@ -87,7 +87,9 @@
+ 
+ 
+ _RETURN_JOIN_BATCH_SIZE = 24
+-_RETURN_FIELDS = {"_id": 0, "ticker": 1, "date": 1, "screener_id": 1,
++from .option_flow_policy import ATTRIBUTION_POLICY, flow_contaminated
++
++_RETURN_FIELDS = {"signals": 1, "strategy_lanes": 1, "_id": 0, "ticker": 1, "date": 1, "screener_id": 1,
+                   "return_7d": 1, "return_30d": 1, "return_90d": 1}
+ 
+ 
+@@ -179,6 +181,7 @@
+     latest_decisions: list[dict[str, Any]] = []
+     basis_counts: dict[str, int] = defaultdict(int)
+     outcome_join_counts: dict[str, int] = defaultdict(int)
++    unverified_flow_observations = 0
+ 
+     for scan_i, scan in enumerate(scans):
+         date = _date_key(scan)
+@@ -188,6 +191,10 @@
+         pm_rows = portfolio_manager.evaluate_rows(rows, equity=portfolio_manager.DEFAULT_EQUITY, mode="BALANCED")
+         reconstructed += len(pm_rows)
+         matched = await _scan_returns(db.signal_performance, pm_rows, date)
++        contaminated_sources = {
++            _return_identity(r) for r in rows
++            if flow_contaminated(r, "signals", "evidence_signals", "strategy_lanes")
++        }
+         for pm_row in pm_rows:
+             ticker = pm_row["ticker"]
+             perf, join_status = matched.get(_return_identity(pm_row), (None, "INVALID_DECISION_IDENTITY"))
+@@ -215,8 +222,14 @@
+             _add(action_stats[pm_row["action"]], ret)
+             _add(sector_stats[pm_row.get("sector") or "Unknown"], ret)
+             _add(option_stats[pm_row.get("option_view") or "Unknown"], ret)
+-            for sig in pm_row.get("signals") or []:
+-                _add(signal_stats[sig], ret)
++            if (_return_identity(pm_row) in contaminated_sources
++                or flow_contaminated(pm_row, "signals", "evidence_signals", "strategy_lanes")
++                or flow_contaminated(perf or {}, "signals", "strategy_lanes")
++                or "legacy_option_flow_score_unverified" in ((pm_row.get("numeric_score_evidence") or {}).get("entry_blockers") or [])):
++                unverified_flow_observations += 1
++            else:
++                for sig in pm_row.get("signals") or []:
++                    _add(signal_stats[sig], ret)
+ 
+     phase = "pre_learning"
+     if samples >= MIN_FULL_SAMPLES:
+@@ -249,6 +262,8 @@
+         "action_stats": action_rows,
+         "sector_stats": _ranked(sector_stats)[:20],
+         "signal_stats": _ranked(signal_stats)[:30],
++        "attribution_policy": ATTRIBUTION_POLICY,
++        "unverified_flow_observations": unverified_flow_observations,
+         "option_stats": _ranked(option_stats),
+         "latest_decisions": latest_decisions,
+         "recommendations": recommendations,
+diff --git a/backend/services/strategy_screeners.py b/backend/services/strategy_screeners.py
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -7,7 +7,9 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import copy
+ import os
++import time
+ from datetime import datetime, timezone
+ from typing import Any
+ 
+@@ -397,7 +399,30 @@
+     return out
+ 
+ 
+-async def _independent_options_rows(limit: int = 55) -> list[dict[str, Any]]:
++class _CalendarRead:
++    """One exact retained 90-day calendar read for this qualification pass.
++
++    Snapshot only successful list-shaped results. Each consumer gets its own
++    copy; a failed/malformed first read leaves the second consumer its original
++    retry opportunity. Never share marks, scores, or a different scan's result.
++    """
++    def __init__(self):
++        self.rows = None
++
++    async def get(self):
++        from . import pharma
++        if self.rows is None:
++            payload = await pharma.get_pdufa_within_days(days=90)
++            rows = payload if isinstance(payload, list) else (
++                payload.get("results") if isinstance(payload, dict) else None
++            )
++            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
++                raise ValueError("Invalid retained calendar payload")
++            self.rows = copy.deepcopy(rows)
++        return copy.deepcopy(self.rows)
++
++
++async def _independent_options_rows(limit: int = 55, *, calendar_read: _CalendarRead | None = None) -> list[dict[str, Any]]:
+     """Build option strategy candidates from option-specific discovery sources.
+ 
+     This intentionally does not read the Core Scan. Core can still reach PM on
+@@ -515,7 +540,7 @@
+     try:
+         from . import pharma
+ 
+-        payload = await pharma.get_pdufa_within_days(days=90)
++        payload = await calendar_read.get() if calendar_read is not None else await pharma.get_pdufa_within_days(days=90)
+         rows = payload if isinstance(payload, list) else payload.get("results") or []
+         for row in rows[:25]:
+             add(
+@@ -681,13 +706,13 @@
+     return out
+ 
+ 
+-async def _pharma_rows(scan_rows: list[dict[str, Any]], pharma_result: dict[str, Any] | None = None) -> list[dict[str, Any]]:
++async def _pharma_rows(scan_rows: list[dict[str, Any]], pharma_result: dict[str, Any] | None = None, *, calendar_read: _CalendarRead | None = None) -> list[dict[str, Any]]:
+     out: list[dict[str, Any]] = []
+     scan_tickers = {_ticker(r.get("ticker")) for r in scan_rows if _ticker(r.get("ticker"))}
+     try:
+         from . import pharma
+ 
+-        payload = pharma_result if pharma_result is not None else await pharma.get_pdufa_within_days(days=90)
++        payload = pharma_result if pharma_result is not None else (await calendar_read.get() if calendar_read is not None else await pharma.get_pdufa_within_days(days=90))
+         rows = payload if isinstance(payload, list) else payload.get("results") or []
+     except Exception:
+         rows = []
+@@ -899,6 +924,16 @@
+     lottery_result: dict[str, Any] | None = None,
+     pharma_result: dict[str, Any] | None = None,
+ ) -> dict[str, Any]:
++    started_clock = time.monotonic()
++    stage_clock = started_clock
++    stage_timings = {}
++    def measured(name, count=None):
++        nonlocal stage_clock
++        now = time.monotonic()
++        stage_timings[name] = {"elapsed_ms": round((now - stage_clock) * 1000, 3),
++                               **({"rows": count} if count is not None else {})}
++        stage_clock = now
++
+     db = get_db()
+     if scan is None:
+         scan = await db.scan_results.find_one({}, {"_id": 0}, sort=[("finished_at", -1)])
+@@ -923,20 +958,39 @@
+         except Exception:
+             lottery_rows = []
+ 
++    measured("scan_and_lottery_source", len(lottery_rows))
+     rows: list[dict[str, Any]] = []
+     learned_config = await _lottery_learned_config()
+     rows.extend(_lottery_family_rows(lottery_rows, learned_config=learned_config))
++    measured("lottery_qualification", len(rows))
++    # The two fallback consumers used to query the same retained calendar
++    # independently, allowing a mid-cycle write to mix calendar generations.
++    # A supplied full-cycle Pharma scan has a different selection/ranking
++    # contract; do not substitute it for the Options retained calendar.
++    calendar_read = _CalendarRead() if include_options_native and pharma_result is None else None
+     if include_options_native:
+-        rows.extend(await _independent_options_rows())
+-    rows.extend(await _pharma_rows(scan_rows, pharma_result=pharma_result) if pharma_result is not None else await _pharma_rows(scan_rows))
++        before = len(rows)
++        rows.extend(await _independent_options_rows(calendar_read=calendar_read))
++        measured("options_discovery_and_contracts", len(rows) - before)
++    before = len(rows)
++    if pharma_result is not None:
++        rows.extend(await _pharma_rows(scan_rows, pharma_result=pharma_result))
++    else:
++        rows.extend(await _pharma_rows(scan_rows, calendar_read=calendar_read))
++    measured("pharma_qualification", len(rows) - before)
++    before = len(rows)
+     rows.extend(await _earnings_rows(scan_rows))
++    measured("earnings_research", len(rows) - before)
++    before = len(rows)
+     # SEC narrative locks are evidence-only. Reference this completed Core
+     # packet rather than re-reading the latest mutable scan mid-cycle.
+     if frozen_sec_scan is not None:
+         rows.extend(await _sec_rows(frozen_sec_scan))
+     else:
+         rows.extend(await _sec_rows())
++    measured("sec_research", len(rows) - before)
+     rows = _dedupe(rows)
++    measured("deduplication", len(rows))
+     from . import stop_engine, strategy_lifecycle
+     semaphore = asyncio.Semaphore(12)
+     stop_context = stop_engine.StopEvidenceContext()
+@@ -985,15 +1039,23 @@
+         return row
+ 
+     rows = list(await asyncio.gather(*(enrich_stop(row) for row in rows)))
++    measured("stop_enrichment", len(rows))
+     for row in rows:
+         # Scanner previews do not confer PM approval or execution authority.
+         row["lifecycle_preview"] = strategy_lifecycle.plan_for(row, action="WATCH")
++    measured("lifecycle_preview", len(rows))
+     payload = stamped({
+         "ok": True,
+         "version": SCREENER_VERSION,
+         "generated_at": _now().isoformat(),
+         "scan_finished_at": scan.get("finished_at"),
+         "summary": _summary(rows),
++        "qualification_timing": {
++            "scope": "LOCAL_STRATEGY_QUALIFICATION_BEFORE_PERSISTENCE_NOT_PM_OR_FILL",
++            "elapsed_ms": round((time.monotonic() - started_clock) * 1000, 3),
++            "stages": stage_timings,
++            "options_native_enabled": include_options_native,
++        },
+         "candidates": rows,
+     })
+     if persist:
+diff --git a/backend/services/tail_hunter.py b/backend/services/tail_hunter.py
+--- a/backend/services/tail_hunter.py
++++ b/backend/services/tail_hunter.py
+@@ -7,6 +7,7 @@
+ from __future__ import annotations
+ 
+ import math
++from collections import Counter
+ import hashlib
+ import json
+ import re
+@@ -39,20 +40,20 @@
+ 
+ def _num(v: Any, default: float = 0.0) -> float:
+     try:
+-        if v is None:
++        if v is None or isinstance(v, bool):
+             return default
+         n = float(v)
+         if math.isnan(n) or math.isinf(n):
+             return default
+         return n
+-    except (TypeError, ValueError):
++    except (TypeError, ValueError, OverflowError):
+         return default
+ 
+ 
+ def _int(v: Any, default: int = 0) -> int:
+     try:
+         return int(float(v))
+-    except (TypeError, ValueError):
++    except (TypeError, ValueError, OverflowError):
+         return default
+ 
+ 
+@@ -69,6 +70,8 @@
+ 
+ def _target_date(row: dict[str, Any]) -> str | None:
+     tt = row.get("time_target") or {}
++    if not isinstance(tt, dict):
++        tt = {}
+     for value in (
+         tt.get("target_date"),
+         row.get("catalyst_date"),
+@@ -110,11 +113,9 @@
+ 
+ 
+ def _has_dated_catalyst(row: dict[str, Any]) -> bool:
+-    dt = _parse_date(_target_date(row))
+-    if not dt:
+-        return False
+-    dte = max(0, (dt.date() - datetime.now(timezone.utc).date()).days)
+-    return TAIL_DTE_MIN <= dte <= TAIL_DTE_MAX
++    # Current scan's target_date and bare earnings/catalyst fields are
++    # estimates/calendar hints, not dated issuer-bound source receipts.
++    return False
+ 
+ 
+ def _has_flow(row: dict[str, Any], opts: dict[str, Any] | None = None) -> bool:
+@@ -124,30 +125,20 @@
+ 
+ def _has_squeeze_or_float(row: dict[str, Any], chain: dict[str, Any] | None = None) -> bool:
+     sq = row.get("squeeze") or {}
++    if not isinstance(sq, dict):
++        sq = {}
+     short_float = _num(row.get("short_float") or row.get("short_interest_pct"))
+     float_shares = _num(row.get("float_shares") or row.get("float"))
+     return (
+         _num(sq.get("score")) > 75
+         or (short_float >= 10 and 0 < float_shares <= 25_000_000)
+-        or _has_oi_wall(chain)
+     )
+ 
+ 
+ def _has_oi_wall(chain: dict[str, Any] | None) -> bool:
+-    try:
+-        calls = (chain or {}).get("calls")
+-        spot = _num((chain or {}).get("price"))
+-        if calls is None or getattr(calls, "empty", True) or spot <= 0:
+-            return False
+-        rows = calls[calls["strike"].astype(float) > spot]
+-        if rows.empty or "openInterest" not in rows.columns:
+-            return False
+-        oi = rows["openInterest"].fillna(0).astype(float)
+-        median = float(oi.median()) if len(oi) else 0.0
+-        mx = float(oi.max()) if len(oi) else 0.0
+-        return mx >= TAIL_MIN_OPEN_INTEREST and (median <= 0 or mx >= median * 2)
+-    except Exception:
+-        return False
++    # Snapshot OI has no verified as-of time, buyer direction or full
++    # expiration coverage. It cannot be an independent bullish exhibit.
++    return False
+ 
+ 
+ def _iv_rank(chain: dict[str, Any] | None, opts: dict[str, Any] | None = None) -> float | None:
+@@ -172,28 +163,54 @@
+     calls = (chain or {}).get("calls")
+     if calls is None or getattr(calls, "empty", True):
+         return None
++    root = (chain or {}).get("ticker")
++    if not isinstance(root, str) or not root or root != root.upper():
++        return None
++    if "contractSymbol" not in calls.columns:
++        return None
++    counts = Counter(str(sym).upper() for sym in calls["contractSymbol"])
++    today = datetime.now(timezone.utc).date()
+     viable: list[dict[str, Any]] = []
+     for _, row in calls.iterrows():
++        symbol = str(_row_value(row, "contractSymbol") or "").upper()
++        m = OCC_SYMBOL_RE.fullmatch(symbol)
++        if not m or m.group(1) != root or m.group(3) != "C" or counts[symbol] != 1:
++            continue
++        if _row_value(row, "type") != "C":
++            continue
++        try:
++            expiration = datetime.strptime(m.group(2), "%y%m%d").date()
++        except ValueError:
++            continue
++        if _row_value(row, "expiration") != expiration.isoformat():
++            continue
++        strike = _num(_row_value(row, "strike"))
++        if strike <= 0 or strike != int(m.group(4))/1000:
++            continue
+         bid = _num(_row_value(row, "bid"))
+         ask = _num(_row_value(row, "ask"))
+-        if bid <= 0 or ask <= 0:
++        if bid <= 0 or ask <= 0 or bid > ask:
+             continue
+         spread = max(0.0, ask - bid)
+         spread_pct = spread / ask if ask > 0 else 1.0
+         if spread_pct > TAIL_MAX_SPREAD_PCT:
+             continue
+-        delta = abs(_num(_row_value(row, "delta")))
++        delta = _num(_row_value(row, "delta"))
+         if delta < TAIL_DELTA_MIN or delta > TAIL_DELTA_MAX:
+             continue
+-        dte = _int(_row_value(row, "days_to_exp")) or _dte_from_expiration(_row_value(row, "expiration") or (chain or {}).get("expiration"))
++        dte = (expiration - today).days
++        claimed_dte = _row_value(row, "days_to_exp")
++        if claimed_dte is not None and _num(claimed_dte, None) != dte:
++            continue
+         if dte < TAIL_DTE_MIN or dte > TAIL_DTE_MAX:
+             continue
+-        oi = _int(_row_value(row, "openInterest"))
+-        volume = _int(_row_value(row, "volume"))
+-        if oi < TAIL_MIN_OPEN_INTEREST and volume < TAIL_MIN_VOLUME:
+-            continue
+-        symbol = str(_row_value(row, "contractSymbol") or _row_value(row, "symbol") or "").upper()
+-        if not symbol:
++        def count(field, observed):
++            value = _num(_row_value(row, field), None)
++            return int(value) if (_row_value(row, observed) is True and value is not None
++                                  and value >= 0 and value.is_integer()) else None
++        oi = count("openInterest", "flowOiObserved")
++        volume = count("volume", "flowVolumeObserved")
++        if (oi is None or oi < TAIL_MIN_OPEN_INTEREST) and (volume is None or volume < TAIL_MIN_VOLUME):
+             continue
+         contracts = int(TAIL_SHOT_SIZE_USD // (ask * 100))
+         if contracts < 1:
+@@ -204,7 +221,8 @@
+             "symbol": symbol,
+             "contractSymbol": symbol,
+             "strike": round(strike, 2),
+-            "expiration": str(_row_value(row, "expiration") or (chain or {}).get("expiration") or ""),
++            "expiration": expiration.isoformat(),
++            "quote_time": _row_value(row, "quoteTime") if isinstance(_row_value(row, "quoteTime"), str) else None,
+             "days_to_expiration": dte,
+             "premium": round(ask, 2),
+             "bid": round(bid, 2),
+@@ -219,14 +237,14 @@
+             "data_provider": (chain or {}).get("data_provider"),
+             "data_feed": (chain or {}).get("data_feed"),
+             "data_quality": (chain or {}).get("data_quality"),
+-            "provider_delta_present": True,
+-            "open_interest_source": "reported" if oi else "unavailable",
++            "provider_delta_present": _row_value(row, "deltaSource") == "alpaca_greeks",
++            "open_interest_source": "reported" if oi is not None else "unavailable",
+             "type": "C",
+             "contracts_at_budget": contracts,
+         })
+     if not viable:
+         return None
+-    viable.sort(key=lambda r: (abs(r["delta"] - 0.18), r["spread_pct"], -r["open_interest"], r["ask"]))
++    viable.sort(key=lambda r: (abs(r["delta"] - 0.18), r["spread_pct"], -(r["open_interest"] or 0), r["ask"]))
+     return viable[0]
+ 
+ 
+@@ -244,10 +262,10 @@
+     if iv_rank is not None and iv_rank < TAIL_IV_RANK_MAX:
+         reasons.append(f"IV rank under {TAIL_IV_RANK_MAX:g}")
+     if _has_squeeze_or_float(row, chain):
+-        reasons.append("squeeze/low-float/upper-OI-wall pressure")
++        reasons.append("squeeze/low-float pressure")
+     if _has_flow(row, opts):
+         reasons.append("unusual call flow or sweep signal")
+-    delta = abs(_num((instrument or {}).get("delta")))
++    delta = _num((instrument or {}).get("delta"))
+     if TAIL_DELTA_MIN <= delta <= TAIL_DELTA_MAX:
+         reasons.append("contract delta in 0.10-0.25 tail band")
+     return len(reasons) >= 2, reasons
+@@ -342,6 +360,9 @@
+         if chain.get("data_provider") != "ALPACA_OPTIONS" or not options_desk._execution_grade_allowed(chain.get("data_quality")):
+             rejected.append({"ticker": ticker, "reason": "alpaca_execution_grade_chain_required"})
+             continue
++        if chain.get("ticker") != ticker:
++            rejected.append({"ticker": ticker, "reason": "chain_ticker_mismatch"})
++            continue
+         instrument = tail_contract_from_chain(chain)
+         if not instrument:
+             rejected.append({"ticker": ticker, "reason": "no_tail_contract"})
+@@ -349,6 +370,21 @@
+         passed, reasons = gate_check(row, pm, instrument, row.get("options") or {}, chain)
+         contracts = int(TAIL_SHOT_SIZE_USD // (_num(instrument.get("ask")) * 100)) if _num(instrument.get("ask")) > 0 else 0
+         blocked: list[str] = []
++        # Direction is a strategy thesis, not implied by selecting a call.
++        options = row.get("options") or {}
++        declared = [v for v in (row.get("direction"), pm.get("direction"),
++                    options.get("direction") if isinstance(options,dict) else options) if v is not None]
++        direction_ok = bool(declared) and all(isinstance(v, str) and v.upper() in {"BULL", "BULLISH"} for v in declared)
++        if not direction_ok:
++            blocked.append("bullish thesis absent, mixed or conflicting")
++        quote = _tail_stamp(instrument.get("quote_time"))
++        if not quote or (datetime.now(timezone.utc)-quote).total_seconds() > options_desk.OPTIONS_MAX_QUOTE_AGE_SECONDS:
++            blocked.append("contract quote timestamp missing, future or stale")
++        if instrument.get("provider_delta_present") is not True:
++            blocked.append("provider delta unavailable")
++        # Current data receipts do not establish independent directional
++        # support. Retain research, never mark an unproven shot fire-ready.
++        blocked.append("tail directional evidence is research-only")
+         if not passed:
+             blocked.append("tail gate requires 2+ exhibits")
+         if not options_desk.OPTIONS_EXECUTION_ENABLED:
+@@ -373,7 +409,11 @@
+                 "reasons": reasons,
+             },
+             "lane": "TAIL",
+-            "direction": "BULL",
++            "direction": "BULL" if direction_ok else "UNKNOWN",
++            "intended_direction": "BULL",
++            "catalyst_evidence": "UNVERIFIED",
++            "oi_wall_evidence": "UNVERIFIED",
++            "tail_evidence_version": 2,
+             "instrument": instrument,
+             "expiration": instrument.get("expiration"),
+             "contracts": contracts,
+@@ -566,22 +606,9 @@
+     candidate = await db.tail_hunter_candidates.find_one({"candidate_id": candidate_id}, {"_id": 0})
+     if not candidate:
+         return {"ok": False, "reason": "tail_candidate_not_found"}
+-    if not candidate.get("manual_fire_ready"):
++    if candidate.get("tail_evidence_version") != 2 or candidate.get("manual_fire_ready") is not True:
+         return {"ok": False, "reason": "tail_candidate_not_ready", "blocked": candidate.get("blocked_reasons"), "candidate": candidate}
+-    await db.options_desk_candidates.update_one({"candidate_id": candidate_id}, {"$set": candidate}, upsert=True)
+-    result = await options_desk.execute(candidate_id)
+-    if result.get("ok"):
+-        order_id = (result.get("order") or {}).get("id")
+-        marker = {
+-            "lane": "TAIL",
+-            "candidate.lane": "TAIL",
+-            "candidate.strategy_lane.lane": "TAIL_HUNTER",
+-            "tail_policy": policy(),
+-        }
+-        if order_id:
+-            await db.options_desk_orders.update_one({"order.id": order_id}, {"$set": marker})
+-        await log_activity(f"Tail Hunter order submitted: {candidate.get('ticker')} {candidate.get('instrument', {}).get('symbol')}", "success", result)
+-    return result
++    return {"ok": False, "reason": "tail_directional_evidence_research_only"}
+ 
+ 
+ async def _active_tail_trades() -> list[dict[str, Any]]:
+diff --git a/backend/services/trade_floor_learning.py b/backend/services/trade_floor_learning.py
+--- a/backend/services/trade_floor_learning.py
++++ b/backend/services/trade_floor_learning.py
+@@ -16,6 +16,7 @@
+ from typing import Any
+ 
+ from .db import get_db, log_activity, stamped
++from .option_flow_policy import ATTRIBUTION_POLICY, flow_contaminated, without_unverified_flow_labels
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -82,7 +83,7 @@
+ def score_from_weights(signals: list[str] | dict[str, Any], weights: dict[str, float]) -> float:
+     """Same key order, duplicate-list semantics and rounding as single scoring."""
+     keys = list(signals.keys()) if isinstance(signals, dict) else list(signals)
+-    return round(sum(weights.get(k, 0) for k in keys), 2)
++    return round(sum(weights.get(k, 0) for k in without_unverified_flow_labels(keys)), 2)
+ 
+ 
+ async def get_trade_score(signals: list[str] | dict[str, Any]) -> float:
+@@ -182,7 +183,7 @@
+     weights = await get_weights()
+     n_closed = await closed_trade_count()
+     p = await phase()
+-    combo_count = await db.tf_combo_stats.count_documents({})
++    combo_count = await db.tf_combo_stats.count_documents({"attribution_policy": ATTRIBUTION_POLICY})
+     inherited_count = sum(1 for w in weights.values() if w)
+     next_recal = await db.tf_recalibration_log.find_one(
+         {}, {"_id": 0}, sort=[("ran_at", -1)],
+@@ -212,7 +213,7 @@
+ async def combo_stats() -> list[dict[str, Any]]:
+     """All combo performance records derived from closed Trade Floor trades."""
+     db = get_db()
+-    return await db.tf_combo_stats.find({}, {"_id": 0}).sort("wins", -1).to_list(200)
++    return await db.tf_combo_stats.find({"attribution_policy": ATTRIBUTION_POLICY}, {"_id": 0}).sort("wins", -1).to_list(200)
+ 
+ 
+ async def recalibrate() -> dict[str, Any]:
+@@ -240,7 +241,8 @@
+         ]},
+     ), {"_id": 0}).to_list(1000)
+     combos: dict[tuple, dict[str, Any]] = {}
+-    for t in trades:
++    eligible_signal_trades = [t for t in trades if not flow_contaminated(t, "signal_combo")]
++    for t in eligible_signal_trades:
+         combo = tuple(sorted(t.get("signal_combo") or []))
+         if not combo:
+             continue
+@@ -260,6 +262,7 @@
+             {"combo": list(combo)},
+             {"$set": stamped({
+                 "combo": list(combo),
++                "attribution_policy": ATTRIBUTION_POLICY,
+                 "wins": s["wins"], "losses": s["losses"],
+                 "n": s["n"], "win_rate": round(s["wins"] / s["n"], 3),
+                 "avg_return_pct": round(avg, 2),
+@@ -307,7 +310,7 @@
+     proposal_errors = {}
+     for name, calculate, args in (
+         ("stop_engine", _propose_stop_engine, (trades,)),
+-        ("entry_price", _propose_entry_price, (trades,)),
++        ("entry_price", _propose_entry_price, (eligible_signal_trades,)),
+         ("phase_engine", _propose_phase_engine, ()),
+     ):
+         try:
+@@ -325,6 +328,8 @@
+         "changes": [], "proposed_changes": changes,
+         "proposals": proposals, "proposal_errors": proposal_errors,
+         "combos_with_data": len(combos),
++        "attribution_policy": ATTRIBUTION_POLICY,
++        "unverified_flow_observations": len(trades) - len(eligible_signal_trades),
+     }))
+     await log_activity(
+         f"Trade Floor SHADOW recalibration · {p} · {len(changes)} weight proposals, 0 applied", "info",
+@@ -411,6 +416,8 @@
+     db = get_db()
+     by_bucket: dict[tuple, dict[str, Any]] = {}
+     for t in trades:
++        if flow_contaminated(t, "signal_combo"):
++            continue
+         if not t.get("limit_price") or not t.get("ticker"):
+             continue
+         combo = "+".join(sorted(t.get("signal_combo") or []))
+@@ -474,6 +481,8 @@
+         return
+     buckets: dict[str, dict[str, Any]] = {}
+     for o in outcomes:
++        if flow_contaminated(o, "signal_combo"):
++            continue
+         key = "+".join(sorted(o.get("signal_combo") or []))
+         if not key:
+             continue
+diff --git a/backend/tests/test_learning_shadow.py b/backend/tests/test_learning_shadow.py
+--- a/backend/tests/test_learning_shadow.py
++++ b/backend/tests/test_learning_shadow.py
+@@ -69,7 +69,7 @@
+ 
+ def active_weights():
+     rows = []
+-    for key in ("insider_cluster_buy", "CALL_SWEEP", "DAY2_CONTINUATION"):
++    for key in ("insider_cluster_buy", "high_short_interest", "DAY2_CONTINUATION"):
+         cfg = engine.DEFAULT_WEIGHTS[key]
+         rows.append({
+             "_id": key, "weight_key": key, "current_value": cfg["value"] + 0.12345,
+@@ -104,7 +104,7 @@
+ def add_samples(db, count, *, matured=False, live=True):
+     date = datetime.now(timezone.utc).date().isoformat()
+     for i in range(count):
+-        for prefix, signal, ret in (("WIN", "insider_cluster_buy", 10.0), ("LOSS", "CALL_SWEEP", -10.0)):
++        for prefix, signal, ret in (("WIN", "insider_cluster_buy", 10.0), ("LOSS", "high_short_interest", -10.0)):
+             ticker = f"{prefix}{i}"
+             signals = [signal, "UNTRACKED_COMBO_SIGNAL"]
+             if live:
+@@ -148,9 +148,9 @@
+     assert report["trades_30d"] == (count * 2 if matured else 0)
+     assert result["trades"] == count * 2
+     assert report["proposed_changes"]["insider_cluster_buy"]["delta"] > 0
+-    assert report["proposed_changes"]["CALL_SWEEP"]["delta"] < 0
+-    assert report["proposed_changes"]["CALL_SWEEP"]["sample_count"] == count
+-    assert report["proposed_changes"]["CALL_SWEEP"]["basis"] == ("30d" if matured else "live")
++    assert report["proposed_changes"]["high_short_interest"]["delta"] < 0
++    assert report["proposed_changes"]["high_short_interest"]["sample_count"] == count
++    assert report["proposed_changes"]["high_short_interest"]["basis"] == ("30d" if matured else "live")
+     assert report["signal_stats"]["DAY2_CONTINUATION"]["count"] == count * 2
+     assert report["weights_snapshot"] == {r["weight_key"]: r["current_value"] for r in fake_db.learning_weights.rows}
+     assert report["proposed_weights_snapshot"] != report["weights_snapshot"]
+@@ -212,3 +212,39 @@
+     assert asyncio.run(engine.get_weights()) == {k: cfg["value"] for k, cfg in engine.DEFAULT_WEIGHTS.items()}
+     assert fake_db.learning_weights.writes
+     assert not fake_db.learning_runs.rows
++
++def test_flow_legacy_mixed_observations_are_quarantined_not_relabelled(fake_db):
++    from services.option_flow_policy import ATTRIBUTION_POLICY
++    add_samples(fake_db, 12, matured=True)
++    # 12 clean winners and 12 mixed losers; no reattribution to DAY2 or the
++    # nominally non-flow signal in the mixed packets.
++    for row in fake_db.signal_first_seen.rows:
++        if row.get("ticker", "").startswith("LOSS"):
++            row["first_signals"].append("call_sweep")
++    for row in fake_db.signal_performance.rows:
++        if row.get("ticker", "").startswith("LOSS"):
++            row["signals"].append("UNUSUAL_FLOW")
++    fake_db.learning_weights.rows.append({
++        "weight_key": "CALL_SWEEP", "current_value": 12, "min_value": 5, "max_value": 18,
++    })
++    before = encoded(fake_db.signal_performance.rows)
++    result = asyncio.run(engine.run_learning_cycle())
++    report = fake_db.learning_runs.rows[-1]
++    assert result["trades"] == 24 and result["win_rate"] == 0.5
++    assert report["unverified_flow_live_observations"] == report["unverified_flow_30d_observations"] == 12
++    assert report["signal_stats"]["DAY2_CONTINUATION"]["count"] == 12
++    assert report["signal_stats"]["CALL_SWEEP"] is None
++    assert report["signal_stats"]["high_short_interest"] is None
++    assert not {"CALL_SWEEP", "high_short_interest"} & set(result["proposed_changes"])
++    assert all(c["attribution_policy"] == ATTRIBUTION_POLICY for c in fake_db.combo_stats.rows)
++    assert all("high_short_interest" not in c["signal_combo"] for c in fake_db.combo_stats.rows)
++    preview = asyncio.run(engine.preview_learning_cycle())
++    by_key = {r["weight_key"]: r for r in preview["rows"]}
++    assert by_key["CALL_SWEEP"]["samples"] == 0
++    assert by_key["CALL_SWEEP"]["would_change"] is False
++    assert "Unsigned option activity" in by_key["CALL_SWEEP"]["blocked_reason"]
++    assert by_key["high_short_interest"]["samples"] == 0
++    stats = {r["signal"]:r for r in asyncio.run(engine.signal_lifetime_stats())}
++    assert stats["CALL_SWEEP"]["n"] == stats["high_short_interest"]["n"] == 0
++    assert encoded(fake_db.signal_performance.rows) == before
++    assert asyncio.run(engine.refresh_combo_stats_live()) >= 1
+diff --git a/backend/tests/test_options_desk_v2.py b/backend/tests/test_options_desk_v2.py
+--- a/backend/tests/test_options_desk_v2.py
++++ b/backend/tests/test_options_desk_v2.py
+@@ -473,21 +473,23 @@
+     import pandas as pd
+ 
+     expiry = (datetime.now(timezone.utc) + timedelta(days=14)).date().isoformat()
++    occ_date = expiry.replace("-", "")[2:]
+     chain = {
++        "ticker": "TEST",
+         "data_provider": "ALPACA_OPTIONS",
+         "data_feed": "indicative",
+         "data_quality": "EXECUTION_GRADE",
+         "expiration": expiry,
+         "calls": pd.DataFrame([
+-            {"contractSymbol": "TEST260821C00010000", "strike": 10, "bid": 0.85, "ask": 1.05, "delta": 0.18, "days_to_exp": 14, "openInterest": 400, "volume": 125, "impliedVolatility": 0.45},
+-            {"contractSymbol": "TEST260821C00012000", "strike": 12, "bid": 0.20, "ask": 0.60, "delta": 0.14, "days_to_exp": 14, "openInterest": 600, "volume": 130, "impliedVolatility": 0.55},
+-            {"contractSymbol": "TEST260821C00008000", "strike": 8, "bid": 1.80, "ask": 2.10, "delta": 0.55, "days_to_exp": 14, "openInterest": 600, "volume": 130, "impliedVolatility": 0.35},
++            {"contractSymbol": f"TEST{occ_date}C00010000", "expiration": expiry, "type": "C", "flowOiObserved": True, "flowVolumeObserved": True, "strike": 10, "bid": 0.85, "ask": 1.05, "delta": 0.18, "days_to_exp": 14, "openInterest": 400, "volume": 125, "impliedVolatility": 0.45},
++            {"contractSymbol": f"TEST{occ_date}C00012000", "expiration": expiry, "type": "C", "flowOiObserved": True, "flowVolumeObserved": True, "strike": 12, "bid": 0.20, "ask": 0.60, "delta": 0.14, "days_to_exp": 14, "openInterest": 600, "volume": 130, "impliedVolatility": 0.55},
++            {"contractSymbol": f"TEST{occ_date}C00008000", "expiration": expiry, "type": "C", "flowOiObserved": True, "flowVolumeObserved": True, "strike": 8, "bid": 1.80, "ask": 2.10, "delta": 0.55, "days_to_exp": 14, "openInterest": 600, "volume": 130, "impliedVolatility": 0.35},
+         ]),
+     }
+ 
+     contract = tail_hunter.tail_contract_from_chain(chain)
+ 
+-    assert contract["symbol"] == "TEST260821C00010000"
++    assert contract["symbol"] == f"TEST{occ_date}C00010000"
+     assert contract["contracts_at_budget"] == 1
+     assert contract["spread_pct"] == 19.05
+ 
+diff --git a/backend/tests/test_pharma_play_lineage.py b/backend/tests/test_pharma_play_lineage.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_pharma_play_lineage.py
+@@ -0,0 +1,87 @@
++from copy import deepcopy
++from types import SimpleNamespace
++import pytest
++from services import pharma
++from services.postgres_store import doc_key
++
++class Rows:
++    def __init__(self, rows):
++        self.rows = rows
++    def sort(self, *_args): return self
++    async def to_list(self, n): return deepcopy(self.rows[:n])
++
++class Collection:
++    def __init__(self, name, rows):
++        self.name = name
++        self.rows = rows
++        self.writes = 0
++    def find(self, q, projection=None):
++        return Rows([r for r in self.rows if all(r.get(k) == v for k,v in q.items())])
++    async def find_one(self, q, projection=None):
++        result = await self.find(q, projection).to_list(1)
++        return result[0] if result else None
++    async def update_one(self, q, update, **kw):
++        if await self.find_one(q) is None:
++            new = dict(q, **update["$setOnInsert"])
++            assert all(doc_key(self.name,r)!=doc_key(self.name,new) for r in self.rows)
++            self.rows.append(new)
++            self.writes += 1
++    async def delete_one(self, q):
++        for i,r in enumerate(self.rows):
++            if all(r.get(k)==v for k,v in q.items()):
++                self.rows.pop(i)
++                self.writes += 1
++                return
++
++def setup(monkeypatch, active, track):
++    db = SimpleNamespace(pharma_active_plays=Collection("pharma_active_plays",active),
++                         pharma_track_record=Collection("pharma_track_record",track))
++    monkeypatch.setattr(pharma,"get_db",lambda:db)
++    async def no_quote(*a, **k): raise AssertionError("Provider read forbidden")
++    monkeypatch.setattr(pharma.pricer,"batch_latest_closes",no_quote)
++    monkeypatch.setattr(pharma.pricer,"get_latest_close",no_quote)
++    return db
++
++@pytest.mark.asyncio
++async def test_legacy_gain_and_settlement_do_not_enter_verified_performance(monkeypatch):
++    active=[{"ticker":"FIX","source":"auto","entry_price":1,"gain_pct":80}]
++    history=[{"ticker":"FIX","source":"auto","entry_price":1,"exit_price":2,"realized_pct":100},
++             {"ticker":"OLD","source":"manual","entry_price":1,"exit_price":2,"realized_pct":100}]
++    db=setup(monkeypatch,active,history)
++    report=await pharma.track_record()
++    assert report["settled"]==report["winners"]==0
++    assert report["hit_rate"] is None and report["avg_unrealized_pct"] is None
++    assert report["unverified_closed"]==2
++    assert all(x["realized_pct"] is None for x in report["history"])
++    assert history[0]["realized_pct"]==100 and active[0]["gain_pct"]==80
++    assert not db.pharma_active_plays.writes and not db.pharma_track_record.writes
++
++@pytest.mark.asyncio
++async def test_manual_research_event_identity_and_return(monkeypatch):
++    db=setup(monkeypatch,[],[])
++    await pharma.add_manual_play("FIX","Drug A","2027-01-02",10)
++    await pharma.add_manual_play("FIX","Drug B","2027-01-02",20)
++    assert len(db.pharma_active_plays.rows)==2
++    assert not await pharma.close_play("FIX","2027-01-02",15)
++    assert await pharma.close_play("FIX","2027-01-02",15,drug="Drug A")
++    assert len(db.pharma_active_plays.rows)==1
++    assert db.pharma_active_plays.rows[0]["drug"]=="Drug B"
++    assert await pharma.close_play("FIX","2027-01-02",None,drug="Drug B")
++    report=await pharma.track_record()
++    assert report["settled"]==0
++    assert report["research_settled"]==report["research_winners"]==1
++    assert report["research_avg_return_pct"]==50
++    assert report["unverified_closed"]==1
++
++@pytest.mark.asyncio
++async def test_legacy_close_without_mongo_id_remains_unverified(monkeypatch):
++    db=setup(monkeypatch,[{"ticker":"FIX","drug":"Old","pdufa_date":"2027-01-02",
++                           "source":"auto","entry_price":10,"entry_date":"2026-12-30"}],[])
++    assert await pharma.close_play("FIX","2027-01-02",30,drug="Old")
++    assert not db.pharma_active_plays.rows
++    assert (await pharma.track_record())["research_settled"]==0
++
++@pytest.mark.parametrize("price",[0,-1,True,False,float("nan"),float("inf"),"bad"])
++def test_unusable_manual_price(price):
++    assert pharma._research_return(1,price) is None
++    assert pharma._research_return(price,1) is None
+diff --git a/backend/tests/test_pharma_score_evidence.py b/backend/tests/test_pharma_score_evidence.py
+--- a/backend/tests/test_pharma_score_evidence.py
++++ b/backend/tests/test_pharma_score_evidence.py
+@@ -156,7 +156,9 @@
+ 
+     assert {t:r["binary_event_score"] for t,r in by_ticker.items()} == {"FIX0":80,"FIX1":89,"FIX2":20,"FIX3":89}
+     assert calls == {"calendar":1,"trial":4,"insider":4,"short":4,"iv":4,"price":1,"options":3,"pm":3}
+-    assert writes == {"pdufa":10,"active":3}
++    assert writes == {"pdufa":10}
++    assert not active_rows and all(not row["auto_entered"] for row in rows)
++    assert sum(row["research_priority"] for row in rows) == 3
+     assert all(r["score_evidence"]["status"] == "PARTIAL_INPUTS" for r in rows)
+     evidence = by_ticker["FIX0"]["score_evidence"]
+     assert evidence["supplied_points"] == 60
+diff --git a/backend/tests/test_pharma_trial_status.py b/backend/tests/test_pharma_trial_status.py
+--- a/backend/tests/test_pharma_trial_status.py
++++ b/backend/tests/test_pharma_trial_status.py
+@@ -161,4 +161,6 @@
+     assert Counter(row["binary_event_score"] for row in rows)=={84:3,64:7}
+     assert set(routed)=={"FIX0","FIX1","FIX2"}
+     assert calls=={"calendar":1,"trial":10,"insider":10,"short":10,"iv":10,"price":1,"snapshot":3,"pm":3}
+-    assert writes=={"pdufa":16,"active":3}
++    assert writes=={"pdufa":16}
++    assert all(not row["auto_entered"] for row in rows)
++    assert sum(row["research_priority"] for row in rows)==3
+diff --git a/backend/tests/test_pm_learning_exact_return_join.py b/backend/tests/test_pm_learning_exact_return_join.py
+--- a/backend/tests/test_pm_learning_exact_return_join.py
++++ b/backend/tests/test_pm_learning_exact_return_join.py
+@@ -79,3 +79,34 @@
+     assert r["latest_decisions"][1]["outcome_return"] is None
+     assert r["authority"]=="RESEARCH_ONLY_CURRENT_RULE_RECONSTRUCTION"
+     assert len(c.calls)==1
++
++
++@pytest.mark.asyncio
++async def test_pm_signal_attribution_quarantines_original_mixed_packet_and_perf(monkeypatch):
++    raw = [result("A"), result("B"), result("C")]
++    raw[0]["signals"] = ["A", "CALL_SWEEP"]
++    reconstructed = [result("A"), result("B"), result("C")]
++    c=Collection([perf("A",ret=10),perf("B",ret=20,signals=["UNUSUAL_FLOW"]),perf("C",ret=-3)])
++    scans=Collection([{"finished_at":DATE+"T21:00:00Z","results":raw}])
++    monkeypatch.setattr(p,"get_db",lambda:SimpleNamespace(scan_results=scans,signal_performance=c))
++    monkeypatch.setattr(p.portfolio_manager,"evaluate_rows",Mock(return_value=reconstructed))
++    r=await p.status()
++    assert r["samples"]==3 and r["unverified_flow_observations"]==2
++    assert r["action_stats"][0]["samples"]==3
++    assert r["signal_stats"][0]["samples"]==1
++    assert r["signal_stats"][0]["avg_return"]==-3
++    assert len(c.calls)==1
++
++@pytest.mark.asyncio
++async def test_independent_specialist_is_not_quarantined_for_other_lane(monkeypatch):
++    raw = [result("A"), result("A","lottery")]
++    raw[0]["signals"] = ["A", "CALL_SWEEP"]
++    reconstructed = [result("A"), result("A","lottery")]
++    c=Collection([perf("A",ret=10),perf("A","lottery",ret=-3)])
++    scans=Collection([{"finished_at":DATE+"T21:00:00Z","results":raw}])
++    monkeypatch.setattr(p,"get_db",lambda:SimpleNamespace(scan_results=scans,signal_performance=c))
++    monkeypatch.setattr(p.portfolio_manager,"evaluate_rows",Mock(return_value=reconstructed))
++    r=await p.status()
++    assert r["samples"]==2 and r["unverified_flow_observations"]==1
++    assert r["signal_stats"][0]["samples"]==1
++    assert r["signal_stats"][0]["avg_return"]==-3
+diff --git a/backend/tests/test_strategy_calendar_cycle_read.py b/backend/tests/test_strategy_calendar_cycle_read.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_strategy_calendar_cycle_read.py
+@@ -0,0 +1,96 @@
++"""Both research lanes must use the exact same retained calendar generation."""
++import asyncio
++from copy import deepcopy
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import pytest
++from services import strategy_screeners as ss, pharma, lottery, scrapers, x_factor, pricer, discovery_evidence, stop_engine
++
++
++def install(monkeypatch, read):
++    monkeypatch.setattr(ss, "get_db", lambda: SimpleNamespace())
++    monkeypatch.setattr(ss, "_lottery_learned_config", AsyncMock(return_value=None))
++    monkeypatch.setattr(ss, "_earnings_rows", AsyncMock(return_value=[]))
++    monkeypatch.setattr(ss, "_sec_rows", AsyncMock(return_value=[]))
++    monkeypatch.setattr(lottery, "_fetch_finviz_url", AsyncMock(return_value=[]))
++    monkeypatch.setattr(scrapers, "fetch_finviz_high_short_interest", AsyncMock(return_value=[]))
++    monkeypatch.setattr(x_factor, "yahoo_trending_set", AsyncMock(return_value=set()))
++    monkeypatch.setattr(pharma, "get_pdufa_within_days", read)
++    monkeypatch.setattr(pricer, "batch_live_price_meta", AsyncMock(return_value={}))
++    monkeypatch.setattr(discovery_evidence, "refresh_marks", AsyncMock())
++    monkeypatch.setattr(discovery_evidence, "enrich", AsyncMock())
++    monkeypatch.setattr(stop_engine, "compute_stop", AsyncMock(side_effect=AssertionError("No usable mark")))
++    return {"scan":{"results":[]}, "lottery_result":{"candidates":[]}, "persist":False}
++
++
++def calendar(name):
++    return [{"ticker":name,"drug":"Drug X","pdufa_date":"2027-02-01","binary_event_score":73}]
++
++
++@pytest.mark.asyncio
++async def test_two_lanes_pin_successful_first_generation(monkeypatch):
++    read=AsyncMock(side_effect=[calendar("FIRST"),calendar("SECOND")])
++    payload=await ss.run_all(**install(monkeypatch,read))
++    assert read.await_count==1
++    assert {(r["ticker"],r["source_scan"]) for r in payload["candidates"]}=={
++        ("FIRST","options_event_defined_risk"),("FIRST","pharma_calendar")}
++    assert payload["summary"]["pm_routable"]==0
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("first",[RuntimeError("offline"),{"results":None},["not a row"]])
++async def test_failure_does_not_suppress_second_consumer_retry(monkeypatch,first):
++    read=AsyncMock(side_effect=[first,calendar("SECOND")])
++    payload=await ss.run_all(**install(monkeypatch,read))
++    assert read.await_count==2
++    assert [(r["ticker"],r["source_scan"]) for r in payload["candidates"]]==[("SECOND","pharma_calendar")]
++
++
++@pytest.mark.asyncio
++async def test_attached_pharma_is_not_substituted_for_retained_options_scope(monkeypatch):
++    read=AsyncMock(return_value=calendar("OPTIONS"))
++    payload=await ss.run_all(**install(monkeypatch,read),pharma_result={"results":calendar("PHARMA")})
++    assert read.await_count==1
++    assert {(r["ticker"],r["source_scan"]) for r in payload["candidates"]}=={
++        ("OPTIONS","options_event_defined_risk"),("PHARMA","pharma_calendar")}
++
++
++@pytest.mark.asyncio
++async def test_empty_snapshot_is_cached_and_fresh_next_cycle(monkeypatch):
++    read=AsyncMock(side_effect=[[], calendar("SECOND")])
++    args=install(monkeypatch,read)
++    assert not (await ss.run_all(**args))["candidates"]
++    assert read.await_count==1
++    assert len((await ss.run_all(**args))["candidates"])==2
++    assert read.await_count==2
++
++
++@pytest.mark.asyncio
++async def test_snapshot_nested_mutation_cannot_cross_lanes(monkeypatch):
++    data=[{"ticker":"FIRST","details":{"tags":["ORIGINAL"]}}]
++    read=AsyncMock(return_value=data)
++    monkeypatch.setattr(pharma,"get_pdufa_within_days",read)
++    context=ss._CalendarRead()
++    first=await context.get()
++    first[0]["details"]["tags"].append("MUTATION")
++    data[0]["details"]["tags"].append("NEW PROVIDER STATE")
++    assert (await context.get())[0]["details"]["tags"]==["ORIGINAL"]
++    read.assert_awaited_once_with(days=90)
++
++
++@pytest.mark.asyncio
++async def test_substage_timings_are_local_and_scope_is_explicit(monkeypatch):
++    read=AsyncMock(return_value=calendar("ONE"))
++    payload=await ss.run_all(**install(monkeypatch,read))
++    timing=payload["qualification_timing"]
++    assert timing["scope"]=="LOCAL_STRATEGY_QUALIFICATION_BEFORE_PERSISTENCE_NOT_PM_OR_FILL"
++    assert timing["options_native_enabled"] is True
++    assert timing["stages"]["options_discovery_and_contracts"]["rows"]==1
++    assert timing["stages"]["pharma_qualification"]["rows"]==1
++    assert timing["stages"]["deduplication"]["rows"]==2
++    assert all(v["elapsed_ms"]>=0 for v in timing["stages"].values())
++    assert abs(sum(v["elapsed_ms"] for v in timing["stages"].values())-timing["elapsed_ms"]) <10
++    payload=await ss.run_all(**install(monkeypatch,read),include_options_native=False)
++    assert "options_discovery_and_contracts" not in payload["qualification_timing"]["stages"]
++    assert payload["qualification_timing"]["options_native_enabled"] is False
+diff --git a/backend/tests/test_strategy_screeners.py b/backend/tests/test_strategy_screeners.py
+--- a/backend/tests/test_strategy_screeners.py
++++ b/backend/tests/test_strategy_screeners.py
+@@ -591,8 +591,8 @@
+         raise AssertionError("same-cycle Lottery result must not re-read mutable current state")
+ 
+     monkeypatch.setattr(lottery, "latest_dedicated_lottery", unexpected_latest)
+-    monkeypatch.setattr(strategy_screeners, "_independent_options_rows", lambda: asyncio.sleep(0, result=[]))
+-    monkeypatch.setattr(strategy_screeners, "_pharma_rows", lambda rows: asyncio.sleep(0, result=[]))
++    monkeypatch.setattr(strategy_screeners, "_independent_options_rows", lambda **kwargs: asyncio.sleep(0, result=[]))
++    monkeypatch.setattr(strategy_screeners, "_pharma_rows", lambda rows, **kwargs: asyncio.sleep(0, result=[]))
+     monkeypatch.setattr(strategy_screeners, "_earnings_rows", lambda rows: asyncio.sleep(0, result=[]))
+     monkeypatch.setattr(strategy_screeners, "_sec_rows", lambda: asyncio.sleep(0, result=[]))
+     monkeypatch.setattr(strategy_screeners, "_lottery_learned_config", lambda: asyncio.sleep(0, result=None))
+diff --git a/backend/tests/test_tail_display_receipts.py b/backend/tests/test_tail_display_receipts.py
+--- a/backend/tests/test_tail_display_receipts.py
++++ b/backend/tests/test_tail_display_receipts.py
+@@ -91,14 +91,14 @@
+     db=fixture(monkeypatch,clock)
+     db.scan_results.find_one.return_value={"finished_at":clock.stamp,"results":[{"ticker":"AAA"}]}
+     pm.evaluate_rows.return_value=[{"ticker":"AAA","action":"WATCH","pm_score":80}]
+-    options_engine.get_options_data.return_value={"data_provider":"ALPACA_OPTIONS","data_quality":"EXECUTION_GRADE"}
++    options_engine.get_options_data.return_value={"ticker":"AAA","data_provider":"ALPACA_OPTIONS","data_quality":"EXECUTION_GRADE"}
+     monkeypatch.setattr(options_desk,"_execution_grade_allowed",lambda _:True)
+     monkeypatch.setattr(options_desk,"OPTIONS_EXECUTION_ENABLED",True)
+     monkeypatch.setattr(options_desk,"paper_only",lambda:True)
+     monkeypatch.setattr(t,"tail_contract_from_chain",lambda _:{"symbol":clock.symbol,"contractSymbol":clock.symbol,"expiration":clock.exp,"type":"C","ask":.5})
+     monkeypatch.setattr(t,"gate_check",lambda *a:(True,["one","two"]))
+     r=await t.build_tail_candidates()
+-    assert r["display_build_receipt"]["saved"] is True and r["candidates"][0]["manual_fire_ready"] is True
++    assert r["display_build_receipt"]["saved"] is True and r["candidates"][0]["manual_fire_ready"] is False
+     rows=db.tail_hunter_candidates.insert_many.call_args.args[0]
+     assert rows[0]["contracts"]==2
+     db.tail_hunter_candidates.find.return_value.sort.return_value.to_list.return_value=rows
+diff --git a/backend/tests/test_tail_source_evidence.py b/backend/tests/test_tail_source_evidence.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_tail_source_evidence.py
+@@ -0,0 +1,95 @@
++from datetime import datetime, timedelta, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pandas as pd
++import pytest
++from services import tail_hunter as t, options_desk, options_engine, portfolio_manager
++
++def fixture_chain(ticker="AAA", now=None):
++    now = now or datetime.now(timezone.utc)
++    expiry = (now.date()+timedelta(days=14))
++    sym = f"{ticker}{expiry:%y%m%d}C00010000"
++    return {"ticker":ticker, "data_provider":"ALPACA_OPTIONS", "data_quality":"EXECUTION_GRADE",
++            "data_feed":"opra","price":9,"iv_rank":20, "expiration":expiry.isoformat(),
++            "calls":pd.DataFrame([{"contractSymbol":sym, "type":"C","expiration":expiry.isoformat(),
++              "strike":10,"bid":.45,"ask":.5,"delta":.18,"deltaSource":"alpaca_greeks",
++              "days_to_exp":14,"volume":100,"openInterest":200,"flowVolumeObserved":True,
++              "flowOiObserved":True,"quoteTime":now.isoformat()}])}
++
++@pytest.mark.parametrize("changes", [
++    {"type":"P"},{"delta":-.18},{"strike":11},{"bid":.6},{"days_to_exp":19},
++    {"expiry":"bad","expiration":"2030-01-01"},{"contractSymbol":"OTHER260101C00010000"},
++    {"openInterest":200.5,"volume":100.5},{"flowOiObserved":False,"flowVolumeObserved":False},
++    {"openInterest":float("inf"),"volume":-100},
++])
++def test_contract_identity_counts_and_non_crossed_quote(changes):
++    chain=fixture_chain()
++    chain["calls"]=pd.DataFrame([{**chain["calls"].iloc[0].to_dict(),**changes}])
++    assert t.tail_contract_from_chain(chain) is None
++
++def test_duplicate_occ_is_not_a_second_independent_contract():
++    chain=fixture_chain()
++    chain["calls"]=pd.concat([chain["calls"],chain["calls"]])
++    assert t.tail_contract_from_chain(chain) is None
++
++def test_goes_from_estimate_to_unknown_not_bullish_exhibit():
++    now=datetime.now(timezone.utc)
++    target=(now.date()+timedelta(days=12)).isoformat()
++    row={"ticker":"AAA", "time_target":{"target_date":target,"catalyst_date_verified":False}}
++    chain=fixture_chain()
++    chain["calls"]=pd.concat([chain["calls"], pd.DataFrame([{"strike":11,"openInterest":0}])])
++    passed,reasons=t.gate_check(row,{},{"delta":.18},{},chain)
++    assert passed and len(reasons)==2  # IV and delta only; descriptive
++    assert not any("catalyst" in r or "OI" in r for r in reasons)
++    assert not t._has_oi_wall(chain)
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("direction,delta_source,quote",[
++    ("BEAR","alpaca_greeks","fresh"),("MIXED","alpaca_greeks","fresh"),
++    ({"unexpected":"BULL"},"alpaca_greeks","fresh"),("BULL","unavailable","fresh"),
++    ("BULL","alpaca_greeks","stale"),("BULL","alpaca_greeks","future"),
++    ("BULL","alpaca_greeks","fresh"),
++])
++async def test_current_builder_keeps_discovery_but_not_fire_authority(monkeypatch,direction,delta_source,quote):
++    now=datetime.now(timezone.utc)
++    row={"ticker":"AAA","options":{"direction":direction},"score":80,
++         "time_target":{"target_date":(now.date()+timedelta(days=12)).isoformat()}}
++    chain=fixture_chain(now=now)
++    if quote!="fresh":
++        chain["calls"].loc[0,"quoteTime"]=(now + timedelta(days=1 if quote=="future" else -1)).isoformat()
++    chain["calls"].loc[0,"deltaSource"]=delta_source
++    db=SimpleNamespace(scan_results=SimpleNamespace(find_one=AsyncMock(return_value={"finished_at":now.isoformat(),"results":[row]})),
++        tail_hunter_candidates=SimpleNamespace(delete_many=AsyncMock(),insert_many=AsyncMock()),
++        bot_state=SimpleNamespace(update_one=AsyncMock()))
++    monkeypatch.setattr(t,"get_db",lambda:db)
++    monkeypatch.setattr(portfolio_manager,"evaluate_rows",lambda *a,**kw:[{"ticker":"AAA","action":"WATCH","pm_score":80}])
++    monkeypatch.setattr(options_engine,"get_options_data",AsyncMock(return_value=chain))
++    monkeypatch.setattr(options_desk,"OPTIONS_EXECUTION_ENABLED",True)
++    monkeypatch.setattr(options_desk,"paper_only",lambda:True)
++    r=await t.build_tail_candidates(persist=False)
++    assert r["summary"]["candidates"]==1 and r["summary"]["ready"]==0
++    c=r["candidates"][0]
++    assert c["instrument"]["symbol"]==chain["calls"].iloc[0]["contractSymbol"]
++    assert "tail directional evidence is research-only" in c["blocked_reasons"]
++    if direction!="BULL":
++        assert c["direction"]=="UNKNOWN"
++    if quote!="fresh":
++        assert "contract quote timestamp missing, future or stale" in c["blocked_reasons"]
++    if delta_source=="unavailable":
++        assert "provider delta unavailable" in c["blocked_reasons"]
++    options_engine.get_options_data.assert_awaited_once()
++    db.tail_hunter_candidates.insert_many.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_legacy_ready_packet_cannot_bypass_research_gate(monkeypatch):
++    db=SimpleNamespace(tail_hunter_candidates=SimpleNamespace(find_one=AsyncMock(return_value={"manual_fire_ready":True})),
++                       options_desk_candidates=SimpleNamespace(update_one=AsyncMock()))
++    monkeypatch.setattr(t,"get_db",lambda:db)
++    monkeypatch.setattr(t,"_active_tail_count",AsyncMock(return_value=0))
++    monkeypatch.setattr(t,"_shots_this_week",AsyncMock(return_value=0))
++    monkeypatch.setattr(options_desk,"options_execution_enabled",lambda:True)
++    monkeypatch.setattr(options_desk,"execute",AsyncMock())
++    r=await t.execute_tail("old")
++    assert not r["ok"]
++    db.options_desk_candidates.update_one.assert_not_awaited()
++    options_desk.execute.assert_not_awaited()
+diff --git a/backend/tests/test_weekly_learning_shadow.py b/backend/tests/test_weekly_learning_shadow.py
+--- a/backend/tests/test_weekly_learning_shadow.py
++++ b/backend/tests/test_weekly_learning_shadow.py
+@@ -265,3 +265,29 @@
+     assert result["applied"] is False
+     assert db.ll_learned_config.rows == []
+     assert not db.ll_learned_config.writes
++
++
++def test_floor_legacy_flow_combo_quarantined_without_losing_actual_returns(db):
++    from services.option_flow_policy import ATTRIBUTION_POLICY
++    floor_samples(db, 30)
++    for r in db.tf_trades.rows[:20]:
++        r["signal_combo"].append("CALL_SWEEP")
++    for r in db.tf_phase_outcomes.rows[:20]:
++        r["signal_combo"].append("UNUSUAL_FLOW")
++    db.tf_combo_stats.rows.append({"combo":["SIGNAL"], "n":30, "wins":30})
++    # Unversioned aggregate is not a verified current cohort.
++    assert asyncio.run(floor.combo_stats()) == []
++    before = encoded(db.tf_trades.rows)
++    result = asyncio.run(floor.recalibrate())
++    report = db.tf_recalibration_log.rows[-1]
++    assert report["closed_trades"] == 30
++    assert report["unverified_flow_observations"] == 20
++    assert all("CALL_SWEEP" not in c.get("combo",[]) for c in db.tf_combo_stats.rows)
++    stats = asyncio.run(floor.combo_stats())
++    assert len(stats) == 1 and stats[0]["n"] == 10
++    assert stats[0]["attribution_policy"] == ATTRIBUTION_POLICY
++    assert all(c["signal"] != "CALL_SWEEP" for c in report["proposed_changes"])
++    assert all("CALL_SWEEP" not in k for k in report["proposals"]["entry_price"]["proposed"])
++    assert all("UNUSUAL_FLOW" not in c["combo"] for c in report["proposals"]["phase_engine"]["changes"])
++    assert encoded(db.tf_trades.rows) == before
++    assert floor.score_from_weights(["SIGNAL","CALL_SWEEP","unusual_flow"], {"SIGNAL": 7,"CALL_SWEEP":12,"unusual_flow":5}) == 7
+diff --git a/frontend/src/components/PharmaPage.jsx b/frontend/src/components/PharmaPage.jsx
+--- a/frontend/src/components/PharmaPage.jsx
++++ b/frontend/src/components/PharmaPage.jsx
+@@ -202,11 +202,11 @@
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label="PDUFA - 90D" value={loaded.pdufa ? pdufa.length : "-"} sub={`${count(calendar?.summary?.events)} FDA MONTH`} color={accent} accentBar />
+         <Stat label="CATALYST SHOCKS" value={loaded.shocks ? shocks.length : "-"} sub={`${loaded.shocks ? shocks.filter(s => Number(s.shock_score) >= 75).length : "-"} HOT`} color="#fb7185" />
+-        <Stat label="STRONG >=80" value={loaded.pdufa || Array.isArray(calendar?.events) ? summary.counts.STRONG || 0 : "-"} sub="AUTO-ENTER" color={TIER_COLOR.STRONG} />
++        <Stat label="STRONG >=80" value={loaded.pdufa || Array.isArray(calendar?.events) ? summary.counts.STRONG || 0 : "-"} sub="RESEARCH ONLY" color={TIER_COLOR.STRONG} />
+         <Stat label="WATCH >=65" value={loaded.pdufa || Array.isArray(calendar?.events) ? summary.counts.WATCH || 0 : "-"} sub="MONITORING" color={TIER_COLOR.WATCH} />
+         <Stat label="ACTIVE PLAYS" value={loaded.active ? active.length : "-"} sub={`${count(track.open)} OPEN`} color={accent2} />
+-        <Stat label="HIT RATE" value={number(track.hit_rate) != null ? `${(number(track.hit_rate) * 100).toFixed(0)}%` : "-"} sub={`${count(track.winners)}/${count(track.settled)} SETTLED`} color="#4ade80" />
+-        <Stat label="UNREALIZED P&L" value={fmtSigned(track.avg_unrealized_pct)} sub="AVG OPEN" color={number(track.avg_unrealized_pct) == null ? muted : track.avg_unrealized_pct >= 0 ? "#4ade80" : "#f87171"} />
++        <Stat label="HIT RATE" value="-" sub="BROKER OUTCOMES UNVERIFIED" color={muted} />
++        <Stat label="UNREALIZED P&L" value="-" sub="NO BROKER RECEIPTS" color={muted} />
+       </div>
+ 
+       <div style={pharmaTabBar}>
+@@ -236,11 +236,11 @@
+       ) : activeTab === "TRACK_RECORD" ? (
+         <div style={gridTwo}>
+           <Card title={`ACTIVE PLAYS - ${loaded.active ? active.length : "-"} OPEN`} accentColor={accent2}>
+-            {!active.length ? <div style={{ color: muted, padding: 20 }}>{loaded.active ? "No active plays yet. Plays scoring >= 80 auto-enter; everything else is manual." : "Active plays unavailable."}</div> : <ActiveTable rows={active} />}
++            {!active.length ? <div style={{ color: muted, padding: 20 }}>{loaded.active ? "No research observations yet. Strong scores are discovery only; no automatic entries." : "Active plays unavailable."}</div> : <ActiveTable rows={active} />}
+           </Card>
+ 
+-          <Card title={`PHARMA TRACK RECORD - ${count(track.settled)} SETTLED - ISOLATED`} accentColor="#4ade80">
+-            {!rows(track.history).length ? <div style={{ color: muted, padding: 20 }}>{loaded.track ? "No closed plays yet. Track record is isolated from main P&L." : "Track record unavailable."}</div> : <TrackTable rows={rows(track.history)} />}
++          <Card title={`PHARMA TRACK RECORD - RESEARCH ONLY`} accentColor="#4ade80">
++            {!rows(track.history).length ? <div style={{ color: muted, padding: 20 }}>{loaded.track ? "No archived research observations. Broker returns are not available." : "Track record unavailable."}</div> : <TrackTable rows={rows(track.history)} />}
+           </Card>
+         </div>
+       ) : (
+@@ -534,14 +534,14 @@
+ function ActiveTable({ rows }) {
+   return (
+     <div style={tableViewport} role="region" aria-label="Active pharma plays" tabIndex={0}><table style={tableStyle}>
+-      <thead><tr><th style={th}>SOURCE</th><th style={th}>TICKER</th><th style={th}>DRUG</th><th style={th}>PDUFA</th><th style={th}>P&L</th><th style={th}>SCORE</th></tr></thead>
++      <thead><tr><th style={th}>SOURCE</th><th style={th}>TICKER</th><th style={th}>DRUG</th><th style={th}>PDUFA</th><th style={th}>OUTCOME STATUS</th><th style={th}>SCORE</th></tr></thead>
+       <tbody>{rows.map((p, i) => (
+-        <tr key={`${p.ticker}-${p.pdufa_date || i}`} className="row-hover" style={{ borderTop: hairline }}>
++        <tr key={`${p.ticker}-${p.drug}-${p.pdufa_date || i}-${i}`} className="row-hover" style={{ borderTop: hairline }}>
+           <td style={td}>{String(p.source || "UNKNOWN").toUpperCase()}</td>
+           <td style={{ ...td, color: accent, fontWeight: 700 }}>${p.ticker}</td>
+           <td style={td}>{p.drug}</td>
+           <td style={td}>{p.pdufa_date}</td>
+-          <td style={{ ...td, color: number(p.gain_pct) == null ? muted : p.gain_pct >= 0 ? "#4ade80" : "#f87171", fontWeight: 700 }}>{fmtSigned(p.gain_pct)}</td>
++          <td style={{ ...td, color: muted }}>{p.outcome_status === "MANUAL_RESEARCH" ? "MANUAL RESEARCH" : "LEGACY UNVERIFIED"}</td>
+           <td style={{ ...td, color: scoreColor(p.entry_score), fontWeight: 700 }}>{fixed(p.entry_score)}/100</td>
+         </tr>
+       ))}</tbody>
+@@ -552,15 +552,15 @@
+ function TrackTable({ rows }) {
+   return (
+     <div style={tableViewport} role="region" aria-label="Pharma track record" tabIndex={0}><table style={tableStyle}>
+-      <thead><tr><th style={th}>TICKER</th><th style={th}>DRUG</th><th style={th}>PDUFA</th><th style={th}>ENTRY</th><th style={th}>EXIT</th><th style={th}>REALIZED</th></tr></thead>
++      <thead><tr><th style={th}>TICKER</th><th style={th}>DRUG</th><th style={th}>PDUFA</th><th style={th}>ENTRY</th><th style={th}>EXIT</th><th style={th}>HYPOTHETICAL RETURN</th></tr></thead>
+       <tbody>{rows.map((r, i) => (
+-        <tr key={`${r.ticker}-${r.exit_date || r.pdufa_date || i}`} className="row-hover" style={{ borderTop: hairline }}>
++        <tr key={`${r.ticker}-${r.drug}-${r.exit_date || r.pdufa_date || i}-${i}`} className="row-hover" style={{ borderTop: hairline }}>
+           <td style={{ ...td, color: accent, fontWeight: 700 }}>${r.ticker}</td>
+           <td style={td}>{r.drug}</td>
+           <td style={td}>{r.pdufa_date}</td>
+           <td style={td}>{number(r.entry_price) != null ? `$${fixed(r.entry_price, 2)}` : "-"}</td>
+           <td style={td}>{number(r.exit_price) != null ? `$${fixed(r.exit_price, 2)}` : "-"}</td>
+-          <td style={{ ...td, color: number(r.realized_pct) == null ? muted : r.realized_pct >= 0 ? "#4ade80" : "#f87171", fontWeight: 700 }}>{fmtSigned(r.realized_pct)}</td>
++          <td style={{ ...td, color: muted }}>{r.outcome_status === "MANUAL_RESEARCH" && number(r.research_return_pct) != null ? `${fmtSigned(r.research_return_pct)} (USER INPUT)` : "UNVERIFIED"}</td>
+         </tr>
+       ))}</tbody>
+     </table></div>
+diff --git a/frontend/src/components/PharmaTabDisplayAudit.test.jsx b/frontend/src/components/PharmaTabDisplayAudit.test.jsx
+--- a/frontend/src/components/PharmaTabDisplayAudit.test.jsx
++++ b/frontend/src/components/PharmaTabDisplayAudit.test.jsx
+@@ -137,3 +137,15 @@
+   expect(container.textContent).toContain("AdCom prior · input unavailable");
+   expect(container.textContent).toContain("Uncalibrated • research only");
+ });
++
++test("legacy hypothetical pharma outcomes never appear as broker P&L", async () => {
++  fixtures["/pharma/active"] = { plays: [{ ticker: "OLD", source: "auto", gain_pct: 111 }] };
++  fixtures["/pharma/track_record"] = { hit_rate: 1, winners: 9, settled: 9, avg_unrealized_pct: 111,
++    history: [{ ticker: "OLD", realized_pct: 111 }, { ticker: "NEW", outcome_status: "MANUAL_RESEARCH", research_return_pct: 25 }] };
++  await act(async () => root.render(<PharmaPage />));
++  expect(container.textContent).not.toContain("100%");
++  await clickText("Track Record");
++  expect(container.textContent).not.toContain("111");
++  expect(container.textContent).toContain("LEGACY UNVERIFIED");
++  expect(container.textContent).toContain("USER INPUT");
++});
