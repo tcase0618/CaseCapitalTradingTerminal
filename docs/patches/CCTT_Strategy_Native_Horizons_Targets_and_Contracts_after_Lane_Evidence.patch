@@ -1,0 +1,781 @@
+diff --git a/backend/research/discovery_strategy_outcomes.py b/backend/research/discovery_strategy_outcomes.py
+--- a/backend/research/discovery_strategy_outcomes.py
++++ b/backend/research/discovery_strategy_outcomes.py
+@@ -3,6 +3,7 @@
+ from collections import defaultdict
+ from datetime import datetime, timezone
+ from statistics import mean
++import math
+ 
+ 
+ def stamp(value):
+@@ -12,7 +13,37 @@
+     return value.astimezone(timezone.utc)
+ 
+ 
+-def analyze(discoveries, books, sessions, asof):
++def validated_books(books):
++    """Reject malformed prices rather than turning an invalid bar into a return."""
++    clean = {}
++    invalid = 0
++    for ticker, book in books.items():
++        clean[ticker] = {}
++        for day, bar in book.items():
++            try:
++                if not isinstance(bar, dict) or any(isinstance(bar.get(k), bool) for k in ("open", "high", "low", "close")):
++                    raise ValueError("invalid_bar")
++                values = {k: float(bar[k]) for k in ("open", "high", "low", "close")}
++                if not all(math.isfinite(v) and v > 0 for v in values.values()) or not values["low"] <= min(values["open"],values["close"]) <= max(values["open"],values["close"]) <= values["high"]:
++                    raise ValueError("invalid_bar")
++            except (TypeError, ValueError, KeyError, OverflowError):
++                invalid += 1
++                continue
++            clean[ticker][day] = values
++    return clean, invalid
++
++
++def analyze(discoveries, books, sessions, asof, *, horizons=(1, 3, 5, 10), _validated=False):
++    if not _validated:
++        books, invalid_bars = validated_books(books)
++    else:
++        invalid_bars = None
++    sessions = sorted(sessions, key=lambda s: s["open"])
++    if len({s["day"] for s in sessions}) != len(sessions) or any(s["open"] >= s["close"] for s in sessions) or any(a["close"] >= b["open"] for a,b in zip(sessions,sessions[1:])):
++        raise ValueError("ambiguous_session_calendar")
++    horizons = tuple(sorted(set(horizons)))
++    if not horizons or any(isinstance(h, bool) or not isinstance(h,int) or h <= 0 for h in horizons):
++        raise ValueError("invalid_horizons")
+     first = {}
+     for row in sorted(
+         discoveries,
+@@ -26,12 +57,11 @@
+             continue
+         entry = row.get("price")
+         try:
+-            entry = float(entry) if entry is not None else None
+-            import math
++            entry = float(entry) if entry is not None and not isinstance(entry, bool) else None
+ 
+             if entry is not None and (not math.isfinite(entry) or entry <= 0):
+                 entry = None
+-        except (TypeError, ValueError):
++        except (TypeError, ValueError, OverflowError):
+             entry = None
+         future = [s for s in sessions if s["open"] > at]
+         outcomes = {}
+@@ -51,7 +81,7 @@
+                     result.append("IN_WINDOW_PRICE_BASIS_REQUIRES_REVIEW")
+                 previous = b["close"]
+             return sorted(set(result))
+-        for horizon in (1, 3, 5, 10):
++        for horizon in horizons:
+             window = future[:horizon]
+             if (
+                 len(window) != horizon
+@@ -86,7 +116,7 @@
+             {
+                 **row,
+                 "entry_mark": entry,
+-                "basis_flags": window_flags(future[:10]),
++                "basis_flags": window_flags(future[:max(horizons)]),
+                 "latest_basis_flags": window_flags(mature),
+                 "outcomes": outcomes,
+                 "latest_close": latest_close,
+@@ -104,8 +134,8 @@
+         grouped[row["strategy_id"]].append(row)
+     summary = {}
+     for strategy, rows in grouped.items():
+-        horizons = {}
+-        for horizon in ("1", "3", "5", "10"):
++        horizon_summary = {}
++        for horizon in map(str,horizons):
+             groups = {}
+             for basis in ("scan_mark_net_pct", "next_open_net_pct"):
+                 selected = [
+@@ -133,7 +163,7 @@
+                     "unflagged_n": len(unflagged),
+                     "unflagged_mean_pct": mean(unflagged) if unflagged else None,
+                 }
+-            horizons[horizon] = groups
++            horizon_summary[horizon] = groups
+         latest = [
+             r["scan_mark_to_latest_net_pct"]
+             for r in rows
+@@ -143,7 +173,7 @@
+             "unique_first_discoveries": len(rows),
+             "recorded_mark_known": sum(r["entry_mark"] is not None for r in rows),
+             "basis_flagged": sum(bool(r["basis_flags"]) for r in rows),
+-            "horizons": horizons,
++            "horizons": horizon_summary,
+             "mark_to_latest": {
+                 "n": len(latest),
+                 "mean_pct": mean(latest) if latest else None,
+@@ -155,6 +185,7 @@
+         "asof": asof.isoformat(),
+         "entry_definition": "first retained ticker/strategy discovery, not unique portfolio positions",
+         "cost_pct": 1.0,
++        "invalid_bars_excluded": invalid_bars,
+         "notional_example": 6,
+         "ratchet_replayed": False,
+         "execution_changed": False,
+diff --git a/backend/research/strategy_cohort_study.py b/backend/research/strategy_cohort_study.py
+--- a/backend/research/strategy_cohort_study.py
++++ b/backend/research/strategy_cohort_study.py
+@@ -3,9 +3,24 @@
+ from collections import defaultdict
+ from statistics import mean, median
+ 
+-from .discovery_strategy_outcomes import analyze, stamp
++from .discovery_strategy_outcomes import analyze, stamp, validated_books
+ 
+-VERSION = "equity-strategy-case-studies-v1"
++VERSION = "equity-strategy-case-studies-v2"
++HORIZONS = (1, 2, 3, 5, 10)
++
++
++def native_daily_horizons(strategy_id):
++    # A next-day-open study cannot evaluate an intraday reclaim or an actual
++    # option contract/event payoff. Keep comparisons as diagnostics only.
++    from services.strategy_lifecycle import CONTRACTS
++    contract = CONTRACTS.get(strategy_id)
++    if not contract or contract.get("overnight_allowed") is not True or strategy_id.startswith("options_") or strategy_id == "pharma_calendar":
++        return ()
++    if strategy_id == "CORE":
++        return (10,)  # this study lacks the rest of Core's 10–40-session horizon
++    max_sessions = contract.get("max_hold_sessions")
++    return tuple(h for h in HORIZONS if isinstance(max_sessions,int) and h <= max_sessions)
++
+ 
+ 
+ def metrics(rows, cost_pct=1):
+@@ -39,7 +54,9 @@
+ 
+ 
+ def study(discoveries, books, sessions, asof, catalog):
+-    base = analyze(discoveries, books, sessions, asof)
++    books, invalid_bars = validated_books(books)
++    sessions = sorted(sessions, key=lambda s: s["open"])
++    base = analyze(discoveries, books, sessions, asof, horizons=HORIZONS, _validated=True)
+     grouped = defaultdict(list)
+     seed = []
+     for row in base["rows"]:
+@@ -54,7 +71,7 @@
+         first_rebound = []
+         unknown = 0
+         peaks = []
+-        for hold in (1, 3, 5, 10):
++        for hold in HORIZONS:
+             included = []
+             for r in rows:
+                 o = r["outcomes"][str(hold)]
+@@ -113,10 +130,12 @@
+             by_hold[str(hold)]["all"] = metrics(included)
+             by_hold[str(hold)]["stress_250bps"] = metrics(included, 2.5)
+             by_hold[str(hold)]["low_cost_25bps"] = metrics(included, 0.25)
++        native = native_daily_horizons(sid)
+         supported = [
+             h
+             for h in by_hold
+-            if (by_hold[h]["train"].get("n") or 0) >= 30
++            if int(h) in native
++            and (by_hold[h]["train"].get("n") or 0) >= 30
+             and (by_hold[h]["train"].get("entry_days") or 0) >= 10
+             and (by_hold[h]["train"].get("tickers") or 0) >= 15
+             and (by_hold[h]["train"].get("mean_net_pct") or 0) > 1.5
+@@ -129,6 +148,9 @@
+         reports[sid] = {
+             "source_unique_tickers": len(rows),
+             "hold_comparisons": by_hold,
++            "native_daily_comparison_horizons": list(native),
++            "non_native_diagnostic_horizons": [h for h in HORIZONS if h not in native],
++            "native_horizon_status": "PARTIAL_DAILY_PROXY" if native else "NATIVE_OUTCOME_NOT_MEASURABLE_WITH_NEXT_OPEN_DAILY_BARS",
+             "first_rebound": {
+                 "all": metrics(first_rebound),
+                 "stress_250bps": metrics(first_rebound, 2.5),
+@@ -168,6 +190,7 @@
+         "entry": "first_retained_ticker_strategy_discovery_then_next_regular_open",
+         "cohort_definition": "strategy-first discovery, not the original pooled 105 first-PM-alert cohort",
+         "cost_bps": [25, 100, 250],
++        "invalid_bars_excluded": invalid_bars,
+         "research_only": True,
+         "execution_effect": "none",
+         "automatic_promotion": False,
+diff --git a/backend/services/options_engine.py b/backend/services/options_engine.py
+--- a/backend/services/options_engine.py
++++ b/backend/services/options_engine.py
+@@ -96,11 +96,13 @@
+         return default
+ 
+ 
+-def _days_to_expiration(expiration: Any) -> int:
+-    try:
+-        return max(0, (datetime.fromisoformat(str(expiration)).date() - date.today()).days)
+-    except Exception:
+-        return 30
++def _days_to_expiration(expiration: Any, *, today: date | None = None) -> int | None:
++    try:
++        if not isinstance(expiration, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", expiration):
++            return None
++        return (date.fromisoformat(expiration) - (today or date.today())).days
++    except (TypeError, ValueError, OverflowError):
++        return None
+ 
+ 
+ # Provider access is async or isolated behind provider adapters.
+@@ -516,7 +518,9 @@
+     liquidity_ok = oi >= policy.min_open_interest or volume >= policy.min_volume_when_low_oi
+     delta = abs(_safe_float(row.get("delta")))
+     return (
+-        premium >= policy.min_premium
++        _safe_float(row.get("bid_safe")) > 0
++        and _safe_float(row.get("ask_safe")) >= _safe_float(row.get("bid_safe"))
++        and premium >= policy.min_premium
+         and premium * 100 <= float(budget)
+         and spread <= policy.max_spread_abs
+         and spread_pct <= max_spread_pct
+@@ -546,9 +550,45 @@
+             return None
+ 
+         df = df.copy()
++        # A selected contract must be the exact OCC instrument represented by
++        # its row. Missing/expired dates and a mismatched expiry, strike,
++        # right or underlying are not a 30-day default.
++        today = date.today()
++        root = str(chain_data.get("ticker") or "").upper()
++        def bound(row):
++            parsed = _parse_occ_symbol(row.get("contractSymbol"))
++            strike = _safe_float(row.get("strike"))
++            expiration = row.get("expiration")
++            dte = _days_to_expiration(expiration, today=today)
++            return bool(parsed and dte is not None and dte >= 0
++                        and (not root or parsed["root"] == root)
++                        and parsed["type"] == ("C" if is_call else "P")
++                        and parsed["expiration"] == expiration
++                        and strike > 0 and parsed["strike"] == strike)
++        df = df[df.apply(bound, axis=1)].copy()
++        if df.empty:
++            return None
++        window = chain_data.get("expiration_window")
++        ideal_dte = 35.0
++        if window is not None:
++            if not isinstance(window, dict):
++                return None
++            lo = _days_to_expiration(window.get("gte"), today=today)
++            hi = _days_to_expiration(window.get("lte"), today=today)
++            if lo is None or hi is None or hi < lo:
++                return None
++            dtes = df["expiration"].apply(lambda v: _days_to_expiration(v, today=today))
++            df = df[(dtes >= lo) & (dtes <= hi)].copy()
++            if df.empty:
++                return None
++            ideal_dte = (lo + hi) / 2
+         df["bid_safe"] = df["bid"].apply(_safe_float) if "bid" in df.columns else 0.0
+         df["ask_safe"] = df["ask"].apply(_safe_float) if "ask" in df.columns else 0.0
+         df["last_safe"] = df["lastPrice"].apply(_safe_float) if "lastPrice" in df.columns else 0.0
++        # Crossed or negative markets cannot yield a valid midpoint/debit.
++        df = df[(df["ask_safe"] >= df["bid_safe"]) & (df["bid_safe"] >= 0)].copy()
++        if df.empty:
++            return None
+         df["premium_safe"] = df.apply(_premium_from_quote, axis=1)
+         df = df[df["premium_safe"] > 0].copy()
+         if len(df) == 0:
+@@ -558,10 +598,7 @@
+         df["oi_safe"] = df["openInterest"].apply(_safe_int) if "openInterest" in df.columns else 0
+         df["volume_safe"] = df["volume"].apply(_safe_int) if "volume" in df.columns else 0
+         df["dist"] = (df["strike"] - target_strike).abs()
+-        if "expiration" in df.columns:
+-            df["days_to_exp"] = df["expiration"].apply(_days_to_expiration)
+-        else:
+-            df["days_to_exp"] = 30
++        df["days_to_exp"] = df["expiration"].apply(lambda v: _days_to_expiration(v, today=today))
+         if "delta" not in df.columns:
+             df["delta"] = 0.0
+         df["provider_delta_present"] = df["delta"].apply(lambda v: _safe_float(v) != 0)
+@@ -592,7 +629,7 @@
+         pool["spread_pct"] = pool["spread_safe"] / pool["premium_safe"].replace(0, 0.01)
+         target_delta = policy.target_delta
+         pool["delta_penalty"] = (pool["delta_safe"] - target_delta).abs()
+-        pool["expiry_penalty"] = (pool["days_to_exp"] - 35).abs() / 35
++        pool["expiry_penalty"] = (pool["days_to_exp"] - ideal_dte).abs() / max(ideal_dte, 1.0)
+         pool["liquidity_penalty"] = (
+             (pool["oi_safe"] < policy.min_open_interest).astype(int) * 4
+             + (pool["volume_safe"] < policy.min_volume_when_low_oi).astype(int) * 2
+diff --git a/backend/services/risk_target.py b/backend/services/risk_target.py
+--- a/backend/services/risk_target.py
++++ b/backend/services/risk_target.py
+@@ -273,8 +273,11 @@
+         }
+ 
+     # Method 3: Signal-adjusted upside
+-    uplift, label = _signal_uplift(signals)
+-    projected = positive(price * (1 + uplift)) if price is not None else None
++    # The empty signal list is used by Company, Compare and Telegram target
++    # routes. A generic +10% target there is not a projection from evidence.
++    observed_labels = [label.strip() for label in signals if isinstance(label, str) and label.strip()] if isinstance(signals, (list, tuple)) else []
++    uplift, label = _signal_uplift(observed_labels) if observed_labels else (0.0, "")
++    projected = positive(price * (1 + uplift)) if price is not None and observed_labels else None
+     if projected is not None:
+         methods["signal_adjusted"] = {
+             "value": round(projected, 2),
+@@ -304,13 +307,24 @@
+     blended = round(mean, 2) if mean is not None else None
+ 
+     # Bear / bull from analyst range; fallback to blended +/- 10%
+-    if methods["analyst_consensus"] and methods["analyst_consensus"].get("low") and methods["analyst_consensus"].get("high"):
+-        target_low = float(methods["analyst_consensus"]["low"])
+-        target_high = float(methods["analyst_consensus"]["high"])
++    consensus = methods["analyst_consensus"]
++    range_status = "UNAVAILABLE"
++    if consensus and consensus.get("low") is not None and consensus.get("high") is not None:
++        # A reported range cannot be presented as a bear/bull forecast if
++        # the low/high are inverted or exclude the reported central estimate.
++        # Retain raw reported values for review without manufacturing a band.
++        if consensus["low"] <= atm <= consensus["high"]:
++            target_low = float(consensus["low"])
++            target_high = float(consensus["high"])
++            range_status = "REPORTED_ANALYST_RANGE_UNDATED"
++        else:
++            target_low = target_high = None
++            range_status = "CONFLICTING_ANALYST_RANGE"
+     elif blended:
+         target_low = round(blended * 0.85, 2)
+         high = positive(blended * 1.20)
+         target_high = round(high, 2) if high is not None else None
++        range_status = "MODEL_PROXY_RANGE"
+     else:
+         target_low = target_high = None
+ 
+@@ -323,6 +337,7 @@
+     included = list(method_values)
+     blend_basis = ("NO_TARGET" if blended is None else
+                    "SIGNAL_HEURISTIC_ONLY" if included == ["signal_adjusted"] else
++                   "ANALYST_CONSENSUS_UNDATED" if included == ["analyst_consensus"] else
+                    "MIXED_UNVERIFIED_ASSUMPTIONS" if "analyst_consensus" in included else
+                    "ASSUMPTION_ONLY")
+     # Explicit research provenance: a calculated price is not a confirmed
+@@ -331,6 +346,8 @@
+         "version": "core_target_basis_v1",
+         "status": blend_basis,
+         "included_methods": included,
++        "signal_projection_status": "HEURISTIC_UNVERIFIED" if methods["signal_adjusted"] is not None else ("NO_SIGNAL_EVIDENCE" if not observed_labels else "UNAVAILABLE_PRICE"),
++        "range_status": range_status,
+         "point_in_time_verified": False,
+         "source": "core_model_proxy_unverified" if blended is not None else "core_target_unavailable",
+         "authority": "RESEARCH_ONLY",
+diff --git a/backend/services/stop_engine.py b/backend/services/stop_engine.py
+--- a/backend/services/stop_engine.py
++++ b/backend/services/stop_engine.py
+@@ -205,6 +205,7 @@
+     sector: str | None,
+     instrument: str = "fractional",
+     context: StopEvidenceContext | None = None,
++    research_hold_window_days: int | None = None,
+ ) -> dict[str, Any]:
+     """Return {'stop_price', 'stop_pct', 'breakdown'} for the given trade.
+ 
+@@ -274,6 +275,30 @@
+     breakdown["realized_vol_30d"] = vol
+     breakdown["vol_delta"] = vol_delta
+ 
++    # Same observed coefficients and volatility, with only the horizon
++    # coefficient changed. This is not an executable stop or a calibrated
++    # intraday model (all native Lottery horizons map to the 7d bucket).
++    comparison = None
++    if isinstance(research_hold_window_days, int) and not isinstance(research_hold_window_days, bool) and research_hold_window_days > 0:
++        try:
++            import math
++            research_bucket = _bucket_hold_window(research_hold_window_days)
++            research_delta = float(coef["hold_window_delta"][research_bucket])
++            if math.isfinite(research_delta):
++                research_pct = max(float(coef["min_pct"]), min(float(coef["max_pct"]), stop_pct - h_delta + research_delta))
++                if math.isfinite(research_pct):
++                    comparison = {
++                        "execution_effect": "none", "status": "MODEL_SENSITIVITY_ONLY",
++                        "hold_window_days": research_hold_window_days,
++                        "hold_bucket": research_bucket, "hold_delta": research_delta,
++                        "modeled_stop_pct": round(research_pct, 4),
++                        "modeled_stop_price": round(entry_price * (1 - research_pct), 4),
++                        "native_horizon_calibrated": False,
++                        "volatility_window_days": 30,
++                    }
++        except (KeyError, TypeError, ValueError, OverflowError):
++            # Optional research must not block the incumbent calculation.
++            pass
+     # Clamp
+     stop_pct = max(float(coef["min_pct"]), min(float(coef["max_pct"]), stop_pct))
+     breakdown["final_stop_pct"] = round(stop_pct, 4)
+@@ -283,4 +308,5 @@
+         "stop_price": stop_price,
+         "stop_pct": round(stop_pct, 4),
+         "breakdown": breakdown,
++        **({"research_horizon_sensitivity": comparison} if comparison is not None else {}),
+     }
+diff --git a/backend/services/strategy_lifecycle.py b/backend/services/strategy_lifecycle.py
+--- a/backend/services/strategy_lifecycle.py
++++ b/backend/services/strategy_lifecycle.py
+@@ -209,9 +209,15 @@
+             if isinstance(source, dict):
+                 sid, _, source_ids = _identity(source)
+                 identities.extend(source_ids or [sid or "UNIDENTIFIED"])
++    entry_strategy = row.get("entry_strategy")
++    selected = (isinstance(entry_strategy, dict) and entry_strategy.get("approved") is True
++                and _normalized_id(entry_strategy.get("strategy_id") or entry_strategy.get("screener_id")) == strategy_id)
++    retained_sources = row.get("scanner_sources")
++    if not selected and isinstance(retained_sources, list):
++        identities.extend(sid for value in retained_sources if (sid := _normalized_id(value)) is not None)
+     identities = list(dict.fromkeys(identities))
+     if len(identities) > 1:
+-        identity_source = "AMBIGUOUS_POOLED_SOURCES" if source_rows else "CONFLICTING_IDENTITY"
++        identity_source = "AMBIGUOUS_POOLED_SOURCES" if source_rows or retained_sources else "CONFLICTING_IDENTITY"
+ 
+     cautions: list[str] = []
+     if identity_source in {"AMBIGUOUS_POOLED_SOURCES", "CONFLICTING_IDENTITY"}:
+@@ -231,7 +237,7 @@
+ 
+     scanner = row.get("strategy_scanner") if isinstance(row.get("strategy_scanner"), dict) else {}
+     read_only = bool(row.get("read_only") or scanner.get("read_only")) or contract_status == "RESEARCH_ONLY"
+-    status = "SHADOW_ONLY" if action in {"ACCUMULATE", "STARTER"} and not read_only else "NOT_ACTIONABLE"
++    status = "SHADOW_ONLY" if action in {"ACCUMULATE", "STARTER"} and not read_only and contract_status == "EXPLICIT_CONTRACT" else "NOT_ACTIONABLE"
+     if str((regime or {}).get("status") or "").lower() in {"red", "downtrend", "doomsday", "unknown"}:
+         cautions.append("regime_requires_strategy_horizon_validation")
+ 
+@@ -246,6 +252,15 @@
+         # Existing known mismatch warning remains visible even on older rows
+         # lacking recorded stop-model basis. Not proof of an executed stop.
+         cautions.append("generic_30_day_hold_is_incompatible")
++    research = row.get("research_horizon_sensitivity")
++    comparison = None
++    if (contract_status == "EXPLICIT_CONTRACT" and strategy_id.startswith("lottery_")
++            and isinstance(research, dict) and research.get("execution_effect") == "none"
++            and research.get("status") == "MODEL_SENSITIVITY_ONLY"
++            and research.get("native_horizon_calibrated") is False
++            and research.get("hold_window_days") == max_days
++            and row.get("risk_plan_source") == "stop_engine"):
++        comparison = deepcopy(research)
+     return {
+         "version": LIFECYCLE_VERSION,
+         "status": status,
+@@ -255,6 +270,7 @@
+         "contract_status": contract_status,
+         **contract,
+         "stop_model_hold_window_days": model_days,
++        "native_horizon_model_sensitivity": comparison,
+         "stop_model_horizon_status": (
+             "NOT_RECORDED" if model_days is None else
+             "CONTRACT_UNSPECIFIED" if max_days is None else
+@@ -266,6 +282,16 @@
+     }
+ 
+ 
++def native_lottery_sensitivity_days(row: dict[str, Any]) -> int | None:
++    """Return exact registered Lottery cap solely for model sensitivity."""
++    strategy_id, source, _ = _identity(row)
++    contract = CONTRACTS.get(strategy_id)
++    if source != "EXPLICIT_IDENTITY" or not contract or not strategy_id.startswith("lottery_"):
++        return None
++    plan = plan_for(row, action="WATCH")
++    return plan["max_hold_trading_days"] if plan["contract_status"] == "EXPLICIT_CONTRACT" else None
++
++
+ def verified_max_hold(row: dict[str, Any], submitted_plan: dict[str, Any]) -> int | None:
+     """A retained plan is evidence only: never validate expiry on fallback days."""
+     strategy_id, identity_source, _ = _identity(row)
+@@ -282,7 +308,7 @@
+             sid for value in sources if (sid := _normalized_id(value)) is not None
+         }) > 1:
+             return None
+-    if identity_source == "CONFLICTING_IDENTITY":
++    if identity_source == "CONFLICTING_IDENTITY" or plan_for(row, action="WATCH")["contract_status"] != "EXPLICIT_CONTRACT":
+         return None
+     known = CONTRACTS.get(strategy_id)
+     scanner = row.get("strategy_scanner") if isinstance(row.get("strategy_scanner"), dict) else {}
+diff --git a/backend/services/strategy_screeners.py b/backend/services/strategy_screeners.py
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -1315,6 +1315,7 @@
+                     sector=row.get("sector"),
+                     instrument="options" if scanner.get("family") == "OPTIONS" else "fractional",
+                     context=stop_context,
++                    research_hold_window_days=strategy_lifecycle.native_lottery_sensitivity_days(row),
+                 )
+             except Exception as exc:
+                 stop_counts["failed"] += 1
+@@ -1330,6 +1331,8 @@
+         row["risk"] = {**(row.get("risk") or {}), "stop_loss": calc["stop_price"]}
+         row["risk_plan_source"] = "stop_engine"
+         row["stop_model_hold_window_days"] = stop_model_hold_days
++        if calc.get("research_horizon_sensitivity") is not None:
++            row["research_horizon_sensitivity"] = calc["research_horizon_sensitivity"]
+         row["strategy_scanner"]["pm_routable"] = bool(row.get("targets", {}).get("target_blended") and row.get("stop_loss"))
+         row["pm_routable"] = row["strategy_scanner"]["pm_routable"]
+         if not row["pm_routable"]:
+diff --git a/backend/tests/test_core_target_no_evidence_j93.py b/backend/tests/test_core_target_no_evidence_j93.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_core_target_no_evidence_j93.py
+@@ -0,0 +1,44 @@
++from unittest.mock import AsyncMock
++import pytest
++from services import risk_target as r
++
++@pytest.mark.parametrize("labels", [[], ["", " "], [None, True], None, "unknown"])
++def test_no_signal_evidence_never_invents_target(labels):
++    result = r.compute_targets({"price": 10}, labels, None)
++    assert result["target_blended"] is None
++    assert result["target_low"] is None and result["target_high"] is None
++    assert result["upside_blended"] is None
++    assert result["target_basis"]["status"] == "NO_TARGET"
++    assert result["target_basis"]["signal_projection_status"] == "NO_SIGNAL_EVIDENCE"
++
++@pytest.mark.parametrize("low,high", [(14, 10), (13, 15), (8, 11)])
++def test_conflicting_consensus_range_remains_raw_research_only(low,high):
++    result = r.compute_targets({"price": 10, "analyst_target_mean": 12, "analyst_target_low":low, "analyst_target_high":high}, [], None)
++    assert result["target_blended"] == 12
++    assert result["target_low"] is None and result["target_high"] is None
++    assert result["target_basis"]["range_status"] == "CONFLICTING_ANALYST_RANGE"
++    assert result["methods"]["analyst_consensus"]["low"] == low
++    assert result["methods"]["analyst_consensus"]["high"] == high
++
++def test_consistent_analyst_only_mean_and_observed_signal_models():
++    result = r.compute_targets({"price":10,"analyst_target_mean":12,"analyst_target_low":10,"analyst_target_high":14}, [], None)
++    assert result["target_blended"] == 12 and result["target_low"] == 10 and result["target_high"] == 14
++    assert result["target_basis"]["included_methods"] == ["analyst_consensus"]
++    assert result["target_basis"]["point_in_time_verified"] is False
++    actual = r.compute_targets({"price":10},["high_short_interest","upcoming_earnings"],None)
++    assert actual["target_blended"] == 12.8
++    assert actual["target_basis"]["signal_projection_status"] == "HEURISTIC_UNVERIFIED"
++
++@pytest.mark.asyncio
++async def test_company_and_compare_routes_dont_invent_upside(monkeypatch):
++    from server import target_breakdown, compare_two
++    # Run actual endpoint callables using retained primary close response.
++    fetch = AsyncMock(return_value={"price":10})
++    monkeypatch.setattr(r,"fetch_fundamentals",fetch)
++    company = await target_breakdown("TEST")
++    compare = await compare_two("TEST","OTHER")
++    assert company["targets"]["current_price"] == 10
++    assert company["targets"]["target_blended"] is None
++    assert company["targets"]["upside_blended"] is None
++    assert all(x["targets"]["target_basis"]["status"]=="NO_TARGET" for x in compare.values())
++    assert fetch.await_count == 3
+diff --git a/backend/tests/test_options_contract_horizon_j93.py b/backend/tests/test_options_contract_horizon_j93.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_options_contract_horizon_j93.py
+@@ -0,0 +1,53 @@
++from datetime import date, timedelta
++from unittest.mock import AsyncMock
++import pandas as pd
++import pytest
++from services import options_engine
++
++def quote(dte=35, *, root="TEST", right="C", strike=10.0, **kwargs):
++    expiry=date.today()+timedelta(days=dte)
++    return {"contractSymbol": f"{root}{expiry:%y%m%d}{right}{int(strike*1000):08d}",
++            "expiration": expiry.isoformat(), "strike":strike, "bid":1.00,
++            "ask":1.10, "lastPrice":1.05, "delta":.5, "volume":200,
++            "openInterest":500, **kwargs}
++
++def chain(rows, *, window=None):
++    data={"ticker":"TEST", "price":10, "calls":pd.DataFrame(rows),
++          "data_provider":"ALPACA_OPTIONS", "data_quality":"EXECUTION_GRADE"}
++    if window:
++        data["expiration_window"]={k:(date.today()+timedelta(days=v)).isoformat()
++                                   for k,v in zip(("gte","lte"),window)}
++    return data
++
++@pytest.mark.parametrize("row",[
++    quote(-5), quote(expiration=None), quote(expiration="invalid"),
++    quote(expiration=(date.today()+timedelta(days=36)).isoformat()),
++    quote(root="OTHER"), quote(right="P"), quote(contractSymbol="bad"),
++    quote(contractSymbol=quote(strike=12)["contractSymbol"]), quote(bid=1.2,ask=1.0),
++])
++def test_malformed_contract_never_selected(row):
++    assert options_engine.find_best_contract(chain([row]),"BULL") is None
++
++def test_valid_contract_remains_available_and_outside_window_not_selected():
++    valid=quote(400)
++    c=chain([quote(35),valid,quote(600)],window=(365,730))
++    result=options_engine.find_best_contract(c,"BULL")
++    assert result["symbol"] != quote(35)["contractSymbol"]
++    assert result["symbol"] == quote(600)["contractSymbol"]
++    assert options_engine.find_best_contract(chain([quote(35)],window=(365,730)),"BULL") is None
++
++def test_market_without_bid_not_policy_eligible():
++    result=options_engine.find_best_contract(chain([quote(bid=0.,ask=.15,lastPrice=.15)]),"BULL")
++    assert result["selection_tier"] != "POLICY_ELIGIBLE"
++
++@pytest.mark.asyncio
++async def test_analyst_retains_research_with_invalid_contract(monkeypatch):
++    c=chain([quote(35)],window=(365,730))
++    monkeypatch.setattr(options_engine,"get_options_data",AsyncMock(return_value=c))
++    result=await options_engine.analyze_ticker({"ticker":"TEST","price":10,
++        "strategy_lane":"leaps", "score":90,"risk_reward":2,
++        "time_target":{"days_remaining":180}, "signals":["contract_surge"]})
++    assert result["strategy"]=="LEAPS_CALL_CANDIDATE"
++    assert result["contract"] is None
++    assert result["ticker"]=="TEST"
++    assert len(c["calls"])==1
+diff --git a/backend/tests/test_options_desk_v2.py b/backend/tests/test_options_desk_v2.py
+--- a/backend/tests/test_options_desk_v2.py
++++ b/backend/tests/test_options_desk_v2.py
+@@ -247,8 +247,14 @@
+     assert seen == {"ticker": "OPTX", "spot_hint": 12.34}
+ 
+ 
+-def test_options_engine_keeps_estimated_delta_for_indicative_paper_scout():
++def test_options_engine_keeps_estimated_delta_for_indicative_paper_scout(monkeypatch):
+     import pandas as pd
++    from datetime import date
++    class Clock(date):
++        @classmethod
++        def today(cls):
++            return date(2026, 8, 14)
++    monkeypatch.setattr(options_engine, "date", Clock)
+ 
+     chain = {
+         "price": 10.0,
+@@ -282,6 +288,12 @@
+ 
+ def test_options_engine_prefers_policy_eligible_affordable_contract(monkeypatch):
+     import pandas as pd
++    from datetime import date
++    class Clock(date):
++        @classmethod
++        def today(cls):
++            return date(2026, 8, 14)
++    monkeypatch.setattr(options_engine, "date", Clock)
+ 
+     monkeypatch.setenv("OPTIONS_FILTER_POLICY", "paper_scout")
+ 
+@@ -314,6 +326,12 @@
+ 
+ def test_options_engine_keeps_affordable_fallback_when_no_contract_passes_policy(monkeypatch):
+     import pandas as pd
++    from datetime import date
++    class Clock(date):
++        @classmethod
++        def today(cls):
++            return date(2026, 8, 14)
++    monkeypatch.setattr(options_engine, "date", Clock)
+ 
+     monkeypatch.setenv("OPTIONS_FILTER_POLICY", "paper_scout")
+     chain = {
+diff --git a/backend/tests/test_strategy_cohort_review.py b/backend/tests/test_strategy_cohort_review.py
+--- a/backend/tests/test_strategy_cohort_review.py
++++ b/backend/tests/test_strategy_cohort_review.py
+@@ -185,3 +185,50 @@
+         stored[0]["execution_effect"] == "none"
+         and stored[0]["automatic_promotion"] is False
+     )
++
++
++@pytest.mark.parametrize("bad",[{"open":0,"high":12,"low":9,"close":11},
++ {"open":10,"high":12,"low":9,"close":float("nan")},{"open":True,"high":12,"low":.5,"close":11},
++ {"open":10,"high":9,"low":8,"close":11}])
++def test_bad_stock_and_benchmark_bars_are_unknown_not_zero_or_crash(bad):
++    from research.strategy_cohort_study import study
++    start = datetime(2026, 10, 1, 13, 30, tzinfo=timezone.utc)
++    sessions = [{"day":str((start+timedelta(days=i)).date()),"open":start+timedelta(days=i),
++                 "close":start+timedelta(days=i,hours=6)} for i in range(15)]
++    books = {ticker:{s["day"]:{"open":10,"high":12,"low":9,"close":11} for s in sessions}
++             for ticker in ("ABC","DEF","SPY")}
++    books["ABC"][sessions[0]["day"]] = bad
++    books["SPY"][sessions[1]["day"]] = bad
++    rows = [{"ticker":ticker,"strategy_id":"lottery_day2_continuation","observed_at":(start-timedelta(hours=1)).isoformat(),"price":10}
++            for ticker in ("ABC","DEF")]
++    result = study(rows, books, sessions, start+timedelta(days=14,hours=7), [])
++    card=result["strategies"]["lottery_day2_continuation"]
++    assert result["invalid_bars_excluded"]==2
++    assert card["source_unique_tickers"]==2
++    assert card["hold_comparisons"]["1"]["all"]["n"]==1
++    assert card["hold_comparisons"]["2"]["all"]["n"]==0
++    assert card["hold_comparisons"]["2"]["all"]["mean_net_pct"] is None
++
++
++def test_native_daily_horizon_selection_preserves_diagnostic_horizons():
++    from research.strategy_cohort_study import native_daily_horizons, study
++    assert native_daily_horizons("lottery_day2_continuation")== (1,2)
++    assert native_daily_horizons("lottery_red_green")== ()
++    assert native_daily_horizons("options_event_defined_risk")== ()
++    assert native_daily_horizons("CORE")== (10,)
++    start=datetime(2026, 9, 1, 13,30,tzinfo=timezone.utc)
++    sessions=[{"day":str((start+timedelta(days=i)).date()),"open":start+timedelta(days=i),
++               "close":start+timedelta(days=i,hours=6)} for i in range(45)]
++    books={"SPY":{s["day"]:{"open":100,"close":100,"high":100,"low":100} for s in sessions}}
++    rows=[]
++    for i in range(30):
++        ticker=f"T{i}"
++        books[ticker]={s["day"]:{"open":10,"close":20,"high":20,"low":10} for s in sessions}
++        for sid in ("lottery_day2_continuation","lottery_red_green"):
++            rows.append({"ticker":ticker,"strategy_id":sid,"observed_at":(sessions[i%15]["open"]-timedelta(hours=1)).isoformat(),"price":10})
++    result=study(rows,books,sessions,start+timedelta(days=44,hours=7),[])["strategies"]
++    day2=result["lottery_day2_continuation"]; rg=result["lottery_red_green"]
++    assert day2["training_selected_shadow_hold"] in (1,2)
++    assert rg["training_selected_shadow_hold"] is None
++    assert rg["hold_comparisons"]["5"]["all"]["n"]==30
++    assert rg["native_horizon_status"].startswith("NATIVE_OUTCOME_NOT_MEASURABLE")
+diff --git a/backend/tests/test_strategy_lifecycle_provenance.py b/backend/tests/test_strategy_lifecycle_provenance.py
+--- a/backend/tests/test_strategy_lifecycle_provenance.py
++++ b/backend/tests/test_strategy_lifecycle_provenance.py
+@@ -203,3 +203,60 @@
+     assert (await shadow_result(selected))["status"] == "TICKER_ONLY_UNVERIFIED"
+     mismatched = {**base, "entry_strategy": {"strategy_id": "CORE", "approved": True}}
+     assert (await shadow_result(mismatched))["status"] == "LIFECYCLE_UNVERIFIED"
++
++
++def test_retained_pooled_sources_do_not_claim_independent_native_contract():
++    row = {"source_scan": "lottery_day2_continuation", "scanner_sources": ["CORE", "lottery_day2_continuation"]}
++    plan = life.plan_for(row, action="STARTER")
++    assert plan["contract_status"] == "AMBIGUOUS_IDENTITY"
++    assert plan["status"] == "NOT_ACTIONABLE"
++    assert life.native_lottery_sensitivity_days(row) is None
++    selected = {**row, "entry_strategy": {"approved": True, "strategy_id": "lottery_day2_continuation"}}
++    assert life.plan_for(selected, action="STARTER")["max_hold_trading_days"] == 2
++
++
++def test_forged_frozen_plan_does_not_clear_original_pooled_rows():
++    row = {"source_scan": "lottery_red_green", "_entry_strategy_rows": [{"source_scan": "CORE"}]}
++    legacy = {"strategy_id": "lottery_red_green", **life.CONTRACTS["lottery_red_green"]}
++    assert life.verified_max_hold(row, legacy) is None
++
++
++@pytest.mark.asyncio
++async def test_native_horizon_sensitivity_does_not_change_incumbent_stop(monkeypatch):
++    coefficients = AsyncMock(return_value=stop_engine.DEFAULT_COEFFICIENTS)
++    volatility = AsyncMock(return_value=.04)
++    monkeypatch.setattr(stop_engine, "_ensure_coefficients", coefficients)
++    monkeypatch.setattr(stop_engine, "alpaca_realized_volatility", volatility)
++    context = stop_engine.StopEvidenceContext()
++    kwargs = dict(ticker="SYNTH", entry_price=10, signal_combo=[], score=70,
++                  hold_window_days=30, sector="technology", context=context)
++    incumbent = await stop_engine.compute_stop(**kwargs)
++    for days in (1,2,3,5):
++        result = await stop_engine.compute_stop(**kwargs, research_hold_window_days=days)
++        comparison = result.pop("research_horizon_sensitivity")
++        assert result == incumbent
++        assert comparison["hold_bucket"] == "7"
++        assert comparison["hold_window_days"] == days
++        assert comparison["native_horizon_calibrated"] is False
++        assert comparison["execution_effect"] == "none"
++        assert comparison["modeled_stop_price"] > incumbent["stop_price"]
++    assert coefficients.await_count == volatility.await_count == 1
++
++
++@pytest.mark.asyncio
++async def test_scan_passes_only_explicit_native_lottery_horizon_for_research(monkeypatch):
++    payload, calls, recommendations = await run_fixture(monkeypatch)
++    values = {x["research_hold_window_days"] for x in calls}
++    assert values == {None,1,2,3,5}
++    assert all(x["hold_window_days"] == 30 for x in calls)
++    assert len(payload["candidates"]) == 20
++    assert payload["summary"]["pm_routable"] == 15
++
++
++def test_lifecycle_preserves_research_comparison_only_for_matching_lane():
++    row = {"source_scan":"lottery_day2_continuation","risk_plan_source":"stop_engine",
++           "research_horizon_sensitivity":{"execution_effect":"none","status":"MODEL_SENSITIVITY_ONLY",
++                                            "native_horizon_calibrated":False,"hold_window_days":2}}
++    assert life.plan_for(row,action="WATCH")["native_horizon_model_sensitivity"] == row["research_horizon_sensitivity"]
++    row["source_scan"] = "lottery_red_green"
++    assert life.plan_for(row,action="WATCH")["native_horizon_model_sensitivity"] is None
