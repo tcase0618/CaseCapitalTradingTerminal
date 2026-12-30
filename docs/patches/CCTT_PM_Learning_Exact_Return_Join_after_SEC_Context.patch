@@ -1,0 +1,315 @@
+diff --git a/backend/services/pm_learning.py b/backend/services/pm_learning.py
+--- a/backend/services/pm_learning.py
++++ b/backend/services/pm_learning.py
+@@ -8,6 +8,7 @@
+ 
+ from collections import defaultdict
+ from datetime import datetime, timezone
++from math import isfinite
+ from typing import Any
+ from zoneinfo import ZoneInfo
+ 
+@@ -38,8 +39,11 @@
+         val = perf.get(key)
+         if val is not None:
+             try:
+-                return float(val), key.replace("return_", "")
+-            except (TypeError, ValueError):
++                if isinstance(val, bool):
++                    return None, None
++                number = float(val)
++                return (number, key.replace("return_", "")) if isfinite(number) else (None, None)
++            except (TypeError, ValueError, OverflowError):
+                 return None, None
+     return None, None
+ 
+@@ -80,6 +84,86 @@
+         rows.append({"key": key, **_finalize(bucket)})
+     rows.sort(key=lambda r: (r["samples"], r["avg_return"]), reverse=True)
+     return rows
++
++
++_RETURN_JOIN_BATCH_SIZE = 24
++_RETURN_FIELDS = {"_id": 0, "ticker": 1, "date": 1, "screener_id": 1,
++                  "return_7d": 1, "return_30d": 1, "return_90d": 1}
++
++
++def _return_identity(row):
++    source = row.get("source_scan") or row.get("screener_id")
++    if not source:
++        family = row.get("scanner_family") or "CORE"
++        source = family.upper() if isinstance(family, str) else None
++    ticker = row.get("ticker")
++    if not isinstance(ticker, str) or not ticker or not isinstance(source, str) or not source:
++        return None
++    return ticker, source
++
++
++def _exact_return_row(row, ticker, date, strategy):
++    return (isinstance(row, dict) and row.get("ticker") == ticker
++            and row.get("date") == date and row.get("screener_id") == strategy)
++
++
++async def _individual_return(collection, ticker, date, strategy):
++    rows = await collection.find(
++        {"ticker": ticker, "date": date, "screener_id": strategy}, _RETURN_FIELDS,
++    ).to_list(2)
++    if not isinstance(rows, list):
++        raise ValueError("Invalid PM learning return receipt")
++    if not rows:
++        return None, "MISSING_EXACT_RETURN"
++    if len(rows) != 1 or not _exact_return_row(rows[0], ticker, date, strategy):
++        return None, "AMBIGUOUS_RETURN_IDENTITY"
++    return rows[0], "EXACT_STRATEGY_RETURN"
++
++
++async def _scan_returns(collection, rows, date):
++    """Bounded read-only join for one reconstructed scan.
++
++    The daily ledger is keyed by ticker/date/screener, not ticker/date.
++    Never select an arbitrary specialist or duplicate row as a Core return.
++    Legacy unscoped rows are unjoined; no trade or learning authority.
++    """
++    groups = defaultdict(dict)
++    for row in rows:
++        identity = _return_identity(row)
++        if identity is not None:
++            ticker, strategy = identity
++            groups[strategy][ticker] = None
++    results = {}
++    for strategy, symbol_set in groups.items():
++        tickers = list(symbol_set)
++        for start in range(0, len(tickers), _RETURN_JOIN_BATCH_SIZE):
++            chunk = tickers[start:start + _RETURN_JOIN_BATCH_SIZE]
++            cap = 2 * len(chunk) + 1
++            batch = await collection.find(
++                {"ticker": {"$in": chunk}, "date": date, "screener_id": strategy},
++                _RETURN_FIELDS,
++            ).to_list(cap)
++            if not isinstance(batch, list):
++                raise ValueError("Invalid PM learning return receipt")
++            index = defaultdict(list)
++            bad_scope = len(batch) >= cap
++            for item in batch:
++                ticker = item.get("ticker") if isinstance(item, dict) else None
++                if not isinstance(ticker, str) or ticker not in chunk or not _exact_return_row(item, ticker, date, strategy):
++                    bad_scope = True
++                    break
++                index[ticker].append(item)
++            for ticker in chunk:
++                if bad_scope:
++                    value = await _individual_return(collection, ticker, date, strategy)
++                elif len(index[ticker]) == 1:
++                    value = index[ticker][0], "EXACT_STRATEGY_RETURN"
++                elif index[ticker]:
++                    value = None, "AMBIGUOUS_RETURN_IDENTITY"
++                else:
++                    value = None, "MISSING_EXACT_RETURN"
++                results[(ticker, strategy)] = value
++    return results
+ 
+ 
+ async def status(limit_scans: int = 120) -> dict[str, Any]:
+@@ -94,6 +178,7 @@
+     reconstructed = 0
+     latest_decisions: list[dict[str, Any]] = []
+     basis_counts: dict[str, int] = defaultdict(int)
++    outcome_join_counts: dict[str, int] = defaultdict(int)
+ 
+     for scan_i, scan in enumerate(scans):
+         date = _date_key(scan)
+@@ -102,13 +187,14 @@
+             continue
+         pm_rows = portfolio_manager.evaluate_rows(rows, equity=portfolio_manager.DEFAULT_EQUITY, mode="BALANCED")
+         reconstructed += len(pm_rows)
++        matched = await _scan_returns(db.signal_performance, pm_rows, date)
+         for pm_row in pm_rows:
+             ticker = pm_row["ticker"]
+-            perf = await db.signal_performance.find_one(
+-                {"ticker": ticker, "date": date},
+-                {"_id": 0, "return_7d": 1, "return_30d": 1, "return_90d": 1},
+-            )
++            perf, join_status = matched.get(_return_identity(pm_row), (None, "INVALID_DECISION_IDENTITY"))
+             ret, basis = _ret_basis(perf)
++            if join_status == "EXACT_STRATEGY_RETURN" and ret is None:
++                join_status = "EXACT_RETURN_UNAVAILABLE"
++            outcome_join_counts[join_status] += 1
+             if scan_i == 0 and len(latest_decisions) < 12:
+                 latest_decisions.append({
+                     "ticker": ticker,
+@@ -119,6 +205,7 @@
+                     "allocation_usd": pm_row["allocation_usd"],
+                     "outcome_return": ret,
+                     "outcome_basis": basis,
++                    "outcome_join_status": join_status,
+                 })
+             if ret is None:
+                 pending += 1
+@@ -156,6 +243,9 @@
+         "min_action_samples": MIN_ACTION_SAMPLES,
+         "min_full_samples": MIN_FULL_SAMPLES,
+         "basis_counts": dict(basis_counts),
++        "outcome_join_counts": dict(outcome_join_counts),
++        "outcome_join_scope": "EXACT_TICKER_DATE_SCREENER",
++        "authority": "RESEARCH_ONLY_CURRENT_RULE_RECONSTRUCTION",
+         "action_stats": action_rows,
+         "sector_stats": _ranked(sector_stats)[:20],
+         "signal_stats": _ranked(signal_stats)[:30],
+diff --git a/backend/tests/test_pm_learning_exact_return_join.py b/backend/tests/test_pm_learning_exact_return_join.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_pm_learning_exact_return_join.py
+@@ -0,0 +1,81 @@
++"""Passive PM learning reconstruction and exact strategy joins; no network."""
++from copy import deepcopy
++from types import SimpleNamespace
++from unittest.mock import Mock
++import pytest
++from services import pm_learning as p, postgres_store as pg
++
++DATE="2026-12-29"
++def result(ticker, strategy="CORE", **extra):
++    return {"ticker":ticker,"source_scan":strategy,"action":"WATCH","pm_score":50,
++            "allocation_usd":0,"signals":["A"],**extra}
++def perf(ticker, strategy="CORE", ret=5, **extra):
++    return {"ticker":ticker,"date":DATE,"screener_id":strategy,"return_30d":ret,**extra}
++
++class Cursor:
++    def __init__(self, rows):self.rows=rows
++    def sort(self, *_):return self
++    async def to_list(self, cap):return deepcopy(self.rows[:cap])
++class Collection:
++    def __init__(self, rows, *, error=False):
++        self.rows=rows;self.calls=[];self.error=error
++    def find(self, query, projection):
++        self.calls.append((query,projection))
++        if self.error:raise RuntimeError("unavailable")
++        return Cursor([pg._project(row,projection) for row in self.rows if pg._matches(row,query)])
++
++@pytest.mark.asyncio
++async def test_batched_exact_join_preserves_unique_rows_and_separates_specialists():
++    rows=[result(f"T{i:02d}") for i in range(84)]+[result("T01","lottery")]
++    c=Collection([perf(f"T{i:02d}",ret=i) for i in range(84)]+[perf("T01","lottery",-40)])
++    joined=await p._scan_returns(c,rows,DATE)
++    assert len(c.calls)==5 and len(joined)==85
++    assert joined[("T01","CORE")][0]["return_30d"]==1
++    assert joined[("T01","lottery")][0]["return_30d"]==-40
++    assert all(len(q["ticker"]["$in"])<=24 for q,_ in c.calls)
++
++@pytest.mark.asyncio
++async def test_duplicates_missing_and_legacy_are_unjoined():
++    c=Collection([perf("A","lottery",80),perf("B",ret=2),perf("B",ret=-2),
++                  {"ticker":"C","date":DATE,"return_30d":60},perf("D")])
++    joined=await p._scan_returns(c,[result(t) for t in "ABCD"],DATE)
++    assert joined[("A","CORE")]==(None,"MISSING_EXACT_RETURN")
++    assert joined[("B","CORE")]==(None,"AMBIGUOUS_RETURN_IDENTITY")
++    assert joined[("C","CORE")]==(None,"MISSING_EXACT_RETURN")
++    assert joined[("D","CORE")][1]=="EXACT_STRATEGY_RETURN"
++
++@pytest.mark.asyncio
++async def test_scope_malformed_and_cap_fallback_keeps_valid_other_symbol():
++    c=Collection([perf(["A","B"]),perf("B"),perf("C")]+[perf("A") for _ in range(12)])
++    joined=await p._scan_returns(c,[result(t) for t in "ABC"],DATE)
++    assert joined[("A","CORE")]==(None,"AMBIGUOUS_RETURN_IDENTITY")
++    assert joined[("B","CORE")]==(None,"AMBIGUOUS_RETURN_IDENTITY")
++    assert joined[("C","CORE")][1]=="EXACT_STRATEGY_RETURN"
++    assert len(c.calls)==4
++
++@pytest.mark.asyncio
++async def test_read_failure_not_converted_to_missing():
++    c=Collection([],error=True)
++    with pytest.raises(RuntimeError):
++        await p._scan_returns(c,[result("A")],DATE)
++
++@pytest.mark.parametrize("number",[True,"NaN",float("inf"),"invalid"])
++def test_invalid_returns_never_become_samples(number):
++    assert p._ret_basis({"return_30d":number,"return_7d":2})==(None,None)
++
++@pytest.mark.asyncio
++async def test_actual_status_reports_reconstructed_counts_and_missing_evidence(monkeypatch):
++    rows=[result("A"),result("B"),result("C"),result("D"),result("E"),result("F")]
++    c=Collection([perf("A","lottery",50),perf("A",ret=-6),perf("B",ret=3),perf("B",ret=8),
++                  perf("C",ret=None),perf("D",ret=3),perf("F",ret=float("nan"))])
++    scans=Collection([{"finished_at":DATE+"T21:00:00Z","results":rows}])
++    monkeypatch.setattr(p,"get_db",lambda:SimpleNamespace(scan_results=scans,signal_performance=c))
++    monkeypatch.setattr(p.portfolio_manager,"evaluate_rows",Mock(return_value=rows))
++    r=await p.status()
++    assert r["samples"]==2 and r["pending_outcomes"]==4 and r["reconstructed_decisions"]==6
++    assert r["outcome_join_counts"]=={"EXACT_STRATEGY_RETURN":2,"AMBIGUOUS_RETURN_IDENTITY":1,
++        "EXACT_RETURN_UNAVAILABLE":2,"MISSING_EXACT_RETURN":1}
++    assert r["latest_decisions"][0]["outcome_return"]==-6
++    assert r["latest_decisions"][1]["outcome_return"] is None
++    assert r["authority"]=="RESEARCH_ONLY_CURRENT_RULE_RECONSTRUCTION"
++    assert len(c.calls)==1
+diff --git a/frontend/src/components/PortfolioManagerPage.jsx b/frontend/src/components/PortfolioManagerPage.jsx
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -1023,12 +1023,20 @@
+   const actionRows = pmRows(learning.action_stats);
+   const sectorRows = pmRows(learning.sector_stats);
+   const signalRows = pmRows(learning.signal_stats);
++  const exactJoin = learning.outcome_join_scope === "EXACT_TICKER_DATE_SCREENER" &&
++    learning.authority === "RESEARCH_ONLY_CURRENT_RULE_RECONSTRUCTION";
++  const joinLabels = {
++    MISSING_EXACT_RETURN: "MISSING EXACT RETURN",
++    AMBIGUOUS_RETURN_IDENTITY: "AMBIGUOUS RETURN",
++    INVALID_DECISION_IDENTITY: "INVALID IDENTITY",
++    EXACT_RETURN_UNAVAILABLE: "AWAIT VALID RETURN",
++  };
+   return (
+     <>
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label="PHASE" value={String(learning.phase || "UNKNOWN").toUpperCase()} sub="PM ENGINE" color={accent} accentBar />
+         <Stat label="SAMPLES" value={learning.samples || 0} sub={`FULL ${learning.min_full_samples}`} color={accent2} />
+-        <Stat label="PENDING" value={learning.pending_outcomes || 0} sub="AWAIT RETURNS" color="#fbbf24" />
++        <Stat label="PENDING" value={learning.pending_outcomes || 0} sub="UNJOINED / AWAIT RETURNS" color="#fbbf24" />
+         <Stat label="DECISIONS" value={learning.reconstructed_decisions || 0} sub="REBUILT FROM SCANS" color={labelLight} />
+       </div>
+ 
+@@ -1037,7 +1045,9 @@
+         background: `${accent}10`, color: accent, fontSize: 11,
+         letterSpacing: "0.1em", marginBottom: 16,
+       }}>
+-        PM LEARNING IS SEPARATE FROM TRADE FLOOR LEARNING: it grades PM decisions, thresholds, modes, and sizing rules.
++        RESEARCH ONLY: current-rule reconstruction with mixed return horizons; repeated scan-day outcomes are not independent trades.
++        {exactJoin ? " Outcomes require an exact ticker/date/screener match; absent or ambiguous returns remain unjoined."
++          : " Outcome attribution is legacy or unverified."}
+       </div>
+ 
+       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))", gap: 18 }}>
+@@ -1076,7 +1086,7 @@
+                 </td>
+                 <td style={td}>${Number(r.allocation_usd || 0).toFixed(2)}</td>
+                 <td style={{ ...td, color: r.outcome_return == null ? muted : r.outcome_return >= 0 ? "#4ade80" : "#f87171", fontWeight: 700 }}>
+-                  {r.outcome_return == null ? "PENDING" : `${r.outcome_return >= 0 ? "+" : ""}${Number(r.outcome_return).toFixed(2)}% ${r.outcome_basis || ""}`}
++                  {r.outcome_return == null ? (exactJoin && typeof r.outcome_join_status === "string" && Object.prototype.hasOwnProperty.call(joinLabels, r.outcome_join_status) ? joinLabels[r.outcome_join_status] : "PENDING / UNJOINED") : `${r.outcome_return >= 0 ? "+" : ""}${Number(r.outcome_return).toFixed(2)}% ${r.outcome_basis || ""}`}
+                 </td>
+               </tr>
+             ))}
+diff --git a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+--- a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
++++ b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+@@ -200,3 +200,23 @@
+   expect(container.textContent).toContain("Not current execution authority");
+   expect(container.textContent).not.toContain("$1.00");
+ });
++
++test("PM learning distinguishes unjoined strategy outcomes from actual trades", async () => {
++  axios.get.mockImplementation(url => Promise.resolve({ data: url.endsWith("/portfolio_manager/learning/status") ? {
++    phase: "pre_learning", samples: 1, pending_outcomes: 2, reconstructed_decisions: 3,
++    outcome_join_scope: "EXACT_TICKER_DATE_SCREENER", authority: "RESEARCH_ONLY_CURRENT_RULE_RECONSTRUCTION",
++    latest_decisions: [
++      { ticker: "TEST", action: "WATCH", outcome_return: null, outcome_join_status: "AMBIGUOUS_RETURN_IDENTITY" },
++      { ticker: "MISSING", action: "WATCH", outcome_return: null, outcome_join_status: "MISSING_EXACT_RETURN" },
++      { ticker: "VALID", action: "WATCH", outcome_return: -3, outcome_basis: "30d" },
++    ],
++  } : fixture(url) }));
++  await mount();
++  await click("LEARNING");
++  expect(container.textContent).toContain("RESEARCH ONLY");
++  expect(container.textContent).toContain("exact ticker/date/screener match");
++  expect(container.textContent).toContain("AMBIGUOUS RETURN");
++  expect(container.textContent).toContain("MISSING EXACT RETURN");
++  expect(container.textContent).toContain("-3.00% 30d");
++  expect(axios.post).not.toHaveBeenCalled();
++});
