@@ -1,0 +1,53 @@
+# CCTT J+108 — Portfolio Manager, Earnings and deterministic frontend build contract
+Review-only exact J107 consolidation. No live provider calls, command submissions, trade actions, settings changes, main merge, clean install, Docker build or VPS deployment.
+# Portfolio Manager selected-scope receipt correction — exact J106
+Source manifest bcb8367a6d2a5137d5f2214ef5cc0c7b533f056accba92b33d02a534fef4255b. Exact PM page hash d755d2fdaf522aefe2014ac5ff00f64e31ed9501ac770bcaeed673125539d8db (J105 identical). Isolated frontend copy pointer J107-pm-scope-dir.txt. Patch J107-pm-scope.patch SHA256 434043500d8996a1972629894c49c492cd518508919ade372f7e869c7a97cd8d, git apply --check exact J106 passed; touches only PM page and existing actual mounted owned page test suite.
+
+## What was broken
+Selecting a new PM mode or entering a manual equity override retained a previously fetched different-scope plan in the same state variable; old recommendation rows and aggregate capital remained visible under the new selected scope during pending/failure. Incoming GET payloads didn't verify explicit requested_mode or manual equity source/basis. Matching retained scan timestamp alone admitted a manual-equity payload into default AUTO/no-override. Existing request counter guarded data but not generic per-endpoint error state; an older rejected read produced a false current-display failure after latest scope succeeded.
+
+## Narrow repair
+- Scope the selected PM plan to session identity, actual requested mode and finite positive equity override (or no override), with render guard; wrong-scope plan or total is not shown. Invalid equity input cannot fall back silently to default; explicit pending/unavailable with unknown count and amounts where the current scope is missing.
+- Read actual existing backend fields requested_mode, summary.equity_source and summary.equity_basis (round(equity,2)); explicit override accepts same returned mode and manual basis within cent rounding, rejects conflicting concrete fields. Default legacy AUTO/no-equity packets missing mode remain compatible (the previous legitimate stored receipt path); known manual basis never substitutes.
+- Scope and sequence guard applies equally to errors and data. Same-scope past valid plan remains visible on failed reprice with named read failure; unrelated scope never becomes fallback. Existing matching default scheduled scan updates remain supported.
+- Existing GET methods, valid request params, recommendation ranks and trade authority untouched. Added zero provider or API calls. No POST or live settings changes. No new strategy thresholds, no execution changes. This does not prove backend plan freshness generally, correct unrelated options-account totals, or fix separately observed active ruleset governance contradictions.
+
+## Reproduced and verified actual component
+Exact J106 baseline extended existing PortfolioManagerOwnedAudit.test.jsx: 10 original tests passed, all five new tests failed (actual Axios mocks + React mounted PM page). Candidate 80/80 across 4 suites (owned page, Intel different consumers, Research tabs, broad PageAuditOct12). Five mounted regressions: changed-mode pending/failure/recovery, manual equity mismatch and total, superseded old request failure, explicit returned mismatched mode in same-scope reprice retaining prior valid, matching-scan manual packet rejection. Existing mounted controls check no POST and original GET params. Logs J107-pm-scope-baseline.log and J107-pm-scope-focused.log.
+No benchmark: scope-validation correctness repair, not a scan-speed claim. Physical J105 browser unavailable, current result is mounted JSDOM only. No real data or production calls; no push/deploy by subagent.
+# J108 Earnings War Room scope and command acknowledgments
+Exact J107 independently reconstructed filtered manifest 38028d00a7bc50dba30dad0a2efc46e98fdb2ce2e6dee80dccf826be5ab48a19. Offline review-only patch J108-earnings-receipt.patch SHA256 71f87d618794c13ea51f0f9f5fca9c7938fb14f2631c402e05dd879816e9beec. No actual provider calls, Telegram messages, PM updates, order actions, settings or deployments.
+
+Eight baseline actual page regressions red: generic/wrong-week/wrong-count/wrong-authority PM response displayed route/review, A→B→A same-offset navigation attached old result to new visit, Telegram generic ok despite zero messages sent claimed sent, explicit data outage showed zero counts, legitimate server fallback week displayed without distinction from requested week.
+
+Repair:
+- Backend's UTC target week (weekend rolls to next Monday) distinguished from displayed fallback week. Exact matching absolute period remains valid even if cached historical week_offset differs because storage key is actual week. Explicit outage unknown, not measured zero.
+- PM acknowledgment bound to exact requested offset, absolute returned week (including explicitly distinguished allowed one-week fallback), min_score=58 (existing parameter), expected research-only/no execution authority, valid action timestamp, reconciling eligible/routed/not-routed counts, and distinct ticker/date decision identities within returned week. Every acknowledged decision must be WATCH and execution_allowed false, as current backend contract defines. Acknowledgment missing/contradictory stays unconfirmed, never asserts no operation or retries. Valid research fallback displays actual date and snapshot unverified. No new control/authority or altered endpoint.
+- Telegram acknowledgment requires exact successful delivery count 1/1 and positive character count; because backend does not echo absolute week, label that limitation rather than inferring from requested offset. No additional messages.
+- Local unique visit token includes absolute requested period, offset, refresh and transport session; old receipt cannot be displayed in A→B→A new visit. In-flight per-action guard prevents duplicate same action; existing explicit button/params unchanged, no automatic posting.
+
+Verification 29/29 actual SecEarningsAuditOwnedDisplay tests including 13 additions. Exact backend valid positive plus fallback, cached period equality, malformed nested execution allowed/duplicate identity/stale action receipt tested. Logs J108-earnings-baseline.log and J108-earnings-focused-final.log. No speed claim (receipt correctness only); root integrated validation and verified live source still separate.
+# J108 deterministic frontend build contract (review-only)
+
+Exact J106 build paths/lock are byte-identical to J105. No live VPS, Docker, installation, upgrade, or production change.
+
+**Defect:** Existing Docker build copied only package.json and resolved dependencies via unlocked Yarn despite sole npm `package-lock.json` v3. CI already installs from committed lock with `npm ci --legacy-peer-deps`, Node22. VPS bootstrap used `npm ci` without matching peer mode; VPS update docs used `npm install --legacy-peer-deps` and root README recommended Yarn. This is a concrete build reproducibility problem, not measured terminal UI latency or live failure.
+
+**Repair:** Docker copies both manifest and lock before npm frozen-lock install; same CI legacy peer mode and npm build. Root and frontend README, VPS deploy docs, and VPS bootstrap command align with CI. Stale Yarn `packageManager` declaration removed rather than invent exact npm version; archived legacy copy and static boilerplate comments untouched. Actual dependency ranges, lock, scripts, CI, backend and frontend runtime unchanged. This aligns dependency resolution, does not prove bit-identical artifacts across floating base-image tags/Node/npm.
+
+**Evidence:** 67/67 direct installed versions equal locked; manifest/lock direct and dev dependency dictionaries exact; lock root has no `packageManager`. SHA-256 lock unchanged `cb3224c241803dc058f9277c4227872dc8ef91ab2863a32ce17c865f027d7c2d`. Source CI `npm ci --legacy-peer-deps` uses Node22. npm official docs require consistent flags when a lock is created with peer-resolution flags: https://docs.npmjs.com/cli/v10/commands/npm-ci .
+
+Offline npm lock-only metadata command in isolated directory without node_modules; no install/network. `npm ls --package-lock-only --all --legacy-peer-deps --offline --json` exited ELSPROBLEMS, exposing real pre-existing peer mismatch/absence: React19 vs DayPicker8 peer<=18; date-fns4 vs DayPicker peer2/3; eslint9 vs CRA config ESLint8; missing TypeScript requirements; invalid yaml/picomatch. Thus legacy peer mode is a compatibility stopgap, not a clean dependency tree. This command is NOT a clean npm install test. Docker/podman executables unavailable. Actual Docker build, Node22 clean install and VPS execution unverified. Current build artifact and 67 installed direct versions were from existing exact J105; no dependency versions changed in patch.
+
+**Tests:** Three static contract tests failed against baseline (Yarn field, unlocked Docker path, bootstrap command), all three passed against candidate; bash -n bootstrap passed. `pytest` not available in this isolated agent's Python, so standard Python runner calls the same test functions directly. Pytest discovery compatible. Exact J106 apply check passed. Tests enforce manifest-lock and all active build paths; no source execution or deploy commands run.
+
+Patch: `J108-build-contract.patch`, SHA256 `16d9cba52863d5ccc5da13950531cf7c0c42c54e5ca2922ad4ceaefe482bfd7e`.
+
+Separate frontend build and dependency audit: `J105-frontend-dependency-audit/AUDIT.md`. No package upgrade or CRA/Vite migration in this patch.
+
+## Integration
+12 changed files; patch SHA256 82342e20bc1bd4eee1b172e3c061297f2575941bedb79a617874d78df652f227, Git blob b005eeac63511f3aa1d887bb1627355f2e094ac1. Cumulative 475-file blob manifest SHA256 e22148cec2a4ad02c1d62443b44a058c0a47c4974658220ea623600298238218; 924 filtered file SHA256 e231c72ae6930534e9e3b5cabcf5dd5c9df598482529e4f78a92c3de6def6144. Exact independent reconstruction. No live frontend or filled order timing measured.
+
+Full independent integration: 5,591 backend passed (including new static build-lock tests), 15 skipped, 154 deselected, 128 subtests; 967 frontend passed across 50 suites; optimized web build passed with existing installed dependencies. Source manifest exact 924 unchanged. This validates review stack and current dependency set, not actual clean install, Docker/Node22 bit-for-bit repeatability, broker/provider, deployment or live latency.
+
+Immutable review patch commit `7c52864427311cc35b0e9ac5b68d77d5014ef5b7`. [Review patch](./CCTT_PM_Earnings_and_Build_Contract_Integrity.patch). No live deployment authorized or attempted.
