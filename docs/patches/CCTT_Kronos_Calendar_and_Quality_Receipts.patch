@@ -1,0 +1,1105 @@
+diff --git a/backend/services/kronos.py b/backend/services/kronos.py
+--- a/backend/services/kronos.py
++++ b/backend/services/kronos.py
+@@ -7,13 +7,14 @@
+ from __future__ import annotations
+ 
+ import asyncio
++from collections import defaultdict
+ import calendar
+ import hashlib
+ import json
+ import logging
+ import math
+ import re
+-from datetime import datetime, timedelta, timezone
++from datetime import date, datetime, timedelta, timezone
+ from zoneinfo import ZoneInfo
+ from typing import Any
+ 
+@@ -1425,7 +1426,8 @@
+     age = receipt["age_minutes"]
+     try:
+         month_days = await calendar_month(now.astimezone(ZoneInfo("America/New_York")).year, now.astimezone(ZoneInfo("America/New_York")).month)
+-        scored_days = _status_count((month_days.get("summary") or {}).get("scored_days")) if month_days.get("ok") is not False else None
++        calendar_receipt = month_days.get("calendar_receipt")
++        scored_days = _status_count((month_days.get("summary") or {}).get("scored_days")) if month_days.get("ok") is not False and (not isinstance(calendar_receipt, dict) or calendar_receipt.get("status") == "OBSERVED_SCOPE_ONLY") else None
+     except Exception:
+         scored_days = None
+     health = _freshness_status(age)
+@@ -1495,52 +1497,244 @@
+         return {"ok": bool(payload.get("ok") and accuracy.get("ok")), "forecast": payload, "accuracy": accuracy, "reconciliation": reconciliation, "status": stat}
+ 
+ 
++def _calendar_stamp(raw):
++    """Retained issue/target/actual clocks must carry their own UTC offset."""
++    if not isinstance(raw, str) or not raw:
++        return None
++    try:
++        stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
++        return stamp.astimezone(timezone.utc) if stamp.tzinfo is not None else None
++    except (TypeError, ValueError, OverflowError):
++        return None
++
++
++def _calendar_number(raw):
++    if type(raw) not in (int, float):
++        return None
++    return _num(raw)
++
++
++def _calendar_issue_complete(pred, generated, now):
++    target = _calendar_stamp(pred.get("target_at"))
++    return (target is not None and target > generated and generated <= now
++            and _calendar_number(pred.get("forecast_pct")) is not None
++            and pred.get("ok") is not False)
++
++
++def _calendar_bound_outcome(pred, generated, row, now, closes):
++    """Use only the already retained, exact issued prediction + target-bar
++    outcome. No new quote, provider, prediction, write or learning authority.
++    """
++    if not isinstance(row, dict) or row.get("prediction_id") != pred.get("prediction_id"):
++        return False
++    if (row.get("model_version") != kronos_contract.MODEL_VERSION or row.get("symbol") != pred.get("symbol")
++            or row.get("timeframe") != pred.get("timeframe") or _calendar_stamp(row.get("generated_at")) != generated):
++        return False
++    target = _calendar_stamp(pred.get("target_at"))
++    if target is None or target <= generated or target > now or _calendar_stamp(row.get("target_at")) != target:
++        return False
++    # Signed forecast, cone and noise evidence must bind the immutable issued
++    # values; a later foreign outcome cannot replace those values for grading.
++    for field in ("forecast_pct", "cone_low_pct", "cone_high_pct", "noise_band_pct"):
++        expected, actual = pred.get(field), row.get(field)
++        if expected is None and actual is None and field in ("cone_low_pct", "cone_high_pct"):
++            continue
++        ev, av = _calendar_number(expected), _calendar_number(actual)
++        if ev is None or av is None or ev != av:
++            return False
++    actual, forecast = _calendar_number(row.get("actual_pct")), _calendar_number(pred.get("forecast_pct"))
++    if actual is None or forecast is None:
++        return False
++    error = actual - forecast
++    if not math.isfinite(error) or not math.isfinite(error * error):
++        return False
++    lo, hi = _calendar_number(pred.get("cone_low_pct")), _calendar_number(pred.get("cone_high_pct"))
++    if lo is not None and hi is not None and not math.isfinite(hi-lo):
++        return False
++    raw = row.get("actual_at")
++    tf = pred["timeframe"]
++    # A daily provider bar may be date-labelled, as in its existing contract;
++    # an intraday observation needs an explicit offset like other clocks.
++    if _calendar_stamp(raw) is None:
++        if tf != "1d" or not isinstance(raw, str):
++            return False
++        try:
++            if date.fromisoformat(raw).isoformat() != raw:
++                return False
++        except ValueError:
++            return False
++    key = (tf, raw)
++    if key not in closes:
++        try:
++            closes[key] = kronos_contract.bar_close(raw, tf, now)
++        except Exception:
++            closes[key] = None
++    return closes[key] == target
++
++
++def _calendar_finalize(bucket):
++    # Preserve the existing mathematical scorer; withhold only an aggregate
++    # overflow rather than returning a non-JSON-compatible infinity.
++    result = _finalize_accuracy_bucket(bucket)
++    return {key: None if isinstance(value, float) and not math.isfinite(value) else value
++            for key, value in result.items()}
++
++
+ async def calendar_month(year: int, month: int) -> dict[str, Any]:
+     month = max(1, min(12, int(month)))
+     zone = ZoneInfo("America/New_York")
+     start = datetime(int(year), month, 1, tzinfo=zone)
+     end = (start + timedelta(days=32)).replace(day=1)
+-    query = {"generated_at": {"$gte": start.astimezone(timezone.utc).isoformat(), "$lt": end.astimezone(timezone.utc).isoformat()}, "model_version": kronos_contract.MODEL_VERSION}
+-    db = get_db()
+-    fields = {key: 1 for key in ("prediction_id", "generated_at", "symbol", "timeframe", "forecast_pct", "cone_low_pct", "cone_high_pct", "target_at", "confidence")}
++    now = _now()
++    receipt = {"version": "KRONOS_CALENDAR_RETAINED_V1", "status": "UNAVAILABLE",
++               "model_version": kronos_contract.MODEL_VERSION, "observed_at": now.isoformat(),
++               "basis": "RETAINED_ISSUED_PREDICTIONS_AND_BOUND_COMPLETED_BARS",
++               "population_complete": False, "research_only": True, "execution_effect": "none"}
++    unavailable = {"ok": False, "year": int(year), "month": month, "month_label": start.strftime("%B %Y"),
++                   "days": [], "summary": None, "available_years": [], "calendar_receipt": receipt}
++    # The storage comparison is lexical; retrieve a one-date margin for
++    # offset-equivalent ISO strings, then bind the exact ET month once.
++    query = {"generated_at": {"$gte": (start.astimezone(timezone.utc)-timedelta(days=1)).date().isoformat(),
++                               "$lt": (end.astimezone(timezone.utc)+timedelta(days=1)).date().isoformat()},
++             "model_version": kronos_contract.MODEL_VERSION}
++    fields = {key: 1 for key in ("prediction_id", "model_version", "ok", "generated_at", "symbol", "timeframe", "forecast_pct", "noise_band_pct", "cone_low_pct", "cone_high_pct", "target_at", "confidence")}
+     fields["_id"] = 0
+-    preds = await db.kronos_candle_predictions.find(query, fields).sort("generated_at", 1).to_list(None)
+-    outcomes = await db.kronos_candle_outcomes.find({"prediction_id": {"$in": [p["prediction_id"] for p in preds]}}, {"_id": 0}).to_list(None) if preds else []
+-    by_id = {r["prediction_id"]: r for r in outcomes}
++    try:
++        db = get_db()
++        preds = await db.kronos_candle_predictions.find(query, fields).sort("generated_at", 1).to_list(None)
++        if not isinstance(preds, list):
++            return unavailable
++    except Exception:
++        return unavailable
++    issued_by_id = defaultdict(list)
++    raw_by_day = defaultdict(int)
++    invalid_by_day = defaultdict(int)
++    invalid = outside = 0
++    # One strict date/clock parse for each candidate instead of reparsing the
++    # entire collection once per calendar day. Do not place bad clocks on day1.
++    for row in preds:
++        at = _calendar_stamp(row.get("generated_at")) if isinstance(row, dict) else None
++        if at is None:
++            invalid += 1
++            continue
++        if not start <= at.astimezone(zone) < end:
++            outside += 1
++            continue
++        day = at.astimezone(zone).date().isoformat()
++        raw_by_day[day] += 1
++        identity = row.get("prediction_id")
++        if (not isinstance(identity, str) or not identity.strip() or row.get("model_version") != kronos_contract.MODEL_VERSION
++                or not isinstance(row.get("symbol"), str) or not row["symbol"].strip()
++                or row["symbol"] != _ticker(row["symbol"]) or not isinstance(row.get("timeframe"), str)
++                or row["timeframe"] not in kronos_contract.MINUTES):
++            invalid += 1
++            invalid_by_day[day] += 1
++            continue
++        issued_by_id[identity].append((at, day, row))
++    duplicate_prediction_rows = 0
++    issued = {}
++    for identity, members in issued_by_id.items():
++        if len(members) != 1:
++            duplicate_prediction_rows += len(members)
++            for _, day, _ in members:
++                invalid_by_day[day] += 1
++        else:
++            issued[identity] = members[0]
++    # Bound SQL predicate size; exact adapter semantics still apply and all
++    # matches within each bounded ID group are inspected, not globally capped.
++    outcomes_by_id = defaultdict(list)
++    malformed_outcome_ids = set()
++    failed_ids = set()
++    outcome_rows = 0
++    ids = list(issued)
++    for first in range(0, len(ids), 256):
++        batch = ids[first:first+256]
++        try:
++            rows = await db.kronos_candle_outcomes.find({"prediction_id": {"$in": batch}}, {"_id": 0}).to_list(None)
++            if not isinstance(rows, list):
++                raise ValueError("Invalid outcome payload")
++        except Exception:
++            failed_ids.update(batch)
++            continue
++        outcome_rows += len(rows)
++        scope = set(batch)
++        for row in rows:
++            identity = row.get("prediction_id") if isinstance(row, dict) else None
++            if isinstance(identity, str) and identity in scope:
++                outcomes_by_id[identity].append(row)
++            elif isinstance(identity, list):
++                malformed_outcome_ids.update(v for v in identity if isinstance(v, str) and v in scope)
++    by_day = defaultdict(list)
++    by_id = {}
++    unknown_ids = set()
++    duplicate_outcome_ids = 0
++    closes = {}
++    for identity, (at, day, pred) in sorted(issued.items(), key=lambda entry: entry[1][0]):
++        by_day[day].append(pred)
++        candidates = outcomes_by_id.get(identity, [])
++        if len(candidates) > 1:
++            duplicate_outcome_ids += 1
++            unknown_ids.add(identity)
++        elif (identity in failed_ids or identity in malformed_outcome_ids or
++              not _calendar_issue_complete(pred, at, now)):
++            unknown_ids.add(identity)
++        elif candidates:
++            if _calendar_bound_outcome(pred, at, candidates[0], now, closes):
++                by_id[identity] = candidates[0]
++            else:
++                unknown_ids.add(identity)
+     out = []
+     total = _empty_accuracy_bucket("MONTH")
+-    for number in range(1, calendar.monthrange(int(year), month)[1] + 1):
++    for number in range(1, calendar.monthrange(int(year), month)[1]+1):
+         day = f"{int(year):04d}-{month:02d}-{number:02d}"
+-        issued = [p for p in preds if (_parse_dt(p.get("generated_at")) or start).astimezone(zone).date().isoformat() == day]
+-        mature = [by_id[p["prediction_id"]] for p in issued if p["prediction_id"] in by_id]
++        daily = by_day[day]
++        mature = [by_id[p["prediction_id"]] for p in daily if p["prediction_id"] in by_id]
++        unknown = sum(p["prediction_id"] in unknown_ids for p in daily)
++        invalid_day = invalid_by_day[day]
++        pending = len(daily)-len(mature)-unknown
+         bucket = _empty_accuracy_bucket(day)
+         for row in mature:
+             _add_accuracy_sample(bucket, row)
+             _add_accuracy_sample(total, row)
+-        proof = _finalize_accuracy_bucket(bucket)
+-        latest_spy = next((p for p in reversed(issued) if p.get("symbol") == "SPY" and p.get("timeframe") == "5m"), {})
++        proof = _calendar_finalize(bucket)
++        latest_spy = next((p for p in reversed(daily) if p.get("symbol") == "SPY" and p.get("timeframe") == "5m"), {})
+         actual = by_id.get(latest_spy.get("prediction_id"), {})
++        forecast = _calendar_number(latest_spy.get("forecast_pct"))
++        lo, hi = _calendar_number(latest_spy.get("cone_low_pct")), _calendar_number(latest_spy.get("cone_high_pct"))
++        actual_pct = _calendar_number(actual.get("actual_pct"))
+         rate = proof.get("direction_win_rate_pct")
+-        verdict = ("GOOD" if rate > 50 else "BAD" if rate < 50 else "WATCH") if rate is not None else ("PENDING" if issued else "NO_FORECAST")
+-        out.append({"date": day, "has_prediction": bool(issued), "status": verdict,
+-                    "score": proof.get("direction_win_rate_pct"), "predictions": len(issued), "resolved_predictions": len(mature),
+-                    "pending_predictions": len(issued) - len(mature), "proof": proof,
+-                    "direction_win": _direction_win(latest_spy.get("forecast_pct"), actual.get("actual_pct")),
+-                    "cone_win": _cone_win(latest_spy.get("cone_low_pct"), latest_spy.get("cone_high_pct"), actual.get("actual_pct")),
+-                    "spy_prediction_pct": latest_spy.get("forecast_pct"), "spy_actual_pct": actual.get("actual_pct"),
+-                    "spy_cone_low_pct": latest_spy.get("cone_low_pct"), "spy_cone_high_pct": latest_spy.get("cone_high_pct"),
+-                    "snapshot_at": latest_spy.get("generated_at"), "target_at": latest_spy.get("target_at"),
+-                    "confidence": latest_spy.get("confidence"), "fund_actual_pct": None, "fund_prediction_usd": None})
+-    summary = _finalize_accuracy_bucket(total)
++        verdict = "UNVERIFIED" if unknown or invalid_day else (("GOOD" if rate > 50 else "BAD" if rate < 50 else "WATCH") if rate is not None else ("PENDING" if daily else "NO_FORECAST"))
++        out.append({"date": day, "has_prediction": bool(raw_by_day[day]), "status": verdict,
++                    "score": rate, "predictions": len(daily), "raw_prediction_rows": raw_by_day[day],
++                    "resolved_predictions": len(mature), "pending_predictions": pending, "unverified_predictions": unknown,
++                    "unverified_prediction_rows": unknown+invalid_day, "proof": proof,
++                    "direction_win": _direction_win(forecast, actual_pct), "cone_win": _cone_win(lo, hi, actual_pct),
++                    "spy_prediction_pct": latest_spy.get("forecast_pct") if forecast is not None else None,
++                    "spy_actual_pct": actual.get("actual_pct") if actual_pct is not None else None,
++                    "spy_cone_low_pct": latest_spy.get("cone_low_pct") if lo is not None else None,
++                    "spy_cone_high_pct": latest_spy.get("cone_high_pct") if hi is not None else None,
++                    "snapshot_at": latest_spy.get("generated_at"), "target_at": latest_spy.get("target_at") if _calendar_stamp(latest_spy.get("target_at")) else None,
++                    "confidence": latest_spy.get("confidence") if _calendar_number(latest_spy.get("confidence")) is not None else None,
++                    "fund_actual_pct": None, "fund_prediction_usd": None})
++    summary = _calendar_finalize(total)
+     summary.update({"direction_losses": summary["direction_losses"], "cone_win_rate_pct": summary.get("cone_coverage_pct"),
+-                    "predictions": len(preds), "resolved_predictions": len(outcomes), "pending_predictions": len(preds) - len(outcomes),
++                    "predictions": len(issued), "raw_prediction_rows": sum(raw_by_day.values()), "resolved_predictions": len(by_id),
++                    "pending_predictions": len(issued)-len(by_id)-len(unknown_ids), "unverified_predictions": len(unknown_ids),
++                    "unverified_prediction_rows": sum(d["unverified_prediction_rows"] for d in out),
+                     "predicted_days": sum(d["has_prediction"] for d in out), "scored_days": sum(d["resolved_predictions"] > 0 for d in out)})
++    receipt.update(status="PARTIAL" if invalid or duplicate_prediction_rows or unknown_ids else "OBSERVED_SCOPE_ONLY",
++                   candidate_prediction_rows=len(preds), outside_month_rows=outside, invalid_prediction_rows=invalid,
++                   duplicate_prediction_rows=duplicate_prediction_rows, duplicate_outcome_ids=duplicate_outcome_ids,
++                   returned_outcome_rows=outcome_rows, outcome_read_failed_ids=len(failed_ids),
++                   resolved_predictions=len(by_id), unverified_predictions=len(unknown_ids))
++    try:
++        years = await _calendar_years(db)
++    except Exception:
++        years = [int(year)]
++        receipt["available_years_status"] = "UNAVAILABLE"
+     return {"ok": True, "year": int(year), "month": month, "month_label": start.strftime("%B %Y"), "days": out,
+-            "summary": summary, "available_years": await _calendar_years(db),
++            "summary": summary, "available_years": years, "calendar_receipt": receipt,
+             "source": "ET issue dates; exact completed forecast horizons, not daily market returns"}
+-
+-
+-
+ 
+ 
+ 
+diff --git a/backend/tests/test_kronos_calendar_binding_j107.py b/backend/tests/test_kronos_calendar_binding_j107.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_kronos_calendar_binding_j107.py
+@@ -0,0 +1,128 @@
++from contextlib import asynccontextmanager
++from contextvars import ContextVar
++from copy import deepcopy
++from datetime import datetime,timezone,timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import httpx,pytest,server
++from services import kronos as k,kronos_contract as c,postgres_store as store
++
++NOW=datetime(2026,12,30,21,tzinfo=timezone.utc)
++def prediction(id='P',**kw):
++    return {'prediction_id':id,'model_version':c.MODEL_VERSION,'ok':True,'symbol':'SPY','timeframe':'5m','generated_at':'2026-12-01T14:34:59+00:00','target_at':'2026-12-01T14:40:00+00:00','forecast_pct':1.0,'cone_low_pct':-1.0,'cone_high_pct':2.0,'confidence':50,'noise_band_pct':0.06,**kw}
++def outcome(p,**kw):
++    return {key:p[key] for key in ('prediction_id','model_version','symbol','timeframe','generated_at','target_at','forecast_pct','cone_low_pct','cone_high_pct','noise_band_pct')}|{'actual_at':'2026-12-01T14:35:00+00:00','actual_pct':1.5,'regime':'CHOP'}|kw
++
++class Wire:
++    """Real SQL compiler/window/stream/matcher with controlled SQL transport only."""
++    def __init__(self,monkeypatch,preds,outs,fail=False):
++        self.docs={'kronos_candle_predictions':[(f'p{i:06}',r) for i,r in enumerate(preds)],'kronos_candle_outcomes':[(f'o{i:06}',r) for i,r in enumerate(outs)],'kronos_forecast_snapshots':[]}
++        self.query=ContextVar('query');self.reads=[];self.fail=fail
++        compiler=store._sql_filter
++        def compile(q,params):self.query.set(q);return compiler(q,params)
++        monkeypatch.setattr(store,'_sql_filter',compile);monkeypatch.setattr(store,'_pool',self);monkeypatch.setattr(store,'init_schema',AsyncMock(return_value=True))
++    @asynccontextmanager
++    async def acquire(self):yield self
++    async def fetch(self,sql,*params):
++        name=params[0];q=self.query.get(); self.reads.append((name,deepcopy(q)))
++        if (self.fail is True and name=='kronos_candle_outcomes') or self.fail==name:raise RuntimeError('private_error')
++        rows=[(key,deepcopy(r)) for key,r in self.docs[name] if store._matches(r,q)]
++        if 'order by doc_key limit' in sql:
++            last=params[-1] if 'doc_key >' in sql else None
++            return [{'doc_key':key,'payload':r} for key,r in rows if last is None or key>last][:store.READ_BATCH_SIZE]
++        if 'order by payload' in sql:
++            rows.sort(key=lambda r:r[1].get('generated_at',''),reverse='DESC' in sql)
++        return [{'payload':r} for _,r in rows[params[-2]:params[-2]+params[-1]]]
++
++async def route(monkeypatch,preds,outs,fail=False):
++    w=Wire(monkeypatch,preds,outs,fail)
++    d=SimpleNamespace(**{name:store.PostgresCollection(name) for name in w.docs})
++    monkeypatch.setattr(k,'get_db',lambda:d);monkeypatch.setattr(k,'_now',lambda:NOW);monkeypatch.setattr(server,'_auth_required',lambda:False)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url='http://test.invalid') as client:
++        response=await client.get('/api/kronos/calendar?year=2026&month=12')
++    assert response.status_code==200,response.text
++    return response.json(),w
++
++@pytest.mark.asyncio
++async def test_exact_valid_retained_month_and_original_math(monkeypatch):
++    preds=[prediction(f'P{i:03}',symbol=f'T{i:03}') for i in range(83)]+[prediction('SPY')]
++    outs=[outcome(p) for p in preds]
++    data,w=await route(monkeypatch,preds,outs);d=data['days'][0]
++    assert data['summary']['predictions']==84 and data['summary']['resolved_predictions']==84
++    assert data['summary']['direction_win_rate_pct']==100.0 and data['summary']['cone_win_rate_pct']==100.0
++    assert data['summary']['mae_pct']==0.5 and data['summary']['rmse_pct']==0.5
++    assert d['spy_actual_pct']==1.5 and d['direction_win'] is True and d['cone_win'] is True
++    assert data['calendar_receipt']['status']=='OBSERVED_SCOPE_ONLY' and data['summary']['unverified_predictions']==0
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('changes',[{'model_version':'old'},{'symbol':'WRONG'},{'timeframe':'15m'},{'generated_at':'2026-12-01T14:34:58Z'},{'target_at':'2026-12-01T14:45:00Z'},{'actual_at':'2026-12-01T14:30:00Z'},{'actual_pct':True},{'actual_pct':'nan'},{'forecast_pct':2.0},{'cone_high_pct':999.0}])
++async def test_wrong_outcome_does_not_count_as_resolved_or_loss(monkeypatch,changes):
++    p=prediction();result,_=await route(monkeypatch,[p],[outcome(p,**changes)])
++    d=result['days'][0]; assert d['predictions']==1 and d['resolved_predictions']==0 and d['unverified_predictions']==1
++    assert d['status']=='UNVERIFIED' and d['score'] is None and d['spy_actual_pct'] is None
++    assert result['summary']['resolved_predictions']==0 and result['summary']['unverified_predictions']==1
++    assert result['calendar_receipt']['status']=='PARTIAL'
++
++@pytest.mark.asyncio
++async def test_duplicate_prediction_and_outcome_ids_never_double_count_or_choose_last(monkeypatch):
++    a=prediction('DUP');b=prediction('OUT');good=prediction('GOOD',symbol='QQQ')
++    result,_=await route(monkeypatch,[a,a,b,good],[outcome(a),outcome(b),outcome(b,actual_pct=-1),outcome(good)])
++    d=result['days'][0];assert d['raw_prediction_rows']==4 and d['resolved_predictions']==1 and d['unverified_prediction_rows']==3
++    assert result['summary']['resolved_predictions']==1 and result['calendar_receipt']['duplicate_prediction_rows']==2
++    assert result['calendar_receipt']['duplicate_outcome_ids']==1
++
++@pytest.mark.asyncio
++async def test_offset_issue_and_target_bind_by_instant_et_day(monkeypatch):
++    p=prediction('OFFSET',generated_at='2026-12-01T09:34:59-05:00',target_at='2026-12-01T09:40:00-05:00')
++    o=outcome(p,generated_at='2026-12-01T14:34:59Z',target_at='2026-12-01T14:40:00Z')
++    result,_=await route(monkeypatch,[p],[o]);assert result['days'][0]['resolved_predictions']==1
++
++@pytest.mark.asyncio
++async def test_invalid_clock_and_outcome_read_failure_not_pending_or_zero(monkeypatch):
++    p=prediction();bad=prediction('BAD',generated_at='2026-12-01T14:34:59')
++    result,_=await route(monkeypatch,[p,bad],[outcome(p)],fail=True)
++    assert result['calendar_receipt']['status']=='PARTIAL' and result['calendar_receipt']['invalid_prediction_rows']==1
++    assert result['summary']['resolved_predictions']==0 and result['summary']['pending_predictions']==0 and result['summary']['unverified_predictions']==1
++    assert result['days'][0]['status']=='UNVERIFIED'
++
++@pytest.mark.asyncio
++async def test_no_outcome_measured_pending_is_distinct_from_unverified(monkeypatch):
++    p=prediction();result,_=await route(monkeypatch,[p],[])
++    assert result['days'][0]['pending_predictions']==1 and result['days'][0]['status']=='PENDING'
++    assert result['calendar_receipt']['status']=='OBSERVED_SCOPE_ONLY' and result['summary']['unverified_predictions']==0
++
++
++@pytest.mark.asyncio
++async def test_future_issued_clock_retains_visible_unverified_row(monkeypatch):
++    p=prediction('FUTURE',generated_at='2026-12-31T14:34:59Z',target_at='2026-12-31T14:40:00Z')
++    result,_=await route(monkeypatch,[p],[])
++    d=result['days'][30];assert d['predictions']==1 and d['raw_prediction_rows']==1 and d['unverified_predictions']==1
++    assert d['status']=='UNVERIFIED' and result['calendar_receipt']['status']=='PARTIAL'
++
++@pytest.mark.asyncio
++async def test_prediction_read_outage_is_unknown_not_zero_month(monkeypatch):
++    result,_=await route(monkeypatch,[prediction()],[outcome(prediction())],fail='kronos_candle_predictions')
++    assert result['ok'] is False and result['days']==[] and result['summary'] is None
++    assert result['calendar_receipt']['status']=='UNAVAILABLE'
++
++@pytest.mark.asyncio
++async def test_outcome_lookup_uses_bounded_actual_adapter_scope(monkeypatch):
++    preds=[prediction(f'P{i:04}',symbol=f'T{i:04}') for i in range(601)]
++    result,w=await route(monkeypatch,preds,[outcome(p) for p in preds]); assert result['summary']['resolved_predictions']==601
++    queries=[q for name,q in w.reads if name=='kronos_candle_outcomes']
++    assert max(len(q['prediction_id']['$in']) for q in queries)<=256
++    assert set(i for q in queries for i in q['prediction_id']['$in'])=={p['prediction_id'] for p in preds}
++
++@pytest.mark.asyncio
++async def test_daily_date_labeled_bar_is_valid_only_at_exact_exchange_close(monkeypatch):
++    p=prediction('DAILY',timeframe='1d',generated_at='2026-12-01T13:30:00Z',target_at='2026-12-01T21:00:00Z')
++    result,_=await route(monkeypatch,[p],[outcome(p,actual_at='2026-12-01')]);assert result['days'][0]['resolved_predictions']==1
++
++
++@pytest.mark.asyncio
++async def test_malformed_identity_and_missing_noise_are_not_validated(monkeypatch):
++    p=prediction('MAL',timeframe=['5m']); q=prediction('NOISE',noise_band_pct=None)
++    result,_=await route(monkeypatch,[p,q],[outcome(q)])
++    assert result['days'][0]['raw_prediction_rows']==2 and result['days'][0]['resolved_predictions']==0
++    assert result['calendar_receipt']['invalid_prediction_rows']==1 and result['summary']['unverified_predictions']==1
++    assert result['days'][0]['status']=='UNVERIFIED'
+diff --git a/frontend/src/components/FrontendEvidenceReceipts.test.jsx b/frontend/src/components/FrontendEvidenceReceipts.test.jsx
+--- a/frontend/src/components/FrontendEvidenceReceipts.test.jsx
++++ b/frontend/src/components/FrontendEvidenceReceipts.test.jsx
+@@ -231,3 +231,80 @@
+   expect(container.textContent).not.toContain("ARMED");
+   expect(axios.post).not.toHaveBeenCalled();
+ });
++
++const qualityRow=(key,label)=>({key,label,domain:"fixture",status:"STALE",stale:true,critical:false,age_minutes:10,max_age_minutes:5,repair:"refresh"});
++const schedulerFixture=rows=>({ok:true,rows,jobs:[],summary:{sources:rows.length,live:0,standby:0,stale:rows.length,critical_stale:0}});
++const repairReceipt=(key,overrides={})=>({ok:true,key,outcome:"refreshed",started_at:"2026-12-25T15:00:00Z",finished_at:"2026-12-25T15:00:01Z",...overrides});
++test.each([repairReceipt("WRONG"),{ok:true},repairReceipt("core",{finished_at:"2026-02-30T12:00:00Z"})])("J107 Quality matched repair receipt rejects wrong or missing identity/clock %p",async response=>{
++  fixtures["/scheduler/overview"]=schedulerFixture([qualityRow("core","Core")]);
++  jest.spyOn(window,"confirm").mockReturnValue(true);
++  axios.post.mockResolvedValue({data:response});
++  await render(QualityPage);await click("SCHEDULER");await click("REPAIR NOW");
++  expect(axios.post).toHaveBeenCalledTimes(1);
++  expect(axios.post.mock.calls[0][0]).toBe("/api/scheduler/repair/core");
++  expect(container.textContent).toContain("Repair not confirmed");
++});
++test("J107 Quality duplicate source identity disables only ambiguous repairs",async()=>{
++  fixtures["/scheduler/overview"]=schedulerFixture([qualityRow("same","Duplicate 1"),qualityRow("same","Duplicate 2"),qualityRow("other","Other")]);
++  await render(QualityPage);await click("SCHEDULER");
++  const buttons=[...container.querySelectorAll("button")].filter(b=>b.textContent==="AMBIGUOUS SOURCE");
++  expect(buttons).toHaveLength(2);expect(buttons.every(b=>b.disabled)).toBe(true);
++  const good=[...container.querySelectorAll("button")].filter(b=>b.textContent==="REPAIR NOW");
++  expect(good).toHaveLength(1);expect(good[0].disabled).toBe(false);expect(axios.post).not.toHaveBeenCalled();
++});
++test("J107 Quality watchdog generic ok lacking actual scoped event is not confirmed",async()=>{
++  fixtures["/scheduler/overview"]=schedulerFixture([qualityRow("core","Core")]);
++  jest.spyOn(window,"confirm").mockReturnValue(true);axios.post.mockResolvedValue({data:{ok:true}});
++  await render(QualityPage);await click("SCHEDULER");await click("RUN WATCHDOG");
++  expect(axios.post).toHaveBeenCalledTimes(1);
++  expect(container.textContent).toContain("Action not confirmed");
++});
++test("J107 Quality valid same-key standby acknowledges only repair outcome not live health",async()=>{
++  fixtures["/scheduler/overview"]=schedulerFixture([qualityRow("core","Core")]);
++  jest.spyOn(window,"confirm").mockReturnValue(true);axios.post.mockResolvedValue({data:repairReceipt("core",{outcome:"standby_market_closed"})});
++  await render(QualityPage);await click("SCHEDULER");await click("REPAIR NOW");
++  expect(container.textContent).toContain("Repair receipt observed: core / standby_market_closed");
++  expect(container.textContent).toContain("not current source health");
++});
++
++const watchdogAck=(repairs,overrides={})=>{
++  const before=[qualityRow("core","Core"),qualityRow("other","Other")];
++  return {ok:true,rows:before,event:{event_type:"schedule_watchdog",generated_at:"2026-12-25T15:00:00Z",finished_at:"2026-12-25T15:00:02Z",auto_fix:true,critical_only:false,
++    summary:{stale_before:2,critical_stale_before:0,repairs_attempted:repairs.length,repairs_ok:repairs.filter(row=>row.ok).length,stale_after:2,critical_stale_after:0},stale_before:before,repairs,...overrides}};
++};
++test("J107 exact watchdog reports returned ok count, partial failure not all fixed",async()=>{
++  fixtures["/scheduler/overview"]=schedulerFixture([qualityRow("core","Core"),qualityRow("other","Other")]);
++  jest.spyOn(window,"confirm").mockReturnValue(true);
++  axios.post.mockResolvedValue({data:watchdogAck([repairReceipt("core"),repairReceipt("other",{ok:false,outcome:"timeout"})])});
++  await render(QualityPage);await click("SCHEDULER");await click("RUN WATCHDOG");
++  expect(container.textContent).toContain("Watchdog receipt observed: 1/2 repairs returned ok");
++  expect(container.textContent).toContain("not current source health");
++  expect(axios.post).toHaveBeenCalledTimes(1);
++});
++test.each([{repairs:[repairReceipt("core"),repairReceipt("core")]},{repairs:[repairReceipt("wrong")]}])("J107 watchdog duplicate or outside-scope repair receipts not confirmed",async ({repairs})=>{
++  fixtures["/scheduler/overview"]=schedulerFixture([qualityRow("core","Core"),qualityRow("other","Other")]);
++  jest.spyOn(window,"confirm").mockReturnValue(true);axios.post.mockResolvedValue({data:watchdogAck(repairs)});
++  await render(QualityPage);await click("SCHEDULER");await click("RUN WATCHDOG");
++  expect(container.textContent).toContain("Action not confirmed");
++  expect(container.textContent).not.toContain("Watchdog receipt observed");
++  expect(axios.post).toHaveBeenCalledTimes(1);
++});
++test("J107 malformed registry identity remains visible but cannot target repair; valid neighbor stays enabled",async()=>{
++  fixtures["/scheduler/overview"]=schedulerFixture([qualityRow({toString:null,valueOf:null},"Malformed"),qualityRow("other","Other")]);
++  await render(QualityPage);await click("SCHEDULER");
++  const bad=[...container.querySelectorAll("button")].find(b=>b.textContent==="UNVERIFIED SOURCE");
++  expect(bad.disabled).toBe(true);
++  const good=[...container.querySelectorAll("button")].find(b=>b.textContent==="REPAIR NOW");
++  expect(good.disabled).toBe(false);
++  expect(container.textContent).toContain("Malformed");
++  expect(container.textContent).toContain("EVIDENCE UNVERIFIED");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++test("J107 old same-key repair receipt predating current action is not confirmed",async()=>{
++  fixtures["/scheduler/overview"]=schedulerFixture([qualityRow("core","Core")]);
++  jest.spyOn(window,"confirm").mockReturnValue(true);
++  axios.post.mockResolvedValue({data:repairReceipt("core",{started_at:"2026-12-24T15:00:00Z",finished_at:"2026-12-24T15:00:01Z"})});
++  await render(QualityPage);await click("SCHEDULER");await click("REPAIR NOW");
++  expect(container.textContent).toContain("Repair not confirmed");
++  expect(axios.post).toHaveBeenCalledTimes(1);
++});
+diff --git a/frontend/src/components/KronosCalendarEvidence.js b/frontend/src/components/KronosCalendarEvidence.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/KronosCalendarEvidence.js
+@@ -0,0 +1,65 @@
++import { canonicalUtcReceiptClock } from "./UtcReceiptClock";
++
++export const calendarCount=value=>Number.isSafeInteger(value)&&value>=0?value:null;
++const countFields=["predictions","raw_prediction_rows","resolved_predictions","pending_predictions","unverified_predictions","unverified_prediction_rows"];
++const receiptCounts=["candidate_prediction_rows","outside_month_rows","invalid_prediction_rows","duplicate_prediction_rows","duplicate_outcome_ids","returned_outcome_rows","outcome_read_failed_ids","resolved_predictions","unverified_predictions"];
++const numericFields=["score","spy_prediction_pct","spy_actual_pct","spy_cone_low_pct","spy_cone_high_pct","fund_actual_pct","fund_prediction_usd","fund_cone_low_usd","fund_cone_high_usd","relative_pct"];
++const number=value=>typeof value==="number"&&Number.isFinite(value)?value:null;
++const percent=value=>number(value)!=null&&value>=0&&value<=100?value:null;
++const dayClock=date=>typeof date==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(date)&&canonicalUtcReceiptClock(date+"T00:00:00Z");
++const validCounts=row=>countFields.every(k=>calendarCount(row[k])!=null)&&
++  row.predictions===row.resolved_predictions+row.pending_predictions+row.unverified_predictions &&
++  row.raw_prediction_rows>=row.predictions && row.unverified_prediction_rows>=row.unverified_predictions &&
++  row.unverified_prediction_rows<=row.raw_prediction_rows;
++function dayValid(row){
++  return validCounts(row) && row.has_prediction===(row.raw_prediction_rows>0) &&
++    ["NO_FORECAST","PENDING","WATCH","GOOD","BAD","UNVERIFIED"].includes(row.status) &&
++    (row.unverified_prediction_rows>0?row.status==="UNVERIFIED":row.status!=="UNVERIFIED") &&
++    (row.has_prediction?row.status!=="NO_FORECAST":row.status==="NO_FORECAST") &&
++    (!["GOOD","BAD"].includes(row.status) || row.resolved_predictions>0&&percent(row.score)!=null) &&
++    ["direction_win","cone_win"].every(k=>row[k]==null||typeof row[k]==="boolean"&&row.resolved_predictions>0) &&
++    (row.spy_actual_pct==null || number(row.spy_actual_pct)!=null&&row.resolved_predictions>0) &&
++    numericFields.every(k=>row[k]==null||number(row[k])!=null);
++}
++function projectedDay(row,trusted){
++  // Never coerce object-valued metrics or synthesize evidence from legacy rows.
++  const next={date:row.date,has_prediction:row.has_prediction===true,status:trusted?row.status:"UNVERIFIED",
++    direction_win:trusted && typeof row.direction_win==="boolean"?row.direction_win:null,
++    cone_win:trusted && typeof row.cone_win==="boolean"?row.cone_win:null,
++    snapshot_at:canonicalUtcReceiptClock(row.snapshot_at)?row.snapshot_at:null};
++  for (const k of countFields)next[k]=trusted?row[k]:null;
++  for (const k of numericFields)next[k]=trusted||["spy_prediction_pct","spy_cone_low_pct","spy_cone_high_pct","fund_prediction_usd","fund_cone_low_usd","fund_cone_high_usd"].includes(k)?number(row[k]):null;
++  return next;
++}
++export function kronosCalendarEvidence(data,year,month){
++  const receipt=data?.calendar_receipt;
++  const unavailable=data?.ok===false||receipt?.status==="UNAVAILABLE";
++  const empty={state:unavailable?"UNAVAILABLE":"UNVERIFIED",rows:[],summary:null,observed:false};
++  if(unavailable || data?.year!==year || data?.month!==month || !Array.isArray(data?.days))return empty;
++  const exact=data.ok===true&&receipt?.version==="KRONOS_CALENDAR_RETAINED_V1"&&
++    ["OBSERVED_SCOPE_ONLY","PARTIAL"].includes(receipt.status)&&typeof receipt.model_version==="string"&&!!receipt.model_version.trim()&&
++    canonicalUtcReceiptClock(receipt.observed_at)&&receipt.basis==="RETAINED_ISSUED_PREDICTIONS_AND_BOUND_COMPLETED_BARS"&&
++    receipt.population_complete===false&&receipt.research_only===true&&receipt.execution_effect==="none"&&receiptCounts.every(k=>calendarCount(receipt[k])!=null);
++  const prefix=[year,String(month).padStart(2,"0")].join("-")+"-";
++  const candidates=data.days.filter(row=>row && typeof row==="object" && dayClock(row.date)&&row.date.startsWith(prefix));
++  const counts=new Map();
++  for (const row of candidates)counts.set(row.date,(counts.get(row.date)||0)+1);
++  const rows=[];
++  let damaged=candidates.length!==data.days.length || candidates.length!==new Date(year,month,0).getDate();
++  for (const row of candidates) {
++    if(counts.get(row.date)!==1){damaged=true;continue;}
++    const valid=dayValid(row);
++    if(!valid)damaged=true;
++    rows.push(projectedDay(row,Boolean(exact&&valid)));
++  }
++  const s=data.summary;
++  const coherent=exact&&!damaged&&s&&validCounts(s)&&countFields.every(k=>s[k]===rows.reduce((sum,row)=>sum+row[k],0))&&
++    s.predicted_days===rows.filter(row=>row.has_prediction).length&&s.scored_days===rows.filter(row=>row.resolved_predictions>0).length&&
++    receipt.resolved_predictions===s.resolved_predictions&&receipt.unverified_predictions===s.unverified_predictions;
++  const observed=Boolean(coherent&&receipt.status==="OBSERVED_SCOPE_ONLY"&&
++    ["invalid_prediction_rows","duplicate_prediction_rows","duplicate_outcome_ids","outcome_read_failed_ids","unverified_predictions"].every(k=>receipt[k]===0)&&s.unverified_prediction_rows===0);
++  const partial=Boolean(coherent&&receipt.status==="PARTIAL");
++  return {state:observed?"OBSERVED_SCOPE_ONLY":partial?"PARTIAL":"UNVERIFIED",observed,rows,
++    summary:coherent?{...Object.fromEntries(countFields.map(k=>[k,s[k]])),predicted_days:s.predicted_days,scored_days:s.scored_days,
++      direction_win_rate_pct:s.resolved_predictions>0?percent(s.direction_win_rate_pct):null,cone_win_rate_pct:s.resolved_predictions>0?percent(s.cone_win_rate_pct):null}:null};
++}
+diff --git a/frontend/src/components/KronosPage.jsx b/frontend/src/components/KronosPage.jsx
+--- a/frontend/src/components/KronosPage.jsx
++++ b/frontend/src/components/KronosPage.jsx
+@@ -1,3 +1,5 @@
++import { kronosCalendarEvidence, calendarCount } from "./KronosCalendarEvidence";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import { isValidElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
+ import axios from "axios";
+ import useDisplayResource, { displayResource } from "../hooks/useDisplayResource";
+@@ -251,6 +253,8 @@
+     if (tab !== "SANDBOX") { sandboxRequest.current?.abort(); if (sandboxLoading) setSandboxLoading(false); }
+   }, [tab, sandbox, sandboxLoading, sandboxSymbol, runSandbox, visibleVersion]);
+ 
++  const calendarScope=displaySessionIdentity();
++  useEffect(()=>{calendarRequest.current?.abort();setCalendar(null);setSelectedCalendarDay(null);setCalendarLoading(false);},[calendarScope]);
+   const loadCalendar = useCallback(async (year = calendarYear, month = calendarMonth) => {
+     calendarRequest.current?.abort();
+     const controller = new AbortController();
+@@ -259,17 +263,17 @@
+     setCalendar(null); setSelectedCalendarDay(null);
+     try {
+       const r = await axios.get(`${API}/kronos/calendar`, { params: { year, month }, timeout: 12000, signal: controller.signal });
+-      if (!mounted.current || controller.signal.aborted) return;
++      if (!mounted.current || controller.signal.aborted || calendarScope!==displaySessionIdentity()) return;
+       setCalendar(r.data);
+       setSelectedCalendarDay(records(r.data?.days).find(d => d.has_prediction) || records(r.data?.days)[0] || null);
+     } catch (e) {
+-      if (!mounted.current || controller.signal.aborted) return;
++      if (!mounted.current || controller.signal.aborted || calendarScope!==displaySessionIdentity()) return;
+       setCalendar({ ok: false, error: e.message, year, month, days: [] });
+       setSelectedCalendarDay(null);
+     } finally {
+-      if (mounted.current && !controller.signal.aborted) setCalendarLoading(false);
++      if (mounted.current && !controller.signal.aborted && calendarScope===displaySessionIdentity()) setCalendarLoading(false);
+     }
+-  }, [calendarMonth, calendarYear]);
++  }, [calendarMonth, calendarYear, calendarScope]);
+ 
+   useEffect(() => {
+     if (tab === "CALENDAR" && document.visibilityState !== "hidden" && !calendar && !calendarLoading) loadCalendar();
+@@ -388,7 +392,7 @@
+             <MemoryItem label="Learning Engine" value={kronosLearning?.health || kronosStatus?.learning_health || "CHECKING"} detail={kronosLearning?.calibration_note || "Forecast accuracy feeds back into live candle calibration."} />
+             <MemoryItem label="Disagreement Audits" value={`${kronosStatus?.open_disagreement_audits ?? 0} open`} detail={`${kronosStatus?.resolved_disagreement_audits ?? 0} resolved; ${kronosStatus?.archived_unmapped_disagreement_audits ?? 0} old unmapped rows archived.`} />
+             <MemoryItem label="PM Map" value={`${kronosStatus?.mapped_pm ?? 0}/${kronosStatus?.positions ?? 0}`} detail={`${kronosStatus?.unmapped_pm ?? 0} open instruments still unmapped to PM.`} />
+-            <MemoryItem label="Calendar Score" value={kronosStatus?.calendar?.scored_days ?? 0} detail={`Direction win ${kronosStatus?.calendar?.direction_win_rate_pct ?? "-"}% / cone win ${kronosStatus?.calendar?.cone_win_rate_pct ?? "-"}%.`} />
++            <MemoryItem label="Calendar Score" value={persistedStatus.error ? "UNKNOWN" : calendarCount(kronosStatus?.calendar?.scored_days) ?? "UNKNOWN"} detail="Retained scored-day scope only; unavailable or partial coverage is not zero." />
+             <MemoryItem label="Candle Proof" value={kronosAccuracy?.overall?.sample ?? 0} detail={`Direction ${kronosAccuracy?.overall?.direction_win_rate_pct ?? "-"}% / cone ${kronosAccuracy?.overall?.cone_coverage_pct ?? "-"}% / MAE ${kronosAccuracy?.overall?.mae_pct ?? "-"}%.`} />
+             <MemoryItem label="Morning Report" value="09:30" detail="SPY forecast plus open-position P/L cone dispatches to Telegram Mon-Fri." />
+           </div>
+@@ -740,10 +744,13 @@
+ function KronosCalendarView({ data, loading, month, year, selected, setSelected, setMonth, setYear, setPeriod, refresh }) {
+   const availableYears = Array.isArray(data?.available_years) ? data.available_years.filter(value => Number.isInteger(value)) : [];
+   const years = availableYears.length ? availableYears : [year, year - 1, year - 2];
+-  const cells = buildCalendarCells(year, month, records(data?.days));
+-  const summary = calendarSummary(records(data?.days));
+-  const apiSummary = data?.summary || {};
++  const evidence=kronosCalendarEvidence(data,year,month);
++  const cells = buildCalendarCells(year, month, evidence.rows,evidence.observed);
++  const summary = evidence.observed ? calendarSummary(evidence.rows) : {good:null,bad:null,watch:null,hitRate:null};
++  const apiSummary = evidence.summary || {};
+   const weeks = calendarWeekSummary(cells);
++  const chosen=evidence.rows.find(day=>day.date===selected?.date)||evidence.rows.find(day=>day.has_prediction)||evidence.rows[0];
++  const coverage=loading?"CALENDAR COVERAGE LOADING":evidence.observed?"OBSERVED RETAINED SCOPE ONLY":`CALENDAR COVERAGE ${evidence.state}`;
+   return (
+     <div style={{ display: "grid", gap: 22 }}>
+       <Card title="KRONOS CALENDAR / PREDICTION ACCOUNTABILITY" accentColor={accent2}>
+@@ -762,12 +769,15 @@
+             setPeriod(Number(parts.find(part => part.type === "year").value), Number(parts.find(part => part.type === "month").value));
+           }} style={calendarMonthButton}>THIS MONTH</button>
+         </div>
++        <div role="status" style={{color:muted,marginBottom:12}}>{coverage} · RESEARCH ONLY · NOT A COMPLETE PREDICTION POPULATION.
++          {evidence.summary && <span> RESOLVED SUBSET {apiSummary.resolved_predictions} · PENDING {apiSummary.pending_predictions} · UNVERIFIED {apiSummary.unverified_predictions} · RAW ISSUE ROWS {apiSummary.raw_prediction_rows}</span>}
++        </div>
+         <div style={calendarHeroStats}>
+-          <div style={calendarHeroTile("#4ade80")}><span>Good Days</span><strong>{summary.good}</strong><small>prediction wins</small></div>
+-          <div style={calendarHeroTile("#f87171")}><span>Bad Days</span><strong>{summary.bad}</strong><small>misses</small></div>
+-          <div style={calendarHeroTile("#fbbf24")}><span>Hit Rate</span><strong>{summary.hitRate == null ? "-" : `${summary.hitRate}%`}</strong><small>{summary.watch} watch/pending</small></div>
+-          <div style={calendarHeroTile(accent2)}><span>Directional</span><strong>{apiSummary.direction_win_rate_pct == null ? "-" : `${apiSummary.direction_win_rate_pct}%`}</strong><small>UP/DOWN win</small></div>
+-          <div style={calendarHeroTile("#a78bfa")}><span>Cone</span><strong>{apiSummary.cone_win_rate_pct == null ? "-" : `${apiSummary.cone_win_rate_pct}%`}</strong><small>coverage</small></div>
++          <div style={calendarHeroTile("#4ade80")}><span>Good Days</span><strong>{summary.good ?? "UNKNOWN"}</strong><small>prediction wins</small></div>
++          <div style={calendarHeroTile("#f87171")}><span>Bad Days</span><strong>{summary.bad ?? "UNKNOWN"}</strong><small>misses</small></div>
++          <div style={calendarHeroTile("#fbbf24")}><span>Hit Rate</span><strong>{summary.hitRate == null ? "UNKNOWN" : `${summary.hitRate}%`}</strong><small>{summary.watch ?? "UNKNOWN"} watch/pending</small></div>
++          <div style={calendarHeroTile(accent2)}><span>Directional</span><strong>{apiSummary.direction_win_rate_pct == null ? "-" : `${apiSummary.direction_win_rate_pct}%`}</strong><small>RESOLVED SUBSET · UP/DOWN win</small></div>
++          <div style={calendarHeroTile("#a78bfa")}><span>Cone</span><strong>{apiSummary.cone_win_rate_pct == null ? "-" : `${apiSummary.cone_win_rate_pct}%`}</strong><small>RESOLVED SUBSET · coverage</small></div>
+         </div>
+         <div style={calendarBoard}>
+           <div style={{ minWidth: 0 }}>
+@@ -780,27 +790,28 @@
+                   key={cell.date || `blank-${i}`}
+                   disabled={!cell.date}
+                   onClick={() => cell.day && setSelected(cell.day)}
++                  aria-pressed={chosen?.date===cell.date}
+                   title={calendarTitle(cell.day)}
+-                  style={calendarCell(cell, selected?.date === cell.date)}
++                  style={calendarCell(cell, chosen?.date === cell.date)}
+                 >
+                   <span style={calendarDayNumber}>{cell.dayNumber || ""}</span>
+                   {cell.day?.has_prediction && (
+                     <span style={calendarDayPayload}>
+                       <strong>{fmtPct(cell.day.spy_actual_pct)}</strong>
+                       <small>{cell.day.status || "WATCH"}</small>
+-                      <small>{cell.day.direction_win == null ? "pending" : cell.day.direction_win ? "direction win" : "direction miss"}</small>
++                      <small>{cell.day.direction_win == null ? (cell.day.status==="UNVERIFIED"?"unverified":cell.day.pending_predictions>0?"pending":"unknown") : (cell.day.direction_win ? "direction win" : "direction miss")+(cell.day.status==="UNVERIFIED"?" · subset":"")}</small>
+                     </span>
+                   )}
+                 </button>
+               ))}
+             </div>
+           </div>
+-          <WeekRail weeks={weeks} mode="kronos" />
++          <WeekRail weeks={weeks} mode="kronos" observed={evidence.observed} />
+         </div>
+       </Card>
+ 
+-      <Card title={selected ? `SELECTED DAY / ${selected.date}` : "SELECTED DAY"} accentColor={calendarStatusColor(selected?.status)}>
+-        {selected ? <CalendarDayDetail day={selected} /> : <div style={{ color: muted, padding: 20 }}>Select a day to inspect the prediction cone and actual result.</div>}
++      <Card title={chosen ? `SELECTED DAY / ${chosen.date}` : "SELECTED DAY"} accentColor={calendarStatusColor(chosen?.status)}>
++        {chosen ? <CalendarDayDetail day={chosen} /> : <div style={{ color: muted, padding: 20 }}>Select a day to inspect the prediction cone and actual result.</div>}
+       </Card>
+     </div>
+   );
+@@ -812,7 +823,11 @@
+     <div style={calendarDetailGrid}>
+       <div>
+         <div style={miniGrid}>
+-          <Mini label="VERDICT" value={day.status || "PENDING"} color={calendarStatusColor(day.status)} />
++          <Mini label="VERDICT" value={day.status || "UNVERIFIED"} color={calendarStatusColor(day.status)} />
++          <Mini label="RESOLVED SUBSET" value={day.resolved_predictions ?? "UNKNOWN"} />
++          <Mini label="PENDING PREDICTIONS" value={day.pending_predictions ?? "UNKNOWN"} />
++          <Mini label="UNVERIFIED PREDICTIONS" value={day.unverified_predictions ?? "UNKNOWN"} />
++          <Mini label="UNVERIFIED ISSUE ROWS" value={day.unverified_prediction_rows ?? "UNKNOWN"} />
+           <Mini label="SPY PRED" value={fmtPct(day.spy_prediction_pct)} color={pctColor(day.spy_prediction_pct)} />
+           <Mini label="SPY ACTUAL" value={fmtPct(day.spy_actual_pct)} color={pctColor(day.spy_actual_pct)} />
+           <Mini label="FUND ACTUAL" value={fmtPct(day.fund_actual_pct)} color={pctColor(day.fund_actual_pct)} />
+@@ -841,14 +856,14 @@
+   );
+ }
+ 
+-function WeekRail({ weeks }) {
++function WeekRail({ weeks, observed=true }) {
+   return (
+     <div style={calendarWeekRail}>
+       {weeks.map((week, idx) => (
+-        <button key={idx} style={calendarWeekCard(calendarWeekColor(week))} title={`Week ${idx + 1}\nGood: ${week.good}\nBad: ${week.bad}\nWatch: ${week.watch}`}>
++        <button key={idx} style={calendarWeekCard(observed?calendarWeekColor(week):muted)} title={observed?`Week ${idx + 1}\nGood: ${week.good}\nBad: ${week.bad}\nWatch: ${week.watch}`:"Unverified coverage"}>
+           <span>Week {idx + 1}</span>
+-          <strong>{week.good - week.bad >= 0 ? "+" : ""}{week.good - week.bad}</strong>
+-          <small>{week.days} days</small>
++          <strong>{observed?`${week.good-week.bad>=0?"+":""}${week.good-week.bad}`:"—"}</strong>
++          <small>{observed?`${week.days} days`:"coverage unknown"}</small>
+         </button>
+       ))}
+     </div>
+@@ -1379,7 +1394,7 @@
+   };
+ }
+ 
+-function buildCalendarCells(year, month, days) {
++function buildCalendarCells(year, month, days, observed=true) {
+   const byDate = new Map(days.map(d => [d.date, d]));
+   const first = new Date(year, month - 1, 1);
+   const totalDays = new Date(year, month, 0).getDate();
+@@ -1387,7 +1402,7 @@
+   for (let i = 0; i < first.getDay(); i += 1) cells.push({ date: null });
+   for (let d = 1; d <= totalDays; d += 1) {
+     const date = `${year}-${String(month).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+-    cells.push({ date, dayNumber: d, day: byDate.get(date) || { date, status: "NO_FORECAST", has_prediction: false } });
++    cells.push({ date, dayNumber: d, day: byDate.get(date) || { date, status: observed ? "NO_FORECAST" : "UNVERIFIED", has_prediction: false } });
+   }
+   while (cells.length % 7 !== 0) cells.push({ date: null });
+   return cells;
+@@ -1430,7 +1445,7 @@
+ function calendarStatusColor(status) {
+   if (status === "GOOD") return "#4ade80";
+   if (status === "BAD") return "#f87171";
+-  if (status === "WATCH" || status === "PENDING") return "#fbbf24";
++  if (status === "WATCH" || status === "PENDING" || status === "UNVERIFIED") return "#fbbf24";
+   return "rgba(255,255,255,0.16)";
+ }
+ 
+diff --git a/frontend/src/components/QualityPage.jsx b/frontend/src/components/QualityPage.jsx
+--- a/frontend/src/components/QualityPage.jsx
++++ b/frontend/src/components/QualityPage.jsx
+@@ -1,6 +1,8 @@
+ import { isValidElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
+ import axios from "axios";
+ import { guardedPost } from "./guardedPost";
++import { schedulerRepairScope, schedulerKeyValid, schedulerKeysUnique, repairReceiptValid, watchdogReceiptValid } from "./SchedulerActionReceipt";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
+ import { optionsRiskUnverified, riskEvidenceStatus, riskEvidenceDetail } from "./OptionsRiskEvidence";
+@@ -21,7 +23,7 @@
+ const text = value => typeof value === "string" || (typeof value === "number" && Number.isFinite(value)) || isValidElement(value) ? value : "--";
+ const recordQualityReport = value => isRecord(value) && Array.isArray(value.checks);
+ const columns = width => `repeat(auto-fit, minmax(min(${width}px, 100%), 1fr))`;
+-const numeric = value => value == null || typeof value === "boolean" || String(value).trim() === "" ? null : Number.isFinite(Number(value)) ? Number(value) : null;
++const numeric = value => (typeof value==="number" || (typeof value==="string" && value.trim())) && Number.isFinite(Number(value)) ? Number(value) : null;
+ 
+ function tone(status) {
+   if (status === "LIVE") return "#4ade80";
+@@ -50,6 +52,9 @@
+   const [remediating, setRemediating] = useState(false);
+   const [watchdogRunning, setWatchdogRunning] = useState(false);
+   const [repairing, setRepairing] = useState("");
++  const [actionReceipt,setActionReceipt]=useState("");
++  const actionScope=displaySessionIdentity();
++  useEffect(()=>setActionReceipt(""),[actionScope]);
+   const [displayError, setDisplayError] = useState("");
+   const [readFailed, setReadFailed] = useState(false);
+   const manualPending = useRef(false);
+@@ -149,14 +154,19 @@
+ 
+   const runWatchdog = async () => {
+     if (!beginAction()) return;
+-    setWatchdogRunning(true);
++    setWatchdogRunning(true);setActionReceipt("");
++    const attemptAt=Date.now();
+     try {
+-      await guardedPost(`${API}/scheduler/watchdog`, null, { params: { auto_fix: true, max_repairs: 8, critical_only: false } });
++      const {data:result}=await guardedPost(`${API}/scheduler/watchdog`, null, { params: { auto_fix: true, max_repairs: 8, critical_only: false } });
++      if (!mounted.current || actionScope!==displaySessionIdentity())return;
++      if(!watchdogReceiptValid(result,8,attemptAt))throw new Error("Watchdog event or scoped outcomes missing/contradictory");
++      setActionReceipt(`Watchdog receipt observed: ${result.event.summary.repairs_ok}/${result.event.summary.repairs_attempted} repairs returned ok · not current source health`);
++      setDisplayError("");
+       setReadFailed(true); // repair may change QC state; await next QC observation
+       await refreshAuxiliary();
+     } catch (error) {
+       if (error.message !== "Cancelled") setReadFailed(true);
+-      setDisplayError(`Action not confirmed: ${error.message || "unknown outcome"}`);
++      if(mounted.current && actionScope===displaySessionIdentity())setDisplayError(`Action not confirmed: ${error.message || "unknown outcome"}`);
+     } finally {
+       finishAction();
+       setWatchdogRunning(false);
+@@ -164,15 +174,20 @@
+   };
+ 
+   const repairSource = async (key) => {
+-    if (!key || !beginAction()) return;
+-    setRepairing(key);
++    if (!schedulerRepairScope(schedulerDisplay.data?.rows,key) || !beginAction()) return;
++    setRepairing(key);setActionReceipt("");
++    const attemptAt=Date.now();
+     try {
+-      await guardedPost(`${API}/scheduler/repair/${encodeURIComponent(key)}`);
++      const {data:result}=await guardedPost(`${API}/scheduler/repair/${encodeURIComponent(key)}`);
++      if (!mounted.current || actionScope!==displaySessionIdentity())return;
++      if(!repairReceiptValid(result,key,false,attemptAt))throw new Error("Repair key or outcome receipt missing/contradictory");
++      setActionReceipt(`Repair receipt observed: ${result.key} / ${result.outcome} · not current source health`);
++      setDisplayError("");
+       setReadFailed(true); // repair may change QC state; await next QC observation
+       await refreshAuxiliary();
+     } catch (error) {
+       if (error.message !== "Cancelled") setReadFailed(true);
+-      setDisplayError(`Repair not confirmed: ${error.message || "unknown outcome"}`);
++      if(mounted.current && actionScope===displaySessionIdentity())setDisplayError(`Repair not confirmed: ${error.message || "unknown outcome"}`);
+     } finally {
+       finishAction();
+       setRepairing("");
+@@ -231,6 +246,7 @@
+         {displayError} {(schedulerDisplay.error || eventDisplay.error) && "Some scheduler/QC event data could not refresh. Last loaded values may be outdated."}
+         {malformed.length > 0 && ` Unavailable or malformed lists: ${malformed.join(", ")}.`}
+       </div>}
++      {actionReceipt && <div role="status" style={{color:muted}}>{actionReceipt}</div>}
+       <div style={tabs}>
+         {["QC", "SCHEDULER"].map(k => (
+           <button key={k} onClick={() => setTab(k)} style={{ ...tabBtn, ...(tab === k ? tabActive : {}) }}>
+@@ -481,26 +497,28 @@
+   const jobs = records(scheduler?.jobs);
+   const summary = scheduler?.summary || {};
+   const last = scheduler?.last_watchdog || {};
+-  const staleRows = rows.filter(r => r.stale);
++  const staleRows = rows.filter(r => r.stale===true);
++  const scopeInvalid=Array.isArray(scheduler?.rows) && !schedulerKeysUnique(scheduler.rows);
+   const specialistUnknown = row => row.key === "strategy_screeners" &&
+     row.evidence?.state !== "VERIFIED_RETURNED_SCOPE";
+-  const schedulerStatus = row => specialistUnknown(row) && row.status === "LIVE"
++  const identityKnown=row=>schedulerKeyValid(row.key)&&rows.filter(other=>other.key===row.key).length===1;
++  const schedulerStatus = row => !identityKnown(row) || specialistUnknown(row) && row.status === "LIVE"
+     ? "UNVERIFIED" : riskEvidenceStatus(row);
+   const schedulerDetail = row => row.key === "strategy_screeners"
+     ? (typeof row.evidence?.detail === "string" ? row.evidence.detail : "Specialist source coverage unverified; no scoped receipt.")
+     : riskEvidenceDetail(row);
+   const evidenceUnavailable=scheduler?.status==="RETAINED_EVIDENCE_UNAVAILABLE";
+-  const evidenceUnknown=evidenceUnavailable||rows.some(row=>optionsRiskUnverified(row)||specialistUnknown(row));
+-  const evidenceLive=Array.isArray(scheduler?.rows)?rows.filter(r=>schedulerStatus(r)==="LIVE").length:null;
++  const evidenceUnknown=evidenceUnavailable||scopeInvalid||rows.some(row=>optionsRiskUnverified(row)||specialistUnknown(row));
++  const evidenceLive=Array.isArray(scheduler?.rows)&&!scopeInvalid?rows.filter(r=>schedulerStatus(r)==="LIVE").length:null;
+   return (
+     <div style={{ display: "grid", gap: 18 }}>
+       <DataConfidenceStrip
+         items={[
+-          { label: "Sources", value: loading ? "--" : summary.sources ?? rows.length },
++          { label: "Sources", value: loading || scopeInvalid ? "--" : summary.sources ?? rows.length },
+           { label: "Live", value: evidenceUnavailable?"--":readFailed?"LAST "+(evidenceLive??"--"):evidenceLive??"--", color: readFailed?muted:evidenceUnknown?"#fbbf24":"#4ade80" },
+           { label: "Standby", value: summary.standby ?? "--", color: accent },
+-          { label: "Stale", value: summary.stale ?? "--", color: (summary.stale || 0) ? "#fbbf24" : muted },
+-          { label: "Critical Stale", value: summary.critical_stale ?? "--", color: (summary.critical_stale || 0) ? "#ef4444" : muted },
++          { label: "Stale", value: scopeInvalid ? "--" : summary.stale ?? "--", color: (summary.stale || 0) ? "#fbbf24" : muted },
++          { label: "Critical Stale", value: scopeInvalid ? "--" : summary.critical_stale ?? "--", color: (summary.critical_stale || 0) ? "#ef4444" : muted },
+           { label: "Runtime Jobs", value: summary.scheduled_jobs ?? jobs.length },
+         ]}
+       />
+@@ -533,10 +551,11 @@
+ 
+       <Card title="STALE / REPAIR QUEUE">
+         <div style={rowStack}>
+-          {staleRows.map(row => (
+-            <SchedulerRow key={row.key} row={row} repairing={repairing === row.key} repairSource={repairSource} />
++          {scopeInvalid && <div role="status">Scheduler source identities incomplete or ambiguous. Conflicting repair controls unavailable.</div>}
++          {staleRows.map((row,i) => (
++            <SchedulerRow key={`source-${i}`} row={row} repairing={repairing === row.key} repairSource={repairSource} repairAllowed={schedulerRepairScope(rows,row.key)} status={schedulerStatus(row)} />
+           ))}
+-          {!staleRows.length && <InstitutionalEmpty title={Array.isArray(scheduler?.rows) ? "No stale scheduler sources returned." : "Scheduler sources unavailable."} detail="" />}
++          {!staleRows.length && <InstitutionalEmpty title={Array.isArray(scheduler?.rows) && !scopeInvalid ? "No stale scheduler sources returned." : "Scheduler sources unavailable."} detail="" />}
+         </div>
+       </Card>
+ 
+@@ -549,15 +568,15 @@
+               </tr>
+             </thead>
+             <tbody>
+-              {rows.map(row => (
+-                <tr key={row.key} style={{ borderTop: hairline }}>
++              {rows.map((row,i) => (
++                <tr key={`source-table-${i}`} style={{ borderTop: hairline }}>
+                   <Td strong>{row.label}</Td>
+                   <Td muted>{row.domain}</Td>
+                   <Td><Badge status={schedulerStatus(row)} /></Td>
+                   <Td>{fmtAge(row.age_minutes)}</Td>
+                   <Td>{fmtAge(row.max_age_minutes)}</Td>
+-                  <Td color={row.critical ? (row.stale ? "#ef4444" : optionsRiskUnverified(row)?"#fbbf24":"#4ade80") : muted}>{row.critical ? (readFailed ? "LAST OBSERVED" : row.stale ? "IMPACT" : optionsRiskUnverified(row)?"UNVERIFIED":"CLEAR") : "DISPLAY"}</Td>
+-                  <Td color={accent}>{String(row.repair || "-").replaceAll("_", " ").toUpperCase()}</Td>
++                  <Td color={row.critical ? (row.stale ? "#ef4444" : optionsRiskUnverified(row)?"#fbbf24":"#4ade80") : muted}>{row.critical ? (readFailed ? "LAST OBSERVED" : row.stale ? "IMPACT" : !identityKnown(row)||optionsRiskUnverified(row)?"UNVERIFIED":"CLEAR") : "DISPLAY"}</Td>
++                  <Td color={accent}>{(typeof row.repair==="string"?row.repair:"-").replaceAll("_", " ").toUpperCase()}</Td>
+                   <Td muted>{[row.cadence,schedulerDetail(row)].filter(Boolean).join(" / ")}</Td>
+                 </tr>
+               ))}
+@@ -588,19 +607,19 @@
+   );
+ }
+ 
+-function SchedulerRow({ row, repairing, repairSource }) {
++function SchedulerRow({ row, repairing, repairSource, repairAllowed, status }) {
+   return (
+     <div style={scheduleRepairRow}>
+       <div>
+-        <div style={qTitle}>{row.label}</div>
+-        <div style={qDetail}>{row.domain} / age {fmtAge(row.age_minutes)} / max {fmtAge(row.max_age_minutes)}</div>
++        <div style={qTitle}>{text(row.label)}</div>
++        <div style={qDetail}>{text(row.domain)} / age {fmtAge(row.age_minutes)} / max {fmtAge(row.max_age_minutes)}</div>
+       </div>
+-      <Badge status={riskEvidenceStatus(row)} />
++      <Badge status={status} />
+       <div style={{ color: row.critical ? "#ef4444" : "#fbbf24", fontSize: 11, fontWeight: 900 }}>
+         {row.critical ? "EXECUTION SOURCE" : "DISPLAY SOURCE"}
+       </div>
+-      <button onClick={() => repairSource(row.key)} disabled={repairing} style={miniButton}>
+-        {repairing ? "FIXING" : "REPAIR NOW"}
++      <button onClick={() => repairSource(row.key)} disabled={repairing || !repairAllowed} style={miniButton}>
++        {!repairAllowed ? schedulerKeyValid(row.key) ? "AMBIGUOUS SOURCE" : "UNVERIFIED SOURCE" : repairing ? "FIXING" : "REPAIR NOW"}
+       </button>
+     </div>
+   );
+diff --git a/frontend/src/components/ResearchTabsDisplayAudit.test.jsx b/frontend/src/components/ResearchTabsDisplayAudit.test.jsx
+--- a/frontend/src/components/ResearchTabsDisplayAudit.test.jsx
++++ b/frontend/src/components/ResearchTabsDisplayAudit.test.jsx
+@@ -336,3 +336,102 @@
+   await render(KronosPage);
+   expect(valueInAudit("Options Risk")).toBe("UNKNOWN");
+ });
++
++const calendarDay=(date,overrides={})=>({date,has_prediction:false,status:"NO_FORECAST",score:null,predictions:0,raw_prediction_rows:0,resolved_predictions:0,pending_predictions:0,unverified_predictions:0,unverified_prediction_rows:0,direction_win:null,cone_win:null,...overrides});
++const monthFixture=(entries={},status="OBSERVED_SCOPE_ONLY",extra={})=>{
++ const days=Array.from({length:31},(_,i)=>{const date="2026-10-"+String(i+1).padStart(2,"0");return calendarDay(date,entries[date]||{});});
++ const summary=Object.fromEntries(["predictions","raw_prediction_rows","resolved_predictions","pending_predictions","unverified_predictions","unverified_prediction_rows"].map(k=>[k,days.reduce((s,d)=>s+d[k],0)]));
++ summary.predicted_days=days.filter(d=>d.has_prediction).length;summary.scored_days=days.filter(d=>d.resolved_predictions>0).length;
++ summary.direction_win_rate_pct=summary.resolved_predictions?100:null;summary.cone_win_rate_pct=summary.resolved_predictions?100:null;
++ return {ok:true,year:2026,month:10,days,summary,available_years:[2026],calendar_receipt:{version:"KRONOS_CALENDAR_RETAINED_V1",status,model_version:"fixture",observed_at:"2026-10-08T15:00:00Z",basis:"RETAINED_ISSUED_PREDICTIONS_AND_BOUND_COMPLETED_BARS",population_complete:false,research_only:true,execution_effect:"none",candidate_prediction_rows:summary.raw_prediction_rows,outside_month_rows:0,invalid_prediction_rows:0,duplicate_prediction_rows:0,duplicate_outcome_ids:0,returned_outcome_rows:summary.resolved_predictions,outcome_read_failed_ids:0,resolved_predictions:summary.resolved_predictions,unverified_predictions:summary.unverified_predictions,...extra}};
++};
++const goodDay={has_prediction:true,status:"GOOD",score:100,predictions:1,raw_prediction_rows:1,resolved_predictions:1,direction_win:true,cone_win:true,spy_actual_pct:2,spy_prediction_pct:1};
++const unknownDay={has_prediction:true,status:"UNVERIFIED",predictions:1,raw_prediction_rows:1,unverified_predictions:1,unverified_prediction_rows:1,spy_prediction_pct:1};
++test("J107 Kronos unavailable calendar cannot show zero scored days",async()=>{
++ fixtures["/kronos/calendar"]={ok:false,year:2026,month:10,days:[],summary:null,calendar_receipt:{...monthFixture().calendar_receipt,status:"UNAVAILABLE"}};
++ await render(KronosPage);await click("CALENDAR");
++ expect(container.textContent).toContain("CALENDAR COVERAGE UNAVAILABLE");
++ expect(container.textContent).toContain("Good DaysUNKNOWN");
++ expect(container.textContent).not.toContain("Good Days0");
++});
++test("J107 Kronos legacy missing calendar receipt cannot declare observed GOOD",async()=>{
++ const data=monthFixture({"2026-10-01":goodDay});delete data.calendar_receipt;fixtures["/kronos/calendar"]=data;
++ await render(KronosPage);await click("CALENDAR");
++ expect(container.textContent).toContain("CALENDAR COVERAGE UNVERIFIED");
++ expect(container.textContent).toContain("Good DaysUNKNOWN");
++});
++test("J107 Kronos partial month distinguishes unresolved unknown from pending and preserves valid neighbor proof",async()=>{
++ fixtures["/kronos/calendar"]=monthFixture({"2026-10-01":goodDay,"2026-10-02":unknownDay},"PARTIAL");
++ await render(KronosPage);await click("CALENDAR");
++ expect(container.textContent).toContain("CALENDAR COVERAGE PARTIAL");
++ expect(container.textContent).toContain("Good DaysUNKNOWN");
++ expect(container.textContent).toContain("RESOLVED SUBSET");
++ const unknown=[...container.querySelectorAll("button")].find(b=>b.title.startsWith("2026-10-02"));
++ expect(unknown.textContent).toContain("UNVERIFIED");expect(unknown.textContent).not.toContain("pending");
++ const good=[...container.querySelectorAll("button")].find(b=>b.title.startsWith("2026-10-01"));
++ expect(good.textContent).toContain("GOOD");
++ await act(async()=>{unknown.click();await flush()});
++ expect(container.textContent).toContain("UNVERIFIED PREDICTIONS1");
++});
++test("J107 Kronos observed empty retained query shows zero exclusively as scoped observation",async()=>{
++ fixtures["/kronos/calendar"]=monthFixture();
++ await render(KronosPage);await click("CALENDAR");
++ expect(container.textContent).toContain("OBSERVED RETAINED SCOPE ONLY");
++ expect(container.textContent).toContain("Good Days0");
++});
++test("J107 Kronos mismatched response period cannot donate current month proof",async()=>{
++ fixtures["/kronos/calendar"]={...monthFixture({"2026-10-01":goodDay}),month:9};
++ await render(KronosPage);await click("CALENDAR");
++ expect(container.textContent).toContain("CALENDAR COVERAGE UNVERIFIED");
++ expect(container.textContent).toContain("Good DaysUNKNOWN");
++});
++test("J107 Kronos memory scored days null not zero",async()=>{
++ fixtures["/kronos/status"]={calendar:{scored_days:null,direction_win_rate_pct:null,cone_win_rate_pct:null}};
++ await render(KronosPage);await click("FORECAST MEMORY");
++ expect(container.textContent).toContain("Calendar ScoreUNKNOWN");
++ expect(container.textContent).not.toContain("Calendar Score0");
++});
++
++test("J107 Kronos mixed day resolved subset actual remains visible, never a full GOOD verdict",async()=>{
++ const mixed={...goodDay,status:"UNVERIFIED",predictions:2,raw_prediction_rows:2,unverified_predictions:1,unverified_prediction_rows:1};
++ fixtures["/kronos/calendar"]=monthFixture({"2026-10-01":mixed},"PARTIAL");
++ await render(KronosPage);await click("CALENDAR");
++ expect(container.textContent).toContain("Good DaysUNKNOWN");
++ expect(container.textContent).toContain("RESOLVED SUBSET 1");
++ const day=[...container.querySelectorAll("button")].find(b=>b.title.startsWith("2026-10-01"));
++ expect(day.textContent).toContain("UNVERIFIED");expect(day.textContent).toContain("direction win · subset");
++ expect(day.textContent).not.toContain("GOOD");
++ expect(container.textContent).toContain("UNVERIFIED PREDICTIONS1");
++ expect(container.textContent).toContain("SPY ACTUAL+2.0%");
++});
++test("J107 Kronos duplicate day payload never picks one ambiguous winner and keeps valid neighboring day",async()=>{
++ const data=monthFixture({"2026-10-01":goodDay,"2026-10-02":goodDay});
++ data.days.push({...data.days[0],status:"BAD",score:0});
++ fixtures["/kronos/calendar"]=data;
++ await render(KronosPage);await click("CALENDAR");
++ expect(container.textContent).toContain("CALENDAR COVERAGE UNVERIFIED");
++ expect(container.textContent).toContain("Good DaysUNKNOWN");
++ const conflicting=[...container.querySelectorAll("button")].find(b=>b.title.startsWith("2026-10-01"));
++ expect(conflicting.title).toContain("UNVERIFIED");
++ const neighbor=[...container.querySelectorAll("button")].find(b=>b.title.startsWith("2026-10-02"));
++ expect(neighbor.textContent).toContain("GOOD");
++});
++test("J107 Kronos explicit observed scored-day zero remains visible in memory",async()=>{
++ fixtures["/kronos/status"]={calendar:{scored_days:0}};
++ await render(KronosPage);await click("FORECAST MEMORY");
++ expect(container.textContent).toContain("Calendar Score0");
++});
++test("J107 Kronos calendar scope change aborts old pending read",async()=>{
++ const pending=[];
++ axios.get.mockImplementation((url,options)=>url.endsWith("/kronos/calendar")?new Promise(resolve=>pending.push({resolve,options})):respond(url));
++ await render(KronosPage);await click("CALENDAR");
++ expect(pending).toHaveLength(1);
++ axios.defaults.headers.common.Authorization="new-calendar-scope";
++ await render(KronosPage);await flush();
++ expect(pending[0].options.signal.aborted).toBe(true);
++ expect(pending).toHaveLength(2);
++ await act(async()=>{pending[1].resolve({data:monthFixture()});await flush();});
++ await act(async()=>{pending[0].resolve({data:monthFixture({"2026-10-01":goodDay})});await flush();});
++ expect(container.textContent).toContain("Good Days0");
++ expect(container.textContent).not.toContain("Good Days1");
++});
+diff --git a/frontend/src/components/SchedulerActionReceipt.js b/frontend/src/components/SchedulerActionReceipt.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/SchedulerActionReceipt.js
+@@ -0,0 +1,42 @@
++// Exact receipt validation for existing explicit scheduler actions. These
++// receipts acknowledge outcomes only, never qualify current source health.
++import { canonicalUtcReceiptClock,browserUtcReceiptClock } from "./UtcReceiptClock";
++const keyValid=key=>typeof key==="string" && /^[A-Za-z0-9_]+$/.test(key);
++const integer=n=>Number.isSafeInteger(n)&&n>=0;
++const uniqueKeys=rows=>Array.isArray(rows)&&rows.every(row=>keyValid(row?.key))&&new Set(rows.map(row=>row.key)).size===rows.length;
++const interval=(start,end)=>{const a=canonicalUtcReceiptClock(start),b=canonicalUtcReceiptClock(end);return Boolean(a&&b&&a<=b);};
++const successOutcomes=new Set(["refreshed","repulled","rechecked","standby_market_closed"]);
++
++export function schedulerRepairScope(rows,key) {
++  if(!keyValid(key)||!Array.isArray(rows))return false;
++  const matches=rows.filter(row=>row?.key===key);
++  return matches.length===1 && matches[0].stale===true;
++}
++export const schedulerKeyValid=keyValid;
++export const schedulerKeysUnique=uniqueKeys;
++
++const fresh=(end,attempt)=>attempt==null || Boolean(canonicalUtcReceiptClock(end) && browserUtcReceiptClock(attempt) &&
++  canonicalUtcReceiptClock(end)>=browserUtcReceiptClock(attempt));
++export function repairReceiptValid(receipt,key,allowFailure=false,attempt=null) {
++  if(!keyValid(key)||receipt?.key!==key || typeof receipt.outcome!=="string")return false;
++  if(receipt.ok===true)return successOutcomes.has(receipt.outcome)&&interval(receipt.started_at,receipt.finished_at)&&fresh(receipt.finished_at,attempt);
++  return allowFailure && receipt.ok===false && !successOutcomes.has(receipt.outcome) && (receipt.outcome==="unknown_source" || interval(receipt.started_at,receipt.finished_at));
++}
++export function watchdogReceiptValid(payload,limit,attempt=null) {
++  const event=payload?.event,summary=event?.summary;
++  if(payload?.ok!==true || event?.event_type!=="schedule_watchdog" || event.auto_fix!==true ||
++      event.critical_only!==false || !interval(event.generated_at,event.finished_at) || !fresh(event.finished_at,attempt) ||
++      !uniqueKeys(event.stale_before) || !uniqueKeys(event.repairs) || !uniqueKeys(payload.rows) ||
++      !["stale_before","critical_stale_before","repairs_attempted","repairs_ok","stale_after","critical_stale_after"].every(k=>integer(summary?.[k])))return false;
++  const selected=new Set(event.stale_before.map(row=>row.key));
++  return event.stale_before.every(row=>row.stale===true) && payload.rows.every(row=>typeof row.stale==="boolean") &&
++    summary.stale_before===event.stale_before.length && summary.critical_stale_before===event.stale_before.filter(row=>row.critical===true).length &&
++    summary.repairs_attempted===event.repairs.length && summary.repairs_attempted<=limit &&
++    summary.repairs_attempted<=summary.stale_before &&
++    summary.repairs_ok===event.repairs.filter(row=>row.ok===true).length &&
++    summary.stale_after===payload.rows.filter(row=>row.stale===true).length &&
++    summary.critical_stale_after===payload.rows.filter(row=>row.stale===true&&row.critical===true).length &&
++    event.repairs.every(row=>selected.has(row.key)&&repairReceiptValid(row,row.key,true)&&
++      (row.ok===false&&row.outcome==="unknown_source" || canonicalUtcReceiptClock(row.started_at)>=canonicalUtcReceiptClock(event.generated_at) &&
++        canonicalUtcReceiptClock(row.finished_at)<=canonicalUtcReceiptClock(event.finished_at)));
++}
