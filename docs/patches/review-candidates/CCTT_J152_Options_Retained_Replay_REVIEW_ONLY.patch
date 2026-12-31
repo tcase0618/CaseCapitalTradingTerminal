@@ -1,0 +1,549 @@
+diff --git a/backend/services/options_desk.py b/backend/services/options_desk.py
+index 064e504..4e5bbbf 100644
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -3886,18 +3886,89 @@ async def learning_status(limit: int = 200) -> dict[str, Any]:
+ 
+ 
+ async def backtest(limit_scans: int = 120) -> dict[str, Any]:
+-    latest = await build_candidates(limit=100, persist=False)
+-    rows = latest.get("candidates") or []
+-    risk = sum(float(r.get("risk_budget") or 0) for r in rows if r.get("manual_fire_ready"))
++    """One retained candidate queue, NOT a historical P&L backtest.
++
++    The display GET previously rebuilt qualification, persisted specialist
++    evidence and requested option quotes even with persist=False. Never do
++    that here. No historical equity basis is persisted in candidate rows.
++    """
++    from decimal import Decimal
++    now = datetime.now(timezone.utc)
++    summary = {"total": None, "ready": None, "risk_budget_ready": None,
++               "equity_basis": None, "risk_pct": None}
++    status, rows, sample, scan_clock, latest_clock = "UNAVAILABLE", [], [], None, None
++
++    def instant(v):
++        dt = _parse_dt(v) if isinstance(v, str) else None
++        return dt if dt is not None and dt.tzinfo is not None and dt <= now else None
++
++    try:
++        raw = await get_db().options_desk_candidates.retained_options_replay_window()
++        rows = raw["options_desk_candidates"]
++        latest = raw["scan_results"]
++        if not isinstance(rows, list) or not isinstance(latest, list) or len(latest) > 1 or len(rows) > 100:
++            status = "UNVERIFIED_ROWS"
++        elif not rows:
++            status = "NO_RETAINED_ROWS"
++        elif (any(not isinstance(r, dict) or not isinstance(r.get("candidate_id"), str)
++                  or not r["candidate_id"].strip() or not isinstance(r.get("ticker"), str)
++                  or not r["ticker"].strip() for r in rows)
++              or len({r["candidate_id"] for r in rows}) != len(rows)):
++            status = "UNVERIFIED_ROWS"
++        else:
++            stamps = [instant(r.get("scan_finished_at")) for r in rows]
++            generated = [instant(r.get("generated_at")) for r in rows]
++            newest = instant(latest[0].get("finished_at")) if len(latest) == 1 and isinstance(latest[0], dict) else None
++            if None in stamps or None in generated or newest is None or any(g < t for g, t in zip(generated, stamps)):
++                status = "UNVERIFIED_SCAN"
++            elif len(set(stamps)) != 1:
++                status = "MIXED_SCAN"
++            elif stamps[0] > newest:
++                status = "UNVERIFIED_SCAN"
++            else:
++                scan_clock, latest_clock = rows[0]["scan_finished_at"], latest[0]["finished_at"]
++                status = "RETAINED_MATCH" if stamps[0] == newest else "RETAINED_STALE"
++                flags = [r.get("manual_fire_ready") for r in rows]
++                ready = sum(f is True for f in flags) if all(type(f) is bool for f in flags) else None
++                risk = None
++                if ready is not None:
++                    values = [r.get("risk_budget") for r in rows if r["manual_fire_ready"] is True]
++                    if all(type(v) in (int, float) and _finite_market_number(v) is not None and 0 <= v for v in values):
++                        try:
++                            amount = sum((Decimal(str(v)) for v in values), Decimal(0))
++                            candidate = float(round(amount, 2))
++                            if math.isfinite(candidate):
++                                risk = candidate
++                        except (ArithmeticError, ValueError, OverflowError):
++                            pass
++                summary.update(total=len(rows), ready=ready, risk_budget_ready=risk)
++                # Copy a bounded display-only projection; never pass nested
++                # executable order/contract payloads or current readiness.
++                def rank(r):
++                    score = _finite_market_number(r.get("pm_score"))
++                    return (r.get("manual_fire_ready") is True, r.get("route") == "BOTH",
++                            score if score is not None else -math.inf)
++                allowed = ("ticker", "candidate_id", "route", "strategy", "pm_score",
++                           "risk_reward", "risk_budget", "data_provider", "data_quality", "contracts",
++                           "scan_finished_at", "generated_at")
++                for r in sorted(rows, key=rank, reverse=True)[:60]:
++                    item = {k: r.get(k) if (isinstance(r.get(k), str) or
++                            type(r.get(k)) in (int, float) and _finite_market_number(r.get(k)) is not None) else None
++                            for k in allowed}
++                    item["saved_manual_fire_ready"] = r.get("manual_fire_ready") if type(r.get("manual_fire_ready")) is bool else None
++                    item["manual_fire_ready"], item["display_only"] = None, True
++                    sample.append(item)
++    except Exception:
++        logger.warning("Retained options replay unavailable")
++        status, sample, scan_clock, latest_clock = "UNAVAILABLE", [], None, None
++        summary = dict.fromkeys(summary)
+     return {
+-        "generated_at": _now(),
+-        "method": "latest_scan_candidate_replay_v1",
+-        "summary": {
+-            **latest.get("summary", {}),
+-            "risk_budget_ready": round(risk, 2),
+-            "equity_basis": OPTIONS_EQUITY,
+-            "risk_pct": round((risk / OPTIONS_EQUITY) * 100, 2),
+-        },
+-        "sample_rows": rows[:60],
+-        "note": "Full historical options P&L requires stored option-chain snapshots or executed paper outcomes.",
++        "generated_at": now.isoformat(),
++        "method": "retained_options_candidate_replay_v2",
++        "snapshot_receipt": {"status": status, "display_only": True, "retained_scan_finished_at": scan_clock,
++                             "latest_scan_finished_at": latest_clock, "observed_at": now.isoformat(),
++                             "candidate_cap": 100, "sample_cap": 60, "sample_rows": len(sample)},
++        "summary": summary,
++        "sample_rows": sample,
++        "note": "Retained candidate queue only; not historical options P&L or current order approval. Historical equity basis is not stored.",
+     }
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+index 3bdbc2c..67cf0ae 100644
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -929,6 +929,39 @@ class PostgresCollection:
+                 f"offset ${len(params)-1} limit ${len(params)}",*params)
+         return [_decode_payload(row) for row in rows]
+ 
++    async def retained_options_replay_window(self):
++        """Bounded saved queue and latest scan clock; never initialize storage."""
++        if self.name != "options_desk_candidates":
++            raise ValueError("Invalid retained options replay source")
++        if not schema_ready() or _pool is None:
++            raise RuntimeError("Retained options replay unavailable")
++        pool = _pool
++        _read_stats["reads"] += 1
++        async with pool.acquire() as conn:
++            # Only the historical display fields are transferred. Whole
++            # candidate snapshots can include large research/execution chains.
++            fields = ("ticker", "candidate_id", "route", "strategy", "pm_score",
++                      "risk_reward", "risk_budget", "data_provider", "data_quality",
++                      "contracts", "scan_finished_at", "generated_at", "manual_fire_ready")
++            projection = ", ".join(f"'{name}', s.payload->'{name}'" for name in fields)
++            rows = await conn.fetch(
++                f"(select s.collection, jsonb_build_object({projection}) as payload "
++                "from cc_collection_snapshots s where s.collection=$1 order by s.doc_key limit 101) union all "
++                "(select s.collection, jsonb_build_object('finished_at', s.payload->'finished_at') as payload "
++                "from cc_collection_snapshots s where s.collection=$2 "
++                "order by s.payload->>'finished_at' desc nulls last limit 1)",
++                "options_desk_candidates", "scan_results",
++            )
++        grouped = {"options_desk_candidates": [], "scan_results": []}
++        for row in rows:
++            name = row["collection"]
++            if name not in grouped:
++                raise ValueError("Foreign retained replay source")
++            grouped[name].append(_decode_payload(row))
++        if len(grouped["options_desk_candidates"]) > 101 or len(grouped["scan_results"]) > 1:
++            raise ValueError("Unbounded retained replay response")
++        return grouped
++
+     async def opportunity_initial_window(self, cycle_id):
+         """Two bounded exact-cycle collections in one passive acquisition.
+ 
+diff --git a/backend/tests/test_options_retained_replay_j152.py b/backend/tests/test_options_retained_replay_j152.py
+new file mode 100644
+index 0000000..4db52a0
+--- /dev/null
++++ b/backend/tests/test_options_retained_replay_j152.py
+@@ -0,0 +1,78 @@
++"""No provider or persistence calls from an options replay display GET."""
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++import json
++
++import httpx
++import pytest
++import server
++from services import options_desk as desk, postgres_store as pg
++
++SCAN = "2026-12-20T15:00:00Z"
++GEN = "2026-12-20T15:01:00Z"
++LATEST = "2026-12-21T15:00:00Z"
++ROW = {"ticker":"AAA","candidate_id":"one","route":"OPTION","manual_fire_ready":True,
++       "risk_budget":350,"pm_score":71,"scan_finished_at":SCAN,"generated_at":GEN,
++       "instrument":{"symbol":"SHOULD_NOT_LEAK"}}
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("rows,latest,status,total,ready,risk", [
++    ([ROW],SCAN,"RETAINED_MATCH",1,1,350),
++    ([ROW,{**ROW,"candidate_id":"two","ticker":"BBB","manual_fire_ready":False}],LATEST,"RETAINED_STALE",2,1,350),
++    ([{**ROW,"risk_budget":True}],SCAN,"RETAINED_MATCH",1,1,None),
++    ([{**ROW,"manual_fire_ready":"true"}],SCAN,"RETAINED_MATCH",1,None,None),
++    ([{**ROW,"manual_fire_ready":False}],SCAN,"RETAINED_MATCH",1,0,0),
++    ([],SCAN,"NO_RETAINED_ROWS",None,None,None),
++    ([ROW,ROW],SCAN,"UNVERIFIED_ROWS",None,None,None),
++    ([ROW,{**ROW,"candidate_id":"two","scan_finished_at":LATEST,"generated_at":LATEST}],LATEST,"MIXED_SCAN",None,None,None),
++    ([{**ROW,"generated_at":"2099-01-01T00:00:00Z"}],SCAN,"UNVERIFIED_SCAN",None,None,None),
++    ([ROW],"2026-12-19T15:00:00Z","UNVERIFIED_SCAN",None,None,None),
++    ([{**ROW,"candidate_id":str(i)} for i in range(101)],SCAN,"UNVERIFIED_ROWS",None,None,None),
++    ([{**ROW,"candidate_id":str(i)} for i in range(84)],SCAN,"RETAINED_MATCH",84,84,29400),
++])
++async def test_actual_route_retained_only(monkeypatch,rows,latest,status,total,ready,risk):
++    saved=AsyncMock(return_value={"options_desk_candidates":rows,"scan_results":[{"finished_at":latest}]})
++    monkeypatch.setattr(desk,"get_db",lambda:SimpleNamespace(options_desk_candidates=SimpleNamespace(retained_options_replay_window=saved)))
++    build=AsyncMock(side_effect=AssertionError("No rebuild or provider refresh"))
++    monkeypatch.setattr(desk,"build_candidates",build)
++    monkeypatch.setattr(server,"_auth_required",lambda:False)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://test.invalid") as client:
++        r=await client.get("/api/portfolio_manager/options/backtest")
++    assert r.status_code==200,r.text
++    data=r.json()
++    assert data["method"]=="retained_options_candidate_replay_v2"
++    assert data["snapshot_receipt"]["status"]==status
++    assert data["summary"]=={"total":total,"ready":ready,"risk_budget_ready":risk,"equity_basis":None,"risk_pct":None}
++    assert len(data["sample_rows"])==min(total or 0,60)
++    assert all(row["display_only"] is True and row["manual_fire_ready"] is None for row in data["sample_rows"])
++    assert "SHOULD_NOT_LEAK" not in r.text
++    saved.assert_awaited_once_with()
++    build.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_passive_window_one_acquisition_and_no_initialization(monkeypatch):
++    from contextlib import asynccontextmanager
++    fetch=AsyncMock(return_value=[{"collection":"options_desk_candidates","payload":json.dumps(ROW)},
++                                  {"collection":"scan_results","payload":json.dumps({"finished_at":SCAN})}])
++    acquired=[]
++    @asynccontextmanager
++    async def acquire():
++        acquired.append(1)
++        yield SimpleNamespace(fetch=fetch)
++    monkeypatch.setattr(pg,"_pool",SimpleNamespace(acquire=acquire))
++    monkeypatch.setattr(pg,"_schema_ready",True)
++    forbidden=AsyncMock(side_effect=AssertionError("Schema initialization forbidden"))
++    monkeypatch.setattr(pg,"init_schema",forbidden)
++    c=pg.PostgresCollection("options_desk_candidates")
++    data=await c.retained_options_replay_window()
++    assert data=={"options_desk_candidates":[ROW],"scan_results":[{"finished_at":SCAN}]}
++    assert len(acquired)==1
++    sql,*params=fetch.call_args.args
++    assert params==["options_desk_candidates","scan_results"]
++    assert "limit 101" in sql and "limit 1)" in sql and "union all" in sql
++    assert "jsonb_build_object" in sql and "research_options" not in sql and "execution_options" not in sql
++    forbidden.assert_not_awaited()
++    monkeypatch.setattr(pg,"_schema_ready",False)
++    with pytest.raises(RuntimeError):await c.retained_options_replay_window()
++    with pytest.raises(ValueError):await pg.PostgresCollection("tf_trades").retained_options_replay_window()
++    assert len(acquired)==1
+diff --git a/backend/tests/test_postgres_retained_review_j151.py b/backend/tests/test_postgres_retained_review_j151.py
+index 7d2bc9b..f4710f6 100644
+--- a/backend/tests/test_postgres_retained_review_j151.py
++++ b/backend/tests/test_postgres_retained_review_j151.py
+@@ -174,3 +174,20 @@ async def test_actual_pg_opportunity_union_matches_passive_windows(monkeypatch):
+         assert all(len(x) == 2 for x in duplicate.values())
+         assert all(r["cycle_id"] == "DUP" for x in duplicate.values() for r in x)
+         assert not pool.held
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_actual_pg_options_replay_short_union_isolated(monkeypatch):
++    """Actual J152 query, not a mocked SQL parser; explicit isolated DSN only."""
++    rows = [
++        ("options_desk_candidates", {"ticker":"AAA","candidate_id":"one","scan_finished_at":"2026-12-01T20:00:00Z"}),
++        ("scan_results", {"finished_at":"2026-12-01T20:00:00Z","unneeded":"private"}),
++        ("scan_results", {"finished_at":"2026-12-02T20:00:00Z","unneeded":"private"}),
++        ("tf_trades", {"ticker":"FOREIGN"}),
++    ]
++    async with isolated_table(monkeypatch, rows) as pool:
++        result = await pg.PostgresCollection("options_desk_candidates").retained_options_replay_window()
++        assert result["scan_results"] == [{"finished_at":"2026-12-02T20:00:00Z"}]
++        assert len(result["options_desk_candidates"]) == 1
++        assert {k:v for k,v in result["options_desk_candidates"][0].items() if v is not None} == rows[0][1]
++        assert pool.acquisitions == 1
+diff --git a/frontend/src/components/OptionsRetainedReplayExactSynthetic.json b/frontend/src/components/OptionsRetainedReplayExactSynthetic.json
+new file mode 100644
+index 0000000..fbcaede
+--- /dev/null
++++ b/frontend/src/components/OptionsRetainedReplayExactSynthetic.json
+@@ -0,0 +1,58 @@
++{
++  "generated_at": "2026-12-31T23:05:13.455789+00:00",
++  "method": "retained_options_candidate_replay_v2",
++  "snapshot_receipt": {
++    "status": "RETAINED_MATCH",
++    "display_only": true,
++    "retained_scan_finished_at": "2026-12-20T15:00:00Z",
++    "latest_scan_finished_at": "2026-12-20T15:00:00Z",
++    "observed_at": "2026-12-31T23:05:13.455789+00:00",
++    "candidate_cap": 100,
++    "sample_cap": 60,
++    "sample_rows": 2
++  },
++  "summary": {
++    "total": 2,
++    "ready": 1,
++    "risk_budget_ready": 350.0,
++    "equity_basis": null,
++    "risk_pct": null
++  },
++  "sample_rows": [
++    {
++      "ticker": "SAVEONE",
++      "candidate_id": "one",
++      "route": "OPTION",
++      "strategy": null,
++      "pm_score": 71,
++      "risk_reward": null,
++      "risk_budget": 350,
++      "data_provider": null,
++      "data_quality": null,
++      "contracts": null,
++      "scan_finished_at": "2026-12-20T15:00:00Z",
++      "generated_at": "2026-12-20T15:01:00Z",
++      "saved_manual_fire_ready": true,
++      "manual_fire_ready": null,
++      "display_only": true
++    },
++    {
++      "ticker": "SAVETWO",
++      "candidate_id": "two",
++      "route": "PASS",
++      "strategy": null,
++      "pm_score": 20,
++      "risk_reward": null,
++      "risk_budget": 0,
++      "data_provider": null,
++      "data_quality": null,
++      "contracts": null,
++      "scan_finished_at": "2026-12-20T15:00:00Z",
++      "generated_at": "2026-12-20T15:01:00Z",
++      "saved_manual_fire_ready": false,
++      "manual_fire_ready": null,
++      "display_only": true
++    }
++  ],
++  "note": "Retained candidate queue only; not historical options P&L or current order approval. Historical equity basis is not stored."
++}
+diff --git a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+index e77c934..a80392e 100644
+--- a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
++++ b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+@@ -757,3 +757,47 @@ test("zero-decision actual-shaped replay certifies empty counts without inventin
+  expect(backtestSection("OUTCOME JOIN EVIDENCE").textContent).toContain("EXACT STRATEGY RETURN: 0");
+  expect(container.textContent).toContain("AVG RETURN: UNKNOWN");
+ });
++
++const replayReads=()=>axios.get.mock.calls.filter(([url])=>url==="/api/portfolio_manager/options/backtest");
++const savedReplay=require("./OptionsRetainedReplayExactSynthetic.json");
++const openReplay=async()=>{await mount();await click("BACKTEST");await click("OPTIONS");};
++test("actual retained option replay receipt distinguishes saved risk from historical P&L",async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith("/options/backtest")?savedReplay:fixture(url)}));
++  await openReplay();
++  expect(container.textContent).toContain("RETAINED MATCH · HISTORICAL FLAGS");
++  expect(container.textContent).toContain("CANDIDATES: 2");
++  expect(container.textContent).toContain("RISK READY: $350.00");
++  expect(container.textContent).toContain("EQUITY BASIS: UNKNOWN");
++  expect(optionDecisionCells("OPTIONS REPLAY SAMPLE","SAVEONE").at(-1)).toBe("SAVED READY");
++  expect(optionDecisionCells("OPTIONS REPLAY SAMPLE","SAVETWO").at(-1)).toBe("SAVED NOT READY");
++  expect(replayReads()).toHaveLength(1);expect(axios.post).not.toHaveBeenCalled();
++});
++test("options replay auth rollover clears old rows and rejects delayed prior-session data",async()=>{
++  const auth=axios.defaults.headers.common.Authorization, old=deferred(), fresh=deferred();
++  axios.get.mockImplementation(url=>url.endsWith("/options/backtest")?
++    (axios.defaults.headers.common.Authorization===auth?old.promise:fresh.promise):Promise.resolve({data:fixture(url)}));
++  await openReplay();expect(replayReads()).toHaveLength(1);
++  axios.defaults.headers.common.Authorization=auth+"-B";await mount();
++  expect(replayReads()).toHaveLength(2);
++  expect(container.textContent).toContain("OPTIONS REPLAY PENDING");expect(container.textContent).toContain("CANDIDATES: UNKNOWN");
++  const second={...savedReplay,sample_rows:savedReplay.sample_rows.map(r=>({...r,ticker:"NEW"+r.ticker}))};
++  await act(async()=>{fresh.resolve({data:second});await flush()});
++  expect(container.textContent).toContain("$NEWSAVEONE");
++  await act(async()=>{old.resolve({data:savedReplay});await flush()});
++  expect(container.textContent).toContain("$NEWSAVEONE");expect(container.textContent).not.toContain("$SAVEONE");
++  expect(axios.post).not.toHaveBeenCalled();
++});
++test("options replay pending, failed and inconsistent receipts never become zero or leak current readiness",async()=>{
++  const broken={...savedReplay,summary:{...savedReplay.summary,ready:99,risk_budget_ready:999999},note:{invalid:"do not render"}};
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith("/options/backtest")?broken:fixture(url)}));
++  await openReplay();expect(container.textContent).toContain("CANDIDATES: 2");expect(container.textContent).toContain("RISK READY: UNKNOWN");
++  expect(container.textContent).not.toContain("999999");expect(container.textContent).not.toContain("[object Object]");
++  const failed=deferred();axios.get.mockImplementation(url=>url.endsWith("/options/backtest")?failed.promise:Promise.resolve({data:fixture(url)}));
++  await click("REFRESH OPTIONS REPLAY");expect(container.textContent).toContain("OPTIONS REPLAY PENDING · LAST RETURNED");
++  await act(async()=>{failed.reject(new Error("unavailable"));await flush()});
++  expect(container.textContent).toContain("OPTIONS REPLAY UNAVAILABLE · LAST RETURNED");
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith("/options/backtest")?{...savedReplay,snapshot_receipt:{...savedReplay.snapshot_receipt,status:"MIXED_SCAN"}}:fixture(url)}));
++  await click("REFRESH OPTIONS REPLAY");
++  expect(container.textContent).toContain("OPTIONS REPLAY UNVERIFIED · MIXED_SCAN");expect(container.textContent).toContain("CANDIDATES: UNKNOWN");
++  expect(container.textContent).not.toContain("$SAVEONE");expect(axios.post).not.toHaveBeenCalled();
++});
+diff --git a/frontend/src/components/PortfolioManagerPage.jsx b/frontend/src/components/PortfolioManagerPage.jsx
+index a45e11b..27213e1 100644
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -65,7 +65,12 @@ export default function PortfolioManagerPage() {
+   const [backtestTab, setBacktestTab] = useState("EQUITIES");
+   const [backtestReceipt, setBacktestReceipt] = useState(null);
+   const [backtestAttempt, setBacktestAttempt] = useState(null);
+-  const [optionsBacktest, setOptionsBacktest] = useState(null);
++  const [optionsBacktestReceipt, setOptionsBacktestReceipt] = useState(null);
++  const [optionsBacktestAttempt, setOptionsBacktestAttempt] = useState(null);
++  const optionsBacktest = optionsBacktestReceipt?.scope === sessionIdentity ? optionsBacktestReceipt.data : null;
++  const optionsBacktestStatus = optionsBacktestAttempt?.scope === sessionIdentity ? optionsBacktestAttempt.status : "IDLE";
++  const optionsBacktestAttempted = useRef(null);
++  const optionsBacktestSequence = useRef(0);
+   const [optionsFundReceipt, setOptionsFundReceipt] = useState(null);
+   // One scoped options read generation, independent of the equity override.
+   const optionsFund = optionsFundReceipt?.scope === sessionIdentity ? optionsFundReceipt : null;
+@@ -117,6 +122,7 @@ export default function PortfolioManagerPage() {
+   const [readErrors, setReadErrors] = useState({});
+   const visibleReadErrors = Object.fromEntries(Object.entries(readErrors).filter(([source]) =>
+     (source !== "portfolio_manager/backtest" || backtestStatus === "FAILED") &&
++    (source !== "options/backtest" || optionsBacktestStatus === "FAILED") &&
+     (optionsFund || (source !== "options/latest" && !source.startsWith("options_desk/")))));
+   const controllers = useRef(new Set());
+   const planSequence = useRef(0);
+@@ -202,12 +208,25 @@ export default function PortfolioManagerPage() {
+     loadBacktest();
+   }, [subtab, backtestTab, sessionIdentity, loadBacktest]);
+ 
++  const loadOptionsBacktest = useCallback(async () => {
++    const requestId = ++optionsBacktestSequence.current;
++    const publish = () => requestId === optionsBacktestSequence.current && displaySessionIdentity() === sessionIdentity;
++    setOptionsBacktestAttempt({scope:sessionIdentity,status:"PENDING"});
++    try {
++      const r = await readGet(`${API}/portfolio_manager/options/backtest`, {publish});
++      if (publish()) {
++        setOptionsBacktestReceipt({scope:sessionIdentity,data:r.data});
++        setOptionsBacktestAttempt({scope:sessionIdentity,status:"SETTLED"});
++      }
++    } catch {
++      if (publish()) setOptionsBacktestAttempt({scope:sessionIdentity,status:"FAILED"});
++    }
++  }, [sessionIdentity,readGet]);
+   useEffect(() => {
+-    if (subtab !== "BACKTEST" || backtestTab !== "OPTIONS" || optionsBacktest) return;
+-    readGet(`${API}/portfolio_manager/options/backtest`)
+-      .then(r => setOptionsBacktest(r.data))
+-      .catch(() => setOptionsBacktest(null));
+-  }, [subtab, backtestTab, optionsBacktest, readGet]);
++    if (subtab !== "BACKTEST" || backtestTab !== "OPTIONS" || optionsBacktestAttempted.current === sessionIdentity) return;
++    optionsBacktestAttempted.current = sessionIdentity;
++    loadOptionsBacktest();
++  }, [subtab, backtestTab, sessionIdentity, loadOptionsBacktest]);
+ 
+   useEffect(() => {
+     readGet(`${API}/portfolio_manager/rulesets`)
+@@ -419,6 +438,8 @@ export default function PortfolioManagerPage() {
+         setActive={setBacktestTab}
+         equityBacktest={backtest}
+         optionsBacktest={optionsBacktest}
++        optionsBacktestStatus={optionsBacktestStatus}
++        loadOptionsBacktest={loadOptionsBacktest}
+         sandbox={sandbox}
+         setSandbox={setSandbox}
+         loadBacktest={loadBacktest}
+@@ -1367,23 +1388,60 @@ function OptionsLearningView({ learning }) {
+   );
+ }
+ 
+-function OptionsBacktestView({ backtest }) {
+-  const summary = backtest?.summary || {};
++// Bound the saved replay summary to the producer's exact, display-only
++// receipt. The old response was a fresh rebuild, not retained P&L.
++function optionsReplayReceipt(data) {
++  const r=data?.snapshot_receipt, summary=data?.summary, rows=data?.sample_rows;
++  if (data?.method !== "retained_options_candidate_replay_v2" || !fundRecord(r) || !fundRecord(summary) ||
++      r.display_only !== true || r.candidate_cap !== 100 || r.sample_cap !== 60 ||
++      !["RETAINED_MATCH","RETAINED_STALE"].includes(r.status) ||
++      !receiptClock(r.observed_at) || !receiptClock(r.retained_scan_finished_at) || !receiptClock(r.latest_scan_finished_at) ||
++      Date.parse(r.retained_scan_finished_at)>Date.parse(r.latest_scan_finished_at) ||
++      Date.parse(r.latest_scan_finished_at)>Date.parse(r.observed_at) ||
++      (r.status==="RETAINED_MATCH")!==(Date.parse(r.retained_scan_finished_at)===Date.parse(r.latest_scan_finished_at)) ||
++      !Number.isSafeInteger(summary.total) || summary.total<1 || summary.total>100 ||
++      !Array.isArray(rows) || r.sample_rows!==Math.min(summary.total,60) || rows.length!==r.sample_rows ||
++      !rows.every(row=>fundRecord(row)&&fundText(row.candidate_id)&&fundText(row.ticker)&&row.display_only===true&&row.manual_fire_ready===null&&
++       receiptClock(row.scan_finished_at)&&receiptClock(row.generated_at)&&Date.parse(row.scan_finished_at)===Date.parse(r.retained_scan_finished_at)&&
++       Date.parse(row.generated_at)>=Date.parse(row.scan_finished_at)&&Date.parse(row.generated_at)<=Date.parse(r.observed_at)) ||
++      new Set(rows.map(row=>row.candidate_id)).size!==rows.length) return null;
++  const sampleReady=rows.filter(row=>row.saved_manual_fire_ready===true);
++  const sampleUnknown=rows.filter(row=>typeof row.saved_manual_fire_ready!=="boolean");
++  const ready=Number.isSafeInteger(summary.ready)&&summary.ready>=sampleReady.length&&
++    summary.ready<=sampleReady.length+(summary.total-rows.length)&&!sampleUnknown.length ? summary.ready : null;
++  const known=sampleReady.map(row=>pmOptionNumber(row.risk_budget));
++  const minRisk=known.every(v=>v!==null&&v>=0)?known.reduce((a,b)=>a+b,0):null;
++  const reported=pmOptionNumber(summary.risk_budget_ready);
++  const risk=ready!==null&&minRisk!==null&&reported!==null&&reported>=0&&reported+0.005>=minRisk&&
++    (ready!==sampleReady.length||Math.abs(reported-minRisk)<=0.0050001)?reported:null;
++  return {total:summary.total,ready,risk,status:r.status};
++}
++
++function OptionsBacktestView({ backtest, status, refresh }) {
++  const receipt=useMemo(()=>optionsReplayReceipt(backtest),[backtest]);
++  const label=status==="PENDING"?"OPTIONS REPLAY PENDING":status==="FAILED"?"OPTIONS REPLAY UNAVAILABLE":
++    receipt?receipt.status==="RETAINED_MATCH"?"RETAINED MATCH · HISTORICAL FLAGS":"RETAINED STALE · HISTORICAL FLAGS":
++      backtest?`OPTIONS REPLAY UNVERIFIED · ${pmOptionText(backtest.snapshot_receipt?.status)}`:"NO RETURNED OPTIONS REPLAY";
++  const sample=backtest?.method==="retained_options_candidate_replay_v2"&&!receipt?[]:pmRows(backtest?.sample_rows);
+   return (
+     <>
++      <div style={{fontSize:12,color:muted,padding:"8px 0"}}>
++        {label}{(status==="PENDING"||status==="FAILED")&&backtest?" · LAST RETURNED":""}
++        <button style={outlineButton(accent)} onClick={refresh} disabled={status==="PENDING"}>REFRESH OPTIONS REPLAY</button>
++      </div>
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+-        <Stat label="METHOD" value={String(backtest?.method || "UNKNOWN").toUpperCase()} sub="OPTIONS REPLAY" color={accent} accentBar />
+-        <Stat label="CANDIDATES" value={summary.total || 0} sub={`${summary.ready || 0} READY`} color={accent2} />
+-        <Stat label="RISK READY" value={`$${Number(summary.risk_budget_ready || 0).toFixed(0)}`} sub={`${Number(summary.risk_pct || 0).toFixed(2)}% BASIS`} color="#fbbf24" />
+-        <Stat label="EQUITY BASIS" value={pmMoney(summary.equity_basis)} sub="OPTIONS DESK" color={labelLight} />
++        <Stat label="METHOD" value={receipt?"RETAINED CANDIDATE REPLAY":"UNVERIFIED"} sub="NOT HISTORICAL P&L" color={accent} accentBar />
++        <Stat label="CANDIDATES" value={receipt?.total??"UNKNOWN"} sub={`${receipt?.ready??"UNKNOWN"} SAVED READY FLAGS`} color={accent2} />
++        <Stat label="RISK READY" value={receipt?.risk!=null?pmMoney(receipt.risk):"UNKNOWN"} sub="SAVED BUDGET ONLY" color="#fbbf24" />
++        <Stat label="EQUITY BASIS" value="UNKNOWN" sub="HISTORICAL BASIS NOT STORED" color={labelLight} />
+       </div>
+       <Card title="OPTIONS BACKTEST NOTE" accentColor="#fbbf24">
+         <div style={{ color: muted, fontSize: 12, lineHeight: 1.7 }}>
+-          {backtest?.note || "Full historical options P&L requires stored option-chain snapshots or executed paper outcomes."}
++          {fundText(backtest?.note) || "Full historical options P&L requires stored option-chain snapshots or executed paper outcomes."}
+         </div>
+       </Card>
+       <Card title="OPTIONS REPLAY SAMPLE">
+-        <OptionsDecisionTable rows={pmRows(backtest?.sample_rows)} source="replay" />
++        <OptionsDecisionTable rows={sample} source={receipt?"saved-replay":"replay"} />
+       </Card>
+     </>
+   );
+@@ -1393,7 +1451,7 @@ function OptionsDecisionTable({ rows, source = "retained" }) {
+   if (!rows.length) return <div style={{ color: muted, padding: 20 }}>No options decisions available.</div>;
+   return (
+     <div style={{ overflowX: "auto" }}>
+-      {source !== "retained" && <div style={{color:muted,fontSize:11,marginBottom:8}}>{source === "replay" ? "REPLAY" : "RECORDED"} DECISION FLAGS ONLY · Not current execution approval.</div>}
++      {source !== "retained" && <div style={{color:muted,fontSize:11,marginBottom:8}}>{source === "replay" || source === "saved-replay" ? "REPLAY" : "RECORDED"} DECISION FLAGS ONLY · Not current execution approval.</div>}
+       <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 980 }}>
+         <thead>
+           <tr>
+@@ -1416,7 +1474,9 @@ function OptionsDecisionTable({ rows, source = "retained" }) {
+             const provider = pmOptionText(r.data_provider ?? r.instrument?.data_provider);
+             const risk = pmOptionNumber(r.risk_budget);
+             const reportedFlag = r.display_only == null || r.display_only === false ? r.manual_fire_ready : null;
+-            const decision = r.display_only === true ? "SAVED ONLY" : source === "retained" ? "UNBOUND" :
++            const decision = source === "saved-replay" && r.display_only === true ?
++              `SAVED ${r.saved_manual_fire_ready === true ? "READY" : r.saved_manual_fire_ready === false ? "NOT READY" : "UNKNOWN"}` :
++              r.display_only === true ? "SAVED ONLY" : source === "retained" ? "UNBOUND" :
+               `${source === "replay" ? "REPLAY" : "RECORDED"} ${reportedFlag === true ? "READY" : reportedFlag === false ? "NOT READY" : "UNKNOWN"}`;
+             return (
+               <tr key={`${fundText(r.candidate_id) || ticker || "row"}-${i}`} style={{ borderTop: hairline }}>
+@@ -1441,7 +1501,7 @@ function OptionsDecisionTable({ rows, source = "retained" }) {
+   );
+ }
+ 
+-function BacktestHubView({ active, setActive, equityBacktest, optionsBacktest, sandbox, setSandbox, loadBacktest, loading, backtestStatus }) {
++function BacktestHubView({ active, setActive, equityBacktest, optionsBacktest, optionsBacktestStatus, loadOptionsBacktest, sandbox, setSandbox, loadBacktest, loading, backtestStatus }) {
+   return (
+     <>
+       <div style={{
+@@ -1480,7 +1540,7 @@ function BacktestHubView({ active, setActive, equityBacktest, optionsBacktest, s
+             loading={loading}
+             backtestStatus={backtestStatus}
+           />
+-        : <OptionsBacktestView backtest={optionsBacktest} />}
++        : <OptionsBacktestView backtest={optionsBacktest} status={optionsBacktestStatus} refresh={loadOptionsBacktest} />}
+     </>
+   );
+ }
