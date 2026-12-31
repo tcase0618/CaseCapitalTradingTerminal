@@ -1,0 +1,97 @@
+--- a/frontend/src/components/AuditLogsPage.jsx
++++ b/frontend/src/components/AuditLogsPage.jsx
+@@ -1,5 +1,6 @@
+-import { useMemo, useRef, useState } from "react";
++import { useLayoutEffect, useMemo, useRef, useState } from "react";
+ import useDisplayResource from "../hooks/useDisplayResource";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import { API } from "../config";
+ import { auditReturnedRows, auditPayloadPreview } from "./AuditLogDisplayEvidence";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+@@ -15,6 +16,9 @@
+   const [type, setType] = useState("all");
+   const [ticker, setTicker] = useState("");
+   const [selection, setSelection] = useState(null);
++  const session=displaySessionIdentity();
++  // Selection is local to the operator session, not merely the filter URL.
++  useLayoutEffect(()=>{setSelection(null);},[session]);
+   const tickerFilter = ticker.trim().replace(/\$/g, "").toUpperCase();
+   const params = new URLSearchParams({ limit: "300", source, event_type: type });
+   if (ticker.trim()) params.set("ticker", tickerFilter);
+@@ -26,7 +30,7 @@
+   if(snapshotRef.current.data!==data||snapshotRef.current.scope!==scope)
+     snapshotRef.current={data,scope,sequence:snapshotRef.current.sequence+1};
+   const snapshotSequence=snapshotRef.current.sequence;
+-  const activeSelection=selection?.scope===scope?selection:null;
++  const activeSelection=selection?.scope===scope&&selection.session===session?selection:null;
+   // Weak/duplicate identity can select an exact row within its own response,
+   // but cannot bind to a different response or silently fall back to row one.
+   const selected=activeSelection
+@@ -36,7 +40,7 @@
+         ? events.find(e=>e.identity===activeSelection.identity)||null : null
+     : events[0]||null;
+   const selectionLost=!!activeSelection&&!selected;
+-  const onSelect=e=>setSelection({scope,snapshot:snapshotSequence,ordinal:e.ordinal,identity:e.identity,unique:!!e.identity&&keys.get(e.identity)===1});
++  const onSelect=e=>setSelection({scope,session,snapshot:snapshotSequence,ordinal:e.ordinal,identity:e.identity,unique:!!e.identity&&keys.get(e.identity)===1});
+   const complete=evidence.complete&&!error&&!loading;
+   const incomplete=data!=null&&!evidence.complete;
+ 
+@@ -150,11 +154,13 @@
+   );
+ }
+ 
++let auditClockFormatter;
+ function formatTime(value) {
+   if (!value) return "-";
+-  if (!Number.isFinite(new Date(value).getTime())) return "-";
++  const date=new Date(value);
++  if (!Number.isFinite(date.getTime())) return "-";
+   try {
+-    return new Date(value).toLocaleString("en-US", {
++    auditClockFormatter ??= new Intl.DateTimeFormat("en-US", {
+       timeZone: "America/New_York",
+       month: "2-digit",
+       day: "2-digit",
+@@ -163,6 +169,7 @@
+       second: "2-digit",
+       hour12: false,
+     });
++    return auditClockFormatter.format(date);
+   } catch {
+     return String(value).slice(0, 19);
+   }
+--- a/frontend/src/components/AuditLogsReceipt.test.jsx
++++ b/frontend/src/components/AuditLogsReceipt.test.jsx
+@@ -160,3 +160,32 @@
+     expect(payload()).toContain("price=12");expect(payload()).toContain("[REDACTED]");
+   }
+ });
++
++test("operator scope rollover clears prior selection even if the next receipt reuses the same event identity",async()=>{
++  response=receipt([event("first",{revision:"A_FIRST"}),event("same",{revision:"A_SELECTED"})]);await mount();await select(1);
++  expect(payload()).toContain("A_SELECTED");
++  const original=axios.defaults.headers.common.Authorization;
++  axios.defaults.headers.common.Authorization=original+"-new";
++  response=receipt([event("first",{revision:"B_FIRST"}),event("same",{revision:"B_REUSED"})]);await mount();
++  expect(payload()).toContain("B_FIRST");expect(payload()).not.toContain("B_REUSED");
++  axios.defaults.headers.common.Authorization=original;
++  response=receipt([event("first",{revision:"A_REENTERED_FIRST"}),event("same",{revision:"A_REENTERED_REUSED"})]);await mount();
++  expect(payload()).toContain("A_REENTERED_FIRST");expect(payload()).not.toContain("A_REENTERED_REUSED");
++  expect(axios.get).toHaveBeenCalledTimes(3);
++});
++
++test("full bounded audit stream uses reusable timezone formatter and retains exact displayed clocks",async()=>{
++  const stamps=["2026-03-08T06:59:59Z","2026-03-08T07:00:00Z","2026-11-01T05:59:59Z","2026-11-01T06:00:00Z","2026-10-08T04:00:00Z"];
++  const events=Array.from({length:300},(_,i)=>event("fmt"+i,{}, {ts:stamps[i%stamps.length]}));
++  const options={timeZone:"America/New_York",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false};
++  const expected=events.map(e=>new Date(e.ts).toLocaleString("en-US",options));
++  const locale=jest.spyOn(Date.prototype,"toLocaleString");
++  try{
++    response=receipt(events);await mount();
++    expect(rows().map(row=>row.querySelector("td").textContent)).toEqual(expected);
++    await select(299);
++    expect(payload()).toContain(expected[299]);
++    expect(locale.mock.calls.filter(args=>args[1]?.timeZone==="America/New_York")).toHaveLength(0);
++    expect(axios.get).toHaveBeenCalledTimes(1);
++  }finally{locale.mockRestore()}
++});
