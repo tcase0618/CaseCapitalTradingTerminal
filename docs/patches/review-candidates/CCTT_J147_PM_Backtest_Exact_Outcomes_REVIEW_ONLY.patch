@@ -1,0 +1,178 @@
+--- a/backend/services/pm_backtest.py
++++ b/backend/services/pm_backtest.py
+@@ -12,7 +12,7 @@
+ from . import portfolio_manager, pricer, research_replay
+ from .db import get_db
+ from .market_dates import add_trading_days
+-from .pm_learning import _date_key, _ret_basis
++from .pm_learning import _date_key, _ret_basis, _return_identity, _scan_returns
+ 
+ 
+ ALLOWED_OVERRIDES = {
+@@ -292,6 +292,7 @@
+     spy_cache: dict[tuple[str, str], float | None] = {}
+     scan_count = 0
+     basis_counts: dict[str, int] = defaultdict(int)
++    outcome_join_counts: Counter[str] = Counter()
+ 
+     for scan in scans:
+         date = _date_key(scan)
+@@ -305,21 +306,19 @@
+         pm_rows = (scan.get("pm_payload") or {}).get("recommendations") or portfolio_manager.evaluate_rows(
+             rows, equity=equity, mode=active_mode, profile_override=clean_override,
+         )
++        # Use the existing bounded exact-strategy join from PM learning.
++        # One read per group/chunk, not one (or two identical CORE reads)
++        # per recommendation. Ambiguous and unscoped rows are never outcomes.
++        matched = await _scan_returns(db.signal_performance, pm_rows, date)
+         for pm_row in pm_rows:
+             ticker = pm_row["ticker"]
+             strategy = _research_key(pm_row)
+-            perf = await db.signal_performance.find_one(
+-                {"ticker": ticker, "date": date, "screener_id": strategy},
+-                {"_id": 0, "return_7d": 1, "return_30d": 1, "return_90d": 1},
+-            )
+-            # Legacy Core performance rows predate screener attribution.
+-            if perf is None and strategy == "CORE":
+-                perf = await db.signal_performance.find_one(
+-                    {"ticker": ticker, "date": date, "screener_id": "CORE"},
+-                    {"_id": 0, "return_7d": 1, "return_30d": 1, "return_90d": 1},
+-                )
++            perf, join_status = matched.get(_return_identity(pm_row), (None, "INVALID_DECISION_IDENTITY"))
+             ret, basis = _ret_basis(perf)
+             research_ret, research_basis = _research_return(perf)
++            if join_status == "EXACT_STRATEGY_RETURN" and ret is None and research_ret is None:
++                join_status = "EXACT_RETURN_UNAVAILABLE"
++            outcome_join_counts[join_status] += 1
+             replayable, quality_reasons = research_replay.observation_quality(pm_row)
+             research_records.append({
+                 "ticker": ticker,
+@@ -354,6 +353,7 @@
+                     "sector": pm_row.get("sector") or "Unknown",
+                     "outcome_return": ret,
+                     "outcome_basis": basis,
++                    "outcome_join_status": join_status,
+                     "sim_exit": sim,
+                 })
+ 
+@@ -377,6 +377,7 @@
+         },
+         "profile_overrides": clean_override,
+         "basis_counts": dict(basis_counts),
++        "outcome_join_counts": dict(outcome_join_counts),
+         "action_stats": _ranked(action_stats),
+         "sector_stats": _ranked(sector_stats)[:20],
+         "ratchet_stats": _ranked(ratchet_stats),
+--- a/backend/tests/test_pm_research_return_evidence_j126.py
++++ b/backend/tests/test_pm_research_return_evidence_j126.py
+@@ -7,7 +7,7 @@
+ import httpx
+ import pytest
+ import server
+-from services import pm_backtest as pm, pm_rules, research_replay as rr
++from services import pm_backtest as pm, pm_rules, research_replay as rr, postgres_store as pg
+ 
+ @pytest.mark.parametrize("value",[True,False,np.bool_(True),float("nan"),float("inf"),float("-inf"),"NaN","Infinity",10**400])
+ def test_research_7d_invalid_never_coerced_or_substituted(value):
+@@ -65,6 +65,11 @@
+     def __init__(self, values):self.values=values;self.calls=[]
+     async def find_one(self,query,projection):
+         self.calls.append((query,projection));return self.values[query["ticker"]]
++    def find(self,query,projection):
++        rows=[{"ticker":ticker,"date":query["date"],"screener_id":query["screener_id"],**value}
++              for ticker,value in self.values.items() if value is not None]
++        self.calls.append((query,projection))
++        return Scans([pg._project(row,projection) for row in rows if pg._matches(row,query)])
+ 
+ def docket(ticker):
+     return dict(ticker=ticker,source_scan="CORE",action="STARTER",pm_score=70,allocation_usd=6,risk_usd=1,
+@@ -146,3 +151,89 @@
+     assert result["summary"]["avg_return"]==4
+     assert summary["matured"]==2 and summary["mean_return_pct"]==0
+     assert summary["stdev_return_pct"] is None and summary["ci95_mean_return_pct"] is None
++
++class RetainedOutcomes:
++    def __init__(self, rows, *, fault=False):
++        self.rows=rows; self.calls=[];self.fault=fault
++    def _matching(self, query, projection):
++        if self.fault:raise RuntimeError("synthetic unavailable")
++        return [pg._project(row,projection) for row in self.rows if pg._matches(row,query)]
++    async def find_one(self,query,projection):
++        self.calls.append(query)
++        rows=self._matching(query,projection)
++        return rows[0] if rows else None
++    def find(self,query,projection):
++        self.calls.append(query)
++        return Scans(self._matching(query,projection))
++
++async def joined_route(monkeypatch,decisions,records,*,fault=False):
++    collection=RetainedOutcomes(records,fault=fault)
++    scan={"finished_at":"2026-12-01T20:00:00Z","results":decisions,
++          "pm_payload":{"recommendations":decisions}}
++    db=SimpleNamespace(scan_results=Scans([scan]),signal_performance=collection)
++    monkeypatch.setattr(pm,"get_db",lambda:db)
++    monkeypatch.setattr(server,"_auth_required",lambda:False)
++    async def ruleset(*args,**kwargs):return {"ruleset_id":"synthetic-review","name":"Synthetic"}
++    async def override(*args,**kwargs):return {}
++    monkeypatch.setattr(pm_rules,"get_ruleset",ruleset)
++    monkeypatch.setattr(pm_rules,"profile_override_for",override)
++    def forbidden(*a,**k):raise AssertionError("stored PM replay attempted current evaluator")
++    monkeypatch.setattr(pm.portfolio_manager,"evaluate_rows",forbidden)
++    async def get_close(*args,**kwargs):return 10
++    monkeypatch.setattr(pm.pricer,"get_close_on_date",get_close)
++    monkeypatch.setattr(pm,"add_trading_days",lambda d,n:d+timedelta(days=n))
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://test.invalid") as c:
++        response=await c.get("/api/portfolio_manager/backtest",params={"limit_scans":1})
++    return response,collection.calls
++
++def retained(ticker,ret,strategy="CORE",**extra):
++    return {"ticker":ticker,"date":"2026-12-01","screener_id":strategy,"return_7d":ret,**extra}
++
++@pytest.mark.asyncio
++async def test_pm_backtest_bounded_join_retains_full_valid_population(monkeypatch):
++    rows=[docket(f"TEST{i:03d}") for i in range(84)]
++    rows += [dict(docket("TEST000"),source_scan="lottery"),docket("TEST000")]
++    records=[retained(f"TEST{i:03d}",i-42) for i in range(84)]+[retained("TEST000",80,"lottery")]
++    response,calls=await joined_route(monkeypatch,rows,records)
++    assert response.status_code==200,response.text
++    data=response.json()
++    assert data["summary"]["decisions"]==86 and data["summary"]["matured"]==86
++    assert data["summary"]["avg_return"]==round((sum(range(-42,42))+80-42)/86,2)
++    assert len(calls)==5
++    assert data["outcome_join_counts"]=={"EXACT_STRATEGY_RETURN":86}
++    assert all(len(q["ticker"]["$in"])<=24 for q in calls)
++
++@pytest.mark.asyncio
++async def test_pm_backtest_duplicates_foreign_legacy_and_malformed_receipts_never_mature(monkeypatch):
++    rows=[docket(s) for s in ["DUP","WRONG","LEGACY","GOOD","BAD","MISS"]]
++    records=[retained("DUP",20),retained("DUP",-10),retained("WRONG",99,"lottery"),
++        {"ticker":"LEGACY","date":"2026-12-01","return_7d":70},
++        retained("GOOD",0),retained("BAD",None)]
++    response,calls=await joined_route(monkeypatch,rows,records)
++    assert response.status_code==200,response.text
++    data=response.json()
++    assert data["summary"]["matured"]==1 and data["summary"]["pending"]==5
++    assert data["summary"]["avg_return"]==0
++    assert data["outcome_join_counts"]=={"AMBIGUOUS_RETURN_IDENTITY":1,"MISSING_EXACT_RETURN":3,
++        "EXACT_STRATEGY_RETURN":1,"EXACT_RETURN_UNAVAILABLE":1}
++    assert len(calls)==1
++    by_ticker={r["ticker"]:r for r in data["sample_decisions"]}
++    assert by_ticker["DUP"]["outcome_return"] is None and by_ticker["DUP"]["outcome_join_status"]=="AMBIGUOUS_RETURN_IDENTITY"
++    assert by_ticker["GOOD"]["outcome_return"]==0
++
++@pytest.mark.asyncio
++async def test_pm_backtest_malformed_scope_with_bounded_exact_fallback_keeps_valid_neighbor(monkeypatch):
++    rows=[docket("AA"),docket("BB"),docket("CC")]
++    records=[retained(["AA","BB"],90),retained("BB",50),retained("CC",-4)]+[retained("AA",1) for _ in range(12)]
++    response,calls=await joined_route(monkeypatch,rows,records)
++    assert response.status_code==200,response.text
++    data=response.json()
++    assert data["summary"]["matured"]==1 and data["summary"]["avg_return"]==-4
++    assert data["outcome_join_counts"]=={"AMBIGUOUS_RETURN_IDENTITY":2,"EXACT_STRATEGY_RETURN":1}
++    assert len(calls)==4
++
++@pytest.mark.asyncio
++async def test_pm_backtest_unavailable_read_never_returns_fake_success(monkeypatch):
++    response,calls=await joined_route(monkeypatch,[docket("AA")],[],fault=True)
++    assert response.status_code>=400
++    assert len(calls)==1
