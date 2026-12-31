@@ -1,0 +1,351 @@
+--- a/backend/services/pnl_tracker.py
++++ b/backend/services/pnl_tracker.py
+@@ -1336,8 +1336,10 @@
+     now=_now()
+     today=now.astimezone(ZoneInfo("America/New_York")).date()
+     limit=max(1,min(int(limit),2000))
++    recent_cache_window=timedelta(minutes=pricer.LATEST_TTL_MIN)
+     receipt={"display_only":True,"basis":"RETAINED_SIGNAL_MARK_NOT_FILL","observed_at":now.isoformat(),
+-             "status":"UNAVAILABLE","market_time_verified":False,"limit":limit}
++             "status":"UNAVAILABLE","market_time_verified":False,"limit":limit,
++             "cache_recent_max_age_seconds":recent_cache_window.total_seconds()}
+     empty={"ok":False,"display_receipt":receipt,"rows":[],"total":None,"tracked":None,
+            "winners":None,"losers":None,"flat":None,"avg_gain_pct":None,"best":None,"worst":None}
+     try:
+@@ -1345,27 +1347,32 @@
+         raw=await db.signal_first_seen.find({},{"_id":0}).sort("first_seen_date",-1).to_list(limit)
+         if not isinstance(raw,list):
+             return empty
++        if len(raw)>limit:
++            receipt["reason"]="SIGNAL_WINDOW_OVER_CAP"
++            return empty
+     except Exception:
+         return empty
+     def symbol(row):
+         t=row.get("ticker") if isinstance(row,dict) else None
+         return t if isinstance(t,str) and re.fullmatch(r"[A-Z0-9][A-Z0-9.-]{0,15}",t) else None
+-    symbols=Counter(symbol(r) for r in raw)
++    keyed_rows=[(symbol(r),r) for r in raw]
++    symbols=Counter(t for t,_ in keyed_rows)
+     tickers=[t for t in symbols if t]
++    requested_tickers=set(tickers)
+     cache={}
+     receipt["status"]="SAVED_SIGNAL_ROWS"
+     try:
+         marks=await db.price_cache.find({"ticker":{"$in":tickers}},{"_id":0,"ticker":1,"price":1,"source":1,"fetched_at":1}).to_list(2*len(tickers)+1) if tickers else []
+         if not isinstance(marks,list) or len(marks)>2*len(tickers):
+             raise ValueError("ambiguous marks")
+-        counts=Counter(symbol(x) for x in marks)
+-        cache={symbol(x):x for x in marks if symbol(x) in tickers and counts[symbol(x)]==1}
++        keyed_marks=[(symbol(x),x) for x in marks]
++        counts=Counter(t for t,_ in keyed_marks)
++        cache={t:x for t,x in keyed_marks if t in requested_tickers and counts[t]==1}
+         receipt["cache_status"]="SAVED_CACHE_READ"
+     except Exception:
+         receipt["cache_status"]="UNAVAILABLE"
+     out=[]
+-    for r in raw:
+-        t=symbol(r)
++    for t,r in keyed_rows:
+         if not t:
+             continue
+         unique=symbols[t]==1
+@@ -1393,7 +1400,7 @@
+                         and (fetch>=first_ts if first_ts else fetch.astimezone(ZoneInfo("America/New_York")).date()>day))
+         status="UNVERIFIED"
+         if valid_mark:
+-            status="SAVED_RECENT" if now-fetch<=timedelta(minutes=pricer.LATEST_TTL_MIN) else "SAVED_STALE"
++            status="SAVED_RECENT" if now-fetch<=recent_cache_window else "SAVED_STALE"
+         entry=_display_number(r.get("first_seen_price"))
+         entry=entry if entry is not None and entry>0 else None
+         gain=round((price-entry)/entry*100,2) if valid_mark and entry else None
+--- a/backend/tests/test_tracker_passive_display.py
++++ b/backend/tests/test_tracker_passive_display.py
+@@ -97,3 +97,41 @@
+     r=await p.refresh_current_prices_only()
+     assert r["tickers_refreshed"]==1
+     active.assert_awaited_once_with(["AAA"],force=True)
++
++@pytest.mark.asyncio
++async def test_tracker_explicit_recent_threshold_matches_exact_boundary(monkeypatch):
++    from datetime import timedelta
++    monkeypatch.setattr(p.pricer,"LATEST_TTL_MIN",2)
++    names=["ATBOUND","PASTBOUND","RECENT"]
++    stamps=[NOW-timedelta(minutes=2),NOW-timedelta(minutes=2,microseconds=1),NOW-timedelta(seconds=30)]
++    db,active=setup(monkeypatch,[signal(t) for t in names],[mark(t,12,stamp.isoformat()) for t,stamp in zip(names,stamps)])
++    result=await server.signals_tracker()
++    assert result["display_receipt"]["cache_recent_max_age_seconds"]==120
++    assert [r["mark_receipt"]["status"] for r in result["rows"]]==["SAVED_RECENT","SAVED_STALE","SAVED_RECENT"]
++    assert [r["options_return_proxy_pct"] for r in result["rows"]]==[100,None,100]
++    assert result["tracked"]==3 and result["avg_gain_pct"]==20
++    active.assert_not_awaited()
++    db.price_cache.update_one.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_tracker_over_cap_ledger_response_is_unavailable_without_cache_read(monkeypatch):
++    db,active=setup(monkeypatch,[signal("AAA"),signal("BBB")],[mark("AAA")])
++    result=await server.signals_tracker(limit=1)
++    assert result["ok"] is False and result["total"] is None and result["tracked"] is None
++    assert result["display_receipt"]["status"]=="UNAVAILABLE"
++    assert result["display_receipt"]["reason"]=="SIGNAL_WINDOW_OVER_CAP"
++    assert result["rows"]==[]
++    db.price_cache.find.assert_not_called()
++    active.assert_not_awaited()
++
++@pytest.mark.asyncio
++async def test_cached_symbol_membership_preserves_order_and_quarantines_duplicate_marks(monkeypatch):
++    db,active=setup(monkeypatch,[signal("BBB"),signal("AAA"),signal("BBB"),signal("CCC"),signal("DDD")],
++        [mark("AAA"),mark("OTHER",900),mark("BBB"),mark("CCC"),mark("CCC",30),mark("DDD",10)])
++    result=await server.signals_tracker()
++    assert [r["ticker"] for r in result["rows"]]==["BBB","AAA","BBB","CCC","DDD"]
++    assert [r["gain_pct"] for r in result["rows"]]==[None,20,None,None,0]
++    assert result["tracked"]==2 and result["flat"]==1
++    query=db.price_cache.find.call_args.args[0]
++    assert query=={"ticker":{"$in":["BBB","AAA","CCC","DDD"]}}
++    active.assert_not_awaited()
+--- a/frontend/src/components/PerformancePage.jsx
++++ b/frontend/src/components/PerformancePage.jsx
+@@ -40,6 +40,26 @@
+     return `${parts.year}-${parts.month}-${parts.day}`;
+   } catch { return null; }
+ }
++// Python's producer uses microsecond timestamps; Date.parse truncates the
++// sub-millisecond remainder. Reconcile that remainder at the exact bound.
++const stampRemainder = v => Number((v.match(/\.(\d+)/)?.[1] || "").padEnd(6,"0").slice(3,6));
++function cacheAgeMicros(observedAt,fetchedAt) {
++  const a=trackerInstant(observedAt), b=trackerInstant(fetchedAt);
++  if(a===null || b===null) return null;
++  const age=(a-b)*1000+stampRemainder(observedAt)-stampRemainder(fetchedAt);
++  return Number.isSafeInteger(age) && age>=0 ? age : null;
++}
++function cacheBoundMicros(receipt) {
++  const seconds=receipt?.cache_recent_max_age_seconds;
++  const bound=typeof seconds==="number"?seconds*1000000:NaN;
++  return Number.isSafeInteger(bound)&&bound>0?bound:null;
++}
++function reconciledCacheStatus(receipt,mark) {
++  const age=cacheAgeMicros(receipt?.observed_at,mark?.fetched_at), bound=cacheBoundMicros(receipt);
++  if(age===null || bound===null) return "SAVED_AGE_UNVERIFIED";
++  const expected=age<=bound?"SAVED_RECENT":"SAVED_STALE";
++  return mark?.status===expected?expected:"SAVED_AGE_UNVERIFIED";
++}
+ const trackerMarkSources=["public","public_quote","alpaca","alpaca_trade","alpaca_quote","finnhub","finnhub_quote","massive"];
+ const roundedMatch=(reported,calculated)=>trackerNumber(reported)&&Number.isFinite(calculated)&&Math.abs(reported-calculated)<=.005000001;
+ function projectTracker(tracker) {
+@@ -61,17 +81,18 @@
+     const mark=r.mark_receipt, at=trackerInstant(mark?.fetched_at);
+     const markValid=verified&&unique&&receipt.cache_status==="SAVED_CACHE_READ"&&first&&
+       ["SAVED_RECENT","SAVED_STALE"].includes(mark?.status)&&trackerMarkSources.includes(mark?.source)&&mark.market_time_verified===false&&
+-      at!==null&&at<=observed&&first<=observedDay&&trackerEtDay(at)>=first&&trackerNumber(r.current_price)&&r.current_price>0;
++      at!==null&&cacheAgeMicros(receipt.observed_at,mark.fetched_at)!==null&&first<=observedDay&&trackerEtDay(at)>=first&&trackerNumber(r.current_price)&&r.current_price>0;
++    const cacheStatus=markValid?reconciledCacheStatus(receipt,mark):null;
+     const entry=trackerNumber(r.first_seen_price)&&r.first_seen_price>0?r.first_seen_price:null;
+     const current=markValid?r.current_price:null;
+     const gain=current!==null&&entry!==null&&roundedMatch(r.gain_pct,(current-entry)/entry*100)?r.gain_pct:null;
+     const abs=gain!==null&&roundedMatch(r.gain_abs,current-entry)?r.gain_abs:null;
+-    const proxy=hold==="OPEN"&&markValid&&mark.status==="SAVED_RECENT"&&gain!==null&&
++    const proxy=hold==="OPEN"&&markValid&&cacheStatus==="SAVED_RECENT"&&gain!==null&&
+       r.options_proxy_basis==="STATIC_DELTA_SENSITIVITY_NOT_OPTION_PRICE_OR_FILL"&&trackerNumber(r.options_return_proxy_pct)&&
+       trackerDay(r.options_expiration)&&r.options_expiration>observedDay&&
+       ["C","P","CALL","PUT"].includes(r.options_type)&&trackerNumber(r.options_premium_at_entry)&&r.options_premium_at_entry>0?r.options_return_proxy_pct:null;
+     return {...r,first_seen_date:first,hold_end_date:end,times_found:trackerCount(r.times_found)?r.times_found:null,
+-      mark_receipt:markValid?{status:mark.status,source:mark.source,fetched_at:mark.fetched_at}:null,
++      mark_receipt:markValid?{status:cacheStatus,source:mark.source,fetched_at:mark.fetched_at}:null,
+       options_strike:trackerNumber(r.options_strike)&&r.options_strike>0?r.options_strike:null,options_type:typeof r.options_type==="string"?r.options_type:null,
+       hold_state:hold,signals:Array.isArray(r.signals)?r.signals.filter(v=>typeof v==="string"):[],
+       gain_pct:gain,gain_abs:abs,current_price:current,first_seen_price:entry,options_return_proxy_pct:proxy};
+@@ -674,17 +695,39 @@
+ const pctColor = v => !Number.isFinite(v) ? muted : v>0?"#4ade80":v<0?"#f87171":labelLight;
+ 
+ function OptionsAlphaGapCard({ data }) {
+-  const verified = data?.ok === true && data.basis === "SAVED_OPEN_WINDOW_DELTA_PROXY_NOT_FILL" && data.display_receipt?.display_only === true;
+-  const rows = verified && Array.isArray(data.top_missed_or_blocked) ? data.top_missed_or_blocked.filter(r=>r && typeof r.ticker==="string" && r.ticker.trim()) : [];
+-  const threshold = Number.isFinite(data?.threshold_pct) ? data.threshold_pct : 50;
++  const receipt=data?.display_receipt, observed=trackerInstant(receipt?.observed_at), observedDay=trackerEtDay(observed);
++  const verified=data?.ok===true&&data.basis==="SAVED_OPEN_WINDOW_DELTA_PROXY_NOT_FILL"&&
++    receipt?.display_only===true&&receipt.basis==="RETAINED_SIGNAL_MARK_NOT_FILL"&&receipt.status==="SAVED_SIGNAL_ROWS"&&
++    receipt.market_time_verified===false&&receipt.limit===500&&receipt.cache_status==="SAVED_CACHE_READ"&&
++    observed!==null&&observed<=Date.now()&&observedDay!==null&&cacheBoundMicros(receipt)!==null&&data.generated_at===receipt.observed_at&&data.threshold_pct===50;
++  const raw=Array.isArray(data?.top_missed_or_blocked)?data.top_missed_or_blocked:[];
++  const counts=new Map();
++  for(const row of raw) if(trackerSymbol(row?.ticker))counts.set(row.ticker,(counts.get(row.ticker)||0)+1);
++  const threshold=50;
++  const rows=verified?raw.slice(0,25).filter(r=>{
++    if(!trackerSymbol(r?.ticker)||counts.get(r.ticker)!==1||!trackerDay(r.first_seen_date)||r.first_seen_date>observedDay||
++      r.status!=="CAPTURE_UNVERIFIED"||!trackerNumber(r.options_proxy_pct)||r.options_proxy_pct<threshold||
++      !trackerNumber(r.equity_gain_pct)||!trackerNumber(r.options_premium_at_entry)||r.options_premium_at_entry<=0)return false;
++    const mark=r.mark_receipt, at=trackerInstant(mark?.fetched_at);
++    return trackerMarkSources.includes(mark?.source)&&mark.market_time_verified===false&&at!==null&&trackerEtDay(at)>=r.first_seen_date&&
++      reconciledCacheStatus(receipt,mark)==="SAVED_RECENT";
++  }):[];
++  const n=data?.option_proxy_rows, hits=data?.option_proxy_threshold_plus, hundred=data?.option_proxy_100pct_plus;
++  const totals=verified&&Array.isArray(data.top_missed_or_blocked)&&
++    [data.tracked_rows,data.active_rows,data.expired_rows,data.unknown_rows,n].every(trackerCount)&&data.tracked_rows<=receipt.limit&&
++    data.active_rows+data.expired_rows+data.unknown_rows===data.tracked_rows&&n<=data.active_rows&&
++    (n===0?hits===null&&hundred===null:trackerCount(hits)&&trackerCount(hundred)&&hundred<=hits&&hits<=n)&&
++    raw.length===Math.min(hits??0,25)&&rows.length===raw.length&&
++    ((hits??0)===0?data.status_counts===null:data.status_counts?.CAPTURE_UNVERIFIED===hits);
+   return (
+     <Card title="OPTIONS ALPHA GAP — UNVERIFIED CAPTURE">
+       <div data-testid="options-gap-receipt" style={{color:muted,fontSize:11,padding:12}}>
+         {verified ? "Saved open-window static-delta estimates only. Matched option contract, signal and actual broker-fill capture remain unverified." : "Proxy evidence unavailable or legacy/unverified."}
++        {verified && !totals && " PROXY TOTALS UNVERIFIED · Returned evidence did not reconcile."}
+       </div>
+       <div className="performance-grid-auto" style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))",gap:10}}>
+-        <MiniGap label="Measured Proxy Observations" value={verified ? countText(data.option_proxy_rows) : "—"} color={muted}/>
+-        <MiniGap label={`${threshold}%+ Proxy Observations`} value={verified ? countText(data.option_proxy_threshold_plus) : "—"} color={muted}/>
++        <MiniGap label="Measured Proxy Observations" value={totals ? countText(data.option_proxy_rows) : "—"} color={muted}/>
++        <MiniGap label={`${threshold}%+ Proxy Observations`} value={totals ? countText(data.option_proxy_threshold_plus) : "—"} color={muted}/>
+         <MiniGap label="Actual Capture" value="UNVERIFIED" color={muted}/>
+       </div>
+       {rows.length ? <div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",fontSize:12}}>
+@@ -693,7 +736,7 @@
+           <td style={td}>{r.ticker}</td><td style={td}>{Number.isFinite(r.equity_gain_pct)?fmt(r.equity_gain_pct)+"%":"—"}</td>
+           <td style={td}>{Number.isFinite(r.options_proxy_pct)?fmt(r.options_proxy_pct)+"%":"—"}</td><td style={td}>UNVERIFIED</td>
+         </tr>)}</tbody>
+-      </table></div> : <div style={{color:muted,padding:12}}>{verified && Number.isSafeInteger(data.option_proxy_rows) && data.option_proxy_rows > 0 && data.option_proxy_threshold_plus === 0 ? "No threshold hits in the measured proxy sample." : "No verified qualifying proxy evidence available."}</div>}
++      </table></div> : <div style={{color:muted,padding:12}}>{totals && Number.isSafeInteger(data.option_proxy_rows) && data.option_proxy_rows > 0 && data.option_proxy_threshold_plus === 0 ? "No threshold hits in the measured proxy sample." : "No verified qualifying proxy evidence available."}</div>}
+     </Card>
+   );
+ }
+--- a/frontend/src/components/PerformanceDisplay.test.jsx
++++ b/frontend/src/components/PerformanceDisplay.test.jsx
+@@ -34,7 +34,7 @@
+ let serial = 0;
+ const flush = async () => { for (let step = 0; step < 80; step += 1) await Promise.resolve(); };
+ const trackerObservation = "2026-10-08T15:00:00Z";
+-const trackerReceipt = cache_status => ({display_only:true,basis:"RETAINED_SIGNAL_MARK_NOT_FILL",status:"SAVED_SIGNAL_ROWS",market_time_verified:false,observed_at:trackerObservation,limit:200,cache_status});
++const trackerReceipt = cache_status => ({display_only:true,basis:"RETAINED_SIGNAL_MARK_NOT_FILL",status:"SAVED_SIGNAL_ROWS",market_time_verified:false,observed_at:trackerObservation,limit:200,cache_status,cache_recent_max_age_seconds:600});
+ const markedRow=(ticker,gain,overrides={})=>({ticker,first_seen_date:"2026-09-01",first_seen_price:100,
+  current_price:100+gain,gain_pct:gain,gain_abs:gain,hold_state:"OPEN",hold_end_date:"2026-10-16",
+  hold_basis:"RECORDED_OR_DEFAULT_CALENDAR_WINDOW_NOT_BROKER_POSITION",
+@@ -594,3 +594,65 @@
+  expect(container.textContent).toContain("AVG SAVED MARK VS SIGNAL: —");
+  expect(container.querySelector('[data-testid="opts-bar-chart"]')).toBeNull();
+ });
++
++test("producer TTL controls option freshness, not a trusted RECENT label or hardcoded threshold",async()=>{
++ const fields={options_proxy_basis:"STATIC_DELTA_SENSITIVITY_NOT_OPTION_PRICE_OR_FILL",options_type:"C",options_expiration:"2026-11-01",options_premium_at_entry:1};
++ const mark_at=(time,status)=>({status,source:"public",fetched_at:time,market_time_verified:false});
++ const rows=[
++  markedRow("ATBOUND",1,{...fields,options_return_proxy_pct:50,mark_receipt:mark_at("2026-10-08T14:58:00Z","SAVED_RECENT")}),
++  markedRow("BEYOND",2,{...fields,options_return_proxy_pct:900,mark_receipt:mark_at("2026-10-08T14:57:59Z","SAVED_RECENT")}),
++  markedRow("STALE",3,{...fields,options_return_proxy_pct:800,mark_receipt:mark_at("2026-10-08T14:57:59Z","SAVED_STALE")})
++ ];
++ const packet=trackerPacket(rows,{display_receipt:{...trackerReceipt("SAVED_CACHE_READ"),cache_recent_max_age_seconds:120}});
++ await stressPerformance({"/api/signals/tracker?limit=200":packet});
++ const bars=[...container.querySelectorAll('[data-testid="opts-bar-chart"] [title]')];
++ expect(bars).toHaveLength(1);expect(bars[0].title).toContain("ATBOUND");
++ await click('[data-testid="perf-legacy-all"] > div:first-child');
++ const section=container.querySelector('[data-testid="perf-legacy-all"]');
++ expect(section.textContent).toContain("SAVED_AGE_UNVERIFIED");
++ expect(section.textContent).toContain("+2.00%");
++ expect(section.textContent).not.toContain("900");
++ expect(container.textContent).toContain("SIGNALS TRACKED: 3");
++});
++test("legacy missing age receipt retains stock observations but withholds option freshness claims",async()=>{
++ const row=markedRow("LEGACY",10,{options_return_proxy_pct:700,options_proxy_basis:"STATIC_DELTA_SENSITIVITY_NOT_OPTION_PRICE_OR_FILL",options_type:"C",options_expiration:"2026-11-01",options_premium_at_entry:1});
++ const packet=trackerPacket([row]); delete packet.display_receipt.cache_recent_max_age_seconds;
++ await stressPerformance({"/api/signals/tracker?limit=200":packet});
++ expect(container.querySelector('[data-testid="opts-bar-chart"]')).toBeNull();
++ expect(container.textContent).toContain("SIGNALS TRACKED: 1");
++ await click('[data-testid="perf-legacy-all"] > div:first-child');
++ expect(container.querySelector('[data-testid="perf-legacy-all"]').textContent).toContain("SAVED_AGE_UNVERIFIED");
++});
++test("Options gap rejects a purported recent mark beyond producer threshold while preserving real threshold hit",async()=>{
++ const makeRow=(ticker,value,stamp)=>({ticker,first_seen_date:"2026-09-01",equity_gain_pct:5,options_proxy_pct:value,options_premium_at_entry:1,
++  mark_receipt:{status:"SAVED_RECENT",source:"public",fetched_at:stamp,market_time_verified:false},status:"CAPTURE_UNVERIFIED"});
++ const receipt={...trackerReceipt("SAVED_CACHE_READ"),limit:500,cache_recent_max_age_seconds:120};
++ const data={ok:true,basis:"SAVED_OPEN_WINDOW_DELTA_PROXY_NOT_FILL",display_receipt:receipt,generated_at:trackerObservation,threshold_pct:50,
++ tracked_rows:2,active_rows:2,expired_rows:0,unknown_rows:0,option_proxy_rows:2,option_proxy_threshold_plus:2,option_proxy_100pct_plus:1,
++ status_counts:{CAPTURE_UNVERIFIED:2},top_missed_or_blocked:[makeRow("FALSE",999,"2026-10-08T14:57:59Z"),makeRow("GOOD",50,"2026-10-08T14:58:00Z")]};
++ await stressPerformance({"/api/signals/options_gap?limit=500&threshold_pct=50":data});
++ const gap=container.querySelector('[data-testid="options-gap-receipt"]').closest("section");
++ expect(gap.textContent).toContain("PROXY TOTALS UNVERIFIED");
++ expect(gap.textContent).toContain("GOOD");expect(gap.textContent).not.toContain("FALSE");expect(gap.textContent).not.toContain("999");
++ expect(gap.textContent).toContain("Actual CaptureUNVERIFIED");
++});
++
++test("exact ASGI gap producer receipt reconciles TTL and bounded threshold sample",async()=>{
++ jest.setSystemTime(new Date("2026-10-09T01:00:01Z"));
++ const packet=require("./PerformanceGapExactSynthetic.json");
++ await stressPerformance({"/api/signals/options_gap?limit=500&threshold_pct=50":packet});
++ const gap=container.querySelector('[data-testid="options-gap-receipt"]').closest("section");
++ expect(gap.textContent).toContain("Measured Proxy Observations2");
++ expect(gap.textContent).toContain("50%+ Proxy Observations1");
++ expect(gap.textContent).toContain("EARLY");
++ expect(gap.textContent).not.toContain("PROXY TOTALS UNVERIFIED");
++});
++test("microsecond after producer TTL boundary must not be displayed as a recent proxy",async()=>{
++ jest.setSystemTime(new Date("2026-10-08T15:00:00.001Z"));
++ const row=markedRow("MICRO",1,{options_return_proxy_pct:50,options_proxy_basis:"STATIC_DELTA_SENSITIVITY_NOT_OPTION_PRICE_OR_FILL",options_type:"C",options_expiration:"2026-11-01",options_premium_at_entry:1,
++   mark_receipt:{status:"SAVED_RECENT",source:"public",fetched_at:"2026-10-08T14:58:00.000000Z",market_time_verified:false}});
++ const packet=trackerPacket([row],{display_receipt:{...trackerReceipt("SAVED_CACHE_READ"),observed_at:"2026-10-08T15:00:00.000001Z",cache_recent_max_age_seconds:120}});
++ await stressPerformance({"/api/signals/tracker?limit=200":packet});
++ expect(container.querySelector('[data-testid="opts-bar-chart"]')).toBeNull();
++ expect(container.textContent).toContain("SIGNALS TRACKED: 1");
++});
+--- a/frontend/src/components/PerformanceTrackerExactSynthetic.json
++++ b/frontend/src/components/PerformanceTrackerExactSynthetic.json
+@@ -7,6 +7,7 @@
+     "status": "SAVED_SIGNAL_ROWS",
+     "market_time_verified": false,
+     "limit": 200,
++    "cache_recent_max_age_seconds": 600.0,
+     "cache_status": "SAVED_CACHE_READ"
+   },
+   "rows": [
+--- /dev/null
++++ b/frontend/src/components/PerformanceGapExactSynthetic.json
+@@ -0,0 +1,51 @@
++{
++  "ok": true,
++  "basis": "SAVED_OPEN_WINDOW_DELTA_PROXY_NOT_FILL",
++  "display_receipt": {
++    "display_only": true,
++    "basis": "RETAINED_SIGNAL_MARK_NOT_FILL",
++    "observed_at": "2026-10-09T01:00:00+00:00",
++    "status": "SAVED_SIGNAL_ROWS",
++    "market_time_verified": false,
++    "limit": 500,
++    "cache_recent_max_age_seconds": 600.0,
++    "cache_status": "SAVED_CACHE_READ"
++  },
++  "threshold_pct": 50.0,
++  "tracked_rows": 6,
++  "closed_rows": null,
++  "active_rows": 3,
++  "expired_rows": 1,
++  "unknown_rows": 2,
++  "closed_equity_avg_pct": null,
++  "closed_option_proxy_avg_pct": null,
++  "option_proxy_rows": 2,
++  "option_proxy_threshold_plus": 1,
++  "option_proxy_100pct_plus": 1,
++  "captured_or_attempted_threshold_plus": null,
++  "captured_or_attempted_100pct_plus": null,
++  "status_counts": {
++    "CAPTURE_UNVERIFIED": 1
++  },
++  "blocker_counts": null,
++  "top_missed_or_blocked": [
++    {
++      "ticker": "EARLY",
++      "first_seen_date": "2026-10-01",
++      "equity_gain_pct": 20.0,
++      "equity_peak_gain_pct": null,
++      "options_proxy_pct": 100.0,
++      "options_strategy": null,
++      "options_premium_at_entry": 1,
++      "mark_receipt": {
++        "status": "SAVED_RECENT",
++        "source": "public",
++        "fetched_at": "2026-10-09T00:55:00+00:00",
++        "market_time_verified": false
++      },
++      "status": "CAPTURE_UNVERIFIED",
++      "reason": "No matched contract, signal and broker-fill attribution in this display."
++    }
++  ],
++  "generated_at": "2026-10-09T01:00:00+00:00"
++}
