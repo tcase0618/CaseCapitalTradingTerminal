@@ -1,0 +1,576 @@
+diff --git a/frontend/src/components/KronosPage.jsx b/frontend/src/components/KronosPage.jsx
+--- a/frontend/src/components/KronosPage.jsx
++++ b/frontend/src/components/KronosPage.jsx
+@@ -30,7 +30,19 @@
+   return resource;
+ }
+ 
++// Scope the value itself, not merely request completion. React may render a
++// new authenticated display before effects have cleared the prior receipts.
++function useKronosScopedValue(scope, fallback = null) {
++  const [receipt, setReceipt] = useState(null);
++  const publish = useCallback(value => {
++    if (displaySessionIdentity() === scope) setReceipt({ scope, value });
++  }, [scope]);
++  useEffect(() => { setReceipt(previous => previous?.scope === scope ? previous : null); }, [scope]);
++  return [receipt?.scope === scope ? receipt.value : fallback, publish];
++}
++
+ export default function KronosPage() {
++  const kronosSession = displaySessionIdentity();
+   const [scan, setScan] = useState(null);
+   const [pm, setPm] = useState(null);
+   const [equityPositions, setEquityPositions] = useState(null);
+@@ -40,18 +52,16 @@
+   const [tracker, setTracker] = useState(null);
+   const [lseHealth, setLseHealth] = useState(null);
+   const [macro, setMacro] = useState(null);
+-  const [kronos, setKronos] = useState(null);
+-  const [kronosStatus, setKronosStatus] = useState(null);
+-  const [kronosAccuracy, setKronosAccuracy] = useState(null);
+-  const [kronosLearning, setKronosLearning] = useState(null);
+-  const [disagreements, setDisagreements] = useState(null);
++  const [kronos, setKronos] = useKronosScopedValue(kronosSession);
++  const [kronosStatus, setKronosStatus] = useKronosScopedValue(kronosSession);
++  const [kronosAccuracy, setKronosAccuracy] = useKronosScopedValue(kronosSession);
++  const [kronosLearning, setKronosLearning] = useKronosScopedValue(kronosSession);
++  const [disagreements, setDisagreements] = useKronosScopedValue(kronosSession);
+   const [tab, setTab] = useState("FORECAST");
+-  const [selectedKey, setSelectedKey] = useState(null);
+-  const [contextReceipt, setSelectedContext] = useState(null);
+-  const [chartKey, setChartKey] = useState("SPY");
+-  const [chartCandles, setChartCandles] = useState(null);
+-  const [candleSuite, setCandleSuite] = useState(null);
+-  const [chartLoading, setChartLoading] = useState(false);
++  const [selectedKey, setSelectedKey] = useKronosScopedValue(kronosSession);
++  const [contextReceipt, setSelectedContext] = useKronosScopedValue(kronosSession);
++  const [chartKey, setChartKey] = useKronosScopedValue(kronosSession, "SPY");
++  const [chartReceiptState, setChartReceiptState] = useState(null);
+   const [sandboxDraft, setSandboxDraft] = useState("SPY");
+   const [sandboxSymbol, setSandboxSymbol] = useState("SPY");
+   const [sandbox, setSandbox] = useState(null);
+@@ -62,8 +72,9 @@
+   const [calendar, setCalendar] = useState(null);
+   const [calendarLoading, setCalendarLoading] = useState(false);
+   const [selectedCalendarDay, setSelectedCalendarDay] = useState(null);
+-  const [actionLoading, setActionLoading] = useState(false);
+-  const [lastSync, setLastSync] = useState(null);
++  const [actionLoading, setActionLoading] = useKronosScopedValue(kronosSession, false);
++  const actionRequest = useRef(null);
++  const [lastSync, setLastSync] = useKronosScopedValue(kronosSession);
+   const mounted = useRef(false);
+   const sandboxRequest = useRef(null);
+   const calendarRequest = useRef(null);
+@@ -73,7 +84,7 @@
+   const persistedAccuracy = usePersistedKronos("/kronos/accuracy?limit=900", setKronosAccuracy);
+   const persistedLearning = usePersistedKronos("/kronos/learning?limit=900", setKronosLearning);
+   const persistedDisagreements = usePersistedKronos("/kronos/disagreements?limit=250", setDisagreements);
+-  useEffect(() => { setLastSync(persistedForecast.data?.generated_at || null); }, [persistedForecast.data]);
++  useEffect(() => { setLastSync(persistedForecast.data?.generated_at || null); }, [persistedForecast.data, setLastSync]);
+ 
+   const contextSources = useMemo(() => [
+     ["/scan/latest", setScan], ["/portfolio_manager/latest", setPm],
+@@ -95,36 +106,49 @@
+     const visible = () => { if (document.visibilityState !== "hidden") setVisibleVersion(value => value + 1); };
+     document.addEventListener("visibilitychange", visible);
+     return () => {
+-      mounted.current = false; sandboxRequest.current?.abort(); calendarRequest.current?.abort();
++      mounted.current = false; actionRequest.current = null; sandboxRequest.current?.abort(); calendarRequest.current?.abort();
+       document.removeEventListener("visibilitychange", visible);
+     };
+   }, []);
+ 
++  useEffect(() => {
++    if (actionRequest.current?.scope !== kronosSession) actionRequest.current = null;
++  }, [kronosSession]);
+   const forceRefresh = useCallback(async () => {
+-    if (actionLoading) return;
++    if (actionLoading || displaySessionIdentity() !== kronosSession) return;
++    const request = { scope: kronosSession };
++    actionRequest.current = request;
+     setActionLoading(true);
++    const current = () => mounted.current && actionRequest.current === request && displaySessionIdentity() === kronosSession;
+     try {
+       const r = await axios.post(`${API}/kronos/refresh`, {}, { timeout: 90000 });
++      if (!current()) return;
+       setKronos(r.data?.forecast || r.data);
+       setKronosStatus(r.data?.status || null);
+       const d = await axios.get(`${API}/kronos/disagreements?limit=250`, { timeout: 10000 }).catch(() => null);
++      if (!current()) return;
+       if (d?.data) setDisagreements(d.data);
+       const a = await axios.get(`${API}/kronos/accuracy?limit=900`, { timeout: 16000 }).catch(() => null);
++      if (!current()) return;
+       if (a?.data) setKronosAccuracy(a.data);
+       const l = await axios.get(`${API}/kronos/learning?limit=900`, { timeout: 16000 }).catch(() => null);
++      if (!current()) return;
+       if (l?.data) setKronosLearning(l.data);
+       if (r.data?.forecast?.generated_at) setLastSync(r.data.forecast.generated_at);
+     } finally {
+-      setActionLoading(false);
++      if (current()) {
++        actionRequest.current = null;
++        setActionLoading(false);
++      }
+     }
+-  }, [actionLoading]);
++  }, [actionLoading, kronosSession, setActionLoading, setKronos, setKronosStatus, setDisagreements, setKronosAccuracy, setKronosLearning, setLastSync]);
+ 
+   const backendForecasts = useMemo(() => normalizeBackendForecasts(kronos), [kronos]);
+   const activeForecasts = backendForecasts;
+ 
+   useEffect(() => {
+     if (!selectedKey && activeForecasts.length) setSelectedKey(activeForecasts[0].key);
+-  }, [activeForecasts, selectedKey]);
++  }, [activeForecasts, selectedKey, setSelectedKey]);
+ 
+   const selected = activeForecasts.find(f => f.key === selectedKey) || activeForecasts[0] || null;
+   const selectedBackend = useMemo(() => {
+@@ -143,7 +167,7 @@
+ 
+   useEffect(() => {
+     if (!chartChoices.find(c => c.key === chartKey)) setChartKey("SPY");
+-  }, [chartChoices, chartKey]);
++  }, [chartChoices, chartKey, setChartKey]);
+ 
+   useEffect(() => {
+     let cancelled = false;
+@@ -159,10 +183,10 @@
+       axios.get(`${API}/data/lse/candles/${encodeURIComponent(ticker)}?timeframe=1d&limit=80&order=desc`, { timeout: 10000, signal: controller.signal }).catch(e => ({ data: { rows: [], error: e.message, degraded: true } })),
+       axios.get(`${API}/data/lse/options_flow?underlying=${encodeURIComponent(ticker)}&limit=40&max_dte=90`, { timeout: 10000, signal: controller.signal }).catch(e => ({ data: { rows: [], error: e.message, degraded: true } })),
+     ]).then(([profile, candles, flow]) => {
+-      if (!cancelled) setSelectedContext({ loading: false, ticker, profile: profile.data, candles: candles.data, flow: flow.data });
++      if (!cancelled && !controller.signal.aborted && displaySessionIdentity() === kronosSession) setSelectedContext({ loading: false, ticker, profile: profile.data, candles: candles.data, flow: flow.data });
+     });
+     return () => { cancelled = true; controller.abort(); };
+-  }, [selected?.ticker, lastSync, tab, visibleVersion]);
++  }, [selected?.ticker, lastSync, tab, visibleVersion, kronosSession, setSelectedContext]);
+ 
+   // Bind data during render, before the effect clears the previous selection.
+   const selectedContext = contextReceipt?.ticker === selected?.ticker ? contextReceipt : null;
+@@ -186,32 +210,40 @@
+   const shownCone = hasCone ? cone : {};
+ 
+ 
++  const chartTicker = chartChoice?.ticker || "SPY";
++  const chartSession = displaySessionIdentity();
++  const chartScope = JSON.stringify([chartSession, chartTicker, lastSync, tab, visibleVersion]);
++  // Hide old ticker/session/sync receipts in the first render, not only once
++  // effect cleanup runs. Price history and next-candle prediction are separate
++  // read receipts; the portfolio cone is not evidence of either observation.
++  const chartState = chartReceiptState?.scope === chartScope ? chartReceiptState : null;
++  const chartCandles = chartState?.price ?? null;
++  const candleSuite = chartState?.suite ?? null;
++  const chartLoading = chartState?.priceStatus !== "SETTLED";
++  const suiteLoading = chartState?.suiteStatus !== "SETTLED";
+   useEffect(() => {
+     let cancelled = false;
+     const controller = new AbortController();
+     if (tab !== "FORECAST" || document.visibilityState === "hidden") return undefined;
+-    const ticker = chartChoice?.ticker || "SPY";
+-    setChartLoading(true);
+-    setChartCandles(null);
+-    setCandleSuite(null);
+-    const path = ticker === "SPY"
++    setChartReceiptState({ scope: chartScope, price: null, suite: null, priceStatus: "PENDING", suiteStatus: "PENDING" });
++    const current = () => !cancelled && !controller.signal.aborted && displaySessionIdentity() === chartSession;
++    const publish = (key, data) => {
++      if (!current()) return;
++      setChartReceiptState(previous => current() && previous?.scope === chartScope
++        ? { ...previous, [key]: data, [key === "price" ? "priceStatus" : "suiteStatus"]: "SETTLED" }
++        : previous);
++    };
++    const path = chartTicker === "SPY"
+       ? `${API}/price/history/SPY?days=140`
+-      : `${API}/data/lse/candles/${encodeURIComponent(ticker)}?timeframe=1d&limit=140&order=desc`;
+-    Promise.all([
+-      axios.get(path, { timeout: 12000, signal: controller.signal }).catch(e => ({ data: { rows: [], error: e.message, degraded: true } })),
+-      axios.get(`${API}/kronos/candle_forecast/${encodeURIComponent(ticker)}`, { timeout: 20000, signal: controller.signal }).catch(e => ({ data: { ok: false, error: e.message, timeframes: [] } })),
+-    ])
+-      .then(([priceRes, candleRes]) => {
+-        if (!cancelled) {
+-          setChartCandles(priceRes.data);
+-          setCandleSuite(candleRes.data);
+-        }
+-      })
+-      .finally(() => {
+-        if (!cancelled) setChartLoading(false);
+-      });
++      : `${API}/data/lse/candles/${encodeURIComponent(chartTicker)}?timeframe=1d&limit=140&order=desc`;
++    axios.get(path, { timeout: 12000, signal: controller.signal })
++      .then(response => publish("price", response.data))
++      .catch(e => publish("price", { rows: [], error: e.message, degraded: true }));
++    axios.get(`${API}/kronos/candle_forecast/${encodeURIComponent(chartTicker)}`, { timeout: 20000, signal: controller.signal })
++      .then(response => publish("suite", response.data))
++      .catch(e => publish("suite", { ok: false, error: e.message, timeframes: [] }));
+     return () => { cancelled = true; controller.abort(); };
+-  }, [chartChoice?.ticker, lastSync, tab, visibleVersion]);
++  }, [chartTicker, chartScope, chartSession, tab]);
+ 
+   const runSandbox = useCallback(async (symbol) => {
+     sandboxRequest.current?.abort();
+@@ -392,8 +424,9 @@
+           choices={chartChoices}
+           candles={chartCandles}
+           candleSuite={candleSuite}
+-          forecast={chartForecast}
++          forecast={!chartLoading && !suiteLoading ? chartForecast : null}
+           loading={chartLoading}
++          suiteLoading={suiteLoading}
+           onSelect={setChartKey}
+         />
+       )}
+@@ -546,9 +579,9 @@
+   );
+ }
+ 
+-function KronosTerminalChart({ choice, choices, candles, candleSuite, forecast, loading, onSelect }) {
++function KronosTerminalChart({ choice, choices, candles, candleSuite, forecast, loading, suiteLoading, onSelect }) {
+   const symbol = choice?.ticker || "SPY";
+-  const priceReceipt = chartReceipt(candles,symbol);
++  const priceReceipt = terminalChartReceipt(candles,symbol);
+   const suiteReceipt = candleSuiteReceipt(candleSuite,symbol);
+   const rows = buildTerminalChartRows(priceReceipt, forecast);
+   const candleRows = records(suiteReceipt?.timeframes);
+@@ -568,7 +601,7 @@
+             </div>
+             <div style={{ textAlign: "right" }}>
+               <div style={{ color: labelLight, fontSize: 22, fontWeight: 900 }}>{last?.actual == null ? "-" : `$${Number(last.actual).toFixed(2)}`}</div>
+-              <div style={{ color: forecast?.basePct >= 0 ? "#4ade80" : "#f87171", fontSize: 11, letterSpacing: "0.12em" }}>
++              <div style={{ color: forecast?.basePct == null ? muted : forecast.basePct >= 0 ? "#4ade80" : "#f87171", fontSize: 11, letterSpacing: "0.12em" }}>
+                 CONE {signed(forecast?.lowPct)}% / {signed(forecast?.basePct)}% / {signed(forecast?.highPct)}%
+               </div>
+             </div>
+@@ -580,7 +613,7 @@
+             <div style={candlePredictionPanel}>
+               <div style={sectionLabel}>KRONOS NEXT CANDLE</div>
+               <div style={{ color: marketColor(primary?.direction), fontSize: 30, fontWeight: 900, letterSpacing: "0.08em", marginTop: 10 }}>
+-                {primary?.direction || (loading ? "CHECKING" : "UNAVAILABLE")} {signed(primary?.forecast_pct)}%
++                {primary?.direction || (suiteLoading ? "CHECKING" : "UNAVAILABLE")} {signed(primary?.forecast_pct)}%
+               </div>
+               <div style={probGrid}>
+                 <MiniProb label="UP" value={primary?.probabilities?.up} color="#4ade80" />
+@@ -605,7 +638,8 @@
+               </div>
+             </div>
+           </div>
+-          <CandleHorizonTable rows={candleRows} />
++          {suiteLoading ? <div role="status" style={loadingText}>NEXT CANDLE FORECAST PENDING</div> : !suiteReceipt ? <div role="status" style={loadingText}>NEXT CANDLE FORECAST UNAVAILABLE OR UNVERIFIED.</div> : <CandleHorizonTable rows={candleRows} />}
++          {!loading && suiteLoading && rows.some(row => row.actual != null) && <div role="status" style={explainText}>PRICE HISTORY RETURNED · forecasting still pending; portfolio cone not shown yet.</div>}
+           <div style={chartBox(430)}>
+             {loading ? (
+               <div style={loadingText}>LOADING PRICE HISTORY...</div>
+@@ -617,7 +651,10 @@
+           </div>
+           <div style={explainText}>
+             TradingView is the human chart. Kronos analyzes raw OHLCV candles underneath it, then keeps the portfolio forecast engine separate from candle prediction.
+-            {symbol === "SPY" && <div data-testid="kronos-history-receipt">{chartHistorySummary(priceReceipt, rows.filter(row => row.actual != null).length)}</div>}
++            <div data-testid="kronos-history-receipt">{loading ? "History receipt pending." : symbol === "SPY" ?
++              chartHistorySummary(priceReceipt, rows.filter(row => row.actual != null).length) :
++              priceReceipt ? `History: LONDON STRATEGIC EDGE · daily scope · ${rows.filter(row => row.actual != null).length} shown / ${priceReceipt.rows.length} received · completeness unverified` :
++              "History source / coverage unverified."}</div>
+             {rows.some(row=>row.label==="INPUT") && <div>
+               Forecast input (not an actual history point): {forecast?.inputAsOf || "time unavailable"} · {forecast?.inputSource || "source unavailable"} · target {forecast?.targetAt || "time unavailable"}.
+             </div>}
+@@ -1236,6 +1273,13 @@
+       !Array.isArray(payload.rows) || payload.rows.some(row => !isRecord(row) ||
+         [row.ticker,row.symbol].some(value => value != null && normalizeTicker(value) !== ticker))) return null;
+   return payload;
++}
++// SPY's dedicated endpoint returns daily rows without an explicit timeframe;
++// the generic candle endpoint must affirm the daily scope it was asked for.
++function terminalChartReceipt(payload, ticker) {
++  const receipt = chartReceipt(payload, ticker);
++  if (!receipt || (ticker === "SPY" ? receipt.timeframe != null && receipt.timeframe !== "1d" : (receipt.timeframe !== "1d" || receipt.provider !== "london_strategic_edge"))) return null;
++  return receipt;
+ }
+ export function chartHistorySummary(payload, visibleRows) {
+   const receipt = payload?.history_receipt;
+diff --git a/frontend/src/components/KronosPage.test.jsx b/frontend/src/components/KronosPage.test.jsx
+--- a/frontend/src/components/KronosPage.test.jsx
++++ b/frontend/src/components/KronosPage.test.jsx
+@@ -33,7 +33,7 @@
+   mockDisplayByUrl[`${require("../config").API}/kronos/forecast`] = forecast;
+   const spy = jest.spyOn(React, "useState").mockImplementation(initial => {
+     stateNumber += 1;
+-    return [stateNumber === 10 ? forecast : typeof initial === "function" ? initial() : initial, jest.fn()];
++    return [stateNumber === 10 ? { scope: "|", value: forecast } : typeof initial === "function" ? initial() : initial, jest.fn()];
+   });
+   try {
+     const html = renderToString(<KronosPage />);
+diff --git a/frontend/src/components/KronosRetainedCharts.test.jsx b/frontend/src/components/KronosRetainedCharts.test.jsx
+--- a/frontend/src/components/KronosRetainedCharts.test.jsx
++++ b/frontend/src/components/KronosRetainedCharts.test.jsx
+@@ -57,3 +57,273 @@
+    expect(container.querySelector('[data-cell]').dataset.cell).toEqual("#123456");
+  }finally{await act(async()=>{root.unmount();await flush();});container.remove();visibility.mockRestore();jest.useRealTimers();}
+ });
++
++const nextSuite=(ticker,direction="UP")=>{
++ const primary={ok:true,symbol:ticker,timeframe:"5m",direction,forecast_pct:1};
++ return {ok:true,symbol:ticker,primary,timeframes:[primary]};
++};
++const deferredRead=()=>{let complete;const promise=new Promise(resolve=>{complete=data=>resolve({data});});return{promise,complete};};
++test("controlled clock: daily price chart at 100ms while next-candle suite waits to 1000ms",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;jest.useFakeTimers();jest.setSystemTime(new Date("2026-10-08T15:00:00Z"));const visibility=jest.spyOn(document,"visibilityState","get").mockReturnValue("visible");
++ sessionStorage.clear();axios.defaults.headers.common.Authorization="kronos-progressive-clock";displayResource("/kronos-progressive-clock-reset").dispose();axios.get.mockClear();axios.post.mockClear();
++ const fixtureModule=await import("./KronosRetainedCharts");mockLoadChart.mockImplementation(()=>Promise.resolve(fixtureModule));
++ const market={ok:true,symbol:"SPY",forecast_pct:1,cone_low_pct:-1,cone_high_pct:2,last_price:101};
++ axios.get.mockImplementation(url=>url.includes("/price/history/SPY")?new Promise(resolve=>setTimeout(()=>resolve({data:prices}),100)):
++  url.endsWith("/kronos/candle_forecast/SPY")?new Promise(resolve=>setTimeout(()=>resolve({data:nextSuite("SPY")}),1000)):
++  Promise.resolve({data:url.endsWith("/kronos/forecast")?{forecasts:[],market_forecast:market}:{}}));
++ const box=document.createElement("div");document.body.append(box);const root=createRoot(box);
++ try{
++  await act(async()=>{root.render(<KronosPage/>);await flush();});
++  expect(box.textContent).toContain("LOADING PRICE HISTORY");
++  await act(async()=>{jest.advanceTimersByTime(100);await flush();});
++  expect(box.textContent).toContain("History: PUBLIC · 2 shown / 2 received");
++  expect(box.textContent).toContain("NEXT CANDLE FORECAST PENDING");
++  const line=box.querySelector("[data-linechart]");expect(line).not.toBeNull();
++  expect(JSON.parse(line.dataset.linechart).map(row=>row.actual)).toEqual([100,101]);
++  expect(box.textContent).not.toContain("Forecast input (not an actual history point)");
++  await act(async()=>{jest.advanceTimersByTime(900);await flush();});
++  expect(box.textContent).not.toContain("NEXT CANDLE FORECAST PENDING");
++  expect(JSON.parse(box.querySelector("[data-linechart]").dataset.linechart).map(row=>row.label)).toEqual(["10/07","10/08","INPUT","TARGET"]);
++  expect(box.textContent).toContain("Forecast input (not an actual history point)");
++  const calls=axios.get.mock.calls.filter(([url])=>url.includes("/price/history/SPY")||url.endsWith("/kronos/candle_forecast/SPY"));
++  expect(calls.map(([url,config])=>[url,config.timeout])).toEqual([["/api/price/history/SPY?days=140",12000],["/api/kronos/candle_forecast/SPY",20000]]);
++  expect(axios.post).not.toHaveBeenCalled();
++ }finally{await act(async()=>{root.unmount();await flush();});box.remove();visibility.mockRestore();jest.useRealTimers();}
++});
++
++test("scope change hides settled old prices and discards late old next-candle receipts",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;jest.useFakeTimers();jest.setSystemTime(new Date("2026-10-08T15:00:00Z"));const visibility=jest.spyOn(document,"visibilityState","get").mockReturnValue("visible");
++ sessionStorage.clear();axios.defaults.headers.common.Authorization="kronos-scope-A";displayResource("/kronos-scope-reset").dispose();axios.get.mockClear();axios.post.mockClear();
++ const fixtureModule=await import("./KronosRetainedCharts");mockLoadChart.mockImplementation(()=>Promise.resolve(fixtureModule));
++ const slowOld=deferredRead(),slowNewPrice=deferredRead(),slowNewSuite=deferredRead();
++ const newPrices={...prices,rows:prices.rows.map(row=>({...row,close:202}))};
++ axios.get.mockImplementation(url=>{
++  const old=axios.defaults.headers.common.Authorization==="kronos-scope-A";
++  if(url.includes("/price/history/SPY"))return old?Promise.resolve({data:prices}):slowNewPrice.promise;
++  if(url.endsWith("/kronos/candle_forecast/SPY"))return old?slowOld.promise:slowNewSuite.promise;
++  return Promise.resolve({data:url.endsWith("/kronos/forecast")?{forecasts:[]}:{}});
++ });
++ const box=document.createElement("div");document.body.append(box);const root=createRoot(box);
++ try{
++  await act(async()=>{root.render(<KronosPage/>);await flush();});
++  expect(box.textContent).toContain("History: PUBLIC · 2 shown / 2 received");
++  const oldSignals=axios.get.mock.calls.filter(([url])=>url.includes("/price/history/SPY")||url.endsWith("/kronos/candle_forecast/SPY")).map(([,conf])=>conf.signal);
++  axios.defaults.headers.common.Authorization="kronos-scope-B";
++  await act(async()=>{root.render(<KronosPage/>);await flush();});
++  expect(box.textContent).not.toContain("History: PUBLIC · 2 shown / 2 received");
++  expect(box.textContent).toContain("LOADING PRICE HISTORY");
++  expect(oldSignals.every(signal=>signal.aborted)).toBe(true);
++  await act(async()=>{slowOld.complete(nextSuite("SPY","OLD_DIRECTION"));await flush();});
++  expect(box.textContent).not.toContain("OLD_DIRECTION");
++  expect(box.textContent).toContain("NEXT CANDLE FORECAST PENDING");
++  await act(async()=>{slowNewPrice.complete(newPrices);await flush();});
++  expect(JSON.parse(box.querySelector("[data-linechart]").dataset.linechart).map(row=>row.actual)).toEqual([202,202]);
++  await act(async()=>{slowNewSuite.complete(nextSuite("OTHER"));await flush();});
++  expect(box.textContent).toContain("NEXT CANDLE FORECAST UNAVAILABLE OR UNVERIFIED");
++  expect(box.textContent).not.toContain("OLD_DIRECTION");
++  expect(axios.get.mock.calls.filter(([url])=>url.includes("/price/history/SPY")||url.endsWith("/kronos/candle_forecast/SPY"))).toHaveLength(4);
++  expect(axios.post).not.toHaveBeenCalled();
++ }finally{await act(async()=>{root.unmount();await flush();});box.remove();visibility.mockRestore();jest.useRealTimers();}
++});
++
++test("selected ticker and requested daily timeframe are bound; late old history cannot replace new selection",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;jest.useFakeTimers();jest.setSystemTime(new Date("2026-10-08T15:00:00Z"));const visibility=jest.spyOn(document,"visibilityState","get").mockReturnValue("visible");
++ sessionStorage.clear();axios.defaults.headers.common.Authorization="kronos-chart-ticker-change";displayResource("/kronos-chart-ticker-reset").dispose();axios.get.mockClear();axios.post.mockClear();
++ const fixtureModule=await import("./KronosRetainedCharts");mockLoadChart.mockImplementation(()=>Promise.resolve(fixtureModule));
++ const oldPrice=deferredRead();
++ const validPrice=deferredRead();
++ let daily=false;
++ axios.get.mockImplementation(url=>{
++  if(url.includes("/price/history/SPY"))return oldPrice.promise;
++  if(url.endsWith("/kronos/candle_forecast/SPY"))return Promise.resolve({data:nextSuite("SPY")});
++  if(url.includes("/data/lse/candles/AAA?timeframe=1d&limit=140"))return daily?validPrice.promise:Promise.resolve({data:{ok:true,symbol:"AAA",provider:"london_strategic_edge",timeframe:"5m",rows:[{date:"2026-10-08",close:777}]}});
++  if(url.endsWith("/kronos/candle_forecast/AAA"))return Promise.resolve({data:nextSuite("AAA")});
++  return Promise.resolve({data:url.endsWith("/kronos/forecast")?{forecasts:[{ticker:"AAA",instrument:"EQUITY"}]}:{}});
++ });
++ const box=document.createElement("div");document.body.append(box);const root=createRoot(box);
++ try{
++  await act(async()=>{root.render(<KronosPage/>);await flush();});
++  const oldSignal=axios.get.mock.calls.find(([url])=>url.includes("/price/history/SPY"))[1].signal;
++  const AAA=[...box.querySelectorAll("button")].find(button=>button.textContent.includes("$AAA")&&button.textContent.includes("OPEN EQUITY"));expect(AAA).toBeDefined();
++  await act(async()=>{AAA.click();await flush();});
++  expect(oldSignal.aborted).toBe(true);
++  expect(box.textContent).toContain("PRICE HISTORY UNAVAILABLE OR NO VERIFIED ROWS FOR THIS SYMBOL.");
++  expect([...box.querySelectorAll("[data-linechart]")].some(node=>node.querySelector("[data-line=actual]"))).toBe(false);
++  expect(box.textContent).not.toContain("$777.00");
++  await act(async()=>{oldPrice.complete(prices);await flush();});
++  expect([...box.querySelectorAll("[data-linechart]")].some(node=>node.querySelector("[data-line=actual]"))).toBe(false);
++  expect(box.textContent).toContain("PRICE HISTORY UNAVAILABLE OR NO VERIFIED ROWS FOR THIS SYMBOL.");
++  expect(axios.get.mock.calls.filter(([url])=>url.includes("/price/history/SPY")||url.includes("/data/lse/candles/AAA?timeframe=1d&limit=140")||url.includes("/kronos/candle_forecast/"))).toHaveLength(4);
++  // Repeat explicit chart selection; valid backend daily/provider envelope is accepted.
++  const spy=[...box.querySelectorAll("button")].find(button=>button.textContent.includes("$SPY")&&button.textContent.includes("MARKET"));expect(spy).toBeDefined();
++  daily=true;await act(async()=>{spy.click();await flush();});await act(async()=>{AAA.click();await flush();});
++  await act(async()=>{validPrice.complete({ok:true,symbol:"AAA",provider:"london_strategic_edge",timeframe:"1d",rows:[{date:"2026-10-08",close:321}]});await flush();});
++  const pricePlot=[...box.querySelectorAll("[data-linechart]")].find(node=>node.querySelector("[data-line=actual]"));expect(pricePlot).toBeDefined();expect(JSON.parse(pricePlot.dataset.linechart).map(row=>row.actual)).toEqual([321]);
++  expect(box.textContent).toContain("History: LONDON STRATEGIC EDGE · daily scope · 1 shown / 1 received");
++  expect(axios.get.mock.calls.filter(([url])=>url.includes("/price/history/SPY")||url.includes("/data/lse/candles/AAA?timeframe=1d&limit=140")||url.includes("/kronos/candle_forecast/"))).toHaveLength(8);
++  expect(axios.post).not.toHaveBeenCalled();
++ }finally{await act(async()=>{root.unmount();await flush();});box.remove();visibility.mockRestore();jest.useRealTimers();}
++});
++
++test("completed old chart and portfolio cone are masked on session switch while new portfolio receipt is unknown",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;jest.useFakeTimers();jest.setSystemTime(new Date("2026-10-08T15:00:00Z"));const visibility=jest.spyOn(document,"visibilityState","get").mockReturnValue("visible");
++ sessionStorage.clear();axios.defaults.headers.common.Authorization="kronos-complete-A";displayResource("/kronos-complete-reset").dispose();axios.get.mockClear();axios.post.mockClear();
++ const fixtureModule=await import("./KronosRetainedCharts");mockLoadChart.mockImplementation(()=>Promise.resolve(fixtureModule));
++ const newPrice=deferredRead(),newSuite=deferredRead(),newPortfolio=deferredRead();
++ const market={ok:true,symbol:"SPY",forecast_pct:1,cone_low_pct:-1,cone_high_pct:2,last_price:101};
++ axios.get.mockImplementation(url=>{
++  const old=axios.defaults.headers.common.Authorization==="kronos-complete-A";
++  if(url.includes("/price/history/SPY"))return old?Promise.resolve({data:prices}):newPrice.promise;
++  if(url.endsWith("/kronos/candle_forecast/SPY"))return old?Promise.resolve({data:nextSuite("SPY")}):newSuite.promise;
++  if(url.endsWith("/kronos/forecast"))return old?Promise.resolve({data:{forecasts:[],market_forecast:market}}):newPortfolio.promise;
++  return Promise.resolve({data:{}});
++ });
++ const box=document.createElement("div");document.body.append(box);const root=createRoot(box);
++ const rows=()=>{const line=[...box.querySelectorAll("[data-linechart]")].find(node=>node.querySelector("[data-line=actual]"));return line?JSON.parse(line.dataset.linechart):[];};
++ try{
++  await act(async()=>{root.render(<KronosPage/>);await flush();});
++  expect(rows().map(row=>row.label)).toEqual(["10/07","10/08","INPUT","TARGET"]);
++  axios.defaults.headers.common.Authorization="kronos-complete-B";
++  await act(async()=>{root.render(<KronosPage/>);await flush();});
++  expect(rows()).toEqual([]);expect(box.textContent).toContain("LOADING PRICE HISTORY");
++  await act(async()=>{newPrice.complete({...prices,rows:prices.rows.map(row=>({...row,close:303}))});newSuite.complete(nextSuite("SPY"));await flush();});
++  expect(rows().map(row=>row.actual)).toEqual([303,303]);
++  expect(box.textContent).not.toContain("Forecast input (not an actual history point)");
++  await act(async()=>{newPortfolio.complete({forecasts:[]});await flush();});
++  expect(rows().map(row=>row.actual)).toEqual([303,303]);
++  expect(axios.get.mock.calls.filter(([url])=>url.includes("/price/history/SPY")||url.endsWith("/kronos/candle_forecast/SPY"))).toHaveLength(4);
++  expect(axios.post).not.toHaveBeenCalled();
++ }finally{await act(async()=>{root.unmount();await flush();});box.remove();visibility.mockRestore();jest.useRealTimers();}
++});
++
++test("old explicit refresh cannot publish portfolio or launch follow-up reads in a new session",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;jest.useFakeTimers();jest.setSystemTime(new Date("2026-10-08T15:00:00Z"));const visibility=jest.spyOn(document,"visibilityState","get").mockReturnValue("visible");
++ sessionStorage.clear();axios.defaults.headers.common.Authorization="kronos-force-A";displayResource("/kronos-force-reset").dispose();axios.get.mockClear();axios.post.mockClear();
++ const fixtureModule=await import("./KronosRetainedCharts");mockLoadChart.mockImplementation(()=>Promise.resolve(fixtureModule));
++ const oldRefresh=deferredRead(),newPortfolio=deferredRead();
++ axios.post.mockReturnValue(oldRefresh.promise);
++ axios.get.mockImplementation(url=>{
++   const old=axios.defaults.headers.common.Authorization==="kronos-force-A";
++   if(url.endsWith("/kronos/forecast"))return old?Promise.resolve({data:{forecasts:[{ticker:"AAA",instrument:"EQUITY"}]}}):newPortfolio.promise;
++   if(url.includes("/price/history/SPY"))return Promise.resolve({data:prices});
++   if(url.includes("/kronos/candle_forecast/"))return Promise.resolve({data:nextSuite(url.split("/").pop())});
++   return Promise.resolve({data:{}});
++ });
++ const box=document.createElement("div");document.body.append(box);const root=createRoot(box);
++ const button=text=>[...box.querySelectorAll("button")].find(b=>b.textContent.includes(text));
++ try{
++   await act(async()=>{root.render(<KronosPage/>);await flush();});
++   await act(async()=>{button("$AAA").click();await flush();});
++   await act(async()=>{button("FORCE KRONOS").click();await flush();});
++   expect(axios.post).toHaveBeenCalledTimes(1);expect(button("RUNNING")).toBeDefined();
++   axios.defaults.headers.common.Authorization="kronos-force-B";axios.get.mockClear();
++   await act(async()=>{root.render(<KronosPage/>);await flush();});
++   const initial={oldChoice:Boolean(button("$AAA")),running:Boolean(button("RUNNING")),oldTickerReads:axios.get.mock.calls.filter(([url])=>url.includes("/AAA")).length};
++   const before=axios.get.mock.calls.length;
++   await act(async()=>{oldRefresh.complete({forecast:{forecasts:[{ticker:"OLD",instrument:"EQUITY"}],generated_at:"2026-10-08T15:00:00Z"},status:{health:"OLD_STATUS"}});await flush();});
++   expect({ ...initial,followUpReads:axios.get.mock.calls.length-before,oldResponseVisible:Boolean(button("$OLD")),oldStatusVisible:box.textContent.includes("OLD_STATUS") })
++     .toEqual({oldChoice:false,running:false,oldTickerReads:0,followUpReads:0,oldResponseVisible:false,oldStatusVisible:false});
++   await act(async()=>{newPortfolio.complete({forecasts:[{ticker:"NEW",instrument:"EQUITY"}]});await flush();});
++   expect(button("$NEW")).toBeDefined();expect(button("$OLD")).toBeUndefined();
++   expect(axios.post).toHaveBeenCalledTimes(1);
++ }finally{await act(async()=>{root.unmount();await flush();});box.remove();visibility.mockRestore();jest.useRealTimers();}
++});
++
++test("same ticker context remains unknown until fresh scope receipt; late old flow is discarded",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;jest.useFakeTimers();jest.setSystemTime(new Date("2026-10-08T15:00:00Z"));const visibility=jest.spyOn(document,"visibilityState","get").mockReturnValue("visible");
++ sessionStorage.clear();axios.defaults.headers.common.Authorization="kronos-context-A";displayResource("/kronos-context-reset").dispose();axios.get.mockClear();axios.post.mockClear();
++ const fixtureModule=await import("./KronosRetainedCharts");mockLoadChart.mockImplementation(()=>Promise.resolve(fixtureModule));
++ const oldFlow=deferredRead(),newFlow=deferredRead();
++ const flow=contract=>({ok:true,underlying:"AAA",rows:[{contract,side:"CALL",premium:12}]});
++ axios.get.mockImplementation(url=>{
++   const old=axios.defaults.headers.common.Authorization==="kronos-context-A";
++   if(url.endsWith("/kronos/forecast"))return Promise.resolve({data:{forecasts:[{ticker:"AAA",instrument:"EQUITY"}]}});
++   if(url.includes("options_flow?underlying=AAA"))return old?oldFlow.promise:newFlow.promise;
++   if(url.includes("/price/history/SPY"))return Promise.resolve({data:prices});
++   if(url.includes("/kronos/candle_forecast/"))return Promise.resolve({data:nextSuite("SPY")});
++   return Promise.resolve({data:{}});
++ });
++ const box=document.createElement("div");document.body.append(box);const root=createRoot(box);
++ try{
++   await act(async()=>{root.render(<KronosPage/>);await flush();});
++   const oldSignal=axios.get.mock.calls.find(([url])=>url.includes("options_flow?underlying=AAA"))[1].signal;
++   axios.defaults.headers.common.Authorization="kronos-context-B";
++   await act(async()=>{root.render(<KronosPage/>);await flush();});
++   expect(oldSignal.aborted).toBe(true);
++   expect(box.textContent).toContain("Loading selected ticker options flow");
++   await act(async()=>{oldFlow.complete(flow("OLD_FLOW"));await flush();});
++   expect(box.textContent).not.toContain("OLD_FLOW");
++   await act(async()=>{newFlow.complete(flow("NEW_FLOW"));await flush();});
++   expect(box.textContent).toContain("NEW_FLOW");expect(box.textContent).not.toContain("OLD_FLOW");
++   expect(axios.get.mock.calls.filter(([url])=>url.includes("options_flow?underlying=AAA"))).toHaveLength(2);
++   expect(axios.post).not.toHaveBeenCalled();
++ } finally{await act(async()=>{root.unmount();await flush();});box.remove();visibility.mockRestore();jest.useRealTimers();}
++});
++
++test("same-session force refresh preserves exact follow-up reads; switching during a follow-up stops the remainder",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;jest.useFakeTimers();jest.setSystemTime(new Date("2026-10-08T15:00:00Z"));const visibility=jest.spyOn(document,"visibilityState","get").mockReturnValue("visible");
++ sessionStorage.clear();axios.defaults.headers.common.Authorization="kronos-follow-A";displayResource("/kronos-follow-reset").dispose();axios.get.mockClear();axios.post.mockClear();
++ const fixtureModule=await import("./KronosRetainedCharts");mockLoadChart.mockImplementation(()=>Promise.resolve(fixtureModule));
++ const slowFollow=deferredRead();let hold=false;
++ const followCalls=()=>axios.get.mock.calls.filter(([url,conf])=>url.includes("/kronos/disagreements")&&conf.timeout===10000||url.includes("/kronos/accuracy")&&conf.timeout===16000||url.includes("/kronos/learning")&&conf.timeout===16000).map(([url,conf])=>[url,conf.timeout]);
++ axios.post.mockResolvedValue({data:{forecast:{forecasts:[{ticker:"LIVE",instrument:"EQUITY"}]},status:{health:"OBSERVED"}}});
++ axios.get.mockImplementation((url,conf={})=>{
++   if(url.endsWith("/kronos/forecast"))return Promise.resolve({data:{forecasts:[]}});
++   if(url.includes("/price/history/SPY"))return Promise.resolve({data:prices});
++   if(url.includes("/kronos/candle_forecast/"))return Promise.resolve({data:nextSuite("SPY")});
++   if(hold&&url.includes("/kronos/disagreements")&&conf.timeout===10000)return slowFollow.promise;
++   return Promise.resolve({data:{}});
++ });
++ const box=document.createElement("div");document.body.append(box);const root=createRoot(box);
++ const button=text=>[...box.querySelectorAll("button")].find(b=>b.textContent.includes(text));
++ try{
++   await act(async()=>{root.render(<KronosPage/>);await flush();});
++   axios.get.mockClear();
++   await act(async()=>{button("FORCE KRONOS").click();await flush();});
++   expect(button("$LIVE")).toBeDefined();expect(button("FORCE KRONOS")).toBeDefined();
++   expect(followCalls()).toEqual([["/api/kronos/disagreements?limit=250",10000],["/api/kronos/accuracy?limit=900",16000],["/api/kronos/learning?limit=900",16000]]);
++   expect(axios.post.mock.calls).toEqual([["/api/kronos/refresh",{},{timeout:90000}]]);
++   hold=true;axios.get.mockClear();
++   await act(async()=>{button("FORCE KRONOS").click();await flush();});
++   expect(followCalls()).toEqual([["/api/kronos/disagreements?limit=250",10000]]);
++   axios.defaults.headers.common.Authorization="kronos-follow-B";
++   await act(async()=>{root.render(<KronosPage/>);await flush();});
++   expect(button("$LIVE")).toBeUndefined();
++   const callsBefore=followCalls();
++   await act(async()=>{slowFollow.complete({rows:[{ticker:"OLD",reason:"OLD_FOLLOW_UP"}]});await flush();});
++   expect(followCalls()).toEqual(callsBefore);expect(box.textContent).not.toContain("OLD_FOLLOW_UP");
++   expect(axios.post).toHaveBeenCalledTimes(2);
++ }finally{await act(async()=>{root.unmount();await flush();});box.remove();visibility.mockRestore();jest.useRealTimers();}
++});
++
++test("first committed render after session switch never displays previously settled ticker context or chart choice",async()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;jest.useFakeTimers();jest.setSystemTime(new Date("2026-10-08T15:00:00Z"));const visibility=jest.spyOn(document,"visibilityState","get").mockReturnValue("visible");
++ sessionStorage.clear();axios.defaults.headers.common.Authorization="kronos-firstpaint-A";displayResource("/kronos-firstpaint-reset").dispose();axios.get.mockClear();axios.post.mockClear();
++ const fixtureModule=await import("./KronosRetainedCharts");mockLoadChart.mockImplementation(()=>Promise.resolve(fixtureModule));
++ const newPortfolio=deferredRead(),newFlow=deferredRead();
++ axios.get.mockImplementation(url=>{
++   const old=axios.defaults.headers.common.Authorization==="kronos-firstpaint-A";
++   if(url.endsWith("/kronos/forecast"))return old?Promise.resolve({data:{forecasts:[{ticker:"AAA",instrument:"EQUITY"}]}}):newPortfolio.promise;
++   if(url.includes("options_flow?underlying=AAA"))return old?Promise.resolve({data:{ok:true,underlying:"AAA",rows:[{contract:"SETTLED_OLD_FLOW",side:"CALL",premium:12}]}}):newFlow.promise;
++   if(url.includes("/price/history/SPY"))return Promise.resolve({data:prices});
++   if(url.includes("/kronos/candle_forecast/"))return Promise.resolve({data:nextSuite(url.split("/").pop())});
++   return Promise.resolve({data:{}});
++ });
++ const box=document.createElement("div");document.body.append(box);const root=createRoot(box);const paints=[];
++ function Capture({scope}){React.useLayoutEffect(()=>{paints.push({scope,text:box.textContent});},[scope]);return <KronosPage/>;}
++ try{
++   await act(async()=>{root.render(<Capture scope="A"/>);await flush();});
++   expect(box.textContent).toContain("SETTLED_OLD_FLOW");
++   const oldChoice=[...box.querySelectorAll("button")].find(b=>b.textContent.includes("$AAA")&&b.textContent.includes("OPEN EQUITY"));
++   await act(async()=>{oldChoice.click();await flush();});
++   axios.defaults.headers.common.Authorization="kronos-firstpaint-B";axios.get.mockClear();
++   await act(async()=>{root.render(<Capture scope="B"/>);await flush();});
++   const first=paints.find(p=>p.scope==="B").text;
++   expect(first).not.toContain("SETTLED_OLD_FLOW");expect(first).not.toContain("$AAA");
++   expect(axios.get.mock.calls.filter(([url])=>url.includes("/AAA"))).toHaveLength(0);
++   await act(async()=>{newPortfolio.complete({forecasts:[{ticker:"AAA",instrument:"EQUITY"}]});await flush();});
++   expect(box.textContent).not.toContain("SETTLED_OLD_FLOW");
++   await act(async()=>{newFlow.complete({ok:true,underlying:"AAA",rows:[]});await flush();});
++   expect(box.textContent).toContain("Confirmed empty selected-ticker options flow receipt.");
++ }finally{await act(async()=>{root.unmount();await flush();});box.remove();visibility.mockRestore();jest.useRealTimers();}
++});
