@@ -1,0 +1,182 @@
+diff --git a/backend/tests/test_postgres_retained_review_j151.py b/backend/tests/test_postgres_retained_review_j151.py
+new file mode 100644
+index 0000000..7d2bc9b
+--- /dev/null
++++ b/backend/tests/test_postgres_retained_review_j151.py
+@@ -0,0 +1,176 @@
++"""Opt-in actual PostgreSQL gates for retained historical reads.
++
++Only a disposable loopback *_pytest database with explicit credentials/port
++is accepted. The tables are connection-local; no production schema, broker,
++or remote market source is used. Ordinary tests exercise the connection guard
++and fixture expectations; actual database tests require the marked selection.
++"""
++import json
++import os
++import re
++from contextlib import asynccontextmanager
++from urllib.parse import urlsplit
++
++import pytest
++
++from services import pm_learning as learning, postgres_store as pg
++
++
++def isolated_dsn(value):
++    try:
++        u = urlsplit(value)
++        # Disallow all query/fragment options, alternate hosts, sockets, and
++        # database aliases. Explicit port/user prevent environment defaults.
++        if (u.scheme not in ("postgresql", "postgres")
++                or u.hostname not in ("127.0.0.1", "::1")
++                or not u.port or not u.username or u.query or u.fragment
++                or not re.fullmatch(r"/[A-Za-z0-9_]+_pytest", u.path)):
++            raise ValueError
++    except (ValueError, TypeError, AttributeError):
++        raise ValueError("Explicit numeric loopback disposable *_pytest DSN required") from None
++    return value
++
++
++@pytest.mark.parametrize("dsn", [
++    "postgresql://tester@127.0.0.1:5432/cctt_pytest",
++    "postgres://tester@[::1]:5432/cctt_pytest",
++])
++def test_isolated_dsn_accepts_only_explicit_loopback(dsn):
++    assert isolated_dsn(dsn) == dsn
++
++
++@pytest.mark.parametrize("dsn", [
++    "", None, "postgresql://remote:5432/cctt_pytest",
++    "postgresql://tester@localhost:5432/cctt_pytest",
++    "postgresql://tester@127.0.0.1/cctt_pytest",
++    "postgresql://127.0.0.1:5432/cctt_pytest",
++    "postgresql://tester@127.0.0.1:5432/cctt",
++    "postgresql://tester@127.0.0.1:5432/cctt_pytest?host=remote",
++    "postgresql://tester@127.0.0.1:5432/cctt_pytest#unexpected",
++    "postgresql://tester@127.0.0.1:5432/cctt_pytest%2fother",
++    "postgresql://tester@127.0.0.1:5432/a_pytest/other_pytest",
++    "postgresql://tester@127.0.0.1,remote:5432/cctt_pytest",
++])
++def test_isolated_dsn_rejects_unsafe_or_ambiguous_scope(dsn):
++    with pytest.raises(ValueError, match="numeric loopback"):
++        isolated_dsn(dsn)
++
++
++class MeasuredLocalPool:
++    """Count actual acquisitions, never retain a connection after read."""
++    def __init__(self, conn):
++        self.conn = conn
++        self.held = False
++        self.acquisitions = 0
++
++    @asynccontextmanager
++    async def acquire(self):
++        assert not self.held
++        self.held = True
++        self.acquisitions += 1
++        try:
++            yield self.conn
++        finally:
++            self.held = False
++
++
++@asynccontextmanager
++async def isolated_table(monkeypatch, rows):
++    dsn = os.getenv("CCTT_ISOLATED_PG_TEST_DSN")
++    if not dsn:
++        pytest.skip("No explicit isolated database; actual PostgreSQL not verified")
++    # The same guard is tested in default offline suite.
++    dsn = isolated_dsn(dsn)
++    asyncpg = pytest.importorskip("asyncpg")
++    conn = await asyncpg.connect(dsn, timeout=5, command_timeout=10)
++    try:
++        # A TEMP table shadows any existing collection in this connection.
++        # Do not use an existing table or run app schema initialization.
++        await conn.execute("create temp table cc_collection_snapshots(collection text, doc_key text, payload jsonb, primary key(collection, doc_key))")
++        await conn.execute("create index on pg_temp.cc_collection_snapshots using gin(payload jsonb_path_ops)")
++        await conn.executemany(
++            "insert into pg_temp.cc_collection_snapshots values($1,$2,$3::jsonb)",
++            [(c, str(i), json.dumps(r, allow_nan=False)) for i, (c, r) in enumerate(rows)],
++        )
++        pool = MeasuredLocalPool(conn)
++        monkeypatch.setattr(pg, "_pool", pool)
++        monkeypatch.setattr(pg, "_schema_ready", True)
++        # Generic collection reads normally call init_schema(), which could
++        # attempt to initialize the app DSN. Explicitly prevent that path.
++        async def ready_only():
++            assert pg._pool is pool and pg._schema_ready is True
++            return True
++        monkeypatch.setattr(pg, "init_schema", ready_only)
++        yield pool
++        assert not pool.held
++    finally:
++        await conn.close()
++
++
++def signal_rows():
++    date = "2026-12-01"
++    # 25 unique, split into a 24-row and a 1-row chunk; exact boundary
++    # values, strategy/date collisions, a missing row, one duplicate pair.
++    decisions = [{"ticker": f"T{i:02}", "source_scan": "CORE"} for i in range(25)]
++    docs = [{"ticker": f"T{i:02}", "date": date, "screener_id": "CORE", "return_7d": i}
++            for i in range(25) if i != 3]
++    docs += [
++        {"ticker": "T04", "date": date, "screener_id": "CORE", "return_7d": 999},
++        {"ticker": "T03", "date": date, "screener_id": "PHARMA", "return_7d": 100},
++        {"ticker": "T03", "date": "2026-12-02", "screener_id": "CORE", "return_7d": 100},
++        {"ticker": "T03", "date": date, "return_7d": 100},
++    ]
++    return date, decisions, docs
++
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_actual_pg_pm_join_exact_and_bounded(monkeypatch):
++    date, decisions, docs = signal_rows()
++    async with isolated_table(monkeypatch, [("signal_performance", r) for r in docs]) as pool:
++        collection = pg.PostgresCollection("signal_performance")
++        actual = await learning._scan_returns(collection, decisions, date)
++        assert pool.acquisitions == 2
++        assert len(actual) == 25
++        assert actual[("T00", "CORE")][0]["return_7d"] == 0
++        assert actual[("T03", "CORE")] == (None, "MISSING_EXACT_RETURN")
++        assert actual[("T04", "CORE")] == (None, "AMBIGUOUS_RETURN_IDENTITY")
++        for decision in decisions:
++            key = (decision["ticker"], "CORE")
++            expected = await learning._individual_return(collection, key[0], date, key[1])
++            assert actual[key] == expected
++        assert pool.acquisitions == 27
++
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_actual_pg_opportunity_union_matches_passive_windows(monkeypatch):
++    scan = pg.PostgresCollection("scan_results")
++    funnel = pg.PostgresCollection("execution_funnel_cycles")
++    cycle = "SYNTH"
++    rows = [
++        ("scan_results", {"cycle_id": cycle, "id": "SCAN"}),
++        ("execution_funnel_cycles", {"cycle_id": cycle, "id": "FUNNEL"}),
++        ("scan_results", {"cycle_id": "FOREIGN", "id": "OTHER"}),
++        ("execution_funnel_cycles", {"cycle_id": "FOREIGN", "id": "OTHER"}),
++        ("execution_funnel_events", {"cycle_id": cycle, "id": "EVENT"}),
++        *[("scan_results", {"cycle_id": "DUP", "id": f"S{i}"}) for i in range(3)],
++        *[("execution_funnel_cycles", {"cycle_id": "DUP", "id": f"F{i}"}) for i in range(3)],
++    ]
++    async with isolated_table(monkeypatch, rows) as pool:
++        for scope in (cycle, "MISSING"):
++            before = pool.acquisitions
++            packet = await scan.opportunity_initial_window(scope)
++            assert pool.acquisitions == before + 1
++            assert packet == {"scan_results": await scan.opportunity_read_window(scope),
++                              "execution_funnel_cycles": await funnel.opportunity_read_window(scope)}
++            assert pool.acquisitions == before + 3
++        assert (await scan.opportunity_initial_window(cycle)) == {
++            "scan_results": [{"cycle_id": cycle, "id": "SCAN"}],
++            "execution_funnel_cycles": [{"cycle_id": cycle, "id": "FUNNEL"}],
++        }
++        duplicate = await scan.opportunity_initial_window("DUP")
++        # Neither SQL window promises ordering under duplicate ambiguity.
++        assert all(len(x) == 2 for x in duplicate.values())
++        assert all(r["cycle_id"] == "DUP" for x in duplicate.values() for r in x)
++        assert not pool.held
