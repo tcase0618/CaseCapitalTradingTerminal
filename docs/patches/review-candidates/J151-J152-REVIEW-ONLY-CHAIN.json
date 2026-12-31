@@ -1,0 +1,44 @@
+{
+  "kind": "REVIEW_ONLY_ORDERED_CHAIN_EXTENSION",
+  "parent_chain": {
+    "path": "docs/patches/review-candidates/J149-J150-REVIEW-ONLY-CHAIN.json",
+    "commit": "a8d31476a32a9dab47aec3d31d0780578621d9e2",
+    "blob": "b3e9ce93c6da4d6af80cdd40be801f6f503802bf"
+  },
+  "parent_source": "75710bb13ae11d89fca40bae17fe776be3377180f9dc7e866948e3dd1891f52e",
+  "patches": [
+    {
+      "release": "J151",
+      "path": "docs/patches/review-candidates/CCTT_J151_Isolated_Postgres_Contract_Gates_REVIEW_ONLY.patch",
+      "commit": "36fea380c738dbcec8779176d6caac9f4b6e8124",
+      "blob": "34b3ed239f5d53181da49e9be536c0f59b8685d3",
+      "sha256": "e2c7c0ce913b2c47311fa955f5f3f9f4ecaee23eb42cfeae9ff10aa5bac63fac",
+      "source_sha256": "07a1947cccc02e7adfa801b52146e8ac54b6debe7442a2abbc8956f3599e2b0e",
+      "handoff_commit": "715cb4c7536c5cb3811c1eef7d784f4911c54f06"
+    },
+    {
+      "release": "J152",
+      "path": "docs/patches/review-candidates/CCTT_J152_Options_Retained_Replay_REVIEW_ONLY.patch",
+      "commit": "ced3a66042a2378c24be0eb54c9e67cd012d0dc1",
+      "blob": "257419b2101bfa5e65fd42bb0d102a257532d674",
+      "sha256": "8b46660027970744b82f0265d6495ceeee16901d3720730ecfb776b7f288920e",
+      "source_sha256": "fa9307590d5c2e643f502c9c7cb3c298cf02a498c253cf7fd88348d4da2dab4e",
+      "handoff_commit": "cabf2ee288c2b4fa7fb21030b71aafcf480cc34e"
+    }
+  ],
+  "verified": "Both immutable GitHub patch bodies matched expected SHA-256; independently replayed J150 (1022 files) through J151 (1023) and J152 (1025). Exact tested candidate source digests matched.",
+  "validation": {
+    "backend": {
+      "passed": 5922,
+      "skipped": 16,
+      "deselected": 157,
+      "subtests": 128
+    },
+    "frontend": {
+      "passed": 1650,
+      "suites": 79,
+      "optimized_build": "compiled, source maps disabled"
+    }
+  },
+  "release_boundary": "Review only. No main/VPS or broker changes. Actual PostgreSQL and physical browser gates remain unverified."
+}
