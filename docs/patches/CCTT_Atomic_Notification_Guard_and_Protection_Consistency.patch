@@ -1,0 +1,791 @@
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -468,6 +468,60 @@
+     old_gen = current.get("qualification_generation", 0)
+     new_gen = incoming.get("qualification_generation")
+     return type(new_gen) is int and type(old_gen) is int and new_gen > old_gen
++
++
++def _telegram_guard_clock(value):
++    if not isinstance(value, str):
++        return None
++    try:
++        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
++        return at.astimezone(timezone.utc) if at.tzinfo and at.utcoffset() is not None else None
++    except (ValueError, TypeError, OverflowError):
++        return None
++
++
++def _telegram_guard_key(kind, digest):
++    import re
++
++    if kind not in ("scan_report", "ops_alert", "pharma_alert", "generic"):
++        return None
++    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{24}", digest):
++        return None
++    return f"telegram_outbound:{kind}:global" if kind == "scan_report" else f"telegram_outbound:{kind}:{digest}"
++
++
++def _telegram_guard_attempt(value):
++    import re
++
++    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{32}", value))
++
++
++def _telegram_guard_valid(row, key, *, require_attempt=False):
++    from datetime import timedelta
++
++    if (not isinstance(key, str) or not isinstance(row, dict) or row.get("_id") != key
++            or _telegram_guard_key(row.get("kind"), row.get("digest")) != key
++            or type(row.get("sent")) is not bool
++            or type(row.get("cooldown_seconds")) is not int or row["cooldown_seconds"] < 0
++            or (require_attempt or "attempt_id" in row) and not _telegram_guard_attempt(row.get("attempt_id"))):
++        return False
++    created, expires = _telegram_guard_clock(row.get("created_at")), _telegram_guard_clock(row.get("expires_at"))
++    if not created or not expires or expires < created:
++        return False
++    try:
++        if expires - created != timedelta(seconds=row["cooldown_seconds"]):
++            return False
++    except OverflowError:
++        return False
++    if "sent_at" in row:
++        finished = _telegram_guard_clock(row.get("sent_at"))
++        if not finished or finished < created:
++            return False
++    return True
++
++
++def _telegram_guard_lock(key):
++    return int.from_bytes(hashlib.sha256(("telegram-guard:" + key).encode()).digest()[:8], "big", signed=True)
+ 
+ 
+ class PostgresCollection:
+@@ -677,6 +731,102 @@
+             elif isinstance(values[0], dict) and _matches(values[0], queries[symbol]):
+                 output[symbol] = values[0]
+         return output
++
++    async def claim_telegram_outbound(self, claim):
++        """Exact atomic cooldown claim; no lock held across a network send.
++
++        The general collection update/upsert is not a compare-and-set. Use the
++        same existing guard row key, a transaction-only advisory lock before
++        even an absent row, and row lock + snapshot/journal commit. Legacy
++        valid expiry is respected; malformed identity or clock fails closed.
++        """
++        if self.name != "telegram_outbound_guard" or not isinstance(claim, dict):
++            raise ValueError("Invalid Telegram guard source")
++        clean = normalize_json(claim)
++        key = clean.get("_id")
++        if (not _telegram_guard_valid(clean, key, require_attempt=True) or clean["sent"]
++                or "sent_at" in clean):
++            raise ValueError("Invalid Telegram guard claim")
++        if not await init_schema() or _pool is None:
++            raise RuntimeError("Telegram guard storage unavailable")
++        pool = _pool
++        created = _telegram_guard_clock(clean["created_at"])
++        raw = json.dumps(clean, default=_json_default)
++        async with pool.acquire() as conn, conn.transaction():
++            await conn.execute("select pg_advisory_xact_lock($1::bigint)", _telegram_guard_lock(key))
++            row = await conn.fetchrow(
++                "select payload from cc_collection_snapshots where collection=$1 and doc_key=$2 for update",
++                self.name, key)
++            if row is not None:
++                current = _decode_payload(row)
++                if not _telegram_guard_valid(current, key):
++                    return "MALFORMED"
++                if current.get("attempt_id") == clean["attempt_id"]:
++                    return "CONFLICT"
++                if _telegram_guard_clock(current["expires_at"]) > created:
++                    return "COOLDOWN"
++                status = await conn.execute(
++                    "update cc_collection_snapshots set payload=$3::jsonb, updated_at=now() where collection=$1 and doc_key=$2",
++                    self.name, key, raw)
++                if status != "UPDATE 1":
++                    raise RuntimeError("Telegram guard update unacknowledged")
++            else:
++                # A legacy/noncooperating writer may have inserted after the
++                # absent read. Never overwrite it or authorize a second send.
++                status = await conn.execute(
++                    "insert into cc_collection_snapshots(collection, doc_key, payload, updated_at) "
++                    "values($1,$2,$3::jsonb,now()) on conflict(collection, doc_key) do nothing",
++                    self.name, key, raw)
++                if status != "INSERT 0 1":
++                    return "CONFLICT"
++            event = await conn.execute(
++                "insert into cc_events(collection, natural_key, event_type, source, occurred_at, payload) "
++                "values($1,$2,$3,$4,$5,$6::jsonb)", self.name, key, "upsert", "case-capital", occurred_at(clean), raw)
++            if event != "INSERT 0 1":
++                raise RuntimeError("Telegram guard event unacknowledged")
++        return "CLAIMED"
++
++    async def finalize_telegram_outbound(self, key, attempt_id, *, sent, sent_at):
++        """Only the exact current attempt may update its existing guard row."""
++        finished = _telegram_guard_clock(sent_at)
++        if (self.name != "telegram_outbound_guard" or not isinstance(key, str)
++                or not key.startswith("telegram_outbound:") or not _telegram_guard_attempt(attempt_id)
++                or type(sent) is not bool or finished is None):
++            raise ValueError("Invalid Telegram guard finalization")
++        if not await init_schema() or _pool is None:
++            raise RuntimeError("Telegram guard storage unavailable")
++        pool = _pool
++        async with pool.acquire() as conn, conn.transaction():
++            await conn.execute("select pg_advisory_xact_lock($1::bigint)", _telegram_guard_lock(key))
++            row = await conn.fetchrow(
++                "select payload from cc_collection_snapshots where collection=$1 and doc_key=$2 for update",
++                self.name, key)
++            if row is None:
++                return "STALE_OWNER"
++            current = _decode_payload(row)
++            if not _telegram_guard_valid(current, key):
++                return "MALFORMED"
++            if current.get("attempt_id") != attempt_id:
++                return "STALE_OWNER"
++            if finished < _telegram_guard_clock(current["created_at"]):
++                return "MALFORMED"
++            if "sent_at" in current:
++                # A repeated exact result is idempotent; do not replace a
++                # terminal attempt with a contradictory later callback.
++                return "ALREADY_FINALIZED" if current["sent"] is sent else "CONFLICT"
++            clean = {**current, "sent": sent, "sent_at": sent_at}
++            raw = json.dumps(normalize_json(clean), default=_json_default)
++            status = await conn.execute(
++                "update cc_collection_snapshots set payload=$3::jsonb, updated_at=now() where collection=$1 and doc_key=$2",
++                self.name, key, raw)
++            if status != "UPDATE 1":
++                raise RuntimeError("Telegram guard finalization unacknowledged")
++            event = await conn.execute(
++                "insert into cc_events(collection, natural_key, event_type, source, occurred_at, payload) "
++                "values($1,$2,$3,$4,$5,$6::jsonb)", self.name, key, "upsert", "case-capital", occurred_at(clean), raw)
++            if event != "INSERT 0 1":
++                raise RuntimeError("Telegram guard event unacknowledged")
++        return "FINALIZED"
+ 
+     async def daily_funnel_window(self, *, prefix_start, prefix_end, clock, limit, fields):
+         """Bounded retained ISO extended-date envelope, never initialize storage.
+diff --git a/backend/services/telegram_service.py b/backend/services/telegram_service.py
+--- a/backend/services/telegram_service.py
++++ b/backend/services/telegram_service.py
+@@ -99,62 +99,50 @@
+     return timedelta(seconds=int(os.environ.get("TELEGRAM_EXACT_DUPLICATE_SECONDS", "45") or 45))
+ 
+ 
++class _OutboundGuardToken(str):
++    """Compatible guard-key string with private current-attempt ownership."""
++    def __new__(cls, key: str, attempt_id: str):
++        token = super().__new__(cls, key)
++        token.attempt_id = attempt_id
++        return token
++
++
+ async def _should_skip_outbound(text: str) -> tuple[bool, str]:
++    import uuid
++
+     kind = _outbound_kind(text)
+     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
+     now = datetime.now(timezone.utc)
+     cooldown = _outbound_cooldown(kind)
+     expires_at = now + cooldown
+-    db = get_db()
+-
+-    # This is an atomic cooldown lock, not a post-send audit check. The old
+-    # implementation checked for a sent row, then inserted a pending row. Two
+-    # scan paths starting seconds apart could both pass the check before either
+-    # one marked sent=true, causing duplicate Telegram pushes. The lock is owned
+-    # before Telegram is called, so concurrent senders fail closed.
+     lock_id = f"telegram_outbound:{kind}:global" if kind == "scan_report" else f"telegram_outbound:{kind}:{digest}"
++    attempt_id = uuid.uuid4().hex
+     try:
+-        result = await db.telegram_outbound_guard.update_one(
+-            {
+-                "_id": lock_id,
+-                "$or": [
+-                    {"expires_at": {"$lte": now}},
+-                    {"expires_at": {"$lte": now.isoformat()}},
+-                    {"expires_at": {"$exists": False}},
+-                ],
+-            },
+-            {
+-                "$set": {
+-                    "kind": kind,
+-                    "digest": digest,
+-                    "sent": False,
+-                    "created_at": now,
+-                    "expires_at": expires_at,
+-                    "cooldown_seconds": int(cooldown.total_seconds()),
+-                    "preview": text[:220],
+-                }
+-            },
+-            upsert=True,
+-        )
++        outcome = await get_db().telegram_outbound_guard.claim_telegram_outbound({
++            "_id": lock_id, "kind": kind, "digest": digest, "attempt_id": attempt_id,
++            "sent": False, "created_at": now, "expires_at": expires_at,
++            "cooldown_seconds": int(cooldown.total_seconds()), "preview": text[:220],
++        })
+     except Exception as exc:
+-        logger.error("Telegram outbound guard unavailable; suppressing %s: %s", kind, exc)
++        logger.error("Telegram outbound guard unavailable; suppressing %s: %s", kind, type(exc).__name__)
+         return True, "telegram_guard_unavailable"
+-
+-    if not (result.upserted_id or result.modified_count):
++    if outcome == "COOLDOWN":
+         return True, f"{kind}_cooldown"
+-    return False, lock_id
++    if outcome == "MALFORMED":
++        return True, "telegram_guard_malformed"
++    if outcome != "CLAIMED":
++        return True, "telegram_guard_unavailable"
++    return False, _OutboundGuardToken(lock_id, attempt_id)
+ 
+ 
+ async def _mark_outbound_sent(lock_id: str | None, text: str, sent: bool) -> None:
+-    if not lock_id or lock_id.endswith("_cooldown"):
++    if not isinstance(lock_id, _OutboundGuardToken):
+         return
+     try:
+-        await get_db().telegram_outbound_guard.update_one(
+-            {"_id": lock_id},
+-            {"$set": {"sent": bool(sent), "sent_at": datetime.now(timezone.utc).isoformat()}},
+-        )
++        await get_db().telegram_outbound_guard.finalize_telegram_outbound(
++            str(lock_id), lock_id.attempt_id, sent=bool(sent), sent_at=datetime.now(timezone.utc).isoformat())
+     except Exception as exc:
+-        logger.warning("Telegram outbound guard update failed: %s", exc)
++        logger.warning("Telegram outbound guard update failed: %s", type(exc).__name__)
+ 
+ 
+ def _api_url(method: str) -> str:
+diff --git a/backend/tests/test_telegram_event_dedupe.py b/backend/tests/test_telegram_event_dedupe.py
+--- a/backend/tests/test_telegram_event_dedupe.py
++++ b/backend/tests/test_telegram_event_dedupe.py
+@@ -109,31 +109,25 @@
+     assert telegram_events._standalone_telegram_allowed("manual") is True
+ 
+ 
+-class _UpdateResult:
+-    def __init__(self, *, upserted_id=None, modified_count=0):
+-        self.upserted_id = upserted_id
+-        self.modified_count = modified_count
+-
+-
+ class _OutboundGuard:
+     def __init__(self):
+         self.docs = {}
+         self.indexes = []
+ 
+-    async def update_one(self, query, update, upsert=False):
+-        lock_id = query["_id"]
+-        if "$or" not in query:
+-            self.docs.setdefault(lock_id, {"_id": lock_id}).update(update["$set"])
+-            return _UpdateResult(modified_count=1)
+-        existing = self.docs.get(lock_id)
+-        expires_at = (existing or {}).get("expires_at")
+-        now_limit = query["$or"][0]["expires_at"]["$lte"]
+-        can_acquire = existing is None or expires_at is None or expires_at <= now_limit
+-        if not can_acquire:
+-            return _UpdateResult()
+-        doc = {"_id": lock_id, **update["$set"]}
+-        self.docs[lock_id] = doc
+-        return _UpdateResult(upserted_id=lock_id if existing is None else None, modified_count=0 if existing is None else 1)
++    async def claim_telegram_outbound(self, claim):
++        key = claim["_id"]
++        existing = self.docs.get(key)
++        if existing and existing["expires_at"] > claim["created_at"]:
++            return "COOLDOWN"
++        self.docs[key] = dict(claim)
++        return "CLAIMED"
++
++    async def finalize_telegram_outbound(self, key, attempt_id, *, sent, sent_at):
++        existing = self.docs.get(key)
++        if not existing or existing["attempt_id"] != attempt_id:
++            return "STALE_OWNER"
++        existing.update(sent=sent, sent_at=sent_at)
++        return "FINALIZED"
+ 
+     async def create_index(self, spec, **kwargs):
+         self.indexes.append((spec, kwargs))
+diff --git a/backend/tests/test_telegram_guard_atomic_j125.py b/backend/tests/test_telegram_guard_atomic_j125.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_telegram_guard_atomic_j125.py
+@@ -0,0 +1,242 @@
++"""Actual guard caller and dedicated PG transaction adapter, synthetic SQL only."""
++from contextlib import asynccontextmanager
++from copy import deepcopy
++from datetime import datetime,timedelta,timezone
++import asyncio,hashlib,json
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import telegram_service as tg,postgres_store as pg
++
++KEY="telegram_outbound:scan_report:global"
++A="<b>CASE CAPITAL | SCAN REPORT</b>\nSynthetic A"
++B="<b>CASE CAPITAL | SCAN REPORT</b>\nSynthetic B"
++NOW=datetime(2026,12,30,14,tzinfo=timezone.utc)
++
++
++class Clock(datetime):
++    at=NOW
++    @classmethod
++    def now(cls,tz=None):return cls.at.astimezone(tz) if tz else cls.at.replace(tzinfo=None)
++
++
++class Wire:
++    """Transaction/row/claim emulator with actual adapter SQL assertions.
++
++    Staged writes commit only on clean transaction exit; advisory statement
++    serializes even absent keys. No real database or network.
++    """
++    def __init__(self,rows=(),*,barrier=False,fail=None):
++        self.rows={r["_id"]:deepcopy(r) for r in rows}
++        self.events=[];self.locks={};self.barrier=barrier;self.entered=0;self.both=asyncio.Event()
++        self.fail=fail;self.reads=0;self.claim_inserts=0;self.updates=0;self.advisories=0
++    @asynccontextmanager
++    async def acquire(self):
++        yield Connection(self)
++
++
++class Connection:
++    def __init__(self,wire):
++        self.w=wire;self.pending={};self.events=[];self.lock=None
++    @asynccontextmanager
++    async def transaction(self):
++        try:
++            yield
++        except BaseException:
++            raise
++        else:
++            self.w.rows.update(deepcopy(self.pending));self.w.events.extend(self.events)
++            if self.w.fail=="commit_ack_lost":
++                raise RuntimeError("synthetic commit ack lost after commit")
++        finally:
++            if self.lock:self.lock.release()
++    async def fetchrow(self,sql,*args):
++        assert "for update" in sql.lower() and args[0]=="telegram_outbound_guard"
++        assert self.lock and self.lock.locked()
++        self.w.reads+=1
++        value=self.pending.get(args[1],self.w.rows.get(args[1]))
++        return None if value is None else {"payload":json.dumps(value)}
++    async def execute(self,sql,*args):
++        q=" ".join(sql.split()).lower()
++        w=self.w
++        if "pg_advisory_xact_lock" in q:
++            w.advisories+=1
++            if w.barrier and w.entered<2:
++                w.entered+=1
++                if w.entered==2:w.both.set()
++                await asyncio.wait_for(w.both.wait(),timeout=3)
++            self.lock=w.locks.setdefault(args[0],asyncio.Lock());await self.lock.acquire()
++            return "SELECT 1"
++        assert self.lock and self.lock.locked()
++        if "insert into cc_collection_snapshots" in q:
++            assert "on conflict(collection, doc_key) do nothing" in q
++            coll,key,raw=args;assert coll=="telegram_outbound_guard"
++            if w.fail=="legacy_insert_conflict":return "INSERT 0 0"
++            if key in w.rows or key in self.pending:return "INSERT 0 0"
++            w.claim_inserts+=1;self.pending[key]=json.loads(raw)
++            return "INSERT 0 1"
++        if "update cc_collection_snapshots" in q:
++            coll,key,raw=args;assert coll=="telegram_outbound_guard"
++            if key not in w.rows and key not in self.pending:return "UPDATE 0"
++            w.updates+=1;self.pending[key]=json.loads(raw)
++            return "UPDATE 1"
++        if "insert into cc_events" in q:
++            if w.fail=="cancel_before_commit":raise asyncio.CancelledError()
++            if w.fail=="journal_failure":return "INSERT 0 0"
++            coll,key,kind,source,at,raw=args
++            assert coll=="telegram_outbound_guard" and kind=="upsert" and source=="case-capital"
++            self.events.append((key,json.loads(raw)))
++            return "INSERT 0 1"
++        raise AssertionError(q)
++
++
++def legacy(*,expires=NOW+timedelta(minutes=5),**kw):
++    return {"_id":KEY,"kind":"scan_report","digest":hashlib.sha256(A.encode()).hexdigest()[:24],
++            "sent":True,"created_at":(expires-timedelta(minutes=10)).isoformat(),
++            "expires_at":expires.isoformat(),"cooldown_seconds":600,**kw}
++
++
++def setup(m,wire,*,ready=True):
++    m.setattr(pg,"_pool",wire if ready else None)
++    m.setattr(pg,"_schema_ready",ready)
++    m.setattr(pg,"init_schema",AsyncMock(return_value=ready))
++    m.setattr(tg,"get_db",pg.get_database)
++    m.setattr(tg,"datetime",Clock)
++    m.setattr(Clock,"at",NOW)
++    m.setenv("TELEGRAM_SCAN_REPORT_THROTTLE_MINUTES","10")
++
++
++@pytest.mark.asyncio
++async def test_sequential_active_cooldown_actual_adapter_claim_once(monkeypatch):
++    w=Wire();setup(monkeypatch,w)
++    a,token=await tg._should_skip_outbound(A);b,reason=await tg._should_skip_outbound(B)
++    assert not a and b and reason=="scan_report_cooldown"
++    assert token==KEY and token.attempt_id==w.rows[KEY]["attempt_id"]
++    assert w.claim_inserts==1 and w.updates==0 and len(w.events)==1
++    assert w.rows[KEY]["expires_at"]==(NOW+timedelta(minutes=10)).isoformat()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("expired",[False,True])
++async def test_two_actual_adapter_claims_concurrent_absent_or_expired(monkeypatch,expired):
++    w=Wire([legacy(expires=NOW-timedelta(seconds=1))] if expired else [],barrier=True);setup(monkeypatch,w)
++    a,b=await asyncio.gather(tg._should_skip_outbound(A),tg._should_skip_outbound(B))
++    assert sorted(x[0] for x in (a,b))==[False,True]
++    assert w.claim_inserts+w.updates==1 and len(w.events)==1
++    assert w.advisories==w.reads==2 and all(not lock.locked() for lock in w.locks.values())
++
++
++@pytest.mark.asyncio
++async def test_legacy_active_and_exact_expiry_boundary(monkeypatch):
++    w=Wire([legacy()]);setup(monkeypatch,w)
++    skip,reason=await tg._should_skip_outbound(A)
++    assert skip and reason=="scan_report_cooldown" and not w.events
++    Clock.at=NOW+timedelta(minutes=5)
++    skip,token=await tg._should_skip_outbound(B)
++    assert not skip and token.attempt_id==w.rows[KEY]["attempt_id"] and w.updates==1
++    assert w.rows[KEY]["expires_at"]==(Clock.at+timedelta(minutes=10)).isoformat()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad",["missing_expiry","naive","wrong_key","bad_digest","bad_cooldown","bad_sent","bad_attempt"])
++async def test_malformed_guard_never_overwritten(monkeypatch,bad):
++    row=legacy(expires=NOW-timedelta(seconds=1))
++    if bad=="missing_expiry":row.pop("expires_at")
++    elif bad=="naive":row["expires_at"]=NOW.replace(tzinfo=None).isoformat()
++    elif bad=="wrong_key":row["kind"]="ops_alert"
++    elif bad=="bad_digest":row["digest"]="not-a-digest"
++    elif bad=="bad_cooldown":row["cooldown_seconds"]=True
++    elif bad=="bad_sent":row["sent"]="false"
++    else:row["attempt_id"]="bogus"
++    w=Wire([row]);setup(monkeypatch,w)
++    skip,reason=await tg._should_skip_outbound(A)
++    assert skip and reason=="telegram_guard_malformed"
++    assert w.rows[KEY]==row and w.claim_inserts==w.updates==len(w.events)==0
++
++
++@pytest.mark.asyncio
++async def test_late_old_and_unowned_finalization_never_overwrite_new(monkeypatch):
++    w=Wire();setup(monkeypatch,w)
++    _,old=await tg._should_skip_outbound(A)
++    Clock.at+=timedelta(minutes=10)
++    _,new=await tg._should_skip_outbound(B)
++    assert old.attempt_id!=new.attempt_id
++    before=deepcopy(w.rows[KEY])
++    await tg._mark_outbound_sent(old,A,True)
++    await tg._mark_outbound_sent(str(new),B,True)
++    assert w.rows[KEY]==before and len(w.events)==2
++    await tg._mark_outbound_sent(new,B,True)
++    assert w.rows[KEY]["sent"] is True and w.rows[KEY]["attempt_id"]==new.attempt_id
++    completed=deepcopy(w.rows[KEY])
++    await tg._mark_outbound_sent(new,B,False)
++    await tg._mark_outbound_sent(new,B,True)
++    assert w.rows[KEY]==completed and len(w.events)==3
++    assert w.rows[KEY]["expires_at"]==before["expires_at"]
++
++
++@pytest.mark.asyncio
++async def test_storage_unavailable_no_claim_no_sql(monkeypatch):
++    w=Wire();setup(monkeypatch,w,ready=False)
++    skip,reason=await tg._should_skip_outbound(A)
++    assert skip and reason=="telegram_guard_unavailable" and w.advisories==w.reads==0
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("failure",["journal_failure","legacy_insert_conflict"])
++async def test_atomic_failure_or_legacy_collision_never_grants(monkeypatch,failure):
++    w=Wire(fail=failure);setup(monkeypatch,w)
++    skip,reason=await tg._should_skip_outbound(A)
++    assert skip and reason=="telegram_guard_unavailable" and not w.rows and not w.events
++    assert all(not l.locked() for l in w.locks.values())
++
++
++@pytest.mark.asyncio
++async def test_ambiguous_commit_never_authorizes_send_or_reclaims_active(monkeypatch):
++    w=Wire(fail="commit_ack_lost");setup(monkeypatch,w)
++    skip,reason=await tg._should_skip_outbound(A)
++    assert skip and reason=="telegram_guard_unavailable" and KEY in w.rows and len(w.events)==1
++    w.fail=None
++    skip,reason=await tg._should_skip_outbound(A)
++    assert skip and reason=="scan_report_cooldown" and len(w.events)==1
++
++
++@pytest.mark.asyncio
++async def test_cancelled_before_commit_releases_lock_no_claim(monkeypatch):
++    w=Wire(fail="cancel_before_commit");setup(monkeypatch,w)
++    with pytest.raises(asyncio.CancelledError):await tg._should_skip_outbound(A)
++    assert not w.rows and not w.events and all(not l.locked() for l in w.locks.values())
++    w.fail=None
++    skip,token=await tg._should_skip_outbound(A)
++    assert not skip and token.attempt_id==w.rows[KEY]["attempt_id"]
++
++
++@pytest.mark.asyncio
++async def test_non_scan_digest_scope_and_cooldown_unchanged(monkeypatch):
++    w=Wire();setup(monkeypatch,w)
++    a="Synthetic generic A";b="Synthetic generic B"
++    sa,ta=await tg._should_skip_outbound(a);sb,tb=await tg._should_skip_outbound(b)
++    sc,reason=await tg._should_skip_outbound(a)
++    assert not sa and not sb and sc and reason=="generic_cooldown"
++    assert ta!=tb and len(w.events)==2
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("timeout",[False,True])
++async def test_actual_send_path_mocked_transport_one_call_within_cooldown(monkeypatch,timeout):
++    w=Wire();setup(monkeypatch,w)
++    monkeypatch.setattr(tg,"_has_token",lambda:True);monkeypatch.setattr(tg,"_default_chat_id",lambda:"synthetic")
++    monkeypatch.setattr(tg,"_api_url",lambda _:"http://offline.invalid")
++    post=AsyncMock(return_value=SimpleNamespace(status_code=200),side_effect=TimeoutError("synthetic") if timeout else None)
++    class Client:
++        def __init__(self,*a,**kw):pass
++        async def __aenter__(self):return self
++        async def __aexit__(self,*a):pass
++        async def post(self,*a,**kw):
++            assert all(not lock.locked() for lock in w.locks.values())
++            return await post(*a,**kw)
++    monkeypatch.setattr(tg.httpx,"AsyncClient",Client)
++    monkeypatch.setattr(tg,"log_activity",AsyncMock())
++    assert await tg.send_message(A) is (not timeout)
++    assert await tg.send_message(B) is False
++    assert post.await_count==1 and w.rows[KEY]["sent"] is (not timeout)
++    assert len(w.events)==2
+diff --git a/frontend/src/components/CommandCenterPage.jsx b/frontend/src/components/CommandCenterPage.jsx
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -1,5 +1,6 @@
+ import { passiveDiagnostic, publicBookLabel } from "./SystemDiagnosticReceipt";
+ import { ProtectionEvidence } from "./PublicProtection";
++import {exactQuantity,projectProtectionRow,protectionTicker,verifiedProtectionStamp} from "./ProtectionWorklist";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import { guardedPost } from "./guardedPost";
+ import { executionGateDisplay } from "./ExecutionGateReceipt";
+@@ -205,35 +206,33 @@
+ // Validate the exact shared envelope once per projection (not across renders).
+ // Each holding still checks its own quantity, status and observation clock.
+ function savedPublicIndex(monitor, protection, error, now) {
++  const observed=verifiedProtectionStamp(protection?.observed_at,now);
+   if (error || !portfolioDisplayLoaded(monitor) || monitor.protection_unverified === true
+       || protection?.ok !== true || protection.status !== "SAVED_EVIDENCE"
+       || protection.account_status !== "MATCHED_RESPONSE"
+       || !/^[0-9a-f]{64}$/.test(monitor.public_protection_binding || "")
+       || protection.snapshot_binding !== monitor.public_protection_binding
+-      || protection.observed_at !== monitor.snapshot_at || !freshSavedStamp(protection.observed_at, now)
++      || protection.observed_at !== monitor.snapshot_at || !observed
+       || !Array.isArray(protection.rows) || protection.count !== protection.rows.length
+       || protection.count !== monitor.equities.positions.length) return null;
+   const index = new Map();
+   for (const row of protection.rows) {
+-    const ticker = typeof row?.ticker === "string" ? row.ticker.toUpperCase() : "";
++    const ticker = protectionTicker(row?.ticker);
+     if (!ticker || index.has(ticker)) return null;
+     index.set(ticker, row);
+   }
+-  return index;
+-}
+-
+-function savedPublicRow(index, position, now) {
+-  const match = index?.get(position.symbol);
+-  if (!match || typeof match.status !== "string" || typeof match.qty !== "number"
+-      || !Number.isFinite(match.qty) || Math.abs(match.qty-position.qty)>1e-8) return null;
+-  if (match.status === "BROKER_ORDER_OBSERVED" &&
+-      (!freshSavedStamp(match.order_checked_at, now, 90) || typeof match.native_stop_price !== "number"
+-       || !Number.isFinite(match.native_stop_price) || match.native_stop_price <= 0
+-       || typeof match.native_stop_qty !== "number" || !Number.isFinite(match.native_stop_qty)
+-       || Math.abs(match.native_stop_qty-position.qty)>1e-8)) return null;
+-  if (["MONITORED_ONLY","MONITORED_LAST_TRADE_ONLY","MONITOR_BREACH_OBSERVED"].includes(match.status)
+-      && !freshSavedStamp(match.monitor_at, now)) return null;
+-  return match;
++  return {index,observed};
++}
++
++function savedPublicRow(binding, position, now) {
++  const match = binding?.index.get(position.symbol);
++  if (!match || typeof match.qty !== "number" || !Number.isFinite(match.qty)
++      || Math.abs(match.qty-position.qty)>1e-8) return null;
++  // The shared worklist already distinguishes verified native, monitored,
++  // pending, queued and review observations from unsupported raw statuses.
++  const row=projectProtectionRow(match,0,{t:position.symbol,identity:true,matched:true,boundReceipt:true,observed:binding.observed,now});
++  if ((row.primary === "BROKER" || row.primary === "CORE_QUEUE") && !Number.isSafeInteger(position.qty)) return null;
++  return row.primary === "UNKNOWN" ? null : match;
+ }
+ 
+ export function buildCommandPositions(tradeFloor, monitor, protection=null, readError=false, now=Date.now()) {
+@@ -750,7 +749,7 @@
+               {symbol}
+               <em style={heatKind}>{p.position_kind || "EQ"}</em>
+             </span>
+-            <span>{fmtQty(p.qty ?? p.quantity)}</span>
++            <span>{p.asset_class==="public_equity" ? exactQuantity(typeof p.qty==="number"&&Number.isFinite(p.qty)&&p.qty>0?p.qty:null) : fmtQty(p.qty ?? p.quantity)}</span>
+             <span>{fmtMoney2(p.market_value).replace("+", "")}</span>
+             <span style={{ color: pl == null ? muted : pl >= 0 ? "#4ade80" : "#f87171" }}>{fmtMoney2(pl)}</span>
+             <span title={p.asset_class==="public_equity" ? `${p.public_protection_status || "UNVERIFIED"}${p.current_stop ? " · Saved native stop $"+Number(p.current_stop).toFixed(4):""} · Not live confirmation` : p.current_stop ? `Stop $${Number(p.current_stop).toFixed(2)}` : "No stop ledger record"} style={{ color: stopDistanceColor(p) }}>{stopDistanceLabel(p)}</span>
+diff --git a/frontend/src/components/CommandCenterProtectionProjection.test.jsx b/frontend/src/components/CommandCenterProtectionProjection.test.jsx
+--- a/frontend/src/components/CommandCenterProtectionProjection.test.jsx
++++ b/frontend/src/components/CommandCenterProtectionProjection.test.jsx
+@@ -16,7 +16,7 @@
+  const counts={ticker:0,symbol:0,order:0};
+  const positions=Array.from({length:n},(_,i)=>({symbol:`S${String(i).padStart(4,"0")}`,qty:(i%3)+1,asset_class:"public_equity",market_value:10+i,unrealized_pl:i-2}));
+  const orders=positions.map((p,i)=>({id:`order-${i}`,symbol:p.symbol,status:"WORKING"}));
+- const rows=positions.map((p,i)=>({ticker:p.symbol.toLowerCase(),qty:p.qty,status:statuses[i%statuses.length],native_stop_price:9+i,native_stop_qty:p.qty,order_checked_at:stamp,monitor_at:stamp})).reverse();
++ const rows=positions.map((p,i)=>({ticker:p.symbol,qty:p.qty,status:statuses[i%statuses.length],ledger_stop:9+i,native_stop_price:9+i,native_order_id:`order-${i}`,native_stop_qty:i%statuses.length===4?p.qty-1:p.qty,uncovered_qty:i%statuses.length===4?1:0,pending_exit:false,order_checked_at:stamp,monitor_at:stamp})).reverse();
+  if(countReads){
+   const instrument=(row,key,counter)=>{const value=row[key];Object.defineProperty(row,key,{enumerable:true,get(){counts[counter]++;return value;}});};
+   rows.forEach(r=>instrument(r,"ticker","ticker"));positions.forEach(p=>instrument(p,"symbol","symbol"));orders.forEach(o=>instrument(o,"id","order"));
+@@ -40,7 +40,7 @@
+ });
+ 
+ test("row-level bad quantity/native clock preserves valid neighboring evidence, binding failure or duplicate remains globally unknown",()=>{
+- const {monitor,protection}=fixture(84);const find=i=>protection.rows.find(r=>r.ticker===`s${String(i).padStart(4,"0")}`);
++ const {monitor,protection}=fixture(84);const find=i=>protection.rows.find(r=>r.ticker===`S${String(i).padStart(4,"0")}`);
+  find(0).native_stop_qty=2;find(1).qty=99;find(6).order_checked_at="2026-12-30T15:59:29Z";
+  const rows=buildCommandPositions(null,monitor,protection,false,now);
+  for(const i of [0,1,6])expect(rows[i]).toMatchObject({public_protection_status:"UNVERIFIED",current_stop:null});
+diff --git a/frontend/src/components/ProtectionCrossTabConsistency.test.jsx b/frontend/src/components/ProtectionCrossTabConsistency.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/ProtectionCrossTabConsistency.test.jsx
+@@ -0,0 +1,72 @@
++import React,{act} from "react";
++import {createRoot} from "react-dom/client";
++import {renderToString} from "react-dom/server.node";
++import axios from "axios";
++import CommandCenterPage,{buildCommandPositions,PositionHeat} from "./CommandCenterPage";
++import {protectionWorklist} from "./ProtectionWorklist";
++import {displayResource} from "../hooks/useDisplayResource";
++import {API} from "../config";
++import fixtures from "./ProtectionWorklistFixture.json";
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn(),defaults:{headers:{common:{}}}}));
++jest.mock("react-router-dom",()=>({Link:({to,children,...props})=><a href={to} {...props}>{children}</a>}));
++jest.mock("sonner",()=>({toast:jest.fn()}));
++jest.mock("./CrtShell",()=>({tokens:{accent:"#aaa",accent2:"#bbb",muted:"#ccc"},CrtShell:({children,headerRight})=><div>{headerRight}{children}</div>,Card:({title,children})=><section>{title}{children}</section>}));
++jest.mock("./Institutional",()=>({DataConfidenceStrip:()=>null,DataTableShell:({children})=><div>{children}</div>,SourceBadge:()=>null}));
++const now=Date.parse("2026-12-21T15:00:00Z"),core=fixtures.core,base=core.rows[0];
++function monitor(p){const positions=p.rows.map(r=>({symbol:r.ticker,qty:r.qty,asset_class:"public_equity",market_value:10,unrealized_pl:1}));const orders=p.rows.filter(r=>r.native_order_id).map(r=>({id:r.native_order_id,symbol:r.ticker,status:"WORKING"}));
++ return {snapshot_at:p.observed_at,public_protection_binding:p.snapshot_binding,equities:{broker:"public",status:"OBSERVED",account:{account_identity_status:"MATCHED_RESPONSE"},positions,position_count:positions.length,open_orders:orders,open_order_count:orders.length,membership_evidence:{scope:"RECEIVED_LISTS_ONLY",positions_status:"CONSISTENT_RECEIVED_LIST",orders_status:"CONSISTENT_RECEIVED_LIST",raw_position_count:positions.length,normalized_position_count:positions.length,raw_order_count:orders.length,normalized_open_order_count:orders.length,terminal_order_count:0}},options:{positions:[],open_orders:[],position_count:0,open_order_count:0},totals:{positions:positions.length},display_book_receipt:{version:1,execution_authority:false,state:"RETURNED_SCOPES",equities_observed:true,options_positions_observed:true,options_orders_observed:true,stale:false,snapshot_at:p.observed_at}};
++}
++const one=overrides=>({...core,count:1,rows:[{...base,...overrides}]});
++function compare(p,at=now){const work=protectionWorklist(p,null,at);const rows=buildCommandPositions(null,monitor(p),p,false,at);
++ if(work){const index=new Map(work.rows.map(r=>[r.ticker,r]));for(const row of rows){const detail=index.get(row.symbol);expect(row.public_protection_status).toBe(detail.primary==="UNKNOWN"?"UNVERIFIED":detail.status);expect(row.current_stop).toBe(detail.primary==="BROKER"?detail.nativePrice:null);}}
++ else expect(rows.every(r=>r.public_protection_status==="UNVERIFIED")).toBe(true);
++ return rows;
++}
++test.each([
++ ["fractional-only impossible native coverage",{qty:.5,native_stop_qty:.5}],
++ ["mixed impossible full native coverage",{qty:3.125,native_stop_qty:3.125}],
++ ["missing floor",{ledger_stop:null}],
++ ["below ledger floor",{native_stop_price:1}],
++ ["missing order ID",{native_order_id:null}],
++ ["quantity gap unavailable",{uncovered_qty:null}],
++ ["pending exit",{pending_exit:true}],
++ ["order checked after snapshot",{order_checked_at:"2026-12-21T14:59:31Z"}],
++ ["order checked one microsecond after snapshot",{order_checked_at:"2026-12-21T14:59:30.000001Z"}],
++ ["microsecond beyond strict cutoff",{order_checked_at:"2026-12-21T14:58:29.999999Z"}],
++ ["monitored only missing floor",{status:"MONITORED_ONLY",ledger_stop:null}],
++ ["monitor after snapshot",{status:"MONITORED_ONLY",monitor_at:"2026-12-21T14:59:31Z"}],
++ ["queued but fractional",{status:"BROKER_STOP_QUEUED_CORE_ONLY",qty:.5,native_stop_qty:.5}],
++ ["partial status claims full native",{status:"BROKER_STOP_PARTIAL_QUANTITY"}],
++ ["pending mismatch",{status:"EXIT_PENDING_OR_TRIGGERED",pending_exit:false}],
++])("same shared evidence scope rejects %s",(_label,overrides)=>{const p=one(overrides);expect(protectionWorklist(p,null,now).counts.UNKNOWN).toBe(1);const rows=compare(p);expect(rows[0]).toMatchObject({public_protection_status:"UNVERIFIED",current_stop:null,below_stop:false});});
++
++test("actual producer Core and extended receipts preserve supported statuses, unknown and exact quantities",()=>{
++ const rows=compare(core);expect(rows).toHaveLength(core.count);expect(rows.find(r=>r.symbol==="AAA").current_stop).toBe(9.5);expect(rows.find(r=>r.symbol==="BBB").qty).toBe(3.125);
++ const ext=compare(fixtures.extended,Date.parse("2026-12-21T13:00:00Z"));expect(ext.find(r=>r.symbol==="MMM").public_protection_status).toBe("BROKER_STOP_QUEUED_CORE_ONLY");expect(ext.find(r=>r.symbol==="NNN").current_stop).toBeNull();
++});
++test("one malformed lot does not suppress verified neighbor; exact native boundary unchanged",()=>{
++ const p={...core,rows:[{...base,qty:3.125,native_stop_qty:3.125},...core.rows.slice(1)]};const rows=compare(p);
++ expect(rows.find(r=>r.symbol==="AAA").public_protection_status).toBe("UNVERIFIED");expect(rows.find(r=>r.symbol==="CCC").public_protection_status).toBe("MONITORED_ONLY");
++ expect(compare(one({order_checked_at:"2026-12-21T14:58:30Z"}))[0].public_protection_status).toBe("BROKER_ORDER_OBSERVED");
++});
++
++test("Public position table preserves exact small and mixed quantities instead of rounding them into zero/whole",()=>{
++ const html=renderToString(<PositionHeat positions={[{asset_class:"public_equity",symbol:"TINY",qty:.00001},{asset_class:"public_equity",symbol:"MIX",qty:100.125},{asset_class:"public_equity",symbol:"BAD",qty:"3.1"}]}/>);
++ const body=new DOMParser().parseFromString(html,"text/html");
++ const row=t=>body.querySelector(`a[href="/ticker/${t}"]`).textContent;
++ expect(row("TINY")).toContain("0.00001");expect(row("MIX")).toContain("100.125");expect(row("BAD")).not.toContain("3.1");
++});
++
++test("mounted dashboard cannot show saved native badge when shared worklist flags a fractional native claim unknown",async()=>{
++ jest.useFakeTimers();jest.setSystemTime(now);global.IS_REACT_ACT_ENVIRONMENT=true;axios.defaults.headers.common.Authorization="j125-cross-tab-test";displayResource("/j125-reset").dispose();axios.get.mockReset();axios.post.mockReset();
++ const p=one({qty:3.125,native_stop_qty:3.125}),m=monitor(p);
++ axios.get.mockImplementation(url=>Promise.resolve({data:url===API+"/position_monitor/latest"?m:url===API+"/position_monitor/public_protection"?p:url.includes("/scan/latest")?{results:[]}:url.includes("/activity")?[]:{}}));
++ const host=document.createElement("div");document.body.append(host);const root=createRoot(host);const flush=async()=>{for(let i=0;i<120;i++)await Promise.resolve();};
++ try{await act(async()=>{root.render(<CommandCenterPage/>);await flush();});
++ const hold=host.querySelector('a[href="/ticker/AAA"]'),work=host.querySelector('[data-testid="protection-worklist-row"]');
++ expect(work.textContent).toContain("Mixed whole / fractional shares");expect(work.textContent).toContain("Unverified");expect(hold.textContent).toContain("STOP UNVERIFIED");expect(hold.textContent).not.toContain("SAVED NATIVE");
++ expect(axios.get).toHaveBeenCalledTimes(14);expect(axios.post).not.toHaveBeenCalled();
++ }finally{await act(async()=>{root.unmount();await flush();});host.remove();jest.useRealTimers();}
++});
++
++ test("fractional monitor quantity within old epsilon cannot become full native coverage",()=>{const p=one({});const m=monitor(p);m.equities.positions[0].qty=3.000000001;const row=buildCommandPositions(null,m,p,false,now)[0];expect(row.qty).toBe(3.000000001);expect(row.public_protection_status).toBe("UNVERIFIED");expect(row.current_stop).toBeNull();});
+diff --git a/frontend/src/components/ProtectionWorklist.js b/frontend/src/components/ProtectionWorklist.js
+--- a/frontend/src/components/ProtectionWorklist.js
++++ b/frontend/src/components/ProtectionWorklist.js
+@@ -3,7 +3,7 @@
+ const finite=v=>typeof v==="number"&&Number.isFinite(v)?v:null;
+ const positive=v=>finite(v)>0?v:null;
+ const nonnegative=v=>finite(v)!=null&&v>=0?v:null;
+-const ticker=v=>typeof v==="string"&&/^[A-Z0-9][A-Z0-9.-]{0,23}$/.test(v)?v:null;
++export const protectionTicker=v=>typeof v==="string"&&/^[A-Z0-9][A-Z0-9.-]{0,23}$/.test(v)?v:null;
+ const approx=(a,b)=>Math.abs(a-b)<=1e-8;
+ export const worklistCategories=[
+  ["REVIEW","Review required"],
+@@ -48,18 +48,10 @@
+  }
+  return "Whole/fractional breakdown unknown";
+ }
+-export function protectionWorklist(data,error,now){
+- const observed=verifiedProtectionStamp(data?.observed_at,now);
+- const envelope=!error&&data?.ok===true&&data?.status==="SAVED_EVIDENCE"&&!!observed&&Array.isArray(data?.rows)&&Number.isSafeInteger(data.count)&&data.count===data.rows.length&&["MATCHED_RESPONSE","UNVERIFIED"].includes(data.account_status);
+- if(!envelope)return null;
+- const matched=data.account_status==="MATCHED_RESPONSE",boundReceipt=matched&&typeof data.snapshot_binding==="string"&&/^[0-9a-f]{64}$/.test(data.snapshot_binding);
+- // Preserve the old scope guard: a foreign/unverified account cannot be
+- // promoted to healthy even if the response includes a claimed stop.
+- if(!matched&&data.rows.some(r=>r?.status!=="ACCOUNT_UNVERIFIED"))return null;
+- const ids=new Map();
+- for(const r of data.rows){const t=ticker(r?.ticker);if(t)ids.set(t,(ids.get(t)||0)+1);}
+- const rows=data.rows.map((r,i)=>{
+-  const t=ticker(r?.ticker),identity=t&&ids.get(t)===1,rawStatus=statuses.has(r?.status)?r.status:"UNVERIFIED";
++// Shared per-position evidence classification. Caller establishes the exact
++// envelope, observed clock and unique ticker before asking for a row verdict.
++export function projectProtectionRow(r,i,{t,identity,matched,boundReceipt,observed,now}){
++  const rawStatus=statuses.has(r?.status)?r.status:"UNVERIFIED";
+   const qty=identity?positive(r?.qty):null,kind=quantityKind(qty);
+   const info={
+    key:i,ticker:t,status:rawStatus,primary:"UNKNOWN",note:null,qty,kind,
+@@ -124,6 +116,19 @@
+   }
+   info.note="Saved protection evidence unverified; no coverage conclusion.";
+   return info;
++}
++
++export function protectionWorklist(data,error,now){
++ const observed=verifiedProtectionStamp(data?.observed_at,now);
++ const envelope=!error&&data?.ok===true&&data?.status==="SAVED_EVIDENCE"&&!!observed&&Array.isArray(data?.rows)&&Number.isSafeInteger(data.count)&&data.count===data.rows.length&&["MATCHED_RESPONSE","UNVERIFIED"].includes(data.account_status);
++ if(!envelope)return null;
++ const matched=data.account_status==="MATCHED_RESPONSE",boundReceipt=matched&&typeof data.snapshot_binding==="string"&&/^[0-9a-f]{64}$/.test(data.snapshot_binding);
++ // Preserve the old scope guard: a foreign/unverified account cannot be
++ // promoted to healthy even if the response includes a claimed stop.
++ if(!matched&&data.rows.some(r=>r?.status!=="ACCOUNT_UNVERIFIED"))return null;
++ const ids=new Map();
++ for(const r of data.rows){const t=protectionTicker(r?.ticker);if(t)ids.set(t,(ids.get(t)||0)+1);}
++ const rows=data.rows.map((r,i)=>{const t=protectionTicker(r?.ticker);return projectProtectionRow(r,i,{t,identity:t&&ids.get(t)===1,matched,boundReceipt,observed,now});
+  });
+  const priority=new Map(worklistCategories.map(([key],i)=>[key,i]));
+  rows.sort((a,b)=>priority.get(a.primary)-priority.get(b.primary)||(a.ticker||"").localeCompare(b.ticker||"")||a.key-b.key);
+diff --git a/frontend/src/components/Workbench.test.jsx b/frontend/src/components/Workbench.test.jsx
+--- a/frontend/src/components/Workbench.test.jsx
++++ b/frontend/src/components/Workbench.test.jsx
+@@ -96,7 +96,7 @@
+ }
+ function protection(status="BROKER_ORDER_OBSERVED",overrides={}) {
+   return {ok:true,status:"SAVED_EVIDENCE",observed_at:savedAt,snapshot_binding:binding,account_status:"MATCHED_RESPONSE",count:1,
+-    rows:[{ticker:"SAME",qty:3,status,ledger_stop:9.5,native_stop_price:9.5,native_stop_qty:3,order_checked_at:savedAt,monitor_at:savedAt,...overrides}]};
++    rows:[{ticker:"SAME",qty:3,status,ledger_stop:9.5,native_stop_price:9.5,native_order_id:"receipt-stop-1",native_stop_qty:status==="BROKER_STOP_PARTIAL_QUANTITY"?2:3,uncovered_qty:status==="BROKER_STOP_PARTIAL_QUANTITY"?1:0,pending_exit:false,order_checked_at:savedAt,monitor_at:savedAt,...overrides}]};
+ }
+ 
+ test("Public risk does not borrow Alpaca same-symbol price, stop, risk or quantity", () => {
