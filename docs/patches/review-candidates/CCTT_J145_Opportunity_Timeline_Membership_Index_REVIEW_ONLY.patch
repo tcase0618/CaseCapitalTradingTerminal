@@ -1,0 +1,158 @@
+--- a/backend/services/opportunity_timeline.py
++++ b/backend/services/opportunity_timeline.py
+@@ -91,6 +91,39 @@
+     if rows is None or any(not isinstance(row, dict) or not _ticker(row.get("ticker")) for row in rows):
+         return None
+     return [row for row in rows if row["ticker"] == ticker]
++
++
++class _ScopedMembership:
++    """Request-local validation/index for exactly the displayed event tickers.
++
++    Every row must still pass the original whole-batch validation, even an
++    unrelated one. Duplicate rows and encounter order remain intact. Retain
++    references so an object ID cannot be reused across different source lists.
++    """
++    def __init__(self, tickers):
++        self.tickers = frozenset(tickers)
++        self.cache = {}
++
++    def __call__(self, raw, ticker):
++        if ticker not in self.tickers:
++            return _matching(raw,ticker)
++        key=id(raw)
++        hit=self.cache.get(key)
++        if hit is None:
++            rows=_rows(raw)
++            index={} if rows is not None else None
++            if rows is not None:
++                for row in rows:
++                    name=_ticker(row.get("ticker")) if isinstance(row,dict) else None
++                    if name is None:
++                        index=None
++                        break
++                    if name in self.tickers:
++                        index.setdefault(name,[]).append(row)
++            hit=(raw,index)
++            self.cache[key]=hit
++        index=hit[1]
++        return index.get(ticker,[]) if index is not None else None
+ 
+ 
+ def _scan_context(scan, now):
+@@ -317,7 +350,7 @@
+             "dispatch_quote":quote_stage,"request_timing":timing,"latest_fill":latest,"first_positive_observation":first}
+ 
+ 
+-def _batch_quote(scan, ticker, now):
++def _batch_quote(scan, ticker, now, matching=_matching):
+     receipt=_map(_map(scan.get("execution_summary")).get("equity_freshness"))
+     basis="PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE"
+     if receipt.get("scope")!="PUBLIC_EXECUTION_QUOTE_BATCH":
+@@ -326,7 +359,7 @@
+     if receipt.get("skipped") is True:
+         return _stage("NOT_ATTEMPTED",basis,quote_time=None,response_received_at=None,
+                       age_seconds=None,provider_data_state=None)
+-    rows=_matching(receipt.get("rows"),ticker)
++    rows=matching(receipt.get("rows"),ticker)
+     if rows is None or len(rows)!=1:
+         return _stage("UNVERIFIED",basis,quote_time=None,response_received_at=None,
+                       age_seconds=None,provider_data_state=None)
+@@ -343,11 +376,11 @@
+                   provider_data_state=_label(row.get("provider_data_state")) if valid else None)
+ 
+ 
+-def _timeline_row(event, ctx, scan, route, trade, now):
++def _timeline_row(event, ctx, scan, route, trade, now, matching=_matching):
+     ticker=event.get("ticker")
+-    core=_matching(scan.get("results"),ticker)
+-    qual=_matching(_map(scan.get("strategy_payload")).get("candidates"),ticker)
+-    pm=_matching(_map(scan.get("pm_payload")).get("recommendations"),ticker)
++    core=matching(scan.get("results"),ticker)
++    qual=matching(_map(scan.get("strategy_payload")).get("candidates"),ticker)
++    pm=matching(_map(scan.get("pm_payload")).get("recommendations"),ticker)
+     # Ticker-level batch membership only; the row may be admitted by another
+     # strategy. A PM event never borrows first-seen or lane qualification time.
+     def membership(rows, at, basis):
+@@ -364,7 +397,7 @@
+             "qualification":membership(qual,ctx["qual_at"],"SPECIALIST_BATCH_MEMBERSHIP_NOT_LANE_QUALIFICATION"),
+             "pm":_clock_status(ctx["pm_at"] if pm_bound else None,"EXACT_PM_BATCH_GENERATED_NOT_INDIVIDUAL_APPROVAL"),
+             "equity_route":route if pm_bound else _stage("UNVERIFIED","PM_DECISION_BINDING_UNVERIFIED"),
+-            "batch_quote":_batch_quote(scan,ticker,now) if pm_bound else _stage("UNVERIFIED","PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE",quote_time=None,response_received_at=None,age_seconds=None,provider_data_state=None),
++            "batch_quote":_batch_quote(scan,ticker,now,matching) if pm_bound else _stage("UNVERIFIED","PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE",quote_time=None,response_received_at=None,age_seconds=None,provider_data_state=None),
+             "trade":trade if pm_bound else None,
+             "options_detail_status":"NOT_IMPLEMENTED_IN_V1"}
+ 
+@@ -417,6 +450,8 @@
+             es["status"]="VERIFIED_RETAINED_IMMUTABLE_PACKET"
+             rows=[r for r in manifest if _ticker(r.get("ticker")) and (ticker is None or r["ticker"]==ticker)]
+     visible=rows[:limit]
++    # Single-event drill-down stays on the original low-overhead path.
++    matching=_ScopedMembership(event["ticker"] for event in visible) if len(visible)>1 else _matching
+     selected=[]
+     if manifest is not None:
+         tickers=Counter(r.get("ticker") for r in manifest if _ticker(r.get("ticker")))
+@@ -432,7 +467,7 @@
+                     ids.update(keys)
+         for event in visible:
+             route,oid=_route_result(event,tickers[event["ticker"]]==1,ids)
+-            pm_rows=_matching(_map(scan.get("pm_payload")).get("recommendations"),event["ticker"])
++            pm_rows=matching(_map(scan.get("pm_payload")).get("recommendations"),event["ticker"])
+             if not (pm_rows is not None and len(pm_rows)==1 and ctx["pm_at"]
+                     and (_clock(event.get("observed_at"),now) or datetime.min.replace(tzinfo=timezone.utc))>=ctx["pm_at"]
+                     and pm_rows[0].get("action")==event.get("pm_action")
+@@ -453,7 +488,7 @@
+             route={**route,"trade_binding_status":"AMBIGUOUS" if len(found)>1 else "UNVERIFIED"}
+         elif trade is not None:
+             route={**route,"trade_binding_status":"EXACT"}
+-        trace.append(_timeline_row(event,ctx,scan,route,trade,now))
++        trace.append(_timeline_row(event,ctx,scan,route,trade,now,matching))
+     queue={"preflight":[],"placement":[]}
+     eligible=0
+     for row in trace:
+--- a/backend/tests/test_opportunity_timeline_j116.py
++++ b/backend/tests/test_opportunity_timeline_j116.py
+@@ -292,3 +292,43 @@
+     for name,cycle in [("tf_trades",CYCLE),("scan_results",None),("scan_results","")]:
+         with pytest.raises(ValueError):await store.PostgresCollection(name).opportunity_initial_window(cycle)
+     assert not w.physical and not w.reads
++
++
++@pytest.mark.parametrize("raw", [None, {}, [], [{"ticker":"ABC"}], [{"ticker":"ABC","v":1},{"ticker":"DEF"},{"ticker":"ABC","v":2}], [{"ticker":"ABC"},{"ticker":"bad"}], [{"ticker":"ABC"},None], [{"ticker":"DEF"},{"ticker":""}], [{"ticker":"ABC"}]*10001])
++def test_request_local_membership_matches_original_whole_batch_semantics(raw):
++    ix=o._ScopedMembership(["ABC","DEF","GHI"])
++    for t in ("ABC","DEF","GHI","ABC","XYZ"):
++        assert ix(raw,t)==o._matching(raw,t)
++
++
++def test_request_local_membership_validates_each_batch_once(monkeypatch):
++    original=o._ticker;calls=[]
++    def counted(v):calls.append(v);return original(v)
++    monkeypatch.setattr(o,"_ticker",counted)
++    a=[{"ticker":"ABC","v":i} for i in range(84)]
++    b=[{"ticker":"DEF","v":i} for i in range(40)]
++    match=o._ScopedMembership(["ABC","DEF"])
++    assert [x["v"] for x in match(a,"ABC")]==list(range(84))
++    assert match(a,"DEF")==[]
++    assert len(match(a,"ABC"))==84
++    assert match(b,"ABC")==[]
++    assert len(match(b,"DEF"))==40
++    assert len(calls)==124
++
++
++@pytest.mark.asyncio
++async def test_unrelated_malformed_pm_row_never_allows_partial_valid_pm_binding(monkeypatch):
++    docs=fixture();docs["scan_results"][0]["pm_payload"]["recommendations"].append({"ticker":"invalid"})
++    data,w=await route(monkeypatch,docs)
++    assert all(x["trade"] is None and x["equity_route"]["status"]=="UNVERIFIED" for x in data["events"])
++    assert "tf_trades" not in w.physical
++
++
++@pytest.mark.asyncio
++async def test_duplicate_pm_row_preserves_ambiguity_and_other_ticker_binding(monkeypatch):
++    docs=fixture();pm=docs["scan_results"][0]["pm_payload"]["recommendations"];pm.append(deepcopy(pm[0]))
++    data,w=await route(monkeypatch,docs)
++    a,b,c=data["events"]
++    assert a["trade"] is None and a["equity_route"]["status"]=="UNVERIFIED"
++    assert b["trade"] is not None
++    assert w.reads[-1][1]["public_order_id"]=={"$in":[ORDER_B]}
