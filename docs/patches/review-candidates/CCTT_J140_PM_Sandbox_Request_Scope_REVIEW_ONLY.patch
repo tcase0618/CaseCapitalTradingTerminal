@@ -1,0 +1,217 @@
+diff --git a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+--- a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
++++ b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+@@ -634,3 +634,47 @@
+   expect(optionDecisionCells(replayTitle,"HIST_SCOPE_BAD").at(-1)).toBe("REPLAY UNKNOWN");
+   expect(axios.post).not.toHaveBeenCalled();
+ });
++
++const sandboxReads = () => axios.get.mock.calls.filter(([url]) => url === "/api/portfolio_manager/backtest");
++const sandboxMode = () => [...container.querySelectorAll("label")].find(label=>label.querySelector("span")?.textContent==="MODE")?.querySelector("select");
++const sandboxResult = (scans, matured=1, avg_return=0) => ({summary:{scans,decisions:scans,allocated:0,matured,pending:0,win_rate:matured===0?null:0,avg_return,pnl_usd:0,exit_simulation:{simulated:0,target_hits:0,stop_hits:0}}});
++test("sandbox edits hide old scope and only explicit newer request may publish",async()=>{
++ const first=deferred(),second=deferred();
++ axios.get.mockImplementation(url=>url==="/api/portfolio_manager/backtest"?(sandboxReads().length===1?first.promise:second.promise):Promise.resolve({data:fixture(url)}));
++ await mount();await click("BACKTEST");
++ expect(sandboxReads()).toHaveLength(1);expect(container.textContent).toContain("SANDBOX PENDING");
++ await change(sandboxMode(),"RISK_OFF");
++ expect(sandboxReads()).toHaveLength(1);expect(container.textContent).toContain("RUN SANDBOX FOR SELECTED SETTINGS");
++ expect(container.textContent).toContain("SCANS: UNKNOWN");
++ await click("RUN SANDBOX");expect(sandboxReads()).toHaveLength(2);
++ expect(sandboxReads()[1][1].params.mode).toBe("RISK_OFF");
++ await act(async()=>{second.resolve({data:sandboxResult(22,1,2.5)});await flush()});
++ expect(container.textContent).toContain("SCANS: 22");expect(container.textContent).toContain("AVG RETURN: +2.50%");
++ await act(async()=>{first.resolve({data:sandboxResult(11,1,-9)});await flush()});
++ expect(container.textContent).toContain("SCANS: 22");expect(container.textContent).not.toContain("SCANS: 11");
++ expect(container.textContent).not.toContain("AVG RETURN: -9.00%");expect(axios.post).not.toHaveBeenCalled();
++});
++test("same sandbox scope retains last return during failure; edits never mislabel retained results",async()=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:url==="/api/portfolio_manager/backtest"?sandboxResult(0,0,0):fixture(url)}));
++ await mount();await click("BACKTEST");
++ expect(container.textContent).toContain("SCANS: 0");expect(container.textContent).toContain("MATURED: 0");
++ expect(container.textContent).toContain("AVG RETURN: UNKNOWN");expect(container.textContent).toContain("P/L TEST: +$0.00");
++ const retry=deferred();axios.get.mockImplementation(url=>url==="/api/portfolio_manager/backtest"?retry.promise:Promise.resolve({data:fixture(url)}));
++ await click("RUN SANDBOX");expect(container.textContent).toContain("LAST RETURNED · REFRESHING");
++ await act(async()=>{retry.reject(new Error("offline"));await flush()});expect(container.textContent).toContain("LAST RETURNED · REFRESH FAILED");
++ expect(container.textContent).toContain("SCANS: 0");
++ await change(sandboxMode(),"AGGRESSIVE");expect(container.textContent).toContain("SCANS: UNKNOWN");expect(container.textContent).not.toContain("LAST RETURNED");
++ expect(container.textContent).not.toContain("portfolio_manager/backtest");expect(sandboxReads()).toHaveLength(2);
++ expect(axios.post).not.toHaveBeenCalled();
++});
++test("sandbox auth rollover masks old scope and ignores obsolete failure; measured zero when matured",async()=>{
++ const auth=axios.defaults.headers.common.Authorization;const old=deferred(),fresh=deferred();
++ axios.get.mockImplementation(url=>url==="/api/portfolio_manager/backtest"?(axios.defaults.headers.common.Authorization===auth?old.promise:fresh.promise):Promise.resolve({data:fixture(url)}));
++ await mount();await click("BACKTEST");expect(sandboxReads()).toHaveLength(1);
++ axios.defaults.headers.common.Authorization=auth+"-fresh";await mount();expect(sandboxReads()).toHaveLength(2);
++ await act(async()=>{fresh.resolve({data:sandboxResult(7,3,0)});await flush()});
++ expect(container.textContent).toContain("SCANS: 7");expect(container.textContent).toContain("AVG RETURN: +0.00%");expect(container.textContent).toContain("WIN RATE: 0%");
++ await act(async()=>{old.reject(new Error("obsolete error"));await flush()});
++ expect(container.textContent).toContain("SCANS: 7");expect(container.textContent).not.toContain("portfolio_manager/backtest");
++ expect(axios.post).not.toHaveBeenCalled();
++});
+diff --git a/frontend/src/components/PortfolioManagerPage.jsx b/frontend/src/components/PortfolioManagerPage.jsx
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -63,7 +63,8 @@
+   const [fundTab, setFundTab] = useState("TOTAL");
+   const [learningTab, setLearningTab] = useState("EQUITIES");
+   const [backtestTab, setBacktestTab] = useState("EQUITIES");
+-  const [backtest, setBacktest] = useState(null);
++  const [backtestReceipt, setBacktestReceipt] = useState(null);
++  const [backtestAttempt, setBacktestAttempt] = useState(null);
+   const [optionsBacktest, setOptionsBacktest] = useState(null);
+   const [optionsFundReceipt, setOptionsFundReceipt] = useState(null);
+   // One scoped options read generation, independent of the equity override.
+@@ -84,7 +85,6 @@
+   const [selectedPlDay, setSelectedPlDay] = useState(null);
+   const [rulesets, setRulesets] = useState(null);
+   const [health, setHealth] = useState(null);
+-  const [backtestLoading, setBacktestLoading] = useState(false);
+   const [sandbox, setSandbox] = useState({
+     mode: "BALANCED",
+     equity: "1000",
+@@ -97,10 +97,27 @@
+     starter_rr: "1.3",
+     watch_score: "45",
+   });
++  // Bind displayed sandbox results to the exact normalized GET parameters and
++  // current session, without changing replay rules or automatic cadence.
++  const backtestParams = useMemo(() => {
++    const params = { limit_scans: 120, mode: sandbox.mode };
++    Object.entries(sandbox).forEach(([k, v]) => {
++      if (k !== "mode" && v !== "" && Number.isFinite(Number(v))) params[k] = Number(v);
++    });
++    return params;
++  }, [sandbox]);
++  const backtestScope = JSON.stringify([sessionIdentity, backtestParams]);
++  const backtestScopeRef = useRef(backtestScope);
++  backtestScopeRef.current = backtestScope;
++  const backtestSequence = useRef(0);
++  const backtest = backtestReceipt?.scope === backtestScope ? backtestReceipt.data : null;
++  const backtestStatus = backtestAttempt?.scope === backtestScope ? backtestAttempt.status : "IDLE";
++  const backtestLoading = backtestStatus === "PENDING";
+   const [loading, setLoading] = useState(false);
+   const [readErrors, setReadErrors] = useState({});
+-  const visibleReadErrors = optionsFund ? readErrors : Object.fromEntries(Object.entries(readErrors)
+-    .filter(([source]) => source !== "options/latest" && !source.startsWith("options_desk/")));
++  const visibleReadErrors = Object.fromEntries(Object.entries(readErrors).filter(([source]) =>
++    (source !== "portfolio_manager/backtest" || backtestStatus === "FAILED") &&
++    (optionsFund || (source !== "options/latest" && !source.startsWith("options_desk/")))));
+   const controllers = useRef(new Set());
+   const planSequence = useRef(0);
+   const optionsSequence = useRef(0);
+@@ -112,7 +129,7 @@
+       setPlanReceipt({ scope: planScope, data: pm });
+     }
+   }, [persistedScan.data, mode, override, planScope]);
+-  const backtestAttempted = useRef(false);
++  const backtestAttempted = useRef(null);
+   const calendarAttempted = useRef(false);
+   const readGet = useCallback(async (url, options = {}) => {
+     const { publish = () => true, validate = () => true, ...transportOptions } = options;
+@@ -165,27 +182,25 @@
+   useDisplayRefresh(load);
+ 
+   const loadBacktest = useCallback(async () => {
+-    setBacktestLoading(true);
++    const requestId = ++backtestSequence.current;
++    const publish = () => requestId === backtestSequence.current && backtestScopeRef.current === backtestScope && displaySessionIdentity() === sessionIdentity;
++    setBacktestAttempt({ scope: backtestScope, status: "PENDING" });
+     try {
+-      const params = { limit_scans: 120, mode: sandbox.mode };
+-      Object.entries(sandbox).forEach(([k, v]) => {
+-        if (k === "mode") return;
+-        if (v !== "" && Number.isFinite(Number(v))) params[k] = Number(v);
+-      });
+-      const r = await readGet(`${API}/portfolio_manager/backtest`, { params });
+-      setBacktest(r.data);
++      const r = await readGet(`${API}/portfolio_manager/backtest`, { params: backtestParams, publish });
++      if (publish()) {
++        setBacktestReceipt({ scope: backtestScope, data: r.data });
++        setBacktestAttempt({ scope: backtestScope, status: "SETTLED" });
++      }
+     } catch {
+-      // Leave prior sandbox results visible alongside the read failure.
+-    } finally {
+-      setBacktestLoading(false);
++      if (publish()) setBacktestAttempt({ scope: backtestScope, status: "FAILED" });
+     }
+-  }, [sandbox, readGet]);
++  }, [backtestParams, backtestScope, readGet, sessionIdentity]);
+ 
+   useEffect(() => {
+-    if (subtab !== "BACKTEST" || backtestTab !== "EQUITIES" || backtest || backtestAttempted.current) return;
+-    backtestAttempted.current = true;
++    if (subtab !== "BACKTEST" || backtestTab !== "EQUITIES" || backtestAttempted.current === sessionIdentity) return;
++    backtestAttempted.current = sessionIdentity;
+     loadBacktest();
+-  }, [subtab, backtestTab, backtest, loadBacktest]);
++  }, [subtab, backtestTab, sessionIdentity, loadBacktest]);
+ 
+   useEffect(() => {
+     if (subtab !== "BACKTEST" || backtestTab !== "OPTIONS" || optionsBacktest) return;
+@@ -408,6 +423,7 @@
+         setSandbox={setSandbox}
+         loadBacktest={loadBacktest}
+         loading={backtestLoading}
++        backtestStatus={backtestStatus}
+       />}
+ 
+       {subtab === "TRADE JOURNAL" && <TradeJournalView />}
+@@ -1425,7 +1441,7 @@
+   );
+ }
+ 
+-function BacktestHubView({ active, setActive, equityBacktest, optionsBacktest, sandbox, setSandbox, loadBacktest, loading }) {
++function BacktestHubView({ active, setActive, equityBacktest, optionsBacktest, sandbox, setSandbox, loadBacktest, loading, backtestStatus }) {
+   return (
+     <>
+       <div style={{
+@@ -1462,28 +1478,39 @@
+             setSandbox={setSandbox}
+             loadBacktest={loadBacktest}
+             loading={loading}
++            backtestStatus={backtestStatus}
+           />
+         : <OptionsBacktestView backtest={optionsBacktest} />}
+     </>
+   );
+ }
+ 
+-function PMBacktestView({ backtest, sandbox, setSandbox, loadBacktest, loading }) {
++function PMBacktestView({ backtest, sandbox, setSandbox, loadBacktest, loading, backtestStatus }) {
+   const summary = backtest?.summary || {};
++  const matured = pmOptionCount(summary.matured);
++  const observed = typeof matured === "number" && matured > 0;
++  const rawWin = pmOptionNumber(summary.win_rate);
++  const win = observed && rawWin !== null && rawWin >= 0 && rawWin <= 1 ? rawWin : null;
++  const avg = observed ? pmOptionNumber(summary.avg_return) : null;
++  const pnl = pmOptionNumber(summary.pnl_usd);
++  const resultLabel = backtestStatus === "PENDING" ? (backtest ? "LAST RETURNED · REFRESHING" : "SANDBOX PENDING") :
++    backtestStatus === "FAILED" ? (backtest ? "LAST RETURNED · REFRESH FAILED" : "SANDBOX UNAVAILABLE") :
++    backtest ? "RETURNED REPLAY · SELECTED REQUEST SCOPE" : "RUN SANDBOX FOR SELECTED SETTINGS";
+   const setField = (key, value) => setSandbox(prev => ({ ...prev, [key]: value }));
+   return (
+     <>
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+-        <Stat label="SCANS" value={summary.scans || 0} sub="REPLAYED" color={accent} accentBar />
+-        <Stat label="DECISIONS" value={summary.decisions || 0} sub={`${summary.allocated || 0} ALLOCATED`} color={accent2} />
+-        <Stat label="MATURED" value={summary.matured || 0} sub={`${summary.pending || 0} PENDING`} color="#fbbf24" />
+-        <Stat label="WIN RATE" value={summary.win_rate == null ? "--" : `${(summary.win_rate * 100).toFixed(0)}%`} sub="MATURED ONLY" color={Number(summary.win_rate || 0) >= 0.5 ? "#4ade80" : "#f87171"} />
+-        <Stat label="AVG RETURN" value={`${Number(summary.avg_return || 0) >= 0 ? "+" : ""}${Number(summary.avg_return || 0).toFixed(2)}%`} sub="MATURED ONLY" color={Number(summary.avg_return || 0) >= 0 ? "#4ade80" : "#f87171"} />
+-        <Stat label="P/L TEST" value={`${Number(summary.pnl_usd || 0) >= 0 ? "+" : "-"}$${Math.abs(Number(summary.pnl_usd || 0)).toFixed(2)}`} sub="SANDBOX NOT LIVE" color={Number(summary.pnl_usd || 0) >= 0 ? "#4ade80" : "#f87171"} />
+-        <Stat label="SIM EXITS" value={summary.exit_simulation?.simulated || 0} sub={`${summary.exit_simulation?.target_hits || 0} TARGET / ${summary.exit_simulation?.stop_hits || 0} STOP`} color={accent} />
++        <Stat label="SCANS" value={pmOptionCount(summary.scans)} sub="REPLAYED" color={accent} accentBar />
++        <Stat label="DECISIONS" value={pmOptionCount(summary.decisions)} sub={`${pmOptionCount(summary.allocated)} ALLOCATED`} color={accent2} />
++        <Stat label="MATURED" value={matured} sub={`${pmOptionCount(summary.pending)} PENDING`} color="#fbbf24" />
++        <Stat label="WIN RATE" value={win === null ? "UNKNOWN" : `${(win * 100).toFixed(0)}%`} sub={matured === 0 ? "NO MATURED OUTCOMES" : "MATURED ONLY"} color={win === null ? muted : win >= 0.5 ? "#4ade80" : "#f87171"} />
++        <Stat label="AVG RETURN" value={avg === null ? "UNKNOWN" : `${avg >= 0 ? "+" : ""}${avg.toFixed(2)}%`} sub={matured === 0 ? "NO MATURED OUTCOMES" : "MATURED ONLY"} color={avg === null ? muted : avg >= 0 ? "#4ade80" : "#f87171"} />
++        <Stat label="P/L TEST" value={pnl === null ? "UNKNOWN" : `${pnl >= 0 ? "+" : "-"}$${Math.abs(pnl).toFixed(2)}`} sub="SANDBOX NOT LIVE" color={pnl === null ? muted : pnl >= 0 ? "#4ade80" : "#f87171"} />
++        <Stat label="SIM EXITS" value={pmOptionCount(summary.exit_simulation?.simulated)} sub={`${pmOptionCount(summary.exit_simulation?.target_hits)} TARGET / ${pmOptionCount(summary.exit_simulation?.stop_hits)} STOP`} color={accent} />
+       </div>
+ 
+       <Card title="SANDBOX RULE TESTER" accentColor={accent2}>
++        <div role="status" style={{color:muted,fontSize:11,marginBottom:8}}>{resultLabel} · Saved-scan replay may include retained PM decisions; not a guarantee that every historical decision was recalculated from the selected settings.</div>
+         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 150px), 1fr))", gap: 10 }}>
+           <SandboxSelect label="MODE" value={sandbox.mode} onChange={v => setField("mode", v)} />
+           <SandboxInput label="EQUITY" value={sandbox.equity} onChange={v => setField("equity", v)} />
