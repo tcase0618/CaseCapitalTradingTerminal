@@ -1,0 +1,142 @@
+--- a/backend/services/opportunity_timeline.py
++++ b/backend/services/opportunity_timeline.py
+@@ -382,8 +382,19 @@
+         raise ValueError("Invalid scope")
+     now=now or datetime.now(timezone.utc)
+     db=get_db()
+-    scan_rows,ss=await _source(db,"scan_results",cycle_id)
+-    cycle_rows,cs=await _source(db,"execution_funnel_cycles",cycle_id)
++    # One bounded passive SQL round trip and one pool slot on the normal
++    # path. If that packet fails, retain existing independent-source
++    # semantics via the original bounded sequential reads.
++    try:
++        initial = await db.scan_results.opportunity_initial_window(cycle_id)
++        scan_rows,cycle_rows = initial["scan_results"],initial["execution_funnel_cycles"]
++        if not isinstance(scan_rows,list) or not isinstance(cycle_rows,list) or len(scan_rows)>2 or len(cycle_rows)>2:
++            raise ValueError("Invalid opportunity initial packet")
++        ss={"status":"RETAINED_WINDOW","rows":len(scan_rows)}
++        cs={"status":"RETAINED_WINDOW","rows":len(cycle_rows)}
++    except Exception:
++        scan_rows,ss=await _source(db,"scan_results",cycle_id)
++        cycle_rows,cs=await _source(db,"execution_funnel_cycles",cycle_id)
+     sources={"scan":ss,"funnel_cycle":cs,"funnel_events":{"status":"NOT_REQUESTED","rows":None},
+              "public_trades":{"status":"NOT_REQUESTED","rows":None}}
+     scan=scan_rows[0] if len(scan_rows)==1 and _map(scan_rows[0]).get("cycle_id")==cycle_id else {}
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -928,6 +928,37 @@
+                 f"select payload from cc_collection_snapshots where collection=$1 and ({predicate}) "
+                 f"offset ${len(params)-1} limit ${len(params)}",*params)
+         return [_decode_payload(row) for row in rows]
++
++    async def opportunity_initial_window(self, cycle_id):
++        """Two bounded exact-cycle collections in one passive acquisition.
++
++        Preserve each collection's original two-row ambiguity limit. This is
++        one SQL statement rather than two concurrent pool acquisitions; no
++        schema initialization, reconnect, broker, or unrelated collection.
++        """
++        if self.name != "scan_results" or not isinstance(cycle_id, str) or not cycle_id.strip():
++            raise ValueError("Invalid opportunity initial scope")
++        if not schema_ready() or _pool is None:
++            raise RuntimeError("Opportunity storage unavailable")
++        pool = _pool
++        params = ["scan_results", "execution_funnel_cycles"]
++        predicate, exact = _sql_filter({"cycle_id": cycle_id}, params)
++        if not exact:
++            raise RuntimeError("Opportunity scope not SQL bounded")
++        _read_stats["reads"] += 1
++        async with pool.acquire() as conn:
++            rows = await conn.fetch(
++                f"(select collection, payload from cc_collection_snapshots where collection=$1 and ({predicate}) limit 2) "
++                f"union all (select collection, payload from cc_collection_snapshots where collection=$2 and ({predicate}) limit 2)",
++                *params,
++            )
++        grouped = {"scan_results": [], "execution_funnel_cycles": []}
++        for row in rows:
++            name = row["collection"]
++            if name not in grouped or len(grouped[name]) >= 2:
++                raise ValueError("Opportunity initial scope exceeded")
++            grouped[name].append(_decode_payload(row))
++        return grouped
+ 
+     async def opportunity_read_window(self, cycle_id, *, order_ids=None):
+         """Exact bounded passive display read; never initialize/reconnect storage.
+--- a/backend/tests/test_opportunity_timeline_j116.py
++++ b/backend/tests/test_opportunity_timeline_j116.py
+@@ -66,9 +66,32 @@
+             "tf_trades":[trade("ABC",ORDER_A,"STARTER",False),trade("DEF",ORDER_B,"ACCUMULATE",True)]}
+ 
+ 
++class TimelineWire(Wire):
++    """Record physical batch requests separately from logical collection reads."""
++    def __init__(self,m,docs,fail=None):
++        super().__init__(m,docs,fail);self.physical=[];self.initial_sql=None
++    async def fetch(self,sql,*params):
++        if "union all" not in sql:
++            self.physical.append(params[0]);return await super().fetch(sql,*params)
++        self.physical.append("initial_batch");self.initial_sql=(sql,params)
++        assert params[:2]==("scan_results","execution_funnel_cycles")
++        assert sql.count("limit 2")==2
++        q=self.q.get()
++        assert q=={"cycle_id":CYCLE}
++        if self.fail in params[:2]:raise RuntimeError("synthetic batch failure")
++        rows=[]
++        for name in params[:2]:
++            self.reads.append((name,deepcopy(q)))
++            rows.extend({"collection":name,"payload":deepcopy(v)} for _,v in self.docs.get(name,[]) if store._matches(v,q))
++            # Mimic exact per-branch SQL LIMIT 2.
++            existing=[x for x in rows if x["collection"]!=name]
++            rows=existing+[x for x in rows if x["collection"]==name][:2]
++        return rows
++
++
+ async def route(monkeypatch,docs=None,*,path=None,fail=None,status=200,offline=False):
+     if docs is None:docs=fixture()
+-    w=Wire(monkeypatch,docs,fail)
++    w=TimelineWire(monkeypatch,docs,fail)
+     monkeypatch.setattr(store,"_schema_ready",not offline)
+     # Explicitly fail any pool initializer; the new passive route must not use it.
+     init=AsyncMock(side_effect=AssertionError("no initialize"));monkeypatch.setattr(store,"init_schema",init)
+@@ -231,3 +254,41 @@
+     assert all(r["trade"] is None for r in data["events"])
+     assert data["events"][0]["equity_route"]["status"]=="SUBMITTED"
+     assert data["display_receipt"]["status"]=="PARTIAL"
++
++
++@pytest.mark.asyncio
++async def test_initial_exact_bound_pair_one_physical_read_no_other_scope(monkeypatch):
++    data,w=await route(monkeypatch)
++    assert w.physical==["initial_batch","execution_funnel_events","tf_trades"]
++    assert len(w.reads)==4
++    sql,params=w.initial_sql
++    assert "collection=$1" in sql and "collection=$2" in sql and sql.count("limit 2")==2
++    assert "union all" in sql and sql.count("payload #>")>=2
++    assert data["display_receipt"]["status"]=="OBSERVED_SCOPE_ONLY"
++
++
++@pytest.mark.asyncio
++async def test_initial_batch_failure_preserves_independent_source_outage(monkeypatch):
++    data,w=await route(monkeypatch,fail="execution_funnel_cycles")
++    assert w.physical==["initial_batch","scan_results","execution_funnel_cycles"]
++    assert data["display_receipt"]["source_receipts"]["funnel_cycle"]["status"]=="UNAVAILABLE"
++    assert data["batch"]["core"]["status"]=="OBSERVED"
++    assert data["events"]==[] and data["display_receipt"]["matched_pm_events"] is None
++
++
++@pytest.mark.asyncio
++async def test_initial_batch_retains_ambiguous_scan_without_trade_binding(monkeypatch):
++    docs=fixture();docs["scan_results"]+=deepcopy(docs["scan_results"])*3
++    data,w=await route(monkeypatch,docs)
++    assert w.physical==["initial_batch","execution_funnel_events"]
++    assert data["display_receipt"]["source_receipts"]["scan"]=={"status":"AMBIGUOUS","rows":2}
++    assert all(x["trade"] is None for x in data["events"])
++
++
++@pytest.mark.asyncio
++async def test_invalid_initial_scope_does_not_acquire_pool(monkeypatch):
++    w=TimelineWire(monkeypatch,fixture())
++    monkeypatch.setattr(store,"_schema_ready",True)
++    for name,cycle in [("tf_trades",CYCLE),("scan_results",None),("scan_results","")]:
++        with pytest.raises(ValueError):await store.PostgresCollection(name).opportunity_initial_window(cycle)
++    assert not w.physical and not w.reads
