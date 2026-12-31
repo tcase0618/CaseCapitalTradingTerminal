@@ -1,0 +1,191 @@
+--- a/frontend/src/components/SystemDiagnosticReceipt.js
++++ b/frontend/src/components/SystemDiagnosticReceipt.js
+@@ -1,3 +1,5 @@
++import { canonicalUtcReceiptClock, browserUtcReceiptClock } from "./UtcReceiptClock";
++
+ export function passiveDiagnostic(data, failed=false, now=Date.now()) {
+   const time=Date.parse(data?.generated_at);
+   if (failed || data?.display_receipt?.basis !== "PASSIVE_DIAGNOSTICS" ||
+@@ -27,3 +29,28 @@
+     return rows.length===1 && rows[0].ok===true;
+   });
+ }
++
++export function scanTimingDisplay(status, failed=false, now=Date.now()) {
++  const receipt = status?.scan_status_receipt;
++  const db = status?.bot?.db_available;
++  const empty = status => ({status, observed_at:null, started_at:null, candidate_ready_at:null, candidate_ready_duration_sec:null, bot_state_clock_match:"UNKNOWN", results_count:null, pre_filter_passed:null, claude_cache_hits:null});
++  if (failed) return empty("READ FAILED");
++  const observed = canonicalUtcReceiptClock(receipt?.observed_at);
++  if (receipt?.scope !== "LATEST_RETAINED_CORE_SCAN_NOT_EXECUTION" ||
++      receipt?.execution_authority !== false ||
++      receipt?.duration_basis !== "RECORDED_START_TO_CANDIDATE_READY_NOT_SAVE_OR_FILL" ||
++      typeof db !== "boolean" || !observed || observed > browserUtcReceiptClock(now)) return empty("UNVERIFIED");
++  if (db === false) return receipt.status === "UNAVAILABLE" ? {...empty("UNAVAILABLE"),observed_at:observed} : empty("UNVERIFIED");
++  if (["NO_RETAINED_SCAN","UNVERIFIED_CLOCK"].includes(receipt.status)) return {...empty(receipt.status),observed_at:observed};
++  if (!["RETAINED_SCAN","RETAINED_CLOCK_ONLY"].includes(receipt.status)) return empty("UNVERIFIED");
++  const start=canonicalUtcReceiptClock(receipt.started_at), ready=canonicalUtcReceiptClock(receipt.candidate_ready_at);
++  if (!start || !ready || start>ready || ready>observed) return empty("UNVERIFIED");
++  const duration=receipt.candidate_ready_duration_sec;
++  if (receipt.status==="RETAINED_SCAN" && (!Number.isFinite(duration) || duration<0 || Math.abs(duration-(Date.parse(ready)-Date.parse(start))/1000)>0.013)) return empty("UNVERIFIED");
++  if (receipt.status==="RETAINED_CLOCK_ONLY" && duration!==null) return empty("UNVERIFIED");
++  const mirror = ["MATCH","MISMATCH","UNKNOWN"].includes(receipt.bot_state_clock_match) ? receipt.bot_state_clock_match : "UNKNOWN";
++  const count = key => Number.isSafeInteger(receipt.counts?.[key]) && receipt.counts[key]>=0 ? receipt.counts[key] : null;
++  return {status:receipt.status, observed_at:observed, started_at:start, candidate_ready_at:ready,
++    candidate_ready_duration_sec:receipt.status==="RETAINED_SCAN"?duration:null,bot_state_clock_match:mirror,
++    results_count:count("results_count"), pre_filter_passed:count("pre_filter_passed"), claude_cache_hits:count("claude_cache_hits")};
++}
+--- a/frontend/src/components/SettingsPage.jsx
++++ b/frontend/src/components/SettingsPage.jsx
+@@ -1,7 +1,6 @@
+-import { canonicalUtcReceiptClock, browserUtcReceiptClock } from "./UtcReceiptClock";
+ import { diagnosticDarkHorse } from "./DarkHorseDisplay";
+ import { diagnosticXFactorCount } from "./XFactorDisplay";
+-import { passiveDiagnostic, terminalDataLoaded } from "./SystemDiagnosticReceipt";
++import { passiveDiagnostic, terminalDataLoaded, scanTimingDisplay } from "./SystemDiagnosticReceipt";
+ import { useEffect, useRef, useState } from "react";
+ import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import axios from "axios";
+@@ -27,30 +26,6 @@
+ const safeClock = value => typeof value === "string" && Number.isFinite(Date.parse(value)) &&
+   Date.parse(value) <= Date.now() ? new Date(value).toISOString() : null;
+ const responsiveColumns = width => `repeat(auto-fit, minmax(min(${width}px, 100%), 1fr))`;
+-function scanTimingDisplay(diagnostics, failed) {
+-  const receipt = diagnostics?.status?.scan_status_receipt;
+-  const db = diagnostics?.status?.bot?.db_available;
+-  const empty = status => ({status, observed_at:null, started_at:null, candidate_ready_at:null, candidate_ready_duration_sec:null, bot_state_clock_match:"UNKNOWN", results_count:null});
+-  if (failed) return empty("READ FAILED");
+-  const observed = canonicalUtcReceiptClock(receipt?.observed_at);
+-  if (receipt?.scope !== "LATEST_RETAINED_CORE_SCAN_NOT_EXECUTION" ||
+-      receipt?.execution_authority !== false ||
+-      receipt?.duration_basis !== "RECORDED_START_TO_CANDIDATE_READY_NOT_SAVE_OR_FILL" ||
+-      typeof db !== "boolean" || !observed || observed > browserUtcReceiptClock(Date.now())) return empty("UNVERIFIED");
+-  if (db === false) return receipt.status === "UNAVAILABLE" ? {...empty("UNAVAILABLE"),observed_at:observed} : empty("UNVERIFIED");
+-  if (["NO_RETAINED_SCAN","UNVERIFIED_CLOCK"].includes(receipt.status)) return {...empty(receipt.status),observed_at:observed};
+-  if (!["RETAINED_SCAN","RETAINED_CLOCK_ONLY"].includes(receipt.status)) return empty("UNVERIFIED");
+-  const start=canonicalUtcReceiptClock(receipt.started_at), ready=canonicalUtcReceiptClock(receipt.candidate_ready_at);
+-  if (!start || !ready || start>ready || ready>observed) return empty("UNVERIFIED");
+-  const duration=receipt.candidate_ready_duration_sec;
+-  if (receipt.status==="RETAINED_SCAN" && (!Number.isFinite(duration) || duration<0 || Math.abs(duration-(Date.parse(ready)-Date.parse(start))/1000)>0.013)) return empty("UNVERIFIED");
+-  if (receipt.status==="RETAINED_CLOCK_ONLY" && duration!==null) return empty("UNVERIFIED");
+-  const mirror = ["MATCH","MISMATCH","UNKNOWN"].includes(receipt.bot_state_clock_match) ? receipt.bot_state_clock_match : "UNKNOWN";
+-  const count=receipt.counts?.results_count;
+-  return {status:receipt.status, observed_at:observed, started_at:start, candidate_ready_at:ready,
+-    candidate_ready_duration_sec:receipt.status==="RETAINED_SCAN"?duration:null,bot_state_clock_match:mirror,
+-    results_count:Number.isSafeInteger(count)&&count>=0?count:null};
+-}
+ 
+ 
+ function useSettingsDisplay(path, setter) {
+@@ -136,7 +111,7 @@
+   const diagnosticsDisplay = useSettingsDisplay("/desktop/diagnostics", setDiagnostics);
+   const diagnosticHealth = passiveDiagnostic(diagnostics?.health, Boolean(diagnosticsDisplay.error));
+   const dataLoaded = !diagnosticsDisplay.error && terminalDataLoaded(diagnostics);
+-  const scanTiming = scanTimingDisplay(diagnostics, Boolean(diagnosticsDisplay.error));
++  const scanTiming = scanTimingDisplay(diagnostics?.status, Boolean(diagnosticsDisplay.error));
+   const updateDisplay = useSettingsDisplay("/desktop/update_strategy", setUpdateStrategy);
+   const researchDisplay = useSettingsDisplay("/research/dashboard?limit_scans=180", setResearch);
+   const telegramDisplay = useSettingsDisplay("/telegram/events?limit=20", setTelegramOps);
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -1,3 +1,4 @@
++import { scanTimingDisplay } from "./SystemDiagnosticReceipt";
+ import { spreadResearchEvidence } from "./SpreadResearchEvidence";
+ import { squeezeEvidence, rankSavedSqueezeRows } from "./SqueezeEvidence";
+ import { kronosBattleReceipt } from "./KronosBattleReceipt";
+@@ -332,8 +333,11 @@
+   };
+ 
+   const totalSignalsFired = results.reduce((acc, r) => acc + (r.signals?.length || 0), 0);
+-  const cacheRate = scan?.pre_filter_passed
+-    ? Math.round((scan.claude_cache_hits / scan.pre_filter_passed) * 100) : 0;
++  // This receipt describes the independently loaded persisted scan, not necessarily the table currently shown.
++  const scanTiming = scanTimingDisplay(displayStates["/status"]?.data === status ? status : null,statusFailed);
++  const cacheRate = scanTiming.pre_filter_passed > 0 && scanTiming.claude_cache_hits !== null &&
++    scanTiming.claude_cache_hits <= scanTiming.pre_filter_passed
++    ? Math.round(100 * scanTiming.claude_cache_hits / scanTiming.pre_filter_passed) : null;
+ 
+   // Bottom callouts
+   const topPick = results[0];
+@@ -417,6 +421,16 @@
+                 <div style={{ fontSize: 9, color: muted, marginTop: 5, letterSpacing: "0.12em" }}>{c.sub}</div>
+               </div>
+             ))}
++          </div>
++
++          <div data-testid="scanner-persisted-timing" style={{padding:"8px 20px",display:"flex",flexWrap:"wrap",gap:"8px 20px",fontSize:10,color:labelLight,borderBottom:hairline}}>
++            <span style={{color:accent}}>LATEST PERSISTED CORE RECEIPT · {scanTiming.status}</span>
++            <span>START UTC {scanTiming.started_at ?? "UNKNOWN"}</span>
++            <span>CANDIDATE READY UTC {scanTiming.candidate_ready_at ?? "UNKNOWN"}</span>
++            <span>ELAPSED {scanTiming.candidate_ready_duration_sec === null ? "UNKNOWN" : `${scanTiming.candidate_ready_duration_sec.toFixed(2)} s`}</span>
++            <span>MIRROR {scanTiming.bot_state_clock_match}</span>
++            <span>OBSERVED UTC {scanTiming.observed_at ?? "UNKNOWN"}</span>
++            <span>Independent of displayed table · not save completion or scan-to-fill</span>
+           </div>
+ 
+           <SourceCoverageWorklist key={session} scan={displayStates["/scan/latest"]?.data===scan?scan:null} error={!!displayStates["/scan/latest"]?.error}/>
+@@ -776,8 +790,8 @@
+             display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10,
+           }}>
+             <div style={{ display: "flex", flexWrap: "wrap", gap: 20, fontSize: 8, color: dim, letterSpacing: "0.06em" }}>
+-              <span>SCANS {scan?.results?.length || 0}</span>
+-              <span>CACHE {cacheRate}%</span>
++              <span data-testid="scanner-persisted-row-count">PERSISTED ROWS {scanTiming.results_count ?? "UNKNOWN"}</span>
++              <span data-testid="scanner-persisted-cache-rate">PERSISTED CACHE {cacheRate === null ? "UNKNOWN" : `${cacheRate}%`}</span>
+               <span>MODEL CLAUDE-HAIKU-4-5</span>
+               <span>VERSION 3.1.0</span>
+             </div>
+--- a/frontend/src/components/ScannerDisplay.test.jsx
++++ b/frontend/src/components/ScannerDisplay.test.jsx
+@@ -809,3 +809,51 @@
+   expect(section.textContent).toContain("GOVERNMENT CONTRACT FEED · UNKNOWN");
+   expect(section.textContent).toContain("UNAVAILABLE");
+ });
++
++
++const savedTiming = overrides => ({bot:{db_available:true},scan_status_receipt:{scope:"LATEST_RETAINED_CORE_SCAN_NOT_EXECUTION",execution_authority:false,
++ duration_basis:"RECORDED_START_TO_CANDIDATE_READY_NOT_SAVE_OR_FILL",status:"RETAINED_SCAN",observed_at:"2026-10-08T13:44:00Z",
++ started_at:"2026-10-08T13:40:00Z",candidate_ready_at:"2026-10-08T13:40:03Z",candidate_ready_duration_sec:3,
++ bot_state_clock_match:"MISMATCH",counts:{results_count:26,pre_filter_passed:30,claude_cache_hits:15},...overrides}});
++
++test("scanner shows independent persisted timing and counts, not the displayed table result count",async()=>{
++ fixtures["/status"]=savedTiming({});
++ await act(async()=>{root.render(<Dashboard/>);await flush();});
++ const panel=container.querySelector('[data-testid="scanner-persisted-timing"]');
++ expect(panel.textContent).toContain("ELAPSED 3.00 s");
++ expect(panel.textContent).toContain("MIRROR MISMATCH");
++ expect(panel.textContent).toContain("not save completion or scan-to-fill");
++ expect(container.querySelector('[data-testid="scanner-persisted-row-count"]').textContent).toBe("PERSISTED ROWS 26");
++ expect(container.querySelector('[data-testid="scanner-persisted-cache-rate"]').textContent).toBe("PERSISTED CACHE 50%");
++ expect(resources.size).toBe(11);
++});
++
++test("scanner never turns a missing timing receipt or failed status read into zero rows or cache",async()=>{
++ fixtures["/status"]={bot:{db_available:true}};
++ fixtures["/scan/latest"]={results:[],pre_filter_passed:0,claude_cache_hits:0};
++ await act(async()=>{root.render(<Dashboard/>);await flush();});
++ const panel=()=>container.querySelector('[data-testid="scanner-persisted-timing"]').textContent;
++ const rows=()=>container.querySelector('[data-testid="scanner-persisted-row-count"]').textContent;
++ const cache=()=>container.querySelector('[data-testid="scanner-persisted-cache-rate"]').textContent;
++ expect(panel()).toContain("UNVERIFIED"); expect(rows()).toBe("PERSISTED ROWS UNKNOWN"); expect(cache()).toBe("PERSISTED CACHE UNKNOWN");
++ const s=resources.get("/api/status").state;
++ s.data=savedTiming({counts:{results_count:0,pre_filter_passed:30,claude_cache_hits:0}});
++ await act(async()=>{jest.advanceTimersByTime(15000);await flush();});
++ expect(rows()).toBe("PERSISTED ROWS 0"); expect(cache()).toBe("PERSISTED CACHE 0%");
++ s.error=new Error("unavailable");
++ await act(async()=>{jest.advanceTimersByTime(15000);await flush();});
++ expect(panel()).toContain("READ FAILED"); expect(rows()).toBe("PERSISTED ROWS UNKNOWN"); expect(cache()).toBe("PERSISTED CACHE UNKNOWN");
++});
++
++test("scanner refuses impossible cache rates and timing evidence while retaining independently loaded rows",async()=>{
++ fixtures["/status"]=savedTiming({counts:{results_count:2,pre_filter_passed:1,claude_cache_hits:2},candidate_ready_duration_sec:4});
++ await act(async()=>{root.render(<Dashboard/>);await flush();});
++ expect(container.querySelector('[data-testid="scanner-persisted-timing"]').textContent).toContain("UNVERIFIED");
++ expect(container.querySelector('[data-testid="scanner-persisted-cache-rate"]').textContent).toBe("PERSISTED CACHE UNKNOWN");
++ expect(container.querySelector('[data-testid="result-row-AAA"]')).not.toBeNull();
++ const s=resources.get("/api/status").state;
++ s.data=savedTiming({counts:{results_count:2,pre_filter_passed:1,claude_cache_hits:2}});
++ await act(async()=>{jest.advanceTimersByTime(15000);await flush();});
++ expect(container.querySelector('[data-testid="scanner-persisted-timing"]').textContent).toContain("ELAPSED 3.00 s");
++ expect(container.querySelector('[data-testid="scanner-persisted-cache-rate"]').textContent).toBe("PERSISTED CACHE UNKNOWN");
++});
