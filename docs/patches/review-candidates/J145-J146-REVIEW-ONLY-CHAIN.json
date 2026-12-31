@@ -1,0 +1,44 @@
+{
+  "kind": "REVIEW_ONLY_ORDERED_CHAIN_EXTENSION",
+  "parent_chain": {
+    "path": "docs/patches/review-candidates/J141-J144B-REVIEW-ONLY-CHAIN.json",
+    "commit": "236a3ac1446aa7f8b9f6714db5cf7127059b20f9",
+    "blob": "8de26a7400fe81e93133386a420529987d0e4912"
+  },
+  "parent_source": "7cc0bf9c6874af92e0e330bf941fe6cb499d143e921a26b0d324f5358eb1819f",
+  "patches": [
+    {
+      "release": "J145",
+      "path": "docs/patches/review-candidates/CCTT_J145_Opportunity_Timeline_Membership_Index_REVIEW_ONLY.patch",
+      "commit": "fba0a834541f997e425c4484df8d561ace5784f3",
+      "blob": "961a67ef9384d8e78fade73c072165a808a16613",
+      "sha256": "19a5b66df7510b0893d23c0ce12a8012c12f7747a2045cc4d7db405e0335683f",
+      "source_sha256": "9f77b897fd9e0ebccc6fca157961f249cd730d0cc0d914704312a81ae47a54df",
+      "handoff_commit": "3f7dbf36ac4ae2bd48bd50e63969dc3997bd0236"
+    },
+    {
+      "release": "J146",
+      "path": "docs/patches/review-candidates/CCTT_J146_Audit_Logs_Session_Clock_REVIEW_ONLY.patch",
+      "commit": "c7bbcf77f487753d3ccec896ec4c0cb5f0fb9425",
+      "blob": "df82b87097086b743b395b3c207a3320eba7d457",
+      "sha256": "9e7c037f5b59df09d7d2a3070dedef86194e47715308892aef40af33202212c4",
+      "source_sha256": "17b15d1f72e161d924ec41a4c6eaf4fbc25857a6bf54b7d6b5d724ae91876cf7",
+      "handoff_commit": "f74730762ec99ea1910b7111ecc92badb846f265"
+    }
+  ],
+  "verified": "Both exact immutable GitHub bodies matched local bytes and independently applied from J144B to the exact tested 1019-file stage digests.",
+  "validation": {
+    "backend": {
+      "passed": 5888,
+      "skipped": 16,
+      "deselected": 154,
+      "subtests": 128
+    },
+    "frontend": {
+      "passed": 1629,
+      "suites": 79,
+      "optimized_build": "compiled, source maps disabled"
+    }
+  },
+  "release_boundary": "Review only. No main/VPS or broker changes. J144B real PostgreSQL and J130 onward physical browser gates remain unverified; J144 parallel prototype excluded."
+}
