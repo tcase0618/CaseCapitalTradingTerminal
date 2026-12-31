@@ -1,0 +1,538 @@
+diff --git a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+--- a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
++++ b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+@@ -423,3 +423,140 @@
+   expect(governanceCard("EQUITIES").textContent).toContain("RULESET IDUNKNOWN");
+   expect(axios.post).not.toHaveBeenCalled();
+ });
++
++const optionsEndpoints=["/api/portfolio_manager/options/latest","/api/options_desk/account","/api/options_desk/positions","/api/options_desk/orders"];
++const fundOptionsCalls=()=>axios.get.mock.calls.filter(([url])=>optionsEndpoints.includes(url)).map(([url,config])=>[url,config.timeout]);
++const expectedFundCalls=()=>optionsEndpoints.map(url=>[url,20000]);
++const fundNow=()=>new Date().toISOString();
++const fundRoute={ok:true,paper_only:true};
++const fundAccount=(equity,buying="0",extra={})=>({ok:true,configured:true,paper_only:true,route:fundRoute,account:{status:"ACTIVE",equity,buying_power:buying},
++  account_fetch_receipt:{status:"VERIFIED",http_status:200,observed_at:fundNow()},...extra});
++const fundPositions=(rows,receipt={})=>({configured:true,route:fundRoute,positions:rows,position_fetch_receipt:{status:"VERIFIED",http_status:200,observed_at:fundNow(),returned_rows:rows.length,...receipt}});
++const fundOrders=(rows,receipt={})=>({configured:true,route:fundRoute,orders:rows,order_fetch_receipt:{status:"VERIFIED",http_status:200,observed_at:fundNow(),returned_rows:rows.length,status_filter:"all",requested_limit:100,...receipt}});
++const fundPolicy={mode:"grind_flat_until_expectancy_proven",max_risk_usd:1000,max_risk_pct:0.05,flat_grind_budget_usd:125,daily_premium_cap_usd:4000};
++const fundPlan=(ticker,policies=[fundPolicy])=>{
++  const stamp=fundNow(),candidates=policies.map((policy,i)=>({ticker,candidate_id:ticker+"-"+i,route:"OPTION",display_only:true,manual_fire_ready:null,scan_finished_at:stamp,generated_at:stamp,risk_policy:policy}));
++  return {generated_at:stamp,scan_finished_at:stamp,snapshot_receipt:{status:"RETAINED_MATCH",display_only:true,latest_scan_finished_at:stamp,retained_scan_finished_at:stamp,observed_at:stamp},
++    candidates,summary:{total:candidates.length,option:candidates.length,equity:0,both:0,pass:0,ready:null}};
++};
++const fundMock=values=>axios.get.mockImplementation(url=>Promise.resolve({data:values[optionsEndpoints.indexOf(url)]??fixture(url)}));
++const fundSection=title=>[...container.querySelectorAll("section")].find(node=>node.querySelector("h2")?.textContent===title)?.textContent;
++const brokerInfo=()=>fundSection("OPTIONS FUND RULES + HEALTH");
++test("options fund pending and 200 unavailable receipts are not missing keys, OK reason or verified zero",async()=>{
++  const reads=optionsEndpoints.map(()=>deferred());
++  axios.get.mockImplementation(url=>optionsEndpoints.includes(url)?reads[optionsEndpoints.indexOf(url)].promise:Promise.resolve({data:fixture(url)}));
++  await mount();await click("OPTIONS");
++  expect(brokerInfo()).toContain("BROKER READACCOUNT PENDING");
++  expect(brokerInfo()).toContain("REASONAwaiting broker receipt");
++  expect(brokerInfo()).toContain("MAX RISK (RETAINED)UNKNOWN / UNKNOWN");
++  expect(brokerInfo()).not.toContain("$400");
++  expect(brokerInfo()).not.toContain("KEYS MISSING");expect(brokerInfo()).not.toContain("REASONOK");
++  expect(fundSection("OPTIONS OPEN POSITIONS")).toContain("Options positions pending.");
++  await act(async()=>{
++    reads[0].resolve({data:{candidates:[],summary:{},snapshot_receipt:{status:"UNAVAILABLE",display_only:true}}});
++    reads[1].resolve({data:{ok:false,configured:true,paper_only:true,route:fundRoute,reason:"alpaca_http_503"}});
++    reads[2].resolve({data:fundPositions([],{status:"UNAVAILABLE",returned_rows:null})});
++    reads[3].resolve({data:fundOrders([],{status:"UNAVAILABLE",returned_rows:null})});await flush();
++  });
++  expect(container.textContent).toContain("OPEN POS: -");
++  expect(fundSection("OPTIONS OPEN POSITIONS")).toContain("Options positions unavailable.");
++  expect(fundSection("OPTIONS ORDERS")).toContain("Options orders unavailable.");
++  expect(brokerInfo()).toContain("REASONalpaca_http_503");expect(brokerInfo()).not.toContain("KEYS MISSING");
++  expect(fundOptionsCalls()).toEqual(expectedFundCalls());expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("options fund actual returned paper balance, verified empty lists and retained 1000/5% policy preserve zeros",async()=>{
++  fundMock([fundPlan("REAL",[{...fundPolicy,flat_grind_budget_usd:0,daily_premium_cap_usd:0},{...fundPolicy,flat_grind_budget_usd:175,daily_premium_cap_usd:0}]),fundAccount("0"),fundPositions([]),fundOrders([])]);
++  await mount();
++  expect(container.textContent).toContain("OPTIONS FUND: $0.00");expect(container.textContent).toContain("TOTAL FUND CAPITAL: $1000.00");
++  expect(container.textContent).toContain("TOTAL PLANNED RISK: --");
++  await click("OPTIONS");
++  expect(container.textContent).toContain("OPTIONS EQUITY: $0.00");expect(container.textContent).toContain("BUYING POWER: $0.00");expect(container.textContent).toContain("OPEN POS: 0");
++  expect(brokerInfo()).toContain("MAX RISK (RETAINED)$1000.00 / 5.0%");
++  expect(brokerInfo()).toContain("FLAT BUDGET RANGE (RETAINED)$0.00 – $175.00");
++  expect(brokerInfo()).toContain("DAILY PREMIUM CAP (RETAINED)$0.00");
++  expect(brokerInfo()).toContain("POLICY SCOPESAVED CANDIDATES ONLY");
++  expect(fundSection("OPTIONS OPEN POSITIONS")).toContain("No open options positions in returned scope.");
++  expect(fundSection("OPTIONS ORDERS")).toContain("No options orders in returned scope.");
++  expect(fundOptionsCalls()).toEqual(expectedFundCalls());expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("retained risk policy zero remains zero; missing or conflicting policy is unknown without substituting legacy thresholds",async()=>{
++  fundMock([fundPlan("ZERO",[{...fundPolicy,max_risk_usd:0,max_risk_pct:0,flat_grind_budget_usd:0}]),fundAccount(1000),fundPositions([]),fundOrders([])]);
++  await mount();await click("OPTIONS");
++  expect(brokerInfo()).toContain("MAX RISK (RETAINED)$0.00 / 0.0%");
++  expect(brokerInfo()).toContain("FLAT BUDGET RANGE (RETAINED)$0.00");
++  fundMock([fundPlan("MIXED",[{...fundPolicy,max_risk_usd:1000,flat_grind_budget_usd:undefined},{...fundPolicy,max_risk_usd:2000,max_risk_pct:undefined}]),fundAccount(1000),fundPositions([]),fundOrders([])]);
++  await click("REFRESH OPTIONS FUND");
++  expect(brokerInfo()).toContain("MAX RISK (RETAINED)UNKNOWN / UNKNOWN");expect(brokerInfo()).toContain("FLAT BUDGET RANGE (RETAINED)UNKNOWN");
++  expect(brokerInfo()).not.toContain("$400.00 / 2.0%");
++  expect(fundOptionsCalls()).toEqual([...expectedFundCalls(),...expectedFundCalls()]);expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("malformed or nonverified broker receipts with present values cannot donate paper capital or counts",async()=>{
++  const invalidAccount=fundAccount("20000","999",{account_fetch_receipt:{status:"UNVERIFIED",http_status:200,observed_at:fundNow()}});
++  fundMock([fundPlan("MISSING"),invalidAccount,fundPositions([{symbol:"OLD"}],{returned_rows:2}),fundOrders([],{status_filter:"open"})]);
++  await mount();
++  expect(container.textContent).toContain("OPTIONS FUND: --");expect(container.textContent).toContain("TOTAL FUND CAPITAL: --");
++  await click("OPTIONS");expect(container.textContent).toContain("OPTIONS EQUITY: --");expect(container.textContent).toContain("BUYING POWER: --");
++  expect(container.textContent).toContain("OPEN POS: -");expect(brokerInfo()).toContain("BROKER READACCOUNT UNVERIFIED");
++  expect(fundSection("OPTIONS OPEN POSITIONS")).toContain("Options positions unavailable.");
++  expect(fundSection("OPTIONS ORDERS")).toContain("Options orders unavailable.");
++  expect(container.textContent).not.toContain("$20000.00");expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("manual options refresh keeps last broker group explicitly retained until all same-attempt reads settle",async()=>{
++  fundMock([fundPlan("OLD_PLAN"),fundAccount("20000"),fundPositions([{symbol:"OLD_POSITION"}]),fundOrders([{symbol:"OLD_POSITION",id:"old-order"}])]);
++  await mount();await click("OPTIONS");
++  expect(container.textContent).toContain("OLD_POSITION");expect(container.textContent).toContain("OPTIONS EQUITY: $20000.00");
++  const reads=optionsEndpoints.map(()=>deferred());
++  axios.get.mockImplementation(url=>optionsEndpoints.includes(url)?reads[optionsEndpoints.indexOf(url)].promise:Promise.resolve({data:fixture(url)}));
++  axios.get.mockClear();await click("REFRESH OPTIONS FUND");
++  await act(async()=>{reads[0].resolve({data:fundPlan("NEW_PLAN")});reads[1].resolve({data:fundAccount("30000")});
++    reads[2].resolve({data:fundPositions([{symbol:"NEW_POSITION"}])});await flush();});
++  expect(container.textContent).toContain("LAST RETURNED BROKER GROUP · REFRESHING");
++  expect(container.textContent).toContain("OLD_POSITION");expect(container.textContent).not.toContain("NEW_POSITION");
++  expect(container.textContent).not.toContain("$30000.00");
++  await click("TOTAL");expect(container.textContent).toContain("TOTAL FUND CAPITAL: --");await click("OPTIONS");
++  await act(async()=>{reads[3].resolve({data:fundOrders([],{status:"UNAVAILABLE",returned_rows:null})});await flush();});
++  expect(container.textContent).toContain("OPTIONS EQUITY: $30000.00");expect(container.textContent).toContain("NEW_POSITION");
++  expect(container.textContent).not.toContain("OLD_POSITION");expect(fundSection("OPTIONS ORDERS")).toContain("Options orders unavailable.");
++  expect(fundOptionsCalls()).toEqual(expectedFundCalls());expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("scope rollover hides settled paper account and retained plan on first commit; obsolete refresh cannot publish",async()=>{
++  fundMock([fundPlan("SCOPE_A"),fundAccount("20000"),fundPositions([{symbol:"A_POSITION"}]),fundOrders([{symbol:"A_POSITION",id:"old-order"}])]);
++  const authA=axios.defaults.headers.common.Authorization;
++  const paints=[];
++  function Capture({scope}){React.useLayoutEffect(()=>{paints.push({scope,text:container.textContent});},[scope]);return <PortfolioManagerPage/>;}
++  await act(async()=>{root.render(<Capture scope="A"/>);await flush();});await click("OPTIONS");
++  expect(container.textContent).toContain("A_POSITION");expect(container.textContent).toContain("SCOPE_A");
++  const old=optionsEndpoints.map(()=>deferred()),fresh=optionsEndpoints.map(()=>deferred());
++  axios.get.mockImplementation(url=>optionsEndpoints.includes(url)?(axios.defaults.headers.common.Authorization===authA?old:fresh)[optionsEndpoints.indexOf(url)].promise:Promise.resolve({data:fixture(url)}));
++  await click("REFRESH OPTIONS FUND");
++  axios.defaults.headers.common.Authorization=authA+"-B";axios.get.mockClear();
++  await act(async()=>{root.render(<Capture scope="B"/>);await flush();});
++  const first=paints.find(p=>p.scope==="B").text;
++  expect(first).not.toContain("A_POSITION");expect(first).not.toContain("SCOPE_A");expect(first).not.toContain("$20000.00");
++  expect(fundOptionsCalls()).toEqual(expectedFundCalls());
++  const oldValues=[fundPlan("OBSOLETE"),fundAccount("55555"),fundPositions([{symbol:"OBSOLETE_POSITION"}]),fundOrders([])];
++  await act(async()=>{old.forEach((entry,i)=>entry.resolve({data:oldValues[i]}));await flush();});
++  expect(container.textContent).not.toContain("OBSOLETE");expect(container.textContent).not.toContain("$55555.00");
++  const freshValues=[fundPlan("SCOPE_B"),fundAccount("12345"),fundPositions([{symbol:"B_POSITION"}]),fundOrders([])];
++  await act(async()=>{fresh.forEach((entry,i)=>entry.resolve({data:freshValues[i]}));await flush();});
++  expect(container.textContent).toContain("SCOPE_B");expect(container.textContent).toContain("B_POSITION");expect(container.textContent).toContain("$12345.00");
++  expect(container.textContent).not.toContain("A_POSITION");expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("missing keys is shown only when the actual route reports that reason; non-paper capital is withheld",async()=>{
++  const missing={ok:false,configured:false,paper_only:true,route:{ok:false,reason:"missing_options_alpaca_keys"},reason:"missing_options_alpaca_keys"};
++  fundMock([fundPlan("NO_KEYS"),missing,fundPositions([],{status:"UNAVAILABLE",returned_rows:null}),fundOrders([],{status:"UNAVAILABLE",returned_rows:null})]);
++  await mount();await click("OPTIONS");expect(brokerInfo()).toContain("BROKER READKEYS MISSING");
++  expect(brokerInfo()).toContain("REASONmissing_options_alpaca_keys");
++  const nonpaper=fundAccount("98765","123",{paper_only:false,route:{ok:true,paper_only:false}});
++  fundMock([fundPlan("NONPAPER"),nonpaper,{...fundPositions([]),route:nonpaper.route},{...fundOrders([]),route:nonpaper.route}]);
++  await click("REFRESH OPTIONS FUND");
++  expect(brokerInfo()).toContain("BROKER READNON-PAPER ROUTE");expect(brokerInfo()).toContain("BASENOT PAPER");
++  expect(container.textContent).toContain("OPTIONS EQUITY: --");expect(container.textContent).not.toContain("$98765.00");
++  expect(container.textContent).toContain("OPEN POS: -");expect(axios.post).not.toHaveBeenCalled();
++});
+diff --git a/frontend/src/components/PortfolioManagerPage.jsx b/frontend/src/components/PortfolioManagerPage.jsx
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -65,10 +65,17 @@
+   const [backtestTab, setBacktestTab] = useState("EQUITIES");
+   const [backtest, setBacktest] = useState(null);
+   const [optionsBacktest, setOptionsBacktest] = useState(null);
+-  const [optionsPlan, setOptionsPlan] = useState(null);
+-  const [optionsAccount, setOptionsAccount] = useState(null);
+-  const [optionsPositions, setOptionsPositions] = useState(null);
+-  const [optionsOrders, setOptionsOrders] = useState(null);
++  const [optionsFundReceipt, setOptionsFundReceipt] = useState(null);
++  // One scoped options read generation, independent of the equity override.
++  const optionsFund = optionsFundReceipt?.scope === sessionIdentity ? optionsFundReceipt : null;
++  const optionsPlan = optionsFund?.plan ?? null;
++  const optionsAccount = optionsFund?.account ?? null;
++  const optionsPositions = optionsFund?.positions ?? null;
++  const optionsOrders = optionsFund?.orders ?? null;
++  const optionsReadStatus = {
++    plan: optionsFund?.planStatus ?? "PENDING",
++    broker: optionsFund?.brokerStatus ?? "PENDING",
++  };
+   const [plCalendar, setPlCalendar] = useState(null);
+   const [plCalendarLoading, setPlCalendarLoading] = useState(false);
+   const today = useMemo(() => new Date(), []);
+@@ -92,8 +99,11 @@
+   });
+   const [loading, setLoading] = useState(false);
+   const [readErrors, setReadErrors] = useState({});
++  const visibleReadErrors = optionsFund ? readErrors : Object.fromEntries(Object.entries(readErrors)
++    .filter(([source]) => source !== "options/latest" && !source.startsWith("options_desk/")));
+   const controllers = useRef(new Set());
+   const planSequence = useRef(0);
++  const optionsSequence = useRef(0);
+   const persistedScan = useDisplayResource(`${API}/scan/latest`, 30000);
+   useEffect(() => {
+     const scan = persistedScan.data;
+@@ -185,12 +195,6 @@
+   }, [subtab, backtestTab, optionsBacktest, readGet]);
+ 
+   useEffect(() => {
+-    readGet(`${API}/portfolio_manager/options/latest`)
+-      .then(r => setOptionsPlan(r.data))
+-      .catch(() => setOptionsPlan(null));
+-  }, [readGet]);
+-
+-  useEffect(() => {
+     readGet(`${API}/portfolio_manager/rulesets`)
+       .then(r => setRulesets(r.data))
+       .catch(() => setRulesets(null));
+@@ -228,20 +232,48 @@
+     setSelectedPlDay(rows.slice().reverse().find(row => dateParts(row.date).month === plMonth && dateParts(row.date).year === plYear) || null);
+   }, [subtab, plCalendar, plMonth, plYear]);
+ 
++  const loadOptionsFund = useCallback(async (manual = false) => {
++    const request = ++optionsSequence.current;
++    const current = () => request === optionsSequence.current && displaySessionIdentity() === sessionIdentity;
++    const update = patch => {
++      if (current()) setOptionsFundReceipt(previous => current() && previous?.scope === sessionIdentity && previous?.request === request
++        ? { ...previous, ...patch }
++        : previous);
++    };
++    setOptionsFundReceipt(previous => ({
++      ...(previous?.scope === sessionIdentity ? previous : {}),
++      scope: sessionIdentity, request, planStatus: "PENDING", brokerStatus: "PENDING",
++    }));
++    setReadErrors(previous => ({ ...previous, "options/latest": null,
++      "options_desk/account": null, "options_desk/positions": null, "options_desk/orders": null }));
++    // Preserve mount's independently arriving plan and the existing coherent
++    // broker group; the explicit refresh continues to await all four reads.
++    const read = path => readGet(`${API}${path}`, { publish: current })
++      .then(r => ({ data: r.data, failed: false }))
++      .catch(() => ({ data: null, failed: true }));
++    const planRead = read("/portfolio_manager/options/latest");
++    const brokerRead = Promise.all([
++      read("/options_desk/account"), read("/options_desk/positions"), read("/options_desk/orders"),
++    ]);
++    const planPatch = result => result.failed ? { planStatus: "FAILED" } : { plan: result.data, planStatus: "SETTLED" };
++    const brokerPatch = ([account, positions, orders]) => ({
++      account: optionsFundAccount(account.data),
++      positions: optionsFundList(positions.data, "positions"),
++      orders: optionsFundList(orders.data, "orders"),
++      brokerStatus: "SETTLED",
++    });
++    if (manual) {
++      const [planResult, brokerResult] = await Promise.all([planRead, brokerRead]);
++      update({ ...planPatch(planResult), ...brokerPatch(brokerResult) });
++    } else {
++      await Promise.all([planRead.then(result => update(planPatch(result))), brokerRead.then(result => update(brokerPatch(result)))]);
++    }
++  }, [readGet, sessionIdentity]);
++
+   useEffect(() => {
+-    let cancelled = false;
+-    Promise.all([
+-      readGet(`${API}/options_desk/account`).catch(e => ({ data: { ok: false, reason: e.message } })),
+-      readGet(`${API}/options_desk/positions`).catch(() => ({ data: null })),
+-      readGet(`${API}/options_desk/orders`).catch(() => ({ data: null })),
+-    ]).then(([accountRes, positionsRes, ordersRes]) => {
+-      if (cancelled) return;
+-      setOptionsAccount(accountRes.data);
+-      if (Array.isArray(positionsRes.data?.positions)) setOptionsPositions(pmRows(positionsRes.data.positions));
+-      if (Array.isArray(ordersRes.data?.orders)) setOptionsOrders(pmRows(ordersRes.data.orders));
+-    });
+-    return () => { cancelled = true; };
+-  }, [readGet]);
++    loadOptionsFund();
++    return () => { optionsSequence.current += 1; };
++  }, [loadOptionsFund]);
+ 
+   const rows = useMemo(() => {
+     const all = pmRows(plan?.recommendations);
+@@ -296,8 +328,8 @@
+       <style>{pmResponsiveCss}</style>
+       <PublicProtection />
+       <DailyPnL />
+-      {Object.values(readErrors).some(Boolean) && <div role="alert" style={{ color: "#f87171", padding: 12, border: hairline, marginBottom: 16 }}>
+-        Display unavailable: {Object.entries(readErrors).filter(([, value]) => value).map(([source]) => source).join(", ")}. Last successful data retained where available.
++      {Object.values(visibleReadErrors).some(Boolean) && <div role="alert" style={{ color: "#f87171", padding: 12, border: hairline, marginBottom: 16 }}>
++        Display unavailable: {Object.entries(visibleReadErrors).filter(([, value]) => value).map(([source]) => source).join(", ")}. Last successful data retained where available.
+       </div>}
+       {!plan && <div role="status" style={{ color: muted, marginBottom: 10 }}>
+         {planScope === null ? "PM PLAN UNAVAILABLE FOR SELECTED SCOPE · Enter a positive finite equity override or leave blank."
+@@ -349,19 +381,8 @@
+         refreshHealth={() => {
+           readGet(`${API}/system/health`).then(r => setHealth(passiveDiagnostic(r.data))).catch(() => setHealth(null));
+         }}
+-        refreshOptions={() => {
+-          Promise.all([
+-            readGet(`${API}/portfolio_manager/options/latest`).catch(() => ({ data: null })),
+-            readGet(`${API}/options_desk/account`).catch(e => ({ data: { ok: false, reason: e.message } })),
+-            readGet(`${API}/options_desk/positions`).catch(() => ({ data: null })),
+-            readGet(`${API}/options_desk/orders`).catch(() => ({ data: null })),
+-          ]).then(([planRes, accountRes, positionsRes, ordersRes]) => {
+-            if (planRes.data) setOptionsPlan(planRes.data);
+-            setOptionsAccount(accountRes.data);
+-            if (Array.isArray(positionsRes.data?.positions)) setOptionsPositions(pmRows(positionsRes.data.positions));
+-            if (Array.isArray(ordersRes.data?.orders)) setOptionsOrders(pmRows(ordersRes.data.orders));
+-          });
+-        }}
++        optionsReadStatus={optionsReadStatus}
++        refreshOptions={() => loadOptionsFund(true)}
+       />}
+ 
+       {subtab === "P/L CALENDAR" && <PMCalendarView
+@@ -412,19 +433,23 @@
+   optionsAccount,
+   optionsPositions,
+   optionsOrders,
++  optionsReadStatus,
+   refreshRules,
+   refreshHealth,
+   refreshOptions,
+ }) {
+-  const optionSummary = optionsPlan?.summary || {};
++  const optionSummary = { ...optionsPlan?.summary, ready: null };
+   const optionAccount = optionsAccount?.account || {};
+   const equityBasis = pmNumber(summary.equity_basis);
+-  const optionEquity = pmNumber(optionAccount.equity ?? optionsPlan?.options_equity_basis);
++  // The retained options plan's sizing basis is not a broker balance.
++  // During a coherent broker-group refresh, keep the old display but do not
++  // combine it with a newer equity receipt as if both were current.
++  const optionEquity = optionsReadStatus.broker === "SETTLED" ? pmNumber(optionAccount.equity) : NaN;
+   const totalCapital = equityBasis + optionEquity;
+   const plannedEquityRisk = pmNumber(summary.planned_risk);
+-  const optionReadyRisk = !optionsPlan?.snapshot_receipt?.display_only && Array.isArray(optionsPlan?.candidates) ? pmRows(optionsPlan.candidates)
+-    .filter(c => c.manual_fire_ready)
+-    .reduce((acc, c) => acc + pmNumber(c.risk_budget), 0) : NaN;
++  // This endpoint returns retained display-only snapshots, never a current
++  // executable risk allocation. Even a legacy "ready" row cannot set it.
++  const optionReadyRisk = NaN;
+   const totalSummary = {
+     equityBasis,
+     optionEquity,
+@@ -440,6 +465,7 @@
+     planAvailable: !!plan,
+     health,
+     optionsAccount,
++    optionsReadStatus,
+   };
+   return (
+     <>
+@@ -499,6 +525,7 @@
+           rulesetsError={rulesetsError}
+           health={health}
+           refreshOptions={refreshOptions}
++          optionsReadStatus={optionsReadStatus}
+         />
+       )}
+     </>
+@@ -624,7 +651,7 @@
+           <PlanRow k="EQUITIES PLANNED RISK" v={pmMoney(equityRisk)} color={accent2} />
+           <PlanRow k="OPTIONS READY RISK" v={pmMoney(optionRisk)} color={accent} />
+           <PlanRow k="RISK / TOTAL CAPITAL" v={fmtPct(riskPct)} color={riskPct <= 3 ? "#4ade80" : riskPct <= 5 ? "#fbbf24" : "#f87171"} />
+-          <PlanRow k="OPTIONS OPEN POSITIONS" v={data.optionsPositions?.length ?? "-"} />
++          <PlanRow k="OPTIONS OPEN POSITIONS" v={data.optionsPositions == null ? "-" : data.optionsReadStatus?.broker === "PENDING" ? `${data.optionsPositions.length} · LAST RETURNED` : data.optionsPositions.length} />
+         </Card>
+ 
+         <Card title="TOTAL PM ROUTING" accentColor={accent2}>
+@@ -637,10 +664,11 @@
+         </Card>
+ 
+         <Card title="TOTAL SYSTEM CHECK" accentColor={fundReady ? "#4ade80" : "#f87171"}>
++          <PlanRow k="OPTIONS BROKER READ" v={optionsFundReadLabel(data.optionsReadStatus?.broker, data.optionsAccount)} />
+           <PlanRow k="PM DIAGNOSTIC" v={diagnostic(data.health?.ready_for_pm)} color={accent2} />
+           <PlanRow k="TRADE FLOOR DIAGNOSTIC" v={diagnostic(data.health?.ready_for_trade_floor)} color={accent2} />
+-          <PlanRow k="OPTIONS CONNECTION" v={diagnostic(data.optionsAccount?.ok)} color={accent2} />
+-          <PlanRow k="OPTIONS PAPER" v={data.optionsAccount?.paper_only === true ? "YES" : data.optionsAccount?.paper_only === false ? "NO" : "UNKNOWN"} color={accent2} />
++          <PlanRow k="OPTIONS CONNECTION" v={diagnostic(data.optionsReadStatus?.broker === "SETTLED" ? data.optionsAccount?.ok : null)} color={accent2} />
++          <PlanRow k="OPTIONS PAPER" v={data.optionsReadStatus?.broker !== "SETTLED" ? "UNKNOWN" : data.optionsAccount?.paper_only === true ? "YES" : data.optionsAccount?.paper_only === false ? "NO" : "UNKNOWN"} color={accent2} />
+           <PlanRow k="LATEST SCAN" v={data.health?.database?.latest_scan_at || "--"} color={accent2} />
+         </Card>
+       </div>
+@@ -649,7 +677,7 @@
+ }
+ 
+ function EquitiesFundView({ plan, optionsPlan, rows, filter, setFilter, summary, exposure, regime, rulesets, rulesetsError, health, refreshRules, refreshHealth }) {
+-  const routeSummary = optionsPlan?.summary || {};
++  const routeSummary = { ...optionsPlan?.summary, ready: null };
+   return (
+     <>
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+@@ -812,24 +840,98 @@
+   );
+ }
+ 
+-function OptionsFundView({ optionsPlan, optionsAccount, positions, orders, rulesets, rulesetsError, health, refreshOptions }) {
+-  const summary = optionsPlan?.summary || {};
++// Options fund reads are observations of its intended paper route, never
++// execution authorization. The actual wrappers may return [] on an outage.
++const fundRecord = value => value != null && typeof value === "object" && !Array.isArray(value);
++const fundText = value => typeof value === "string" && value.trim() ? value : null;
++const fundPaperRoute = payload => payload?.configured === true && payload?.route?.ok === true && payload.route.paper_only === true;
++function optionsFundAccount(payload) {
++  const configured = typeof payload?.configured === "boolean" ? payload.configured : null;
++  const paper = payload?.route?.ok === true && typeof payload.paper_only === "boolean" && payload.paper_only === payload.route.paper_only
++    ? payload.paper_only : null;
++  const receipt = payload?.account_fetch_receipt;
++  const verified = payload?.ok === true && configured === true && paper !== null && !payload.error &&
++    receipt?.status === "VERIFIED" && receipt.http_status === 200 && receiptClock(receipt.observed_at) && fundText(payload.account?.status);
++  const reason = fundText(payload?.reason) || fundText(payload?.route?.reason) ||
++    (verified ? paper ? "Account receipt verified · not execution authorization" : "Non-paper route · paper fund balance withheld" : "Account receipt unavailable or unverified");
++  return {
++    ok: verified ? true : payload?.ok === false ? false : null,
++    configured, paper_only: paper, reason,
++    account: verified && paper === true && fundPaperRoute(payload) ? payload.account : null,
++    verifiedPaper: Boolean(verified && paper === true && fundPaperRoute(payload)),
++  };
++}
++function optionsFundList(payload, kind) {
++  const positions = kind === "positions";
++  const rows = payload?.[kind], receipt = payload?.[positions ? "position_fetch_receipt" : "order_fetch_receipt"];
++  if (!fundPaperRoute(payload) || payload.ok === false || payload.error || receipt?.status !== "VERIFIED" ||
++      receipt.http_status !== 200 || !receiptClock(receipt.observed_at) || !Array.isArray(rows) ||
++      !Number.isInteger(receipt.returned_rows) || receipt.returned_rows < 0 || receipt.returned_rows !== rows.length ||
++      (!positions && (receipt.status_filter !== "all" || receipt.requested_limit !== 100 || rows.length > 100)) ||
++      !rows.every(row => fundRecord(row) && fundText(row.symbol) && (positions || fundText(row.id))) ||
++      new Set(rows.map(row => positions ? row.symbol : row.id)).size !== rows.length) return null;
++  return rows;
++}
++function optionsFundReadLabel(status, account) {
++  if (status === "PENDING") return account ? "LAST RETURNED · REFRESHING" : "ACCOUNT PENDING";
++  if (account?.configured === false && account?.reason === "missing_options_alpaca_keys") return "KEYS MISSING";
++  if (account?.verifiedPaper === true) return "SEPARATE PAPER · RETURNED";
++  if (account?.paper_only === false) return "NON-PAPER ROUTE";
++  return account?.ok === false ? "ACCOUNT READ FAILED" : "ACCOUNT UNVERIFIED";
++}
++const reportedRiskMoney = value => value == null ? "UNKNOWN" : pmMoney(value);
++function retainedOptionsRiskPolicy(plan) {
++  const unknown = {maxRisk:null,maxPct:null,dailyCap:null,mode:null,flatRange:"UNKNOWN"};
++  const receipt = plan?.snapshot_receipt, rows = plan?.candidates;
++  // The actual producer returns retained candidates only. No policy field
++  // is a current execution threshold; require one unambiguous saved scope.
++  if (receipt?.display_only !== true || !["RETAINED_MATCH","RETAINED_STALE"].includes(receipt.status) ||
++      !receiptClock(receipt.observed_at) || !receiptClock(plan?.generated_at) || !receiptClock(plan?.scan_finished_at) ||
++      !receiptClock(receipt.latest_scan_finished_at) || receipt.retained_scan_finished_at !== plan.scan_finished_at ||
++      Date.parse(plan.generated_at) < Date.parse(plan.scan_finished_at) || Date.parse(plan.generated_at) > Date.parse(receipt.observed_at) ||
++      (receipt.status === "RETAINED_MATCH") !== (Date.parse(receipt.latest_scan_finished_at) === Date.parse(plan.scan_finished_at)) ||
++      !Array.isArray(rows) || !rows.length ||
++      plan?.summary?.total !== rows.length || !rows.every(row => fundRecord(row) && fundText(row.candidate_id) &&
++        row.display_only === true && receiptClock(row.scan_finished_at) && receiptClock(row.generated_at) &&
++        Date.parse(row.scan_finished_at) === Date.parse(plan.scan_finished_at) &&
++        Date.parse(row.generated_at) >= Date.parse(row.scan_finished_at) && Date.parse(row.generated_at) <= Date.parse(plan.generated_at) &&
++        fundRecord(row.risk_policy)) ||
++      new Set(rows.map(row => row.candidate_id)).size !== rows.length) return unknown;
++  const number = (value, max=Infinity) => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= max ? value : null;
++  const consistent = (key,max) => {
++    const values = rows.map(row => number(row.risk_policy[key],max));
++    return values.every(value => value !== null && value === values[0]) ? values[0] : null;
++  };
++  const modes = rows.map(row => fundText(row.risk_policy.mode));
++  const flat = rows.map(row => number(row.risk_policy.flat_grind_budget_usd));
++  const flatRange = flat.every(value => value !== null)
++    ? (Math.min(...flat) === Math.max(...flat) ? reportedRiskMoney(flat[0]) : `${reportedRiskMoney(Math.min(...flat))} – ${reportedRiskMoney(Math.max(...flat))}`) : "UNKNOWN";
++  return {maxRisk:consistent("max_risk_usd"),maxPct:consistent("max_risk_pct",1),
++    dailyCap:consistent("daily_premium_cap_usd"),mode:modes.every(value=>value!==null&&value===modes[0])?modes[0]:null,flatRange};
++}
++
++function OptionsFundView({ optionsPlan, optionsAccount, positions, orders, rulesets, rulesetsError, health, refreshOptions, optionsReadStatus }) {
++  const summary = { ...optionsPlan?.summary, ready: null };
+   const candidates = pmRows(optionsPlan?.candidates);
+   const account = optionsAccount?.account || {};
+-  const riskPolicy = candidates.find(c => c.risk_policy)?.risk_policy || {};
+-  const optionsHealthOk = Boolean(optionsAccount?.ok && optionsAccount?.paper_only);
++  const riskPolicy = retainedOptionsRiskPolicy(optionsPlan);
++  const optionsHealthOk = optionsReadStatus.broker === "SETTLED" && optionsAccount?.ok === true && optionsAccount?.paper_only === true;
++  const accountLabel = optionsFundReadLabel(optionsReadStatus.broker,optionsAccount);
++  const accountReason = optionsReadStatus.broker === "PENDING" ? (optionsAccount ? "Last returned account · refreshing" : "Awaiting broker receipt")
++    : optionsAccount?.reason || "No diagnostic reason reported";
+   return (
+     <>
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+-        <Stat label="OPTIONS EQUITY" value={pmMoney(account.equity)} sub={optionsAccount?.configured ? "SEPARATE PAPER" : "KEYS MISSING"} color={accent} accentBar />
+-        <Stat label="BUYING POWER" value={pmMoney(account.buying_power)} sub={String(account.status || "UNKNOWN").toUpperCase()} color={optionsHealthOk ? "#4ade80" : muted} />
++        <Stat label="OPTIONS EQUITY" value={pmMoney(account.equity)} sub={accountLabel} color={accent} accentBar />
++        <Stat label="BUYING POWER" value={pmMoney(account.buying_power)} sub={optionsReadStatus.broker === "PENDING" ? (optionsAccount ? "LAST RETURNED · REFRESHING" : "ACCOUNT PENDING") : String(account.status || "UNKNOWN").toUpperCase()} color={optionsHealthOk ? "#4ade80" : muted} />
+         <Stat label="CANDIDATES" value={summary.total ?? "UNKNOWN"} sub={`${summary.ready ?? "UNKNOWN"} MANUAL READY`} color={accent2} />
+         <Stat label="OPTION" value={summary.option ?? "UNKNOWN"} sub="PM ROUTED" color={accent} />
+         <Stat label="BOTH" value={summary.both ?? "UNKNOWN"} sub="HIGH CONVICTION" color="#4ade80" />
+-        <Stat label="OPEN POS" value={positions?.length ?? "-"} sub={`${orders?.length ?? "-"} ORDERS`} color="#fbbf24" />
++        <Stat label="OPEN POS" value={positions?.length ?? "-"} sub={`${orders?.length ?? "-"} RETURNED ORDERS${optionsReadStatus.broker === "PENDING" && optionsAccount ? " · LAST RETURNED" : ""}`} color="#fbbf24" />
+       </div>
+ 
+       <Card title="OPTIONS FUND ROUTING" accentColor={accent2}>
++        <div role="status" style={{color:muted,fontSize:11,marginBottom:8}}>{optionsReadStatus.plan === "PENDING" ? (optionsPlan ? "LAST RETAINED OPTIONS PLAN · REFRESHING" : "OPTIONS PLAN PENDING") : optionsReadStatus.plan === "FAILED" ? (optionsPlan ? "LAST RETAINED OPTIONS PLAN · REFRESH FAILED" : "OPTIONS PLAN UNAVAILABLE") : "RETURNED OPTIONS PLAN · RESEARCH ONLY"}</div>
+         {optionsPlan?.snapshot_receipt?.display_only && <div role="status">RETAINED QUEUE · {optionsPlan.snapshot_receipt.status} · {optionsPlan.generated_at || "SCAN TIME UNKNOWN"} · Not current execution approval.</div>}
+         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 160px), 1fr))", gap: 10 }}>
+           <RouteTile label="EQUITY ONLY" value={summary.equity ?? "UNKNOWN"} color={accent2} />
+@@ -845,17 +947,18 @@
+           <OptionsDecisionTable rows={candidates} />
+         </Card>
+         <Card title="OPTIONS FUND RULES + HEALTH" accentColor={optionsHealthOk ? "#4ade80" : "#f87171"}>
+-          <PlanRow k="ACCOUNT CONNECTION" v={diagnostic(optionsAccount?.ok)} color={accent2} />
+-          <PlanRow k="BASE" v={optionsAccount?.paper_only === true ? "PAPER ONLY" : optionsAccount?.paper_only === false ? "NOT PAPER" : "UNKNOWN"} color={optionsAccount?.paper_only == null ? muted : optionsAccount.paper_only ? accent2 : "#f87171"} />
+-          <PlanRow k="MAX RISK" v={`$${Number(riskPolicy.max_risk_usd || 400).toFixed(0)} / ${Number((riskPolicy.max_risk_pct || 0.02) * 100).toFixed(1)}%`} color="#fbbf24" />
+-          <PlanRow k="SCOUT RISK" v={`$${Number(riskPolicy.scout_risk_usd || 100).toFixed(0)}`} />
+-          <PlanRow k="STARTER RISK" v={`$100-$${Number(riskPolicy.starter_risk_usd || 175).toFixed(0)}`} />
+-          <PlanRow k="STANDARD RISK" v={`$${Number(riskPolicy.standard_risk_usd || 250).toFixed(0)}`} />
+-          <PlanRow k="HIGH CONVICTION" v={`$${Number(riskPolicy.max_risk_usd || 400).toFixed(0)}`} />
++          <PlanRow k="ACCOUNT CONNECTION" v={diagnostic(optionsReadStatus.broker === "SETTLED" ? optionsAccount?.ok : null)} color={accent2} />
++          <PlanRow k="BASE" v={optionsReadStatus.broker !== "SETTLED" ? "UNKNOWN" : optionsAccount?.paper_only === true ? "PAPER ONLY" : optionsAccount?.paper_only === false ? "NOT PAPER" : "UNKNOWN"} color={optionsAccount?.paper_only == null ? muted : optionsAccount.paper_only ? accent2 : "#f87171"} />
++          <PlanRow k="BROKER READ" v={accountLabel} />
++          <PlanRow k="MAX RISK (RETAINED)" v={`${reportedRiskMoney(riskPolicy.maxRisk)} / ${riskPolicy.maxPct == null ? "UNKNOWN" : (riskPolicy.maxPct * 100).toFixed(1)+"%"}`} color="#fbbf24" />
++          <PlanRow k="FLAT BUDGET RANGE (RETAINED)" v={riskPolicy.flatRange} />
++          <PlanRow k="DAILY PREMIUM CAP (RETAINED)" v={reportedRiskMoney(riskPolicy.dailyCap)} />
++          <PlanRow k="POLICY MODE (RETAINED)" v={riskPolicy.mode || "UNKNOWN"} />
++          <PlanRow k="POLICY SCOPE" v="SAVED CANDIDATES ONLY · ACTIVE POLICY UNVERIFIED" />
+           <PlanRow k="MANUAL FIRE" v="REQUIRED" color={accent} />
+           <PlanRow k="PM ROUTE" v="OPTION OR BOTH ONLY" color={accent2} />
+           <PlanRow k="LIQUIDITY GATES" v="SPREAD % / OI / VOLUME" />
+-          <PlanRow k="REASON" v={optionsAccount?.reason || "OK"} color={optionsHealthOk ? "#4ade80" : "#f87171"} />
++          <PlanRow k="REASON" v={accountReason} color={optionsHealthOk ? "#4ade80" : muted} />
+           <button onClick={refreshOptions} style={{
+             width: "100%", marginTop: 12,
+             background: "transparent", border: `0.5px solid ${accent}`,
+@@ -866,16 +969,19 @@
+         </Card>
+       </div>
+ 
++      <div role="status" style={{color:muted,fontSize:11,marginBottom:8}}>
++        {optionsReadStatus.broker === "PENDING" ? (optionsAccount ? "LAST RETURNED BROKER GROUP · REFRESHING" : "BROKER GROUP PENDING") : "BROKER READ ATTEMPT COMPLETE · SOURCES NOT ATOMIC"} · Counts are returned scope only; orders capped at 100 (all statuses). Not execution authorization.
++      </div>
+       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))", gap: 18 }}>
+         <Card title="OPTIONS OPEN POSITIONS" accentColor={accent}>
+-          <SimpleOptionsList rows={pmRows(positions)} empty={positions == null ? "Options positions unavailable." : "No open options positions."} />
++          <SimpleOptionsList rows={pmRows(positions)} empty={positions == null ? (optionsReadStatus.broker === "PENDING" ? "Options positions pending." : "Options positions unavailable.") : "No open options positions in returned scope."} />
+         </Card>
+         <Card title="OPTIONS ORDERS" accentColor={accent2}>
+-          <SimpleOptionsList rows={pmRows(orders)} empty={orders == null ? "Options orders unavailable." : "No options orders yet."} />
++          <SimpleOptionsList rows={pmRows(orders)} empty={orders == null ? (optionsReadStatus.broker === "PENDING" ? "Options orders pending." : "Options orders unavailable.") : "No options orders in returned scope."} />
+         </Card>
+       </div>
+ 
+-      <FundGovernanceView fund="OPTIONS" rulesets={rulesets} rulesetsError={rulesetsError} health={health} optionsAccount={optionsAccount} />
++      <FundGovernanceView fund="OPTIONS" rulesets={rulesets} rulesetsError={rulesetsError} health={health} optionsAccount={optionsReadStatus.broker === "SETTLED" ? optionsAccount : null} />
+     </>
+   );
+ }
+@@ -1270,13 +1376,13 @@
+               <td style={td}>{r.strategy || "-"}</td>
+               <td style={td}>{Number(r.pm_score || 0).toFixed(1)}</td>
+               <td style={td}>{Number(r.risk_reward || 0).toFixed(2)}</td>
+-              <td style={{ ...td, color: "#fbbf24" }}>${Number(r.risk_budget || 0).toFixed(2)}</td>
++              <td style={{ ...td, color: "#fbbf24" }}>{pmMoney(r.risk_budget)}</td>
+               <td style={{ ...td, color: r.data_provider === "ALPACA_OPTIONS" ? accent2 : "#fbbf24", fontWeight: 800 }}>
+                 {String(r.data_provider || r.instrument?.data_provider || "UNKNOWN").replace("_OPTIONS", "")}
+                 <br /><span style={{ color: muted }}>{r.data_quality || r.instrument?.data_quality || "-"}</span>
+               </td>
+               <td style={td}>{r.contracts || 0}</td>
+-              <td style={{ ...td, color: r.manual_fire_ready ? "#4ade80" : "#f87171" }}>{r.display_only ? "SAVED ONLY" : r.manual_fire_ready ? "YES" : "NO"}</td>
++              <td style={{ ...td, color: muted }}>{r.display_only ? "SAVED ONLY" : "UNBOUND"}</td>
+             </tr>
+           ))}
+         </tbody>
