@@ -1,0 +1,227 @@
+diff --git a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+--- a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
++++ b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+@@ -560,3 +560,77 @@
+   expect(container.textContent).toContain("OPTIONS EQUITY: --");expect(container.textContent).not.toContain("$98765.00");
+   expect(container.textContent).toContain("OPEN POS: -");expect(axios.post).not.toHaveBeenCalled();
+ });
++
++const optionDecisionCells=(title,ticker)=>{
++  const section=[...container.querySelectorAll("section")].find(node=>node.querySelector("h2")?.textContent===title);
++  const row=[...section.querySelectorAll("tbody tr")].find(tr=>tr.querySelector("td")?.textContent===`$${ticker}`);
++  expect(row).toBeDefined();return [...row.querySelectorAll("td")].map(td=>td.textContent);
++};
++test("retained option rows cannot crash PM or fabricate zeros from malformed optional fields",async()=>{
++  const plan=fundPlan("MALFORMED",[fundPolicy,fundPolicy,fundPolicy]);
++  plan.candidates=[
++    {...plan.candidates[0],route:"UNRECOGNIZED",strategy:{value:"OBJECT_STRATEGY"},pm_score:true,risk_reward:null,risk_budget:false,data_provider:{name:"OBJECT_PROVIDER"},data_quality:{reason:"OBJECT_QUALITY"},contracts:[]},
++    {...plan.candidates[1],ticker:"ZERO",strategy:"flat",pm_score:0,risk_reward:"0",risk_budget:0,instrument:{data_provider:"ALPACA_OPTIONS",data_quality:"RESEARCH"},contracts:0},
++    {...plan.candidates[2],ticker:"LEGACY",display_only:undefined,manual_fire_ready:true,pm_score:"0x10",risk_reward:"Infinity",risk_budget:"",contracts:1.5},
++  ];
++  plan.summary.option=2;
++  fundMock([plan,fundAccount(20000),fundPositions([]),fundOrders([])]);
++  await mount();await click("OPTIONS");
++  expect(optionDecisionCells("OPTIONS FUND CANDIDATE QUEUE","MALFORMED")).toEqual(["$MALFORMED","UNKNOWN","UNKNOWN","UNKNOWN","UNKNOWN","UNKNOWN","UNKNOWNUNKNOWN","UNKNOWN","SAVED ONLY"]);
++  expect(optionDecisionCells("OPTIONS FUND CANDIDATE QUEUE","ZERO")).toEqual(["$ZERO","OPTION","flat","0.0","0.00","$0.00","ALPACARESEARCH","0","SAVED ONLY"]);
++  const legacy=optionDecisionCells("OPTIONS FUND CANDIDATE QUEUE","LEGACY");
++  expect(legacy.slice(3,9)).toEqual(["UNKNOWN","UNKNOWN","UNKNOWN","UNKNOWNUNKNOWN","UNKNOWN","UNBOUND"]);
++  expect(container.textContent).not.toContain("[object Object]");expect(container.textContent).not.toContain("OBJECT_");
++  expect(fundOptionsCalls()).toEqual(expectedFundCalls());expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("verified broker row identity keeps malformed optional fields unknown and zero fill separate from limit",async()=>{
++  const positions=[
++    {symbol:"ZERO_POSITION",qty:0,avg_entry_price:0,side:"long",asset_class:"option"},
++    {symbol:"BAD_POSITION",qty:{value:2},avg_entry_price:{price:4},side:{value:"short"},asset_class:[]}
++  ];
++  const orders=[
++    {symbol:"ZERO_ORDER",id:"ord-1",qty:"0",status:"new",side:"buy",type:"limit",filled_avg_price:0,limit_price:"2.50"},
++    {symbol:"BAD_ORDER",id:"ord-2",qty:false,status:{label:"filled"},side:[],type:{name:"market"},filled_avg_price:null,limit_price:3},
++  ];
++  fundMock([fundPlan("SAFE"),fundAccount(20000),fundPositions(positions),fundOrders(orders)]);
++  await mount();await click("OPTIONS");
++  const pos=fundSection("OPTIONS OPEN POSITIONS"),ord=fundSection("OPTIONS ORDERS");
++  expect(pos).toContain("ZERO_POSITIONQTY 0");expect(pos).toContain("REPORTED SIDE long · ASSET CLASS option · AVG ENTRY 0");
++  expect(pos).toContain("BAD_POSITIONQTY UNKNOWN");expect(pos).toContain("REPORTED SIDE UNKNOWN · ASSET CLASS UNKNOWN · AVG ENTRY UNKNOWN");
++  expect(ord).toContain("ZERO_ORDERQTY 0 · STATUS new");expect(ord).toContain("TYPE limit · FILLED AVG 0 · LIMIT 2.50");
++  expect(ord).toContain("BAD_ORDERQTY UNKNOWN · STATUS UNKNOWN");expect(ord).toContain("TYPE UNKNOWN · FILLED AVG UNKNOWN · LIMIT 3");
++  expect(pos).not.toContain("[object Object]");expect(ord).not.toContain("[object Object]");
++  expect(container.textContent).toContain("OPEN POS: 2");
++  expect(fundOptionsCalls()).toEqual(expectedFundCalls());expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("recorded learning and replay flags are strict historical evidence, not current approval",async()=>{
++  const decisions=[
++    {ticker:"HIST_READY",candidate_id:"a",route:"OPTION",strategy:"valid",manual_fire_ready:true,pm_score:"0.0",risk_reward:0,risk_budget:0,contracts:"0"},
++    {ticker:"HIST_NO",candidate_id:"b",route:"PASS",manual_fire_ready:false},
++    {ticker:"HIST_BAD",candidate_id:"c",route:{bad:"label"},strategy:{bad:"value"},manual_fire_ready:"true",pm_score:false,risk_reward:[],data_quality:{bad:1},contracts:{bad:0}},
++    {ticker:"HIST_SAVED",candidate_id:"d",route:"BOTH",display_only:true,manual_fire_ready:true},
++    {ticker:"HIST_SCOPE_BAD",candidate_id:"e",route:"OPTION",display_only:"false",manual_fire_ready:true},
++  ];
++  const learning={phase:"paper_data_collection",orders:0,ready_candidates:1,route_counts:{EQUITY:0,OPTION:1,BOTH:1,PASS:1},latest_decisions:decisions,recommendations:[]};
++  const replay={method:"latest_scan_candidate_replay_v1",summary:{total:5,ready:1,risk_budget_ready:0,equity_basis:20000,risk_pct:0},sample_rows:decisions};
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith("/portfolio_manager/options/learning/status")?learning:url.endsWith("/portfolio_manager/options/backtest")?replay:fixture(url)}));
++  await mount();await click("LEARNING");await click("OPTIONS");
++  const recorded="LATEST OPTIONS PM DECISIONS";
++  expect(fundSection(recorded)).toContain("RECORDED DECISION FLAGS ONLY · Not current execution approval.");
++  expect(optionDecisionCells(recorded,"HIST_READY").at(-1)).toBe("RECORDED READY");
++  expect(optionDecisionCells(recorded,"HIST_NO").at(-1)).toBe("RECORDED NOT READY");
++  expect(optionDecisionCells(recorded,"HIST_BAD")).toEqual(["$HIST_BAD","UNKNOWN","UNKNOWN","UNKNOWN","UNKNOWN","UNKNOWN","UNKNOWNUNKNOWN","UNKNOWN","RECORDED UNKNOWN"]);
++  expect(optionDecisionCells(recorded,"HIST_SAVED").at(-1)).toBe("SAVED ONLY");
++  expect(optionDecisionCells(recorded,"HIST_SCOPE_BAD").at(-1)).toBe("RECORDED UNKNOWN");
++  await click("BACKTEST");await click("OPTIONS");
++  const replayTitle="OPTIONS REPLAY SAMPLE";
++  expect(fundSection(replayTitle)).toContain("REPLAY DECISION FLAGS ONLY · Not current execution approval.");
++  expect(optionDecisionCells(replayTitle,"HIST_READY").at(-1)).toBe("REPLAY READY");
++  expect(optionDecisionCells(replayTitle,"HIST_NO").at(-1)).toBe("REPLAY NOT READY");
++  expect(optionDecisionCells(replayTitle,"HIST_BAD").at(-1)).toBe("REPLAY UNKNOWN");
++  expect(optionDecisionCells(replayTitle,"HIST_SAVED").at(-1)).toBe("SAVED ONLY");
++  expect(optionDecisionCells(replayTitle,"HIST_SCOPE_BAD").at(-1)).toBe("REPLAY UNKNOWN");
++  expect(axios.post).not.toHaveBeenCalled();
++});
+diff --git a/frontend/src/components/PortfolioManagerPage.jsx b/frontend/src/components/PortfolioManagerPage.jsx
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -974,10 +974,10 @@
+       </div>
+       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))", gap: 18 }}>
+         <Card title="OPTIONS OPEN POSITIONS" accentColor={accent}>
+-          <SimpleOptionsList rows={pmRows(positions)} empty={positions == null ? (optionsReadStatus.broker === "PENDING" ? "Options positions pending." : "Options positions unavailable.") : "No open options positions in returned scope."} />
++          <SimpleOptionsList kind="positions" rows={pmRows(positions)} empty={positions == null ? (optionsReadStatus.broker === "PENDING" ? "Options positions pending." : "Options positions unavailable.") : "No open options positions in returned scope."} />
+         </Card>
+         <Card title="OPTIONS ORDERS" accentColor={accent2}>
+-          <SimpleOptionsList rows={pmRows(orders)} empty={orders == null ? (optionsReadStatus.broker === "PENDING" ? "Options orders pending." : "Options orders unavailable.") : "No options orders in returned scope."} />
++          <SimpleOptionsList kind="orders" rows={pmRows(orders)} empty={orders == null ? (optionsReadStatus.broker === "PENDING" ? "Options orders pending." : "Options orders unavailable.") : "No options orders in returned scope."} />
+         </Card>
+       </div>
+ 
+@@ -986,18 +986,41 @@
+   );
+ }
+ 
+-function SimpleOptionsList({ rows, empty }) {
++// Returned row identity does not verify optional values. Keep legitimate
++// numeric zero distinct from missing, malformed or unreported evidence.
++function pmOptionNumber(value) {
++  const number = typeof value === "number" ? value : typeof value === "string" &&
++    /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim()) ? Number(value) : NaN;
++  return Number.isFinite(number) ? number : null;
++}
++const pmOptionText = value => fundText(value) ?? "UNKNOWN";
++const pmOptionFixed = (value, digits) => {
++  const number = pmOptionNumber(value);
++  return number === null ? "UNKNOWN" : number.toFixed(digits);
++};
++const pmOptionCount = value => {
++  const number = pmOptionNumber(value);
++  return Number.isSafeInteger(number) && number >= 0 ? number : "UNKNOWN";
++};
++const pmOptionPrice = value => {
++  const number = pmOptionNumber(value);
++  return number !== null && number >= 0 ? typeof value === "string" ? value.trim() : String(number) : "UNKNOWN";
++};
++function SimpleOptionsList({ kind, rows, empty }) {
+   if (!rows.length) return <div style={{ color: muted, padding: 20 }}>{empty}</div>;
++  const positions = kind === "positions";
+   return (
+     <div style={{ display: "grid", gap: 8 }}>
+       {rows.slice(0, 12).map((r, i) => (
+-        <div key={r.id || r.symbol || i} style={{ border: hairline, background: "#050509", padding: 10 }}>
++        <div key={fundText(r.id) || fundText(r.symbol) || i} style={{ border: hairline, background: "#050509", padding: 10 }}>
+           <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+-            <span style={{ color: accent, fontWeight: 900 }}>{r.symbol || r.asset_id || "OPTION"}</span>
+-            <span style={{ color: labelLight }}>{r.status || r.qty || r.side || "-"}</span>
++            <span style={{ color: accent, fontWeight: 900 }}>{pmOptionText(r.symbol)}</span>
++            <span style={{ color: labelLight }}>QTY {pmOptionNumber(r.qty) ?? "UNKNOWN"}{positions ? "" : ` · STATUS ${pmOptionText(r.status)}`}</span>
+           </div>
+           <div style={{ color: muted, fontSize: 11, marginTop: 6 }}>
+-            {r.type || r.order_type || r.asset_class || "options"} / {r.filled_avg_price || r.avg_entry_price || r.limit_price || "-"}
++            {positions
++              ? `REPORTED SIDE ${pmOptionText(r.side)} · ASSET CLASS ${pmOptionText(r.asset_class)} · AVG ENTRY ${pmOptionPrice(r.avg_entry_price)}`
++              : `REPORTED SIDE ${pmOptionText(r.side)} · TYPE ${pmOptionText(r.type ?? r.order_type)} · FILLED AVG ${pmOptionPrice(r.filled_avg_price)} · LIMIT ${pmOptionPrice(r.limit_price)}`}
+           </div>
+         </div>
+       ))}
+@@ -1317,7 +1340,7 @@
+         </div>
+       </Card>
+       <Card title="LATEST OPTIONS PM DECISIONS">
+-        <OptionsDecisionTable rows={pmRows(learning.latest_decisions)} />
++        <OptionsDecisionTable rows={pmRows(learning.latest_decisions)} source="recorded" />
+       </Card>
+       <Card title="OPTIONS LEARNING RECOMMENDATIONS">
+         {pmText(learning.recommendations).map((x, i) => (
+@@ -1344,16 +1367,17 @@
+         </div>
+       </Card>
+       <Card title="OPTIONS REPLAY SAMPLE">
+-        <OptionsDecisionTable rows={pmRows(backtest?.sample_rows)} />
++        <OptionsDecisionTable rows={pmRows(backtest?.sample_rows)} source="replay" />
+       </Card>
+     </>
+   );
+ }
+ 
+-function OptionsDecisionTable({ rows }) {
++function OptionsDecisionTable({ rows, source = "retained" }) {
+   if (!rows.length) return <div style={{ color: muted, padding: 20 }}>No options decisions available.</div>;
+   return (
+     <div style={{ overflowX: "auto" }}>
++      {source !== "retained" && <div style={{color:muted,fontSize:11,marginBottom:8}}>{source === "replay" ? "REPLAY" : "RECORDED"} DECISION FLAGS ONLY · Not current execution approval.</div>}
+       <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 980 }}>
+         <thead>
+           <tr>
+@@ -1365,26 +1389,36 @@
+             <th style={th}>RISK</th>
+             <th style={th}>DATA</th>
+             <th style={th}>CONTRACTS</th>
+-            <th style={th}>READY</th>
++            <th style={th}>{source === "retained" ? "READY" : "REPORTED DECISION"}</th>
+           </tr>
+         </thead>
+         <tbody>
+-          {rows.map((r, i) => (
+-            <tr key={`${r.candidate_id || r.ticker}-${i}`} style={{ borderTop: hairline }}>
+-              <td style={{ ...td, color: accent, fontWeight: 900 }}>${r.ticker}</td>
+-              <td style={{ ...td, color: r.route === "BOTH" ? "#4ade80" : r.route === "OPTION" ? accent : r.route === "EQUITY" ? accent2 : "#f87171", fontWeight: 900 }}>{r.route}</td>
+-              <td style={td}>{r.strategy || "-"}</td>
+-              <td style={td}>{Number(r.pm_score || 0).toFixed(1)}</td>
+-              <td style={td}>{Number(r.risk_reward || 0).toFixed(2)}</td>
+-              <td style={{ ...td, color: "#fbbf24" }}>{pmMoney(r.risk_budget)}</td>
+-              <td style={{ ...td, color: r.data_provider === "ALPACA_OPTIONS" ? accent2 : "#fbbf24", fontWeight: 800 }}>
+-                {String(r.data_provider || r.instrument?.data_provider || "UNKNOWN").replace("_OPTIONS", "")}
+-                <br /><span style={{ color: muted }}>{r.data_quality || r.instrument?.data_quality || "-"}</span>
+-              </td>
+-              <td style={td}>{r.contracts || 0}</td>
+-              <td style={{ ...td, color: muted }}>{r.display_only ? "SAVED ONLY" : "UNBOUND"}</td>
+-            </tr>
+-          ))}
++          {rows.map((r, i) => {
++            const ticker = fundText(r.ticker);
++            const route = ["EQUITY","OPTION","BOTH","PASS"].includes(r.route) ? r.route : "UNKNOWN";
++            const routeColor = {BOTH:"#4ade80",OPTION:accent,EQUITY:accent2,PASS:"#f87171"}[route] || muted;
++            const provider = pmOptionText(r.data_provider ?? r.instrument?.data_provider);
++            const risk = pmOptionNumber(r.risk_budget);
++            const reportedFlag = r.display_only == null || r.display_only === false ? r.manual_fire_ready : null;
++            const decision = r.display_only === true ? "SAVED ONLY" : source === "retained" ? "UNBOUND" :
++              `${source === "replay" ? "REPLAY" : "RECORDED"} ${reportedFlag === true ? "READY" : reportedFlag === false ? "NOT READY" : "UNKNOWN"}`;
++            return (
++              <tr key={`${fundText(r.candidate_id) || ticker || "row"}-${i}`} style={{ borderTop: hairline }}>
++                <td style={{ ...td, color: accent, fontWeight: 900 }}>{ticker ? `$${ticker}` : "UNKNOWN"}</td>
++                <td style={{ ...td, color: routeColor, fontWeight: 900 }}>{route}</td>
++                <td style={td}>{pmOptionText(r.strategy)}</td>
++                <td style={td}>{pmOptionFixed(r.pm_score,1)}</td>
++                <td style={td}>{pmOptionFixed(r.risk_reward,2)}</td>
++                <td style={{ ...td, color: "#fbbf24" }}>{risk === null || risk < 0 ? "UNKNOWN" : pmMoney(risk)}</td>
++                <td style={{ ...td, color: provider === "ALPACA_OPTIONS" ? accent2 : "#fbbf24", fontWeight: 800 }}>
++                  {provider.replace("_OPTIONS", "")}
++                  <br /><span style={{ color: muted }}>{pmOptionText(r.data_quality ?? r.instrument?.data_quality)}</span>
++                </td>
++                <td style={td}>{pmOptionCount(r.contracts)}</td>
++                <td style={{ ...td, color: muted }}>{decision}</td>
++              </tr>
++            );
++          })}
+         </tbody>
+       </table>
+     </div>
