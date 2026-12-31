@@ -1,0 +1,67 @@
+{
+  "kind": "REVIEW_ONLY_ORDERED_CHAIN_EXTENSION",
+  "parent_chain": {
+    "path": "docs/patches/review-candidates/J130-J140-REVIEW-ONLY-CHAIN.json",
+    "commit": "bd129aa6579d3d626c5d69aa98812f60ed7a4bea",
+    "blob": "66caae1be52122d0861b1949379e2d4b0bafa019"
+  },
+  "parent_source": "efc18338468eb098418e356bf3e7e72c0e1e811bab1e8f4ec019320355eccb92",
+  "patches": [
+    {
+      "release": "J141",
+      "path": "docs/patches/review-candidates/CCTT_J141_Persisted_Scan_Status_Receipt_REVIEW_ONLY.patch",
+      "commit": "9eb591d402e6ec2e06f3a38a9f5239c92c78655d",
+      "blob": "fa5e3b73d64cb4a060c534dcb5770d3cf40973f8",
+      "sha256": "2d5d692656f68102dbcb77c1d243d324503a4c98dec379e2b13e6e02807da277",
+      "source_sha256": "47b160c7d2022fcde375149827557cd511c632a20e99d0eee58cfbb3588048d0",
+      "handoff_commit": "b8b7f84c43b62ed2994f6e4b57b7a2869a0801ad"
+    },
+    {
+      "release": "J142",
+      "path": "docs/patches/review-candidates/CCTT_J142_Settings_Persisted_Scan_Timing_REVIEW_ONLY.patch",
+      "commit": "26f3b2b0b4a65ad10d93c68420bff51966849f69",
+      "blob": "0f754eabba92fa5b08f676538190b7a86d9790f6",
+      "sha256": "548a1102e1ec9fd5c2a703fd30d5f7e49c3fe84d821056cbe734311aab625f4d",
+      "source_sha256": "22fab23c0bab25e588872baee8046cf2434ca392a905f783093549d11b7b9365",
+      "handoff_commit": "444106096f70b335025804456e17b5acf4ea3c63"
+    },
+    {
+      "release": "J143",
+      "path": "docs/patches/review-candidates/CCTT_J143_Scanner_Persisted_Timing_REVIEW_ONLY.patch",
+      "commit": "bfe245e47f4f0ecc199567758ec5057e67bb3fa2",
+      "blob": "cbb254896120177a45d3be21326d7b6184ccb6b4",
+      "sha256": "3acf4783e7a8cf0e82286d0254fef9a6118b5f3f0870aade3c6a51ef93bc8c6f",
+      "source_sha256": "372cd336af7cb1960e3ae37f8a82c217256241f6660005e49c8b14ad52722a5f",
+      "handoff_commit": "d20fdc3beeaced661e7ed59b7bcb819241e27f90"
+    },
+    {
+      "release": "J144B",
+      "path": "docs/patches/review-candidates/CCTT_J144B_Opportunity_Timeline_Batched_Read_REVIEW_ONLY.patch",
+      "commit": "c0b26d6f30f10b8c8b2f0b3fe4cbf9680c7dfdca",
+      "blob": "ed5e5841fd48f6c08a00e19d932a9c103f06856a",
+      "sha256": "efc51ecf258c8797298949909db3e42036535be23142f44ebd359ba2813b77ac",
+      "source_sha256": "7cc0bf9c6874af92e0e330bf941fe6cb499d143e921a26b0d324f5358eb1819f",
+      "handoff_commit": "698025733019695c2db5c6512c3455d2987c1420"
+    }
+  ],
+  "verified": "All four immutable fetched blobs matched local exact patch text, git apply --check and forward replay from exact J140 source passed at every source digest, final 1019-file inventory equal to independently tested J144B candidate.",
+  "excluded": [
+    "J144 parallel pool prototype rejected; do not apply"
+  ],
+  "validation": {
+    "backend": {
+      "passed": 5876,
+      "skipped": 16,
+      "deselected": 154,
+      "subtests": 128
+    },
+    "frontend": {
+      "passed": 1627,
+      "suites": 79,
+      "unchanged_after_J143": true
+    },
+    "physical_gate": "J129 only; J130+ no physical browser validation; J144B no real PostgreSQL gate",
+    "main": "e1912bf355d35ea90cb60c1aa492509fa64229f4",
+    "deployment": "NONE_REVIEW_ONLY"
+  }
+}
