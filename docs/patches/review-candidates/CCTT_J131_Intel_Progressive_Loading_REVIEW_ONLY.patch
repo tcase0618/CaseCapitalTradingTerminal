@@ -1,0 +1,521 @@
+diff --git a/frontend/src/components/IntelPage.jsx b/frontend/src/components/IntelPage.jsx
+--- a/frontend/src/components/IntelPage.jsx
++++ b/frontend/src/components/IntelPage.jsx
+@@ -60,6 +60,9 @@
+ const feedCount = (payload, key) => Array.isArray(payload) ? asArray(payload).length : Array.isArray(payload?.[key]) ? asArray(payload, key).length : null;
+ 
+ // Only inspected DB/catalog reads are cached. No polling of plan/provider GETs.
++// Rank contributors commit as one cohort, never one-by-one.
++const rankingFeeds = new Set(["conviction", "xFactor", "discoveries", "scan", "sec", "contracts", "pm", "tradeFloor"]);
++const fredFeeds = new Set(["fredVix", "fredTenYear", "fredHighYield"]);
+ const sharedFeeds = new Set(["conviction", "darkHorse", "xFactor", "discoveries", "scan", "sec", "freeCatalog"]);
+ 
+ function num(value, digits = 0) {
+@@ -181,6 +184,8 @@
+   const watchPending = useRef(new Set());
+   const [lastError, setLastError] = useState("");
+   const [failedFeeds, setFailedFeeds] = useState([]);
++  const [pendingFeeds, setPendingFeeds] = useState([]);
++  const [rankingPending, setRankingPending] = useState(true);
+   const mounted = useRef(false);
+   const refreshController = useRef(null);
+   const refreshing = useRef(false);
+@@ -191,6 +196,7 @@
+   const refresh = useCallback(async (force = false) => {
+     if (newsPending.current === displaySessionIdentity() || (refreshing.current && !refreshController.current?.signal.aborted)) return;
+     refreshing.current = true;
++    const scope = displaySessionIdentity();
+     const controller = new AbortController();
+     refreshController.current = controller;
+     setLoading(true);
+@@ -215,8 +221,11 @@
+       fredHighYield: "/data/free/fred/latest/BAMLH0A0HYM2",
+     };
+ 
+-    const entries = await Promise.allSettled(
+-      Object.entries(endpoints).map(async ([key, path]) => {
++    const current = () => mounted.current && refreshController.current === controller &&
++      !controller.signal.aborted && displaySessionIdentity() === scope;
++    setPendingFeeds(Object.keys(endpoints));
++    setRankingPending(true);
++    const reads = new Map(Object.entries(endpoints).map(([key, path]) => [key, (async () => {
+         try {
+           if (!sharedFeeds.has(key)) {
+             const data = (await axios.get(`${API}${path}`, { timeout: 15000, signal: controller.signal })).data;
+@@ -231,30 +240,37 @@
+           if (key === "scan" && (state.data?.ok === false || !scannerList(state.data))) throw new Error("Scanner scope unavailable");
+           return [key, state.data];
+         } catch (error) { throw { key, error }; }
+-      })
+-    );
+-
+-    const next = {};
++      })()]));
+     const failed = [];
+-    entries.forEach(result => {
+-      if (result.status === "fulfilled") {
+-        next[result.value[0]] = result.value[1];
+-      } else {
+-        failed.push(result.reason?.key || "endpoint");
+-      }
+-    });
+-
++    const publishGroup = async keys => {
++      const entries = await Promise.allSettled(keys.map(key => reads.get(key)));
++      if (!current()) return;
++      const next = {};
++      const groupFailed = [];
++      entries.forEach((result, index) => {
++        if (result.status === "fulfilled") next[keys[index]] = result.value[1];
++        else groupFailed.push(keys[index]);
++      });
++      failed.push(...groupFailed);
++      setPayloads(previous => ({ ...previous, ...next }));
++      setFailedFeeds(previous => [...previous.filter(key => !keys.includes(key)), ...groupFailed]);
++      setPendingFeeds(previous => previous.filter(key => !keys.includes(key)));
++      if (groupFailed.length) setLastError(`${failed.length} intel feeds degraded; retained values may be stale`);
++      if (keys.some(key => rankingFeeds.has(key))) setRankingPending(false);
++    };
++    await Promise.all([
++      publishGroup([...rankingFeeds]),
++      publishGroup([...fredFeeds]),
++      ...Object.keys(endpoints).filter(key => !rankingFeeds.has(key) && !fredFeeds.has(key))
++        .map(key => publishGroup([key])),
++    ]);
+     if (refreshController.current === controller) refreshing.current = false;
+-    if (!mounted.current || controller.signal.aborted) return;
+-    if (failed.length) setLastError(`${failed.length} intel feeds degraded; retained values may be stale`);
+-    setFailedFeeds(failed);
+-    setPayloads(previous => ({ ...previous, ...next }));
+-    setLoading(false);
++    if (current()) setLoading(false);
+   }, []);
+ 
+   const session = displaySessionIdentity();
+   useLayoutEffect(() => {
+-    setPayloads(null); setFailedFeeds([]); setSelected(null);
++    setPayloads(null); setFailedFeeds([]); setPendingFeeds([]); setRankingPending(true); setLoading(true); setLastError(""); setSelected(null);
+     mounted.current = true;
+     const initialRead = () => {
+       if (document.visibilityState === "hidden") return;
+@@ -291,9 +307,11 @@
+ 
+   const darkHorse = darkHorseView(payloads?.darkHorse,14,failedFeeds.includes("darkHorse"));
+   const xFactor = xFactorView(payloads?.xFactor,14,failedFeeds.includes("xFactor"));
+-  const scannerEvidence = useMemo(() => scannerProjection(payloads?.scan), [payloads?.scan]);
++  const { scan: rankScan, conviction: rankConviction, xFactor: rankXFactor,
++    discoveries: rankDiscoveries, sec: rankSec, contracts: rankContracts,
++    pm: rankPm, tradeFloor: rankTradeFloor } = payloads || {};
++  const scannerEvidence = useMemo(() => scannerProjection(rankScan), [rankScan]);
+   const intel = useMemo(() => {
+-    const data = payloads || {};
+     const map = new Map();
+     const scanRows = scannerEvidence.rows;
+ 
+@@ -304,7 +322,7 @@
+       row.price = finite(item.price) ?? row.price;
+       row.sector = text(item.sector) || row.sector;
+       row.thesis = text(item.thesis) || row.thesis;
+-      row.updatedAt = data.scan?.finished_at || data.scan?.created_at || row.updatedAt;
++      row.updatedAt = rankScan?.finished_at || rankScan?.created_at || row.updatedAt;
+       asArray(item.signals).filter(signal => typeof signal === "string").filter(signal => !item.gov_summary || !["CONTRACT_SURGE","NEW_WINNER","CONCENTRATION_WIN","CONCENTRATION_WIN_PROVISIONAL","MOMENTUM_STACK","BUDGET_SURGE"].includes(String(signal).trim().toUpperCase())).forEach(signal => addUnique(row.signals, signal));
+       if (text(item.catalyst_date)) addUnique(row.catalysts, `Catalyst ${item.catalyst_date}`);
+       if (finite(item.targets?.upside_blended) != null) addUnique(row.reasons, `${percent(item.targets.upside_blended)} blended upside`);
+@@ -315,7 +333,7 @@
+       }
+     });
+ 
+-    asArray(data.conviction?.top3, "top3").forEach(item => {
++    asArray(rankConviction?.top3, "top3").forEach(item => {
+       const row = ensure(map, item.ticker);
+       if (!row) return;
+       addSource(row, "CONVICTION", `conviction ${item.conviction_score ?? "-"}`);
+@@ -325,7 +343,7 @@
+       if (item.narrative_lock) addUnique(row.catalysts, "Narrative lock");
+     });
+ 
+-    asArray(data.conviction?.narrative_locks_14d, "narrative_locks_14d").forEach(item => {
++    asArray(rankConviction?.narrative_locks_14d, "narrative_locks_14d").forEach(item => {
+       const row = ensure(map, item.ticker);
+       if (!row) return;
+       addSource(row, "CONVICTION", "narrative lock");
+@@ -335,7 +353,7 @@
+ 
+     // Historical FINRA/ADV proxy rows are displayed separately, not fused as current catalysts.
+ 
+-    xFactorView(data.xFactor,14,xFactor.stale).active.forEach(item => {
++    xFactorView(rankXFactor,14,xFactor.stale).active.forEach(item => {
+       const row = ensure(map, item.ticker);
+       if (!row) return;
+       const trigger = item.primary_trigger || {};
+@@ -346,7 +364,7 @@
+       row.updatedAt = item.fired_at || item.created_at || row.updatedAt;
+     });
+ 
+-    asArray(data.discoveries, "discoveries").forEach(item => {
++    asArray(rankDiscoveries, "discoveries").forEach(item => {
+       const row = ensure(map, item.ticker);
+       if (!row) return;
+       addSource(row, "DISCOVERY", asArray(item.sources).join(", ") || "outside universe");
+@@ -354,7 +372,7 @@
+       row.updatedAt = item.discovered_at || item.created_at || row.updatedAt;
+     });
+ 
+-    asArray(data.sec, "filings").forEach(item => {
++    asArray(rankSec, "filings").forEach(item => {
+       const row = ensure(map, item.ticker);
+       if (!row) return;
+       addSource(row, "SEC", `${item.form || "filing"} ${item.significance ?? "-"} sig`);
+@@ -365,7 +383,7 @@
+       row.updatedAt = item.accepted_at || item.updated || row.updatedAt;
+     });
+ 
+-    asArray(data.contracts, "contracts").forEach(item => {
++    asArray(rankContracts, "contracts").forEach(item => {
+       const row = ensure(map, item.ticker);
+       if (!row) return;
+       addSource(row, "CONTRACT", "research only");
+@@ -374,7 +392,7 @@
+       if (item.description) addUnique(row.reasons, item.description);
+     });
+ 
+-    asArray(data.pm, "recommendations").forEach(item => {
++    asArray(rankPm, "recommendations").forEach(item => {
+       const row = ensure(map, item.ticker);
+       if (!row) return;
+       addSource(row, "PM", item.action || "reviewed");
+@@ -389,7 +407,7 @@
+       asArray(item.cautions).forEach(caution => addUnique(row.cautions, caution));
+     });
+ 
+-    asArray(data.tradeFloor, "db_positions").forEach(item => {
++    asArray(rankTradeFloor, "db_positions").forEach(item => {
+       const row = ensure(map, item.ticker);
+       if (!row) return;
+       addSource(row, "TRADE_FLOOR", item.pm_action || "position");
+@@ -411,7 +429,7 @@
+ 
+     rows.sort((a, b) => b.score - a.score || b.sources.length - a.sources.length || a.ticker.localeCompare(b.ticker));
+     return rows;
+-  }, [payloads,xFactor.stale,scannerEvidence]);
++  }, [rankScan, rankConviction, rankXFactor, rankDiscoveries, rankSec, rankContracts, rankPm, rankTradeFloor, xFactor.stale, scannerEvidence]);
+ 
+   const visibleIntel = useMemo(() => {
+     if (lane === "all") return intel;
+@@ -440,11 +458,24 @@
+   const geo = geoDisplay(payloads?.georisk);
+   const georiskEvents = geo.events;
+   const freeSources = asArray(payloads?.freeCatalog, "sources");
++  const rankingDegraded = failedFeeds.some(key => rankingFeeds.has(key));
+   const macroSeries = [
+-    { key: "VIX", label: "VOL", source: payloads?.fredVix, risk: finite(payloads?.fredVix?.value) == null ? null : Number(payloads.fredVix.value) >= 20 },
+-    { key: "10Y", label: "RATES", source: payloads?.fredTenYear, risk: finite(payloads?.fredTenYear?.value) == null ? null : Number(payloads.fredTenYear.value) >= 4.75 },
+-    { key: "HY", label: "CREDIT", source: payloads?.fredHighYield, risk: finite(payloads?.fredHighYield?.value) == null ? null : Number(payloads.fredHighYield.value) >= 3.5 },
+-  ];
++    { key: "VIX", feed: "fredVix", label: "VOL", source: payloads?.fredVix, risk: finite(payloads?.fredVix?.value) == null ? null : Number(payloads.fredVix.value) >= 20 },
++    { key: "10Y", feed: "fredTenYear", label: "RATES", source: payloads?.fredTenYear, risk: finite(payloads?.fredTenYear?.value) == null ? null : Number(payloads.fredTenYear.value) >= 4.75 },
++    { key: "HY", feed: "fredHighYield", label: "CREDIT", source: payloads?.fredHighYield, risk: finite(payloads?.fredHighYield?.value) == null ? null : Number(payloads.fredHighYield.value) >= 3.5 },
++  ].map(item => {
++    const usable = item.source?.ok === true && finite(item.source.value) != null;
++    const pending = pendingFeeds.includes(item.feed);
++    const failed = failedFeeds.includes(item.feed);
++    return { ...item, usable, pending, failed, current: usable && !pending && !failed,
++      status: pending ? (usable ? "RETAINED / PENDING" : "PENDING / NO PRINT")
++        : failed ? (usable ? "RETAINED / STALE" : "UNAVAILABLE / NO PRINT")
++        : usable ? "RETURNED PRINT" : "UNAVAILABLE / NO PRINT" };
++  });
++  const pendingSource = key => key === "fred" ? [...fredFeeds].some(feed => pendingFeeds.includes(feed)) : pendingFeeds.includes(key);
++  const failedSource = key => key === "fred" ? [...fredFeeds].some(feed => failedFeeds.includes(feed)) : failedFeeds.includes(key);
++  const retainedNotice = key => pendingSource(key) ? (payloads?.[key] != null ? "RETAINED / PENDING" : "PENDING / NO RECEIPT")
++    : failedSource(key) ? (payloads?.[key] != null ? "RETAINED / STALE" : "UNAVAILABLE / NO RECEIPT") : null;
+   const sourceCoverage = [
+     { key: "scan", label: "Scanner", count: scannerEvidence.count },
+     { key: "pm", label: "PM", count: feedCount(payloads?.pm, "recommendations") },
+@@ -456,7 +487,7 @@
+     { key: "newsIntel", label: "Newswire", count: feedCount(payloads?.newsIntel, "articles") },
+     { key: "lseMacro", label: "LSE", count: Array.isArray(payloads?.lseMacro?.economic_calendar) && Array.isArray(payloads?.lseMacro?.bond_yields) ? asArray(payloads.lseMacro.economic_calendar).length + asArray(payloads.lseMacro.bond_yields).length : null },
+     { key: "fred", label: "FRED", count: macroSeries.some(item => item.source) ? macroSeries.filter(item => item.source?.ok && finite(item.source.value) != null).length : null },
+-  ].map(source => ({ ...source, ok: source.count != null && !source.limited && !source.sourceStale && !failedFeeds.includes(source.key) && (source.key!=="georisk" || geo.known) && (source.key!=="newsIntel" || newsIntel.cache==="SAVED"), stale: source.sourceStale || (failedFeeds.includes(source.key) && (source.key !== "scan" || !!scannerList(payloads?.scan))) || (source.key==="georisk" && geo.usable && !geo.known) || (source.key==="newsIntel" && ["STALE","PARTIAL"].includes(newsIntel.cache)) }));
++  ].map(source => ({ ...source, ok: source.count != null && !source.limited && !source.sourceStale && !failedSource(source.key) && !pendingSource(source.key) && (source.key!=="georisk" || geo.known) && (source.key!=="newsIntel" || newsIntel.cache==="SAVED"), stale: source.sourceStale || (failedSource(source.key) && (source.key === "fred" ? macroSeries.some(item => item.failed && item.usable) : source.key !== "scan" || !!scannerList(payloads?.scan))) || (source.key==="georisk" && geo.usable && !geo.known) || (source.key==="newsIntel" && ["STALE","PARTIAL"].includes(newsIntel.cache)) }));
+   const criticalGeo = georiskEvents.filter(event => ["CRITICAL", "HIGH"].includes(event.severity)).slice(0, 6);
+   const freeConfigured = freeSources.filter(source => source.configured).length;
+   const freeApiNeeded = freeSources.filter(source => !source.configured && String(source.cost || "").toLowerCase().includes("key"));
+@@ -493,6 +524,9 @@
+       headerRight={
+         <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", minWidth: 0 }}>
+           {lastError && <span style={pill("#fb923c")}>{lastError}</span>}
++          {loading && <span role="status" style={pill(accent2)}>{rankingPending ? "Ranking sources pending · prior stack retained if available" : rankingDegraded ? "Ranking cohort degraded · retained sources may be stale" : "Ranking cohort returned"} · {pendingFeeds.length} feeds pending</span>}
++          {rankingPending && !loading && <span role="status">Ranking sources pending</span>}
++          {!loading && !rankingPending && rankingDegraded && <span role="status" style={pill("#fb923c")}>Ranking cohort degraded · retained sources may be stale</span>}
+           <button onClick={() => refresh(true)} disabled={loading || newsRefreshing} aria-busy={loading} style={buttonStyle(accent)}>
+             {loading ? "SYNCING" : "REFRESH"}
+           </button>
+@@ -507,15 +541,16 @@
+         <Stat label="TRADE FLOOR" value={feedCount(payloads?.tradeFloor, "db_positions") ?? "-"} sub="ACTIVE POSITIONS" color="#a78bfa" />
+         <Stat label="CATALYSTS" value={fusionLoaded ? catalystTape.length : "-"} sub="SEC / CONTRACT / TAPE" color="#fb923c" />
+         <Stat label="DARK HORSE SAVED" value={darkHorse.displayCount ?? "-"} sub="14D FINRA/ADV PROXY" color={darkHorse.displayCount ? "#f59e0b" : muted} />
+-        <Stat label="MACRO WARNINGS" value={macro.warningCount ?? "—"} sub="<48H" color={macro.warningCount > 0 ? "#f87171" : muted} />
++        <Stat label="MACRO WARNINGS" value={macro.warningCount ?? "—"} sub={retainedNotice("macro") || "<48H"} color={!retainedNotice("macro") && macro.warningCount > 0 ? "#f87171" : muted} />
+       </div>
+ 
+       <section style={commandDeck}>
+         <div style={spotlightPanel}>
+           <div style={eyebrow}>CASE CAPITAL LIVE INTEL</div>
++          {rankingPending || rankingDegraded ? <div style={{color:muted}}>{rankingPending ? "PRIOR STACK / RANKING PENDING" : "DEGRADED RANKING / RETAINED SOURCES MAY BE STALE"}</div> : null}
+           <div style={{ display: "flex", alignItems: "baseline", gap: 12, flexWrap: "wrap" }}>
+             <Link to={top ? `/ticker/${top.ticker}` : "/scanner"} style={tickerLink(42)}>
+-              {top ? `$${top.ticker}` : "NO STACK"}
++              {top ? `$${top.ticker}` : rankingPending ? "SYNCING STACK" : "NO STACK"}
+             </Link>
+             {top && <span style={scoreBadge(top.score)}>{top.score}/100 FUSION</span>}
+             {top && <span style={pill(top.tradeFloor ? "#4ade80" : accent2)}>{top.lane}</span>}
+@@ -539,19 +574,21 @@
+           <div style={eyebrow}>MARKET WEATHER</div>
+           <div style={macroGrid}>
+             {macroSeries.map(item => (
+-              <div key={item.key} style={weatherTile(item.source?.ok ? item.risk : null)}>
++              <div key={item.key} data-weather-feed={item.feed} style={weatherTile(item.current ? item.risk : null)}>
+                 <div style={{ color: dim, fontSize: 9, letterSpacing: "0.16em" }}>{item.label}</div>
+-                <div style={{ color: !item.source?.ok || item.risk == null ? muted : item.risk ? "#fb923c" : "#4ade80", fontSize: 22, fontWeight: 900, marginTop: 6 }}>
+-                  {item.source?.ok ? num(item.source.value, item.key === "VIX" ? 2 : 2) : "-"}
++                <div style={{ color: !item.current || item.risk == null ? muted : item.risk ? "#fb923c" : "#4ade80", fontSize: 22, fontWeight: 900, marginTop: 6 }}>
++                  {item.usable ? num(item.source.value, 2) : "-"}
+                 </div>
+-                <div style={{ color: muted, fontSize: 9, marginTop: 4 }}>{item.source?.date || "no print"}</div>
++                <div style={{ color: muted, fontSize: 9, marginTop: 4 }}>{item.usable ? item.source.date || "date unknown" : "no print"} · {item.status}</div>
+               </div>
+             ))}
+           </div>
++          {rankingPending && <div style={{color:muted}}>PM / SCAN RECEIPTS PENDING; PRIOR VALUES IF AVAILABLE</div>}
+           <BriefLine label="PM MODE" value={pmSummary.mode || payloads?.pm?.mode || "-"} color={accent2} />
+           <BriefLine label="EQUITY BASIS" value={money(pmSummary.equity_basis)} color={accent} />
+           <BriefLine label="LATEST SCAN" value={shortDate(scanFinished)} />
+-          <BriefLine label="NEXT MACRO" value={macro.next?.tag || "Unknown"} color={macro.next?.is_imminent ? "#fb923c" : labelLight} />
++          <BriefLine label="NEXT MACRO" value={macro.next?.tag || "Unknown"} color={retainedNotice("macro") ? muted : macro.next?.is_imminent ? "#fb923c" : labelLight} />
++          {retainedNotice("macro") && <div style={{color:muted}}>{retainedNotice("macro")} · MACRO</div>}
+         </div>
+       </section>
+ 
+@@ -563,7 +600,7 @@
+               <div key={source.label} style={matrixCell(source.ok)}>
+                 <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}>
+                   <span style={{ color: source.ok ? labelLight : muted, fontSize: 10, letterSpacing: "0.12em" }}>{source.label}</span>
+-                  <span style={{ color: source.ok ? "#4ade80" : muted, fontSize: 10 }}>{source.stale ? "STALE" : source.limited ? "SAMPLE" : source.ok ? "LOADED" : "UNKNOWN"}</span>
++                  <span style={{ color: source.ok ? "#4ade80" : muted, fontSize: 10 }}>{pendingSource(source.key) ? "PENDING" : source.stale ? "STALE" : source.limited ? "SAMPLE" : source.ok ? "LOADED" : "UNKNOWN"}</span>
+                 </div>
+                 <div style={{ color: source.ok ? accent : muted, fontSize: 24, fontWeight: 900, marginTop: 8 }}>{source.key==="xFactor"?source.labelCount??"-":source.count??"-"}</div>
+                 <PulseBar value={Math.min(100, (source.count??0) * 8)} color={source.ok ? "#4ade80" : "#f87171"} />
+@@ -573,14 +610,15 @@
+         </Card>
+ 
+         <Card title="FREE DATA UPLINK" accentColor="#93c5fd">
+-          <BriefLine label="CONFIGURED" value={feedCount(payloads?.freeCatalog, "sources") == null ? "-/-" : `${freeConfigured}/${freeSources.length}`} color="#4ade80" />
++          {retainedNotice("freeCatalog") && <div role="status">{retainedNotice("freeCatalog")}</div>}
++          <BriefLine label="CONFIGURED" value={feedCount(payloads?.freeCatalog, "sources") == null ? "-/-" : `${freeConfigured}/${freeSources.length}`} color={retainedNotice("freeCatalog") ? muted : "#4ade80"} />
+           <BriefLine label="API KEYS NEEDED" value={feedCount(payloads?.freeCatalog, "sources") == null ? "-" : freeApiNeeded.length} color={freeApiNeeded.length ? "#fb923c" : muted} />
+           <BriefLine label="OFFICIAL SOURCES" value={feedCount(payloads?.freeCatalog, "sources") == null ? "-" : freeSources.filter(source => source.official).length} color={accent} />
+           <div style={{ display: "grid", gap: 7, marginTop: 12 }}>
+             {freeSources.slice(0, 6).map(source => (
+               <div key={source.key} style={{ display: "flex", justifyContent: "space-between", gap: 10, borderTop: hairline, paddingTop: 7 }}>
+                 <span style={{ color: labelLight, fontSize: 10 }}>{source.name}</span>
+-                <span style={{ color: source.configured ? "#4ade80" : "#fb923c", fontSize: 10 }}>{source.configured ? "READY" : "KEY"}</span>
++                <span style={{ color: retainedNotice("freeCatalog") ? muted : source.configured ? "#4ade80" : "#fb923c", fontSize: 10 }}>{retainedNotice("freeCatalog") ? "NOT CURRENT" : source.configured ? "READY" : "KEY"}</span>
+               </div>
+             ))}
+           </div>
+@@ -611,10 +649,10 @@
+                 ${row.ticker}
+               </Link>
+             ))}
+-            {!visibleIntel.length && <span style={{ color: muted, fontSize: 10 }}>NO MATCHES</span>}
++            {!visibleIntel.length && <span style={{ color: muted, fontSize: 10 }}>{rankingPending ? "RANKING PENDING" : "NO MATCHES"}</span>}
+           </div>
+           <span style={{ color: muted, fontSize: 10, letterSpacing: "0.12em", whiteSpace: "nowrap" }}>
+-            {visibleIntel.length} VISIBLE
++            {rankingPending && !fusionLoaded ? "—" : visibleIntel.length} VISIBLE
+           </span>
+           <button aria-expanded={lanesOpen} aria-controls="intel-action-lanes" onClick={() => setLanesOpen(value => !value)} style={buttonStyle(lanesOpen ? "#f87171" : accent2)}>
+             {lanesOpen ? "HIDE" : "EXPAND"}
+@@ -623,7 +661,7 @@
+ 
+         {lanesOpen && (
+           <div id="intel-action-lanes" style={laneBody}>
+-            {loading && !payloads ? (
++            {rankingPending && !fusionLoaded ? (
+               <EmptyState text="Syncing all intel sources..." />
+             ) : visibleIntel.length === 0 ? (
+               <EmptyState text="No names match this lane yet." />
+@@ -686,7 +724,7 @@
+       <Card
+         title="INSTITUTIONAL NEWSWIRE - FREE RSS EVENT TAPE"
+         accentColor="#93c5fd"
+-        action={<div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}><span style={{ color: muted, fontSize: 10, letterSpacing: "0.12em" }}>{num(newsIntel?.live_source_count)}/{num(newsIntel?.source_count)} SOURCES / {newsIntel?.cache || "UNKNOWN"}</span><button type="button" disabled={loading || newsRefreshing} onClick={refreshNews} style={buttonStyle(accent2)}>{newsRefreshing ? "REFRESHING NEWS…" : "REFRESH NEWS"}</button></div>}
++        action={<div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}><span style={{ color: muted, fontSize: 10, letterSpacing: "0.12em" }}>{num(newsIntel?.live_source_count)}/{num(newsIntel?.source_count)} SOURCES / {retainedNotice("newsIntel") || newsIntel?.cache || "UNKNOWN"}</span><button type="button" disabled={loading || newsRefreshing} onClick={refreshNews} style={buttonStyle(accent2)}>{newsRefreshing ? "REFRESHING NEWS…" : "REFRESH NEWS"}</button></div>}
+       >
+         {newsRefreshError && <div role="status" style={{color:"#fb923c"}}>{newsRefreshError}</div>}
+         <div style={newsWireGrid}>
+@@ -735,6 +773,7 @@
+               FINRA daily reported volume divided by average daily volume (ADV). Not individual trades, institutional purchases, measured market share or execution evidence.
+             </p>
+             <p style={{color:muted,fontSize:11}}>{darkHorse.coverage.requested != null ? `Latest saved scan: ${darkHorse.coverage.evaluated}/${darkHorse.coverage.requested} evaluated; dated ADV unavailable.` : "Current scan coverage not verified."}</p>
++            {pendingSource("darkHorse") && <p style={{color:muted}}>{retainedNotice("darkHorse")}</p>}
+             {darkHorse.stale && <p style={{color:"#f59e0b"}}>Retained history may be stale.</p>}
+             {(darkHorse.truncated||darkHorse.excluded>0) && <p style={{color:"#f59e0b"}}>Limited validated history; excluded or capped records are not counted as zero.</p>}
+           </div>
+@@ -764,7 +803,7 @@
+       <Card
+         title="GEORISK SPILLOVER WATCH"
+         accentColor="#fb923c"
+-        action={<span style={{ color: muted, fontSize: 10, letterSpacing: "0.12em" }}>{failedFeeds.includes("georisk") ? "STALE" : geo.status} / {geo.count ?? "-"} SAVED EVENTS</span>}
++        action={<span style={{ color: muted, fontSize: 10, letterSpacing: "0.12em" }}>{retainedNotice("georisk") || geo.status} / {geo.count ?? "-"} SAVED EVENTS</span>}
+       >
+         <div style={geoGrid}>
+           <div style={geoHero}>
+@@ -818,7 +857,7 @@
+ 
+         <Card title="MACRO AND FEED HEALTH" accentColor="#a78bfa">
+           <div style={{ display: "grid", gap: 10 }}>
+-            <BriefLine label="FRED" value={payloads?.macro?.fred_available == null ? "UNKNOWN" : payloads.macro.fred_available ? "ONLINE" : "DEGRADED"} color={payloads?.macro?.fred_available == null ? muted : payloads.macro.fred_available ? "#4ade80" : "#fb923c"} />
++            <BriefLine label="FRED" value={retainedNotice("macro") || (payloads?.macro?.fred_available == null ? "UNKNOWN" : payloads.macro.fred_available ? "ONLINE" : "DEGRADED")} color={retainedNotice("macro") || payloads?.macro?.fred_available == null ? muted : payloads.macro.fred_available ? "#4ade80" : "#fb923c"} />
+             <BriefLine label="SCAN ROWS" value={num(scannerEvidence.count)} color={accent} />
+             <BriefLine label="CLAUDE CALLS" value={num(payloads?.scan?.claude_calls_made)} color={payloads?.scan?.claude_calls_made ? "#fb923c" : muted} />
+             <BriefLine label="PM RISK" value={money(pmSummary.planned_risk)} color="#f87171" />
+diff --git a/frontend/src/components/IntelTabDisplayAudit.test.jsx b/frontend/src/components/IntelTabDisplayAudit.test.jsx
+--- a/frontend/src/components/IntelTabDisplayAudit.test.jsx
++++ b/frontend/src/components/IntelTabDisplayAudit.test.jsx
+@@ -342,3 +342,135 @@
+   expect(container.querySelector('[aria-label="SOURCE FUSION MATRIX"]').textContent).toContain("ScannerLOADED0");
+   expect(container.textContent).not.toContain("$KEEP");
+ });
++
++test("independent saved panels arrive without waiting for slow ranking and FRED sources", async () => {
++  const original = axios.get.getMockImplementation();
++  let releasePM, releaseFred;
++  const pm = new Promise(resolve => { releasePM = resolve; });
++  const fred = new Promise(resolve => { releaseFred = resolve; });
++  fixtures["/scan/latest"] = { results: [{ ticker: "FASTSCAN" }] };
++  fixtures["/data/free/catalog"] = { sources: [{ key: "fixture", name: "FAST CATALOG", configured: true }] };
++  axios.get.mockImplementation(url => pathOf(url) === "/portfolio_manager/latest" ? pm :
++    pathOf(url) === "/data/free/fred/latest/VIXCLS" ? fred : original(url));
++  await act(async () => root.render(<IntelPage />));
++  expect(container.textContent).toContain("FAST CATALOG");
++  expect(container.textContent).not.toContain("$FASTSCAN");
++  expect(container.textContent).toContain("Ranking sources pending");
++  await act(async () => releasePM({data:{recommendations:[]}}));
++  expect(container.textContent).toContain("$FASTSCAN");
++  expect(container.textContent).not.toContain("Ranking sources pending");
++  expect(container.textContent).toContain("SYNCING");
++  await act(async () => releaseFred({data:{ok:true,value:21,date:"2026-12-30"}}));
++  expect(container.textContent).not.toContain("SYNCING");
++  expect(axios.get).toHaveBeenCalledTimes(17);
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("refresh retains coherent old stack until new ranking cohort settles and marks failures", async () => {
++  fixtures["/scan/latest"] = { results: [{ ticker: "OLDSTACK" }] };
++  fixtures["/contracts?days=90&min_amount=1000000"] = {contracts:[],display_receipt:{status:"RETURNED_SCOPE_ONLY"}};
++  await act(async () => root.render(<IntelPage />));
++  const original = axios.get.getMockImplementation();
++  let releasePM;
++  const pm = new Promise(resolve => { releasePM = resolve; });
++  fixtures["/scan/latest"] = { results: [{ ticker: "NEWSTACK" }] };
++  fixtures["/data/free/catalog"] = { sources: [{ key: "new", name: "NEW CATALOG", configured: true }] };
++  failed.add("/sec/filings?days=7");
++  axios.get.mockImplementation(url => pathOf(url) === "/portfolio_manager/latest" ? pm : original(url));
++  await clickText("REFRESH");
++  expect(container.textContent).toContain("NEW CATALOG");
++  expect(container.textContent).toContain("$OLDSTACK");
++  expect(container.textContent).not.toContain("$NEWSTACK");
++  expect(container.querySelector('[aria-label="SOURCE FUSION MATRIX"]').textContent).toContain("ScannerPENDING1");
++  await act(async () => releasePM({data:{recommendations:[]}}));
++  expect(container.textContent).toContain("$NEWSTACK");
++  expect(container.textContent).not.toContain("$OLDSTACK");
++  expect(container.textContent).toContain("1 intel feeds degraded");
++  expect(axios.get).toHaveBeenCalledTimes(34);
++});
++test("late component-owned response cannot publish across a session change", async () => {
++  const key = "case_capital_terminal_session_v1";
++  sessionStorage.setItem(key, "old-synthetic");
++  let releaseOld;
++  const oldResponse = new Promise(resolve => { releaseOld = resolve; });
++  const original = axios.get.getMockImplementation();
++  axios.get.mockImplementation(url => pathOf(url) === "/news_intel/latest?limit=80" ? oldResponse : original(url));
++  await act(async () => root.render(<IntelPage />));
++  cache = new Map();
++  fixtures["/news_intel/latest?limit=80"] = { articles:[{title:"CURRENT SESSION NEWS"}] };
++  axios.get.mockImplementation(original);
++  sessionStorage.setItem(key, "new-synthetic");
++  await act(async () => root.render(<IntelPage />));
++  expect(container.textContent).toContain("CURRENT SESSION NEWS");
++  await act(async () => releaseOld({data:{articles:[{title:"OLD SESSION NEWS"}]}}));
++  expect(container.textContent).not.toContain("OLD SESSION NEWS");
++  expect(container.textContent).toContain("CURRENT SESSION NEWS");
++  sessionStorage.removeItem(key);
++});
++
++test("controlled clock: fast independent evidence by 0ms, ranking by 100ms, completion at 1000ms",async()=>{
++  jest.useFakeTimers();
++  try {
++    const original=axios.get.getMockImplementation();
++    fixtures["/scan/latest"]={results:[{ticker:"CLOCKSTACK"}]};
++    fixtures["/data/free/catalog"]={sources:[{key:"timed",name:"CLOCK CATALOG",configured:true}]};
++    axios.get.mockImplementation(url=>pathOf(url)==="/portfolio_manager/latest"?
++      new Promise(resolve=>setTimeout(()=>resolve({data:{recommendations:[]}}),100)):
++      pathOf(url)==="/data/free/fred/latest/VIXCLS"?
++      new Promise(resolve=>setTimeout(()=>resolve({data:{ok:true,value:21}}),1000)):original(url));
++    const start=Date.now();
++    await act(async()=>root.render(<IntelPage/>));
++    expect(Date.now()-start).toBe(0);
++    expect(container.textContent).toContain("CLOCK CATALOG");
++    expect(container.textContent).not.toContain("$CLOCKSTACK");
++    await act(async()=>jest.advanceTimersByTime(100));
++    expect(Date.now()-start).toBe(100);
++    expect(container.textContent).toContain("$CLOCKSTACK");
++    expect(container.textContent).toContain("SYNCING");
++    await act(async()=>jest.advanceTimersByTime(900));
++    expect(Date.now()-start).toBe(1000);
++    expect(container.textContent).not.toContain("SYNCING");
++    expect(axios.get).toHaveBeenCalledTimes(17);
++  } finally {jest.useRealTimers();}
++});
++
++test("ranking degradation remains explicitly visible after every feed settles", async () => {
++  fixtures["/scan/latest"]={results:[{ticker:"DEGRADEDSTACK"}]};
++  fixtures["/contracts?days=90&min_amount=1000000"]={contracts:[],display_receipt:{status:"RETURNED_SCOPE_ONLY"}};
++  failed.add("/sec/filings?days=7");
++  await act(async()=>root.render(<IntelPage/>));
++  expect(container.textContent).toContain("$DEGRADEDSTACK");
++  expect(container.textContent).toContain("Ranking cohort degraded · retained sources may be stale");
++  expect(container.textContent).toContain("DEGRADED RANKING / RETAINED SOURCES MAY BE STALE");
++  expect(container.textContent).not.toContain("SYNCING");
++});
++
++test("weather retains prior numeric prints neutrally during pending and failed FRED refresh",async()=>{
++  const vix="/data/free/fred/latest/VIXCLS", rates="/data/free/fred/latest/DGS10";
++  fixtures[vix]={ok:true,value:15,date:"2026-12-29"};
++  fixtures["/v32/macro/saved"]={fred_available:true,events:[],imminent_warnings:[]};
++  await act(async()=>root.render(<IntelPage/>));
++  const weather=key=>container.querySelector(`[data-weather-feed="${key}"]`) || Array.from(container.querySelectorAll("div")).find(el=>el.textContent===({fredVix:"VOL",fredTenYear:"RATES",fredHighYield:"CREDIT"}[key])).parentElement;
++  const reading=key=>weather(key).children[1];
++  expect(reading("fredVix").textContent).toBe("15.00");
++  expect(reading("fredVix").style.color).toBe("rgb(74, 222, 128)");
++  const original=axios.get.getMockImplementation();
++  let rejectVix;
++  const pendingVix=new Promise((resolve,reject)=>{rejectVix=reject;});
++  failed.add(rates);
++  failed.add("/v32/macro/saved");
++  axios.get.mockImplementation(url=>pathOf(url)===vix?pendingVix:original(url));
++  await clickText("REFRESH");
++  expect(weather("fredVix").textContent).toContain("RETAINED / PENDING");
++  expect(reading("fredVix").textContent).toBe("15.00");
++  expect(reading("fredVix").style.color).toBe("rgb(125, 135, 150)");
++  expect(weather("fredTenYear").textContent).toContain("PENDING / NO PRINT");
++  expect(reading("fredTenYear").textContent).toBe("-");
++  await act(async()=>rejectVix(new Error("provider timeout")));
++  expect(weather("fredVix").textContent).toContain("RETAINED / STALE");
++  expect(reading("fredVix").textContent).toBe("15.00");
++  expect(reading("fredVix").style.color).toBe("rgb(125, 135, 150)");
++  expect(weather("fredTenYear").textContent).toContain("UNAVAILABLE / NO PRINT");
++  expect(container.querySelector('[aria-label="MACRO AND FEED HEALTH"]').textContent).toContain("FREDRETAINED / STALE");
++  expect(axios.get).toHaveBeenCalledTimes(34);
++});
