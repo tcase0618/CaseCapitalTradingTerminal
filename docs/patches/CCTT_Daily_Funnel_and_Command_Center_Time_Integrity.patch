@@ -1,0 +1,2109 @@
+diff --git a/backend/services/daily_funnel.py b/backend/services/daily_funnel.py
+--- a/backend/services/daily_funnel.py
++++ b/backend/services/daily_funnel.py
+@@ -57,24 +57,45 @@
+ 
+ async def _read(db, spec, start, end, now):
+     collection, clock, limit, fields = spec
++    # Any aware offset is strictly less than 24 hours. All extended-date
++    # producer clocks in this ET day therefore lie within these four dates.
++    prefix_start = start.date() - timedelta(days=1)
++    prefix_end = end.date() + timedelta(days=2)
++    prefix_limit = 4 * limit
++    window = {"clock": clock, "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++              "prefix_start_date": prefix_start.isoformat(), "prefix_end_date_exclusive": prefix_end.isoformat(),
++              "prefix_limit": prefix_limit, "limit": limit}
+     try:
+-        raw = await getattr(db, collection).find(
+-            {clock: {"$gte": start.isoformat(), "$lt": end.isoformat()}},
+-            {"_id": 0, **{k: 1 for k in fields}},
+-        ).sort(clock, 1).to_list(limit + 1)
++        raw = await getattr(db, collection).daily_funnel_window(
++            prefix_start=prefix_start, prefix_end=prefix_end, clock=clock, limit=limit, fields=fields)
+         if not isinstance(raw, list):
+-            return [], {"state": "UNAVAILABLE", "rows": None}
++            raise ValueError("Invalid retained read")
+     except Exception:
+-        return [], {"state": "UNAVAILABLE", "rows": None}
+-    truncated = len(raw) > limit
++        return [], {**window, "state": "UNAVAILABLE", "rows": None, "prefix_rows": None}
++    prefix_truncated = len(raw) > prefix_limit
+     valid = []
+-    for row in raw[:limit]:
++    bad = outside = 0
++    for row in raw[:prefix_limit]:
+         t = _time(_mapping(row).get(clock))
+-        if t is not None and start <= t < end and t <= now:
+-            valid.append(row)
+-    bad = len(raw[:limit]) - len(valid)
++        if t is None:
++            bad += 1
++        elif not start <= t < end:
++            outside += 1
++        elif t > now:
++            bad += 1
++        else:
++            valid.append((t, row))
++    # Keep the original oldest-first day cap, but order by real UTC instant.
++    # SQL raw clock/doc_key order remains deterministic for equal instants.
++    valid.sort(key=lambda item: item[0])
++    truncated = prefix_truncated or len(valid) > limit
+     state = "TRUNCATED" if truncated else "PARTIAL_INVALID" if bad else "RETAINED_READ"
+-    return valid, {"state": state, "rows": len(valid), "invalid_rows": bad, "limit": limit}
++    return [row for _, row in valid[:limit]], {
++        **window, "state": state, "rows": min(len(valid), limit),
++        "invalid_rows": bad, "outside_day_rows": outside,
++        "prefix_rows": min(len(raw), prefix_limit), "prefix_truncated": prefix_truncated,
++        "day_truncated": len(valid) > limit,
++    }
+ 
+ 
+ def _latest(records, key, stamp, payload):
+@@ -338,6 +359,12 @@
+         "version": VERSION,
+         "scope": "RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION",
+         "date_et": day.isoformat(),
++        "window_receipt": {
++            "version": "daily-funnel-et-window-v1",
++            "basis": "EXTENDED_DATE_PREFIX_RETAINED_ET_DAY_NOT_UNDATED_LEGACY_OR_LIVE",
++            "start_at": start.isoformat(), "end_at_exclusive": end.isoformat(),
++            "as_of": now.isoformat(), "read_only": True, "provider_calls": 0,
++        },
+         "counts": counts, "observed_counts": observed, "coverage": coverage,
+         "families": dict(families) if complete("strategy") else {},
+         "gate_by_scope": gate_by_scope if complete("gate") else None,
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -677,6 +677,48 @@
+             elif isinstance(values[0], dict) and _matches(values[0], queries[symbol]):
+                 output[symbol] = values[0]
+         return output
++
++    async def daily_funnel_window(self, *, prefix_start, prefix_end, clock, limit, fields):
++        """Bounded retained ISO extended-date envelope, never initialize storage.
++
++        The service parses exact time zones and ET-day membership before its
++        own day limit. Avoid casting untrusted payload clocks in PostgreSQL.
++        This prefix is not a census of malformed or undated legacy records.
++        """
++        from datetime import timedelta
++        specs = {
++            "scan_results": ("finished_at", 100),
++            "strategy_screeners_history": ("generated_at", 100),
++            "portfolio_manager_history": ("generated_at", 100),
++            "execution_gate_checks": ("generated_at", 500),
++            "tf_trades": ("submitted_at", 500),
++            "options_desk_orders": ("submitted_at", 500),
++        }
++        if (self.name not in specs or specs[self.name] != (clock, limit)
++                or type(prefix_start) is not date or type(prefix_end) is not date
++                or prefix_end - prefix_start != timedelta(days=4)
++                or not isinstance(fields, tuple) or clock not in fields):
++            raise ValueError("Invalid daily funnel source window")
++        if not schema_ready() or _pool is None:
++            raise RuntimeError("Daily funnel storage unavailable")
++        pool = _pool
++        params = [self.name]
++        predicate, exact = _sql_filter(
++            {clock: {"$gte": prefix_start.isoformat(), "$lt": prefix_end.isoformat()}}, params)
++        if not exact:
++            raise RuntimeError("Daily funnel prefix not SQL exact")
++        params.extend([clock, 4 * limit + 1])
++        _read_stats["reads"] += 1
++        async with pool.acquire() as conn:
++            rows = await conn.fetch(
++                f"select payload from cc_collection_snapshots where collection=$1 and ({predicate}) "
++                f"order by (payload #>> string_to_array(${len(params)-1}, '.')) collate \"C\" ASC, doc_key ASC "
++                f"limit ${len(params)}", *params)
++        if len(rows) > 4 * limit + 1:
++            raise ValueError("Daily funnel prefix exceeded")
++        projection = {"_id": 0, **{field: 1 for field in fields}}
++        return [_project(payload, projection) if isinstance(payload := _decode_payload(row), dict)
++                else payload for row in rows]
+ 
+     async def loss_leak_read_window(self, account_key, *, posting_ids=None):
+         """Passive, bounded one-account receipt reads, no pool init or writes."""
+diff --git a/backend/tests/test_daily_funnel_j101.py b/backend/tests/test_daily_funnel_j101.py
+--- a/backend/tests/test_daily_funnel_j101.py
++++ b/backend/tests/test_daily_funnel_j101.py
+@@ -23,15 +23,13 @@
+         self.reads=[]
+     def __getattr__(self,name):
+         if name not in self.records: raise AttributeError(name)
+-        def find(query, projection):
+-            self.reads.append((name, query, projection))
++        async def daily_funnel_window(**query):
++            self.reads.append((name,query))
+             rows=self.records[name]
+             if isinstance(rows,Exception):raise rows
+-            class Cursor:
+-                def sort(self,*args):return self
+-                async def to_list(self,n):return [deepcopy(r) for r in rows[:n]]
+-            return Cursor()
+-        return SimpleNamespace(find=find)
++            return deepcopy(rows[:4*query["limit"]+1])
++        return SimpleNamespace(daily_funnel_window=daily_funnel_window)
++
+ 
+ 
+ def records():
+diff --git a/backend/tests/test_daily_funnel_j121.py b/backend/tests/test_daily_funnel_j121.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_daily_funnel_j121.py
+@@ -0,0 +1,197 @@
++"""Synthetic actual route + actual passive PostgreSQL adapter; no real connection."""
++from contextlib import asynccontextmanager
++from copy import deepcopy
++from datetime import datetime, timezone, timedelta
++from unittest.mock import AsyncMock
++import json
++import httpx
++import pytest
++import server
++from services import daily_funnel as funnel, postgres_store as store
++from test_daily_funnel_j101 import records, NOW
++
++
++class Wire:
++    def __init__(self, m, docs, fail=None):
++        self.docs = docs
++        self.calls = []
++        self.fail = fail
++        m.setattr(store, "_pool", self)
++
++    @asynccontextmanager
++    async def acquire(self):
++        yield self
++
++    async def fetch(self, sql, name, path, lo, hi, sort_clock, limit):
++        assert sql.startswith("select payload from cc_collection_snapshots")
++        assert "collate" in sql and "doc_key ASC" in sql and "limit" in sql
++        assert path == [sort_clock]
++        self.calls.append((name, path, lo, hi, limit))
++        if name == self.fail:
++            raise RuntimeError("synthetic source outage")
++        query = {sort_clock: {"$gte": lo, "$lt": hi}}
++        # Same exact PostgreSQL text-range matcher, then SQL deterministic ordering.
++        rows = [(i, row) for i, row in enumerate(self.docs.get(name, []))
++                if isinstance(row, dict) and store._matches(row, query)]
++        rows.sort(key=lambda pair: (pair[1][sort_clock], str(pair[0])))
++        return [{"payload": json.dumps(row)} for _, row in rows[:limit]]
++
++
++async def route(m, docs=None, *, now=NOW, ready=True, fail=None):
++    docs = records() if docs is None else docs
++    before = deepcopy(docs)
++    wire = Wire(m, docs, fail)
++    m.setattr(store, "_schema_ready", ready)
++    init = AsyncMock(side_effect=AssertionError("must not start storage"))
++    m.setattr(store, "init_schema", init)
++    m.setattr(server, "get_db", store.get_database)
++    m.setattr(server, "_auth_required", lambda: False)
++
++    class Clock(datetime):
++        @classmethod
++        def now(cls, tz=None):
++            return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
++
++    m.setattr(server, "datetime", Clock)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app, raise_app_exceptions=False),
++                                 base_url="http://test.invalid") as client:
++        response = await client.get("/api/scan/funnel/today")
++    assert response.status_code == 200, response.text
++    assert not init.await_count and docs == before
++    return response.json(), wire
++
++
++def empty():
++    return {spec[0]: [] for spec in funnel._SOURCES.values()}
++
++
++@pytest.mark.asyncio
++async def test_canonical_complete_preserves_all_six_sources_and_counts(monkeypatch):
++    result, wire = await route(monkeypatch)
++    assert len(wire.calls) == 6
++    assert {c[0] for c in wire.calls} == set(empty())
++    assert {c[2:4] for c in wire.calls} == {("2026-12-29", "2027-01-02")}
++    assert all(c[4] in (401, 2001) for c in wire.calls)
++    c = result["counts"]
++    assert (c["discovered"], c["routable_candidates"], c["pm_reviewed"], c["pm_approved"]) == (5, 3, 3, 1)
++    assert (c["submitted_orders"], c["filled_orders"], c["fill_unknown_orders"]) == (4, 2, 2)
++    assert result["coverage_complete"] and result["status"] == "RETAINED_COMPLETE"
++    assert result["window_receipt"] == {
++        "version": "daily-funnel-et-window-v1",
++        "basis": "EXTENDED_DATE_PREFIX_RETAINED_ET_DAY_NOT_UNDATED_LEGACY_OR_LIVE",
++        "start_at": "2026-12-30T05:00:00+00:00",
++        "end_at_exclusive": "2026-12-31T05:00:00+00:00",
++        "as_of": NOW.isoformat(), "read_only": True, "provider_calls": 0,
++    }
++
++
++@pytest.mark.asyncio
++async def test_exact_midnight_z_and_offset_rows_and_adjacent_day_filtered(monkeypatch):
++    docs = empty()
++    clock = "2026-12-30T00:10:00-05:00"
++    # Lexical UTC range wrongly omitted local-date clocks in the early ET hours.
++    assert not store._matches({"finished_at": clock}, {"finished_at": {
++        "$gte": "2026-12-30T05:00:00+00:00", "$lt": "2026-12-31T05:00:00+00:00"}})
++    docs["scan_results"] = [
++        {"finished_at": "2026-12-30T05:00:00Z", "results": [{"ticker": "Z"}]},
++        {"finished_at": clock, "cycle_id": "exact", "results": [{"ticker": "A"}]},
++        # UTC date differs from local source date, but this offset instant is today.
++        {"finished_at": "2026-12-29T23:30:00-06:00", "results": [{"ticker": "B"}]},
++        {"finished_at": "2026-12-30T08:00:00+04:00", "results": [{"ticker": "YESTERDAY"}]},
++        {"finished_at": "2026-12-31T00:00:00-05:00", "results": [{"ticker": "TOMORROW"}]},
++    ]
++    docs["strategy_screeners_history"] = [{
++        "generated_at": "2026-12-30T00:15:00-05:00", "scan_finished_at": "2026-12-30T05:10:00Z",
++        "cycle_id": "exact", "candidates": [{"ticker": "C", "pm_routable": True}]}]
++    docs["portfolio_manager_history"] = [{
++        "generated_at": "2026-12-30T00:20:00-05:00", "scan_finished_at": clock,
++        "recommendations": [{"ticker": "C", "action": "WATCH"}]}]
++    docs["execution_gate_checks"] = [{
++        "generated_at": "2026-12-30T00:21:00-05:00", "ticker":"C", "scope":"equity",
++        "ok":True, "decision":"PASS", "blockers":[]}]
++    docs["tf_trades"] = [dict(records()["tf_trades"][0], submitted_at="2026-12-30T00:22:00-05:00")]
++    docs["options_desk_orders"] = [dict(records()["options_desk_orders"][0], submitted_at="2026-12-30T00:24:00-05:00")]
++    result, wire = await route(monkeypatch, docs)
++    c = result["counts"]
++    assert c["core_scanned"] == 3 and c["discovered"] == 4 and c["pm_watch"] == 1
++    assert c["gate_allowed"] == 1 and c["submitted_orders"] == 2 and c["filled_orders"] == 2
++    assert result["coverage"]["core"]["outside_day_rows"] == 2 and result["coverage_complete"]
++    assert result["latest_scan_at"] == "2026-12-30T05:30:00+00:00"
++    assert [s["finished_at"] for s in result["scans"]] == ["2026-12-30T05:00:00Z", clock, "2026-12-29T23:30:00-06:00"]
++
++
++@pytest.mark.parametrize("now,start,end", [
++    (datetime(2026,3,8,18,tzinfo=timezone.utc),"2026-03-08T05:00:00+00:00","2026-03-09T04:00:00+00:00"),
++    (datetime(2026,11,1,18,tzinfo=timezone.utc),"2026-11-01T04:00:00+00:00","2026-11-02T05:00:00+00:00"),
++])
++@pytest.mark.asyncio
++async def test_dst_23_and_25_hour_day_inclusive_lower_exclusive_upper(monkeypatch,now,start,end):
++    docs = empty()
++    docs["scan_results"] = [
++        {"finished_at": start.replace("+00:00","Z"), "results": [{"ticker":"A"}]},
++        {"finished_at": end, "results": [{"ticker":"B"}]},
++        {"finished_at": (datetime.fromisoformat(start)-timedelta(microseconds=1)).isoformat(), "results": [{"ticker":"C"}]},
++    ]
++    r,w = await route(monkeypatch, docs, now=now)
++    assert r["window_receipt"]["start_at"] == start and r["window_receipt"]["end_at_exclusive"] == end
++    assert r["counts"]["core_scanned"] == 1 and r["coverage"]["core"]["outside_day_rows"] == 2
++    assert r["coverage_complete"]
++
++
++@pytest.mark.asyncio
++async def test_malformed_prefix_future_and_undated_scope_explicit(monkeypatch):
++    docs = empty()
++    docs["scan_results"] = [
++        {"finished_at":"2026-12-30Tgarbage", "results":[{"ticker":"MALFORMED"}]},
++        {"finished_at":"2026-12-30T13:00:00", "results":[{"ticker":"NAIVE"}]},
++        {"finished_at":"2026-12-30T20:00:00Z", "results":[{"ticker":"FUTURE"}]},
++        {"results":[{"ticker":"UNDATEABLE"}]},
++        {"finished_at":"2026-12-30T13:00:00Z", "results":[{"ticker":"A"}]},
++    ]
++    r,w=await route(monkeypatch,docs)
++    assert r["coverage"]["core"]["invalid_rows"] == 3 and r["coverage"]["core"]["prefix_rows"] == 4
++    assert r["coverage"]["core"]["state"] == "PARTIAL_INVALID" and r["counts"]["core_scanned"] is None
++    assert r["observed_counts"]["core_scanned"] == 1 and not r["coverage_complete"]
++    assert "NOT_UNDATED_LEGACY" in r["window_receipt"]["basis"]
++
++
++@pytest.mark.asyncio
++async def test_adjacent_day_rows_do_not_consume_exact_day_cap_but_prefix_overflow_unknown(monkeypatch):
++    docs = empty()
++    docs["scan_results"] = [{"finished_at":"2026-12-29T13:00:00Z","results":[{"ticker":"OLD"}]}]*101
++    docs["scan_results"] += [{"finished_at":"2026-12-30T13:00:00Z","results":[{"ticker":"A"}]}]*100
++    r,w=await route(monkeypatch,docs)
++    assert r["coverage"]["core"]["outside_day_rows"] == 101 and r["coverage"]["core"]["rows"] == 100
++    assert r["counts"]["core_scanned"] == 1 and r["coverage_complete"]
++    docs["scan_results"] += [{"finished_at":"2026-12-29T12:00:00Z","results":[{"ticker":"OLDER"}]}]*401
++    r,w=await route(monkeypatch,docs)
++    assert r["coverage"]["core"]["prefix_truncated"] and r["coverage"]["core"]["state"] == "TRUNCATED"
++    assert r["counts"]["core_scanned"] is None and r["observed_counts"]["core_scanned"] == 0
++
++
++@pytest.mark.asyncio
++async def test_exact_day_cap_after_chronological_sort_and_partial_source(monkeypatch):
++    docs = empty()
++    docs["scan_results"] = [{"finished_at":(datetime(2026,12,30,5,tzinfo=timezone.utc)+timedelta(minutes=i)).isoformat(),
++                             "results":[{"ticker":f"A{i}"}]} for i in range(101)]
++    r,w=await route(monkeypatch,docs,fail="execution_gate_checks")
++    assert r["coverage"]["core"]["day_truncated"] and not r["coverage"]["core"]["prefix_truncated"]
++    assert r["counts"]["core_scanned"] is None and r["observed_counts"]["core_scanned"] == 100
++    assert r["coverage"]["gate"]["state"] == "UNAVAILABLE" and r["counts"]["gate_allowed"] is None
++    assert r["counts"]["submitted_orders"] == 0
++
++
++@pytest.mark.asyncio
++async def test_cold_passive_no_init_no_reads_and_unknown_not_zero(monkeypatch):
++    r,w=await route(monkeypatch,empty(),ready=False)
++    assert not w.calls and r["status"]=="RETAINED_PARTIAL"
++    assert all(c["state"]=="UNAVAILABLE" and c["rows"] is None for c in r["coverage"].values())
++    assert all(value is None for value in r["counts"].values())
++
++
++@pytest.mark.asyncio
++async def test_observed_extended_prefix_empty_is_bounded_zero(monkeypatch):
++    r,w=await route(monkeypatch,empty())
++    assert len(w.calls)==6 and r["coverage_complete"]
++    assert r["counts"]["core_scanned"]==0 and r["counts"]["filled_orders"]==0
++    assert r["window_receipt"]["basis"]=="EXTENDED_DATE_PREFIX_RETAINED_ET_DAY_NOT_UNDATED_LEGACY_OR_LIVE"
+diff --git a/frontend/src/components/CommandCenterLayout.test.jsx b/frontend/src/components/CommandCenterLayout.test.jsx
+--- a/frontend/src/components/CommandCenterLayout.test.jsx
++++ b/frontend/src/components/CommandCenterLayout.test.jsx
+@@ -1,4 +1,5 @@
+ import React from "react";
++import dailyFunnelSamples from "./DailyFunnelFixture.json";
+ import { renderToString } from "react-dom/server.node";
+ import { ScanFunnel, PositionHeat, portfolioDisplayLoaded, combinedBookLoaded, GateConsole, QualityMatrix, strategyAdmissionText } from "./CommandCenterPage";
+ 
+@@ -8,7 +9,12 @@
+ 
+ const text = element => new DOMParser().parseFromString(renderToString(element), "text/html").body.textContent;
+ 
+-const funnel = counts => ({version:"daily-retained-funnel-v2",scope:"RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION",counts});
++const funnelNow=Date.parse("2026-12-30T16:01:00Z");
++const funnel = changes => {
++  const base=dailyFunnelSamples.empty,counts={...base.counts,...changes};
++  const order_by_scope=counts.submitted_orders>0?{PUBLIC_EQUITY:Object.fromEntries(["submitted_orders","filled_orders","partial_fills","fill_unknown_orders"].map(k=>[k,counts[k]]))}:base.order_by_scope;
++  return {...base,counts,observed_counts:{...base.observed_counts,...changes},order_by_scope};
++};
+ test("daily funnel never borrows latest-cycle counts or uses prior ambiguous schema", () => {
+   const result = text(<ScanFunnel scanFunnel={{ counts: { executed: 0, gated: 12 } }} scan={{ results_count: 999 }} pmSummary={{ approved: 88, watch: 77, reject: 66 }} />);
+   expect(result).toContain("DISCOVERED--");
+@@ -17,18 +23,18 @@
+   expect(result).not.toContain("999");
+ });
+ test("measured zero and unknown remain distinct, no fabricated conversion percentages", () => {
+-  const result = text(<ScanFunnel scanFunnel={funnel({discovered:0,pm_approved:0,gate_allowed:null,filled_orders:0,submitted_orders:2,fill_unknown_orders:2})}/>);
++  const result = text(<ScanFunnel now={funnelNow} scanFunnel={funnel({discovered:0,pm_approved:0,gate_allowed:null,filled_orders:0,submitted_orders:2,fill_unknown_orders:2})}/>);
+   expect(result).toContain("DISCOVERED0");
+   expect(result).toContain("GATE ALLOW RECEIPTS--");
+   expect(result).toContain("CONFIRMED FULL FILLS0");
+   expect(result).toContain("FILL UNKNOWN 2");
+ });
+ test("invalid daily counts remain unknown and diagram widths stay bounded", () => {
+-  const html = renderToString(<ScanFunnel scanFunnel={funnel({ discovered:-1, pm_approved:Infinity, pm_watch:50, pm_rejected:0, routable_candidates:10, filled_orders:"4" })} />);
++  const html = renderToString(<ScanFunnel now={funnelNow} scanFunnel={funnel({ discovered:-1, pm_approved:Infinity, pm_watch:50, pm_rejected:0, routable_candidates:10, filled_orders:"4" })} />);
+   expect(html).not.toContain("NaN");
+   expect(html).not.toContain("Infinity");
+   expect(html).not.toContain("width:500%");
+-  expect(text(<ScanFunnel scanFunnel={funnel({filled_orders:"4"})}/>)).toContain("CONFIRMED FULL FILLS--");
++  expect(text(<ScanFunnel now={funnelNow} scanFunnel={funnel({filled_orders:"4"})}/>)).toContain("CONFIRMED FULL FILLS--");
+ });
+ test("missing position marks do not become fabricated portfolio totals", () => {
+   const result = text(<PositionHeat positions={[{ symbol: "TEST", qty: 1, market_value: null, unrealized_pl: undefined }]} />);
+@@ -122,7 +128,7 @@
+ test("malformed scoped receipt fields cannot crash or fabricate a zero", () => {
+   const receipt = {...funnel({}), gate_by_scope:{equity:null,options:{allowed:0,blocked:"2"}},
+     order_by_scope:{PUBLIC_EQUITY:null, ALPACA_OPTION_PAPER:{submitted_orders:0,filled_orders:-1},unknown:{filled_orders:99}}};
+-  const result=text(<ScanFunnel scanFunnel={receipt}/>);
++  const result=text(<ScanFunnel now={funnelNow} scanFunnel={receipt}/>);
+   expect(result).toContain("EQUITY GATE: -- ALLOWED");
+   expect(result).toContain("OPTIONS GATE: 0 ALLOWED / -- BLOCKED");
+   expect(result).toContain("PUBLIC_EQUITY: -- SUBMITTED / -- FULL FILLS");
+diff --git a/frontend/src/components/CommandCenterPage.jsx b/frontend/src/components/CommandCenterPage.jsx
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -9,6 +9,7 @@
+ import useDisplayBatch from "../hooks/useDisplayBatch";
+ import { legacyAlpacaPositionsView } from "./LegacyAlpacaPositionsReceipt";
+ import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
++import {projectDailyFunnel,funnelEtDay,nextFunnelDayChange} from "./DailyFunnelReceipt";
+ import { Link } from "react-router-dom";
+ import { API } from "../config";
+ import { toast } from "sonner";
+@@ -328,6 +329,20 @@
+   const [status, setStatus] = useState(null);
+   const [scan, setScan] = useState({ rows: [], state: "UNKNOWN" });
+   const [scanFunnel, setScanFunnel] = useState(null);
++  const [funnelDay,setFunnelDay] = useState(()=>funnelEtDay());
++  // Presentation-only ET day rollover. No new request or polling interval;
++  // an old retained day cannot remain "today" between read attempts.
++  useEffect(()=>{
++    let timer;
++    const update=()=>{
++      setFunnelDay(funnelEtDay());
++      clearTimeout(timer);
++      const now=Date.now(),boundary=nextFunnelDayChange(now);
++      if(boundary!=null)timer=setTimeout(update,Math.max(1,boundary-now+1));
++    };
++    update();document.addEventListener("visibilitychange",update);window.addEventListener("focus",update);
++    return()=>{clearTimeout(timer);document.removeEventListener("visibilitychange",update);window.removeEventListener("focus",update);};
++  },[]);
+   const [admin, setAdmin] = useState(null);
+   const [manualIntegration, setManualIntegration] = useState(null);
+   const [health, setHealth] = useState(null);
+@@ -383,6 +398,10 @@
+ 
+   const display = useDisplayBatch(API, displayReads, 20000);
+   const { refresh, states: readStates, refreshing: displayRefreshing, loading: initialLoad, updatedAt: lastUpdated } = display;
++  const funnelRead=readStates["/scan/funnel/today"];
++  const funnelView=useMemo(()=>projectDailyFunnel(funnelRead?.data===scanFunnel?scanFunnel:null,{error:!!funnelRead?.error,now:Date.now(),today:funnelDay}),
++    [scanFunnel,funnelRead?.data,funnelRead?.error,funnelDay]);
++  const funnelSubtitle=funnelView?(funnelView.currentDay?(funnelView.failed?"TODAY · LAST LOADED":"TODAY · RETAINED"):"ARCHIVED · "+funnelView.day):"UNVERIFIED DAY";
+   const loadWarning = display.failed ? `${display.failed} DATA REQUEST(S) FAILED - LAST LOADED VALUES MAY BE OUTDATED` : "";
+ 
+   const protectionRead=useDisplayResource(`${API}/position_monitor/public_protection`,60000);
+@@ -487,15 +506,15 @@
+         <div><span>HELD POSITIONS</span><strong>{portfolioLoaded ? livePositions.length : "--"}</strong><small>Equities + paper options</small></div>
+         <div><span>MARKET VALUE</span><strong>{!portfolioLoaded ? "--" : fmtMoney2(portfolioTotals.marketValue).replace("+", "")}</strong><small>Combined display, not deployable cash</small></div>
+         <div><span>UNREALIZED P/L</span><strong style={{ color: portfolioTotals.unrealizedPl == null ? muted : portfolioTotals.unrealizedPl < 0 ? "#f87171" : accent2 }}>{!portfolioLoaded ? "--" : fmtMoney2(portfolioTotals.unrealizedPl)}</strong><small>Open positions only</small></div>
+-        <div><span>TODAY'S PM APPROVALS</span><strong>{scanFunnel?.counts?.pm_approved ?? "--"}</strong><small>Approvals are not broker fills</small></div>
++        <div data-testid="today-pm-approvals"><span>TODAY'S PM APPROVALS</span><strong>{funnelView?.approval ?? "--"}</strong><small>{!funnelView?"Saved day receipt unverified":!funnelView.currentDay?"Previous saved ET day "+funnelView.day+"; today's count unknown":funnelView.failed?"Read failed; today's count unverified":funnelView.approval==null?"Incomplete retained PM coverage":"Saved ET-day count; approvals are not broker fills"}</small></div>
+       </section>
+       <div className="workspace-section-toolbar">
+         <div className="workspace-segmented" aria-label="Command Center view">{["overview", "operations"].map(view => <button key={view} type="button" aria-pressed={workspaceView === view} onClick={() => setWorkspaceView(view)}>{view === "overview" ? "Overview" : "Operations"}</button>)}</div>
+         <button type="button" className="workspace-icon-button" title="Reload displayed data" aria-label="Reload displayed data" aria-busy={displayRefreshing} disabled={displayRefreshing} onClick={() => refresh(true)}><RefreshCw size={15} /></button>
+       </div>
+       <div className={`command-control-grid command-center-grid workspace-view-${workspaceView}`} style={commandGrid}>
+-        <OpsPanel title="SCAN FUNNEL" sub="TODAY" action={<button data-testid="backend-refresh-command-center" title="Refresh running backend diagnostics; configuration changes require approved deployment or restart" onClick={refreshBackend} disabled={backendRefreshing} style={tinyButton(accent2)}>{backendRefreshing ? "SYNC" : "REFRESH"}</button>}>
+-          <ScanFunnel scan={scan} scanFunnel={scanFunnel} pmSummary={pmSummary} gateDecision={gateDecision} livePositions={livePositions} />
++        <OpsPanel title="SCAN FUNNEL" sub={funnelSubtitle} action={<button data-testid="backend-refresh-command-center" title="Refresh running backend diagnostics; configuration changes require approved deployment or restart" onClick={refreshBackend} disabled={backendRefreshing} style={tinyButton(accent2)}>{backendRefreshing ? "SYNC" : "REFRESH"}</button>}>
++          <ScanFunnel view={funnelView} />
+         </OpsPanel>
+ 
+         <OpsPanel title="SAVED POSITIONS RISK HEAT" action={<Link to="/trade-floor" style={tinyLink}>RISK VIEW</Link>}>
+@@ -575,10 +594,10 @@
+   );
+ }
+ 
+-export function ScanFunnel({ scanFunnel }) {
+-  const current = scanFunnel?.version === "daily-retained-funnel-v2" && scanFunnel?.scope === "RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION";
+-  const counts = current ? scanFunnel?.counts || {} : {};
+-  const measure = value => Number.isInteger(value) && value >= 0 ? value : null;
++export function ScanFunnel({scanFunnel,view,now=Date.now(),error=false}) {
++  const receipt=view===undefined?projectDailyFunnel(scanFunnel,{now,error}):view;
++  const counts = receipt?.counts || {};
++  const measure = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+   const count = key => measure(counts[key]);
+   const routed = count("routable_candidates");
+   const approved = count("pm_approved");
+@@ -606,9 +625,11 @@
+         {parts.map(([label, key, color]) => <FunnelStat key={key} label={label} value={count(key)} color={color} />)}
+       </div>
+       <div style={{ marginTop: 8, color: muted, fontSize: 9 }}>
+-        Saved ET-day records {current && typeof scanFunnel?.date_et === "string" ? scanFunnel.date_et : "--"}. Discovery/PM: unique tickers; only bound PM history, not proven full conversion. Gate: latest ticker + scope observations (not cycle-linked). Orders/fills: distinct retained entry-order IDs by broker namespace, not account identity or live broker totals.
+-      </div>
+-      {!current && <Empty text="Daily retained funnel not loaded or older receipt schema." />}
++        Saved ET-day records {receipt?.day ?? "--"}{receipt? " · read as of "+receipt.asOf:""}. Extended-date prefix retained scope only; undated legacy rows are not included. Discovery/PM: unique tickers; only bound PM history, not proven full conversion. Gate: latest ticker + scope observations (not cycle-linked). Orders/fills: distinct retained entry-order IDs by broker namespace, not account identity or live broker totals.
++      </div>
++      {!receipt && <Empty text="Daily retained funnel unavailable or exact ET-day/window receipt unverified." />}
++      {receipt&&!receipt.currentDay&&<div role="status" style={{color:"#fbbf24",fontSize:10}}>ARCHIVED ET DAY · {receipt.day}. Today's ET-day counts unavailable; numbers below refer only to this saved day.</div>}
++      {receipt?.failed&&<div role="status" style={{color:"#fbbf24",fontSize:10}}>Daily funnel read failed; last loaded retained evidence only. No current-day count confirmation.</div>}
+       <div style={rejectionTitle}>PM OUTCOME BREAKDOWN</div>
+       <div style={{ display: "grid", gap: 5 }}>
+         {bars.map(([label, value, color]) => {
+@@ -622,22 +643,24 @@
+         <span>QUEUED {count("queued_rows") ?? "--"} · UNVERIFIED ORDER ROWS {count("unverified_order_rows") ?? "--"}</span>
+         <span>UNBOUND PM ROWS {count("unbound_pm_rows") ?? "--"}</span>
+       </div>
+-      {current && scanFunnel?.gate_by_scope && <div style={{ marginTop: 6, color: muted, fontSize: 8 }}>
++      {receipt?.gate && <div style={{ marginTop: 6, color: muted, fontSize: 8 }}>
+         {["equity", "options"].map(scope => {
+-          const value = scanFunnel.gate_by_scope?.[scope];
++          const value = receipt.gate?.[scope];
+           return `${scope.toUpperCase()} GATE: ${measure(value?.allowed) ?? "--"} ALLOWED / ${measure(value?.blocked) ?? "--"} BLOCKED / ${measure(value?.unknown) ?? "--"} UNKNOWN`;
+         }).join(" · ")}
+       </div>}
+-      {current && scanFunnel?.order_by_scope && <div style={{ marginTop: 6, color: muted, fontSize: 8 }}>
+-        {["PUBLIC_EQUITY", "ALPACA_EQUITY_PAPER", "ALPACA_EQUITY_LIVE", "ALPACA_OPTION_PAPER", "ALPACA_OPTION_LIVE"].filter(scope => Object.prototype.hasOwnProperty.call(scanFunnel.order_by_scope, scope)).map(scope => {
+-          const value = scanFunnel.order_by_scope[scope];
++      {receipt?.order && <div style={{ marginTop: 6, color: muted, fontSize: 8 }}>
++        {["PUBLIC_EQUITY", "ALPACA_EQUITY_PAPER", "ALPACA_EQUITY_LIVE", "ALPACA_OPTION_PAPER", "ALPACA_OPTION_LIVE"].filter(scope => Object.prototype.hasOwnProperty.call(receipt.order, scope)).map(scope => {
++          const value = receipt.order[scope];
+           return `${scope}: ${measure(value?.submitted_orders) ?? "--"} SUBMITTED / ${measure(value?.filled_orders) ?? "--"} FULL FILLS`;
+         }).join(" · ")}
+       </div>}
+-      {current && Object.entries(scanFunnel?.coverage || {}).some(([, value]) => value?.state !== "RETAINED_READ") &&
+-        <div style={{ marginTop: 6, color: "#fbbf24", fontSize: 9 }}>Incomplete retained coverage; unknown totals are shown as --.</div>}
++      {receipt?.partial &&
++        <div style={{ marginTop: 6, color: "#fbbf24", fontSize: 9 }}>Incomplete retained coverage; unknown totals are shown as --. Valid independent source totals remain visible.
++          <div>{Object.entries(receipt.coverage).map(([k,v])=><span key={k} style={{marginRight:8}}>{k.replaceAll("_"," ").toUpperCase()} · {v.state.replaceAll("_"," ")} · {v.rows ?? "--"} rows</span>)}</div>
++        </div>}
+       <div style={{ marginTop: 6, color: muted, fontSize: 8, lineHeight: 1.7 }}>
+-        {current && Object.entries(scanFunnel?.families || {}).filter(([, value]) => measure(value) != null).map(([family, value]) => `${family} ${value}`).join("  ·  ") || "STRATEGY HISTORY UNAVAILABLE"}
++        {receipt && Object.entries(receipt.families).map(([family, value]) => `${family} ${value}`).join("  ·  ") || "STRATEGY HISTORY UNAVAILABLE"}
+       </div>
+       <div style={totalRejected}>TOTAL PM REJECTED <span>{rejected ?? "--"} ({rejected != null && routed > 0 && rejected <= routed ? (rejected / routed * 100).toFixed(1) : "--"}%)</span></div>
+     </div>
+diff --git a/frontend/src/components/DailyFunnelDisplay.test.jsx b/frontend/src/components/DailyFunnelDisplay.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/DailyFunnelDisplay.test.jsx
+@@ -0,0 +1,56 @@
++import React,{act} from "react";
++import {createRoot} from "react-dom/client";
++import axios from "axios";
++import {displayResource} from "../hooks/useDisplayResource";
++import CommandCenterPage from "./CommandCenterPage";
++import {API} from "../config";
++import samples from "./DailyFunnelFixture.json";
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn(),defaults:{headers:{common:{}}}}));
++jest.mock("react-router-dom",()=>({Link:({to,children,...props})=><a href={to} {...props}>{children}</a>}));
++jest.mock("sonner",()=>({toast:jest.fn()}));
++jest.mock("./CrtShell",()=>({tokens:{accent:"#a",accent2:"#b",muted:"#c"},CrtShell:({children,headerRight})=><div>{headerRight}{children}</div>,Card:({title,children})=><section>{title}{children}</section>}));
++jest.mock("./Institutional",()=>({DataConfidenceStrip:()=>null,DataTableShell:({children})=><div>{children}</div>,SourceBadge:()=>null}));
++const endpoint=API+"/scan/funnel/today";
++const now=Date.parse("2026-12-30T16:01:00Z");
++let host,root,serial=0,funnel,fail;
++const flush=async()=>{for(let i=0;i<90;i++)await Promise.resolve();};
++const overview=()=>host.querySelector(".workspace-overview > div:nth-child(4)");
++const approval=()=>overview().querySelector("strong").textContent;
++const reads=()=>axios.get.mock.calls.filter(([url])=>url===endpoint).length;
++async function render(){await act(async()=>{root.render(<CommandCenterPage/>);await flush();});}
++async function refresh(){await act(async()=>{await displayResource(endpoint).refresh(true,2);await flush();});}
++beforeEach(()=>{
++ jest.useFakeTimers();jest.setSystemTime(now);global.IS_REACT_ACT_ENVIRONMENT=true;
++ axios.defaults.headers.common.Authorization="daily-funnel-test-"+serial++;displayResource("/daily-funnel-test-reset").dispose();
++ axios.get.mockReset();axios.post.mockReset();fail=false;funnel=samples.canonical;
++ axios.get.mockImplementation(url=>url===endpoint&&fail?Promise.reject(new Error("synthetic read outage")):Promise.resolve({data:url===endpoint?funnel:url.includes("/scan/latest")?{results:[]}:url.includes("/activity")?[]:{}}));
++ host=document.createElement("div");document.body.append(host);root=createRoot(host);
++});
++afterEach(async()=>{await act(async()=>{root.unmount();await flush();});host.remove();jest.useRealTimers();expect(axios.post).not.toHaveBeenCalled();});
++test("prior saved ET day retained with archival label, not today's approval zero",async()=>{
++ funnel=samples.archived_empty;await render();
++ expect(approval()).toBe("--");
++ expect(overview().textContent).toContain("today's count unknown");
++ expect(host.textContent).toContain("ARCHIVED ET DAY · 2026-12-29");
++ expect(host.textContent).toContain("CONFIRMED FULL FILLS0");
++});
++test("wrong version cannot leak unscoped approvals into header",async()=>{
++ funnel={...samples.canonical,version:"legacy",counts:{pm_approved:77}};await render();
++ expect(approval()).toBe("--");expect(overview().textContent).toContain("Saved day receipt unverified");
++ expect(host.textContent).toContain("exact ET-day/window receipt unverified");
++});
++test("failed same-day refresh does not keep presenting current approval count; old saved panel remains labeled",async()=>{
++ await render();expect(approval()).toBe("1");fail=true;await refresh();
++ expect(approval()).toBe("--");expect(overview().textContent).toContain("Read failed; today's count unverified");
++ expect(host.textContent).toContain("last loaded retained evidence only");
++ expect(host.textContent).toContain("CONFIRMED FULL FILLS2");
++ fail=false;funnel=samples.empty;await refresh();expect(approval()).toBe("0");
++});
++test("ET day changes without extra request before next automatic polling; previous day no longer today",async()=>{
++ jest.setSystemTime(new Date("2026-12-31T04:59:59Z"));await render();expect(approval()).toBe("1");const n=reads();
++ await act(async()=>{jest.advanceTimersByTime(1500);await flush();});
++ expect(reads()).toBe(n);expect(approval()).toBe("--");expect(host.textContent).toContain("ARCHIVED ET DAY · 2026-12-30");
++});
++test.each([["canonical","1","CONFIRMED FULL FILLS2"],["empty","0","CONFIRMED FULL FILLS0"],["offset","1","CONFIRMED FULL FILLS2"],["partial","1","Incomplete retained coverage"],["unavailable","--","CONFIRMED FULL FILLS--"],["malformed","--","CONFIRMED FULL FILLS0"]])("actual bounded producer %s preserves independent totals and exact scope",async(name,expected,phrase)=>{
++ funnel=samples[name];await render();expect(approval()).toBe(expected);expect(host.textContent).toContain(phrase);
++});
+diff --git a/frontend/src/components/DailyFunnelFixture.json b/frontend/src/components/DailyFunnelFixture.json
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/DailyFunnelFixture.json
+@@ -0,0 +1,1352 @@
++{
++  "canonical": {
++    "ok": true,
++    "coverage_complete": true,
++    "status": "RETAINED_COMPLETE",
++    "version": "daily-retained-funnel-v2",
++    "scope": "RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION",
++    "date_et": "2026-12-30",
++    "window_receipt": {
++      "version": "daily-funnel-et-window-v1",
++      "basis": "EXTENDED_DATE_PREFIX_RETAINED_ET_DAY_NOT_UNDATED_LEGACY_OR_LIVE",
++      "start_at": "2026-12-30T05:00:00+00:00",
++      "end_at_exclusive": "2026-12-31T05:00:00+00:00",
++      "as_of": "2026-12-30T16:00:00+00:00",
++      "read_only": true,
++      "provider_calls": 0
++    },
++    "counts": {
++      "core_scanned": 2,
++      "scanned": 2,
++      "strategy_candidates": 3,
++      "strategy_tickers": 3,
++      "discovered": 5,
++      "routable_candidates": 3,
++      "pm_reviewed": 3,
++      "pm_approved": 1,
++      "pm_watch": 1,
++      "pm_rejected": 1,
++      "unclassified": 0,
++      "unbound_strategy_rows": 1,
++      "unbound_pm_rows": 2,
++      "gate_allowed": 1,
++      "gate_blocked": 1,
++      "gate_unknown": 1,
++      "submitted_orders": 4,
++      "filled_orders": 2,
++      "partial_fills": 0,
++      "fill_unknown_orders": 2,
++      "queued_rows": 1,
++      "unverified_order_rows": 1,
++      "excluded_order_rows": 2,
++      "routed": null,
++      "gated": null,
++      "executed": null
++    },
++    "observed_counts": {
++      "core_scanned": 2,
++      "scanned": 2,
++      "strategy_candidates": 3,
++      "strategy_tickers": 3,
++      "discovered": 5,
++      "routable_candidates": 3,
++      "pm_reviewed": 3,
++      "pm_approved": 1,
++      "pm_watch": 1,
++      "pm_rejected": 1,
++      "unclassified": 0,
++      "unbound_strategy_rows": 1,
++      "unbound_pm_rows": 2,
++      "gate_allowed": 1,
++      "gate_blocked": 1,
++      "gate_unknown": 1,
++      "submitted_orders": 4,
++      "filled_orders": 2,
++      "partial_fills": 0,
++      "fill_unknown_orders": 2,
++      "queued_rows": 1,
++      "unverified_order_rows": 1,
++      "excluded_order_rows": 2
++    },
++    "coverage": {
++      "core": {
++        "clock": "finished_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 1,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 1,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "strategy": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 2,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 2,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "pm": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 2,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 2,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "gate": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 4,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 4,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "equity_orders": {
++        "clock": "submitted_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 6,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 6,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "option_orders": {
++        "clock": "submitted_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 3,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 3,
++        "prefix_truncated": false,
++        "day_truncated": false
++      }
++    },
++    "families": {
++      "LOTTERY": 1,
++      "UNKNOWN": 2
++    },
++    "gate_by_scope": {
++      "equity": {
++        "allowed": 1,
++        "blocked": 0,
++        "unknown": 1
++      },
++      "options": {
++        "allowed": 0,
++        "blocked": 1,
++        "unknown": 0
++      }
++    },
++    "order_by_scope": {
++      "PUBLIC_EQUITY": {
++        "submitted_orders": 2,
++        "filled_orders": 1,
++        "partial_fills": 0,
++        "fill_unknown_orders": 1,
++        "ambiguous_order_ids": 0
++      },
++      "ALPACA_OPTION_PAPER": {
++        "submitted_orders": 2,
++        "filled_orders": 1,
++        "partial_fills": 0,
++        "fill_unknown_orders": 1,
++        "ambiguous_order_ids": 0
++      }
++    },
++    "order_identity_scope": "BROKER_BASE_AND_ORDER_ID_RETAINED_NAMESPACE_NOT_ACCOUNT_IDENTITY",
++    "scans": [
++      {
++        "finished_at": "2026-12-30T13:00:00+00:00",
++        "started_at": null,
++        "triggered_by": null,
++        "duration_sec": null,
++        "pre_filter_passed": null
++      }
++    ],
++    "latest_scan_at": "2026-12-30T13:00:00+00:00",
++    "latest_pm_at": "2026-12-30T14:00:00+00:00",
++    "latest_retained_pm_history_at": "2026-12-30T15:00:00+00:00",
++    "history_rows": {
++      "core": 1,
++      "strategy": 2,
++      "pm": 2,
++      "gate": 4,
++      "equity_orders": 6,
++      "option_orders": 3
++    }
++  },
++  "empty": {
++    "ok": true,
++    "coverage_complete": true,
++    "status": "RETAINED_COMPLETE",
++    "version": "daily-retained-funnel-v2",
++    "scope": "RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION",
++    "date_et": "2026-12-30",
++    "window_receipt": {
++      "version": "daily-funnel-et-window-v1",
++      "basis": "EXTENDED_DATE_PREFIX_RETAINED_ET_DAY_NOT_UNDATED_LEGACY_OR_LIVE",
++      "start_at": "2026-12-30T05:00:00+00:00",
++      "end_at_exclusive": "2026-12-31T05:00:00+00:00",
++      "as_of": "2026-12-30T16:00:00+00:00",
++      "read_only": true,
++      "provider_calls": 0
++    },
++    "counts": {
++      "core_scanned": 0,
++      "scanned": 0,
++      "strategy_candidates": 0,
++      "strategy_tickers": 0,
++      "discovered": 0,
++      "routable_candidates": 0,
++      "pm_reviewed": 0,
++      "pm_approved": 0,
++      "pm_watch": 0,
++      "pm_rejected": 0,
++      "unclassified": 0,
++      "unbound_strategy_rows": 0,
++      "unbound_pm_rows": 0,
++      "gate_allowed": 0,
++      "gate_blocked": 0,
++      "gate_unknown": 0,
++      "submitted_orders": 0,
++      "filled_orders": 0,
++      "partial_fills": 0,
++      "fill_unknown_orders": 0,
++      "queued_rows": 0,
++      "unverified_order_rows": 0,
++      "excluded_order_rows": 0,
++      "routed": null,
++      "gated": null,
++      "executed": null
++    },
++    "observed_counts": {
++      "core_scanned": 0,
++      "scanned": 0,
++      "strategy_candidates": 0,
++      "strategy_tickers": 0,
++      "discovered": 0,
++      "routable_candidates": 0,
++      "pm_reviewed": 0,
++      "pm_approved": 0,
++      "pm_watch": 0,
++      "pm_rejected": 0,
++      "unclassified": 0,
++      "unbound_strategy_rows": 0,
++      "unbound_pm_rows": 0,
++      "gate_allowed": 0,
++      "gate_blocked": 0,
++      "gate_unknown": 0,
++      "submitted_orders": 0,
++      "filled_orders": 0,
++      "partial_fills": 0,
++      "fill_unknown_orders": 0,
++      "queued_rows": 0,
++      "unverified_order_rows": 0,
++      "excluded_order_rows": 0
++    },
++    "coverage": {
++      "core": {
++        "clock": "finished_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "strategy": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "pm": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "gate": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "equity_orders": {
++        "clock": "submitted_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "option_orders": {
++        "clock": "submitted_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      }
++    },
++    "families": {},
++    "gate_by_scope": {
++      "equity": {
++        "allowed": 0,
++        "blocked": 0,
++        "unknown": 0
++      },
++      "options": {
++        "allowed": 0,
++        "blocked": 0,
++        "unknown": 0
++      }
++    },
++    "order_by_scope": {},
++    "order_identity_scope": "BROKER_BASE_AND_ORDER_ID_RETAINED_NAMESPACE_NOT_ACCOUNT_IDENTITY",
++    "scans": [],
++    "latest_scan_at": null,
++    "latest_pm_at": null,
++    "latest_retained_pm_history_at": null,
++    "history_rows": {
++      "core": 0,
++      "strategy": 0,
++      "pm": 0,
++      "gate": 0,
++      "equity_orders": 0,
++      "option_orders": 0
++    }
++  },
++  "offset": {
++    "ok": true,
++    "coverage_complete": true,
++    "status": "RETAINED_COMPLETE",
++    "version": "daily-retained-funnel-v2",
++    "scope": "RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION",
++    "date_et": "2026-12-30",
++    "window_receipt": {
++      "version": "daily-funnel-et-window-v1",
++      "basis": "EXTENDED_DATE_PREFIX_RETAINED_ET_DAY_NOT_UNDATED_LEGACY_OR_LIVE",
++      "start_at": "2026-12-30T05:00:00+00:00",
++      "end_at_exclusive": "2026-12-31T05:00:00+00:00",
++      "as_of": "2026-12-30T16:00:00+00:00",
++      "read_only": true,
++      "provider_calls": 0
++    },
++    "counts": {
++      "core_scanned": 1,
++      "scanned": 1,
++      "strategy_candidates": 1,
++      "strategy_tickers": 1,
++      "discovered": 2,
++      "routable_candidates": 2,
++      "pm_reviewed": 1,
++      "pm_approved": 1,
++      "pm_watch": 0,
++      "pm_rejected": 0,
++      "unclassified": 1,
++      "unbound_strategy_rows": 0,
++      "unbound_pm_rows": 0,
++      "gate_allowed": 1,
++      "gate_blocked": 0,
++      "gate_unknown": 0,
++      "submitted_orders": 2,
++      "filled_orders": 2,
++      "partial_fills": 0,
++      "fill_unknown_orders": 0,
++      "queued_rows": 0,
++      "unverified_order_rows": 0,
++      "excluded_order_rows": 0,
++      "routed": null,
++      "gated": null,
++      "executed": null
++    },
++    "observed_counts": {
++      "core_scanned": 1,
++      "scanned": 1,
++      "strategy_candidates": 1,
++      "strategy_tickers": 1,
++      "discovered": 2,
++      "routable_candidates": 2,
++      "pm_reviewed": 1,
++      "pm_approved": 1,
++      "pm_watch": 0,
++      "pm_rejected": 0,
++      "unclassified": 1,
++      "unbound_strategy_rows": 0,
++      "unbound_pm_rows": 0,
++      "gate_allowed": 1,
++      "gate_blocked": 0,
++      "gate_unknown": 0,
++      "submitted_orders": 2,
++      "filled_orders": 2,
++      "partial_fills": 0,
++      "fill_unknown_orders": 0,
++      "queued_rows": 0,
++      "unverified_order_rows": 0,
++      "excluded_order_rows": 0
++    },
++    "coverage": {
++      "core": {
++        "clock": "finished_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 1,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 1,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "strategy": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 1,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 1,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "pm": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 1,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 1,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "gate": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 1,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 1,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "equity_orders": {
++        "clock": "submitted_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 1,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 1,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "option_orders": {
++        "clock": "submitted_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 1,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 1,
++        "prefix_truncated": false,
++        "day_truncated": false
++      }
++    },
++    "families": {
++      "UNKNOWN": 1
++    },
++    "gate_by_scope": {
++      "equity": {
++        "allowed": 1,
++        "blocked": 0,
++        "unknown": 0
++      },
++      "options": {
++        "allowed": 0,
++        "blocked": 0,
++        "unknown": 0
++      }
++    },
++    "order_by_scope": {
++      "PUBLIC_EQUITY": {
++        "submitted_orders": 1,
++        "filled_orders": 1,
++        "partial_fills": 0,
++        "fill_unknown_orders": 0,
++        "ambiguous_order_ids": 0
++      },
++      "ALPACA_OPTION_PAPER": {
++        "submitted_orders": 1,
++        "filled_orders": 1,
++        "partial_fills": 0,
++        "fill_unknown_orders": 0,
++        "ambiguous_order_ids": 0
++      }
++    },
++    "order_identity_scope": "BROKER_BASE_AND_ORDER_ID_RETAINED_NAMESPACE_NOT_ACCOUNT_IDENTITY",
++    "scans": [
++      {
++        "finished_at": "2026-12-30T00:10:00-05:00",
++        "started_at": null,
++        "triggered_by": null,
++        "duration_sec": null,
++        "pre_filter_passed": null
++      }
++    ],
++    "latest_scan_at": "2026-12-30T05:10:00+00:00",
++    "latest_pm_at": "2026-12-30T05:12:00+00:00",
++    "latest_retained_pm_history_at": "2026-12-30T05:12:00+00:00",
++    "history_rows": {
++      "core": 1,
++      "strategy": 1,
++      "pm": 1,
++      "gate": 1,
++      "equity_orders": 1,
++      "option_orders": 1
++    }
++  },
++  "partial": {
++    "ok": true,
++    "coverage_complete": false,
++    "status": "RETAINED_PARTIAL",
++    "version": "daily-retained-funnel-v2",
++    "scope": "RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION",
++    "date_et": "2026-12-30",
++    "window_receipt": {
++      "version": "daily-funnel-et-window-v1",
++      "basis": "EXTENDED_DATE_PREFIX_RETAINED_ET_DAY_NOT_UNDATED_LEGACY_OR_LIVE",
++      "start_at": "2026-12-30T05:00:00+00:00",
++      "end_at_exclusive": "2026-12-31T05:00:00+00:00",
++      "as_of": "2026-12-30T16:00:00+00:00",
++      "read_only": true,
++      "provider_calls": 0
++    },
++    "counts": {
++      "core_scanned": 2,
++      "scanned": 2,
++      "strategy_candidates": 3,
++      "strategy_tickers": 3,
++      "discovered": 5,
++      "routable_candidates": 3,
++      "pm_reviewed": 3,
++      "pm_approved": 1,
++      "pm_watch": 1,
++      "pm_rejected": 1,
++      "unclassified": 0,
++      "unbound_strategy_rows": 1,
++      "unbound_pm_rows": 2,
++      "gate_allowed": null,
++      "gate_blocked": null,
++      "gate_unknown": null,
++      "submitted_orders": 4,
++      "filled_orders": 2,
++      "partial_fills": 0,
++      "fill_unknown_orders": 2,
++      "queued_rows": 1,
++      "unverified_order_rows": 1,
++      "excluded_order_rows": 2,
++      "routed": null,
++      "gated": null,
++      "executed": null
++    },
++    "observed_counts": {
++      "core_scanned": 2,
++      "scanned": 2,
++      "strategy_candidates": 3,
++      "strategy_tickers": 3,
++      "discovered": 5,
++      "routable_candidates": 3,
++      "pm_reviewed": 3,
++      "pm_approved": 1,
++      "pm_watch": 1,
++      "pm_rejected": 1,
++      "unclassified": 0,
++      "unbound_strategy_rows": 1,
++      "unbound_pm_rows": 2,
++      "gate_allowed": 0,
++      "gate_blocked": 0,
++      "gate_unknown": 0,
++      "submitted_orders": 4,
++      "filled_orders": 2,
++      "partial_fills": 0,
++      "fill_unknown_orders": 2,
++      "queued_rows": 1,
++      "unverified_order_rows": 1,
++      "excluded_order_rows": 2
++    },
++    "coverage": {
++      "core": {
++        "clock": "finished_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 1,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 1,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "strategy": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 2,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 2,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "pm": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 2,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 2,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "gate": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "UNAVAILABLE",
++        "rows": null,
++        "prefix_rows": null
++      },
++      "equity_orders": {
++        "clock": "submitted_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 6,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 6,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "option_orders": {
++        "clock": "submitted_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 3,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 3,
++        "prefix_truncated": false,
++        "day_truncated": false
++      }
++    },
++    "families": {
++      "LOTTERY": 1,
++      "UNKNOWN": 2
++    },
++    "gate_by_scope": null,
++    "order_by_scope": {
++      "PUBLIC_EQUITY": {
++        "submitted_orders": 2,
++        "filled_orders": 1,
++        "partial_fills": 0,
++        "fill_unknown_orders": 1,
++        "ambiguous_order_ids": 0
++      },
++      "ALPACA_OPTION_PAPER": {
++        "submitted_orders": 2,
++        "filled_orders": 1,
++        "partial_fills": 0,
++        "fill_unknown_orders": 1,
++        "ambiguous_order_ids": 0
++      }
++    },
++    "order_identity_scope": "BROKER_BASE_AND_ORDER_ID_RETAINED_NAMESPACE_NOT_ACCOUNT_IDENTITY",
++    "scans": [
++      {
++        "finished_at": "2026-12-30T13:00:00+00:00",
++        "started_at": null,
++        "triggered_by": null,
++        "duration_sec": null,
++        "pre_filter_passed": null
++      }
++    ],
++    "latest_scan_at": "2026-12-30T13:00:00+00:00",
++    "latest_pm_at": "2026-12-30T14:00:00+00:00",
++    "latest_retained_pm_history_at": "2026-12-30T15:00:00+00:00",
++    "history_rows": {
++      "core": 1,
++      "strategy": 2,
++      "pm": 2,
++      "gate": null,
++      "equity_orders": 6,
++      "option_orders": 3
++    }
++  },
++  "unavailable": {
++    "ok": true,
++    "coverage_complete": false,
++    "status": "RETAINED_PARTIAL",
++    "version": "daily-retained-funnel-v2",
++    "scope": "RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION",
++    "date_et": "2026-12-30",
++    "window_receipt": {
++      "version": "daily-funnel-et-window-v1",
++      "basis": "EXTENDED_DATE_PREFIX_RETAINED_ET_DAY_NOT_UNDATED_LEGACY_OR_LIVE",
++      "start_at": "2026-12-30T05:00:00+00:00",
++      "end_at_exclusive": "2026-12-31T05:00:00+00:00",
++      "as_of": "2026-12-30T16:00:00+00:00",
++      "read_only": true,
++      "provider_calls": 0
++    },
++    "counts": {
++      "core_scanned": null,
++      "scanned": null,
++      "strategy_candidates": null,
++      "strategy_tickers": null,
++      "discovered": null,
++      "routable_candidates": null,
++      "pm_reviewed": null,
++      "pm_approved": null,
++      "pm_watch": null,
++      "pm_rejected": null,
++      "unclassified": null,
++      "unbound_strategy_rows": null,
++      "unbound_pm_rows": null,
++      "gate_allowed": null,
++      "gate_blocked": null,
++      "gate_unknown": null,
++      "submitted_orders": null,
++      "filled_orders": null,
++      "partial_fills": null,
++      "fill_unknown_orders": null,
++      "queued_rows": null,
++      "unverified_order_rows": null,
++      "excluded_order_rows": null,
++      "routed": null,
++      "gated": null,
++      "executed": null
++    },
++    "observed_counts": {
++      "core_scanned": 0,
++      "scanned": 0,
++      "strategy_candidates": 0,
++      "strategy_tickers": 0,
++      "discovered": 0,
++      "routable_candidates": 0,
++      "pm_reviewed": 0,
++      "pm_approved": 0,
++      "pm_watch": 0,
++      "pm_rejected": 0,
++      "unclassified": 0,
++      "unbound_strategy_rows": 0,
++      "unbound_pm_rows": 0,
++      "gate_allowed": 0,
++      "gate_blocked": 0,
++      "gate_unknown": 0,
++      "submitted_orders": 0,
++      "filled_orders": 0,
++      "partial_fills": 0,
++      "fill_unknown_orders": 0,
++      "queued_rows": 0,
++      "unverified_order_rows": 0,
++      "excluded_order_rows": 0
++    },
++    "coverage": {
++      "core": {
++        "clock": "finished_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "UNAVAILABLE",
++        "rows": null,
++        "prefix_rows": null
++      },
++      "strategy": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "UNAVAILABLE",
++        "rows": null,
++        "prefix_rows": null
++      },
++      "pm": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "UNAVAILABLE",
++        "rows": null,
++        "prefix_rows": null
++      },
++      "gate": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "UNAVAILABLE",
++        "rows": null,
++        "prefix_rows": null
++      },
++      "equity_orders": {
++        "clock": "submitted_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "UNAVAILABLE",
++        "rows": null,
++        "prefix_rows": null
++      },
++      "option_orders": {
++        "clock": "submitted_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "UNAVAILABLE",
++        "rows": null,
++        "prefix_rows": null
++      }
++    },
++    "families": {},
++    "gate_by_scope": null,
++    "order_by_scope": null,
++    "order_identity_scope": "BROKER_BASE_AND_ORDER_ID_RETAINED_NAMESPACE_NOT_ACCOUNT_IDENTITY",
++    "scans": [],
++    "latest_scan_at": null,
++    "latest_pm_at": null,
++    "latest_retained_pm_history_at": null,
++    "history_rows": {
++      "core": null,
++      "strategy": null,
++      "pm": null,
++      "gate": null,
++      "equity_orders": null,
++      "option_orders": null
++    }
++  },
++  "archived_empty": {
++    "ok": true,
++    "coverage_complete": true,
++    "status": "RETAINED_COMPLETE",
++    "version": "daily-retained-funnel-v2",
++    "scope": "RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION",
++    "date_et": "2026-12-29",
++    "window_receipt": {
++      "version": "daily-funnel-et-window-v1",
++      "basis": "EXTENDED_DATE_PREFIX_RETAINED_ET_DAY_NOT_UNDATED_LEGACY_OR_LIVE",
++      "start_at": "2026-12-29T05:00:00+00:00",
++      "end_at_exclusive": "2026-12-30T05:00:00+00:00",
++      "as_of": "2026-12-29T16:00:00+00:00",
++      "read_only": true,
++      "provider_calls": 0
++    },
++    "counts": {
++      "core_scanned": 0,
++      "scanned": 0,
++      "strategy_candidates": 0,
++      "strategy_tickers": 0,
++      "discovered": 0,
++      "routable_candidates": 0,
++      "pm_reviewed": 0,
++      "pm_approved": 0,
++      "pm_watch": 0,
++      "pm_rejected": 0,
++      "unclassified": 0,
++      "unbound_strategy_rows": 0,
++      "unbound_pm_rows": 0,
++      "gate_allowed": 0,
++      "gate_blocked": 0,
++      "gate_unknown": 0,
++      "submitted_orders": 0,
++      "filled_orders": 0,
++      "partial_fills": 0,
++      "fill_unknown_orders": 0,
++      "queued_rows": 0,
++      "unverified_order_rows": 0,
++      "excluded_order_rows": 0,
++      "routed": null,
++      "gated": null,
++      "executed": null
++    },
++    "observed_counts": {
++      "core_scanned": 0,
++      "scanned": 0,
++      "strategy_candidates": 0,
++      "strategy_tickers": 0,
++      "discovered": 0,
++      "routable_candidates": 0,
++      "pm_reviewed": 0,
++      "pm_approved": 0,
++      "pm_watch": 0,
++      "pm_rejected": 0,
++      "unclassified": 0,
++      "unbound_strategy_rows": 0,
++      "unbound_pm_rows": 0,
++      "gate_allowed": 0,
++      "gate_blocked": 0,
++      "gate_unknown": 0,
++      "submitted_orders": 0,
++      "filled_orders": 0,
++      "partial_fills": 0,
++      "fill_unknown_orders": 0,
++      "queued_rows": 0,
++      "unverified_order_rows": 0,
++      "excluded_order_rows": 0
++    },
++    "coverage": {
++      "core": {
++        "clock": "finished_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-28",
++        "prefix_end_date_exclusive": "2027-01-01",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "strategy": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-28",
++        "prefix_end_date_exclusive": "2027-01-01",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "pm": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-28",
++        "prefix_end_date_exclusive": "2027-01-01",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "gate": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-28",
++        "prefix_end_date_exclusive": "2027-01-01",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "equity_orders": {
++        "clock": "submitted_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-28",
++        "prefix_end_date_exclusive": "2027-01-01",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "option_orders": {
++        "clock": "submitted_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-28",
++        "prefix_end_date_exclusive": "2027-01-01",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      }
++    },
++    "families": {},
++    "gate_by_scope": {
++      "equity": {
++        "allowed": 0,
++        "blocked": 0,
++        "unknown": 0
++      },
++      "options": {
++        "allowed": 0,
++        "blocked": 0,
++        "unknown": 0
++      }
++    },
++    "order_by_scope": {},
++    "order_identity_scope": "BROKER_BASE_AND_ORDER_ID_RETAINED_NAMESPACE_NOT_ACCOUNT_IDENTITY",
++    "scans": [],
++    "latest_scan_at": null,
++    "latest_pm_at": null,
++    "latest_retained_pm_history_at": null,
++    "history_rows": {
++      "core": 0,
++      "strategy": 0,
++      "pm": 0,
++      "gate": 0,
++      "equity_orders": 0,
++      "option_orders": 0
++    }
++  },
++  "malformed": {
++    "ok": true,
++    "coverage_complete": false,
++    "status": "RETAINED_PARTIAL",
++    "version": "daily-retained-funnel-v2",
++    "scope": "RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION",
++    "date_et": "2026-12-30",
++    "window_receipt": {
++      "version": "daily-funnel-et-window-v1",
++      "basis": "EXTENDED_DATE_PREFIX_RETAINED_ET_DAY_NOT_UNDATED_LEGACY_OR_LIVE",
++      "start_at": "2026-12-30T05:00:00+00:00",
++      "end_at_exclusive": "2026-12-31T05:00:00+00:00",
++      "as_of": "2026-12-30T16:00:00+00:00",
++      "read_only": true,
++      "provider_calls": 0
++    },
++    "counts": {
++      "core_scanned": null,
++      "scanned": null,
++      "strategy_candidates": 0,
++      "strategy_tickers": 0,
++      "discovered": null,
++      "routable_candidates": null,
++      "pm_reviewed": null,
++      "pm_approved": null,
++      "pm_watch": null,
++      "pm_rejected": null,
++      "unclassified": null,
++      "unbound_strategy_rows": null,
++      "unbound_pm_rows": null,
++      "gate_allowed": 0,
++      "gate_blocked": 0,
++      "gate_unknown": 0,
++      "submitted_orders": 0,
++      "filled_orders": 0,
++      "partial_fills": 0,
++      "fill_unknown_orders": 0,
++      "queued_rows": 0,
++      "unverified_order_rows": 0,
++      "excluded_order_rows": 0,
++      "routed": null,
++      "gated": null,
++      "executed": null
++    },
++    "observed_counts": {
++      "core_scanned": 0,
++      "scanned": 0,
++      "strategy_candidates": 0,
++      "strategy_tickers": 0,
++      "discovered": 0,
++      "routable_candidates": 0,
++      "pm_reviewed": 0,
++      "pm_approved": 0,
++      "pm_watch": 0,
++      "pm_rejected": 0,
++      "unclassified": 0,
++      "unbound_strategy_rows": 0,
++      "unbound_pm_rows": 0,
++      "gate_allowed": 0,
++      "gate_blocked": 0,
++      "gate_unknown": 0,
++      "submitted_orders": 0,
++      "filled_orders": 0,
++      "partial_fills": 0,
++      "fill_unknown_orders": 0,
++      "queued_rows": 0,
++      "unverified_order_rows": 0,
++      "excluded_order_rows": 0
++    },
++    "coverage": {
++      "core": {
++        "clock": "finished_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "PARTIAL_INVALID",
++        "rows": 0,
++        "invalid_rows": 1,
++        "outside_day_rows": 0,
++        "prefix_rows": 1,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "strategy": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "pm": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 400,
++        "limit": 100,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "gate": {
++        "clock": "generated_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "equity_orders": {
++        "clock": "submitted_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      },
++      "option_orders": {
++        "clock": "submitted_at",
++        "clock_scope": "EXTENDED_DATE_PREFIX_ONLY",
++        "prefix_start_date": "2026-12-29",
++        "prefix_end_date_exclusive": "2027-01-02",
++        "prefix_limit": 2000,
++        "limit": 500,
++        "state": "RETAINED_READ",
++        "rows": 0,
++        "invalid_rows": 0,
++        "outside_day_rows": 0,
++        "prefix_rows": 0,
++        "prefix_truncated": false,
++        "day_truncated": false
++      }
++    },
++    "families": {},
++    "gate_by_scope": {
++      "equity": {
++        "allowed": 0,
++        "blocked": 0,
++        "unknown": 0
++      },
++      "options": {
++        "allowed": 0,
++        "blocked": 0,
++        "unknown": 0
++      }
++    },
++    "order_by_scope": {},
++    "order_identity_scope": "BROKER_BASE_AND_ORDER_ID_RETAINED_NAMESPACE_NOT_ACCOUNT_IDENTITY",
++    "scans": [],
++    "latest_scan_at": null,
++    "latest_pm_at": null,
++    "latest_retained_pm_history_at": null,
++    "history_rows": {
++      "core": 0,
++      "strategy": 0,
++      "pm": 0,
++      "gate": 0,
++      "equity_orders": 0,
++      "option_orders": 0
++    }
++  }
++}
+diff --git a/frontend/src/components/DailyFunnelReceipt.js b/frontend/src/components/DailyFunnelReceipt.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/DailyFunnelReceipt.js
+@@ -0,0 +1,95 @@
++import { canonicalUtcReceiptClock,browserUtcReceiptClock } from "./UtcReceiptClock";
++const object=v=>v&&typeof v==="object"&&!Array.isArray(v);
++const count=v=>Number.isSafeInteger(v)&&v>=0?v:null;
++const DAY_SCOPE="RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION";
++const ORDER_SCOPE="BROKER_BASE_AND_ORDER_ID_RETAINED_NAMESPACE_NOT_ACCOUNT_IDENTITY";
++const sources={core:["finished_at",100],strategy:["generated_at",100],pm:["generated_at",100],gate:["generated_at",500],equity_orders:["submitted_at",500],option_orders:["submitted_at",500]};
++const states=["RETAINED_READ","PARTIAL_INVALID","TRUNCATED","UNAVAILABLE"];
++const allowCode=v=>typeof v==="string"&&/^[A-Za-z0-9_.:-]{1,100}$/.test(v);
++const keys=["core_scanned","scanned","strategy_candidates","strategy_tickers","discovered","routable_candidates","pm_reviewed","pm_approved","pm_watch","pm_rejected","unclassified","unbound_strategy_rows","unbound_pm_rows","gate_allowed","gate_blocked","gate_unknown","submitted_orders","filled_orders","partial_fills","fill_unknown_orders","queued_rows","unverified_order_rows","excluded_order_rows"];
++const scopeKeys=["PUBLIC_EQUITY","ALPACA_EQUITY_PAPER","ALPACA_EQUITY_LIVE","ALPACA_OPTION_PAPER","ALPACA_OPTION_LIVE"];
++const dayFormatter=new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",year:"numeric",month:"2-digit",day:"2-digit"});
++export function funnelEtDay(time=Date.now()){
++ if(!Number.isFinite(time))return null;
++ try{
++  const parts=Object.fromEntries(dayFormatter.formatToParts(new Date(time)).map(p=>[p.type,p.value]));
++  return parts.year+"-"+parts.month+"-"+parts.day;
++ }catch{return null;}
++}
++const dayValid=v=>typeof v==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&canonicalUtcReceiptClock(v+"T00:00:00Z")!=null;
++function shiftDay(day,offset){const time=Date.parse(day+"T00:00:00Z");return new Date(time+offset*86400000).toISOString().slice(0,10);}
++export function nextFunnelDayChange(now){
++ const day=funnelEtDay(now);
++ if(!day)return null;
++ let left=now,right=now+26*3600000;
++ if(funnelEtDay(right)===day)return null;
++ // The next ET midnight may be 23 or 25 hours away at DST boundaries.
++ while(right-left>1){const mid=Math.floor((left+right)/2);if(funnelEtDay(mid)===day)left=mid;else right=mid;}
++ return right;
++}
++function deps(k){
++ if(["core_scanned","scanned"].includes(k))return ["core"];
++ if(["strategy_candidates","strategy_tickers"].includes(k))return ["strategy"];
++ if(["discovered","routable_candidates","unbound_strategy_rows"].includes(k))return ["core","strategy"];
++ if(k.startsWith("pm_")||["unclassified","unbound_pm_rows"].includes(k))return ["core","strategy","pm"];
++ if(k.startsWith("gate_"))return ["gate"];
++ return ["equity_orders","option_orders"];
++}
++export function projectDailyFunnel(data,{now=Date.now(),error=false}={}){
++ const day=data?.date_et,r=data?.window_receipt,asOf=canonicalUtcReceiptClock(r?.as_of),start=canonicalUtcReceiptClock(r?.start_at),end=canonicalUtcReceiptClock(r?.end_at_exclusive),current=browserUtcReceiptClock(now),today=funnelEtDay(now);
++ if(!object(data)||data.ok!==true||data.version!=="daily-retained-funnel-v2"||data.scope!==DAY_SCOPE||
++   !dayValid(day)||!today||day>today||!object(r)||r.version!=="daily-funnel-et-window-v1"||r.basis!=="EXTENDED_DATE_PREFIX_RETAINED_ET_DAY_NOT_UNDATED_LEGACY_OR_LIVE"||
++   r.read_only!==true||r.provider_calls!==0||!asOf||!start||!end||!current||asOf>current||!(start<=asOf&&asOf<end)||!object(data.counts)||!object(data.coverage)||
++   !["RETAINED_COMPLETE","RETAINED_PARTIAL"].includes(data.status)||typeof data.coverage_complete!=="boolean")return null;
++ const startMs=Date.parse(start),endMs=Date.parse(end);
++ if(![23,24,25].includes((endMs-startMs)/3600000)||!start.endsWith(".000000Z")||!end.endsWith(".000000Z")||
++  funnelEtDay(startMs)!==day||funnelEtDay(startMs-1)===day||funnelEtDay(endMs-1)!==day||funnelEtDay(endMs)===day||
++  funnelEtDay(Date.parse(asOf))!==day)return null;
++ let projectionPartial=false;
++ const prefixStart=shiftDay(start.slice(0,10),-1),prefixEnd=shiftDay(end.slice(0,10),2);
++ const coverage=Object.fromEntries(Object.entries(sources).map(([key,[clock,limit]])=>{
++  const s=data.coverage[key];
++  const bad=()=>{projectionPartial=true;return [key,{state:"UNVERIFIED",rows:null,limit}];};
++  if(!object(s)||!states.includes(s.state)||s.clock!==clock||s.clock_scope!=="EXTENDED_DATE_PREFIX_ONLY"||
++   s.prefix_start_date!==prefixStart||s.prefix_end_date_exclusive!==prefixEnd||s.prefix_limit!==4*limit||s.limit!==limit)return bad();
++  if(s.state==="UNAVAILABLE"){
++   if(s.rows!==null||s.prefix_rows!==null)return bad();
++   return [key,{state:s.state,rows:null,limit}];
++  }
++  const rows=count(s.rows),invalid=count(s.invalid_rows),outside=count(s.outside_day_rows),prefix=count(s.prefix_rows);
++  if(rows==null||invalid==null||outside==null||prefix==null||rows>limit||prefix>4*limit||typeof s.prefix_truncated!=="boolean"||typeof s.day_truncated!=="boolean"||
++   s.prefix_truncated&&prefix!==4*limit||s.day_truncated&&(rows!==limit||prefix<=rows+invalid+outside)||!s.day_truncated&&prefix!==rows+invalid+outside||
++   s.state==="RETAINED_READ"&&(invalid!==0||s.prefix_truncated||s.day_truncated)||s.state==="TRUNCATED"&&!s.prefix_truncated&&!s.day_truncated||
++   data.history_rows?.[key]!==rows)return bad();
++  return [key,{state:s.state,rows,invalid,outside,prefix,limit,truncated:s.prefix_truncated||s.day_truncated}];
++ }));
++ const complete=(...s)=>s.every(k=>coverage[k]?.state==="RETAINED_READ");
++ const receiptComplete=complete(...Object.keys(sources));
++ if(data.coverage_complete!==receiptComplete||data.status!==(receiptComplete?"RETAINED_COMPLETE":"RETAINED_PARTIAL"))projectionPartial=true;
++ const counts=Object.fromEntries(keys.map(k=>{
++  if(!complete(...deps(k)))return [k,null];
++  const n=count(data.counts[k]);
++  if(n==null||count(data.observed_counts?.[k])!==n){projectionPartial=true;return [k,null];}
++  return [k,n];
++ }));
++ // Preserve known unrelated scopes when a producer denominator contradicts
++ // itself. No percentage is inferred from an invalid PM/order grouping.
++ const has=(...k)=>k.every(x=>counts[x]!=null);
++ const withhold=(...k)=>{for(const x of k)counts[x]=null;projectionPartial=true;};
++ if(complete("core","strategy","pm")&&(!has("pm_reviewed","pm_approved","pm_watch","pm_rejected","routable_candidates","unclassified")||
++   coverage.pm.rows===0&&["pm_reviewed","pm_approved","pm_watch","pm_rejected","unbound_pm_rows"].some(k=>counts[k]!=null&&counts[k]!==0))){
++  withhold("pm_reviewed","pm_approved","pm_watch","pm_rejected","unclassified");
++ }
++ if(has("pm_reviewed","pm_approved","pm_watch","pm_rejected")&&counts.pm_reviewed!==counts.pm_approved+counts.pm_watch+counts.pm_rejected)withhold("pm_reviewed","pm_approved","pm_watch","pm_rejected","unclassified");
++ if(has("routable_candidates","pm_reviewed","unclassified")&&counts.routable_candidates!==counts.pm_reviewed+counts.unclassified)withhold("routable_candidates","pm_reviewed","pm_approved","pm_watch","pm_rejected","unclassified");
++ if(has("submitted_orders","filled_orders","partial_fills","fill_unknown_orders")&&counts.submitted_orders!==counts.filled_orders+counts.partial_fills+counts.fill_unknown_orders)withhold("submitted_orders","filled_orders","partial_fills","fill_unknown_orders");
++ const gated=complete("gate")&&object(data.gate_by_scope)?Object.fromEntries(["equity","options"].map(k=>[k,Object.fromEntries(["allowed","blocked","unknown"].map(f=>[f,count(data.gate_by_scope[k]?.[f])]))])):null;
++ const order=complete("equity_orders","option_orders")&&data.order_identity_scope===ORDER_SCOPE&&object(data.order_by_scope)?
++  Object.fromEntries(scopeKeys.filter(k=>Object.hasOwn(data.order_by_scope,k)).map(k=>[k,Object.fromEntries(["submitted_orders","filled_orders","partial_fills","fill_unknown_orders","ambiguous_order_ids"].map(f=>[f,count(data.order_by_scope[k]?.[f])]))])):null;
++ if(gated)for(const k of ["allowed","blocked","unknown"]){const vals=Object.values(gated).map(s=>s[k]),total=counts["gate_"+k];if(vals.every(v=>v!=null)&&total!=null&&vals.reduce((a,b)=>a+b,0)!==total){for(const s of Object.values(gated))s[k]=null;withhold("gate_"+k);}}
++ if(order)for(const k of ["submitted_orders","filled_orders","partial_fills","fill_unknown_orders"]){const vals=Object.values(order).map(s=>s[k]),total=counts[k];if(vals.every(v=>v!=null)&&total!=null&&vals.reduce((a,b)=>a+b,0)!==total){for(const s of Object.values(order))s[k]=null;withhold(k);}}
++ const families=complete("strategy")&&object(data.families)?Object.fromEntries(Object.entries(data.families).filter(([family,n])=>allowCode(family)&&count(n)!=null)):{};
++ const currentDay=day===today;
++ return {day,today,asOf,start,end,currentDay,failed:!!error,counts,coverage,gate:gated,order,families,partial:projectionPartial||!receiptComplete,
++  approval:currentDay&&!error?counts.pm_approved:null};
++}
+diff --git a/frontend/src/components/DailyFunnelReceipt.test.js b/frontend/src/components/DailyFunnelReceipt.test.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/DailyFunnelReceipt.test.js
+@@ -0,0 +1,37 @@
++import {projectDailyFunnel,funnelEtDay,nextFunnelDayChange} from "./DailyFunnelReceipt";
++import samples from "./DailyFunnelFixture.json";
++const now=Date.parse("2026-12-30T16:01:00Z");
++test("actual canonical and non-UTC source clocks preserve identical scoped result",()=>{
++ for(const sample of [samples.canonical,samples.offset]){
++  const view=projectDailyFunnel(sample,{now});
++  expect(view.approval).toBe(1);expect(view.counts.filled_orders).toBe(2);expect(view.partial).toBe(false);
++ }
++});
++test("exact day bounds and source scope; future/invalid clock and prior schema rejected",()=>{
++ const full=samples.canonical,w=full.window_receipt;
++ for(const change of [{version:"other"},{date_et:"2026-02-30"},{date_et:"2026-12-31"},{window_receipt:null},{window_receipt:{...w,provider_calls:1}},{window_receipt:{...w,as_of:"2027-01-01T00:00:00Z"}},{window_receipt:{...w,end_at_exclusive:"2026-12-31T04:00:00Z"}},{window_receipt:{...w,start_at:"2026-12-30T04:59:59.999999Z"}}])expect(projectDailyFunnel({...full,...change},{now})).toBeNull();
++});
++test("source coverage invalidates its own count only; raw observed partial counts never substitute",()=>{
++ const full=samples.canonical,coverage={...full.coverage,pm:{...full.coverage.pm,prefix_limit:1}};
++ let view=projectDailyFunnel({...full,coverage},{now});
++ expect(view.partial).toBe(true);expect(view.approval).toBeNull();expect(view.counts.filled_orders).toBe(2);expect(view.counts.discovered).toBe(5);
++ view=projectDailyFunnel(samples.unavailable,{now});expect(view.approval).toBeNull();expect(view.counts.filled_orders).toBeNull();
++});
++test("malformed PM arithmetic is unknown rather than a header approval; independent valid fills remain",()=>{
++ const full=samples.canonical,counts={...full.counts,pm_approved:99},observed_counts={...full.observed_counts,pm_approved:99};
++ const view=projectDailyFunnel({...full,counts,observed_counts},{now});
++ expect(view.partial).toBe(true);expect(view.approval).toBeNull();expect(view.counts.pm_reviewed).toBeNull();expect(view.counts.filled_orders).toBe(2);
++});
++test("ET date boundary uses actual midnight including 23/25h DST days",()=>{
++ for(const [start,hours] of [["2026-03-08T05:00:00Z",23],["2026-11-01T04:00:00Z",25]]){
++  const at=Date.parse(start);expect(nextFunnelDayChange(at)-at).toBe(hours*3600000);expect(funnelEtDay(at+hours*3600000)).not.toBe(funnelEtDay(at));
++ }
++ const midnight=Date.parse("2026-12-31T05:00:00Z");expect(nextFunnelDayChange(midnight-1)).toBe(midnight);
++});
++test("approval is unknown if the exact PM partition is incomplete or a zero retained PM history claims decisions",()=>{
++ const full=samples.canonical,counts={...full.counts,pm_watch:null},observed_counts={...full.observed_counts};
++ expect(projectDailyFunnel({...full,counts,observed_counts},{now}).approval).toBeNull();
++ const coverage={...full.coverage,pm:{...full.coverage.pm,rows:0,prefix_rows:0}},history_rows={...full.history_rows,pm:0};
++ const view=projectDailyFunnel({...full,coverage,history_rows},{now});
++ expect(view.approval).toBeNull();expect(view.counts.filled_orders).toBe(2);
++});
+diff --git a/frontend/src/components/Workbench.test.jsx b/frontend/src/components/Workbench.test.jsx
+--- a/frontend/src/components/Workbench.test.jsx
++++ b/frontend/src/components/Workbench.test.jsx
+@@ -1,4 +1,5 @@
+ import React, { act } from "react";
++import dailyFunnelSamples from "./DailyFunnelFixture.json";
+ import { createRoot } from "react-dom/client";
+ import { renderToString } from "react-dom/server.node";
+ import { MemoryRouter } from "react-router-dom";
+@@ -28,7 +29,7 @@
+ });
+ 
+ test("funnel preserves measured zero executions", () => {
+-  const html = render(<ScanFunnel scanFunnel={{ version:"daily-retained-funnel-v2", scope:"RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION", counts: { filled_orders: 0, gate_allowed: 0 } }} pmSummary={{}} livePositions={holdings} />);
++  const html = render(<ScanFunnel now={Date.parse("2026-12-30T16:01:00Z")} scanFunnel={dailyFunnelSamples.empty} pmSummary={{}} livePositions={holdings} />);
+   expect(new DOMParser().parseFromString(html, "text/html").body.textContent).toContain("CONFIRMED FULL FILLS0");
+ });
+ 
