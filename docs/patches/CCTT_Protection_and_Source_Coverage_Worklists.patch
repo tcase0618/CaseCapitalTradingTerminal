@@ -1,0 +1,1515 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -1685,7 +1685,13 @@
+ @api.get("/scan/latest")
+ async def scan_latest():
+     s = await scanner.latest_scan()
+-    return s or {"results": [], "pre_filter_passed": 0, "raw_counts": {}}
++    from services import source_coverage_worklist
++    # Project only the already-loaded saved record; no new read, write, probe
++    # or change to stored scan/legacy fields.
++    if isinstance(s, dict) or not s:
++        return {**(s or {"results": [], "pre_filter_passed": 0, "raw_counts": {}}),
++                "coverage_worklist": source_coverage_worklist.project(s)}
++    return s
+ 
+ 
+ @api.get("/scan/funnel/today")
+diff --git a/backend/services/source_coverage_worklist.py b/backend/services/source_coverage_worklist.py
+new file mode 100644
+--- /dev/null
++++ b/backend/services/source_coverage_worklist.py
+@@ -0,0 +1,324 @@
++"""Pure display projection of one already-loaded retained scan. No I/O."""
++from collections import Counter
++from datetime import datetime, timezone
++import math
++import re
++from zoneinfo import ZoneInfo
++
++VERSION="SOURCE_COVERAGE_WORKLIST_V1"
++SCOPE="ONE_RETAINED_SCAN_LOCAL_SOURCE_OBSERVATIONS"
++QUAL_SCOPE="LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY"
++ET=ZoneInfo("America/New_York")
++ROW_LIMIT=1000
++EXAMPLE_LIMIT=25
++_EXPECTED=(
++    "options_momentum_underlying_finviz","options_breakout_underlying_finviz","options_liquid_largecap_leaps_finviz",
++    "options_finviz_high_short","options_yahoo_trending","options_pharma_calendar","options_underlying_marks",
++    "options_contracts","pharma_calendar","pharma_marks","earnings_calendar","sec_filings")
++_STATES=("OBSERVED","OBSERVED_COVERAGE_UNKNOWN","VERIFIED_EMPTY","EMPTY_UNVERIFIED","PARTIAL",
++         "FAILED","UNAVAILABLE","MALFORMED","DISABLED","NOT_APPLICABLE","NOT_ATTEMPTED")
++_QUOTE_STATES=("EXECUTABLE","PROVIDER_STALE_BID_ASK","PROVIDER_TIMESTAMP_UNVERIFIABLE",
++               "INVALID_OR_WIDE_MARKET","PROVIDER_REPORTED_FAILURE","PROVIDER_REQUEST_FAILED",
++               "PROVIDER_QUOTE_UNVERIFIED","PROVIDER_QUOTE_MISSING")
++_HANDOFF_STATES=("SOURCE_UNAVAILABLE","CYCLE_MISMATCH","INVALID_SOURCE_CLOCK","UNVERIFIED_LEGACY_SCOPE",
++                 "SCAN_MISMATCH","MATCHED_SOURCE_SCAN")
++_ID=re.compile(r"[A-Za-z0-9_.:+-]{1,200}\Z")
++_TICKER=re.compile(r"[A-Z0-9][A-Z0-9.-]{0,11}\Z")
++_CODE=re.compile(r"[A-Za-z0-9_.:-]{1,100}\Z")
++
++
++def _map(x):
++    return x if isinstance(x,dict) else {}
++
++
++def _code(x):
++    return x if isinstance(x,str) and _CODE.fullmatch(x) else None
++
++
++def _ticker(x):
++    return x if isinstance(x,str) and _TICKER.fullmatch(x) else None
++
++
++def _clock(x,now):
++    if not isinstance(x,str) or "T" not in x or len(x)>80:
++        return None
++    try:
++        d=datetime.fromisoformat(x.replace("Z","+00:00"))
++        return d.astimezone(timezone.utc) if d.tzinfo and d.utcoffset() is not None and d<=now else None
++    except (ValueError,TypeError,OverflowError):
++        return None
++
++
++def _iso(x):
++    return x.isoformat() if x is not None else None
++
++
++def _count(x):
++    return x if type(x) is int and 0<=x<=1_000_000_000 else None
++
++
++def _num(x, *, positive=False):
++    try:
++        if type(x) in (int,float) and math.isfinite(x) and (x>0 if positive else x>=0):
++            return x
++    except OverflowError:
++        pass
++    return None
++
++
++def _counts(rows):
++    return dict(sorted(Counter(r["status"] for r in rows).items()))
++
++
++def _core(scan,at,now):
++    basis="RETAINED_CORE_PRICE_FLAGS_AT_SCAN_NOT_CURRENT_PROVIDER_HEALTH"
++    rows=scan.get("results")
++    if not at or not isinstance(rows,list):
++        return {"status":"UNVERIFIED","basis":basis,"observed_at":None,"returned_rows":None,
++                "examined_rows":None,"capped":None,"status_counts":None,"affected_examples":[],"affected_examples_capped":None,
++                "signature_status":None}
++    sample=rows[:ROW_LIMIT];identities=Counter(_ticker(r.get("ticker")) for r in sample if isinstance(r,dict))
++    projected=[]
++    for raw in sample:
++        row=_map(raw);ticker=_ticker(row.get("ticker"));source=_code(row.get("price_source"))
++        q=_clock(row.get("price_timestamp"),now)
++        flag=row.get("price_fresh")
++        price=_num(row.get("price"),positive=True)
++        valid=bool(q and q<=at and source and price is not None)
++        if not ticker or identities[ticker]!=1 or not isinstance(raw,dict):
++            state="MALFORMED_OR_DUPLICATE_IDENTITY"
++        elif not valid or type(flag) is not bool:
++            state="UNVERIFIED_MARK"
++        else:
++            state="FRESH_REPORTED_AT_SCAN" if flag else "NOT_FRESH_REPORTED_AT_SCAN"
++        projected.append({"ticker":ticker,"status":state,"provider_quote_at":_iso(q) if valid else None,
++                          "source":source if valid else None,"reported_age_seconds":_num(row.get("price_age_seconds")) if valid else None,
++                          "premarket_confirmed":row.get("premarket_confirmed") if valid and type(row.get("premarket_confirmed")) is bool else None})
++    affected=[r for r in projected if r["status"]!="FRESH_REPORTED_AT_SCAN"]
++    status="CAPPED" if len(rows)>ROW_LIMIT else "PARTIAL" if affected else "OBSERVED_RETURNED_SCOPE" if rows else "VERIFIED_LOCAL_EMPTY"
++    sign=_map(scan.get("freshness")).get("status")
++    return {"status":status,"basis":basis,"observed_at":_iso(at),"returned_rows":len(rows),
++            "examined_rows":len(sample),"capped":len(rows)>ROW_LIMIT,"status_counts":_counts(projected),
++            "affected_examples":affected[:EXAMPLE_LIMIT],"affected_examples_capped":len(affected)>EXAMPLE_LIMIT,
++            "signature_status":sign if sign in ("DUPLICATE_SIGNATURE","FRESH_SIGNATURE") else None}
++
++
++def _unknown_source(name,status="UNVERIFIED"):
++    return {"key":name,"status":status,"reported_status":None,"basis":None,"local_observed_at":None,
++            "returned_rows":None,"reported_rows":None,"expected_rows":None,"coverage_end":None,"local_window_asof":None,
++            "window_days":None,"provider_clock_basis":None,"freshness_evidence":"UNVERIFIED",
++            "upstream_coverage":"UNKNOWN","page_counts":None,"scope_capped":None,"window_counts":None}
++
++
++def _source(name,raw,at,core,now):
++    if not isinstance(raw,dict):
++        return _unknown_source(name,"MISSING_RECEIPT")
++    raw_status=raw.get("status")
++    if raw_status not in _STATES:
++        return _unknown_source(name,"MALFORMED_RECEIPT")
++    local=_clock(raw.get("observed_at"),now)
++    rows=_count(raw.get("rows"));expected=_count(raw.get("expected_rows"))
++    no_attempt=raw_status in ("DISABLED","NOT_ATTEMPTED")
++    # These states intentionally have no clock, not a successful read.
++    if no_attempt:
++        if raw.get("observed_at") is not None or raw.get("rows") is not None:
++            return _unknown_source(name,"MALFORMED_RECEIPT")
++        return {**_unknown_source(name,raw_status),"reported_status":raw_status}
++    if not local or not core<=local<=at:
++        return _unknown_source(name,"UNVERIFIED_CLOCK")
++    if raw.get("rows") is not None and rows is None or raw.get("expected_rows") is not None and expected is None:
++        return _unknown_source(name,"MALFORMED_RECEIPT")
++    if (raw_status in ("OBSERVED","OBSERVED_COVERAGE_UNKNOWN") and (rows is None or rows==0)
++            or raw_status=="VERIFIED_EMPTY" and rows!=0
++            or raw_status=="EMPTY_UNVERIFIED" and rows!=0
++            or expected is not None and rows is not None and rows>expected):
++        return _unknown_source(name,"MALFORMED_RECEIPT")
++    basis=_code(raw.get("basis"))
++    # Match source-specific producer contracts; missing source basis cannot
++    # convert an arbitrary count into a verified read or a verified empty.
++    count_only=("options_underlying_marks","options_contracts","pharma_marks")
++    allowed={
++        "options_yahoo_trending":("YAHOO_RETURNED_SET",),
++        "options_pharma_calendar":("RETAINED_90_DAY_CALENDAR",),
++        "pharma_calendar":("ATTACHED_CYCLE","RETAINED_90_DAY_CALENDAR"),
++        "earnings_calendar":("REQUESTED_WEEK_CALENDAR",),
++        "sec_filings":("LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS",),
++    }
++    if name.endswith("finviz") or name=="options_finviz_high_short":
++        allowed[name]=("FINVIZ_BOUNDED_LOCAL_PAGES","FINVIZ_SCREEN")
++    if raw_status not in ("FAILED","MALFORMED","UNAVAILABLE"):
++        if name in count_only:
++            if expected is None or rows is None:
++                return _unknown_source(name,"MALFORMED_RECEIPT")
++        elif basis not in allowed.get(name,()):
++            return _unknown_source(name,"MALFORMED_RECEIPT")
++    ret={**_unknown_source(name,raw_status),"reported_status":raw_status,"basis":basis,
++         "local_observed_at":_iso(local),"reported_rows":rows,
++         "returned_rows":rows if raw_status not in ("FAILED","UNAVAILABLE","MALFORMED","EMPTY_UNVERIFIED") else None,"expected_rows":expected,
++         "freshness_evidence":"NOT_REPORTED"}
++    if raw_status=="VERIFIED_EMPTY" and basis not in ("FINVIZ_BOUNDED_LOCAL_PAGES","RETAINED_90_DAY_CALENDAR","YAHOO_RETURNED_SET"):
++        return _unknown_source(name,"MALFORMED_RECEIPT")
++    if basis=="FINVIZ_BOUNDED_LOCAL_PAGES":
++        limit=_count(raw.get("requested_limit"));attempt=_count(raw.get("attempted_pages"))
++        returned=_count(raw.get("returned_pages"));matched=_count(raw.get("matched_pages"))
++        end=raw.get("coverage_end")
++        if (not limit or None in (attempt,returned,matched) or not matched<=returned<=attempt
++                or end not in (None,"EXPLICIT_TERMINAL","REQUESTED_LIMIT")
++                or raw_status=="VERIFIED_EMPTY" and end!="EXPLICIT_TERMINAL"
++                or end=="REQUESTED_LIMIT" and (rows is None or rows<limit)
++                or raw_status=="OBSERVED" and end is None
++                or raw_status in ("OBSERVED_COVERAGE_UNKNOWN","EMPTY_UNVERIFIED") and end is not None
++                or raw_status in ("FAILED","PARTIAL") and raw.get("page_failure") is None
++                or raw_status in ("OBSERVED","VERIFIED_EMPTY","OBSERVED_COVERAGE_UNKNOWN","EMPTY_UNVERIFIED") and raw.get("page_failure") is not None):
++            return _unknown_source(name,"MALFORMED_RECEIPT")
++        ret.update(coverage_end=end,scope_capped=True if end=="REQUESTED_LIMIT" else False if end=="EXPLICIT_TERMINAL" else None,
++                   page_counts={"requested_limit":limit,"attempted":attempt,"returned":returned,"matched":matched,
++                                "failure_reported":raw.get("page_failure") is not None})
++    elif basis=="LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS":
++        window=_clock(raw.get("window_asof"),now);days=_count(raw.get("window_days"))
++        names=("returned_rows","malformed_rows","within_local_and_feed_window","feed_stale_rows",
++               "feed_future_rows","feed_unknown_rows","local_window_unverified_rows","verified_primary_within_window")
++        counts={k:_count(raw.get(k)) for k in names}
++        n=counts["returned_rows"]
++        if (not window or not core<=window<=local or not days or n is None
++                or any(v is None or v>n for v in counts.values())
++                or rows is None or rows+counts["malformed_rows"]!=n
++                or raw.get("local_query_clock")!="CREATED_AT"
++                or raw.get("feed_clock")!="ATOM_UPDATED_NOT_PRIMARY_ACCEPTANCE"
++                or raw.get("upstream_coverage")!="UNKNOWN"
++                or type(raw.get("storage_limit_reached")) is not bool or type(raw.get("qualifier_limit_reached")) is not bool):
++            return _unknown_source(name,"MALFORMED_RECEIPT")
++        ret.update(local_window_asof=_iso(window),window_days=days,provider_clock_basis="ATOM_UPDATED_NOT_PRIMARY_ACCEPTANCE",
++                   scope_capped=raw["storage_limit_reached"] or raw["qualifier_limit_reached"],window_counts=counts,
++                   freshness_evidence="STALE_ROWS_REPORTED" if counts["feed_stale_rows"] else
++                   "FUTURE_OR_UNKNOWN_ROWS_REPORTED" if counts["feed_future_rows"] or counts["feed_unknown_rows"] else
++                   "LOCAL_WINDOW_ONLY")
++    elif basis=="REQUESTED_WEEK_CALENDAR":
++        counts={k:_count(raw.get(k)) for k in ("observed_provider_days","failed_provider_days","expected_provider_days")}
++        n=counts["expected_provider_days"]
++        if (n is None or any(v is None or v>n for v in counts.values()) or
++                counts["observed_provider_days"]+counts["failed_provider_days"]>n or type(raw.get("stale_retained")) is not bool):
++            return _unknown_source(name,"MALFORMED_RECEIPT")
++        ret.update(window_counts=counts,freshness_evidence="STALE_RETAINED_REPORTED" if raw["stale_retained"] else "NOT_REPORTED")
++    # Local retained calendars and returned-set zero are only local emptiness.
++    return ret
++
++
++def _qualification(scan,at,cycle,now):
++    p=_map(scan.get("strategy_payload"));q=_map(p.get("qualification_timing"))
++    h=_map(q.get("source_health"))
++    generated=_clock(p.get("generated_at"),now)
++    bound=bool(cycle and at and generated and at<=generated and _clock(p.get("scan_finished_at"),now)==at
++               and p.get("ok") is True and p.get("cycle_id") in (None,cycle))
++    raw=h.get("sources")
++    if not bound or h.get("scope")!=QUAL_SCOPE or not isinstance(raw,dict):
++        return {"status":"UNVERIFIED","basis":QUAL_SCOPE,"generated_at":None,"reported_status":None,
++                "source_rows":[_unknown_source(name) for name in _EXPECTED],"status_counts":None,
++                "unexpected_source_count":None}
++    rows=[_source(name,raw.get(name),generated,at,now) for name in _EXPECTED]
++    unknown=len(raw)-sum(k in raw for k in _EXPECTED)
++    known_complete=("OBSERVED","VERIFIED_EMPTY","DISABLED","NOT_APPLICABLE")
++    status=("UNAVAILABLE" if not any(r["local_observed_at"] for r in rows) else
++            "OBSERVED_LOCAL_SCOPE_ONLY" if not unknown and all(r["status"] in known_complete for r in rows) else "PARTIAL")
++    return {"status":status,"basis":QUAL_SCOPE,"generated_at":_iso(generated),
++            "reported_status":h.get("status") if h.get("status") in ("OBSERVED","PARTIAL","UNAVAILABLE") else None,
++            "source_rows":rows,"status_counts":_counts(rows),"unexpected_source_count":unknown}
++
++
++def _handoff(scan,at,cycle,now):
++    basis="QUALIFICATION_HANDOFF_NOT_PM_APPROVAL"
++    pm=_map(scan.get("pm_payload"));raw=_map(pm.get("qualification_handoff"))
++    generated=_clock(pm.get("generated_at"),now)
++    base={"status":"UNVERIFIED","basis":basis,"pm_generated_at":None,"qualification_generated_at":None,
++          "provided_rows":None,"handed_off_rows":None,"excluded_rows":None,"reported_state":None}
++    if (not cycle or not at or not generated or not at<=generated or _clock(pm.get("scan_finished_at"),now)!=at
++            or raw.get("scope")!=basis or raw.get("state") not in _HANDOFF_STATES
++            or raw.get("core_cycle_id")!=cycle or _clock(raw.get("core_scan_finished_at"),now)!=at):
++        return base
++    counts={k:_count(raw.get(k)) for k in ("provided_rows","handed_off_rows","excluded_rows")}
++    if any(v is None for v in counts.values()) or counts["provided_rows"]!=counts["handed_off_rows"]+counts["excluded_rows"]:
++        return base
++    q=_clock(raw.get("qualification_generated_at"),now)
++    reported=raw["state"]
++    if reported=="MATCHED_SOURCE_SCAN":
++        if (not q or not at<=q<=generated or _clock(raw.get("strategy_scan_finished_at"),now)!=at
++                or raw.get("strategy_cycle_id") not in (None,cycle) or counts["excluded_rows"]!=0):
++            return base
++    elif reported=="UNVERIFIED_LEGACY_SCOPE":
++        # Legacy scope does not prove a current exact handoff even if rows were handed.
++        return {**base,"reported_state":reported}
++    elif counts["handed_off_rows"]!=0:
++        return base
++    return {**base,"status":"OBSERVED_RETAINED_HANDOFF" if reported=="MATCHED_SOURCE_SCAN" else "RETAINED_HANDOFF_BLOCK_REPORTED",
++            "reported_state":reported,"pm_generated_at":_iso(generated),
++            "qualification_generated_at":_iso(q) if q and q<=generated else None,**counts}
++
++
++def _quote_batch(scan,at,cycle,now):
++    basis="PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_OR_LIVE_HEALTH"
++    eq=_map(scan.get("execution_summary"));raw=_map(eq.get("equity_freshness"))
++    out={"status":"UNVERIFIED","basis":basis,"checked_at":None,"returned_rows":None,"examined_rows":None,
++         "capped":None,"status_counts":None,"affected_examples":[],"affected_examples_capped":None,
++         "approved_rows":None,"queried_symbols":None,"attempts":None}
++    if not cycle or not at or raw.get("scope")!="PUBLIC_EXECUTION_QUOTE_BATCH":
++        return out
++    if raw.get("skipped") is True:
++        if raw.get("rows") not in (None,[]) or raw.get("fresh") is not None or raw.get("stale") is not None:
++            return out
++        return {**out,"status":"NOT_ATTEMPTED","attempts":_count(raw.get("attempts")),
++                "approved_rows":_count(raw.get("approved_row_count")),"queried_symbols":_count(raw.get("queried_symbol_count"))}
++    checked=_clock(raw.get("checked_at"),now)
++    full_at=_clock(scan.get("full_cycle_finished_at"),now)
++    rows=raw.get("rows")
++    if not checked or checked<at or full_at and checked>full_at or not isinstance(rows,list) or not rows:
++        return out
++    n=len(rows);sample=rows[:ROW_LIMIT]
++    owners=Counter(_ticker(r.get("ticker")) for r in sample if isinstance(r,dict))
++    projected=[]
++    for r in sample:
++        row=_map(r);ticker=_ticker(row.get("ticker"));state=row.get("provider_data_state")
++        received=_clock(row.get("response_received_at"),now)
++        quote=_clock(row.get("quote_time"),now)
++        if (not ticker or owners[ticker]!=1 or state not in _QUOTE_STATES or not received
++                or not at<=received<=checked or row.get("source")!="public"
++                or row.get("receipt_time_used_for_execution") is not False or type(row.get("fresh")) is not bool
++                or (state=="EXECUTABLE") is not row["fresh"] or state=="EXECUTABLE" and (not quote or quote>received)):
++            state="MALFORMED_OR_UNVERIFIED_DIAGNOSTIC"
++        valid=state!="MALFORMED_OR_UNVERIFIED_DIAGNOSTIC"
++        projected.append({"ticker":ticker,"status":state,"local_response_received_at":_iso(received) if valid else None,
++                          "provider_quote_at":_iso(quote) if valid and quote and quote<=received else None,
++                          "reported_age_seconds":_num(row.get("age_seconds")) if valid and quote and quote<=received else None,
++                          "attempt":_count(row.get("attempt")) if valid else None,
++                          "monitor_window_open":row.get("monitor_window_open") if valid and type(row.get("monitor_window_open")) is bool else None})
++    affected=[r for r in projected if r["status"]!="EXECUTABLE"]
++    counts=_counts(projected)
++    fresh=_count(raw.get("fresh"));stale=_count(raw.get("stale"));queried=_count(raw.get("queried_symbol_count"))
++    consistent=bool(n<=ROW_LIMIT and fresh is not None and stale is not None and fresh+stale==n
++                    and fresh==counts.get("EXECUTABLE",0) and queried==n)
++    return {**out,"status":"CAPPED" if n>ROW_LIMIT else "PARTIAL" if affected or not consistent else "OBSERVED_RETURNED_SCOPE_ONLY",
++            "checked_at":_iso(checked),"returned_rows":n,"examined_rows":len(sample),"capped":n>ROW_LIMIT,
++            "status_counts":counts,"affected_examples":affected[:EXAMPLE_LIMIT],"affected_examples_capped":len(affected)>EXAMPLE_LIMIT,
++            "approved_rows":_count(raw.get("approved_row_count")),
++            "queried_symbols":queried if consistent else None,"attempts":_count(raw.get("attempts"))}
++
++
++def project(raw,now=None):
++    now=now or datetime.now(timezone.utc);scan=_map(raw)
++    at=_clock(scan.get("finished_at"),now)
++    key=scan.get("cycle_id");cycle=key if isinstance(key,str) and _ID.fullmatch(key) and at else None
++    core=_core(scan,at,now)
++    specialist=_qualification(scan,at,cycle,now)
++    handoff=_handoff(scan,at,cycle,now)
++    quotes=_quote_batch(scan,at,cycle,now)
++    # Never present global clear/health. Even all observed local sources do
++    # not establish a provider census, current freshness or entry authority.
++    return {"version":VERSION,"scope":SCOPE,"status":"RETAINED_SCAN_PROJECTED" if at else "UNAVAILABLE",
++            "observed_at":now.isoformat(),"cycle_id":cycle,"scan_finished_at":_iso(at),
++            "scan_clock_et":at.astimezone(ET).isoformat() if at else None,
++            "scan_clock_basis":"RECORDED_CORE_SCAN_INSTANT_NOT_BROKER_SESSION_OR_PROVIDER_CLOCK",
++            "display_only":True,"read_only":True,"execution_effect":"none","provider_calls":0,
++            "additional_db_reads":0,"population_complete":False,
++            "row_limit":ROW_LIMIT,"example_limit":EXAMPLE_LIMIT,
++            "core_prices":core,"specialist_sources":specialist,"qualification_handoff":handoff,"public_quote_batch":quotes,
++            "limitations":["LOCAL_RETURNED_SCOPE_ONLY_NOT_ALL_MARKET_COVERAGE","NO_CURRENT_PROVIDER_HEALTH_OR_TRADE_AUTHORITY",
++                           "SOURCE_OBSERVATION_CLOCKS_NOT_FRESHNESS_RENEWAL","QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE"]}
+diff --git a/backend/tests/test_source_coverage_worklist_j119.py b/backend/tests/test_source_coverage_worklist_j119.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_source_coverage_worklist_j119.py
+@@ -0,0 +1,212 @@
++from copy import deepcopy
++from datetime import datetime,timezone
++from unittest.mock import AsyncMock
++import httpx
++import pytest
++import server
++from services import source_coverage_worklist as w, scanner, public_api, data_quality, postgres_store as store
++
++CORE="2026-12-01T14:00:00+00:00"
++QUAL="2026-12-01T14:00:10+00:00"
++PM="2026-12-01T14:00:11+00:00"
++RESPONSE="2026-12-01T14:00:12+00:00"
++CHECK="2026-12-01T14:00:13+00:00"
++FULL="2026-12-01T14:00:15+00:00"
++CYCLE="synthetic-cycle"
++
++
++def fixture():
++    sources={k:{"status":"NOT_ATTEMPTED","rows":None,"observed_at":None} for k in w._EXPECTED}
++    source=w._EXPECTED[0]
++    def local(status,rows,basis,**extra):
++        return {"status":status,"rows":rows,"basis":basis,"observed_at":QUAL,**extra}
++    sources[source]=local("OBSERVED",20,"FINVIZ_BOUNDED_LOCAL_PAGES",requested_limit=20,attempted_pages=1,
++                           returned_pages=1,matched_pages=1,coverage_end="REQUESTED_LIMIT",page_failure=None)
++    sources[w._EXPECTED[1]]=local("VERIFIED_EMPTY",0,"FINVIZ_BOUNDED_LOCAL_PAGES",requested_limit=20,
++                                  attempted_pages=1,returned_pages=1,matched_pages=1,coverage_end="EXPLICIT_TERMINAL",page_failure=None)
++    sources[w._EXPECTED[2]]=local("EMPTY_UNVERIFIED",0,"FINVIZ_BOUNDED_LOCAL_PAGES",requested_limit=20,
++                                  attempted_pages=1,returned_pages=1,matched_pages=0,coverage_end=None,page_failure=None)
++    sources["options_yahoo_trending"]=local("UNAVAILABLE",None,"YAHOO_RETURNED_SET")
++    sources["pharma_calendar"]=local("VERIFIED_EMPTY",0,"RETAINED_90_DAY_CALENDAR")
++    sources["earnings_calendar"]=local("PARTIAL",2,"REQUESTED_WEEK_CALENDAR",observed_provider_days=8,
++                                      failed_provider_days=3,expected_provider_days=15,stale_retained=True)
++    sources["sec_filings"]=local("PARTIAL",3,"LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS",
++                                 local_query_clock="CREATED_AT",feed_clock="ATOM_UPDATED_NOT_PRIMARY_ACCEPTANCE",
++                                 upstream_coverage="UNKNOWN",window_asof=QUAL,window_days=7,
++                                 returned_rows=4,malformed_rows=1,within_local_and_feed_window=1,feed_stale_rows=1,
++                                 feed_future_rows=0,feed_unknown_rows=1,local_window_unverified_rows=1,
++                                 verified_primary_within_window=1,storage_limit_reached=False,qualifier_limit_reached=False)
++    core=[{"ticker":"ABC","price":10,"price_source":"Public","price_timestamp":CORE,"price_age_seconds":0,"price_fresh":True},
++          {"ticker":"DEF","price":2,"price_source":"Public","price_timestamp":CORE,"price_age_seconds":100,"price_fresh":False},
++          {"ticker":"GHI","price":3,"price_source":"Public","price_timestamp":None,"price_fresh":False}]
++    def quote(ticker,status,fresh,quote_time=CORE):
++        return {"ticker":ticker,"provider_data_state":status,"fresh":fresh,"quote_time":quote_time,
++                "response_received_at":RESPONSE,"age_seconds":12 if quote_time else None,"source":"public",
++                "attempt":1,"receipt_time_used_for_execution":False,"monitor_window_open":True}
++    return {"cycle_id":CYCLE,"finished_at":CORE,"results":core,"raw_counts":{"legacy":12},"pre_filter_passed":3,
++            "freshness":{"status":"DUPLICATE_SIGNATURE"},"full_cycle_finished_at":FULL,
++            "strategy_payload":{"ok":True,"scan_finished_at":CORE,"generated_at":QUAL,
++                "qualification_timing":{"source_health":{"scope":w.QUAL_SCOPE,"status":"PARTIAL","sources":sources}}},
++            "pm_payload":{"scan_finished_at":CORE,"generated_at":PM,"qualification_handoff":{
++                "scope":"QUALIFICATION_HANDOFF_NOT_PM_APPROVAL","state":"MATCHED_SOURCE_SCAN","core_cycle_id":CYCLE,
++                "strategy_cycle_id":None,"core_scan_finished_at":CORE,"strategy_scan_finished_at":CORE,
++                "qualification_generated_at":QUAL,"provided_rows":4,"handed_off_rows":4,"excluded_rows":0}},
++            "execution_summary":{"equity_freshness":{"scope":"PUBLIC_EXECUTION_QUOTE_BATCH","checked_at":CHECK,
++                "rows":[quote("ABC","EXECUTABLE",True),quote("DEF","PROVIDER_STALE_BID_ASK",False),
++                        quote("GHI","PROVIDER_REQUEST_FAILED",False,None)],
++                "approved_row_count":4,"queried_symbol_count":3,"attempts":1,"fresh":1,"stale":2}}}
++
++
++async def route(monkeypatch,doc=None,no_scan=False,raw_response=False):
++    raw=None if no_scan else doc if doc is not None else fixture()
++    original=deepcopy(raw)
++    read=AsyncMock(return_value=raw)
++    monkeypatch.setattr(scanner,"latest_scan",read);monkeypatch.setattr(server,"_auth_required",lambda:False)
++    no=AsyncMock(side_effect=AssertionError("no new I/O"))
++    monkeypatch.setattr(store,"init_schema",no)
++    monkeypatch.setattr(public_api.PublicAPIClient,"_request",no)
++    monkeypatch.setattr(data_quality,"retained_integration_display",no)
++    monkeypatch.setattr(data_quality,"overview",no)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://test.invalid") as c:
++        response=await c.get("/api/scan/latest")
++    assert response.status_code==200,response.text
++    assert read.await_count==1 and no.await_count==0
++    assert raw==original
++    response_payload=response.json();result=dict(response_payload);receipt=result.pop("coverage_worklist")
++    if raw is not None:
++        assert result==original
++    else:
++        assert result=={"results":[],"pre_filter_passed":0,"raw_counts":{}}
++    return response_payload if raw_response else receipt
++
++
++@pytest.mark.asyncio
++async def test_actual_scan_latest_zero_additional_reads_with_source_clock_scope(monkeypatch):
++    r=await route(monkeypatch)
++    assert r["status"]=="RETAINED_SCAN_PROJECTED" and r["cycle_id"]==CYCLE
++    assert r["provider_calls"]==r["additional_db_reads"]==0 and r["population_complete"] is False
++    assert r["core_prices"]["status_counts"]=={"FRESH_REPORTED_AT_SCAN":1,"NOT_FRESH_REPORTED_AT_SCAN":1,"UNVERIFIED_MARK":1}
++    assert r["core_prices"]["signature_status"]=="DUPLICATE_SIGNATURE"
++    sources={s["key"]:s for s in r["specialist_sources"]["source_rows"]}
++    assert sources[w._EXPECTED[0]]["scope_capped"] is True
++    assert sources[w._EXPECTED[1]]["status"]=="VERIFIED_EMPTY" and sources[w._EXPECTED[1]]["returned_rows"]==0
++    assert sources[w._EXPECTED[2]]["status"]=="EMPTY_UNVERIFIED" and sources[w._EXPECTED[2]]["returned_rows"] is None
++    assert sources["sec_filings"]["provider_clock_basis"]=="ATOM_UPDATED_NOT_PRIMARY_ACCEPTANCE"
++    assert sources["earnings_calendar"]["freshness_evidence"]=="STALE_RETAINED_REPORTED"
++    assert r["qualification_handoff"]["handed_off_rows"]==4
++    assert r["public_quote_batch"]["status_counts"]=={"EXECUTABLE":1,"PROVIDER_REQUEST_FAILED":1,"PROVIDER_STALE_BID_ASK":1}
++    assert r["public_quote_batch"]["affected_examples"][0]["local_response_received_at"]==RESPONSE
++    assert r["public_quote_batch"]["affected_examples"][0]["provider_quote_at"]==CORE
++
++
++@pytest.mark.asyncio
++async def test_no_scan_fallback_never_creates_observed_empty_counts(monkeypatch):
++    r=await route(monkeypatch,no_scan=True)
++    assert r["status"]=="UNAVAILABLE" and r["scan_finished_at"] is None
++    assert r["core_prices"]["returned_rows"] is None and r["public_quote_batch"]["status_counts"] is None
++    assert all(x["returned_rows"] is None for x in r["specialist_sources"]["source_rows"])
++
++
++@pytest.mark.asyncio
++async def test_core_only_and_unbound_specialist_and_quote_not_current(monkeypatch):
++    d=fixture();d.pop("cycle_id");d["strategy_payload"]["scan_finished_at"]="2026-12-01T12:00:00+00:00"
++    r=await route(monkeypatch,d)
++    assert r["cycle_id"] is None and r["core_prices"]["examined_rows"]==3
++    assert r["specialist_sources"]["status"]=="UNVERIFIED" and r["public_quote_batch"]["status"]=="UNVERIFIED"
++
++
++@pytest.mark.asyncio
++async def test_malformed_or_future_sources_never_renew_clock(monkeypatch):
++    d=fixture();sources=d["strategy_payload"]["qualification_timing"]["source_health"]["sources"]
++    sources[w._EXPECTED[0]]["observed_at"]="2026-12-01T15:00:00+00:00"
++    sources[w._EXPECTED[1]]["coverage_end"]=None
++    sources["sec_filings"]["returned_rows"]=2
++    r=await route(monkeypatch,d);s={x["key"]:x for x in r["specialist_sources"]["source_rows"]}
++    assert s[w._EXPECTED[0]]["status"]=="UNVERIFIED_CLOCK" and s[w._EXPECTED[0]]["local_observed_at"] is None
++    assert s[w._EXPECTED[1]]["status"]=="MALFORMED_RECEIPT"
++    assert s["sec_filings"]["status"]=="MALFORMED_RECEIPT"
++
++
++@pytest.mark.asyncio
++async def test_skip_quote_batch_not_measured_zero(monkeypatch):
++    d=fixture();d["execution_summary"]["equity_freshness"]={"scope":"PUBLIC_EXECUTION_QUOTE_BATCH",
++                     "skipped":True,"rows":[],"fresh":None,"stale":None,"attempts":0,"queried_symbol_count":0}
++    r=await route(monkeypatch,d)
++    assert r["public_quote_batch"]["status"]=="NOT_ATTEMPTED" and r["public_quote_batch"]["returned_rows"] is None
++    assert r["public_quote_batch"]["status_counts"] is None
++
++
++@pytest.mark.asyncio
++async def test_duplicate_and_invalid_quotes_kept_as_unknown_not_fresh(monkeypatch):
++    d=fixture();raw=d["execution_summary"]["equity_freshness"]
++    raw["rows"].append(deepcopy(raw["rows"][0]));raw["rows"][1]["response_received_at"]=None
++    r=await route(monkeypatch,d)
++    assert r["public_quote_batch"]["status_counts"]["MALFORMED_OR_UNVERIFIED_DIAGNOSTIC"]==3
++    assert r["public_quote_batch"]["queried_symbols"] is None
++
++
++@pytest.mark.asyncio
++async def test_bounded_worklist_preserves_entire_legacy_scan(monkeypatch):
++    d=fixture();d["results"]=[{"ticker":f"T{i}","price":1,"price_source":"Public","price_timestamp":CORE,"price_fresh":False} for i in range(1001)]
++    r=await route(monkeypatch,d)
++    assert r["core_prices"]["returned_rows"]==1001 and r["core_prices"]["examined_rows"]==1000
++    assert r["core_prices"]["status"]=="CAPPED" and len(r["core_prices"]["affected_examples"])==25
++    assert r["core_prices"]["affected_examples_capped"] is True
++
++
++@pytest.mark.asyncio
++async def test_exact_handoff_invalid_counts_and_legacy_no_proof(monkeypatch):
++    d=fixture();d["pm_payload"]["qualification_handoff"]["handed_off_rows"]=3
++    r=await route(monkeypatch,d)
++    assert r["qualification_handoff"]["status"]=="UNVERIFIED" and r["qualification_handoff"]["provided_rows"] is None
++
++
++@pytest.mark.asyncio
++async def test_reported_no_source_attempt_with_fake_clock_is_malformed(monkeypatch):
++    d=fixture();s=d["strategy_payload"]["qualification_timing"]["source_health"]["sources"]["options_contracts"]
++    s["observed_at"]=QUAL
++    r=await route(monkeypatch,d)
++    source=next(x for x in r["specialist_sources"]["source_rows"] if x["key"]=="options_contracts")
++    assert source["status"]=="MALFORMED_RECEIPT"
++
++
++@pytest.mark.asyncio
++async def test_observed_core_empty_distinct_from_unknown(monkeypatch):
++    d=fixture();d["results"]=[]
++    r=await route(monkeypatch,d)
++    assert r["core_prices"]["status"]=="VERIFIED_LOCAL_EMPTY" and r["core_prices"]["returned_rows"]==0
++
++
++@pytest.mark.asyncio
++async def test_actual_specialist_source_health_producer_receipt(monkeypatch):
++    from services import qualification_source_health as sh
++    from services.strategy_screeners import OPTIONS_FINVIZ_STRATEGY_SCREENS
++    class Clock(datetime):
++        @classmethod
++        def now(cls,tz=None):
++            return datetime.fromisoformat(QUAL)
++    monkeypatch.setattr(sh,"datetime",Clock)
++    @sh.scoped
++    async def make():
++        sh.list_result("pharma_calendar",[],basis="RETAINED_90_DAY_CALENDAR")
++        sh.counts("pharma_marks",0,0)
++        sh.counts("options_underlying_marks",1,2)
++        sh.observe("options_yahoo_trending","OBSERVED",2,basis="YAHOO_RETURNED_SET")
++        sh.fail("sec_filings")
++        return sh.snapshot(OPTIONS_FINVIZ_STRATEGY_SCREENS,True)
++    d=fixture();d["strategy_payload"]["qualification_timing"]["source_health"]=await make()
++    r=await route(monkeypatch,d)
++    rows={x["key"]:x for x in r["specialist_sources"]["source_rows"]}
++    assert len(rows)==12 and r["specialist_sources"]["unexpected_source_count"]==0
++    assert rows["pharma_calendar"]["status"]=="VERIFIED_EMPTY" and rows["pharma_calendar"]["returned_rows"]==0
++    assert rows["pharma_marks"]["status"]=="NOT_APPLICABLE"
++    assert rows["options_underlying_marks"]["status"]=="PARTIAL" and rows["options_underlying_marks"]["expected_rows"]==2
++    assert rows["sec_filings"]["status"]=="FAILED" and rows["sec_filings"]["returned_rows"] is None
++
++
++@pytest.mark.asyncio
++async def test_finviz_observed_missing_terminal_or_limit_proof_is_not_observed(monkeypatch):
++    d=fixture();s=d["strategy_payload"]["qualification_timing"]["source_health"]["sources"][w._EXPECTED[0]]
++    s["coverage_end"]=None
++    r=await route(monkeypatch,d)
++    assert r["specialist_sources"]["source_rows"][0]["status"]=="MALFORMED_RECEIPT"
+diff --git a/frontend/src/components/Dashboard.jsx b/frontend/src/components/Dashboard.jsx
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -2,6 +2,7 @@
+ import { squeezeEvidence, rankSavedSqueezeRows } from "./SqueezeEvidence";
+ import { kronosBattleReceipt } from "./KronosBattleReceipt";
+ import OpportunityTimeline from "./OpportunityTimeline";
++import SourceCoverageWorklist from "./SourceCoverageWorklist";
+ import { scannerBand, bandText, reportedPrice, reportedNumber, scannerScore, scannerTargetLabel, scannerRiskDisplay, scannerFundamentalDisplay } from "./ScannerEntryEvidence";
+ import { useEffect, useMemo, useState } from "react";
+ import { Link } from "react-router-dom";
+@@ -398,6 +399,8 @@
+               </div>
+             ))}
+           </div>
++
++          <SourceCoverageWorklist key={session} scan={displayStates["/scan/latest"]?.data===scan?scan:null} error={!!displayStates["/scan/latest"]?.error}/>
+ 
+           {/* Classify line */}
+           <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "5px 20px", background: pageBg }}>
+diff --git a/frontend/src/components/ProtectionWorklist.js b/frontend/src/components/ProtectionWorklist.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/ProtectionWorklist.js
+@@ -0,0 +1,134 @@
++import {canonicalUtcReceiptClock,browserUtcReceiptClock} from "./UtcReceiptClock";
++const object=v=>v&&typeof v==="object"&&!Array.isArray(v);
++const finite=v=>typeof v==="number"&&Number.isFinite(v)?v:null;
++const positive=v=>finite(v)>0?v:null;
++const nonnegative=v=>finite(v)!=null&&v>=0?v:null;
++const ticker=v=>typeof v==="string"&&/^[A-Z0-9][A-Z0-9.-]{0,23}$/.test(v)?v:null;
++const approx=(a,b)=>Math.abs(a-b)<=1e-8;
++export const worklistCategories=[
++ ["REVIEW","Review required"],
++ ["PENDING","Pending / unresolved"],
++ ["UNKNOWN","Unverified"],
++ ["MONITOR","Monitored only"],
++ ["CORE_QUEUE","Queued for Core"],
++ ["BROKER","Broker stop observed"]
++];
++const review=["BROKER_STOP_BELOW_LEDGER","BROKER_STOP_OVERSIZED_QUANTITY","BROKER_STOP_PARTIAL_QUANTITY","NO_VERIFIED_STOP","MONITOR_BREACH_OBSERVED","MONITOR_SESSION_INELIGIBLE"];
++const pending=["EXIT_PENDING_OR_TRIGGERED","PROTECTIVE_SUBMISSION_UNVERIFIED","PROTECTIVE_REPLACEMENT_PENDING"];
++const monitor=["MONITORED_ONLY","MONITORED_LAST_TRADE_ONLY"];
++const unknown=["ACCOUNT_UNVERIFIED","LOT_ACCOUNT_UNVERIFIED","UNVERIFIED","BROKER_ORDER_ID_UNVERIFIED","BROKER_ORDER_CHECK_UNVERIFIED","BROKER_ORDER_STATUS_UNVERIFIED","BROKER_ORDER_PRICE_UNVERIFIED","BROKER_ORDER_QUANTITY_UNVERIFIED","BROKER_ORDER_SESSION_UNVERIFIED","BROKER_ORDER_DISPOSITION_UNVERIFIED","MONITOR_STALE_OR_INCOMPLETE"];
++const statuses=new Set([...review,...pending,...monitor,...unknown,"BROKER_STOP_QUEUED_CORE_ONLY","BROKER_ORDER_OBSERVED"]);
++export function verifiedProtectionStamp(value,now=Date.now(),limit=180){
++ const v=canonicalUtcReceiptClock(value),stamp=browserUtcReceiptClock(now);
++ if(!v||!stamp||v>stamp)return null;
++ // Preserve clock precision on the expiry edge, not merely rounded milliseconds.
++ const cutoff=browserUtcReceiptClock(now-limit*1000);
++ return cutoff&&v>=cutoff?v:null;
++}
++const earlier=(value,observed,now,limit=180)=>{
++ const clock=verifiedProtectionStamp(value,now,limit);
++ return clock&&clock<=observed?clock:null;
++};
++function quantityKind(q){
++ if(q==null)return "UNKNOWN";
++ if(Number.isSafeInteger(q))return "WHOLE";
++ if(q<1)return "FRACTIONAL";
++ if(!Number.isSafeInteger(Math.floor(q)))return "UNKNOWN";
++ return "MIXED";
++}
++export const exactQuantity=v=>v==null?"UNKNOWN":String(v);
++export function quantityParts(row){
++ if(row.kind==="WHOLE")return "Whole "+exactQuantity(row.qty)+" · Fractional 0";
++ if(row.kind==="FRACTIONAL")return "Whole 0 · Fractional "+exactQuantity(row.qty);
++ if(row.kind==="MIXED"){
++  // Split the serialized numeric observation rather than subtracting binary
++  // floating point fractions (3.1 − 3 is not displayed as 0.10000000000000009).
++  const [whole,fraction]=exactQuantity(row.qty).split(".");
++  if(fraction)return "Whole "+whole+" · Fractional 0."+fraction;
++ }
++ return "Whole/fractional breakdown unknown";
++}
++export function protectionWorklist(data,error,now){
++ const observed=verifiedProtectionStamp(data?.observed_at,now);
++ const envelope=!error&&data?.ok===true&&data?.status==="SAVED_EVIDENCE"&&!!observed&&Array.isArray(data?.rows)&&Number.isSafeInteger(data.count)&&data.count===data.rows.length&&["MATCHED_RESPONSE","UNVERIFIED"].includes(data.account_status);
++ if(!envelope)return null;
++ const matched=data.account_status==="MATCHED_RESPONSE",boundReceipt=matched&&typeof data.snapshot_binding==="string"&&/^[0-9a-f]{64}$/.test(data.snapshot_binding);
++ // Preserve the old scope guard: a foreign/unverified account cannot be
++ // promoted to healthy even if the response includes a claimed stop.
++ if(!matched&&data.rows.some(r=>r?.status!=="ACCOUNT_UNVERIFIED"))return null;
++ const ids=new Map();
++ for(const r of data.rows){const t=ticker(r?.ticker);if(t)ids.set(t,(ids.get(t)||0)+1);}
++ const rows=data.rows.map((r,i)=>{
++  const t=ticker(r?.ticker),identity=t&&ids.get(t)===1,rawStatus=statuses.has(r?.status)?r.status:"UNVERIFIED";
++  const qty=identity?positive(r?.qty):null,kind=quantityKind(qty);
++  const info={
++   key:i,ticker:t,status:rawStatus,primary:"UNKNOWN",note:null,qty,kind,
++   floor:identity&&matched?positive(r?.ledger_stop):null,
++   nativePrice:identity&&matched?positive(r?.native_stop_price):null,
++   nativeQty:identity&&matched?positive(r?.native_stop_qty):null,
++   uncovered:null,peak:identity&&matched?positive(r?.peak):null,ratchet:identity&&matched?finite(r?.ratchet_level):null,
++   monitorAt:identity&&matched?earlier(r?.monitor_at,observed,now):null,checkedAt:identity&&matched?earlier(r?.order_checked_at,observed,now):null,
++  };
++  if(!object(r)||!identity||!statuses.has(r.status)){info.note="Position observation malformed or duplicate; identity and protection unknown.";return info;}
++  if(!matched){info.note="Saved account identity unverified; position/protection not confirmed.";return info;}
++  if(!boundReceipt){info.note="Saved snapshot binding unavailable; reported status cannot establish coverage.";return info;}
++  if(qty==null||kind==="UNKNOWN"){info.note="Held quantity unverified; reported status cannot establish coverage.";return info;}
++  // Do not infer a live stop from ledger fields. Native status requires the
++  // producer's matched order evidence AND internally consistent quantities.
++  const {floor,nativePrice,nativeQty}=info;
++  const orderCheck=verifiedProtectionStamp(r.order_checked_at,now,90);
++  // Backend may check any time at/before the account receipt, which is
++  // earlier than or at this snapshot. Exact account clock isn't in this view.
++  const boundOrder=!!orderCheck&&orderCheck<=observed&&typeof r.native_order_id==="string"&&r.native_order_id.trim()===r.native_order_id&&!!r.native_order_id;
++  const nativeShape=boundOrder&&floor!=null&&nativePrice!=null&&nativeQty!=null&&Number.isSafeInteger(nativeQty);
++  // The producer uses round(floor, 4 if <1 else 2), Python half-even;
++  // do not second-guess a borderline price at the rounding ties. Only
++  // require raw quantities and allow one half tick when checking coherence.
++  const halfTick=floor!=null?(floor<1?.00005:.005):0;
++  const plausibleStop=nativeShape&&nativePrice>=floor-halfTick-1e-8;
++  if(boundOrder&&nativeQty!=null&&Number.isSafeInteger(nativeQty)&&nativeQty<=qty){
++   const gap=qty-nativeQty,reported=nonnegative(r.uncovered_qty);
++   if(reported!=null&&approx(gap,reported))info.uncovered=reported;
++  }
++  if(pending.includes(rawStatus)){
++   if(rawStatus==="EXIT_PENDING_OR_TRIGGERED"?r.pending_exit!==true:r.pending_exit!==false){info.note="Pending exit evidence inconsistent; review status unknown.";return info;}
++   info.primary="PENDING";info.note="Saved pending or unresolved state. No terminal broker disposition inferred.";return info;
++  }
++  if(rawStatus==="BROKER_ORDER_OBSERVED"||rawStatus==="BROKER_STOP_QUEUED_CORE_ONLY"){
++   if(!plausibleStop||kind!=="WHOLE"||!approx(nativeQty,qty)||info.uncovered!==0||r.pending_exit!==false){info.note="Native order receipt, quantities or floor inconsistent; coverage unknown.";return info;}
++   info.primary=rawStatus==="BROKER_ORDER_OBSERVED"?"BROKER":"CORE_QUEUE";
++   info.note=info.primary==="BROKER"?"Saved matching native stop reported in Core; not proof of current execution or guaranteed fill.":"Saved native stop is Core-only; queued outside Core is not currently executable protection.";
++   return info;
++  }
++  if(monitor.includes(rawStatus)){
++   const clock=earlier(r.monitor_at,observed,now);
++   if(!clock||floor==null||r.pending_exit!==false){info.note="Monitor clock/floor or pending-exit state unverified.";return info;}
++   info.primary="MONITOR";info.note=rawStatus==="MONITORED_LAST_TRADE_ONLY"?"Saved last-trade monitor only; not an executable bid or native broker stop.":"Saved monitor only; not a native broker stop or guaranteed exit.";
++   return info;
++  }
++  if(review.includes(rawStatus)){
++   const needsNative=["BROKER_STOP_BELOW_LEDGER","BROKER_STOP_OVERSIZED_QUANTITY","BROKER_STOP_PARTIAL_QUANTITY"].includes(rawStatus);
++   let coherent=true;
++   if(needsNative){
++    coherent=boundOrder&&floor!=null&&nativePrice!=null&&r.pending_exit===false;
++    if(rawStatus==="BROKER_STOP_BELOW_LEDGER")coherent=coherent&&nativePrice<=floor+halfTick+1e-8;
++    if(rawStatus==="BROKER_STOP_OVERSIZED_QUANTITY")coherent=coherent&&plausibleStop&&nativeQty>qty+1e-8;
++    if(rawStatus==="BROKER_STOP_PARTIAL_QUANTITY")coherent=coherent&&plausibleStop&&nativeQty<qty-1e-8&&info.uncovered!=null&&info.uncovered>0;
++   }else if(rawStatus.startsWith("MONITOR_")){
++    coherent=floor!=null&&!!earlier(r.monitor_at,observed,now)&&r.pending_exit===false;
++   }else coherent=r.pending_exit===false;
++   if(!coherent){info.note="Reported review condition is internally incomplete; protection unverified.";return info;}
++   info.primary="REVIEW";
++   info.note=rawStatus==="NO_VERIFIED_STOP"?"No verified broker stop or eligible monitor in the saved evidence; review individual position, not unrelated entries.":rawStatus==="BROKER_STOP_PARTIAL_QUANTITY"?"Saved native stop covers only part of held quantity; fractional remainder may require separate monitoring.":"Saved protection mismatch or monitor condition requires review; not a confirmed live failure.";
++   return info;
++  }
++  info.note="Saved protection evidence unverified; no coverage conclusion.";
++  return info;
++ });
++ const priority=new Map(worklistCategories.map(([key],i)=>[key,i]));
++ rows.sort((a,b)=>priority.get(a.primary)-priority.get(b.primary)||(a.ticker||"").localeCompare(b.ticker||"")||a.key-b.key);
++ const counts=matched?Object.fromEntries(worklistCategories.map(([key])=>[key,0])):null;
++ const kinds=matched?{WHOLE:0,FRACTIONAL:0,MIXED:0,UNKNOWN:0}:null;
++ if(matched)for(const row of rows){counts[row.primary]++;kinds[row.kind]++;}
++ return {observed,matched,rows,counts,kinds,partial:rows.some(r=>r.primary==="UNKNOWN")};
++}
+diff --git a/frontend/src/components/ProtectionWorklist.test.jsx b/frontend/src/components/ProtectionWorklist.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/ProtectionWorklist.test.jsx
+@@ -0,0 +1,88 @@
++import React,{act} from "react";
++import {createRoot} from "react-dom/client";
++import {ProtectionEvidence} from "./PublicProtection";
++import {protectionWorklist,verifiedProtectionStamp} from "./ProtectionWorklist";
++import fixtures from "./ProtectionWorklistFixture.json";
++import useDisplayResource from "../hooks/useDisplayResource";
++jest.mock("../hooks/useDisplayResource",()=>({__esModule:true,default:jest.fn()}));
++jest.mock("./CrtShell",()=>({Card:({title,children})=><section><h2>{title}</h2>{children}</section>,tokens:{}}));
++const now=Date.parse("2026-12-21T15:00:00Z"),extendedNow=Date.parse("2026-12-21T13:00:00Z");
++let host,root;
++const rows=()=>[...host.querySelectorAll('[data-testid="protection-worklist-row"]')].map(x=>x.textContent);
++const text=()=>host.textContent;
++const render=async(data,at=now,error=null)=>{await act(async()=>{root.render(<ProtectionEvidence data={data} now={at} error={error}/>);});};
++const select=async(label,value)=>{const el=host.querySelector('[aria-label="'+label+'"]');await act(async()=>{el.value=value;el.dispatchEvent(new Event("change",{bubbles:true}));});};
++beforeEach(()=>{global.IS_REACT_ACT_ENVIRONMENT=true;host=document.createElement("div");document.body.append(host);root=createRoot(host);jest.clearAllMocks();});
++afterEach(async()=>{await act(async()=>root.unmount());host.remove();});
++test("actual producer receipt orders review first, then pending/unknown, monitored and saved native evidence",async()=>{
++ await render(fixtures.core);
++ const projected=protectionWorklist(fixtures.core,null,now);
++ expect(projected.counts).toEqual({REVIEW:5,PENDING:3,UNKNOWN:1,MONITOR:2,CORE_QUEUE:0,BROKER:1});
++ expect(projected.rows.map(x=>x.primary)).toEqual(["REVIEW","REVIEW","REVIEW","REVIEW","REVIEW","PENDING","PENDING","PENDING","UNKNOWN","MONITOR","MONITOR","BROKER"]);
++ expect(rows()[0]).toContain("BBB");expect(rows().at(-1)).toContain("AAA");
++ expect(text()).toContain("Held quantity 3.125");
++ expect(text()).toContain("Held quantity 0.12345678");
++ expect(text()).toContain("Saved native quantity gap 0.125");
++ expect(text()).toContain("not a native broker stop or guaranteed exit");
++ expect(text()).toContain("No global trading hold or action");
++ expect(useDisplayResource).not.toHaveBeenCalled();
++});
++test("accessible category and holding type filters combine, reset without claiming empty account",async()=>{
++ await render(fixtures.core);
++ await select("Protection review category","REVIEW");expect(rows()).toHaveLength(5);
++ await select("Protection holding type","MIXED");expect(rows()).toHaveLength(1);expect(rows()[0]).toContain("BBB");
++ await select("Protection review category","BROKER");expect(rows()).toHaveLength(0);expect(text()).toContain("not evidence of zero holdings");
++ await select("Protection review category","ALL");await select("Protection holding type","FRACTIONAL");expect(rows()).toHaveLength(3);
++ expect(text()).toContain("Fractional portion is not eligible for native Public stop orders");
++});
++test("actual extended-session native core queue distinct from fractional monitor session ineligibility",async()=>{
++ await render(fixtures.extended,extendedNow);
++ expect(rows()[0]).toContain("NNN");expect(rows()[0]).toContain("Review required");
++ expect(rows()[0]).toContain("MONITOR SESSION INELIGIBLE");
++ expect(rows()[1]).toContain("MMM");expect(rows()[1]).toContain("Queued for Core");
++ expect(rows()[1]).toContain("not currently executable protection");
++});
++test("invalid quantity and duplicate ticker cannot manufacture saved approved coverage, valid neighbors retained",async()=>{
++ const full=fixtures.core,invalid={...full.rows[0],qty:true},duplicate={...full.rows[1]},bad={ticker:{foo:1},status:{}};
++ const data={...full,rows:[invalid,...full.rows.slice(1),duplicate,bad],count:full.count+2};
++ await render(data);
++ const projected=protectionWorklist(data,null,now);
++ expect(projected.counts.BROKER).toBe(0);
++ expect(projected.counts.UNKNOWN).toBe(5);
++ expect(projected.rows.filter(r=>r.ticker==="BBB").every(r=>r.qty===null&&r.primary==="UNKNOWN")).toBe(true);
++ expect(rows().some(x=>x.includes("CCC")&&x.includes("Monitored only"))).toBe(true);
++ expect(text()).toContain("Position observation malformed or duplicate");
++ expect(text()).toContain("Held quantity UNKNOWN");
++});
++test("contradictory native coverage, quantity-gap or order clock cannot become observed native stop",()=>{
++ const full=fixtures.core,base=full.rows[0];
++ for(const changed of [{...base,native_stop_qty:1,uncovered_qty:2},{...base,native_stop_price:1},{...base,order_checked_at:"2026-12-21T15:01:00Z"},{...base,qty:3.1},{...base,uncovered_qty:null},{...base,pending_exit:true}]){
++  const data={...full,count:1,rows:[changed]},p=protectionWorklist(data,null,now);
++  expect(p.counts.BROKER).toBe(0);expect(p.counts.UNKNOWN).toBe(1);
++ }
++});
++test("actual unverified account rows and explicit empty remain separate from unavailable",async()=>{
++ await render(fixtures.unknown_account);expect(text()).toContain("Account-specific category counts unknown");
++ expect(text()).not.toContain("Broker stop observed0");
++ await render(fixtures.matched_empty);expect(text()).toContain("No positions in matched saved response");
++ await render(fixtures.core,now+3600000);expect(text()).toContain("This is not zero exposure");expect(rows()).toHaveLength(0);
++ await render(fixtures.core,now,new Error("unavailable"));expect(rows()).toHaveLength(0);
++});
++test("strict saved-clock freshness preserves exact cutoff but not invalid Gregorian or microsecond future",()=>{
++ expect(verifiedProtectionStamp("2026-12-21T14:57:00Z",now)).not.toBeNull();
++ for(const v of ["2026-12-21T14:56:59.999999Z","2026-12-21T15:00:00.000001Z","2026-11-31T15:00:00Z","2026-12-21T15:00:00"])expect(verifiedProtectionStamp(v,now)).toBeNull();
++});
++test("age presentation clock expires receipt without extra request",async()=>{
++ jest.useFakeTimers();jest.setSystemTime(now);
++ try{
++ await act(async()=>root.render(<ProtectionEvidence data={fixtures.core}/>));
++ expect(rows()).toHaveLength(fixtures.core.count);
++ await act(async()=>{jest.advanceTimersByTime(165000);});
++ expect(rows()).toHaveLength(0);expect(text()).toContain("This is not zero exposure");expect(useDisplayResource).not.toHaveBeenCalled();
++ }finally{jest.useRealTimers();}
++});
++test("missing saved snapshot binding does not promote legacy native/matched observation",()=>{
++ const legacy={...fixtures.core};delete legacy.snapshot_binding;
++ const view=protectionWorklist(legacy,null,now);
++ expect(view.counts.BROKER).toBe(0);expect(view.counts.UNKNOWN).toBe(legacy.count);
++});
+diff --git a/frontend/src/components/ProtectionWorklistFixture.json b/frontend/src/components/ProtectionWorklistFixture.json
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/ProtectionWorklistFixture.json
+@@ -0,0 +1,270 @@
++{
++  "core": {
++    "ok": true,
++    "status": "SAVED_EVIDENCE",
++    "observed_at": "2026-12-21T14:59:30+00:00",
++    "account_status": "MATCHED_RESPONSE",
++    "rows": [
++      {
++        "ticker": "AAA",
++        "qty": 3.0,
++        "status": "BROKER_ORDER_OBSERVED",
++        "ledger_stop": 9.5,
++        "peak": null,
++        "ratchet_level": null,
++        "native_stop_price": 9.5,
++        "native_order_id": "AAA-stop",
++        "native_stop_qty": 3.0,
++        "uncovered_qty": 0,
++        "monitor_at": "2026-12-21T14:59:30+00:00",
++        "order_checked_at": "2026-12-21T14:59:30+00:00",
++        "pending_exit": false
++      },
++      {
++        "ticker": "BBB",
++        "qty": 3.125,
++        "status": "BROKER_STOP_PARTIAL_QUANTITY",
++        "ledger_stop": 9.5,
++        "peak": null,
++        "ratchet_level": null,
++        "native_stop_price": 9.5,
++        "native_order_id": "BBB-stop",
++        "native_stop_qty": 3.0,
++        "uncovered_qty": 0.125,
++        "monitor_at": "2026-12-21T14:59:30+00:00",
++        "order_checked_at": "2026-12-21T14:59:30+00:00",
++        "pending_exit": false
++      },
++      {
++        "ticker": "CCC",
++        "qty": 0.12345678,
++        "status": "MONITORED_ONLY",
++        "ledger_stop": 9.5,
++        "peak": null,
++        "ratchet_level": null,
++        "native_stop_price": null,
++        "native_order_id": null,
++        "native_stop_qty": null,
++        "uncovered_qty": null,
++        "monitor_at": "2026-12-21T14:59:30+00:00",
++        "order_checked_at": null,
++        "pending_exit": false
++      },
++      {
++        "ticker": "DDD",
++        "qty": 1.0,
++        "status": "EXIT_PENDING_OR_TRIGGERED",
++        "ledger_stop": 9.5,
++        "peak": null,
++        "ratchet_level": null,
++        "native_stop_price": null,
++        "native_order_id": null,
++        "native_stop_qty": null,
++        "uncovered_qty": null,
++        "monitor_at": "2026-12-21T14:59:30+00:00",
++        "order_checked_at": null,
++        "pending_exit": true
++      },
++      {
++        "ticker": "EEE",
++        "qty": 2.0,
++        "status": "LOT_ACCOUNT_UNVERIFIED",
++        "ledger_stop": null,
++        "peak": null,
++        "ratchet_level": null,
++        "native_stop_price": null,
++        "native_order_id": null,
++        "native_stop_qty": null,
++        "uncovered_qty": null,
++        "monitor_at": null,
++        "order_checked_at": null,
++        "pending_exit": null
++      },
++      {
++        "ticker": "FFF",
++        "qty": 4.0,
++        "status": "BROKER_STOP_BELOW_LEDGER",
++        "ledger_stop": 9.5,
++        "peak": null,
++        "ratchet_level": null,
++        "native_stop_price": 9.25,
++        "native_order_id": "FFF-stop",
++        "native_stop_qty": 4.0,
++        "uncovered_qty": 0,
++        "monitor_at": "2026-12-21T14:59:30+00:00",
++        "order_checked_at": "2026-12-21T14:59:30+00:00",
++        "pending_exit": false
++      },
++      {
++        "ticker": "GGG",
++        "qty": 0.5,
++        "status": "MONITORED_LAST_TRADE_ONLY",
++        "ledger_stop": 9.5,
++        "peak": null,
++        "ratchet_level": null,
++        "native_stop_price": null,
++        "native_order_id": null,
++        "native_stop_qty": null,
++        "uncovered_qty": null,
++        "monitor_at": "2026-12-21T14:59:30+00:00",
++        "order_checked_at": null,
++        "pending_exit": false
++      },
++      {
++        "ticker": "HHH",
++        "qty": 1.0,
++        "status": "PROTECTIVE_REPLACEMENT_PENDING",
++        "ledger_stop": 9.5,
++        "peak": null,
++        "ratchet_level": null,
++        "native_stop_price": null,
++        "native_order_id": null,
++        "native_stop_qty": null,
++        "uncovered_qty": null,
++        "monitor_at": "2026-12-21T14:59:30+00:00",
++        "order_checked_at": null,
++        "pending_exit": false
++      },
++      {
++        "ticker": "III",
++        "qty": 2.0,
++        "status": "PROTECTIVE_SUBMISSION_UNVERIFIED",
++        "ledger_stop": 9.5,
++        "peak": null,
++        "ratchet_level": null,
++        "native_stop_price": null,
++        "native_order_id": null,
++        "native_stop_qty": null,
++        "uncovered_qty": null,
++        "monitor_at": "2026-12-21T14:59:30+00:00",
++        "order_checked_at": null,
++        "pending_exit": false
++      },
++      {
++        "ticker": "JJJ",
++        "qty": 0.25,
++        "status": "MONITOR_BREACH_OBSERVED",
++        "ledger_stop": 9.5,
++        "peak": null,
++        "ratchet_level": null,
++        "native_stop_price": null,
++        "native_order_id": null,
++        "native_stop_qty": null,
++        "uncovered_qty": null,
++        "monitor_at": "2026-12-21T14:59:30+00:00",
++        "order_checked_at": null,
++        "pending_exit": false
++      },
++      {
++        "ticker": "KKK",
++        "qty": 2.0,
++        "status": "NO_VERIFIED_STOP",
++        "ledger_stop": 9.5,
++        "peak": null,
++        "ratchet_level": null,
++        "native_stop_price": null,
++        "native_order_id": null,
++        "native_stop_qty": null,
++        "uncovered_qty": null,
++        "monitor_at": "2026-12-21T14:59:30+00:00",
++        "order_checked_at": null,
++        "pending_exit": false
++      },
++      {
++        "ticker": "LLL",
++        "qty": 2.0,
++        "status": "BROKER_STOP_OVERSIZED_QUANTITY",
++        "ledger_stop": 9.5,
++        "peak": null,
++        "ratchet_level": null,
++        "native_stop_price": 9.5,
++        "native_order_id": "LLL-stop",
++        "native_stop_qty": 3.0,
++        "uncovered_qty": null,
++        "monitor_at": "2026-12-21T14:59:30+00:00",
++        "order_checked_at": "2026-12-21T14:59:30+00:00",
++        "pending_exit": false
++      }
++    ],
++    "count": 12,
++    "snapshot_binding": "43f7ddc865f906553017992c13f1acd757bfec5c39bebb000147952afb594cae",
++    "reason": "Saved observations only; not live confirmation or guaranteed execution."
++  },
++  "extended": {
++    "ok": true,
++    "status": "SAVED_EVIDENCE",
++    "observed_at": "2026-12-21T12:59:30+00:00",
++    "account_status": "MATCHED_RESPONSE",
++    "rows": [
++      {
++        "ticker": "MMM",
++        "qty": 3.0,
++        "status": "BROKER_STOP_QUEUED_CORE_ONLY",
++        "ledger_stop": 9.5,
++        "peak": null,
++        "ratchet_level": null,
++        "native_stop_price": 9.5,
++        "native_order_id": "MMM-stop",
++        "native_stop_qty": 3.0,
++        "uncovered_qty": 0,
++        "monitor_at": "2026-12-21T12:59:30+00:00",
++        "order_checked_at": "2026-12-21T12:59:30+00:00",
++        "pending_exit": false
++      },
++      {
++        "ticker": "NNN",
++        "qty": 0.5,
++        "status": "MONITOR_SESSION_INELIGIBLE",
++        "ledger_stop": 9.5,
++        "peak": null,
++        "ratchet_level": null,
++        "native_stop_price": null,
++        "native_order_id": null,
++        "native_stop_qty": null,
++        "uncovered_qty": null,
++        "monitor_at": "2026-12-21T12:59:30+00:00",
++        "order_checked_at": null,
++        "pending_exit": false
++      }
++    ],
++    "count": 2,
++    "snapshot_binding": "630cbf7b234c106ad9e38d0cc28b804b344a1cb448ea77951a9b1d31a4b6354f",
++    "reason": "Saved observations only; not live confirmation or guaranteed execution."
++  },
++  "matched_empty": {
++    "ok": true,
++    "status": "SAVED_EVIDENCE",
++    "observed_at": "2026-12-21T14:59:30+00:00",
++    "account_status": "MATCHED_RESPONSE",
++    "rows": [],
++    "count": 0,
++    "snapshot_binding": "2202616e7d494e32e6ee3969169713838e6257e7e61abe5d25f0a904963af348",
++    "reason": "Saved observations only; not live confirmation or guaranteed execution."
++  },
++  "unknown_account": {
++    "ok": true,
++    "status": "SAVED_EVIDENCE",
++    "observed_at": "2026-12-21T14:59:30+00:00",
++    "account_status": "UNVERIFIED",
++    "rows": [
++      {
++        "ticker": "AAA",
++        "qty": 3.0,
++        "status": "ACCOUNT_UNVERIFIED",
++        "ledger_stop": null,
++        "peak": null,
++        "ratchet_level": null,
++        "native_stop_price": null,
++        "native_order_id": null,
++        "native_stop_qty": null,
++        "uncovered_qty": null,
++        "monitor_at": null,
++        "order_checked_at": null,
++        "pending_exit": null
++      }
++    ],
++    "count": 1,
++    "snapshot_binding": null,
++    "reason": "Saved observations only; not live confirmation or guaranteed execution."
++  }
++}
+\ No newline at end of file
+diff --git a/frontend/src/components/PublicProtection.jsx b/frontend/src/components/PublicProtection.jsx
+--- a/frontend/src/components/PublicProtection.jsx
++++ b/frontend/src/components/PublicProtection.jsx
+@@ -1,10 +1,10 @@
+-import React from "react";
++import React, {useEffect,useState} from "react";
++import {protectionWorklist,worklistCategories,exactQuantity,quantityParts,verifiedProtectionStamp} from "./ProtectionWorklist";
+ import { API } from "../config";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import { Card, tokens } from "./CrtShell";
+ 
+-const fmt=v => typeof v==="number" && Number.isFinite(v) ? v.toFixed(2) : "UNKNOWN";
+-const validStamp=(v, now=Date.now()) => typeof v==="string" && /(?:Z|[+-]\d\d:\d\d)$/.test(v) && !Number.isNaN(Date.parse(v)) && now-Date.parse(v)>=0 && now-Date.parse(v)<=180000;
++const validStamp=(v, now=Date.now()) => !!verifiedProtectionStamp(v,now);
+ const historicalDispositions={
+   SAVED_ORDER_ID_MATCH:"Matching ID in saved open-order list",
+   NO_ID_MATCH_IN_SAVED_LIST:"No matching ID in saved open-order list",
+@@ -29,22 +29,60 @@
+       </div>}
+   </div>;
+ }
+-export function ProtectionEvidence({data,error,now=Date.now()}) {
+-  const verified=!error && data?.ok===true && data?.status==="SAVED_EVIDENCE" && validStamp(data?.observed_at, now) && Array.isArray(data?.rows) && data.count===data.rows.length && ["MATCHED_RESPONSE","UNVERIFIED"].includes(data.account_status);
+-  const rows=verified ? data.rows : [];
+-  const valid=verified && rows.every(r=>r && typeof r.ticker==="string" && typeof r.status==="string" && (data.account_status==="MATCHED_RESPONSE" || r.status==="ACCOUNT_UNVERIFIED"));
++const categoryNames=Object.fromEntries(worklistCategories);
++const kindNames={WHOLE:"Whole shares",FRACTIONAL:"Fractional shares",MIXED:"Mixed whole / fractional shares",UNKNOWN:"Quantity type unknown"};
++const control={background:tokens.cardBg,color:tokens.labelLight,border:tokens.hairline,padding:"6px 8px",maxWidth:"100%"};
++const summaryGrid={display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,105px),1fr))",gap:6};
++const numberText=v=>v==null?"UNKNOWN":String(v);
++function Worklist({list}){
++ const [category,setCategory]=useState("ALL"),[kind,setKind]=useState("ALL");
++ const rows=list.rows.filter(r=>(category==="ALL"||r.primary===category)&&(kind==="ALL"||r.kind===kind));
++ return <section aria-label="Public protection review worklist" style={{marginTop:10,minWidth:0,overflowWrap:"anywhere"}}>
++  <strong>PROTECTION REVIEW WORKLIST · SAVED OBSERVATIONS</strong>
++  <div style={{fontSize:11,color:tokens.muted}}>Review mismatches first, then pending/unknown, monitored-only, Core-only queue and saved broker observations. Group counts are saved position observations, not total account exposure or execution guarantees. No global trading hold or action.</div>
++  {list.matched?<div style={{...summaryGrid,marginTop:8}}>{worklistCategories.map(([k,label])=><div key={k} style={{border:tokens.hairline,padding:6,minWidth:0}}><div style={{fontSize:10,color:tokens.muted}}>{label}</div><strong>{list.counts[k]}</strong></div>)}</div>:
++    <div role="note" style={{color:"#fbbf24"}}>Account-specific category counts unknown; no zero coverage or healthy-position claim.</div>}
++  {list.kinds&&<div style={{fontSize:11,color:tokens.muted,marginTop:6}}>{list.kinds.WHOLE} whole · {list.kinds.FRACTIONAL} fractional · {list.kinds.MIXED} mixed · {list.kinds.UNKNOWN} unknown quantity type (saved rows only)</div>}
++  {list.partial&&<div role="note" style={{color:"#fbbf24",fontSize:11}}>Unverified rows included in the worklist. Unknown protection is not zero exposure.</div>}
++  <div style={{display:"flex",flexWrap:"wrap",gap:8,marginTop:8}}>
++   <label>Review category <select aria-label="Protection review category" style={control} value={category} onChange={e=>setCategory(e.target.value)}><option value="ALL">All saved observations</option>{worklistCategories.map(([k,label])=><option key={k} value={k}>{label}</option>)}</select></label>
++   <label>Holding type <select aria-label="Protection holding type" style={control} value={kind} onChange={e=>setKind(e.target.value)}><option value="ALL">All quantities</option>{Object.entries(kindNames).map(([k,label])=><option key={k} value={k}>{label}</option>)}</select></label>
++  </div>
++  {rows.length===0&&list.rows.length>0&&<div role="status">No matching saved observations for these filters; not evidence of zero holdings.</div>}
++  <div style={{display:"grid",gap:8,marginTop:8}}>
++    {rows.map(r=><div data-testid="protection-worklist-row" key={r.key} style={{borderTop:tokens.hairline,paddingTop:8,fontSize:11}}>
++      <div style={{display:"flex",flexWrap:"wrap",gap:"6px 12px"}}>
++        <strong style={{color:tokens.labelLight}}>{r.ticker||"Unverified position identity"}</strong>
++        <span style={{color:r.primary==="BROKER"?tokens.accent2:"#fbbf24"}}>{categoryNames[r.primary]}</span>
++        <span>Reported status {r.status.replaceAll("_"," ")}</span>
++        <span>{kindNames[r.kind]} · Held quantity {exactQuantity(r.qty)} · {quantityParts(r)}</span>
++        <span>Ledger floor {numberText(r.floor)}</span><span>Observed native stop {numberText(r.nativePrice)}</span>
++        <span>Native remaining quantity {exactQuantity(r.nativeQty)}</span><span>Saved native quantity gap {exactQuantity(r.uncovered)}</span>
++        <span>Peak {numberText(r.peak)}</span><span>Ratchet {numberText(r.ratchet)}</span>
++        <span style={{color:tokens.muted}}>Monitor {r.monitorAt||"UNKNOWN"} · Order check {r.checkedAt||"UNKNOWN"}</span>
++      </div>
++      <div style={{color:tokens.muted}}>{r.note}{r.kind==="FRACTIONAL"||r.kind==="MIXED"?" Fractional portion is not eligible for native Public stop orders; monitored status and session eligibility are separate.":""}</div>
++    </div>)}
++  </div>
++ </section>;
++}
++export function ProtectionEvidence({data,error,now}) {
++  // The timer changes a presentation clock only; it never fetches or invokes
++  // an order action. Historical evidence cannot remain fresh between polls.
++  const [clock,setClock]=useState(Date.now);
++  useEffect(()=>{
++   if(now!==undefined)return;
++   const update=()=>setClock(Date.now()),timer=setInterval(update,15000);
++   document.addEventListener("visibilitychange",update);window.addEventListener("focus",update);
++   return()=>{clearInterval(timer);document.removeEventListener("visibilitychange",update);window.removeEventListener("focus",update);};
++  },[now]);
++  const readAt=now??Math.max(clock,Date.now()),list=protectionWorklist(data,error,readAt);
+   return <Card title="PUBLIC PROTECTION · SAVED EVIDENCE">
+-    {!valid ? <div role="status" style={{color:"#fbbf24"}}>UNVERIFIED — Public protection evidence missing, stale, or unavailable. This is not zero exposure.</div>
+-      : <div role="status" style={{color:tokens.muted}}>{rows.length===0?(data.account_status==="MATCHED_RESPONSE"?"No positions in matched saved response":"No positions in unverified saved response; not proof of an empty account"):`${rows.length} saved Public position observations`} · {data.observed_at} · Saved evidence only; not live confirmation or guaranteed execution.</div>}
+-    {valid && data.account_status!=="MATCHED_RESPONSE" && <div role="status" style={{color:"#fbbf24"}}>UNVERIFIED account identity — protection cannot be confirmed.</div>}
+-    {valid && rows.length>0 && <div style={{display:"grid",gap:8,marginTop:8}}>
+-      {rows.map((r,i)=><div key={`${r.ticker}-${i}`} style={{display:"flex",flexWrap:"wrap",gap:"6px 12px",borderTop:tokens.hairline,paddingTop:8,fontSize:11}}>
+-         <strong style={{color:tokens.labelLight}}>{r.ticker}</strong><span style={{color:"#fbbf24"}}>{r.status.replaceAll("_"," ")}</span>
+-         <span>Held quantity {fmt(r.qty)}</span><span>Ledger floor {fmt(r.ledger_stop)}</span><span>Observed native stop {fmt(r.native_stop_price)}</span><span>Native remaining quantity {fmt(r.native_stop_qty)}</span><span>Peak {fmt(r.peak)}</span><span>Ratchet {fmt(r.ratchet_level)}</span>
+-         <span style={{color:tokens.muted}}>Monitor {r.monitor_at||"UNKNOWN"} · Order check {r.order_checked_at||"UNKNOWN"}</span>
+-      </div>)}
+-    </div>}
+-    <HistoricalReplacement receipt={data?.closed_replacement_reconciliation} observation={data?.observed_at} accountMatched={valid && data.account_status==="MATCHED_RESPONSE"} now={now}/>
++    {!list ? <div role="status" style={{color:"#fbbf24"}}>UNVERIFIED — Public protection evidence missing, stale, or unavailable. This is not zero exposure.</div>
++      : <div role="status" style={{color:tokens.muted}}>{list.rows.length===0?(list.matched?"No positions in matched saved response":"No positions in unverified saved response; not proof of an empty account"):`${list.rows.length} saved Public position observations`} · {data.observed_at} · Saved evidence only; not live confirmation or guaranteed execution.</div>}
++    {list&&!list.matched&&<div role="status" style={{color:"#fbbf24"}}>UNVERIFIED account identity — protection cannot be confirmed.</div>}
++    {list&&list.rows.length>0&&<Worklist list={list}/>}
++    <HistoricalReplacement receipt={data?.closed_replacement_reconciliation} observation={data?.observed_at} accountMatched={!!list&&list.matched} now={readAt}/>
+   </Card>;
+ }
+ export default function PublicProtection() {
+diff --git a/frontend/src/components/ScannerDisplay.test.jsx b/frontend/src/components/ScannerDisplay.test.jsx
+--- a/frontend/src/components/ScannerDisplay.test.jsx
++++ b/frontend/src/components/ScannerDisplay.test.jsx
+@@ -713,3 +713,66 @@
+  expect(wrong.metrics.public_preflight_queue).toBeNull();
+  expect(wrong.metrics.public_placement_queue.p50_ms).toBe(200);
+ });
++
++const coverageFixtures=require("./SourceCoverageFixture.json");
++const {projectSourceCoverage}=require("./SourceCoverageReceipt");
++const sourceNow=Date.parse("2026-12-31T00:00:00Z");
++const sourceDetails=()=>container.querySelector('[data-testid="source-coverage-worklist"]');
++const coveragePane=()=>container.querySelector('[aria-label="Source coverage details"]');
++async function openCoverage(){
++ const details=sourceDetails();
++ await act(async()=>{details.open=true;details.dispatchEvent(new Event("toggle",{bubbles:true}));await flush();});
++}
++async function setupCoverage(name){
++ jest.setSystemTime(sourceNow);
++ fixtures["/scan/latest"]=coverageFixtures[name];
++ await act(async()=>{root.render(<Dashboard/>);await flush();});
++ expect(sourceDetails()).not.toBeNull();expect(coveragePane()).toBeNull();
++}
++test("saved source coverage actual producer fixture expandable with no extra reads or controls",async()=>{
++ await setupCoverage("mixed_retained");
++ const reads=displayResource.mock.calls.length;
++ await openCoverage();expect(displayResource.mock.calls.length).toBe(reads);expect(axios.get).not.toHaveBeenCalled();
++ const s=coveragePane().textContent;
++ for(const phrase of ["2026-12-01T09:00:00-05:00 ET","CORE PRICE EVIDENCE · PARTIAL","FRESH REPORTED AT SCAN: 1","NOT FRESH REPORTED AT SCAN: 1","SPECIALIST SOURCE READS · PARTIAL","VERIFIED EMPTY","EMPTY UNVERIFIED","Returned rows: Unknown · Reported rows: 0","Requested limit: 20","Scope capped: Yes","ATOM UPDATED NOT PRIMARY ACCEPTANCE","QUALIFICATION HANDOFF · OBSERVED RETAINED HANDOFF","PUBLIC INITIAL EXECUTION QUOTE BATCH · PARTIAL","PROVIDER REQUEST FAILED","not a confirmed final dispatch"])expect(s).toContain(phrase);
++ expect(s).not.toContain("Display projection incomplete");
++ expect(container.querySelector('[data-testid="result-row-ABC"]')).not.toBeNull();
++});
++test.each([["malformed_source","sec filings · MALFORMED RECEIPT"],["core_only","SPECIALIST SOURCE READS · UNVERIFIED"],["local_empty_and_skipped","VERIFIED LOCAL EMPTY"],["unavailable","Saved source coverage unavailable"]])("actual source coverage %s renders unknown separately",async(name,phrase)=>{
++ await setupCoverage(name);await openCoverage();expect(coveragePane().textContent).toContain(phrase);
++ if(name==="core_only")expect(coveragePane().textContent).toContain("PUBLIC INITIAL EXECUTION QUOTE BATCH · UNVERIFIED");
++ if(name==="local_empty_and_skipped")expect(coveragePane().textContent).toContain("PUBLIC INITIAL EXECUTION QUOTE BATCH · NOT ATTEMPTED");
++ if(name==="unavailable")expect(coveragePane().textContent).not.toContain("Returned rows: 0");
++});
++test("failed current Core refresh denotes previous retained source coverage, recovery does not claim present health",async()=>{
++ await setupCoverage("mixed_retained");await openCoverage();
++ const resource=resources.get("/api/scan/latest");resource.state.error=new Error("offline");
++ await act(async()=>{jest.advanceTimersByTime(15000);await flush();});
++ expect(coveragePane().textContent).toContain("previous retained coverage may be outdated");
++ resource.state.error=null;resource.state.data=coverageFixtures.core_only;
++ await act(async()=>{jest.advanceTimersByTime(15000);await flush();});
++ expect(coveragePane().textContent).toContain("SPECIALIST SOURCE READS · UNVERIFIED");
++ expect(coveragePane().textContent).not.toContain("previous retained coverage may be outdated");
++ expect(axios.get).not.toHaveBeenCalled();
++});
++test("strict scope, UTC/ET identity, read-only/no-I/O and clocks required; no fabricated zero",()=>{
++ const scan=coverageFixtures.mixed_retained,r=scan.coverage_worklist;
++ expect(projectSourceCoverage(scan,sourceNow).partial).toBe(false);
++ for(const changes of [{cycle_id:"wrong"},{scan_finished_at:"2026-12-01T14:00:00.000001Z"},{scan_clock_et:"2026-12-01T10:00:00-04:00"},{observed_at:"2027-01-01T00:00:00Z"},{provider_calls:1},{additional_db_reads:1},{read_only:false},{scope:"other"}])expect(projectSourceCoverage({...scan,coverage_worklist:{...r,...changes}},sourceNow)).toBeNull();
++});
++test("malformed source row and mismatched counts do not hide valid neighboring specialist evidence",()=>{
++ const scan=coverageFixtures.mixed_retained,r=scan.coverage_worklist,s=r.specialist_sources;
++ const bad={...s.source_rows[0],returned_rows:0,reported_rows:0};
++ const view=projectSourceCoverage({...scan,coverage_worklist:{...r,core_prices:{...r.core_prices,examined_rows:2},specialist_sources:{...s,source_rows:[bad,...s.source_rows.slice(1)]}}},sourceNow);
++ expect(view.partial).toBe(true);expect(view.core.counts).toBeNull();
++ expect(view.specialist.rows.find(x=>x.key===bad.key).status).toBe("UNVERIFIED");
++ expect(view.specialist.rows.find(x=>x.key==="options_breakout_underlying_finviz").returned).toBe(0);
++ expect(view.quote.counts.PROVIDER_REQUEST_FAILED).toBe(1);
++});
++test("bad quote count or chronology withheld; valid saved Core remains",()=>{
++ const scan=coverageFixtures.mixed_retained,r=scan.coverage_worklist,q=r.public_quote_batch;
++ for(const bad of [{...q,checked_at:"2026-12-01T13:00:00Z"},{...q,status_counts:{EXECUTABLE:3}},{...q,queried_symbols:1}]){
++  const view=projectSourceCoverage({...scan,coverage_worklist:{...r,public_quote_batch:bad}},sourceNow);
++  expect(view.partial).toBe(true);expect(view.quote.counts).toBeNull();expect(view.core.counts.FRESH_REPORTED_AT_SCAN).toBe(1);
++ }
++});
+diff --git a/frontend/src/components/SourceCoverageFixture.json b/frontend/src/components/SourceCoverageFixture.json
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/SourceCoverageFixture.json
+@@ -0,0 +1 @@
++{"mixed_retained":{"cycle_id":"synthetic-cycle","finished_at":"2026-12-01T14:00:00+00:00","results":[{"ticker":"ABC","price":10,"price_source":"Public","price_timestamp":"2026-12-01T14:00:00+00:00","price_age_seconds":0,"price_fresh":true},{"ticker":"DEF","price":2,"price_source":"Public","price_timestamp":"2026-12-01T14:00:00+00:00","price_age_seconds":100,"price_fresh":false},{"ticker":"GHI","price":3,"price_source":"Public","price_timestamp":null,"price_fresh":false}],"raw_counts":{"legacy":12},"pre_filter_passed":3,"freshness":{"status":"DUPLICATE_SIGNATURE"},"full_cycle_finished_at":"2026-12-01T14:00:15+00:00","strategy_payload":{"ok":true,"scan_finished_at":"2026-12-01T14:00:00+00:00","generated_at":"2026-12-01T14:00:10+00:00","qualification_timing":{"source_health":{"scope":"LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY","status":"PARTIAL","sources":{"options_momentum_underlying_finviz":{"status":"OBSERVED","rows":20,"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","observed_at":"2026-12-01T14:00:10+00:00","requested_limit":20,"attempted_pages":1,"returned_pages":1,"matched_pages":1,"coverage_end":"REQUESTED_LIMIT","page_failure":null},"options_breakout_underlying_finviz":{"status":"VERIFIED_EMPTY","rows":0,"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","observed_at":"2026-12-01T14:00:10+00:00","requested_limit":20,"attempted_pages":1,"returned_pages":1,"matched_pages":1,"coverage_end":"EXPLICIT_TERMINAL","page_failure":null},"options_liquid_largecap_leaps_finviz":{"status":"EMPTY_UNVERIFIED","rows":0,"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","observed_at":"2026-12-01T14:00:10+00:00","requested_limit":20,"attempted_pages":1,"returned_pages":1,"matched_pages":0,"coverage_end":null,"page_failure":null},"options_finviz_high_short":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"options_yahoo_trending":{"status":"UNAVAILABLE","rows":null,"basis":"YAHOO_RETURNED_SET","observed_at":"2026-12-01T14:00:10+00:00"},"options_pharma_calendar":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"options_underlying_marks":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"options_contracts":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"pharma_calendar":{"status":"VERIFIED_EMPTY","rows":0,"basis":"RETAINED_90_DAY_CALENDAR","observed_at":"2026-12-01T14:00:10+00:00"},"pharma_marks":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"earnings_calendar":{"status":"PARTIAL","rows":2,"basis":"REQUESTED_WEEK_CALENDAR","observed_at":"2026-12-01T14:00:10+00:00","observed_provider_days":8,"failed_provider_days":3,"expected_provider_days":15,"stale_retained":true},"sec_filings":{"status":"PARTIAL","rows":3,"basis":"LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS","observed_at":"2026-12-01T14:00:10+00:00","local_query_clock":"CREATED_AT","feed_clock":"ATOM_UPDATED_NOT_PRIMARY_ACCEPTANCE","upstream_coverage":"UNKNOWN","window_asof":"2026-12-01T14:00:10+00:00","window_days":7,"returned_rows":4,"malformed_rows":1,"within_local_and_feed_window":1,"feed_stale_rows":1,"feed_future_rows":0,"feed_unknown_rows":1,"local_window_unverified_rows":1,"verified_primary_within_window":1,"storage_limit_reached":false,"qualifier_limit_reached":false}}}}},"pm_payload":{"scan_finished_at":"2026-12-01T14:00:00+00:00","generated_at":"2026-12-01T14:00:11+00:00","qualification_handoff":{"scope":"QUALIFICATION_HANDOFF_NOT_PM_APPROVAL","state":"MATCHED_SOURCE_SCAN","core_cycle_id":"synthetic-cycle","strategy_cycle_id":null,"core_scan_finished_at":"2026-12-01T14:00:00+00:00","strategy_scan_finished_at":"2026-12-01T14:00:00+00:00","qualification_generated_at":"2026-12-01T14:00:10+00:00","provided_rows":4,"handed_off_rows":4,"excluded_rows":0}},"execution_summary":{"equity_freshness":{"scope":"PUBLIC_EXECUTION_QUOTE_BATCH","checked_at":"2026-12-01T14:00:13+00:00","rows":[{"ticker":"ABC","provider_data_state":"EXECUTABLE","fresh":true,"quote_time":"2026-12-01T14:00:00+00:00","response_received_at":"2026-12-01T14:00:12+00:00","age_seconds":12,"source":"public","attempt":1,"receipt_time_used_for_execution":false,"monitor_window_open":true},{"ticker":"DEF","provider_data_state":"PROVIDER_STALE_BID_ASK","fresh":false,"quote_time":"2026-12-01T14:00:00+00:00","response_received_at":"2026-12-01T14:00:12+00:00","age_seconds":12,"source":"public","attempt":1,"receipt_time_used_for_execution":false,"monitor_window_open":true},{"ticker":"GHI","provider_data_state":"PROVIDER_REQUEST_FAILED","fresh":false,"quote_time":null,"response_received_at":"2026-12-01T14:00:12+00:00","age_seconds":null,"source":"public","attempt":1,"receipt_time_used_for_execution":false,"monitor_window_open":true}],"approved_row_count":4,"queried_symbol_count":3,"attempts":1,"fresh":1,"stale":2}},"coverage_worklist":{"version":"SOURCE_COVERAGE_WORKLIST_V1","scope":"ONE_RETAINED_SCAN_LOCAL_SOURCE_OBSERVATIONS","status":"RETAINED_SCAN_PROJECTED","observed_at":"2026-12-30T23:53:00.970733+00:00","cycle_id":"synthetic-cycle","scan_finished_at":"2026-12-01T14:00:00+00:00","scan_clock_et":"2026-12-01T09:00:00-05:00","scan_clock_basis":"RECORDED_CORE_SCAN_INSTANT_NOT_BROKER_SESSION_OR_PROVIDER_CLOCK","display_only":true,"read_only":true,"execution_effect":"none","provider_calls":0,"additional_db_reads":0,"population_complete":false,"row_limit":1000,"example_limit":25,"core_prices":{"status":"PARTIAL","basis":"RETAINED_CORE_PRICE_FLAGS_AT_SCAN_NOT_CURRENT_PROVIDER_HEALTH","observed_at":"2026-12-01T14:00:00+00:00","returned_rows":3,"examined_rows":3,"capped":false,"status_counts":{"FRESH_REPORTED_AT_SCAN":1,"NOT_FRESH_REPORTED_AT_SCAN":1,"UNVERIFIED_MARK":1},"affected_examples":[{"ticker":"DEF","status":"NOT_FRESH_REPORTED_AT_SCAN","provider_quote_at":"2026-12-01T14:00:00+00:00","source":"Public","reported_age_seconds":100,"premarket_confirmed":null},{"ticker":"GHI","status":"UNVERIFIED_MARK","provider_quote_at":null,"source":null,"reported_age_seconds":null,"premarket_confirmed":null}],"affected_examples_capped":false,"signature_status":"DUPLICATE_SIGNATURE"},"specialist_sources":{"status":"PARTIAL","basis":"LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY","generated_at":"2026-12-01T14:00:10+00:00","reported_status":"PARTIAL","source_rows":[{"key":"options_momentum_underlying_finviz","status":"OBSERVED","reported_status":"OBSERVED","basis":"FINVIZ_BOUNDED_LOCAL_PAGES","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":20,"reported_rows":20,"expected_rows":null,"coverage_end":"REQUESTED_LIMIT","local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":{"requested_limit":20,"attempted":1,"returned":1,"matched":1,"failure_reported":false},"scope_capped":true,"window_counts":null},{"key":"options_breakout_underlying_finviz","status":"VERIFIED_EMPTY","reported_status":"VERIFIED_EMPTY","basis":"FINVIZ_BOUNDED_LOCAL_PAGES","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":0,"reported_rows":0,"expected_rows":null,"coverage_end":"EXPLICIT_TERMINAL","local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":{"requested_limit":20,"attempted":1,"returned":1,"matched":1,"failure_reported":false},"scope_capped":false,"window_counts":null},{"key":"options_liquid_largecap_leaps_finviz","status":"EMPTY_UNVERIFIED","reported_status":"EMPTY_UNVERIFIED","basis":"FINVIZ_BOUNDED_LOCAL_PAGES","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":null,"reported_rows":0,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":{"requested_limit":20,"attempted":1,"returned":1,"matched":0,"failure_reported":false},"scope_capped":null,"window_counts":null},{"key":"options_finviz_high_short","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_yahoo_trending","status":"UNAVAILABLE","reported_status":"UNAVAILABLE","basis":"YAHOO_RETURNED_SET","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_pharma_calendar","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_underlying_marks","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_contracts","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"pharma_calendar","status":"VERIFIED_EMPTY","reported_status":"VERIFIED_EMPTY","basis":"RETAINED_90_DAY_CALENDAR","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":0,"reported_rows":0,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"pharma_marks","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"earnings_calendar","status":"PARTIAL","reported_status":"PARTIAL","basis":"REQUESTED_WEEK_CALENDAR","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":2,"reported_rows":2,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"STALE_RETAINED_REPORTED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":{"observed_provider_days":8,"failed_provider_days":3,"expected_provider_days":15}},{"key":"sec_filings","status":"PARTIAL","reported_status":"PARTIAL","basis":"LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":3,"reported_rows":3,"expected_rows":null,"coverage_end":null,"local_window_asof":"2026-12-01T14:00:10+00:00","window_days":7,"provider_clock_basis":"ATOM_UPDATED_NOT_PRIMARY_ACCEPTANCE","freshness_evidence":"STALE_ROWS_REPORTED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":false,"window_counts":{"returned_rows":4,"malformed_rows":1,"within_local_and_feed_window":1,"feed_stale_rows":1,"feed_future_rows":0,"feed_unknown_rows":1,"local_window_unverified_rows":1,"verified_primary_within_window":1}}],"status_counts":{"EMPTY_UNVERIFIED":1,"NOT_ATTEMPTED":5,"OBSERVED":1,"PARTIAL":2,"UNAVAILABLE":1,"VERIFIED_EMPTY":2},"unexpected_source_count":0},"qualification_handoff":{"status":"OBSERVED_RETAINED_HANDOFF","basis":"QUALIFICATION_HANDOFF_NOT_PM_APPROVAL","pm_generated_at":"2026-12-01T14:00:11+00:00","qualification_generated_at":"2026-12-01T14:00:10+00:00","provided_rows":4,"handed_off_rows":4,"excluded_rows":0,"reported_state":"MATCHED_SOURCE_SCAN"},"public_quote_batch":{"status":"PARTIAL","basis":"PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_OR_LIVE_HEALTH","checked_at":"2026-12-01T14:00:13+00:00","returned_rows":3,"examined_rows":3,"capped":false,"status_counts":{"EXECUTABLE":1,"PROVIDER_REQUEST_FAILED":1,"PROVIDER_STALE_BID_ASK":1},"affected_examples":[{"ticker":"DEF","status":"PROVIDER_STALE_BID_ASK","local_response_received_at":"2026-12-01T14:00:12+00:00","provider_quote_at":"2026-12-01T14:00:00+00:00","reported_age_seconds":12,"attempt":1,"monitor_window_open":true},{"ticker":"GHI","status":"PROVIDER_REQUEST_FAILED","local_response_received_at":"2026-12-01T14:00:12+00:00","provider_quote_at":null,"reported_age_seconds":null,"attempt":1,"monitor_window_open":true}],"affected_examples_capped":false,"approved_rows":4,"queried_symbols":3,"attempts":1},"limitations":["LOCAL_RETURNED_SCOPE_ONLY_NOT_ALL_MARKET_COVERAGE","NO_CURRENT_PROVIDER_HEALTH_OR_TRADE_AUTHORITY","SOURCE_OBSERVATION_CLOCKS_NOT_FRESHNESS_RENEWAL","QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE"]}},"malformed_source":{"cycle_id":"synthetic-cycle","finished_at":"2026-12-01T14:00:00+00:00","results":[{"ticker":"ABC","price":10,"price_source":"Public","price_timestamp":"2026-12-01T14:00:00+00:00","price_age_seconds":0,"price_fresh":true},{"ticker":"DEF","price":2,"price_source":"Public","price_timestamp":"2026-12-01T14:00:00+00:00","price_age_seconds":100,"price_fresh":false},{"ticker":"GHI","price":3,"price_source":"Public","price_timestamp":null,"price_fresh":false}],"raw_counts":{"legacy":12},"pre_filter_passed":3,"freshness":{"status":"DUPLICATE_SIGNATURE"},"full_cycle_finished_at":"2026-12-01T14:00:15+00:00","strategy_payload":{"ok":true,"scan_finished_at":"2026-12-01T14:00:00+00:00","generated_at":"2026-12-01T14:00:10+00:00","qualification_timing":{"source_health":{"scope":"LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY","status":"PARTIAL","sources":{"options_momentum_underlying_finviz":{"status":"OBSERVED","rows":20,"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","observed_at":"2026-12-01T14:00:10+00:00","requested_limit":20,"attempted_pages":1,"returned_pages":1,"matched_pages":1,"coverage_end":"REQUESTED_LIMIT","page_failure":null},"options_breakout_underlying_finviz":{"status":"VERIFIED_EMPTY","rows":0,"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","observed_at":"2026-12-01T14:00:10+00:00","requested_limit":20,"attempted_pages":1,"returned_pages":1,"matched_pages":1,"coverage_end":"EXPLICIT_TERMINAL","page_failure":null},"options_liquid_largecap_leaps_finviz":{"status":"EMPTY_UNVERIFIED","rows":0,"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","observed_at":"2026-12-01T14:00:10+00:00","requested_limit":20,"attempted_pages":1,"returned_pages":1,"matched_pages":0,"coverage_end":null,"page_failure":null},"options_finviz_high_short":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"options_yahoo_trending":{"status":"UNAVAILABLE","rows":null,"basis":"YAHOO_RETURNED_SET","observed_at":"2026-12-01T14:00:10+00:00"},"options_pharma_calendar":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"options_underlying_marks":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"options_contracts":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"pharma_calendar":{"status":"VERIFIED_EMPTY","rows":0,"basis":"RETAINED_90_DAY_CALENDAR","observed_at":"2026-12-01T14:00:10+00:00"},"pharma_marks":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"earnings_calendar":{"status":"PARTIAL","rows":2,"basis":"REQUESTED_WEEK_CALENDAR","observed_at":"2026-12-01T14:00:10+00:00","observed_provider_days":8,"failed_provider_days":3,"expected_provider_days":15,"stale_retained":true},"sec_filings":{"status":"PARTIAL","rows":3,"basis":"LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS","observed_at":"2026-12-01T14:00:10+00:00","local_query_clock":"CREATED_AT","feed_clock":"ATOM_UPDATED_NOT_PRIMARY_ACCEPTANCE","upstream_coverage":"UNKNOWN","window_asof":"2026-12-01T14:00:10+00:00","window_days":7,"returned_rows":1,"malformed_rows":1,"within_local_and_feed_window":1,"feed_stale_rows":1,"feed_future_rows":0,"feed_unknown_rows":1,"local_window_unverified_rows":1,"verified_primary_within_window":1,"storage_limit_reached":false,"qualifier_limit_reached":false}}}}},"pm_payload":{"scan_finished_at":"2026-12-01T14:00:00+00:00","generated_at":"2026-12-01T14:00:11+00:00","qualification_handoff":{"scope":"QUALIFICATION_HANDOFF_NOT_PM_APPROVAL","state":"MATCHED_SOURCE_SCAN","core_cycle_id":"synthetic-cycle","strategy_cycle_id":null,"core_scan_finished_at":"2026-12-01T14:00:00+00:00","strategy_scan_finished_at":"2026-12-01T14:00:00+00:00","qualification_generated_at":"2026-12-01T14:00:10+00:00","provided_rows":4,"handed_off_rows":4,"excluded_rows":0}},"execution_summary":{"equity_freshness":{"scope":"PUBLIC_EXECUTION_QUOTE_BATCH","checked_at":"2026-12-01T14:00:13+00:00","rows":[{"ticker":"ABC","provider_data_state":"EXECUTABLE","fresh":true,"quote_time":"2026-12-01T14:00:00+00:00","response_received_at":"2026-12-01T14:00:12+00:00","age_seconds":12,"source":"public","attempt":1,"receipt_time_used_for_execution":false,"monitor_window_open":true},{"ticker":"DEF","provider_data_state":"PROVIDER_STALE_BID_ASK","fresh":false,"quote_time":"2026-12-01T14:00:00+00:00","response_received_at":"2026-12-01T14:00:12+00:00","age_seconds":12,"source":"public","attempt":1,"receipt_time_used_for_execution":false,"monitor_window_open":true},{"ticker":"GHI","provider_data_state":"PROVIDER_REQUEST_FAILED","fresh":false,"quote_time":null,"response_received_at":"2026-12-01T14:00:12+00:00","age_seconds":null,"source":"public","attempt":1,"receipt_time_used_for_execution":false,"monitor_window_open":true}],"approved_row_count":4,"queried_symbol_count":3,"attempts":1,"fresh":1,"stale":2}},"coverage_worklist":{"version":"SOURCE_COVERAGE_WORKLIST_V1","scope":"ONE_RETAINED_SCAN_LOCAL_SOURCE_OBSERVATIONS","status":"RETAINED_SCAN_PROJECTED","observed_at":"2026-12-30T23:53:00.977336+00:00","cycle_id":"synthetic-cycle","scan_finished_at":"2026-12-01T14:00:00+00:00","scan_clock_et":"2026-12-01T09:00:00-05:00","scan_clock_basis":"RECORDED_CORE_SCAN_INSTANT_NOT_BROKER_SESSION_OR_PROVIDER_CLOCK","display_only":true,"read_only":true,"execution_effect":"none","provider_calls":0,"additional_db_reads":0,"population_complete":false,"row_limit":1000,"example_limit":25,"core_prices":{"status":"PARTIAL","basis":"RETAINED_CORE_PRICE_FLAGS_AT_SCAN_NOT_CURRENT_PROVIDER_HEALTH","observed_at":"2026-12-01T14:00:00+00:00","returned_rows":3,"examined_rows":3,"capped":false,"status_counts":{"FRESH_REPORTED_AT_SCAN":1,"NOT_FRESH_REPORTED_AT_SCAN":1,"UNVERIFIED_MARK":1},"affected_examples":[{"ticker":"DEF","status":"NOT_FRESH_REPORTED_AT_SCAN","provider_quote_at":"2026-12-01T14:00:00+00:00","source":"Public","reported_age_seconds":100,"premarket_confirmed":null},{"ticker":"GHI","status":"UNVERIFIED_MARK","provider_quote_at":null,"source":null,"reported_age_seconds":null,"premarket_confirmed":null}],"affected_examples_capped":false,"signature_status":"DUPLICATE_SIGNATURE"},"specialist_sources":{"status":"PARTIAL","basis":"LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY","generated_at":"2026-12-01T14:00:10+00:00","reported_status":"PARTIAL","source_rows":[{"key":"options_momentum_underlying_finviz","status":"OBSERVED","reported_status":"OBSERVED","basis":"FINVIZ_BOUNDED_LOCAL_PAGES","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":20,"reported_rows":20,"expected_rows":null,"coverage_end":"REQUESTED_LIMIT","local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":{"requested_limit":20,"attempted":1,"returned":1,"matched":1,"failure_reported":false},"scope_capped":true,"window_counts":null},{"key":"options_breakout_underlying_finviz","status":"VERIFIED_EMPTY","reported_status":"VERIFIED_EMPTY","basis":"FINVIZ_BOUNDED_LOCAL_PAGES","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":0,"reported_rows":0,"expected_rows":null,"coverage_end":"EXPLICIT_TERMINAL","local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":{"requested_limit":20,"attempted":1,"returned":1,"matched":1,"failure_reported":false},"scope_capped":false,"window_counts":null},{"key":"options_liquid_largecap_leaps_finviz","status":"EMPTY_UNVERIFIED","reported_status":"EMPTY_UNVERIFIED","basis":"FINVIZ_BOUNDED_LOCAL_PAGES","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":null,"reported_rows":0,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":{"requested_limit":20,"attempted":1,"returned":1,"matched":0,"failure_reported":false},"scope_capped":null,"window_counts":null},{"key":"options_finviz_high_short","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_yahoo_trending","status":"UNAVAILABLE","reported_status":"UNAVAILABLE","basis":"YAHOO_RETURNED_SET","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_pharma_calendar","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_underlying_marks","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_contracts","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"pharma_calendar","status":"VERIFIED_EMPTY","reported_status":"VERIFIED_EMPTY","basis":"RETAINED_90_DAY_CALENDAR","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":0,"reported_rows":0,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"pharma_marks","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"earnings_calendar","status":"PARTIAL","reported_status":"PARTIAL","basis":"REQUESTED_WEEK_CALENDAR","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":2,"reported_rows":2,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"STALE_RETAINED_REPORTED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":{"observed_provider_days":8,"failed_provider_days":3,"expected_provider_days":15}},{"key":"sec_filings","status":"MALFORMED_RECEIPT","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null}],"status_counts":{"EMPTY_UNVERIFIED":1,"MALFORMED_RECEIPT":1,"NOT_ATTEMPTED":5,"OBSERVED":1,"PARTIAL":1,"UNAVAILABLE":1,"VERIFIED_EMPTY":2},"unexpected_source_count":0},"qualification_handoff":{"status":"OBSERVED_RETAINED_HANDOFF","basis":"QUALIFICATION_HANDOFF_NOT_PM_APPROVAL","pm_generated_at":"2026-12-01T14:00:11+00:00","qualification_generated_at":"2026-12-01T14:00:10+00:00","provided_rows":4,"handed_off_rows":4,"excluded_rows":0,"reported_state":"MATCHED_SOURCE_SCAN"},"public_quote_batch":{"status":"PARTIAL","basis":"PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_OR_LIVE_HEALTH","checked_at":"2026-12-01T14:00:13+00:00","returned_rows":3,"examined_rows":3,"capped":false,"status_counts":{"EXECUTABLE":1,"PROVIDER_REQUEST_FAILED":1,"PROVIDER_STALE_BID_ASK":1},"affected_examples":[{"ticker":"DEF","status":"PROVIDER_STALE_BID_ASK","local_response_received_at":"2026-12-01T14:00:12+00:00","provider_quote_at":"2026-12-01T14:00:00+00:00","reported_age_seconds":12,"attempt":1,"monitor_window_open":true},{"ticker":"GHI","status":"PROVIDER_REQUEST_FAILED","local_response_received_at":"2026-12-01T14:00:12+00:00","provider_quote_at":null,"reported_age_seconds":null,"attempt":1,"monitor_window_open":true}],"affected_examples_capped":false,"approved_rows":4,"queried_symbols":3,"attempts":1},"limitations":["LOCAL_RETURNED_SCOPE_ONLY_NOT_ALL_MARKET_COVERAGE","NO_CURRENT_PROVIDER_HEALTH_OR_TRADE_AUTHORITY","SOURCE_OBSERVATION_CLOCKS_NOT_FRESHNESS_RENEWAL","QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE"]}},"core_only":{"finished_at":"2026-12-01T14:00:00+00:00","results":[{"ticker":"ABC","price":10,"price_source":"Public","price_timestamp":"2026-12-01T14:00:00+00:00","price_age_seconds":0,"price_fresh":true},{"ticker":"DEF","price":2,"price_source":"Public","price_timestamp":"2026-12-01T14:00:00+00:00","price_age_seconds":100,"price_fresh":false},{"ticker":"GHI","price":3,"price_source":"Public","price_timestamp":null,"price_fresh":false}],"raw_counts":{"legacy":12},"pre_filter_passed":3,"freshness":{"status":"DUPLICATE_SIGNATURE"},"full_cycle_finished_at":"2026-12-01T14:00:15+00:00","coverage_worklist":{"version":"SOURCE_COVERAGE_WORKLIST_V1","scope":"ONE_RETAINED_SCAN_LOCAL_SOURCE_OBSERVATIONS","status":"RETAINED_SCAN_PROJECTED","observed_at":"2026-12-30T23:53:00.983729+00:00","cycle_id":null,"scan_finished_at":"2026-12-01T14:00:00+00:00","scan_clock_et":"2026-12-01T09:00:00-05:00","scan_clock_basis":"RECORDED_CORE_SCAN_INSTANT_NOT_BROKER_SESSION_OR_PROVIDER_CLOCK","display_only":true,"read_only":true,"execution_effect":"none","provider_calls":0,"additional_db_reads":0,"population_complete":false,"row_limit":1000,"example_limit":25,"core_prices":{"status":"PARTIAL","basis":"RETAINED_CORE_PRICE_FLAGS_AT_SCAN_NOT_CURRENT_PROVIDER_HEALTH","observed_at":"2026-12-01T14:00:00+00:00","returned_rows":3,"examined_rows":3,"capped":false,"status_counts":{"FRESH_REPORTED_AT_SCAN":1,"NOT_FRESH_REPORTED_AT_SCAN":1,"UNVERIFIED_MARK":1},"affected_examples":[{"ticker":"DEF","status":"NOT_FRESH_REPORTED_AT_SCAN","provider_quote_at":"2026-12-01T14:00:00+00:00","source":"Public","reported_age_seconds":100,"premarket_confirmed":null},{"ticker":"GHI","status":"UNVERIFIED_MARK","provider_quote_at":null,"source":null,"reported_age_seconds":null,"premarket_confirmed":null}],"affected_examples_capped":false,"signature_status":"DUPLICATE_SIGNATURE"},"specialist_sources":{"status":"UNVERIFIED","basis":"LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY","generated_at":null,"reported_status":null,"source_rows":[{"key":"options_momentum_underlying_finviz","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_breakout_underlying_finviz","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_liquid_largecap_leaps_finviz","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_finviz_high_short","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_yahoo_trending","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_pharma_calendar","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_underlying_marks","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_contracts","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"pharma_calendar","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"pharma_marks","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"earnings_calendar","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"sec_filings","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null}],"status_counts":null,"unexpected_source_count":null},"qualification_handoff":{"status":"UNVERIFIED","basis":"QUALIFICATION_HANDOFF_NOT_PM_APPROVAL","pm_generated_at":null,"qualification_generated_at":null,"provided_rows":null,"handed_off_rows":null,"excluded_rows":null,"reported_state":null},"public_quote_batch":{"status":"UNVERIFIED","basis":"PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_OR_LIVE_HEALTH","checked_at":null,"returned_rows":null,"examined_rows":null,"capped":null,"status_counts":null,"affected_examples":[],"affected_examples_capped":null,"approved_rows":null,"queried_symbols":null,"attempts":null},"limitations":["LOCAL_RETURNED_SCOPE_ONLY_NOT_ALL_MARKET_COVERAGE","NO_CURRENT_PROVIDER_HEALTH_OR_TRADE_AUTHORITY","SOURCE_OBSERVATION_CLOCKS_NOT_FRESHNESS_RENEWAL","QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE"]}},"local_empty_and_skipped":{"cycle_id":"synthetic-cycle","finished_at":"2026-12-01T14:00:00+00:00","results":[],"raw_counts":{"legacy":12},"pre_filter_passed":3,"freshness":{"status":"DUPLICATE_SIGNATURE"},"full_cycle_finished_at":"2026-12-01T14:00:15+00:00","strategy_payload":{"ok":true,"scan_finished_at":"2026-12-01T14:00:00+00:00","generated_at":"2026-12-01T14:00:10+00:00","qualification_timing":{"source_health":{"scope":"LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY","status":"PARTIAL","sources":{"options_momentum_underlying_finviz":{"status":"OBSERVED","rows":20,"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","observed_at":"2026-12-01T14:00:10+00:00","requested_limit":20,"attempted_pages":1,"returned_pages":1,"matched_pages":1,"coverage_end":"REQUESTED_LIMIT","page_failure":null},"options_breakout_underlying_finviz":{"status":"VERIFIED_EMPTY","rows":0,"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","observed_at":"2026-12-01T14:00:10+00:00","requested_limit":20,"attempted_pages":1,"returned_pages":1,"matched_pages":1,"coverage_end":"EXPLICIT_TERMINAL","page_failure":null},"options_liquid_largecap_leaps_finviz":{"status":"EMPTY_UNVERIFIED","rows":0,"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","observed_at":"2026-12-01T14:00:10+00:00","requested_limit":20,"attempted_pages":1,"returned_pages":1,"matched_pages":0,"coverage_end":null,"page_failure":null},"options_finviz_high_short":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"options_yahoo_trending":{"status":"UNAVAILABLE","rows":null,"basis":"YAHOO_RETURNED_SET","observed_at":"2026-12-01T14:00:10+00:00"},"options_pharma_calendar":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"options_underlying_marks":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"options_contracts":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"pharma_calendar":{"status":"VERIFIED_EMPTY","rows":0,"basis":"RETAINED_90_DAY_CALENDAR","observed_at":"2026-12-01T14:00:10+00:00"},"pharma_marks":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"earnings_calendar":{"status":"PARTIAL","rows":2,"basis":"REQUESTED_WEEK_CALENDAR","observed_at":"2026-12-01T14:00:10+00:00","observed_provider_days":8,"failed_provider_days":3,"expected_provider_days":15,"stale_retained":true},"sec_filings":{"status":"PARTIAL","rows":3,"basis":"LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS","observed_at":"2026-12-01T14:00:10+00:00","local_query_clock":"CREATED_AT","feed_clock":"ATOM_UPDATED_NOT_PRIMARY_ACCEPTANCE","upstream_coverage":"UNKNOWN","window_asof":"2026-12-01T14:00:10+00:00","window_days":7,"returned_rows":4,"malformed_rows":1,"within_local_and_feed_window":1,"feed_stale_rows":1,"feed_future_rows":0,"feed_unknown_rows":1,"local_window_unverified_rows":1,"verified_primary_within_window":1,"storage_limit_reached":false,"qualifier_limit_reached":false}}}}},"pm_payload":{"scan_finished_at":"2026-12-01T14:00:00+00:00","generated_at":"2026-12-01T14:00:11+00:00","qualification_handoff":{"scope":"QUALIFICATION_HANDOFF_NOT_PM_APPROVAL","state":"MATCHED_SOURCE_SCAN","core_cycle_id":"synthetic-cycle","strategy_cycle_id":null,"core_scan_finished_at":"2026-12-01T14:00:00+00:00","strategy_scan_finished_at":"2026-12-01T14:00:00+00:00","qualification_generated_at":"2026-12-01T14:00:10+00:00","provided_rows":4,"handed_off_rows":4,"excluded_rows":0}},"execution_summary":{"equity_freshness":{"scope":"PUBLIC_EXECUTION_QUOTE_BATCH","skipped":true,"rows":[],"fresh":null,"stale":null,"attempts":0}},"coverage_worklist":{"version":"SOURCE_COVERAGE_WORKLIST_V1","scope":"ONE_RETAINED_SCAN_LOCAL_SOURCE_OBSERVATIONS","status":"RETAINED_SCAN_PROJECTED","observed_at":"2026-12-30T23:53:00.988770+00:00","cycle_id":"synthetic-cycle","scan_finished_at":"2026-12-01T14:00:00+00:00","scan_clock_et":"2026-12-01T09:00:00-05:00","scan_clock_basis":"RECORDED_CORE_SCAN_INSTANT_NOT_BROKER_SESSION_OR_PROVIDER_CLOCK","display_only":true,"read_only":true,"execution_effect":"none","provider_calls":0,"additional_db_reads":0,"population_complete":false,"row_limit":1000,"example_limit":25,"core_prices":{"status":"VERIFIED_LOCAL_EMPTY","basis":"RETAINED_CORE_PRICE_FLAGS_AT_SCAN_NOT_CURRENT_PROVIDER_HEALTH","observed_at":"2026-12-01T14:00:00+00:00","returned_rows":0,"examined_rows":0,"capped":false,"status_counts":{},"affected_examples":[],"affected_examples_capped":false,"signature_status":"DUPLICATE_SIGNATURE"},"specialist_sources":{"status":"PARTIAL","basis":"LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY","generated_at":"2026-12-01T14:00:10+00:00","reported_status":"PARTIAL","source_rows":[{"key":"options_momentum_underlying_finviz","status":"OBSERVED","reported_status":"OBSERVED","basis":"FINVIZ_BOUNDED_LOCAL_PAGES","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":20,"reported_rows":20,"expected_rows":null,"coverage_end":"REQUESTED_LIMIT","local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":{"requested_limit":20,"attempted":1,"returned":1,"matched":1,"failure_reported":false},"scope_capped":true,"window_counts":null},{"key":"options_breakout_underlying_finviz","status":"VERIFIED_EMPTY","reported_status":"VERIFIED_EMPTY","basis":"FINVIZ_BOUNDED_LOCAL_PAGES","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":0,"reported_rows":0,"expected_rows":null,"coverage_end":"EXPLICIT_TERMINAL","local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":{"requested_limit":20,"attempted":1,"returned":1,"matched":1,"failure_reported":false},"scope_capped":false,"window_counts":null},{"key":"options_liquid_largecap_leaps_finviz","status":"EMPTY_UNVERIFIED","reported_status":"EMPTY_UNVERIFIED","basis":"FINVIZ_BOUNDED_LOCAL_PAGES","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":null,"reported_rows":0,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":{"requested_limit":20,"attempted":1,"returned":1,"matched":0,"failure_reported":false},"scope_capped":null,"window_counts":null},{"key":"options_finviz_high_short","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_yahoo_trending","status":"UNAVAILABLE","reported_status":"UNAVAILABLE","basis":"YAHOO_RETURNED_SET","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_pharma_calendar","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_underlying_marks","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_contracts","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"pharma_calendar","status":"VERIFIED_EMPTY","reported_status":"VERIFIED_EMPTY","basis":"RETAINED_90_DAY_CALENDAR","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":0,"reported_rows":0,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"pharma_marks","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"earnings_calendar","status":"PARTIAL","reported_status":"PARTIAL","basis":"REQUESTED_WEEK_CALENDAR","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":2,"reported_rows":2,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"STALE_RETAINED_REPORTED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":{"observed_provider_days":8,"failed_provider_days":3,"expected_provider_days":15}},{"key":"sec_filings","status":"PARTIAL","reported_status":"PARTIAL","basis":"LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":3,"reported_rows":3,"expected_rows":null,"coverage_end":null,"local_window_asof":"2026-12-01T14:00:10+00:00","window_days":7,"provider_clock_basis":"ATOM_UPDATED_NOT_PRIMARY_ACCEPTANCE","freshness_evidence":"STALE_ROWS_REPORTED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":false,"window_counts":{"returned_rows":4,"malformed_rows":1,"within_local_and_feed_window":1,"feed_stale_rows":1,"feed_future_rows":0,"feed_unknown_rows":1,"local_window_unverified_rows":1,"verified_primary_within_window":1}}],"status_counts":{"EMPTY_UNVERIFIED":1,"NOT_ATTEMPTED":5,"OBSERVED":1,"PARTIAL":2,"UNAVAILABLE":1,"VERIFIED_EMPTY":2},"unexpected_source_count":0},"qualification_handoff":{"status":"OBSERVED_RETAINED_HANDOFF","basis":"QUALIFICATION_HANDOFF_NOT_PM_APPROVAL","pm_generated_at":"2026-12-01T14:00:11+00:00","qualification_generated_at":"2026-12-01T14:00:10+00:00","provided_rows":4,"handed_off_rows":4,"excluded_rows":0,"reported_state":"MATCHED_SOURCE_SCAN"},"public_quote_batch":{"status":"NOT_ATTEMPTED","basis":"PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_OR_LIVE_HEALTH","checked_at":null,"returned_rows":null,"examined_rows":null,"capped":null,"status_counts":null,"affected_examples":[],"affected_examples_capped":null,"approved_rows":null,"queried_symbols":null,"attempts":0},"limitations":["LOCAL_RETURNED_SCOPE_ONLY_NOT_ALL_MARKET_COVERAGE","NO_CURRENT_PROVIDER_HEALTH_OR_TRADE_AUTHORITY","SOURCE_OBSERVATION_CLOCKS_NOT_FRESHNESS_RENEWAL","QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE"]}},"unavailable":{"results":[],"pre_filter_passed":0,"raw_counts":{},"coverage_worklist":{"version":"SOURCE_COVERAGE_WORKLIST_V1","scope":"ONE_RETAINED_SCAN_LOCAL_SOURCE_OBSERVATIONS","status":"UNAVAILABLE","observed_at":"2026-12-30T23:53:00.993872+00:00","cycle_id":null,"scan_finished_at":null,"scan_clock_et":null,"scan_clock_basis":"RECORDED_CORE_SCAN_INSTANT_NOT_BROKER_SESSION_OR_PROVIDER_CLOCK","display_only":true,"read_only":true,"execution_effect":"none","provider_calls":0,"additional_db_reads":0,"population_complete":false,"row_limit":1000,"example_limit":25,"core_prices":{"status":"UNVERIFIED","basis":"RETAINED_CORE_PRICE_FLAGS_AT_SCAN_NOT_CURRENT_PROVIDER_HEALTH","observed_at":null,"returned_rows":null,"examined_rows":null,"capped":null,"status_counts":null,"affected_examples":[],"affected_examples_capped":null,"signature_status":null},"specialist_sources":{"status":"UNVERIFIED","basis":"LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY","generated_at":null,"reported_status":null,"source_rows":[{"key":"options_momentum_underlying_finviz","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_breakout_underlying_finviz","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_liquid_largecap_leaps_finviz","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_finviz_high_short","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_yahoo_trending","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_pharma_calendar","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_underlying_marks","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_contracts","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"pharma_calendar","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"pharma_marks","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"earnings_calendar","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"sec_filings","status":"UNVERIFIED","reported_status":null,"basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null}],"status_counts":null,"unexpected_source_count":null},"qualification_handoff":{"status":"UNVERIFIED","basis":"QUALIFICATION_HANDOFF_NOT_PM_APPROVAL","pm_generated_at":null,"qualification_generated_at":null,"provided_rows":null,"handed_off_rows":null,"excluded_rows":null,"reported_state":null},"public_quote_batch":{"status":"UNVERIFIED","basis":"PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_OR_LIVE_HEALTH","checked_at":null,"returned_rows":null,"examined_rows":null,"capped":null,"status_counts":null,"affected_examples":[],"affected_examples_capped":null,"approved_rows":null,"queried_symbols":null,"attempts":null},"limitations":["LOCAL_RETURNED_SCOPE_ONLY_NOT_ALL_MARKET_COVERAGE","NO_CURRENT_PROVIDER_HEALTH_OR_TRADE_AUTHORITY","SOURCE_OBSERVATION_CLOCKS_NOT_FRESHNESS_RENEWAL","QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE"]}}}
+diff --git a/frontend/src/components/SourceCoverageReceipt.js b/frontend/src/components/SourceCoverageReceipt.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/SourceCoverageReceipt.js
+@@ -0,0 +1,179 @@
++import {canonicalUtcReceiptClock,browserUtcReceiptClock} from "./UtcReceiptClock";
++const object=v=>v&&typeof v==="object"&&!Array.isArray(v);
++const code=v=>typeof v==="string"&&/^[A-Za-z0-9_.:-]{1,100}$/.test(v)?v:null;
++const id=v=>typeof v==="string"&&/^[A-Za-z0-9_.:+-]{1,200}$/.test(v)?v:null;
++const ticker=v=>typeof v==="string"&&/^[A-Z0-9][A-Z0-9.-]{0,11}$/.test(v)?v:null;
++const count=v=>Number.isSafeInteger(v)&&v>=0&&v<=1000000000?v:null;
++const number=v=>typeof v==="number"&&Number.isFinite(v)&&v>=0?v:null;
++const bool=v=>typeof v==="boolean"?v:null;
++const optional=(value,fn)=>value===null||fn(value)!=null;
++const sourceKeys=["options_momentum_underlying_finviz","options_breakout_underlying_finviz","options_liquid_largecap_leaps_finviz","options_finviz_high_short","options_yahoo_trending","options_pharma_calendar","options_underlying_marks","options_contracts","pharma_calendar","pharma_marks","earnings_calendar","sec_filings"];
++const sourceStates=["OBSERVED","OBSERVED_COVERAGE_UNKNOWN","VERIFIED_EMPTY","EMPTY_UNVERIFIED","PARTIAL","FAILED","UNAVAILABLE","MALFORMED","DISABLED","NOT_APPLICABLE","NOT_ATTEMPTED"];
++const unknownSourceStates=["UNVERIFIED","MISSING_RECEIPT","MALFORMED_RECEIPT","UNVERIFIED_CLOCK"];
++const coreStates=["FRESH_REPORTED_AT_SCAN","NOT_FRESH_REPORTED_AT_SCAN","UNVERIFIED_MARK","MALFORMED_OR_DUPLICATE_IDENTITY"];
++const quoteStates=["EXECUTABLE","PROVIDER_STALE_BID_ASK","PROVIDER_TIMESTAMP_UNVERIFIABLE","INVALID_OR_WIDE_MARKET","PROVIDER_REPORTED_FAILURE","PROVIDER_REQUEST_FAILED","PROVIDER_QUOTE_UNVERIFIED","PROVIDER_QUOTE_MISSING","MALFORMED_OR_UNVERIFIED_DIAGNOSTIC"];
++const handoffStates=["SOURCE_UNAVAILABLE","CYCLE_MISMATCH","INVALID_SOURCE_CLOCK","UNVERIFIED_LEGACY_SCOPE","SCAN_MISMATCH","MATCHED_SOURCE_SCAN"];
++const coreBasis="RETAINED_CORE_PRICE_FLAGS_AT_SCAN_NOT_CURRENT_PROVIDER_HEALTH";
++const sourceBasis="LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY";
++const quoteBasis="PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_OR_LIVE_HEALTH";
++const handoffBasis="QUALIFICATION_HANDOFF_NOT_PM_APPROVAL";
++const dayFields=["observed_provider_days","failed_provider_days","expected_provider_days"];
++const secFields=["returned_rows","malformed_rows","within_local_and_feed_window","feed_stale_rows","feed_future_rows","feed_unknown_rows","local_window_unverified_rows","verified_primary_within_window"];
++const unknown=()=>({status:"UNVERIFIED",counts:null,returned:null,examined:null,examples:[],examplesCapped:null});
++const fieldsCount=(raw,keys)=>object(raw)&&Object.keys(raw).length===keys.length&&keys.every(k=>count(raw[k])!=null)?Object.fromEntries(keys.map(k=>[k,raw[k]])):null;
++const statusCounts=(raw,states)=>object(raw)&&Object.keys(raw).every(k=>states.includes(k)&&count(raw[k])!=null)?Object.fromEntries(Object.entries(raw)):null;
++const sum=o=>Object.values(o).reduce((a,b)=>a+b,0);
++const tally=rows=>rows.reduce((acc,r)=>({...acc,[r.status]:(acc[r.status]||0)+1}),{});
++const sameCounts=(a,b)=>a&&b&&new Set([...Object.keys(a),...Object.keys(b)]).size===Object.keys(a).length&&Object.keys(a).every(k=>a[k]===b[k]);
++function etClockMatches(value,scan){
++ if(canonicalUtcReceiptClock(value)!==scan||typeof value!=="string")return false;
++ try{
++  const parts=Object.fromEntries(new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).formatToParts(new Date(scan)).map(p=>[p.type,p.value]));
++  return value.startsWith(parts.year+"-"+parts.month+"-"+parts.day+"T"+parts.hour+":"+parts.minute+":"+parts.second)&&/-0[45]:00$/.test(value);
++ }catch{return false;}
++}
++export function projectSourceCoverage(scan,now=Date.now()){
++ const r=scan?.coverage_worklist,observed=canonicalUtcReceiptClock(r?.observed_at),current=browserUtcReceiptClock(now),at=canonicalUtcReceiptClock(scan?.finished_at);
++ if(!object(r)||r.version!=="SOURCE_COVERAGE_WORKLIST_V1"||r.scope!=="ONE_RETAINED_SCAN_LOCAL_SOURCE_OBSERVATIONS"||
++  !["RETAINED_SCAN_PROJECTED","UNAVAILABLE"].includes(r.status)||!observed||!current||observed>current||
++  r.display_only!==true||r.read_only!==true||r.execution_effect!=="none"||r.provider_calls!==0||r.additional_db_reads!==0||r.population_complete!==false||r.row_limit!==1000||r.example_limit!==25||
++  r.scan_clock_basis!=="RECORDED_CORE_SCAN_INSTANT_NOT_BROKER_SESSION_OR_PROVIDER_CLOCK")return null;
++ if(r.status==="UNAVAILABLE")return !at&&r.scan_finished_at===null&&r.scan_clock_et===null&&r.cycle_id===null?{status:"UNAVAILABLE",observed}:null;
++ const cycle=id(scan.cycle_id);
++ if(!at||at>observed||canonicalUtcReceiptClock(r.scan_finished_at)!==at||r.cycle_id!==cycle||!etClockMatches(r.scan_clock_et,at))return null;
++ const clock=v=>{const t=canonicalUtcReceiptClock(v);return t&&t<=observed?t:null;};
++ let partial=false;
++ function batch(raw,kind){
++  const isCore=kind==="core",basis=isCore?coreBasis:quoteBasis,states=isCore?coreStates:quoteStates,good=states[0],record=raw?.status;
++  if(!object(raw)||raw.basis!==basis){partial=true;return unknown();}
++  if(record==="UNVERIFIED"||!isCore&&record==="NOT_ATTEMPTED"){
++   if(raw.returned_rows!==null||raw.examined_rows!==null||raw.status_counts!==null||!Array.isArray(raw.affected_examples)||raw.affected_examples.length||raw.capped!==null||raw.affected_examples_capped!==null){partial=true;return unknown();}
++   if(record==="NOT_ATTEMPTED"&&cycle&&scan.execution_summary?.equity_freshness?.scope==="PUBLIC_EXECUTION_QUOTE_BATCH"&&scan.execution_summary.equity_freshness.skipped===true&&["attempts","approved_rows","queried_symbols"].every(k=>optional(raw[k],count)))return {...unknown(),status:record,attempts:raw.attempts,approved:raw.approved_rows,queried:raw.queried_symbols};
++   return unknown();
++  }
++  const batchAt=clock(isCore?raw.observed_at:raw.checked_at),n=count(raw.returned_rows),examined=count(raw.examined_rows),counts=statusCounts(raw.status_counts,states);
++  const expectedRows=isCore?scan.results:scan.execution_summary?.equity_freshness?.rows;
++  const full=clock(scan.full_cycle_finished_at);
++  if(!batchAt||(isCore?batchAt!==at:!cycle||batchAt<at||full&&batchAt>full)||!Array.isArray(expectedRows)||n!==expectedRows.length||examined!==Math.min(n,1000)||
++   raw.capped!==(n>1000)||!counts||sum(counts)!==examined||!Array.isArray(raw.affected_examples)||raw.affected_examples.length!==Math.min(examined-(counts[good]||0),25)||
++   raw.affected_examples_capped!==(examined-(counts[good]||0)>25)){partial=true;return unknown();}
++  // Independently reconcile producer counts to the same retained input rows.
++  // This is bounded and only happens on expansion, never another provider call.
++  const sample=expectedRows.slice(0,1000),owners=new Map();
++  for(const row of sample){const key=ticker(row?.ticker);if(key)owners.set(key,(owners.get(key)||0)+1);}
++  const recomputed={};
++  for(const row of sample){
++   let state,key=ticker(row?.ticker);
++   if(!key||owners.get(key)!==1||!object(row))state=isCore?"MALFORMED_OR_DUPLICATE_IDENTITY":"MALFORMED_OR_UNVERIFIED_DIAGNOSTIC";
++   else if(isCore){
++    const q=clock(row.price_timestamp);
++    state=!q||q>at||!code(row.price_source)||!(number(row.price)>0)||typeof row.price_fresh!=="boolean"?"UNVERIFIED_MARK":row.price_fresh?"FRESH_REPORTED_AT_SCAN":"NOT_FRESH_REPORTED_AT_SCAN";
++   }else{
++    const received=clock(row.response_received_at),q=clock(row.quote_time),rawState=row.provider_data_state;
++    state=!quoteStates.slice(0,-1).includes(rawState)||!received||received<at||received>batchAt||row.source!=="public"||row.receipt_time_used_for_execution!==false||typeof row.fresh!=="boolean"||(rawState==="EXECUTABLE")!==row.fresh||rawState==="EXECUTABLE"&&(!q||q>received)?"MALFORMED_OR_UNVERIFIED_DIAGNOSTIC":rawState;
++   }
++   recomputed[state]=(recomputed[state]||0)+1;
++  }
++  if(!sameCounts(recomputed,counts)){partial=true;return unknown();}
++  const affected=examined-(counts[good]||0);
++  if(record!=="CAPPED"&&record!=="PARTIAL"&&record!==(isCore?(n?"OBSERVED_RETURNED_SCOPE":"VERIFIED_LOCAL_EMPTY"):"OBSERVED_RETURNED_SCOPE_ONLY")||
++   (record==="CAPPED")!==raw.capped||affected>0&&record!=="PARTIAL"&&!raw.capped||isCore&&record==="PARTIAL"&&!affected||
++   !isCore&&n===0){partial=true;return unknown();}
++  const examples=raw.affected_examples.map(e=>{
++   if(!object(e)||!states.includes(e.status)||e.status===good||(e.ticker!==null&&!ticker(e.ticker))||
++    !optional(e.reported_age_seconds,number))return null;
++   const quote=clock(e.provider_quote_at);
++   if(e.provider_quote_at!==null&&!quote)return null;
++   if(isCore){
++    if(quote&&quote>at||!optional(e.source,code)||!optional(e.premarket_confirmed,bool)||(quote===null)!==(e.source===null)||quote===null&&e.reported_age_seconds!==null)return null;
++    if(e.status==="NOT_FRESH_REPORTED_AT_SCAN"&&(!quote||!e.ticker))return null;
++    return {ticker:e.ticker,status:e.status,quote,source:e.source,age:e.reported_age_seconds,premarket:e.premarket_confirmed};
++   }
++   const received=clock(e.local_response_received_at);
++   if(e.local_response_received_at!==null&&(!received||received<at||received>batchAt)||quote&&(!received||quote>received)||!optional(e.attempt,count)||!optional(e.monitor_window_open,bool)||quote===null&&e.reported_age_seconds!==null)return null;
++   if(e.status==="MALFORMED_OR_UNVERIFIED_DIAGNOSTIC"?(received!==null||quote!==null):!received||!e.ticker)return null;
++   return {ticker:e.ticker,status:e.status,received,quote,age:e.reported_age_seconds,attempt:e.attempt,monitor:e.monitor_window_open};
++  });
++  const exampleCounts=tally(examples.filter(Boolean));
++  if(examples.some(x=>!x)||Object.entries(exampleCounts).some(([k,v])=>v>(counts[k]||0))){partial=true;return unknown();}
++  const projected={status:record,at:batchAt,returned:n,examined,capped:raw.capped,counts,examples,examplesCapped:raw.affected_examples_capped};
++  if(isCore){projected.signature=["DUPLICATE_SIGNATURE","FRESH_SIGNATURE"].includes(raw.signature_status)?raw.signature_status:null;}
++  else{
++   if(!["attempts","approved_rows","queried_symbols"].every(k=>optional(raw[k],count))||raw.queried_symbols!==null&&raw.queried_symbols!==n){partial=true;return unknown();}
++   Object.assign(projected,{attempts:raw.attempts,approved:raw.approved_rows,queried:raw.queried_symbols});
++  }
++  return projected;
++ }
++ function specialist(raw){
++  const unknownRow=key=>({key,status:"UNVERIFIED",reported:null,returned:null,reportedRows:null,expected:null,freshness:"UNVERIFIED",upstream:"UNKNOWN"});
++  const base={status:"UNVERIFIED",generated:null,counts:null,rows:sourceKeys.map(unknownRow)};
++  if(!object(raw)||raw.basis!==sourceBasis||!["UNVERIFIED","UNAVAILABLE","OBSERVED_LOCAL_SCOPE_ONLY","PARTIAL"].includes(raw.status)||!Array.isArray(raw.source_rows)||raw.source_rows.length!==12){partial=true;return base;}
++  if(raw.status==="UNVERIFIED")return base;
++  const generated=clock(raw.generated_at);
++  if(!cycle||!generated||generated<at||clock(scan.strategy_payload?.generated_at)!==generated||clock(scan.strategy_payload?.scan_finished_at)!==at||scan.strategy_payload?.ok!==true||(scan.strategy_payload?.cycle_id!=null&&scan.strategy_payload.cycle_id!==cycle)||count(raw.unexpected_source_count)==null){partial=true;return base;}
++  const groups=new Map();
++  for(const e of raw.source_rows)if(object(e)&&sourceKeys.includes(e.key))groups.set(e.key,[...(groups.get(e.key)||[]),e]);
++  const rows=sourceKeys.map(key=>{
++   const e=groups.get(key)?.length===1?groups.get(key)[0]:null;
++   const bad=()=>{partial=true;return unknownRow(key);};
++   if(!e||![...sourceStates,...unknownSourceStates].includes(e.status)||e.upstream_coverage!=="UNKNOWN")return bad();
++   if(unknownSourceStates.includes(e.status))return {...unknownRow(key),status:e.status};
++   const sourceRaw=scan.strategy_payload?.qualification_timing?.source_health?.sources?.[key];
++   if(e.reported_status!==e.status||!object(sourceRaw)||sourceRaw.status!==e.status||clock(sourceRaw.observed_at)!==clock(e.local_observed_at)||
++    (sourceRaw.rows??null)!==e.reported_rows||(sourceRaw.expected_rows??null)!==e.expected_rows)return bad();
++   if(["DISABLED","NOT_ATTEMPTED"].includes(e.status)){
++    if(e.local_observed_at!==null||e.returned_rows!==null||e.reported_rows!==null)return bad();
++    return {...unknownRow(key),status:e.status,reported:e.status};
++   }
++   const local=clock(e.local_observed_at),n=count(e.returned_rows),reported=count(e.reported_rows),expected=count(e.expected_rows);
++   const noMeasured=["FAILED","UNAVAILABLE","MALFORMED","EMPTY_UNVERIFIED"].includes(e.status);
++   if(!local||local<at||local>generated||!["returned_rows","reported_rows","expected_rows"].every(k=>optional(e[k],count))||expected!=null&&reported!=null&&reported>expected||
++    (noMeasured?n!==null:n!==reported)||["OBSERVED","OBSERVED_COVERAGE_UNKNOWN"].includes(e.status)&&!(n>0)||e.status==="VERIFIED_EMPTY"&&n!==0||e.status==="EMPTY_UNVERIFIED"&&reported!==0||
++    !optional(e.basis,code)||!optional(e.scope_capped,bool))return bad();
++   const b=e.basis;
++   const finviz=key.endsWith("finviz")||key==="options_finviz_high_short";
++   const countOnly=["options_underlying_marks","options_contracts","pharma_marks"].includes(key);
++   const allowed=finviz?["FINVIZ_BOUNDED_LOCAL_PAGES","FINVIZ_SCREEN"]:key==="options_yahoo_trending"?["YAHOO_RETURNED_SET"]:key==="options_pharma_calendar"?["RETAINED_90_DAY_CALENDAR"]:key==="pharma_calendar"?["RETAINED_90_DAY_CALENDAR","ATTACHED_CYCLE"]:key==="earnings_calendar"?["REQUESTED_WEEK_CALENDAR"]:key==="sec_filings"?["LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS"]:[];
++   if(!["FAILED","UNAVAILABLE","MALFORMED"].includes(e.status)&&(countOnly?(expected==null||reported==null):!allowed.includes(b))||
++    e.status==="VERIFIED_EMPTY"&&!["FINVIZ_BOUNDED_LOCAL_PAGES","RETAINED_90_DAY_CALENDAR","YAHOO_RETURNED_SET"].includes(b))return bad();
++   const row={key,status:e.status,reported:e.reported_status,basis:b,local,returned:n,reportedRows:reported,expected,freshness:"NOT_REPORTED",upstream:"UNKNOWN",capped:null};
++   if(b==="FINVIZ_BOUNDED_LOCAL_PAGES"){
++    const pages=e.page_counts,limit=count(pages?.requested_limit),attempted=count(pages?.attempted),returned=count(pages?.returned),matched=count(pages?.matched),end=e.coverage_end;
++    if(!object(pages)||!(limit>0)||attempted==null||returned==null||matched==null||matched>returned||returned>attempted||typeof pages.failure_reported!=="boolean"||
++     ![null,"EXPLICIT_TERMINAL","REQUESTED_LIMIT"].includes(end)||e.scope_capped!==(end==="REQUESTED_LIMIT"?true:end==="EXPLICIT_TERMINAL"?false:null)||
++     e.status==="VERIFIED_EMPTY"&&end!=="EXPLICIT_TERMINAL"||end==="REQUESTED_LIMIT"&&!(reported>=limit)||e.status==="OBSERVED"&&end===null||
++     ["OBSERVED_COVERAGE_UNKNOWN","EMPTY_UNVERIFIED"].includes(e.status)&&end!==null||["FAILED","PARTIAL"].includes(e.status)&&!pages.failure_reported||
++     ["OBSERVED","VERIFIED_EMPTY","OBSERVED_COVERAGE_UNKNOWN","EMPTY_UNVERIFIED"].includes(e.status)&&pages.failure_reported)return bad();
++    Object.assign(row,{end,capped:e.scope_capped,pages:{limit,attempted,returned,matched,failure:pages.failure_reported}});
++   }else if(b==="LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS"){
++    const window=clock(e.local_window_asof),days=count(e.window_days),wc=fieldsCount(e.window_counts,secFields);
++    if(!window||window<at||window>local||!(days>0)||!wc||Object.values(wc).some(v=>v>wc.returned_rows)||reported==null||reported+wc.malformed_rows!==wc.returned_rows||e.provider_clock_basis!=="ATOM_UPDATED_NOT_PRIMARY_ACCEPTANCE"||typeof e.scope_capped!=="boolean")return bad();
++    Object.assign(row,{window,days,capped:e.scope_capped,clockBasis:e.provider_clock_basis,windowCounts:wc,freshness:wc.feed_stale_rows?"STALE_ROWS_REPORTED":wc.feed_future_rows||wc.feed_unknown_rows?"FUTURE_OR_UNKNOWN_ROWS_REPORTED":"LOCAL_WINDOW_ONLY"});
++   }else if(b==="REQUESTED_WEEK_CALENDAR"){
++    const wc=fieldsCount(e.window_counts,dayFields);
++    if(!wc||wc.observed_provider_days+wc.failed_provider_days>wc.expected_provider_days||!["STALE_RETAINED_REPORTED","NOT_REPORTED"].includes(e.freshness_evidence))return bad();
++    Object.assign(row,{windowCounts:wc,freshness:e.freshness_evidence});
++   }
++   return row;
++  });
++  const counts=tally(rows),reportedCounts=statusCounts(raw.status_counts,[...sourceStates,...unknownSourceStates]);
++  if(!sameCounts(counts,reportedCounts))partial=true;
++  const status=!rows.some(r=>r.local)?"UNAVAILABLE":raw.unexpected_source_count===0&&rows.every(r=>["OBSERVED","VERIFIED_EMPTY","DISABLED","NOT_APPLICABLE"].includes(r.status))?"OBSERVED_LOCAL_SCOPE_ONLY":"PARTIAL";
++  if(status!==raw.status)partial=true;
++  return {status,generated,counts,rows,unexpected:raw.unexpected_source_count};
++ }
++ function handoff(raw){
++  const base={status:"UNVERIFIED",provided:null,handed:null,excluded:null,reported:null};
++  if(!object(raw)||raw.basis!==handoffBasis){partial=true;return base;}
++  if(raw.status==="UNVERIFIED")return {...base,reported:raw.reported_state==="UNVERIFIED_LEGACY_SCOPE"?raw.reported_state:null};
++  const pm=clock(raw.pm_generated_at),q=clock(raw.qualification_generated_at),provided=count(raw.provided_rows),handed=count(raw.handed_off_rows),excluded=count(raw.excluded_rows);
++  const original=scan.pm_payload?.qualification_handoff;
++  if(!object(original)||original.scope!==handoffBasis||original.state!==raw.reported_state||original.core_cycle_id!==cycle||clock(original.core_scan_finished_at)!==at||
++   original.provided_rows!==provided||original.handed_off_rows!==handed||original.excluded_rows!==excluded){partial=true;return base;}
++  if(!cycle||!pm||pm<at||clock(scan.pm_payload?.generated_at)!==pm||clock(scan.pm_payload?.scan_finished_at)!==at||provided==null||handed==null||excluded==null||provided!==handed+excluded||
++   !handoffStates.includes(raw.reported_state)||(raw.status==="OBSERVED_RETAINED_HANDOFF"?(raw.reported_state!=="MATCHED_SOURCE_SCAN"||!q||q<at||q>pm||excluded!==0):
++    raw.status!=="RETAINED_HANDOFF_BLOCK_REPORTED"||["MATCHED_SOURCE_SCAN","UNVERIFIED_LEGACY_SCOPE"].includes(raw.reported_state)||handed!==0||raw.qualification_generated_at!==null&&(!q||q>pm))){partial=true;return base;}
++  return {status:raw.status,pm,q,provided,handed,excluded,reported:raw.reported_state};
++ }
++ return {status:r.status,cycle,at,et:r.scan_clock_et,observed,core:batch(r.core_prices,"core"),specialist:specialist(r.specialist_sources),handoff:handoff(r.qualification_handoff),quote:batch(r.public_quote_batch,"quote"),partial};
++}
+diff --git a/frontend/src/components/SourceCoverageWorklist.jsx b/frontend/src/components/SourceCoverageWorklist.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/SourceCoverageWorklist.jsx
+@@ -0,0 +1,65 @@
++import {useMemo,useState} from "react";
++import {projectSourceCoverage} from "./SourceCoverageReceipt";
++const accent="#c8a84b",muted="#8b95a7",border="1px solid rgba(200,168,75,.24)";
++const grid={display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,190px),1fr))",gap:8};
++const cell={minWidth:0,overflowWrap:"anywhere",border:"1px solid rgba(255,255,255,.08)",padding:8};
++const human=v=>v==null?"Unknown":typeof v==="string"?v.replaceAll("_"," "):typeof v==="boolean"?v?"Yes":"No":String(v);
++const field=(k,v)=><div key={k}>{human(k)}: {human(v)}</div>;
++function Counts({counts}){return counts===null?<div>Breakdown unknown</div>:Object.keys(counts).length===0?<div>No rows in verified retained local sample</div>:<div style={grid}>{Object.entries(counts).map(([k,v])=><div style={cell} key={k}>{human(k)}: <strong>{v}</strong></div>)}</div>}
++function Batch({title,data,quote=false}){
++ return <section style={{...cell,marginTop:8}}>
++  <h3 style={{color:accent,fontSize:12}}>{title} · {human(data.status)}</h3>
++  <div>{quote?"Batch receipt time":"Saved Core scan clock"}: {human(data.at)}</div>
++  <div>Returned rows: {human(data.returned)} · Examined rows: {human(data.examined)} · Bounded cap: {human(data.capped)}</div>
++  {quote?<div>Approved rows reported: {human(data.approved)} · Queried symbols: {human(data.queried)} · Batch attempts: {human(data.attempts)}</div>:<div>Candidate signature flag: {human(data.signature)} · Not a price freshness renewal</div>}
++  <Counts counts={data.counts}/>
++  {data.examples?.length>0&&<details><summary>Affected retained examples ({data.examples.length}{data.examplesCapped?", capped":""})</summary><div style={grid}>{data.examples.map((e,i)=><div key={i} style={cell}><strong>{e.ticker||"Identity unknown"} · {human(e.status)}</strong>
++   {quote?<div>Local response: {human(e.received)} · Provider quote: {human(e.quote)}<br/>Attempt: {human(e.attempt)} · Monitor window flag: {human(e.monitor)}</div>:<div>Provider quote: {human(e.quote)} · Source: {human(e.source)} · Premarket flag: {human(e.premarket)}</div>}
++   <div>Reported age at saved observation: {human(e.age)} seconds</div>
++  </div>)}</div></details>}
++  <div style={{color:muted}}>{quote?"Initial execution quote batch only. EXECUTABLE is the recorded diagnostic state, not a confirmed final dispatch, fill or present tradability.":"Saved price flags, not present quote freshness, provider uptime or full market coverage."}</div>
++ </section>;
++}
++function Specialist({data}){
++ return <section style={{...cell,marginTop:8}}>
++  <h3 style={{color:accent,fontSize:12}}>SPECIALIST SOURCE READS · {human(data.status)}</h3>
++  <div>Local qualification generated: {human(data.generated)} · Additional unlisted source keys: {human(data.unexpected)}</div>
++  <Counts counts={data.counts}/>
++  <div style={{color:muted}}>Returned rows below are verified local receipt counts, not all upstream rows. A reported zero with unknown returned rows is not verified empty. Local observation time is not provider quote or filing acceptance time.</div>
++  <div style={grid}>{data.rows.map(row=><div key={row.key} style={cell}>
++   <strong>{human(row.key)} · {human(row.status)}</strong>
++   <div>Returned rows: {human(row.returned)} · Reported rows: {human(row.reportedRows)} · Expected: {human(row.expected)}</div>
++   <div>Local observed: {human(row.local)} · Basis: {human(row.basis)}</div>
++   <div>Freshness evidence: {human(row.freshness)} · Upstream coverage: {human(row.upstream)}</div>
++   {row.pages&&<div>Page terminal/cap: {human(row.end)} · Scope capped: {human(row.capped)} · Requested limit: {row.pages.limit}<br/>Pages attempted / returned / matched: {row.pages.attempted} / {row.pages.returned} / {row.pages.matched} · Failure reported: {human(row.pages.failure)}</div>}
++   {row.window&&<div>Local insertion window: {row.days} days · {row.window} · Scope capped: {human(row.capped)} · Provider clock basis: {human(row.clockBasis)}</div>}
++   {row.windowCounts&&<div>{Object.entries(row.windowCounts).map(([k,v])=>field(k,v))}</div>}
++  </div>)}</div>
++ </section>;
++}
++function Content({data,error}){
++ if(!data||data.status==="UNAVAILABLE")return <div role="status" style={{color:muted}}>Saved source coverage unavailable or legacy/unverified receipt. No zero failures, cleared provider or coverage claim.</div>;
++ const h=data.handoff;
++ return <div>
++ {error&&<div role="alert" style={{color:"#fbbf24"}}>Core refresh failed; previous retained coverage may be outdated. No renewed freshness.</div>}
++ <div role="status">Saved Core: {data.et} ET · Exact cycle: {human(data.cycle)} · Receipt read: {data.observed}{data.partial?" · Display projection incomplete":""}</div>
++ <div style={{color:muted}}>One retained scan, local returned scope only. Source observation times are not new prices or current provider health. No order, provider request or execution authority.</div>
++ <Batch title="CORE PRICE EVIDENCE" data={data.core}/>
++ <Specialist data={data.specialist}/>
++ <section style={{...cell,marginTop:8}}><h3 style={{fontSize:12,color:accent}}>QUALIFICATION HANDOFF · {human(h.status)}</h3>
++  <div>Provided rows: {human(h.provided)} · Handed off: {human(h.handed)} · Excluded: {human(h.excluded)}</div>
++  <div>Reported state: {human(h.reported)} · Qualification: {human(h.q)} · PM generated: {human(h.pm)}</div>
++  <div style={{color:muted}}>Retained handoff evidence only; not approval, submission or fill.</div>
++ </section>
++ <Batch title="PUBLIC INITIAL EXECUTION QUOTE BATCH" data={data.quote} quote/>
++ </div>;
++}
++export default function SourceCoverageWorklist({scan,error}){
++ const [open,setOpen]=useState(false);
++ // No scan projection on closed default path, no transport hook or polling.
++ const view=useMemo(()=>open?projectSourceCoverage(scan):null,[open,scan]);
++ return <details data-testid="source-coverage-worklist" style={{borderBottom:border,padding:"7px 20px",fontSize:11,color:"#ddd",background:"#0c0c12",minWidth:0,overflowWrap:"anywhere",lineHeight:1.5}} onToggle={e=>setOpen(e.currentTarget.open)}>
++  <summary style={{cursor:"pointer",color:accent,fontWeight:700}}>SOURCE COVERAGE WORKLIST · SAVED SCAN{error?" · RETAINED":""}</summary>
++  {open&&<div aria-label="Source coverage details" style={{marginTop:8}}><Content data={view} error={error}/></div>}
++ </details>;
++}
