@@ -1,0 +1,512 @@
+diff --git a/backend/services/performance_audit.py b/backend/services/performance_audit.py
+--- a/backend/services/performance_audit.py
++++ b/backend/services/performance_audit.py
+@@ -46,8 +46,16 @@
+         return None
+ 
+ 
+-def _option_gross_evidence(rows, now):
++def _option_gross_evidence(rows, now, *, truncated=False):
+     """Single-entry/single-exit paired fills only; no fee or account claims."""
++    basis = "SAVED_SINGLE_ENTRY_EXIT_OPTION_FILL_PAIRS_GROSS_BEFORE_FEES_NOT_ACCOUNT_PNL"
++    if truncated:
++        # An omitted older row may own the same entry, exit, or partial exit
++        # order ID. Preserve observed records, not unprovable paired totals.
++        return {"closed_records": sum(_status(row) == "CLOSED" for row in rows),
++                "reported_fields": sum(_number(row.get("realized_pnl")) is not None for row in rows),
++                "gross_paired_count": None, "gross_paired_dollars": None, "basis": basis,
++                "owner_coverage_status": "CAPPED_UNVERIFIED"}
+     from .options_desk import _actual_option_fill, _contract_quantity
+ 
+     ids = Counter()
+@@ -95,7 +103,7 @@
+         vals.append(round(gross, 2))
+     return {"closed_records":closed, "reported_fields":reported, "gross_paired_count":len(vals),
+             "gross_paired_dollars":round(sum(vals), 2) if vals else None,
+-            "basis":"SAVED_SINGLE_ENTRY_EXIT_OPTION_FILL_PAIRS_GROSS_BEFORE_FEES_NOT_ACCOUNT_PNL"}
++            "basis":basis,"owner_coverage_status":"RETAINED_WINDOW_NOT_CAPPED"}
+ 
+ 
+ async def overview(limit: int = 2000) -> dict[str, Any]:
+@@ -129,7 +137,7 @@
+     from .retained_performance import posted_trade_evidence_from_db
+     now = datetime.now(timezone.utc)
+     equity = await posted_trade_evidence_from_db(db, tf_trades, truncated=tf_truncated, now=now)
+-    options = _option_gross_evidence(option_trades, now)
++    options = _option_gross_evidence(option_trades, now, truncated=option_truncated)
+ 
+     return {
+         "ok": True,
+@@ -178,6 +186,7 @@
+             "options_closed_records": options["closed_records"],
+             "options_basis": options["basis"],
+             "options_truncated": option_truncated,
++            "options_owner_coverage_status": options["owner_coverage_status"],
+             "warning": "Bounded saved sample, not verified current account return. Equity percent sum is not portfolio P&L; option gross paired fills omit fees and unverified partial lots.",
+         },
+         "consistency_flags": [
+diff --git a/backend/tests/test_option_owner_cap_j123.py b/backend/tests/test_option_owner_cap_j123.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_option_owner_cap_j123.py
+@@ -0,0 +1,71 @@
++"""Passive options gross paired evidence cannot prove exclusive order IDs past cap."""
++from copy import deepcopy
++from datetime import datetime,timezone,timedelta
++from unittest.mock import Mock
++import httpx
++import pytest
++import server
++from services import performance_audit as audit, options_desk
++from test_performance_audit_cash_scope import db_for,option
++
++def rows(kind):
++    first=dict(option(1),last_synced_at="2026-12-30T14:00:00Z")
++    if kind=="valid":return [first]
++    if kind=="empty":return []
++    if kind=="observed_conflict":
++        return [first,dict(deepcopy(first),last_synced_at="2026-12-01T14:00:00Z")]
++    result=[first]
++    result.extend({"status":"OPEN","last_synced_at":(datetime(2026,12,30,12,tzinfo=timezone.utc)-timedelta(seconds=i)).isoformat()}
++                  for i in range(1999))
++    old={"status":"OPEN","last_synced_at":"2026-12-01T14:00:00Z"}
++    if kind=="entry":old["entry_order_id"]=first["entry_order_id"]
++    elif kind=="exit":old["exit_order_id"]=first["exit_order_id"]
++    elif kind=="partial":old["partial_exits"]=[{"exit_order_id":first["exit_order_id"]}]
++    elif kind=="capped_empty":result[0]={"status":"OPEN","last_synced_at":"2026-12-30T14:00:00Z"}
++    else:raise ValueError(kind)
++    return result+[old]
++
++async def route(m,data):
++    before=deepcopy(data);db=db_for(m,[],data)
++    m.setattr(server,"_auth_required",lambda:False)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://test.invalid") as c:
++        r=await c.get("/api/performance/audit")
++    assert r.status_code==200,r.text
++    assert data==before
++    for collection in vars(db).values():collection.update_one.assert_not_awaited()
++    return r.json()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("kind",["entry","exit","partial"])
++async def test_hidden_order_owner_beyond_actual_endpoint_cap(monkeypatch,kind):
++    r=await route(monkeypatch,rows(kind));e=r["realized_evidence"]
++    assert r["options_execution"]["trade_records"]==2000
++    assert e["options_closed_records"]==e["options_reported_realized_fields"]==1
++    assert e["options_truncated"] is True and e["options_owner_coverage_status"]=="CAPPED_UNVERIFIED"
++    assert e["options_records_with_realized_dollars"] is e["options_sum_realized_dollars"] is None
++    full=(await audit.overview(limit=2001))["realized_evidence"]
++    assert full["options_truncated"] is False and full["options_records_with_realized_dollars"]==0
++    assert full["options_owner_coverage_status"]=="RETAINED_WINDOW_NOT_CAPPED"
++
++@pytest.mark.asyncio
++async def test_capped_empty_does_not_claim_measured_zero(monkeypatch):
++    r=await route(monkeypatch,rows("capped_empty"));e=r["realized_evidence"]
++    assert e["options_closed_records"]==e["options_reported_realized_fields"]==0
++    assert e["options_owner_coverage_status"]=="CAPPED_UNVERIFIED"
++    assert e["options_records_with_realized_dollars"] is None
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("kind,expected,net",[("valid",1,20),("empty",0,None),("observed_conflict",0,None)])
++async def test_uncapped_scope_exact_positive_empty_and_conflict(monkeypatch,kind,expected,net):
++    r=await route(monkeypatch,rows(kind));e=r["realized_evidence"]
++    assert e["options_truncated"] is False and e["options_owner_coverage_status"]=="RETAINED_WINDOW_NOT_CAPPED"
++    assert e["options_records_with_realized_dollars"]==expected and e["options_sum_realized_dollars"]==net
++    assert "GROSS_BEFORE_FEES" in e["options_basis"]
++
++def test_capped_projection_no_unresolvable_fill_parsing(monkeypatch):
++    parser=Mock(side_effect=AssertionError("capped scope cannot prove any pair"))
++    monkeypatch.setattr(options_desk,"_actual_option_fill",parser)
++    r=audit._option_gross_evidence([option(1),{"status":"closed","realized_pnl":float("inf")}],datetime(2026,12,30,tzinfo=timezone.utc),truncated=True)
++    assert r["closed_records"]==2 and r["reported_fields"]==1
++    assert r["gross_paired_count"] is r["gross_paired_dollars"] is None
++    parser.assert_not_called()
+diff --git a/backend/tests/test_performance_audit_cash_scope.py b/backend/tests/test_performance_audit_cash_scope.py
+--- a/backend/tests/test_performance_audit_cash_scope.py
++++ b/backend/tests/test_performance_audit_cash_scope.py
+@@ -62,7 +62,10 @@
+     db_for(monkeypatch,[equity(1),equity(2)],[option(1),option(2)])
+     e=(await a.overview(limit=1))["realized_evidence"]
+     assert e["equity_truncated"] and e["options_truncated"]
+-    assert e["equity_records_with_realized_pct"] is None and e["options_records_with_realized_dollars"]==1
++    assert e["equity_records_with_realized_pct"] is None and e["options_records_with_realized_dollars"] is None
++    assert e["options_sum_realized_dollars"] is None
++    assert e["options_owner_coverage_status"]=="CAPPED_UNVERIFIED"
++    assert e["options_closed_records"]==e["options_reported_realized_fields"]==1
+     assert e["equity_owner_coverage_status"]=="CAPPED_UNVERIFIED"
+     assert e["equity_posted_cash_pnl"] is None and e["equity_sum_realized_pct"] is None
+ 
+diff --git a/backend/tests/test_resource_capacity_snapshot.py b/backend/tests/test_resource_capacity_snapshot.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_resource_capacity_snapshot.py
+@@ -0,0 +1,121 @@
++"""Offline source and actual CLI coverage. No provider or database access."""
++import importlib.util
++import json
++import os
++from pathlib import Path
++import subprocess
++import sys
++from types import SimpleNamespace
++
++import pytest
++
++SCRIPT = Path(__file__).parents[2] / 'deploy/vps/resource-snapshot.py'
++spec = importlib.util.spec_from_file_location('resource_snapshot', SCRIPT)
++resource = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(resource)
++GIB = 1024**3
++
++
++def stats(*, blocks=50*1024, free=10*1024, avail=8*1024, files=1000, ffree=300, favail=300):
++    return SimpleNamespace(f_frsize=1024**2, f_blocks=blocks, f_bfree=free, f_bavail=avail,
++                           f_files=files, f_ffree=ffree, f_favail=favail)
++
++
++def test_actual_capacity_only_cli_is_passive_and_has_explicit_non_discovery_scope(tmp_path):
++    existing = tmp_path / 'operator-verified-path'
++    existing.mkdir()
++    sentinel = existing / 'preserve.txt'
++    sentinel.write_text('untouched')
++    missing = tmp_path / 'missing'
++    # A local fake systemctl catches accidental invocation even in the baseline;
++    # no actual service manager is reached by this test.
++    stub = tmp_path / 'systemctl'
++    invoked = tmp_path / 'systemctl_called'
++    stub.write_text('#!/bin/sh\nprintf called > "'+str(invoked)+'"\nexit 7\n')
++    stub.chmod(0o700)
++    result = subprocess.run([sys.executable, str(SCRIPT), '--capacity-only', '--app-path', str(existing),
++                             '--postgres-path', str(missing), '--backup-path', str(existing)],
++                            env={'PATH': str(tmp_path)}, capture_output=True, text=True, check=False, timeout=10)
++    assert not invoked.exists(), 'capacity-only must not invoke systemctl'
++    assert result.returncode == 0, result.stderr
++    payload = json.loads(result.stdout)
++    cap = payload['capacity']
++    assert cap['version'] == 'OS_PATH_CAPACITY_V1' and cap['read_only'] is True and cap['execution_effect'] == 'none'
++    assert cap['basis'] == 'NAMED_PATH_FILESYSTEM_NOT_DISCOVERED_DATABASE_OR_BACKUP_MOUNT'
++    assert set(cap['paths']) == {'root','application','postgres','backup'}
++    assert cap['paths']['postgres']['status'] == 'UNKNOWN'
++    assert cap['paths']['postgres']['available_bytes'] is None
++    assert cap['paths']['application']['mount_device'] == cap['paths']['backup']['mount_device']
++    matching = [g for g in cap['same_filesystem_groups'] if g['mount_device']==cap['paths']['application']['mount_device']]
++    assert len(matching)==1 and {'application','backup'} <= set(matching[0]['paths'])
++    assert cap['paths']['application']['available_bytes'] == os.statvfs(existing).f_bavail * os.statvfs(existing).f_frsize
++    assert payload['memory_status'] == payload['terminal_service_status'] == 'NOT_REQUESTED'
++    assert sentinel.read_text() == 'untouched' and not missing.exists()
++
++
++def test_default_snapshot_survives_memory_and_service_failures(monkeypatch, capsys):
++    def outage(*_args, **_kw): raise OSError('do not disclose raw exception')
++    monkeypatch.setattr(resource.Path, 'read_text', outage)
++    monkeypatch.setattr(resource.subprocess, 'check_output', outage)
++    resource.snapshot()
++    output = capsys.readouterr().out
++    payload = json.loads(output)
++    assert payload['memory_status'] == payload['terminal_service_status'] == 'UNAVAILABLE'
++    assert payload['capacity']['paths']['root']['available_bytes'] is not None
++    assert 'do not disclose' not in output
++
++
++def test_historical_245mb_like_root_low_capacity_is_not_hidden_by_healthy_backup(monkeypatch):
++    # Separate path evidence; illustrative historical-sized root, not VPS measurements.
++    def read(path):
++        if path=='/': return stats(free=300,avail=245)
++        return stats(free=40*1024,avail=40*1024)
++    monkeypatch.setattr(resource, '_path_statvfs', read)
++    monkeypatch.setattr(resource, '_path_stat', lambda path: SimpleNamespace(st_dev=1 if path=='/' else 2))
++    cap = resource.capacity_snapshot('/', '/app', '/db', '/backup')
++    assert cap['paths']['root']['available_bytes'] == 245*1024**2
++    assert cap['paths']['root']['status'] == 'CRITICAL'
++    assert cap['paths']['backup']['status'] == 'OBSERVED'
++    assert cap['status'] == 'CRITICAL'
++    assert cap['paths']['root']['mount_device'] != cap['paths']['backup']['mount_device']
++
++
++@pytest.mark.parametrize('used,expected', [(79,'OBSERVED'),(80,'WARNING'),(89,'WARNING'),(90,'CRITICAL')])
++def test_thresholds_use_available_blocks_excluding_reserved_capacity(monkeypatch, used, expected):
++    # 100 units usable to caller; 10 reserved blocks not attributed to userspace free.
++    v=stats(blocks=110*1024,free=(110-used)*1024,avail=(100-used)*1024)
++    monkeypatch.setattr(resource, '_path_statvfs',lambda _:v)
++    monkeypatch.setattr(resource,'_path_stat',lambda _:SimpleNamespace(st_dev=7))
++    row=resource.capacity_path('/sample',path_scope='OPERATOR_SPECIFIED_PATH')
++    assert row['status']==expected and row['block_used_pct']==used
++    assert row['available_bytes']==(100-used)*GIB
++    assert row['free_including_reserved_bytes']==(110-used)*GIB
++
++
++def test_inode_exhaustion_and_unknown_metadata_are_distinct(monkeypatch):
++    monkeypatch.setattr(resource,'_path_stat',lambda _:SimpleNamespace(st_dev=1))
++    monkeypatch.setattr(resource,'_path_statvfs',lambda _:stats(free=40*1024,avail=40*1024,ffree=1,favail=1))
++    row=resource.capacity_path('/sample',path_scope='OPERATOR_SPECIFIED_PATH')
++    assert row['status']=='CRITICAL' and row['available_inodes']==1
++    monkeypatch.setattr(resource,'_path_statvfs',lambda _:stats(free=40*1024,avail=40*1024,files=0,ffree=0,favail=0))
++    row=resource.capacity_path('/sample',path_scope='OPERATOR_SPECIFIED_PATH')
++    assert row['status']=='PARTIAL' and row['available_inodes'] is None
++    assert row['available_bytes']==40*GIB
++
++
++def test_malformed_filesystem_counters_fail_unknown_not_zero(monkeypatch):
++    monkeypatch.setattr(resource,'_path_stat',lambda _:SimpleNamespace(st_dev=1))
++    monkeypatch.setattr(resource,'_path_statvfs',lambda _:stats(avail=-1))
++    row=resource.capacity_path('/sample',path_scope='OPERATOR_SPECIFIED_PATH')
++    assert row['status']=='UNKNOWN' and row['available_bytes'] is None
++    assert row['block_used_pct'] is None
++
++
++def test_existing_memory_and_service_fields_remain_available(monkeypatch, capsys):
++    monkeypatch.setattr(resource.Path,'read_text',lambda _:'MemTotal: 2000 kB\nMemAvailable: 1000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n')
++    monkeypatch.setattr(resource.subprocess,'check_output',lambda *args,**kwargs:'MainPID=123\nMemoryCurrent=100\nMemoryPeak=200\nActiveState=active\n')
++    resource.snapshot()
++    p=json.loads(capsys.readouterr().out)
++    assert p['memory_status']==p['terminal_service_status']=='OBSERVED'
++    assert p['MemTotal_kb']==2000 and p['MemAvailable_kb']==1000 and p['MainPID']=='123' and p['ActiveState']=='active'
++    assert 'capacity' in p
+diff --git a/deploy/vps/README.md b/deploy/vps/README.md
+--- a/deploy/vps/README.md
++++ b/deploy/vps/README.md
+@@ -44,9 +44,15 @@
+ .venv/bin/python scripts/migrate_postgres.py
+ ```
+ 
+-The deployment installs a nightly, verified custom-format backup at 03:10 ET.
+-Each dump is checked with `pg_restore --list`, saved with mode `0600`, and kept
+-for 14 days by default. Verify its timer and latest result with:
++The deployment installs a nightly custom-format backup at 03:10 ET.
++Each dump is checked with `pg_restore --list`, its SHA-256 is recorded, and
++it is saved privately. A listing and recorded checksum are not a tested restore
++or independently verified off-host copy. The script does
++not automatically remove old dumps: the declared 14-day retention value is not
++an enforced deletion policy. Preserve all generations until a separate operator
++step verifies an off-host copy and tests restore; moving a backup directory to a
++new mount requires separate service/configuration review. Verify the timer and
++latest result with:
+ 
+ ```bash
+ systemctl list-timers case-capital-postgres-backup.timer
+@@ -64,10 +70,49 @@
+ systemctl status case-capital-terminal --no-pager
+ ```
+ 
++## Read-only capacity preflight
++
++Before an update, inspect root, application, PostgreSQL and backup filesystems:
++
++```bash
++python3 deploy/vps/resource-snapshot.py --capacity-only
++```
++
++If the actual local PostgreSQL data directory or backup destination differs,
++substitute the operator-confirmed paths explicitly (example placeholders):
++
++```bash
++python3 deploy/vps/resource-snapshot.py --capacity-only \
++  --postgres-path /operator/verified/postgres-data \
++  --backup-path /operator/verified/backup-volume
++```
++
++This is advisory telemetry, not a deployment gate, trade halt or guaranteed
++storage health. It does not discover PostgreSQL's data directory, query a
++provider/database, check remote backup copies, allocate space or delete files.
++Default paths and operator-supplied paths are labeled separately. A missing or
++inaccessible path yields unknown, not zero. Device groups identify paths sharing
++a filesystem; never sum their capacity. `available_bytes` excludes reserved
++blocks and the used-percent denominator is used plus available. Block and inode
++pressure are reported at 80% warning and 90% critical, and available bytes
++below the existing 2 GiB backup recovery reserve are critical. Review unknown
++paths and conditions before proceeding; moving backups to a healthy volume does
++not show that root/PostgreSQL has adequate recovery headroom. A successful
++capacity snapshot is not proof that a subsequent build or pg_dump will fit.
++
++The existing one-minute `case-capital-resources.timer` unit can emit the same
++capacity receipt alongside memory information if already installed. The
++bootstrap/operational-controls scripts do not install or enable that timer;
++its presence must be independently checked. The capacity-only invocation does
++not contact systemd. The regular snapshot retains capacity evidence even when
++memory or service telemetry is unavailable. Do not enable services or modify
++retention from this read-only check.
++
+ ## One-shot update deploy
+ 
+ Use this when the code has already been pushed and you want one clean VPS
+-update:
++update. Review the capacity preflight above first, without assuming a previous
++successful deployment proves available headroom:
+ 
+ ```bash
+ cd /opt/case-capital/stock-intel
+diff --git a/deploy/vps/resource-snapshot.py b/deploy/vps/resource-snapshot.py
+--- a/deploy/vps/resource-snapshot.py
++++ b/deploy/vps/resource-snapshot.py
+@@ -1,25 +1,159 @@
+ #!/usr/bin/env python3
+ """Bounded, read-only OS telemetry. Never imports terminal/broker modules."""
++import argparse
+ import json
++from os import stat as _path_stat, statvfs as _path_statvfs
+ import subprocess
+ from datetime import datetime, timezone
+ from pathlib import Path
+ 
+ 
+-def snapshot():
+-    fields = {}
+-    for line in Path('/proc/meminfo').read_text().splitlines():
+-        key, value = line.split(':', 1)
+-        if key in {'MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree'}:
+-            fields[key + '_kb'] = int(value.split()[0])
+-    output = subprocess.check_output([
+-        'systemctl', 'show', 'case-capital-terminal', '-p', 'MainPID',
+-        '-p', 'MemoryCurrent', '-p', 'MemoryPeak', '-p', 'ActiveState',
+-    ], text=True, timeout=5)
+-    fields.update(dict(line.split('=', 1) for line in output.splitlines() if '=' in line))
++DEFAULT_APP = '/opt/case-capital/stock-intel'
++DEFAULT_POSTGRES_PARENT = '/var/lib/postgresql'
++DEFAULT_BACKUP = '/opt/case-capital/backups/postgres'
++# Same recovery reserve already used by backup-headroom.py; descriptive only.
++RECOVERY_RESERVE_BYTES = 2 * 1024 ** 3
++
++
++def _count(value):
++    return type(value) is int and value >= 0
++
++
++def _percent(used, available):
++    denominator = used + available
++    return round(100 * used / denominator, 2) if denominator else None
++
++
++def _pressure(used, available):
++    denominator = used + available
++    if denominator == 0:
++        return 'UNKNOWN'
++    if used * 100 >= denominator * 90:
++        return 'CRITICAL'
++    if used * 100 >= denominator * 80:
++        return 'WARNING'
++    return 'OBSERVED'
++
++
++def capacity_path(path, *, path_scope):
++    # Named path only: statvfs observes the containing filesystem, not its
++    # directory's contents, quota, backup completeness or actual PG datadir.
++    row = {'path': str(path), 'path_scope': path_scope, 'status': 'UNKNOWN',
++           'mount_device': None, 'total_bytes': None, 'free_including_reserved_bytes': None,
++           'available_bytes': None, 'block_used_pct': None, 'total_inodes': None,
++           'available_inodes': None, 'inode_used_pct': None, 'reasons': []}
++    try:
++        device = _path_stat(path).st_dev
++        st = _path_statvfs(path)
++    except (OSError, ValueError):
++        row['reasons'] = ['PATH_UNAVAILABLE']
++        return row
++    if not _count(device) or not all(_count(v) for v in (st.f_frsize, st.f_blocks, st.f_bfree, st.f_bavail)) or not (
++            st.f_frsize > 0 and st.f_blocks > 0 and 0 <= st.f_bavail <= st.f_bfree <= st.f_blocks):
++        row['reasons'] = ['COUNTERS_UNVERIFIED']
++        return row
++    used = st.f_blocks - st.f_bfree
++    block_status = _pressure(used, st.f_bavail)
++    available_bytes = st.f_bavail * st.f_frsize
++    row.update(mount_device=device, total_bytes=st.f_blocks * st.f_frsize,
++               free_including_reserved_bytes=st.f_bfree * st.f_frsize,
++               available_bytes=available_bytes, block_used_pct=_percent(used, st.f_bavail))
++    reasons = []
++    if block_status in {'CRITICAL', 'WARNING'}:
++        reasons.append('BLOCK_PRESSURE_' + block_status)
++    if available_bytes < RECOVERY_RESERVE_BYTES:
++        reasons.append('BELOW_EXISTING_RECOVERY_RESERVE')
++        block_status = 'CRITICAL'
++    inode_status = 'UNKNOWN'
++    if all(_count(v) for v in (st.f_files, st.f_ffree, st.f_favail)) and st.f_files > 0 and 0 <= st.f_favail <= st.f_ffree <= st.f_files:
++        inode_used = st.f_files - st.f_ffree
++        inode_status = _pressure(inode_used, st.f_favail)
++        row.update(total_inodes=st.f_files, available_inodes=st.f_favail,
++                   inode_used_pct=_percent(inode_used, st.f_favail))
++    if inode_status in {'CRITICAL', 'WARNING'}:
++        reasons.append('INODE_PRESSURE_' + inode_status)
++    if inode_status == 'UNKNOWN':
++        reasons.append('INODE_CAPACITY_UNVERIFIED')
++    if block_status == 'UNKNOWN':
++        reasons.append('BLOCK_RATIO_UNVERIFIED')
++    status = ('CRITICAL' if 'CRITICAL' in (block_status, inode_status) else
++              'WARNING' if 'WARNING' in (block_status, inode_status) else
++              'PARTIAL' if 'UNKNOWN' in (block_status, inode_status) else 'OBSERVED')
++    row.update(status=status, reasons=reasons)
++    return row
++
++
++def capacity_snapshot(root='/', app=None, postgres=None, backup=None):
++    specs = {
++        'root': (root, 'ROOT_FILESYSTEM'),
++        'application': (DEFAULT_APP if app is None else app, 'DEFAULT_APP_PATH' if app is None else 'OPERATOR_SPECIFIED_PATH'),
++        'postgres': (DEFAULT_POSTGRES_PARENT if postgres is None else postgres,
++                     'DEFAULT_POSTGRES_PARENT_NOT_DATADIR' if postgres is None else 'OPERATOR_SPECIFIED_PATH'),
++        'backup': (DEFAULT_BACKUP if backup is None else backup,
++                   'DEFAULT_BACKUP_PATH_NOT_CONFIGURED_DESTINATION' if backup is None else 'OPERATOR_SPECIFIED_PATH'),
++    }
++    paths = {label: capacity_path(path, path_scope=scope) for label, (path, scope) in specs.items()}
++    groups = {}
++    for label, row in paths.items():
++        if row['mount_device'] is not None:
++            groups.setdefault(row['mount_device'], []).append(label)
++    statuses = {row['status'] for row in paths.values()}
++    status = ('CRITICAL' if 'CRITICAL' in statuses else 'WARNING' if 'WARNING' in statuses else
++              'UNKNOWN' if statuses == {'UNKNOWN'} else 'PARTIAL' if statuses & {'UNKNOWN','PARTIAL'} else 'OBSERVED')
++    return {'version': 'OS_PATH_CAPACITY_V1', 'basis': 'NAMED_PATH_FILESYSTEM_NOT_DISCOVERED_DATABASE_OR_BACKUP_MOUNT',
++            'observed_at': datetime.now(timezone.utc).isoformat(), 'status': status,
++            'read_only': True, 'execution_effect': 'none', 'paths': paths,
++            'same_filesystem_groups': [{'mount_device': dev, 'paths': labels} for dev, labels in groups.items()],
++            'warning_used_pct': 80, 'critical_used_pct': 90, 'advisory_recovery_reserve_bytes': RECOVERY_RESERVE_BYTES,
++            'scope_note': 'Available bytes exclude reserved blocks; percentages use used/(used + available). Device groups identify shared filesystems, never sum their capacity. Default or supplied paths are not independently verified as current PostgreSQL data or backup destinations. No provider checks or automatic actions.'}
++
++
++def snapshot(*, capacity_only=False, app=None, postgres=None, backup=None):
++    fields = {'capacity': capacity_snapshot('/', app, postgres, backup),
++              'memory_status': 'NOT_REQUESTED' if capacity_only else 'UNAVAILABLE',
++              'terminal_service_status': 'NOT_REQUESTED' if capacity_only else 'UNAVAILABLE'}
++    if not capacity_only:
++        try:
++            mem = {}
++            for line in Path('/proc/meminfo').read_text().splitlines():
++                key, _, value = line.partition(':')
++                if key in {'MemTotal', 'MemAvailable', 'SwapTotal', 'SwapFree'}:
++                    parts = value.split()
++                    if len(parts) != 2 or parts[1] != 'kB':
++                        raise ValueError('malformed memory source')
++                    amount = int(parts[0])
++                    if amount < 0:
++                        raise ValueError('malformed memory counter')
++                    mem[key + '_kb'] = amount
++            fields.update(mem)
++            fields['memory_status'] = 'OBSERVED' if len(mem) == 4 else 'PARTIAL'
++        except (OSError, ValueError):
++            pass  # Disk observations remain available even if memory is unavailable.
++        try:
++            output = subprocess.check_output([
++                'systemctl', 'show', 'case-capital-terminal', '-p', 'MainPID',
++                '-p', 'MemoryCurrent', '-p', 'MemoryPeak', '-p', 'ActiveState',
++            ], text=True, timeout=5, stderr=subprocess.DEVNULL)
++            service = dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
++            keys = {'MainPID', 'MemoryCurrent', 'MemoryPeak', 'ActiveState'}
++            valid = {k: v for k, v in service.items() if k in keys and v}
++            fields.update(valid)
++            fields['terminal_service_status'] = 'OBSERVED' if valid.keys() == keys else 'PARTIAL'
++        except (OSError, subprocess.SubprocessError):
++            pass
+     fields['observed_at'] = datetime.now(timezone.utc).isoformat()
+     print(json.dumps(fields, sort_keys=True))
+ 
+ 
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--capacity-only', action='store_true', help='Read named filesystem capacity only; no systemctl call')
++    parser.add_argument('--app-path', help='Explicit application directory')
++    parser.add_argument('--postgres-path', help='Operator-confirmed local PostgreSQL data path (otherwise default parent)')
++    parser.add_argument('--backup-path', help='Operator-confirmed backup destination (otherwise default path)')
++    args = parser.parse_args()
++    snapshot(capacity_only=args.capacity_only, app=args.app_path, postgres=args.postgres_path, backup=args.backup_path)
++
++
+ if __name__ == '__main__':
+-    snapshot()
++    main()
