@@ -1,0 +1,616 @@
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -1485,8 +1485,71 @@
+   );
+ }
+ 
++// The returned join counts are a bounded replay receipt, not a unique
++// stock census or a model/production approval. Certify only a reconciled
++// producer-shaped count packet, including consistency with sample identities.
++const PM_JOIN_STATES = ["EXACT_STRATEGY_RETURN", "MISSING_EXACT_RETURN", "AMBIGUOUS_RETURN_IDENTITY", "EXACT_RETURN_UNAVAILABLE", "INVALID_DECISION_IDENTITY"];
++const pmJoinLabel = status => PM_JOIN_STATES.includes(status) ? status.replaceAll("_", " ") : "UNVERIFIED";
++const pmSigned = (value, money = false) => value === null ? "UNKNOWN" :
++  money ? `${value >= 0 ? "+" : "-"}$${Math.abs(value).toFixed(2)}` : `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
++const pmReturnColor = value => value === null ? muted : value >= 0 ? "#4ade80" : "#f87171";
++const pmPositiveCount = value => typeof pmOptionCount(value) === "number" && pmOptionCount(value) > 0;
++const pmBasis = value => ["7d", "30d", "90d"].includes(value) ? value : null;
++function pmJoinReceipt(backtest) {
++  const counts = backtest?.outcome_join_counts;
++  if (!counts || typeof counts !== "object" || Array.isArray(counts)) return null;
++  const { decisions, matured, pending } = backtest.summary || {};
++  const count = n => Number.isSafeInteger(n) && n >= 0;
++  if (![decisions, matured, pending].every(count) || matured + pending !== decisions) return null;
++  const keys = Object.keys(counts);
++  if (keys.some(k => !PM_JOIN_STATES.includes(k) || !count(counts[k]))) return null;
++  if (keys.reduce((sum,k)=>sum+counts[k],0) !== decisions || matured > (counts.EXACT_STRATEGY_RETURN ?? 0)) return null;
++  const samples = backtest.sample_decisions;
++  if (!Array.isArray(samples) || samples.length !== Math.min(decisions,60)) return null;
++  const seen = {};
++  for (const row of samples) {
++    if (!row || typeof row !== "object" || Array.isArray(row) || !PM_JOIN_STATES.includes(row.outcome_join_status)) return null;
++    const status = row.outcome_join_status;
++    seen[status] = (seen[status] ?? 0) + 1;
++    if (seen[status] > (counts[status] ?? 0)) return null;
++    // A missing/ambiguous/unavailable receipt cannot supply an outcome.
++    if (status !== "EXACT_STRATEGY_RETURN" && (row.outcome_return != null || row.outcome_basis != null || row.sim_exit != null)) return null;
++    if ((row.outcome_return != null && (pmOptionNumber(row.outcome_return) === null || !pmBasis(row.outcome_basis))) ||
++        (row.outcome_return == null && (row.outcome_basis != null || row.sim_exit != null))) return null;
++  }
++  return counts;
++}
++function PMBacktestSampleRow({ row, verified }) {
++  const r = row;
++  const status = r.outcome_join_status;
++  const recognized = PM_JOIN_STATES.includes(status);
++  const eligible = !recognized || status === "EXACT_STRATEGY_RETURN";
++  const legacy = status == null;
++  // Legacy receipts may display a reported numeric outcome, visibly unverified.
++  // Explicit malformed or non-exact status must never display a return.
++  const basis = pmBasis(r.outcome_basis);
++  const outcome = eligible && (recognized || legacy) && basis ? pmOptionNumber(r.outcome_return) : null;
++  const sim = r.sim_exit;
++  const reason = ["TARGET","RATCHET_TARGET","STOP","HOLD_TO_BASIS"].includes(sim?.exit_reason) ? sim.exit_reason : null;
++  const simReturn = outcome !== null && reason && (sim.basis == null || sim.basis === basis) ? pmOptionNumber(sim.sim_return_pct) : null;
++  const ticker = fundText(r.ticker);
++  return <tr style={{ borderTop: hairline }}>
++    <td style={td}>{pmOptionText(r.scan_date)}</td>
++    <td style={{...td,color:accent,fontWeight:800}}>{ticker ? `$${ticker}` : "UNKNOWN"}</td>
++    <td style={{...td,color:ACTION_COLOR[pmOptionText(r.action)] || labelLight,fontWeight:800}}>{pmOptionText(r.action)}</td>
++    <td style={td}>{pmOptionFixed(r.pm_score,1)}</td>
++    <td style={{...td,color:pmOptionNumber(r.risk_reward) === null ? muted : pmOptionNumber(r.risk_reward) >= 1.8 ? "#4ade80" : "#fbbf24",fontWeight:800}}>{pmOptionFixed(r.risk_reward,2)}</td>
++    <td style={td}>{pmOptionNumber(r.allocation_usd) === null ? "UNKNOWN" : `$${pmOptionFixed(r.allocation_usd,2)}`}</td>
++    <td style={{...td,color:r.ratchet_profile === "OFF" ? muted : accent2,fontWeight:700}}>{pmOptionText(r.ratchet_profile)}</td>
++    <td style={{...td,color:pmReturnColor(outcome),fontWeight:700}}>{outcome === null ? "UNKNOWN" : `${pmSigned(outcome)} ${basis}`}</td>
++    <td style={{...td,color:verified ? labelLight : muted}}>{verified ? pmJoinLabel(status) : "UNVERIFIED"}</td>
++    <td style={{...td,color:simReturn === null ? muted : accent2,fontWeight:700}}>{simReturn === null ? "UNKNOWN" : `${reason} ${simReturn.toFixed(2)}%`}</td>
++  </tr>;
++}
++
+ function PMBacktestView({ backtest, sandbox, setSandbox, loadBacktest, loading, backtestStatus }) {
+   const summary = backtest?.summary || {};
++  const joinReceipt = useMemo(()=>pmJoinReceipt(backtest),[backtest]);
+   const matured = pmOptionCount(summary.matured);
+   const observed = typeof matured === "number" && matured > 0;
+   const rawWin = pmOptionNumber(summary.win_rate);
+@@ -1539,6 +1602,14 @@
+         </div>
+       </Card>
+ 
++      <Card title="OUTCOME JOIN EVIDENCE" accentColor={accent2}>
++        <div role="status" style={{color:muted,fontSize:11,lineHeight:1.6}}>
++          {!backtest ? "NO RETURNED REPLAY" : joinReceipt ? "RECONCILED RETURNED COUNTS · Per decision, not unique stocks or live approvals." : "JOIN COUNTS UNVERIFIED · Older or inconsistent replay receipt."}
++        </div>
++        {joinReceipt && <div style={{display:"flex",gap:12,flexWrap:"wrap",fontSize:11,paddingTop:8}}>{PM_JOIN_STATES.map(status=>
++          <span key={status}>{pmJoinLabel(status)}: {joinReceipt[status] ?? 0}</span>
++        )}</div>}
++      </Card>
+       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))", gap: 18 }}>
+         <Card title="ACTION BACKTEST" accentColor={accent}>
+           <BacktestTable rows={pmRows(backtest?.action_stats)} label="ACTION" />
+@@ -1550,7 +1621,7 @@
+ 
+       <Card title="EXIT / RATCHET SIMULATION" accentColor="#4ade80">
+         <div style={{ color: muted, fontSize: 11, marginBottom: 10, lineHeight: 1.6 }}>
+-          {summary.exit_simulation_note || "Simulation appears when matured returns are available."}
++          {fundText(summary.exit_simulation_note) || "Simulation appears when matured returns are available."}
+         </div>
+         <SimTable rows={pmRows(backtest?.exit_simulation_by_ratchet)} />
+       </Card>
+@@ -1571,26 +1642,13 @@
+                   <th style={th}>ALLOC</th>
+                   <th style={th}>RATCHET</th>
+                   <th style={th}>OUTCOME</th>
++                  <th style={th}>JOIN RECEIPT</th>
+                   <th style={th}>SIM EXIT</th>
+                 </tr>
+               </thead>
+               <tbody>
+                 {pmRows(backtest.sample_decisions).map((r, i) => (
+-                  <tr key={`${r.scan_date}-${r.ticker}-${i}`} style={{ borderTop: hairline }}>
+-                    <td style={td}>{r.scan_date}</td>
+-                    <td style={{ ...td, color: accent, fontWeight: 800 }}>${r.ticker}</td>
+-                    <td style={{ ...td, color: ACTION_COLOR[r.action] || labelLight, fontWeight: 800 }}>{r.action}</td>
+-                    <td style={td}>{Number(r.pm_score || 0).toFixed(1)}</td>
+-                    <td style={{ ...td, color: Number(r.risk_reward || 0) >= 1.8 ? "#4ade80" : "#fbbf24", fontWeight: 800 }}>{Number(r.risk_reward || 0).toFixed(2)}</td>
+-                    <td style={td}>${Number(r.allocation_usd || 0).toFixed(2)}</td>
+-                    <td style={{ ...td, color: r.ratchet_profile === "OFF" ? muted : accent2, fontWeight: 700 }}>{r.ratchet_profile}</td>
+-                    <td style={{ ...td, color: r.outcome_return == null ? muted : r.outcome_return >= 0 ? "#4ade80" : "#f87171", fontWeight: 700 }}>
+-                      {r.outcome_return == null ? "PENDING" : `${r.outcome_return >= 0 ? "+" : ""}${Number(r.outcome_return).toFixed(2)}% ${r.outcome_basis || ""}`}
+-                    </td>
+-                    <td style={{ ...td, color: r.sim_exit ? accent2 : muted, fontWeight: 700 }}>
+-                      {r.sim_exit ? `${r.sim_exit.exit_reason} ${Number(r.sim_exit.sim_return_pct || 0).toFixed(2)}%` : "PENDING"}
+-                    </td>
+-                  </tr>
++                  <PMBacktestSampleRow key={i} row={r} verified={joinReceipt !== null} />
+                 ))}
+               </tbody>
+             </table>
+@@ -1654,22 +1712,21 @@
+         </tr>
+       </thead>
+       <tbody>
+-        {rows.map(r => (
+-          <tr key={r.key} style={{ borderTop: hairline }}>
+-            <td style={{ ...td, color: accent2, fontWeight: 800 }}>{r.key}</td>
+-            <td style={td}>{r.allocated}</td>
+-            <td style={td}>{r.matured}</td>
+-            <td style={{ ...td, color: (r.win_rate || 0) >= 0.5 ? "#4ade80" : "#f87171", fontWeight: 800 }}>
+-              {r.win_rate == null ? "--" : `${(r.win_rate * 100).toFixed(0)}%`}
+-            </td>
+-            <td style={{ ...td, color: Number(r.avg_return || 0) >= 0 ? "#4ade80" : "#f87171", fontWeight: 800 }}>
+-              {Number(r.avg_return || 0) >= 0 ? "+" : ""}{Number(r.avg_return || 0).toFixed(2)}%
+-            </td>
+-            <td style={{ ...td, color: Number(r.pnl_usd || 0) >= 0 ? "#4ade80" : "#f87171", fontWeight: 800 }}>
+-              {Number(r.pnl_usd || 0) >= 0 ? "+" : "-"}${Math.abs(Number(r.pnl_usd || 0)).toFixed(2)}
+-            </td>
+-          </tr>
+-        ))}
++        {rows.map((r,i) => {
++          const measured=pmPositiveCount(r.matured);
++          const w=pmOptionNumber(r.win_rate);
++          const win=measured && w !== null && w >= 0 && w <= 1 ? w : null;
++          const avg=measured ? pmOptionNumber(r.avg_return) : null;
++          const pnl=pmOptionNumber(r.pnl_usd);
++          return <tr key={i} style={{ borderTop: hairline }}>
++            <td style={{...td,color:accent2,fontWeight:800}}>{pmOptionText(r.key)}</td>
++            <td style={td}>{pmOptionCount(r.allocated)}</td>
++            <td style={td}>{pmOptionCount(r.matured)}</td>
++            <td style={{...td,color:win === null ? muted : win >= .5 ? "#4ade80" : "#f87171",fontWeight:800}}>{win === null ? "UNKNOWN" : `${(win*100).toFixed(0)}%`}</td>
++            <td style={{...td,color:pmReturnColor(avg),fontWeight:800}}>{pmSigned(avg)}</td>
++            <td style={{...td,color:pmReturnColor(pnl),fontWeight:800}}>{pmSigned(pnl,true)}</td>
++          </tr>;
++        })}
+       </tbody>
+     </table>
+   );
+@@ -1691,21 +1748,19 @@
+         </tr>
+       </thead>
+       <tbody>
+-        {rows.map(r => (
+-          <tr key={r.key} style={{ borderTop: hairline }}>
+-            <td style={{ ...td, color: accent2, fontWeight: 800 }}>{r.key}</td>
+-            <td style={td}>{r.simulated}</td>
+-            <td style={{ ...td, color: "#4ade80", fontWeight: 800 }}>{r.target_hits}</td>
+-            <td style={{ ...td, color: "#f87171", fontWeight: 800 }}>{r.stop_hits}</td>
+-            <td style={td}>{r.hold_exits}</td>
+-            <td style={{ ...td, color: Number(r.avg_sim_return || 0) >= 0 ? "#4ade80" : "#f87171", fontWeight: 800 }}>
+-              {Number(r.avg_sim_return || 0) >= 0 ? "+" : ""}{Number(r.avg_sim_return || 0).toFixed(2)}%
+-            </td>
+-            <td style={{ ...td, color: Number(r.sim_pnl_usd || 0) >= 0 ? "#4ade80" : "#f87171", fontWeight: 800 }}>
+-              {Number(r.sim_pnl_usd || 0) >= 0 ? "+" : "-"}${Math.abs(Number(r.sim_pnl_usd || 0)).toFixed(2)}
+-            </td>
+-          </tr>
+-        ))}
++        {rows.map((r,i) => {
++          const avg=pmPositiveCount(r.simulated) ? pmOptionNumber(r.avg_sim_return) : null;
++          const pnl=pmOptionNumber(r.sim_pnl_usd);
++          return <tr key={i} style={{borderTop:hairline}}>
++            <td style={{...td,color:accent2,fontWeight:800}}>{pmOptionText(r.key)}</td>
++            <td style={td}>{pmOptionCount(r.simulated)}</td>
++            <td style={{...td,color:"#4ade80",fontWeight:800}}>{pmOptionCount(r.target_hits)}</td>
++            <td style={{...td,color:"#f87171",fontWeight:800}}>{pmOptionCount(r.stop_hits)}</td>
++            <td style={td}>{pmOptionCount(r.hold_exits)}</td>
++            <td style={{...td,color:pmReturnColor(avg),fontWeight:800}}>{pmSigned(avg)}</td>
++            <td style={{...td,color:pmReturnColor(pnl),fontWeight:800}}>{pmSigned(pnl,true)}</td>
++          </tr>;
++        })}
+       </tbody>
+     </table>
+   );
+--- a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
++++ b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+@@ -678,3 +678,82 @@
+  expect(container.textContent).toContain("SCANS: 7");expect(container.textContent).not.toContain("portfolio_manager/backtest");
+  expect(axios.post).not.toHaveBeenCalled();
+ });
++
++const backtestSection=title=>[...container.querySelectorAll("section")].find(s=>s.querySelector("h2")?.textContent===title);
++const backtestCells=(section,index)=>[...backtestSection(section).querySelectorAll("tbody tr")[index].querySelectorAll("td")].map(td=>td.textContent);
++function joinedBacktest(){
++ return {summary:{scans:1,decisions:4,allocated:1,matured:1,pending:3,win_rate:0,avg_return:0,pnl_usd:0,exit_simulation:{simulated:1,target_hits:0,stop_hits:0}},
++  outcome_join_counts:{EXACT_STRATEGY_RETURN:1,AMBIGUOUS_RETURN_IDENTITY:1,MISSING_EXACT_RETURN:1,EXACT_RETURN_UNAVAILABLE:1},
++  action_stats:[{key:"STARTER",allocated:1,matured:1,win_rate:0,avg_return:0,pnl_usd:0},{key:"WATCH",allocated:0,matured:0,win_rate:null,avg_return:0,pnl_usd:0}],
++  exit_simulation_by_ratchet:[{key:"OFF",simulated:0,target_hits:0,stop_hits:0,hold_exits:0,avg_sim_return:0,sim_pnl_usd:0}],
++  sample_decisions:[
++   {scan_date:"2026-12-01",ticker:"FLAT",action:"STARTER",pm_score:0,risk_reward:0,allocation_usd:0,ratchet_profile:"OFF",outcome_return:0,outcome_basis:"7d",outcome_join_status:"EXACT_STRATEGY_RETURN",sim_exit:{exit_reason:"HOLD_TO_BASIS",sim_return_pct:0}},
++   {scan_date:"2026-12-01",ticker:"DUP",action:"WATCH",outcome_return:null,outcome_join_status:"AMBIGUOUS_RETURN_IDENTITY"},
++   {scan_date:"2026-12-01",ticker:"MISS",action:"WATCH",outcome_return:null,outcome_join_status:"MISSING_EXACT_RETURN"},
++   {scan_date:"2026-12-01",ticker:"UNAVAILABLE",action:"WATCH",outcome_return:null,outcome_join_status:"EXACT_RETURN_UNAVAILABLE"}
++  ]};
++}
++async function showJoinedBacktest(report){
++ axios.get.mockImplementation(url=>Promise.resolve({data:url==="/api/portfolio_manager/backtest"?report:fixture(url)}));
++ await mount();await click("BACKTEST");
++ expect(sandboxReads()).toHaveLength(1);expect(axios.post).not.toHaveBeenCalled();
++}
++test("exact backtest receipt distinguishes matured zero from missing and ambiguous joins",async()=>{
++ await showJoinedBacktest(joinedBacktest());
++ const joins=backtestSection("OUTCOME JOIN EVIDENCE").textContent;
++ expect(joins).toContain("RECONCILED RETURNED COUNTS");
++ expect(joins).toContain("EXACT STRATEGY RETURN: 1");
++ expect(joins).toContain("AMBIGUOUS RETURN IDENTITY: 1");
++ expect(joins).toContain("MISSING EXACT RETURN: 1");
++ expect(joins).toContain("EXACT RETURN UNAVAILABLE: 1");
++ expect(backtestCells("SAMPLE PM BACKTEST DECISIONS",0)).toEqual(["2026-12-01","$FLAT","STARTER","0.0","0.00","$0.00","OFF","+0.00% 7d","EXACT STRATEGY RETURN","HOLD_TO_BASIS 0.00%"]);
++ expect(backtestCells("SAMPLE PM BACKTEST DECISIONS",1)).toContain("AMBIGUOUS RETURN IDENTITY");
++ expect(backtestCells("SAMPLE PM BACKTEST DECISIONS",1)).toContain("UNKNOWN");
++ expect(backtestCells("ACTION BACKTEST",0)).toEqual(["STARTER","1","1","0%","+0.00%","+$0.00"]);
++ expect(backtestCells("ACTION BACKTEST",1)).toEqual(["WATCH","0","0","UNKNOWN","UNKNOWN","+$0.00"]);
++ expect(backtestCells("EXIT / RATCHET SIMULATION",0)).toEqual(["OFF","0","0","0","0","UNKNOWN","+$0.00"]);
++});
++test("backtest count contradiction and impossible row outcome cannot be represented as verified",async()=>{
++ const r=joinedBacktest();r.outcome_join_counts.AMBIGUOUS_RETURN_IDENTITY=99;
++ r.sample_decisions[1].outcome_return=80;r.sample_decisions[1].outcome_basis="7d";r.sample_decisions[1].sim_exit={exit_reason:"TARGET",sim_return_pct:80};
++ await showJoinedBacktest(r);
++ expect(backtestSection("OUTCOME JOIN EVIDENCE").textContent).toContain("JOIN COUNTS UNVERIFIED");
++ expect(backtestSection("OUTCOME JOIN EVIDENCE").textContent).not.toContain("AMBIGUOUS RETURN IDENTITY: 99");
++ const cells=backtestCells("SAMPLE PM BACKTEST DECISIONS",1);expect(cells).not.toContain("+80.00% 7d");expect(cells).not.toContain("TARGET 80.00%");expect(cells).toContain("UNVERIFIED");
++});
++test("malformed backtest nested labels and quantities neither crash nor become measured zero",async()=>{
++ const r=joinedBacktest();r.summary.exit_simulation_note={wrong:"nested"};r.outcome_join_counts={EXACT_STRATEGY_RETURN:true};
++ r.action_stats=[{key:{nested:1},allocated:{},matured:"bad",win_rate:true,avg_return:[],pnl_usd:false}];
++ r.exit_simulation_by_ratchet=[{key:{nested:1},simulated:{},target_hits:[1],stop_hits:false,hold_exits:{},avg_sim_return:true,sim_pnl_usd:[]}];
++ r.sample_decisions=[{scan_date:{},ticker:{nested:1},action:[],pm_score:false,risk_reward:[],allocation_usd:{},ratchet_profile:{},outcome_return:true,outcome_basis:{},outcome_join_status:{},sim_exit:{exit_reason:{},sim_return_pct:[]}}];
++ await showJoinedBacktest(r);
++ expect(backtestCells("ACTION BACKTEST",0)).toEqual(Array(6).fill("UNKNOWN"));
++ expect(backtestCells("EXIT / RATCHET SIMULATION",0)).toEqual(Array(7).fill("UNKNOWN"));
++ expect(backtestCells("SAMPLE PM BACKTEST DECISIONS",0)).toEqual(["UNKNOWN","UNKNOWN","UNKNOWN","UNKNOWN","UNKNOWN","UNKNOWN","UNKNOWN","UNKNOWN","UNVERIFIED","UNKNOWN"]);
++ expect(container.textContent).not.toContain("[object Object]");
++});
++test("legacy missing join receipt stays explicitly unverified; measured aggregate zero remains visible",async()=>{
++ const r=joinedBacktest();delete r.outcome_join_counts;delete r.sample_decisions[0].outcome_join_status;
++ await showJoinedBacktest(r);
++ expect(backtestSection("OUTCOME JOIN EVIDENCE").textContent).toContain("JOIN COUNTS UNVERIFIED");
++ expect(backtestCells("SAMPLE PM BACKTEST DECISIONS",0)).toContain("UNVERIFIED");
++ expect(container.textContent).toContain("AVG RETURN: +0.00%");
++});
++
++test("actual J147 ASGI synthetic exact-join response maps fully to mounted backtest UI",async()=>{
++ const r=require("./PMBacktestExactJoinSynthetic.json");
++ await showJoinedBacktest(r);
++ const joins=backtestSection("OUTCOME JOIN EVIDENCE").textContent;
++ expect(joins).toContain("RECONCILED RETURNED COUNTS");expect(joins).toContain("MISSING EXACT RETURN: 3");
++ expect(joins).toContain("AMBIGUOUS RETURN IDENTITY: 1");
++ expect(backtestCells("SAMPLE PM BACKTEST DECISIONS",0)).toContain("AMBIGUOUS RETURN IDENTITY");
++ expect(backtestCells("SAMPLE PM BACKTEST DECISIONS",3)).toContain("+0.00% 7d");
++ expect(container.textContent).toContain("MATURED: 1");
++});
++test("zero-decision actual-shaped replay certifies empty counts without inventing outcomes",async()=>{
++ const r=sandboxResult(0,0,0);r.outcome_join_counts={};r.sample_decisions=[];
++ await showJoinedBacktest(r);
++ expect(backtestSection("OUTCOME JOIN EVIDENCE").textContent).toContain("RECONCILED RETURNED COUNTS");
++ expect(backtestSection("OUTCOME JOIN EVIDENCE").textContent).toContain("EXACT STRATEGY RETURN: 0");
++ expect(container.textContent).toContain("AVG RETURN: UNKNOWN");
++});
+--- /dev/null
++++ b/frontend/src/components/PMBacktestExactJoinSynthetic.json
+@@ -0,0 +1,328 @@
++{
++  "generated_at": "2026-12-31T19:44:17.121903+00:00",
++  "summary": {
++    "key": "TOTAL",
++    "decisions": 6,
++    "allocated": 6,
++    "matured": 1,
++    "pending": 5,
++    "win_rate": 0.0,
++    "avg_return": 0.0,
++    "deployed_usd": 36.0,
++    "pnl_usd": 0.0,
++    "return_on_deployed_pct": 0.0,
++    "scans": 1,
++    "sandbox": false,
++    "equity": 1000.0,
++    "mode": "BALANCED",
++    "exit_simulation": {
++      "key": "TOTAL",
++      "simulated": 1,
++      "target_hits": 0,
++      "stop_hits": 0,
++      "hold_exits": 1,
++      "target_rate": 0.0,
++      "stop_rate": 0.0,
++      "avg_sim_return": 0.0,
++      "sim_pnl_usd": 0.0
++    },
++    "exit_simulation_note": "Close-only simulation uses matured 7/30/90d terminal returns. It does not yet know intraperiod high/low path."
++  },
++  "profile_used": {
++    "max_position_pct": 0.08,
++    "max_single_name_risk_pct": 0.0125,
++    "max_gross_deployment_pct": 0.35,
++    "max_sector_deployment_pct": 0.25,
++    "accumulate_score": 70,
++    "accumulate_rr": 1.8,
++    "starter_score": 58,
++    "starter_rr": 1.3,
++    "watch_score": 45
++  },
++  "ruleset": {
++    "ruleset_id": "synthetic-review",
++    "name": "Synthetic",
++    "active": null
++  },
++  "profile_overrides": {},
++  "basis_counts": {
++    "7d": 1
++  },
++  "outcome_join_counts": {
++    "AMBIGUOUS_RETURN_IDENTITY": 1,
++    "MISSING_EXACT_RETURN": 3,
++    "EXACT_STRATEGY_RETURN": 1,
++    "EXACT_RETURN_UNAVAILABLE": 1
++  },
++  "action_stats": [
++    {
++      "key": "STARTER",
++      "decisions": 6,
++      "allocated": 6,
++      "matured": 1,
++      "pending": 5,
++      "win_rate": 0.0,
++      "avg_return": 0.0,
++      "deployed_usd": 36.0,
++      "pnl_usd": 0.0,
++      "return_on_deployed_pct": 0.0
++    }
++  ],
++  "sector_stats": [
++    {
++      "key": "TECH",
++      "decisions": 6,
++      "allocated": 6,
++      "matured": 1,
++      "pending": 5,
++      "win_rate": 0.0,
++      "avg_return": 0.0,
++      "deployed_usd": 36.0,
++      "pnl_usd": 0.0,
++      "return_on_deployed_pct": 0.0
++    }
++  ],
++  "ratchet_stats": [
++    {
++      "key": "OFF",
++      "decisions": 6,
++      "allocated": 6,
++      "matured": 1,
++      "pending": 5,
++      "win_rate": 0.0,
++      "avg_return": 0.0,
++      "deployed_usd": 36.0,
++      "pnl_usd": 0.0,
++      "return_on_deployed_pct": 0.0
++    }
++  ],
++  "exit_simulation_by_ratchet": [
++    {
++      "key": "OFF",
++      "simulated": 1,
++      "target_hits": 0,
++      "stop_hits": 0,
++      "hold_exits": 1,
++      "target_rate": 0.0,
++      "stop_rate": 0.0,
++      "avg_sim_return": 0.0,
++      "sim_pnl_usd": 0.0
++    }
++  ],
++  "sample_decisions": [
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "DUP",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": null,
++      "outcome_basis": null,
++      "outcome_join_status": "AMBIGUOUS_RETURN_IDENTITY",
++      "sim_exit": null
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "WRONG",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": null,
++      "outcome_basis": null,
++      "outcome_join_status": "MISSING_EXACT_RETURN",
++      "sim_exit": null
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "LEGACY",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": null,
++      "outcome_basis": null,
++      "outcome_join_status": "MISSING_EXACT_RETURN",
++      "sim_exit": null
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "GOOD",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": 0.0,
++      "outcome_basis": "7d",
++      "outcome_join_status": "EXACT_STRATEGY_RETURN",
++      "sim_exit": {
++        "exit_reason": "HOLD_TO_BASIS",
++        "sim_return_pct": 0.0,
++        "terminal_return_pct": 0.0,
++        "basis": "7d",
++        "ratchet_level": 0,
++        "active_stop_pct": -10.0,
++        "active_target_pct": 20.0,
++        "method": "close_only_terminal_return"
++      }
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "BAD",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": null,
++      "outcome_basis": null,
++      "outcome_join_status": "EXACT_RETURN_UNAVAILABLE",
++      "sim_exit": null
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "MISS",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": null,
++      "outcome_basis": null,
++      "outcome_join_status": "MISSING_EXACT_RETURN",
++      "sim_exit": null
++    }
++  ],
++  "research_replay": {
++    "method": "frozen PM decisions joined to a single explicit 7-trading-session outcome; repeated ticker/strategy sightings collapsed by inactivity gap",
++    "outcome_horizon": "7_trading_sessions",
++    "limitations": [
++      "seven sessions is a standardized diagnostic, not a substitute for each strategy's intended lifecycle horizon",
++      "close-to-close returns do not establish intraday stop, target, ratchet, or limit-order fill order",
++      "options strategy results are underlying returns until contract-level outcomes exist",
++      "episode reset is a conservative inactivity approximation until explicit lifecycle exits are persisted"
++    ],
++    "episode_gap_calendar_days": 5,
++    "overall_raw_sightings": {
++      "observations": 6,
++      "matured": 1,
++      "excluded": {
++        "missing_return": 5
++      },
++      "mean_return_pct": 0.0,
++      "median_return_pct": 0.0,
++      "win_rate": 0.0,
++      "p10_return_pct": 0.0,
++      "p90_return_pct": 0.0,
++      "stdev_return_pct": 0.0,
++      "ci95_mean_return_pct": null,
++      "mean_benchmark_return_pct": 0.0,
++      "mean_alpha_pct": 0.0
++    },
++    "overall_episode_deduped": {
++      "observations": 6,
++      "matured": 1,
++      "excluded": {
++        "missing_return": 5
++      },
++      "mean_return_pct": 0.0,
++      "median_return_pct": 0.0,
++      "win_rate": 0.0,
++      "p10_return_pct": 0.0,
++      "p90_return_pct": 0.0,
++      "stdev_return_pct": 0.0,
++      "ci95_mean_return_pct": null,
++      "mean_benchmark_return_pct": 0.0,
++      "mean_alpha_pct": 0.0
++    },
++    "overall_quality_qualified": {
++      "observations": 6,
++      "matured": 1,
++      "excluded": {
++        "missing_return": 5
++      },
++      "mean_return_pct": 0.0,
++      "median_return_pct": 0.0,
++      "win_rate": 0.0,
++      "p10_return_pct": 0.0,
++      "p90_return_pct": 0.0,
++      "stdev_return_pct": 0.0,
++      "ci95_mean_return_pct": null,
++      "mean_benchmark_return_pct": 0.0,
++      "mean_alpha_pct": 0.0
++    },
++    "quality_exclusion_counts": {},
++    "by_strategy": [
++      {
++        "strategy_id": "CORE",
++        "raw_sightings": {
++          "observations": 6,
++          "matured": 1,
++          "excluded": {
++            "missing_return": 5
++          },
++          "mean_return_pct": 0.0,
++          "median_return_pct": 0.0,
++          "win_rate": 0.0,
++          "p10_return_pct": 0.0,
++          "p90_return_pct": 0.0,
++          "stdev_return_pct": 0.0,
++          "ci95_mean_return_pct": null,
++          "mean_benchmark_return_pct": 0.0,
++          "mean_alpha_pct": 0.0
++        },
++        "episode_deduped": {
++          "observations": 6,
++          "matured": 1,
++          "excluded": {
++            "missing_return": 5
++          },
++          "mean_return_pct": 0.0,
++          "median_return_pct": 0.0,
++          "win_rate": 0.0,
++          "p10_return_pct": 0.0,
++          "p90_return_pct": 0.0,
++          "stdev_return_pct": 0.0,
++          "ci95_mean_return_pct": null,
++          "mean_benchmark_return_pct": 0.0,
++          "mean_alpha_pct": 0.0
++        },
++        "episode_quality_qualified": {
++          "observations": 6,
++          "matured": 1,
++          "excluded": {
++            "missing_return": 5
++          },
++          "mean_return_pct": 0.0,
++          "median_return_pct": 0.0,
++          "win_rate": 0.0,
++          "p10_return_pct": 0.0,
++          "p90_return_pct": 0.0,
++          "stdev_return_pct": 0.0,
++          "ci95_mean_return_pct": null,
++          "mean_benchmark_return_pct": 0.0,
++          "mean_alpha_pct": 0.0
++        },
++        "episode_count": 6,
++        "replayable_episode_count": 6
++      }
++    ]
++  }
++}
