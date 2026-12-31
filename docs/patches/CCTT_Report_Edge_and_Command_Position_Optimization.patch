@@ -1,0 +1,475 @@
+diff --git a/backend/services/edge_dashboard.py b/backend/services/edge_dashboard.py
+--- a/backend/services/edge_dashboard.py
++++ b/backend/services/edge_dashboard.py
+@@ -80,15 +80,8 @@
+     ]
+ 
+ 
+-async def overview() -> dict[str, Any]:
+-    from . import case_court, data_truth, options_desk, pnl_tracker
+-
+-    truth = await data_truth.overview(force_refresh=False, persist=False)
+-    rows = await pnl_tracker.signals_tracker_summary(limit=500)
+-    options = await options_desk.candidates()
+-    court = await case_court.latest()
+-    matured = [r for r in rows if r.get("gain_pct") is not None]
+-    gains = [_num(r.get("gain_pct")) for r in matured]
++def _mark_edge_summary(gains: list[float]) -> dict[str, Any]:
++    """Legacy operational mark-sample summary, not closed trade performance."""
+     wins = sum(1 for v in gains if v > 0)
+     losses = sum(1 for v in gains if v < 0)
+     avg_win = _avg([v for v in gains if v > 0])
+@@ -96,6 +89,37 @@
+     expectancy = round((wins / max(1, len(gains)) * avg_win) + (losses / max(1, len(gains)) * avg_loss), 3)
+     sample_grade = "ENOUGH_TO_TRUST" if len(gains) >= 100 else "BUILDING_SAMPLE" if len(gains) >= 30 else "TOO_EARLY"
+     alpha_grade = "POSITIVE" if expectancy > 0 and len(gains) >= 30 else "UNPROVEN"
++    return {
++        "sample_grade": sample_grade, "alpha_grade": alpha_grade, "sample": len(gains),
++        "win_rate": round(wins / max(1, len(gains)) * 100, 2),
++        "avg_return_pct": _avg(gains), "avg_win_pct": avg_win, "avg_loss_pct": avg_loss,
++        "expectancy_pct": expectancy, "wins": wins, "losses": losses,
++    }
++
++
++async def scan_report_edge() -> dict[str, Any]:
++    """Only the edge field consumed by the existing scan-report renderer.
++
++    It already reads QC and gate before this projection. Do not run another
++    truth/PM/options/court dashboard (unused by this renderer), or reconstruct
++    unused hold/option projections. No new price source or execution effect.
++    Other operational/dashboard callers keep overview() unchanged.
++    """
++    from . import pnl_tracker
++
++    gains = await pnl_tracker.signal_mark_gain_sample(limit=500)
++    return {"edge": _mark_edge_summary([_num(value) for value in gains])}
++
++
++async def overview() -> dict[str, Any]:
++    from . import case_court, data_truth, options_desk, pnl_tracker
++
++    truth = await data_truth.overview(force_refresh=False, persist=False)
++    rows = await pnl_tracker.signals_tracker_summary(limit=500)
++    options = await options_desk.candidates()
++    court = await case_court.latest()
++    matured = [r for r in rows if r.get("gain_pct") is not None]
++    gains = [_num(r.get("gain_pct")) for r in matured]
+ 
+     opt_rows = options.get("candidates") or []
+     court_rows = court.get("trials") or []
+@@ -132,18 +156,7 @@
+     return {
+         "ok": True,
+         "truth": truth,
+-        "edge": {
+-            "sample_grade": sample_grade,
+-            "alpha_grade": alpha_grade,
+-            "sample": len(gains),
+-            "win_rate": round(wins / max(1, len(gains)) * 100, 2),
+-            "avg_return_pct": _avg(gains),
+-            "avg_win_pct": avg_win,
+-            "avg_loss_pct": avg_loss,
+-            "expectancy_pct": expectancy,
+-            "wins": wins,
+-            "losses": losses,
+-        },
++        "edge": _mark_edge_summary(gains),
+         "buckets": {
+             "sector": _bucket_stats(matured, "sector")[:12],
+             "strategy": _bucket_stats(matured, "options_strategy")[:12],
+diff --git a/backend/services/pnl_tracker.py b/backend/services/pnl_tracker.py
+--- a/backend/services/pnl_tracker.py
++++ b/backend/services/pnl_tracker.py
+@@ -1116,6 +1116,27 @@
+             "risk_level": r.get("first_risk_level"),
+         })
+     return out
++
++
++async def signal_mark_gain_sample(limit: int = 500) -> list[float]:
++    """Same current-mark gain sample as signals_tracker_summary, no hold projection.
++
++    Scan reports consume only present gain_pct values, not rolling hold-window
++    history, option-premium proxies or per-row research details. Keep the
++    identical bounded first-seen order and batch price call (including duplicate
++    tickers), and do not infer a realized/locked return or fill.
++    """
++    rows = await get_db().signal_first_seen.find({}, {"_id": 0}).sort("first_seen_date", -1).to_list(limit)
++    tickers = [r["ticker"] for r in rows]
++    if not tickers:
++        return []
++    current_prices = await pricer.batch_latest_closes(tickers)
++    gains = []
++    for row in rows:
++        entry, current = row.get("first_seen_price"), current_prices.get(row["ticker"])
++        if entry and current and entry > 0:
++            gains.append(round((current - entry) / entry * 100, 2))
++    return gains
+ 
+ 
+ async def options_alpha_gap_summary(limit: int = 300, threshold_pct: float = 100.0) -> dict[str, Any]:
+diff --git a/backend/services/telegram_events.py b/backend/services/telegram_events.py
+--- a/backend/services/telegram_events.py
++++ b/backend/services/telegram_events.py
+@@ -579,7 +579,15 @@
+         alignment_notes.append("strategy_screeners_scan_mismatch")
+     qc = await data_quality.overview(force_refresh=False, record_event=False)
+     gate = await execution_gate.overview(force_refresh=False)
+-    edge = await edge_dashboard.overview()
++    # Full-cycle scans already carry the exact PM/options/strategy packets.
++    # Only this aligned consolidated report can elide unconsumed dashboard
++    # work. Legacy/manual/incomplete reports retain their established path.
++    full_report = (str(scan.get("telegram_report_variant") or "").strip().lower() == "full_terminal"
++                   and not alignment_notes and not scan.get("lock_lost")
++                   and all(isinstance(scan.get(key), dict) and scan[key].get("ok") is not False
++                           for key in ("pm_payload", "strategy_payload", "options_payload"))
++                   and _same_scan(scan["options_payload"].get("scan_finished_at"), scan.get("finished_at")))
++    edge = await (edge_dashboard.scan_report_edge() if full_report else edge_dashboard.overview())
+     options = scan.get("options_payload")
+     if not isinstance(options, dict):
+         options = await options_desk.candidates()
+diff --git a/backend/tests/test_scan_report_edge_j124.py b/backend/tests/test_scan_report_edge_j124.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_scan_report_edge_j124.py
+@@ -0,0 +1,208 @@
++"""Actual scan report/dispatch path with synthetic retained data and no network."""
++import asyncio
++from collections import Counter
++from copy import deepcopy
++from datetime import date,timedelta
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import (telegram_events as te, edge_dashboard as edge, pnl_tracker as pt,
++                      data_quality, execution_gate, data_truth, options_desk, case_court,
++                      terminal_cycle, advisory_locks, spread_watch, equity_shadow_lab)
++from test_claude_audit_lock_reporting import cycle_case # noqa:F401
++
++
++class FirstSeen:
++    def __init__(self, rows, *, delay=0):
++        self.rows=rows
++        self.calls=[]
++        self.delay=delay
++
++    def find(self, query, projection):
++        self.calls.append((query,projection))
++        class Cursor:
++            def __init__(self, owner, rows):self.owner=owner;self.rows=rows
++            def sort(self,key,direction):
++                assert key=="first_seen_date" and direction==-1
++                self.rows.sort(key=lambda r:r.get(key) or "",reverse=True)
++                return self
++            async def to_list(self,n):
++                if self.owner.delay:await asyncio.sleep(self.owner.delay)
++                return deepcopy(self.rows[:n])
++        return Cursor(self,[r for r in self.rows if not query or r.get("ticker")==query.get("ticker")])
++
++
++def records(n):
++    # Ordered source dates, mixed positive/negative/flat/missing marks and
++    # duplicate tickers; same 500 cap and duplicate input order preserved.
++    rows=[];prices={}
++    for i in range(n):
++        ticker=f"A{i if i%17 else max(0,i-1)}"
++        entry=10+i%3
++        current=(entry*1.2 if i%5==1 else entry*.9 if i%5==2 else entry if i%5==3 else None)
++        prices[ticker]=current
++        rows.append({"ticker":ticker,"first_seen_date":(date(2026,11,30)-timedelta(days=i%100)).isoformat(),
++                     "first_seen_price":entry,"recommended_hold_days":30 if i%2 else 10,
++                     "first_signals":["MOMENTUM_STACK"],"first_options_premium":2,"first_options_delta":.4,
++                     "first_options_strategy":"CALL","first_options_contract":{"type":"call"}})
++    return rows,prices
++
++
++def scan():
++    t="2026-12-30T13:00:00+00:00"
++    return {"finished_at":t,"triggered_by":"scheduler","telegram_report_variant":"full_terminal",
++            "results":[{"ticker":"AAA","signal_score":10}],"freshness":{},
++            "pm_payload":{"scan_finished_at":t,"recommendations":[]},
++            "strategy_payload":{"scan_finished_at":t,"summary":{},"candidates":[]},
++            "options_payload":{"scan_finished_at":t,"summary":{},"candidates":[]}}
++
++
++def setup(monkeypatch,n,*,delay=0,fail=None,marks=True):
++    data,prices=records(n);first=FirstSeen(data,delay=delay)
++    monkeypatch.setattr(pt,"get_db",lambda:SimpleNamespace(signal_first_seen=first))
++    price=AsyncMock(return_value=prices if marks else {},side_effect=fail)
++    monkeypatch.setattr(pt.pricer,"batch_latest_closes",price)
++    calls={}
++    for mod,name,response in (
++        (data_quality,"overview",{"summary":{"blockers":0},"trading_gate":{"decision":"ALLOW"}}),
++        (execution_gate,"overview",{"decision":"PASS","truth_grade":"B"}),
++        (data_truth,"overview",{}),(options_desk,"candidates",{}),(case_court,"latest",{}),
++        (te,"_new_scan_tickers",{"count":1,"display":["AAA"],"tickers":["AAA"],"truncated":0}),
++        (te,"_scan_report_dedupe_reason",None),(te,"emit_event",{"fingerprint":"offline-report","severity":"info"}),
++        (te,"_recently_sent",False),(te,"_send",True),(te,"_record_delivery",None),(te,"log_activity",None)):
++        m=AsyncMock(return_value=response);monkeypatch.setattr(mod,name,m)
++        calls[(mod.__name__,name)]=m
++    return first,price,calls
++
++
++def metrics(first,price,calls):
++    return {"primary_reads":sum(q=={} for q,_ in first.calls),
++            "hold_reads":sum(bool(q) for q,_ in first.calls),
++            "batch_calls":price.await_count,
++            "batch_tickers":deepcopy(price.call_args.args[0]) if price.await_count else [],
++            "truth":calls[(data_truth.__name__,"overview")].await_count,
++            "edge_options":calls[(options_desk.__name__,"candidates")].await_count,
++            "court":calls[(case_court.__name__,"latest")].await_count,
++            "qc":calls[(data_quality.__name__,"overview")].await_count,
++            "gate":calls[(execution_gate.__name__,"overview")].await_count,
++            "send":calls[(te.__name__,"_send")].await_count,
++            "sent_text":calls[(te.__name__,"_send")].call_args.args[0] if calls[(te.__name__,"_send")].await_count else None,
++            "delivery":calls[(te.__name__,"_record_delivery")].await_count,
++            "record_delivery_args":calls[(te.__name__,"_record_delivery")].call_args if calls[(te.__name__,"_record_delivery")].await_count else None}
++
++
++async def run(m,n,*,legacy=False,data=None,delay=0,fail=None,marks=True,duplicate=False):
++    first,price,calls=setup(m,n,delay=delay,fail=fail,marks=marks)
++    if legacy:m.setattr(edge,"scan_report_edge",edge.overview)
++    if duplicate:calls[(te.__name__,"_scan_report_dedupe_reason")].return_value="same_scan_already_sent"
++    result=await te.dispatch_scan_report(data or scan())
++    return result,metrics(first,price,calls)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("n",[0,1,84,500,501])
++async def test_exact_actual_dispatch_report_and_provider_request_order(monkeypatch,n):
++    with monkeypatch.context() as m:old,a=await run(m,n,legacy=True)
++    with monkeypatch.context() as m:new,b=await run(m,n)
++    assert old==new
++    samples=min(n,500)
++    assert a["primary_reads"]==b["primary_reads"]==1
++    assert a["hold_reads"]==samples and b["hold_reads"]==0
++    assert a["batch_calls"]==b["batch_calls"]==bool(n)
++    assert a["batch_tickers"]==b["batch_tickers"]
++    assert a["truth"]==a["edge_options"]==a["court"]==1
++    assert b["truth"]==b["edge_options"]==b["court"]==0
++    assert a["qc"]==b["qc"]==a["gate"]==b["gate"]==1
++    assert a["send"]==b["send"]==a["delivery"]==b["delivery"]==1
++    assert a["sent_text"]==b["sent_text"] and a["record_delivery_args"]==b["record_delivery_args"]
++
++
++@pytest.mark.asyncio
++async def test_missing_prices_preserve_legacy_sample_and_dedupe(monkeypatch):
++    with monkeypatch.context() as m:old,a=await run(m,84,legacy=True,marks=False,duplicate=True)
++    with monkeypatch.context() as m:new,b=await run(m,84,marks=False,duplicate=True)
++    assert old==new and new["deduped"] and new["summary"]["edge"]["sample"]==0
++    assert a["send"]==b["send"]==a["delivery"]==b["delivery"]==0
++    assert a["batch_tickers"]==b["batch_tickers"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("legacy",[False,True])
++async def test_price_failure_not_replaced_by_empty_or_sent_report(monkeypatch,legacy):
++    first,price,calls=setup(monkeypatch,84,fail=RuntimeError("offline price failed"))
++    if legacy:monkeypatch.setattr(edge,"scan_report_edge",edge.overview)
++    with pytest.raises(RuntimeError,match="offline price failed"):await te.dispatch_scan_report(scan())
++    assert price.await_count==1
++    calls[(te.__name__,"_send")].assert_not_awaited()
++    calls[(te.__name__,"_record_delivery")].assert_not_awaited()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("kind",["manual","mismatch","options_mismatch","lock_lost","failed_packet","failed_options","missing_options"])
++async def test_non_aligned_or_manual_reports_keep_incumbent_dashboard(monkeypatch,kind):
++    data=scan()
++    if kind=="manual":data.update(telegram_report_variant=None,triggered_by="admin_dashboard")
++    elif kind=="mismatch":data["pm_payload"]["scan_finished_at"]="2026-12-29T13:00:00+00:00"
++    elif kind=="options_mismatch":data["options_payload"]["scan_finished_at"]="2026-12-29T13:00:00+00:00"
++    elif kind=="lock_lost":data["lock_lost"]=True
++    elif kind=="failed_packet":data["strategy_payload"]["ok"]=False
++    elif kind=="failed_options":data["options_payload"]["ok"]=False
++    else:data.pop("options_payload")
++    r,m=await run(monkeypatch,84,data=data)
++    assert m["truth"]==m["court"]==1 and m["hold_reads"]==84
++    assert m["edge_options"]==(2 if kind=="missing_options" else 1)
++
++
++@pytest.mark.asyncio
++async def test_actual_full_cycle_report_await_holds_lease_after_execution(cycle_case,monkeypatch):
++    db,equity,options,funnel,retry,report=cycle_case
++    entered,finish=asyncio.Event(),asyncio.Event()
++    async def dispatch(_scan):
++        entered.set()
++        await finish.wait()
++        return {"sent":True}
++    report.side_effect=dispatch
++    lease=SimpleNamespace(healthy=AsyncMock(return_value=True),release=AsyncMock())
++    monkeypatch.setattr(advisory_locks,"try_acquire",AsyncMock(return_value=lease))
++    monkeypatch.setattr(terminal_cycle,"_FULL_SCAN_LOCK",asyncio.Lock())
++    monkeypatch.setattr(spread_watch,"capture",AsyncMock(return_value={}))
++    monkeypatch.setattr(equity_shadow_lab,"capture",AsyncMock(return_value={}))
++    first=asyncio.create_task(terminal_cycle.run_full_terminal_scan("offline-first"))
++    try:
++        await asyncio.wait_for(entered.wait(),timeout=3)
++        equity.assert_awaited_once();funnel.assert_awaited_once()
++        assert terminal_cycle._FULL_SCAN_LOCK.locked()
++        assert "full_cycle_finished_at" not in db.scan_results.rows[0]
++        second=await terminal_cycle.run_full_terminal_scan("offline-second")
++        assert second["skipped"] and second["reason"]=="full_terminal_scan_already_running"
++        lease.release.assert_not_awaited()
++    finally:
++        finish.set()
++        result=await first
++    assert result["ok"] and result["persisted"]
++    assert db.scan_results.rows[0]["full_cycle_finished_at"]
++    lease.release.assert_awaited_once()
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("legacy",[False,True])
++async def test_tracker_storage_failure_not_replaced_by_empty_report(monkeypatch,legacy):
++    first,price,calls=setup(monkeypatch,84)
++    monkeypatch.setattr(first,"find",lambda *args:(_ for _ in ()).throw(RuntimeError("offline tracker storage")))
++    if legacy:monkeypatch.setattr(edge,"scan_report_edge",edge.overview)
++    with pytest.raises(RuntimeError,match="offline tracker storage"):await te.dispatch_scan_report(scan())
++    price.assert_not_awaited()
++    calls[(te.__name__,"_send")].assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_nonpositive_and_missing_entry_values_preserve_measured_population(monkeypatch):
++    async def sample(m,legacy):
++        first,price,calls=setup(m,84)
++        first.rows[1]["first_seen_price"]=None
++        first.rows[2]["first_seen_price"]=0
++        first.rows[3]["first_seen_price"]=-1
++        if legacy:m.setattr(edge,"scan_report_edge",edge.overview)
++        return await te.dispatch_scan_report(scan())
++    with monkeypatch.context() as m:old=await sample(m,True)
++    with monkeypatch.context() as m:new=await sample(m,False)
++    assert old==new
+diff --git a/frontend/src/components/CommandCenterPage.jsx b/frontend/src/components/CommandCenterPage.jsx
+--- a/frontend/src/components/CommandCenterPage.jsx
++++ b/frontend/src/components/CommandCenterPage.jsx
+@@ -202,7 +202,9 @@
+     && Number.isFinite(Date.parse(value)) && now-Date.parse(value)>=0 && now-Date.parse(value)<=seconds*1000;
+ }
+ 
+-function savedPublicRow(monitor, protection, position, error, now) {
++// Validate the exact shared envelope once per projection (not across renders).
++// Each holding still checks its own quantity, status and observation clock.
++function savedPublicIndex(monitor, protection, error, now) {
+   if (error || !portfolioDisplayLoaded(monitor) || monitor.protection_unverified === true
+       || protection?.ok !== true || protection.status !== "SAVED_EVIDENCE"
+       || protection.account_status !== "MATCHED_RESPONSE"
+@@ -211,9 +213,17 @@
+       || protection.observed_at !== monitor.snapshot_at || !freshSavedStamp(protection.observed_at, now)
+       || !Array.isArray(protection.rows) || protection.count !== protection.rows.length
+       || protection.count !== monitor.equities.positions.length) return null;
+-  const key = r => typeof r?.ticker === "string" ? r.ticker.toUpperCase() : "";
+-  if (protection.rows.some(r=>!key(r)) || new Set(protection.rows.map(key)).size !== protection.rows.length) return null;
+-  const match = protection.rows.find(r => key(r) === position.symbol);
++  const index = new Map();
++  for (const row of protection.rows) {
++    const ticker = typeof row?.ticker === "string" ? row.ticker.toUpperCase() : "";
++    if (!ticker || index.has(ticker)) return null;
++    index.set(ticker, row);
++  }
++  return index;
++}
++
++function savedPublicRow(index, position, now) {
++  const match = index?.get(position.symbol);
+   if (!match || typeof match.status !== "string" || typeof match.qty !== "number"
+       || !Number.isFinite(match.qty) || Math.abs(match.qty-position.qty)>1e-8) return null;
+   if (match.status === "BROKER_ORDER_OBSERVED" &&
+@@ -232,10 +242,11 @@
+   const publicBook = monitor?.equities?.broker === "public";
+   const fallbackRows=legacyView.localAnnotations ? legacyView.rows : legacyView.rows.map(({current_stop,dist_to_stop_pct,below_stop,...row})=>row);
+   const equityRows = Array.isArray(monitor?.equities?.positions) ? monitor.equities.positions : publicBook ? [] : fallbackRows;
++  const publicIndex = publicBook && equityRows.length ? savedPublicIndex(monitor,protection,readError,now) : null;
+   const equities = equityRows.map(p => {
+     const symbol = String(p.symbol || p.ticker || "").toUpperCase();
+     const publicRow=publicBook || p.asset_class==="public_equity";
+-    const saved=publicRow && publicBook ? savedPublicRow(monitor,protection,{...p,symbol},readError,now) : null;
++    const saved=publicRow && publicBook ? savedPublicRow(publicIndex,{...p,symbol},now) : null;
+     // No field from an Alpaca paper holding (including cost or market value)
+     // can fill a missing field in a Public position. Only the same bound
+     // Public receipt can supply a saved protection observation.
+diff --git a/frontend/src/components/CommandCenterProtectionProjection.test.jsx b/frontend/src/components/CommandCenterProtectionProjection.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/CommandCenterProtectionProjection.test.jsx
+@@ -0,0 +1,79 @@
++import React,{act} from "react";
++import {createRoot} from "react-dom/client";
++import axios from "axios";
++import {displayResource} from "../hooks/useDisplayResource";
++import CommandCenterPage,{buildCommandPositions} from "./CommandCenterPage";
++import {API} from "../config";
++
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn(),defaults:{headers:{common:{}}}}));
++jest.mock("react-router-dom",()=>({Link:({to,children,...props})=><a href={to} {...props}>{children}</a>}));
++jest.mock("sonner",()=>({toast:jest.fn()}));
++jest.mock("./CrtShell",()=>({tokens:{accent:"#aaa",accent2:"#bbb",muted:"#ccc"},CrtShell:({children,headerRight})=><div>{headerRight}{children}</div>,Card:({title,children})=><section>{title}{children}</section>}));
++jest.mock("./Institutional",()=>({DataConfidenceStrip:()=>null,DataTableShell:({children})=><div>{children}</div>,SourceBadge:()=>null}));
++const now=Date.parse("2026-12-30T16:01:00Z"),stamp="2026-12-30T16:00:30Z",binding="a".repeat(64);
++const statuses=["BROKER_ORDER_OBSERVED","MONITORED_ONLY","MONITORED_LAST_TRADE_ONLY","MONITOR_BREACH_OBSERVED","BROKER_STOP_PARTIAL_QUANTITY","BROKER_STOP_QUEUED_CORE_ONLY"];
++function fixture(n,countReads=false){
++ const counts={ticker:0,symbol:0,order:0};
++ const positions=Array.from({length:n},(_,i)=>({symbol:`S${String(i).padStart(4,"0")}`,qty:(i%3)+1,asset_class:"public_equity",market_value:10+i,unrealized_pl:i-2}));
++ const orders=positions.map((p,i)=>({id:`order-${i}`,symbol:p.symbol,status:"WORKING"}));
++ const rows=positions.map((p,i)=>({ticker:p.symbol.toLowerCase(),qty:p.qty,status:statuses[i%statuses.length],native_stop_price:9+i,native_stop_qty:p.qty,order_checked_at:stamp,monitor_at:stamp})).reverse();
++ if(countReads){
++  const instrument=(row,key,counter)=>{const value=row[key];Object.defineProperty(row,key,{enumerable:true,get(){counts[counter]++;return value;}});};
++  rows.forEach(r=>instrument(r,"ticker","ticker"));positions.forEach(p=>instrument(p,"symbol","symbol"));orders.forEach(o=>instrument(o,"id","order"));
++ }
++ const equities={broker:"public",status:"OBSERVED",account:{account_identity_status:"MATCHED_RESPONSE"},positions,position_count:n,open_orders:orders,open_order_count:n,
++  membership_evidence:{scope:"RECEIVED_LISTS_ONLY",positions_status:"CONSISTENT_RECEIVED_LIST",orders_status:"CONSISTENT_RECEIVED_LIST",raw_position_count:n,normalized_position_count:n,raw_order_count:n,normalized_open_order_count:n,terminal_order_count:0}};
++ const monitor={snapshot_at:stamp,public_protection_binding:binding,equities,options:{positions:[],open_orders:[],position_count:0,open_order_count:0},totals:{positions:n},display_book_receipt:{version:1,execution_authority:false,state:"RETURNED_SCOPES",equities_observed:true,options_positions_observed:true,options_orders_observed:true,stale:false,snapshot_at:stamp}};
++ const protection={ok:true,status:"SAVED_EVIDENCE",observed_at:stamp,snapshot_binding:binding,account_status:"MATCHED_RESPONSE",count:n,rows};
++ return {monitor,protection,counts};
++}
++
++test.each([10,84,840])("actual projection has linear shared validation work for %i holdings", n=>{
++ const {monitor,protection,counts}=fixture(n,true);
++ const rows=buildCommandPositions(null,monitor,protection,false,now);
++ expect(rows.map(r=>r.public_protection_status)).toEqual(Array.from({length:n},(_,i)=>statuses[i%statuses.length]));
++ const work={...counts};
++ console.log("J124_WORK",JSON.stringify({n,work}));
++ expect(work.ticker).toBeLessThanOrEqual(2*n);
++ expect(work.symbol).toBeLessThanOrEqual(5*n);
++ expect(work.order).toBeLessThanOrEqual(n);
++});
++
++test("row-level bad quantity/native clock preserves valid neighboring evidence, binding failure or duplicate remains globally unknown",()=>{
++ const {monitor,protection}=fixture(84);const find=i=>protection.rows.find(r=>r.ticker===`s${String(i).padStart(4,"0")}`);
++ find(0).native_stop_qty=2;find(1).qty=99;find(6).order_checked_at="2026-12-30T15:59:29Z";
++ const rows=buildCommandPositions(null,monitor,protection,false,now);
++ for(const i of [0,1,6])expect(rows[i]).toMatchObject({public_protection_status:"UNVERIFIED",current_stop:null});
++ expect(rows[2].public_protection_status).toBe(statuses[2]);expect(rows[12].current_stop).toBe(21);
++ const corrupt=[{...protection,snapshot_binding:"b".repeat(64)},{...protection,rows:[...protection.rows.slice(1),protection.rows[1]]},{...protection,rows:[null,...protection.rows.slice(1)]},{...protection,rows:[{ticker:false},...protection.rows.slice(1)]}];
++ for(const p of corrupt)expect(buildCommandPositions(null,monitor,p,false,now).every(r=>r.public_protection_status==="UNVERIFIED")).toBe(true);
++ expect(buildCommandPositions(null,monitor,protection,true,now).every(r=>r.public_protection_status==="UNVERIFIED")).toBe(true);
++ expect(buildCommandPositions(null,monitor,protection,false,now+180001).every(r=>r.public_protection_status==="UNVERIFIED")).toBe(true);
++ const wrongOrder={...monitor,equities:{...monitor.equities,open_orders:[...monitor.equities.open_orders.slice(1),monitor.equities.open_orders[1]]}};
++ expect(buildCommandPositions(null,wrongOrder,protection,false,now).every(r=>r.public_protection_status==="UNVERIFIED")).toBe(true);
++});
++
++test("mounted Command Center keeps saved protection and request counts, expiry and failed refresh withhold evidence",async()=>{
++ jest.useFakeTimers();jest.setSystemTime(now);global.IS_REACT_ACT_ENVIRONMENT=true;
++ axios.defaults.headers.common.Authorization="j124-command-projection";displayResource("/j124-reset").dispose();
++ axios.get.mockReset();axios.post.mockReset();
++ const {monitor,protection}=fixture(10);const m=API+"/position_monitor/latest",p=API+"/position_monitor/public_protection";let fail=false;
++ axios.get.mockImplementation(url=>url===p&&fail?Promise.reject(new Error("synthetic outage")):Promise.resolve({data:url===m?monitor:url===p?protection:url.includes("/scan/latest")?{results:[]}:url.includes("/activity")?[]:{}}));
++ const host=document.createElement("div");document.body.append(host);const root=createRoot(host);const flush=async()=>{for(let i=0;i<120;i++)await Promise.resolve();};
++ const riskTable=()=>Array.from(host.querySelectorAll(".workspace-table-scroll,section,div")).find(e=>e.textContent.includes("SAVED NATIVE")&&e.textContent.includes("SAVED MONITOR"));
++ try{
++  await act(async()=>{root.render(<CommandCenterPage/>);await flush();});
++  expect(host.textContent).toContain("SAVED NATIVE");expect(host.textContent).toContain("SAVED MONITOR");expect(riskTable()).toBeTruthy();
++  expect(axios.get.mock.calls.filter(([url])=>url===m)).toHaveLength(1);expect(axios.get.mock.calls.filter(([url])=>url===p)).toHaveLength(1);
++  const initial=axios.get.mock.calls.length;expect(initial).toBe(14);
++  // Unrelated rerender before any expiry does not add a read.
++  await act(async()=>{root.render(<CommandCenterPage/>);await flush();});expect(axios.get).toHaveBeenCalledTimes(initial);
++  fail=true;await act(async()=>{await displayResource(p).refresh(true,2);await flush();});
++  expect(host.textContent).not.toContain("SAVED NATIVE");expect(host.textContent).toContain("STOP UNVERIFIED");
++  fail=false;await act(async()=>{await displayResource(p).refresh(true,2);await flush();});expect(host.textContent).toContain("SAVED NATIVE");
++  jest.setSystemTime(now+180001);const before=axios.get.mock.calls.length;
++  await act(async()=>{root.render(<CommandCenterPage/>);await flush();});expect(axios.get).toHaveBeenCalledTimes(before);
++  expect(host.textContent).not.toContain("SAVED NATIVE");expect(host.textContent).toContain("STOP UNVERIFIED");
++  expect(axios.post).not.toHaveBeenCalled();
++ }finally{await act(async()=>{root.unmount();await flush();});host.remove();jest.useRealTimers();}
++});
