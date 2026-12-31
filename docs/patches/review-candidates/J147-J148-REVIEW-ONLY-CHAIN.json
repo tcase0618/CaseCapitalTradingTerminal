@@ -1,0 +1,44 @@
+{
+  "kind": "REVIEW_ONLY_ORDERED_CHAIN_EXTENSION",
+  "parent_chain": {
+    "path": "docs/patches/review-candidates/J145-J146-REVIEW-ONLY-CHAIN.json",
+    "commit": "ca66e113ec5431d61810ef65ed53c5bf581ae2c2",
+    "blob": "a445c028e91541d6bffa3f9d6a81c2091d07f8bb"
+  },
+  "parent_source": "17b15d1f72e161d924ec41a4c6eaf4fbc25857a6bf54b7d6b5d724ae91876cf7",
+  "patches": [
+    {
+      "release": "J147",
+      "path": "docs/patches/review-candidates/CCTT_J147_PM_Backtest_Exact_Outcomes_REVIEW_ONLY.patch",
+      "commit": "890ce424bcaf6a635ca22627d608ab2c66eb180d",
+      "blob": "3cf2545a5c95795c29efcd42900b546ffb40e739",
+      "sha256": "73f152310e59e61b604e835d51bf9e34214be66a8ccca005ac13755fa27737dc",
+      "source_sha256": "672b49f1425952dadf662b6809ef1bd9f7c2305502100c2d7eb091fc4a5b9dd6",
+      "handoff_commit": "47fc16478673d6d7994b242cb133996a66ab8fda"
+    },
+    {
+      "release": "J148",
+      "path": "docs/patches/review-candidates/CCTT_J148_PM_Backtest_Display_Integrity_REVIEW_ONLY.patch",
+      "commit": "12c32ad0b5101eaf4098f5fe51e9ec699639b835",
+      "blob": "234e92a1ac4d4771d71158f0d90a34cf9aaabda5",
+      "sha256": "f725857f4721e6b7b4f4e4f3afa92becbd87618031ca866f2d3c6f351047e6fe",
+      "source_sha256": "30c0a1e5bcac5b048983109d2234185c3891491574657152d4fe30e870d7ef79",
+      "handoff_commit": "9315032199ce6d83d19a0c38bf0e9468b259ef90"
+    }
+  ],
+  "verified": "Both exact immutable GitHub bodies matched local UTF-8 patch bytes and independently applied from J146; J147 1019 and J148 1020-file exact source digests matched tested candidates.",
+  "validation": {
+    "backend": {
+      "passed": 5892,
+      "skipped": 16,
+      "deselected": 154,
+      "subtests": 128
+    },
+    "frontend": {
+      "passed": 1635,
+      "suites": 79,
+      "optimized_build": "compiled, source maps disabled"
+    }
+  },
+  "release_boundary": "Review only. No main/VPS or broker changes. Actual PostgreSQL and physical browser gates remain unverified."
+}
