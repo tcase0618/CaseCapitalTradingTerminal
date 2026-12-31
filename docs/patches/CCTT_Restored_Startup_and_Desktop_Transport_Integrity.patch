@@ -1,0 +1,549 @@
+diff --git a/frontend/src/components/FrontendTransportAudit.test.jsx b/frontend/src/components/FrontendTransportAudit.test.jsx
+--- a/frontend/src/components/FrontendTransportAudit.test.jsx
++++ b/frontend/src/components/FrontendTransportAudit.test.jsx
+@@ -28,16 +28,174 @@
+  for(const payload of ["<html>terminal</html>",{},null,{bot:{online:false}},{bot:{online:"true"}}])
+   expect(backendStatusConfirmed(payload)).toBe(false);
+ });
+-test("restored operator session configures authorization before any child request",async()=>{
+- sessionStorage.setItem(savedKey,JSON.stringify({mode:"operator",token:"fixture-only"}));
+- axios.get.mockImplementation(async url=>({data:url.endsWith("/status")?{bot:{online:true}}:url.endsWith("/auth/config")?{operator_login_enabled:true}:{ok:true,checklist:[]}}));
+- let seen=[];
+- function Child(){useEffect(()=>{seen.push(axios.defaults.headers.common.Authorization)},[]);return <div>Child ready</div>}
++// Exact passive diagnostic fixture: no live requests; its timestamp is bound
++// to the test clock, and it cannot confer execution authority.
++const startupDiagnostics=()=>{
++ const at=new Date().toISOString();
++ return {ok:true,readiness_basis:"TERMINAL_DATA_LOADED_ONLY",health:{generated_at:at,display_receipt:{basis:"PASSIVE_DIAGNOSTICS",execution_authority:false},database:{ok:true,latest_scan_at:at}},checklist:["backend","postgres","latest_scan"].map(key=>({key,label:key,ok:true}))};
++};
++const startupGet=async url=>({data:url.endsWith("/status")?{bot:{online:true}}:url.endsWith("/auth/config")?{cloud:true,operator_login_enabled:true}:{...startupDiagnostics()}});
++const mountStartup=async()=>{
++ const seen=[],el=document.createElement("div");document.body.append(el);const root=createRoot(el);
++ function Child(){useEffect(()=>{seen.push({token:axios.defaults.headers.common.Authorization,mode:document.body.dataset.terminalMode,previewGuard:axios.interceptors.request.use.mock.calls.at(-1)?.[0]})},[]);return <div data-testid="startup-child">Child ready</div>}
++ await act(async()=>{root.render(<StartupGate><Child/></StartupGate>);await Promise.resolve()});
++ return {seen,el,root,cleanup:async()=>{await act(async()=>root.unmount());el.remove()}};
++};
++test("restored operator has one ready mount without cosmetic wait or duplicate child requests",async()=>{
++ jest.useFakeTimers();
++ let mounted;
++ try{
++  sessionStorage.setItem(savedKey,JSON.stringify({mode:"operator",token:"fixture-only"}));
++  axios.get.mockImplementation(startupGet);
++  mounted=await mountStartup();
++  expect(mounted.el.querySelector('[data-testid="startup-child"]')).not.toBeNull();
++  expect(mounted.seen).toHaveLength(1);
++  expect(mounted.seen[0]).toMatchObject({token:"Bearer fixture-only",mode:"operator"});
++  expect(mounted.el.querySelector(".startup-launch-overlay")).toBeNull();
++  await act(async()=>{jest.advanceTimersByTime(1300);await Promise.resolve()});
++  expect(mounted.seen).toHaveLength(1);
++  expect(axios.get.mock.calls.filter(([url])=>url.endsWith("/status"))).toHaveLength(1);
++ }finally{if(mounted)await mounted.cleanup();jest.useRealTimers()}
++});
++test("restored child display read remains exactly one across former cosmetic deadline",async()=>{
++ jest.useFakeTimers();
+  const el=document.createElement("div");document.body.append(el);const root=createRoot(el);
+- await act(async()=>{root.render(<StartupGate><Child/></StartupGate>);await Promise.resolve()});
+- await act(async()=>{await new Promise(resolve=>setTimeout(resolve,1300))});
+- expect(seen.length).toBeGreaterThan(0);expect(seen.every(x=>x==="Bearer fixture-only")).toBe(true);
+- await act(async()=>root.unmount());el.remove();
++ try{
++  sessionStorage.setItem(savedKey,JSON.stringify({mode:"operator",token:"fixture-read-once"}));
++  axios.get.mockImplementation(startupGet);
++  function Child(){useEffect(()=>{axios.get("/api/fixture-child-display").catch(()=>{})},[]);return <div>Ready child</div>}
++  const count=()=>axios.get.mock.calls.filter(([u])=>u==="/api/fixture-child-display").length;
++  await act(async()=>{root.render(<StartupGate><Child/></StartupGate>);await Promise.resolve()});
++  expect(count()).toBe(1);
++  await act(async()=>{jest.advanceTimersByTime(1300);await Promise.resolve()});
++  expect(count()).toBe(1);
++ }finally{await act(async()=>root.unmount());el.remove();jest.useRealTimers()}
++});
++test("restored operator waits for actual backend confirmation without transient child mount",async()=>{
++ jest.useFakeTimers();
++ let mounted;
++ try{
++  sessionStorage.setItem(savedKey,JSON.stringify({mode:"operator",token:"fixture-delayed"}));
++  let resolveStatus;
++  const pending=new Promise(resolve=>{resolveStatus=resolve});
++  axios.get.mockImplementation(url=>url.endsWith("/status")?pending:startupGet(url));
++  mounted=await mountStartup();
++  expect(mounted.seen).toEqual([]);
++  expect(mounted.el.querySelector('[data-testid="startup-child"]')).toBeNull();
++  await act(async()=>{resolveStatus({data:{bot:{online:true}}});await pending});
++  expect(mounted.el.querySelector('[data-testid="startup-child"]')).not.toBeNull();
++  expect(mounted.seen).toHaveLength(1);
++  expect(mounted.seen[0]).toMatchObject({token:"Bearer fixture-delayed",mode:"operator"});
++ }finally{if(mounted)await mounted.cleanup();jest.useRealTimers()}
++});
++test("restored session with invalid or offline backend receipt never mounts child",async()=>{
++ jest.useFakeTimers();
++ let mounted;
++ try{
++  sessionStorage.setItem(savedKey,JSON.stringify({mode:"operator",token:"fixture-offline"}));
++  axios.get.mockImplementation(async url=>url.endsWith("/status")?{data:{bot:{online:"true"}}}:startupGet(url));
++  mounted=await mountStartup();
++  await act(async()=>{jest.advanceTimersByTime(1300);await Promise.resolve()});
++  expect(mounted.seen).toEqual([]);
++  expect(mounted.el.querySelector('[data-testid="startup-child"]')).toBeNull();
++  expect(mounted.el.textContent).toContain("OFFLINE");
++ }finally{if(mounted)await mounted.cleanup();jest.useRealTimers()}
++});
++test("restored preview mounts once after read-only interceptor is installed",async()=>{
++ jest.useFakeTimers();
++ let mounted;
++ try{
++  axios.interceptors.request.use.mockClear();
++  sessionStorage.setItem(savedKey,JSON.stringify({mode:"preview",name:"FIXTURE PREVIEW"}));
++  axios.get.mockImplementation(startupGet);
++  mounted=await mountStartup();
++  expect(mounted.seen).toHaveLength(1);
++  expect(mounted.el.querySelector('[data-testid="startup-child"]')).not.toBeNull();
++  expect(mounted.seen[0]).toMatchObject({mode:"preview",token:undefined});
++  const guard=mounted.seen[0].previewGuard;
++  expect(typeof guard).toBe("function");
++  await expect(guard({method:"post",url:"/api/fixture-mutation"})).rejects.toThrow(/read-only/);
++  expect(guard({method:"get",url:"/api/fixture-read"})).toEqual({method:"get",url:"/api/fixture-read"});
++  await act(async()=>{jest.advanceTimersByTime(1300);await Promise.resolve()});
++  expect(mounted.seen).toHaveLength(1);
++ }finally{if(mounted)await mounted.cleanup();jest.useRealTimers()}
++});
++test("fresh accepted operator login preserves animation without early child mount",async()=>{
++ jest.useFakeTimers();let mounted;
++ const oldCrypto=Object.getOwnPropertyDescriptor(global,"crypto");
++ try{
++  Object.defineProperty(global,"crypto",{configurable:true,value:{}});
++  axios.get.mockImplementation(startupGet);
++  axios.post.mockResolvedValue({data:{token:"fixture-new-operator",name:"FIXTURE"}});
++  mounted=await mountStartup();
++  const open=Array.from(mounted.el.querySelectorAll("button")).find(x=>x.textContent.includes("OPEN TERMINAL"));
++  expect(open.disabled).toBe(false);
++  await act(async()=>{open.click()});
++  const input=mounted.el.querySelector('input[type="password"]');
++  await act(async()=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(input,"fixture-code");input.dispatchEvent(new Event("input",{bubbles:true}))});
++  await act(async()=>{mounted.el.querySelector("form").dispatchEvent(new Event("submit",{bubbles:true,cancelable:true}));await Promise.resolve()});
++  expect(axios.post).toHaveBeenCalledWith(expect.stringContaining("/auth/login"),{code:"fixture-code"},expect.anything());
++  expect(mounted.el.querySelector(".startup-launch-overlay")).not.toBeNull();
++  expect(mounted.seen).toEqual([]);
++  await act(async()=>{jest.advanceTimersByTime(1199);await Promise.resolve()});
++  expect(mounted.seen).toEqual([]);
++  await act(async()=>{jest.advanceTimersByTime(1);await Promise.resolve()});
++  expect(mounted.el.querySelector('[data-testid="startup-child"]')).not.toBeNull();
++  expect(mounted.seen).toHaveLength(1);
++  expect(mounted.seen[0]).toMatchObject({token:"Bearer fixture-new-operator",mode:"operator"});
++ }finally{if(mounted)await mounted.cleanup();if(oldCrypto)Object.defineProperty(global,"crypto",oldCrypto);else delete global.crypto;jest.useRealTimers()}
++});
++test("fresh accepted preview retains launch animation and installs read-only guard before one mount",async()=>{
++ jest.useFakeTimers();let mounted;
++ const oldCrypto=Object.getOwnPropertyDescriptor(global,"crypto"),oldEncoder=global.TextEncoder;
++ try{
++  // Return an existing preview-only digest from synthetic WebCrypto, not a server
++  // credential or real login. The UI still follows actual preview POST/response.
++  const previewDigest="5ca4f03a02ff51515ab63f01d5c18414b50283687bcb21113d555b92b966f012";
++  const digest=Uint8Array.from(previewDigest.match(/../g).map(x=>parseInt(x,16))).buffer;
++  Object.defineProperty(global,"crypto",{configurable:true,value:{subtle:{digest:jest.fn(async()=>digest)}}});
++  global.TextEncoder=require("util").TextEncoder;
++  axios.interceptors.request.use.mockClear();
++  axios.get.mockImplementation(startupGet);
++  axios.post.mockResolvedValue({data:{ok:true}});
++  mounted=await mountStartup();
++  const open=Array.from(mounted.el.querySelectorAll("button")).find(x=>x.textContent.includes("OPEN TERMINAL"));
++  await act(async()=>{open.click()});
++  const input=mounted.el.querySelector('input[type="password"]');
++  await act(async()=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(input,"synthetic-preview-fixture");input.dispatchEvent(new Event("input",{bubbles:true}))});
++  await act(async()=>{mounted.el.querySelector("form").dispatchEvent(new Event("submit",{bubbles:true,cancelable:true}));await Promise.resolve()});
++  expect(axios.post).toHaveBeenCalledWith(expect.stringContaining("/auth/preview"),{code:"synthetic-preview-fixture"},expect.anything());
++  expect(mounted.el.querySelector(".startup-launch-overlay")).not.toBeNull();
++  expect(mounted.seen).toEqual([]);
++  await act(async()=>{jest.advanceTimersByTime(1200);await Promise.resolve()});
++  expect(mounted.el.querySelector('[data-testid="startup-child"]')).not.toBeNull();
++  expect(mounted.seen).toHaveLength(1);
++  expect(mounted.seen[0]).toMatchObject({mode:"preview",token:undefined});
++  await expect(mounted.seen[0].previewGuard({method:"post",url:"/api/fixture-mutation"})).rejects.toThrow(/read-only/);
++ }finally{
++  if(mounted)await mounted.cleanup();
++  if(oldCrypto)Object.defineProperty(global,"crypto",oldCrypto);else delete global.crypto;
++  global.TextEncoder=oldEncoder;
++  jest.useRealTimers();
++ }
++});
++test("operator session expiry removes the workspace and returns to login",async()=>{
++ jest.useFakeTimers();let mounted;
++ try{
++  axios.interceptors.response.use.mockClear();
++  sessionStorage.setItem(savedKey,JSON.stringify({mode:"operator",token:"fixture-expired"}));
++  axios.get.mockImplementation(startupGet);
++  mounted=await mountStartup();
++  expect(mounted.el.querySelector('[data-testid="startup-child"]')).not.toBeNull();
++  const reject=axios.interceptors.response.use.mock.calls.at(-1)[1];
++  const failure={response:{status:403,data:{detail:"Operator session required"}}};
++  await act(async()=>{try{await reject(failure)}catch{}});
++  expect(mounted.el.querySelector('[data-testid="startup-child"]')).toBeNull();
++  expect(sessionStorage.getItem(savedKey)).toBeNull();
++  expect(axios.defaults.headers.common.Authorization).toBeUndefined();
++  expect(mounted.el.textContent).toContain("Operator session expired");
++  expect(mounted.el.querySelector(".startup-launch-overlay")).toBeNull();
++ }finally{if(mounted)await mounted.cleanup();jest.useRealTimers()}
+ });
+ test.each([{ok:false,reason:"provider unavailable"},{ok:false},{ok:false,reason:"DB offline",positions:[]}])("soft failure retains last successful value and timestamp: %p",async payload=>{
+  const r=displayResource("/audit-soft-"+serial++);
+diff --git a/frontend/src/components/StartupGate.jsx b/frontend/src/components/StartupGate.jsx
+--- a/frontend/src/components/StartupGate.jsx
++++ b/frontend/src/components/StartupGate.jsx
+@@ -47,6 +47,16 @@
+   const [backend, setBackend] = useState({ state: "checking", message: "Checking backend link" });
+   const [bootChecks, setBootChecks] = useState([]);
+   const [launching, setLaunching] = useState(false);
++  // Only an explicitly accepted new login gets the cosmetic launch overlay.
++  // A restored session still waits for its transport identity and actual backend
++  // confirmation, but does not mount/unmount the workspace for an animation.
++  const interactiveLaunchSession = useRef(null);
++  const beginInteractiveSession = nextSession => {
++    writeSession(nextSession);
++    interactiveLaunchSession.current = nextSession;
++    setLaunching(true);
++    setSession(nextSession);
++  };
+   const autoBootAttempted = useRef(false);
+ 
+   const isDesktop = useMemo(() => Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__), []);
+@@ -91,6 +101,8 @@
+             readSession()?.mode === "operator") {
+           sessionStorage.removeItem(SESSION_KEY);
+           configureTerminalSession(null);
++          interactiveLaunchSession.current = null;
++          setLaunching(false);
+           setSession(null);
+           setBootOpened(true);
+           setMode("login");
+@@ -148,13 +160,15 @@
+   }, [backend.state, forceBoot, usesLocalDesktopBackend]);
+ 
+   useEffect(() => {
+-    if (!sessionReady) return;
+-    setLaunching(true);
++    if (!sessionReady || !launching) return;
+     const id = setTimeout(() => setLaunching(false), 1200);
+     return () => clearTimeout(id);
+-  }, [sessionReady]);
+-
+-  if (sessionReady && !launching && backend.state !== "offline") {
++  }, [sessionReady, launching]);
++
++  const backendReadyForWorkspace = interactiveLaunchSession.current === session
++    ? backend.state !== "offline"
++    : backend.state === "online";
++  if (sessionReady && !launching && backendReadyForWorkspace) {
+     return children;
+   }
+ 
+@@ -191,8 +205,7 @@
+       localStorage.setItem(AUTH_KEY, JSON.stringify(nextAuth));
+       setAuth(nextAuth);
+       const nextSession = { mode: "operator", name: nextAuth.name, local: true };
+-      writeSession(nextSession);
+-      setSession(nextSession);
++      beginInteractiveSession(nextSession);
+       return;
+     }
+ 
+@@ -200,8 +213,7 @@
+       try {
+         const { data } = await axios.post(`${API}/auth/login`, { code: normalizedCode }, { timeout: 8000 });
+         const nextSession = { mode: "operator", token: data.token, name: data.name || "CASE CAPITAL OPERATOR" };
+-        writeSession(nextSession);
+-        setSession(nextSession);
++        beginInteractiveSession(nextSession);
+         if (backend.state === "checking") {
+           setBackend({ state: "online", message: "Access verified. Backend sync continuing in terminal." });
+         }
+@@ -219,8 +231,7 @@
+         return;
+       }
+       const nextSession = { mode: "operator", name: auth.name || "CASE CAPITAL OPERATOR", local: true };
+-      writeSession(nextSession);
+-      setSession(nextSession);
++      beginInteractiveSession(nextSession);
+     }
+     if (backend.state === "checking") {
+       setBackend({ state: "online", message: "Access verified. Backend sync continuing in terminal." });
+@@ -232,8 +243,7 @@
+     try {
+       await axios.post(`${API}/auth/preview`, { code: previewCode }, { timeout: 6000 });
+       const nextSession = { mode: "preview", name: "CASE CAPITAL PREVIEW" };
+-      writeSession(nextSession);
+-      setSession(nextSession);
++      beginInteractiveSession(nextSession);
+       if (backend.state === "checking") {
+         setBackend({ state: "online", message: "Preview mode. Backend sync continuing read-only." });
+       }
+diff --git a/frontend/src/desktopAxiosBridge.js b/frontend/src/desktopAxiosBridge.js
+--- a/frontend/src/desktopAxiosBridge.js
++++ b/frontend/src/desktopAxiosBridge.js
+@@ -1,9 +1,61 @@
+-import axios, { AxiosError } from "axios";
++import axios, { AxiosError, CanceledError } from "axios";
++import {displaySessionIdentity} from "./hooks/displaySessionIdentity";
+ 
+ const defaultAdapter = axios.defaults.adapter;
+ const isDesktop = () => Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
+ let invokePromise = null;
+ const inFlightGets = new Map();
++const pendingGetConsumers=new Set();
++let observedIdentity;
++let readGeneration=0;
++
++// Never key a shared transport solely by path across a changed UI session.
++// Old native reads may finish, but cannot publish into a new generation.
++function observeReadGeneration() {
++  const identity=displaySessionIdentity();
++  if(identity!==observedIdentity){
++    observedIdentity=identity;
++    readGeneration++;
++    inFlightGets.clear();
++    for(const cancel of [...pendingGetConsumers])cancel("Desktop GET authorization changed");
++  }
++  return readGeneration;
++}
++
++function consumeGet(entry,key,config,project) {
++  return new Promise((resolve,reject)=>{
++    const signal=config.signal;
++    let settled=false;
++    const finish=(callback,value)=>{
++      if(settled)return;
++      settled=true;
++      signal?.removeEventListener("abort",onAbort);
++      entry.consumers.delete(cancel);
++      pendingGetConsumers.delete(cancel);
++      callback(value);
++    };
++    const cancel=reason=>{
++      // A canceled read cannot become a retry's observation. Already joined
++      // subscribers still have their own result, signal and status policy.
++      if(inFlightGets.get(key)===entry)inFlightGets.delete(key);
++      finish(reject,new CanceledError(reason,config));
++    };
++    const onAbort=()=>cancel("Desktop GET canceled");
++    entry.consumers.add(cancel);
++    pendingGetConsumers.add(cancel);
++    signal?.addEventListener("abort",onAbort,{once:true});
++    if(signal?.aborted){onAbort();return;}
++    entry.promise.then(response=>{
++      if(entry.generation!==observeReadGeneration()){cancel("Desktop GET authorization changed");return;}
++      if(settled)return;
++      try{finish(resolve,project(response));}
++      catch(error){finish(reject,error);}
++    },error=>{
++      if(entry.generation!==observeReadGeneration()){cancel("Desktop GET authorization changed");return;}
++      finish(reject,error);
++    });
++  });
++}
+ 
+ function getInvoke() {
+   if (!invokePromise) {
+@@ -59,12 +111,7 @@
+   const method = (config.method || "get").toUpperCase();
+   const path = buildBackendPath(config);
+   const body = normalizeBody(config.data);
+-  const requestKey = `${method} ${path}`;
+-
+-  const run = async () => {
+-    const invoke = await getInvoke();
+-    const response = await invoke("backend_request", { method, path, body });
+-
++  const project = response => {
+     let data = response.body;
+     if (typeof data === "string" && data.length) {
+       try {
+@@ -83,7 +130,7 @@
+       request: null,
+     };
+ 
+-    const validateStatus = config.validateStatus || axios.defaults.validateStatus;
++    const validateStatus = method==="GET" ? config.validateStatus : config.validateStatus || axios.defaults.validateStatus;
+     if (!validateStatus || validateStatus(response.status)) {
+       return axiosResponse;
+     }
+@@ -98,11 +145,30 @@
+   };
+ 
+   if (method === "GET") {
+-    if (inFlightGets.has(requestKey)) return inFlightGets.get(requestKey);
+-    const promise = run().finally(() => inFlightGets.delete(requestKey));
+-    inFlightGets.set(requestKey, promise);
+-    return promise;
++    const generation=observeReadGeneration();
++    if(config.signal?.aborted)throw new CanceledError("Desktop GET canceled",config);
++    // Exact request body and caller header prevent coalescing distinct GETs.
++    // Authorization remains local memory only, never logged or sent to Tauri.
++    const auth=config.headers?.get?.("Authorization")??config.headers?.Authorization??null;
++    const key=JSON.stringify([path,body,typeof auth==="string"?auth:null]);
++    let entry=inFlightGets.get(key);
++    if(!entry){
++      entry={generation,consumers:new Set()};
++      entry.promise=(async()=>{
++        const invoke=await getInvoke();
++        if(generation!==observeReadGeneration()||!entry.consumers.size)
++          throw new CanceledError("Desktop GET superseded",config);
++        return invoke("backend_request",{method,path,body});
++      })();
++      inFlightGets.set(key,entry);
++      const cleanup=()=>{if(inFlightGets.get(key)===entry)inFlightGets.delete(key);};
++      entry.promise.then(cleanup,cleanup);
++    }
++    // Coalesce the raw native response only. Parsing, validation, config and
++    // cancellation are per caller; one caller's policy cannot leak to another.
++    return consumeGet(entry,key,config,project);
+   }
+ 
+-  return run();
++  const invoke=await getInvoke();
++  return project(await invoke("backend_request",{method,path,body}));
+ };
+diff --git a/frontend/src/desktopAxiosBridge.test.js b/frontend/src/desktopAxiosBridge.test.js
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/desktopAxiosBridge.test.js
+@@ -0,0 +1,142 @@
++import axios from "axios";
++import {invoke} from "@tauri-apps/api/core";
++import "./desktopAxiosBridge";
++jest.mock("@tauri-apps/api/core",()=>({invoke:jest.fn()}));
++const flush=async()=>{for(let i=0;i<30;i++)await Promise.resolve();};
++const mockResponse=(marker,status=200)=>({status,body:JSON.stringify({marker})});
++const outcome=promise=>promise.then(value=>({value}),error=>({error}));
++let releases;
++beforeEach(()=>{
++ window.__TAURI_INTERNALS__={};
++ sessionStorage.clear();
++ axios.defaults.headers.common.Authorization="synthetic-A";
++ releases=[];
++ invoke.mockReset();
++ invoke.mockImplementation(()=>new Promise(resolve=>releases.push(resolve)));
++});
++afterEach(async()=>{
++ for(const resolve of releases)resolve(mockResponse("cleanup"));
++ await flush();
++ delete axios.defaults.headers.common.Authorization;
++ delete window.__TAURI_INTERNALS__;
++ sessionStorage.clear();
++});
++const url=key=>"http://127.0.0.1:8001/api/"+key;
++
++test("desktop bridge only shares pending GET within current authorization generation",async()=>{
++ const a=outcome(axios.get(url("scope")));
++ await flush();
++ axios.defaults.headers.common.Authorization="synthetic-B";
++ const b=outcome(axios.get(url("scope")));
++ await flush();
++ const sent=invoke.mock.calls.length;
++ releases[0](mockResponse("old-A"));
++ releases[1]?.(mockResponse("new-B"));
++ const results=await Promise.all([a,b]);
++ console.log("BRIDGE_SCOPE",JSON.stringify({sent,a:results[0].value?.data?.marker??null,b:results[1].value?.data?.marker??null,aCanceled:axios.isCancel(results[0].error)}));
++ expect(sent).toBe(2);
++ expect(axios.isCancel(results[0].error)).toBe(true);
++ expect(results[1].value?.data?.marker).toBe("new-B");
++});
++
++test("same scope equivalent GETs share one native read",async()=>{
++ const a=outcome(axios.get(url("same")));
++ const b=outcome(axios.get(url("same")));
++ await flush();
++ const sent=invoke.mock.calls.length;
++ releases.forEach(resolve=>resolve(mockResponse("same")));
++ const results=await Promise.all([a,b]);
++ expect(sent).toBe(1);expect(results.map(x=>x.value?.data?.marker)).toEqual(["same","same"]);
++});
++
++test("aborted pending GET cannot poison a same-scope retry",async()=>{
++ const ca=new AbortController();
++ let canceled=false;
++ const a=outcome(axios.get(url("retry"),{signal:ca.signal})).then(x=>{canceled=true;return x});
++ await flush();ca.abort();await flush();
++ const settledBeforeNative=canceled;
++ const b=outcome(axios.get(url("retry")));
++ await flush();
++ const sent=invoke.mock.calls.length;
++ releases[0](mockResponse("old"));
++ releases[1]?.(mockResponse("new"));
++ const results=await Promise.all([a,b]);
++ console.log("BRIDGE_RETRY",JSON.stringify({sent,settledBeforeNative,b:results[1].value?.data?.marker??null}));
++ expect(settledBeforeNative).toBe(true);
++ expect(sent).toBe(2);
++ expect(axios.isCancel(results[0].error)).toBe(true);
++ expect(results[1].value?.data?.marker).toBe("new");
++});
++
++test("native coalesced GETs retain independent caller configs and HTTP status policies",async()=>{
++ const a=outcome(axios.get(url("status"),{validateStatus:status=>status===503}));
++ const b=outcome(axios.get(url("status")));
++ await flush();
++ const sent=invoke.mock.calls.length;
++ releases.forEach(resolve=>resolve(mockResponse("failure",503)));
++ const results=await Promise.all([a,b]);
++ console.log("BRIDGE_STATUS",JSON.stringify({sent,a:results[0].value?.status??null,bValue:results[1].value?.status??null,bError:results[1].error?.response?.status??null}));
++ expect(sent).toBe(1);
++ expect(results[0].value?.status).toBe(503);
++ expect(results[1].error?.response?.status).toBe(503);
++});
++
++test("individual cancellation does not suppress another already joined valid consumer",async()=>{
++ const ca=new AbortController(),cb=new AbortController();
++ const a=outcome(axios.get(url("joined"),{signal:ca.signal}));
++ const b=outcome(axios.get(url("joined"),{signal:cb.signal}));
++ await flush();ca.abort();await flush();
++ expect(invoke).toHaveBeenCalledTimes(1);
++ releases.forEach(resolve=>resolve(mockResponse("joined")));
++ const results=await Promise.all([a,b]);
++ expect(axios.isCancel(results[0].error)).toBe(true);
++ expect(results[1].value?.data?.marker).toBe("joined");
++ expect(results[1].value?.config?.signal===cb.signal).toBe(true);
++});
++
++test("authorization rollover A to B to A cannot revive first generation or delete newer entry",async()=>{
++ const old=outcome(axios.get(url("aba")));await flush();
++ axios.defaults.headers.common.Authorization="synthetic-B";
++ const b=outcome(axios.get(url("aba")));await flush();
++ axios.defaults.headers.common.Authorization="synthetic-A";
++ const newer=outcome(axios.get(url("aba")));await flush();
++ const sent=invoke.mock.calls.length;
++ releases[0](mockResponse("old"));
++ releases[1]?.(mockResponse("B"));
++ await flush();
++ const joined=outcome(axios.get(url("aba")));await flush();
++ const afterJoin=invoke.mock.calls.length;
++ releases[2]?.(mockResponse("new"));
++ releases[3]?.(mockResponse("unexpected"));
++ const results=await Promise.all([old,b,newer,joined]);
++ expect(sent).toBe(3);expect(afterJoin).toBe(3);
++ expect(axios.isCancel(results[0].error)).toBe(true);expect(axios.isCancel(results[1].error)).toBe(true);
++ expect(results.slice(2).map(x=>x.value?.data?.marker)).toEqual(["new","new"]);
++});
++test.each([[{data:"A"},{data:"B"}],[{headers:{Authorization:"synthetic-X"}},{headers:{Authorization:"synthetic-Y"}}]])("same scope but distinct GET request identity does not borrow another result",async(cfgA,cfgB)=>{
++ const a=outcome(axios.get(url("identity"),cfgA));
++ const b=outcome(axios.get(url("identity"),cfgB));
++ await flush();const sent=invoke.mock.calls.length;
++ releases[0](mockResponse("A"));releases[1]?.(mockResponse("B"));
++ const results=await Promise.all([a,b]);
++ expect(sent).toBe(2);expect(results.map(x=>x.value?.data?.marker)).toEqual(["A","B"]);
++});
++test("mocked non-GET calls are never coalesced and retain original method/path/body",async()=>{
++ const a=outcome(axios.post(url("synthetic-write"),{v:1}));
++ const b=outcome(axios.post(url("synthetic-write"),{v:2}));await flush();
++ const calls=invoke.mock.calls.slice();releases.forEach(resolve=>resolve(mockResponse("mock")));
++ await Promise.all([a,b]);
++ expect(calls).toEqual([["backend_request",{method:"POST",path:"/api/synthetic-write",body:"{\"v\":1}"}],["backend_request",{method:"POST",path:"/api/synthetic-write",body:"{\"v\":2}"}]]);
++});
++
++test("same header but changed session storage creates a distinct read generation",async()=>{
++ sessionStorage.setItem("case_capital_terminal_session_v1","synthetic-session-A");
++ const a=outcome(axios.get(url("storage")));await flush();
++ sessionStorage.setItem("case_capital_terminal_session_v1","synthetic-session-B");
++ const b=outcome(axios.get(url("storage")));await flush();
++ const sent=invoke.mock.calls.length;
++ releases[0](mockResponse("old"));releases[1]?.(mockResponse("new"));
++ const results=await Promise.all([a,b]);
++ expect(sent).toBe(2);expect(axios.isCancel(results[0].error)).toBe(true);
++ expect(results[1].value?.data?.marker).toBe("new");
++});
