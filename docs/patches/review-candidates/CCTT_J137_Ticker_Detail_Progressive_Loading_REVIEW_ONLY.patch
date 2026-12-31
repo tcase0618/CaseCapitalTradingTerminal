@@ -1,0 +1,111 @@
+diff --git a/frontend/src/components/TickerPage.jsx b/frontend/src/components/TickerPage.jsx
+--- a/frontend/src/components/TickerPage.jsx
++++ b/frontend/src/components/TickerPage.jsx
+@@ -170,9 +170,19 @@
+     return () => { active = false; controller.abort(); };
+   }, [ticker, session, refreshVersion]);
+ 
++  // PM memory and Accountant research have independent issuer-bound receipts.
++  // A slow primary market/fundamental request must not hide them. Do not
++  // construct a placeholder company profile, price or combined score while
++  // primary evidence is pending; the complete profile still needs that read.
+   if (!data) return (
+     <CrtShell title={`LOADING ${ticker?.toUpperCase()}...`}>
+-      <div style={{ color: muted, fontSize: 14 }}>FETCHING INTELLIGENCE...</div>
++      <div role="status" style={{ color: muted, fontSize: 14 }}>
++        FETCHING INTELLIGENCE... Primary company data is pending. Saved PM
++        decision history and read-only Accountant research below are independent
++        evidence, not a current quote or execution approval.
++      </div>
++      <PmDossierCard dossier={pmDossier} status={dossierStatus} />
++      <AccountantResearchCard packet={accountant} status={accountantStatus} />
+     </CrtShell>
+   );
+ 
+diff --git a/frontend/src/components/TickerDisplay.test.jsx b/frontend/src/components/TickerDisplay.test.jsx
+--- a/frontend/src/components/TickerDisplay.test.jsx
++++ b/frontend/src/components/TickerDisplay.test.jsx
+@@ -409,3 +409,83 @@
+  await renderTicker();assertFreshScope(h.calls);
+  await act(async()=>{h.resolve(AUTH_FIXTURE_B);await flush()});expect(container.textContent).toContain("NEW_B_PM");
+ });
++
++test("fast issuer-bound PM and Accountant receipts become useful while primary remains pending", async()=>{
++  jest.useFakeTimers();
++  try {
++    axios.get.mockImplementation(url=>new Promise(resolve=>{
++      const delay=url==="/api/ticker/AAA"?1000:100;
++      setTimeout(()=>resolve({data:profilePacket(url,AUTH_FIXTURE_A)}),delay);
++    }));
++    await renderTicker();
++    expect(container.textContent).toContain("FETCHING INTELLIGENCE");
++    expect(container.textContent).not.toContain("OLD_A_PM");
++    await act(async()=>{jest.advanceTimersByTime(100);await flush()});
++    expect(container.textContent).toContain("OLD_A_PM");
++    expect(container.textContent).toContain("OLD_A_RESEARCH");
++    expect(container.textContent).toContain("Primary company data is pending");
++    expect(container.textContent).toContain("not a current quote or execution approval");
++    expect(container.textContent).not.toContain("$11.11");
++    expect(container.textContent).not.toContain("OLD_A_SIGNAL");
++    await act(async()=>{jest.advanceTimersByTime(899);await flush()});
++    expect(container.textContent).toContain("OLD_A_PM");
++    expect(container.textContent).not.toContain("$11.11");
++    await act(async()=>{jest.advanceTimersByTime(1);await flush()});
++    expect(container.textContent).toContain("$11.11");
++    expect(container.textContent).toContain("OLD_A_PM");
++    expect(container.textContent).toContain("OLD_A_RESEARCH");
++    expect(container.textContent).not.toContain("FETCHING INTELLIGENCE");
++    expect(axios.get.mock.calls.map(([url])=>url)).toEqual([
++      "/api/ticker/AAA","/api/options/AAA","/api/flow/AAA","/api/data/free/ticker/AAA",
++      "/api/kronos/battle_card/AAA","/api/pm/company/AAA?limit=12","/api/research/accountant/AAA",
++    ]);
++    expect(axios.get.mock.calls.every(([,config])=>config.timeout===12000&&config.signal)).toBe(true);
++  } finally {jest.useRealTimers();}
++});
++
++test("pending primary still exposes independent failed or mismatched receipt honestly",async()=>{
++  let finishPrimary;
++  axios.get.mockImplementation(url=>{
++    if(url==="/api/ticker/AAA")return new Promise(resolve=>{finishPrimary=resolve});
++    if(url.includes("/pm/company/"))return Promise.resolve({data:{...profilePacket(url,AUTH_FIXTURE_A),ticker:"BBB"}});
++    if(url.includes("/research/accountant/"))return Promise.reject(new Error("offline"));
++    return Promise.resolve({data:{}});
++  });
++  await renderTicker();
++  expect(container.textContent).toContain("PM decision history is temporarily unavailable");
++  expect(container.textContent).toContain("Accountant research is not currently available");
++  expect(container.textContent).not.toContain("OLD_A_PM");
++  expect(container.textContent).not.toContain("No PM dossier exists yet");
++  await act(async()=>{finishPrimary({data:{ticker:"AAA",ok:false,price:999}});await flush()});
++  expect(container.textContent).toContain("Company data unavailable");
++  expect(container.textContent).not.toContain("$999.00");
++  expect(container.textContent).toContain("PM decision history is temporarily unavailable");
++});
++
++test("scope rollover clears independently visible research before new primary and rejects late old primary",async()=>{
++  let finishOld,finishNew;
++  axios.defaults.headers.common.Authorization=AUTH_FIXTURE_A;
++  axios.get.mockImplementation(url=>{
++    const scope=axios.defaults.headers.common.Authorization;
++    if(url==="/api/ticker/AAA")return new Promise(resolve=>{
++      if(scope===AUTH_FIXTURE_A)finishOld=resolve;else finishNew=resolve;
++    });
++    return Promise.resolve({data:profilePacket(url,scope)});
++  });
++  await renderTicker();
++  expect(container.textContent).toContain("OLD_A_PM");
++  expect(container.textContent).toContain("OLD_A_RESEARCH");
++  const oldSignal=axios.get.mock.calls[0][1].signal;
++  axios.defaults.headers.common.Authorization=AUTH_FIXTURE_B;
++  await renderTicker();
++  expect(oldSignal.aborted).toBe(true);
++  expect(container.textContent).not.toMatch(/OLD_A_|\$11\.11/);
++  expect(container.textContent).toContain("NEW_B_PM");
++  expect(container.textContent).toContain("NEW_B_RESEARCH");
++  await act(async()=>{finishOld({data:profilePacket("/api/ticker/AAA",AUTH_FIXTURE_A)});await flush()});
++  expect(container.textContent).not.toMatch(/OLD_A_|\$11\.11/);
++  expect(container.textContent).toContain("FETCHING INTELLIGENCE");
++  await act(async()=>{finishNew({data:profilePacket("/api/ticker/AAA",AUTH_FIXTURE_B)});await flush()});
++  expect(container.textContent).toContain("$22.22");
++  expect(axios.get).toHaveBeenCalledTimes(14);
++});
