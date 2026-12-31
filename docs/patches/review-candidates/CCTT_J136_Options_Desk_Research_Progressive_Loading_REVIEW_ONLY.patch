@@ -1,0 +1,302 @@
+diff --git a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+--- a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
++++ b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+@@ -702,3 +702,148 @@
+   expect(container.textContent).not.toContain("[object Object]");
+   expect(axios.post).not.toHaveBeenCalled();
+ });
++
++const researchPaths=()=>axios.get.mock.calls.filter(([url])=>url.includes("/data/lse/options"));
++const researchCalls=()=>researchPaths().map(([url,conf])=>[url,conf.timeout]);
++const deferredResearch=()=>{let complete;const promise=new Promise(resolve=>{complete=data=>resolve({data});});return{promise,complete};};
++const expectedResearch=ticker=>[
++ [`/api/data/lse/options/${ticker}?limit=24&max_dte=90`,12000],
++ [`/api/data/lse/options_flow?underlying=${ticker}&limit=24&max_dte=90`,12000]
++];
++test("controlled clock: chain exact contract at 100ms while flow waits to 1000ms",async()=>{
++  axios.get.mockImplementation(url=>url.includes("/data/lse/options/AAPL")?new Promise(resolve=>setTimeout(()=>resolve({data:lse([exactRow])}),100)):
++    url.includes("/data/lse/options_flow")?new Promise(resolve=>setTimeout(()=>resolve({data:lse([])}),1000)):
++    Promise.resolve({data:url.endsWith("/candidates")?{candidates:[intended]}:fixture(url)}));
++  await mount();expect(intel()).toContain("Chain RowsSYNCING");expect(intel()).toContain("Flow PrintsSYNCING");
++  await advance(100);
++  expect(intel()).toContain("Chain Rows1");
++  expect(intel()).toContain("LSE Bid / Ask0 / 0.25");
++  expect(intel()).toContain("Flow PrintsSYNCING");
++  expect(intel()).not.toContain("Flow Prints0");
++  await advance(900);
++  expect(intel()).toContain("Flow Prints0");expect(intel()).toContain("LSE Bid / Ask0 / 0.25");
++  expect(researchCalls()).toEqual(expectedResearch("AAPL"));expect(axios.post).not.toHaveBeenCalled();
++  expect([...container.querySelectorAll("button")].find(b=>b.textContent==="MANUAL FIRE PAPER ORDER").disabled).toBe(true);
++});
++
++test("controlled clock: flow rows at 100ms while chain waits to 1000ms then fails",async()=>{
++  axios.get.mockImplementation(url=>url.includes("/data/lse/options/AAPL")?new Promise((resolve,reject)=>setTimeout(()=>reject(new Error("chain offline")),1000)):
++    url.includes("/data/lse/options_flow")?new Promise(resolve=>setTimeout(()=>resolve({data:lse([exactRow])}),100)):
++    Promise.resolve({data:url.endsWith("/candidates")?{candidates:[intended]}:fixture(url)}));
++  await mount();await advance(100);
++  expect(intel()).toContain("Flow Prints1");
++  expect(intel()).toContain("Chain RowsSYNCING");expect(intel()).toContain("Pending chain receipt");
++  expect(intel()).not.toContain("LSE Bid / Ask");
++  await advance(900);
++  expect(intel()).toContain("Flow Prints1");expect(intel()).toContain("Chain RowsUNKNOWN");expect(intel()).toContain("Unavailable / unverified source response");
++  expect(intel()).not.toContain("Chain Rows0");
++  expect(researchCalls()).toEqual(expectedResearch("AAPL"));expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("provider and issuer conflicts make only their own research source unavailable",async()=>{
++  const chain=deferredResearch(),flow=deferredResearch();
++  axios.get.mockImplementation(url=>url.includes("/data/lse/options/AAPL")?chain.promise:url.includes("/data/lse/options_flow")?flow.promise:
++    Promise.resolve({data:url.endsWith("/candidates")?{candidates:[intended]}:fixture(url)}));
++  await mount();
++  await act(async()=>{chain.complete(lse([exactRow],{provider:"not_lse"}));await flush();});
++  expect(intel()).toContain("Chain RowsUNKNOWN");expect(intel()).toContain("Flow PrintsSYNCING");
++  expect(intel()).not.toContain("0 / 0.25");
++  await act(async()=>{flow.complete(lse([],{symbol:"MSFT"}));await flush();});
++  expect(intel()).toContain("Flow PrintsUNKNOWN");expect(intel()).not.toContain("Flow Prints0");
++  expect(researchCalls()).toEqual(expectedResearch("AAPL"));expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("ticker scope switch masks settled chain and drops late flow, new chain/flow stay independent",async()=>{
++  const target={...intended,ticker:"MSFT",candidate_id:"candidate-2",instrument:{...intended.instrument,symbol:"MSFT261218C00100000"}};
++  const oldFlow=deferredResearch(),newChain=deferredResearch(),newFlow=deferredResearch();
++  axios.get.mockImplementation(url=>url.includes("/options/AAPL?")?Promise.resolve({data:lse([exactRow])}):
++    url.includes("underlying=AAPL")?oldFlow.promise:url.includes("/options/MSFT?")?newChain.promise:
++    url.includes("underlying=MSFT")?newFlow.promise:Promise.resolve({data:url.endsWith("/candidates")?{candidates:[intended,target]}:fixture(url)}));
++  await mount();expect(intel()).toContain("LSE Bid / Ask0 / 0.25");
++  const previousSignals=researchPaths().map(([,conf])=>conf.signal);
++  const row=[...container.querySelectorAll("tr")].find(node=>node.textContent.includes("$MSFT"));
++  await act(async()=>{row.click();await flush();});
++  expect(previousSignals.every(signal=>signal.aborted)).toBe(true);expect(intel()).toContain("Chain RowsSYNCING");
++  expect(intel()).not.toContain("0 / 0.25");
++  await act(async()=>{oldFlow.complete(lse([exactRow]));await flush();});
++  expect(intel()).toContain("Flow PrintsSYNCING");
++  await act(async()=>{newFlow.complete(lse([],{underlying:"MSFT"}));await flush();});
++  expect(intel()).toContain("Flow Prints0");expect(intel()).toContain("Chain RowsSYNCING");
++  await act(async()=>{newChain.complete(lse([{...exactRow,symbol:"MSFT261218C00100000",underlying:"MSFT",bid:3,ask:4}],{underlying:"MSFT"}));await flush();});
++  expect(intel()).toContain("LSE Bid / Ask3 / 4");expect(intel()).toContain("Flow Prints0");
++  expect(researchCalls()).toEqual([...expectedResearch("AAPL"),...expectedResearch("MSFT")]);expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("same-ticker auth switch masks first committed old research receipt and refetches only after fresh candidate",async()=>{
++  const scopeA=axios.defaults.headers.common.Authorization;
++  const oldFlow=deferredResearch(),freshCandidate=deferredResearch(),freshChain=deferredResearch(),freshFlow=deferredResearch();
++  axios.get.mockImplementation(url=>{
++    const old=axios.defaults.headers.common.Authorization===scopeA;
++    if(url.endsWith("/candidates"))return old?Promise.resolve({data:{candidates:[intended]}}):freshCandidate.promise;
++    if(url.includes("/options/AAPL?"))return old?Promise.resolve({data:lse([exactRow])}):freshChain.promise;
++    if(url.includes("underlying=AAPL"))return old?oldFlow.promise:freshFlow.promise;
++    return Promise.resolve({data:fixture(url)});
++  });
++  const paints=[];
++  function Capture({scope}){React.useLayoutEffect(()=>{paints.push({scope,text:container.textContent});},[scope]);return <OptionsDeskPage/>;}
++  await act(async()=>{root.render(<Capture scope="A"/>);await flush();});
++  expect(intel()).toContain("LSE Bid / Ask0 / 0.25");
++  const oldSignals=researchPaths().map(([,conf])=>conf.signal);
++  axios.defaults.headers.common.Authorization=scopeA+"-new";axios.get.mockClear();
++  await act(async()=>{root.render(<Capture scope="B"/>);await flush();});
++  const first=paints.find(p=>p.scope==="B").text;
++  expect(first).not.toContain("LSE Bid / Ask0 / 0.25");
++  expect(oldSignals.every(signal=>signal.aborted)).toBe(true);
++  expect(researchCalls()).toEqual([]);
++  await act(async()=>{oldFlow.complete(lse([exactRow]));await flush();});
++  expect(researchCalls()).toEqual([]);
++  await act(async()=>{freshCandidate.complete({candidates:[intended]});await flush();});
++  expect(intel()).toContain("Chain RowsSYNCING");expect(intel()).toContain("Flow PrintsSYNCING");
++  expect(researchCalls()).toEqual(expectedResearch("AAPL"));
++  await act(async()=>{freshFlow.complete(lse([]));await flush();});
++  expect(intel()).toContain("Flow Prints0");expect(intel()).not.toContain("0 / 0.25");
++  await act(async()=>{freshChain.complete(lse([{...exactRow,bid:5,ask:6}]));await flush();});
++  expect(intel()).toContain("LSE Bid / Ask5 / 6");expect(intel()).not.toContain("0 / 0.25");
++  expect(researchCalls()).toEqual(expectedResearch("AAPL"));expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("settled previous-session chain and flow are hidden on first commit",async()=>{
++  const scopeA=axios.defaults.headers.common.Authorization;
++  const freshCandidate=deferredResearch();
++  axios.get.mockImplementation(url=>{
++    const old=axios.defaults.headers.common.Authorization===scopeA;
++    if(url.endsWith("/candidates"))return old?Promise.resolve({data:{candidates:[intended]}}):freshCandidate.promise;
++    if(url.includes("/options/AAPL?"))return Promise.resolve({data:lse([exactRow])});
++    if(url.includes("underlying=AAPL"))return Promise.resolve({data:lse([exactRow])});
++    return Promise.resolve({data:fixture(url)});
++  });
++  const paints=[];
++  function Capture({scope}){React.useLayoutEffect(()=>{paints.push({scope,text:container.textContent});},[scope]);return <OptionsDeskPage/>;}
++  await act(async()=>{root.render(<Capture scope="A"/>);await flush();});
++  expect(intel()).toContain("LSE Bid / Ask0 / 0.25");expect(intel()).toContain("Flow Prints1");
++  axios.defaults.headers.common.Authorization=scopeA+"-B";axios.get.mockClear();
++  await act(async()=>{root.render(<Capture scope="B"/>);await flush();});
++  const first=paints.find(p=>p.scope==="B").text;
++  expect(first).not.toContain("LSE Bid / Ask0 / 0.25");expect(first).not.toContain("Flow Prints1");
++  expect(researchCalls()).toEqual([]);expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("research readiness never supplies or removes manual paper execution authority",async()=>{
++  const confirmation=jest.spyOn(window,"confirm").mockReturnValue(true);
++  try {
++  const chain=deferredResearch(),flow=deferredResearch();
++  axios.get.mockImplementation(url=>url.includes("/data/lse/options/AAPL")?chain.promise:url.includes("/data/lse/options_flow")?flow.promise:
++    Promise.resolve({data:url.endsWith("/candidates")?boundDesk():fixture(url)}));
++  axios.post.mockResolvedValue({data:boundDesk()});
++  const manual=()=>[...container.querySelectorAll("button")].find(b=>b.textContent==="MANUAL FIRE PAPER ORDER");
++  await mount();expect(manual().disabled).toBe(true);
++  expect(intel()).toContain("Chain RowsSYNCING");
++  await click("REFRESH CANDIDATES");expect(manual().disabled).toBe(false);
++  await act(async()=>{chain.complete(lse([],{provider:"foreign"}));await flush();});
++  expect(intel()).toContain("Chain RowsUNKNOWN");expect(manual().disabled).toBe(false);
++  await act(async()=>{flow.complete(lse([]));await flush();});
++  expect(intel()).toContain("Flow Prints0");expect(manual().disabled).toBe(false);
++  expect(researchCalls()).toEqual(expectedResearch("AAPL"));
++  expect(axios.post.mock.calls.map(([url])=>url)).toEqual(["/api/options_desk/candidates/refresh"]);
++  } finally { confirmation.mockRestore(); }
++});
+diff --git a/frontend/src/components/OptionsDeskPage.jsx b/frontend/src/components/OptionsDeskPage.jsx
+--- a/frontend/src/components/OptionsDeskPage.jsx
++++ b/frontend/src/components/OptionsDeskPage.jsx
+@@ -21,8 +21,14 @@
+ export default function OptionsDeskPage() {
+   const [account, setAccount] = useState(null);
+   const [candidates, setCandidates] = useState(null);
++  // Research requests may use only a candidate receipt published in this display scope.
++  const [candidateResearchScope, setCandidateResearchScope] = useState(null);
+   const [manualDesk, setManualDesk] = useState(null);
+   const session=displaySessionIdentity();
++  const publishCandidates = useCallback(value => {
++    setCandidates(value);
++    setCandidateResearchScope(session);
++  }, [session]);
+   const [positions, setPositions] = useState(null);
+   const [orders, setOrders] = useState(null);
+   const [risk, setRisk] = useState(null);
+@@ -49,11 +55,11 @@
+ 
+   // Only broker read endpoints poll. Candidate/expectancy GETs retain manual cadence.
+   const displaySources = useMemo(() => [
+-    ["/options_desk/account", setAccount, 30000], ["/options_desk/candidates", setCandidates, false],
++    ["/options_desk/account", setAccount, 30000], ["/options_desk/candidates", publishCandidates, false],
+     ["/options_desk/positions", setPositions, 30000], ["/options_desk/orders", setOrders, 30000],
+     ["/options_desk/leaps", setLeaps, false], ["/options_desk/tail", setTail, false],
+     ["/options_desk/expectancy", setExpectancy, false],
+-  ], []);
++  ], [publishCandidates]);
+   const display = useDisplayBatch(API, displaySources);
+   const refreshDisplay = display.refresh;
+   const displayLoading = display.loading;
+@@ -107,29 +113,35 @@
+   // across an unchanged data receipt.
+   const riskBySymbol = matchRiskRows(risk,riskView,positionsView,riskRead.error);
+ 
++  // Independent research-only receipts. The ticket's manual execution
++  // gate never reads this state, and the old session cannot donate a ticker.
++  const researchTicker = candidateResearchScope === session && activeView === "DESK" ? normalTicker(selectedTicket?.ticker) : null;
++  const researchScope = JSON.stringify([session, researchTicker, activeView]);
++  const contextForTicket = researchTicker && lseContext?.scope === researchScope ? lseContext : null;
+   useEffect(() => {
+     const controller = new AbortController();
+-    const ticker = normalTicker(selectedTicket?.ticker);
+-    if (!ticker || activeView !== "DESK") {
++    if (!researchTicker) {
+       setLseContext(null);
+       return () => controller.abort();
+     }
+-    setLseContext({ loading: true, ticker });
+-    Promise.all([
+-      axios.get(`${API}/data/lse/options/${encodeURIComponent(ticker)}?limit=24&max_dte=90`, { signal: controller.signal, timeout: 12000 }).catch(e => ({ data: { error: e.message, rows: [] } })),
+-      axios.get(`${API}/data/lse/options_flow?underlying=${encodeURIComponent(ticker)}&limit=24&max_dte=90`, { signal: controller.signal, timeout: 12000 }).catch(e => ({ data: { error: e.message, rows: [] } })),
+-    ]).then(([chain, flowSet]) => {
+-      if (!controller.signal.aborted) {
+-        setLseContext({
+-          loading: false,
+-          ticker,
+-          chain: chain.data,
+-          flow: flowSet.data,
+-        });
+-      }
+-    });
++    setLseContext({ scope: researchScope, ticker: researchTicker, chainStatus: "PENDING", flowStatus: "PENDING" });
++    const current = () => !controller.signal.aborted && displaySessionIdentity() === session;
++    const publish = (key, payload) => {
++      if (!current()) return;
++      // Preserve the original exact-identity validation at render as well.
++      // Invalid or failed envelopes never become a measured empty response.
++      setLseContext(previous => current() && previous?.scope === researchScope
++        ? { ...previous, [key]: payload, [key+"Status"]: "SETTLED" }
++        : previous);
++    };
++    axios.get(`${API}/data/lse/options/${encodeURIComponent(researchTicker)}?limit=24&max_dte=90`, { signal: controller.signal, timeout: 12000 })
++      .then(response => publish("chain", response.data))
++      .catch(e => publish("chain", { error: e.message, rows: [] }));
++    axios.get(`${API}/data/lse/options_flow?underlying=${encodeURIComponent(researchTicker)}&limit=24&max_dte=90`, { signal: controller.signal, timeout: 12000 })
++      .then(response => publish("flow", response.data))
++      .catch(e => publish("flow", { error: e.message, rows: [] }));
+     return () => controller.abort();
+-  }, [selectedTicket?.ticker, activeView, session]);
++  }, [researchTicker, researchScope, session]);
+ 
+   const refresh = async () => {
+     setManualDesk(null);
+@@ -138,7 +150,7 @@
+     try {
+       const r = await guardedPost(`${API}/options_desk/candidates/refresh`);
+       if(displaySessionIdentity()!==session)return;
+-      setCandidates(r.data);
++      publishCandidates(r.data);
+       setSelected(null);
+       setManualDesk({session,payload:r.data});
+       const read=projectDeskCandidates(r.data,{manual:true,validateContract:boundDeskContract});
+@@ -340,7 +352,7 @@
+           <ExpectancyPanel data={expectancy} stale={expectancyStale} />
+         </Card>
+         <Card title="MANUAL EXECUTION TICKET" accentColor="#fbbf24">
+-          <ExecutionTicket ticket={selectedTicket} account={deskExecutionReady && selectedTicket && contractIdentity({...selectedTicket._rawInstrument,underlying:selectedTicket.ticker},normalTicker(selectedTicket.ticker)) ? account : null} busy={busy} onExecute={execute} lseContext={lseContext} />
++          <ExecutionTicket ticket={selectedTicket} account={deskExecutionReady && selectedTicket && contractIdentity({...selectedTicket._rawInstrument,underlying:selectedTicket.ticker},normalTicker(selectedTicket.ticker)) ? account : null} busy={busy} onExecute={execute} lseContext={contextForTicket} />
+         </Card>
+       </div>
+ 
+@@ -807,8 +819,11 @@
+ function LseOptionsIntel({ context, ticket }) {
+   const ticker=normalTicker(ticket?.ticker);
+   const bound=context && normalTicker(context.ticker)===ticker && ticker;
+-  if (!bound || context.loading) return <PlanRow k="LSE Options" v="SYNCING..." color={accent2} />;
+-  const chain=boundLseRows(context.chain,ticker), flow=boundLseRows(context.flow,ticker);
++  if (!bound) return <PlanRow k="LSE Options" v={ticker?"AWAITING CURRENT-SCOPE RESEARCH RECEIPT":"UNKNOWN"} color={muted} />;
++  const chainPending=context.chainStatus!=="SETTLED";
++  const flowPending=context.flowStatus!=="SETTLED";
++  const chain=!chainPending ? boundLseRows(context.chain,ticker) : null;
++  const flow=!flowPending ? boundLseRows(context.flow,ticker) : null;
+   const instrument=ticket._rawInstrument||{};
+   const spread=instrument.kind==="spread";
+   const legs=spread ? ["BUY","SELL"].map(side=>{
+@@ -824,8 +839,10 @@
+       <div style={{ color: accent2, fontSize: 10, letterSpacing: "0.14em", marginBottom: 7 }}>
+         LSE OPTION BATTLE DATA · RESEARCH ONLY
+       </div>
+-      <PlanRow k="Chain Rows" v={chain===null?"UNKNOWN":chain.length} color={chain===null?"#fbbf24":accent2} />
+-      <PlanRow k="Flow Prints" v={flow===null?"UNKNOWN":flow.length} color={flow===null?"#fbbf24":flow.length?accent:muted} />
++      <PlanRow k="Chain Rows" v={chainPending?"SYNCING...":chain===null?"UNKNOWN":chain.length} color={chain===null?"#fbbf24":accent2} />
++      <PlanRow k="Flow Prints" v={flowPending?"SYNCING...":flow===null?"UNKNOWN":flow.length} color={flow===null?"#fbbf24":flow.length?accent:muted} />
++      {((!chainPending && chain===null) || (!flowPending && flow===null)) && <PlanRow k="LSE receipt" v="Unavailable / unverified source response" color={muted} />}
++      <div style={{color:muted,fontSize:10,marginBottom:6}}>Returned rows only · coverage and freshness unverified · prior context not retained across selection or session.</div>
+       {legs.map(({label,identity},index)=>{
+         const matches=identity && chain ? chain.filter(row=>contractIdentity(row,ticker)===identity) : [];
+         const sample=matches.length===1?matches[0]:null;
+@@ -836,7 +853,7 @@
+         const time=aliasField(sample,["quote_time","quoteTime","quote_timestamp"]);
+         return <div key={index}>
+           {label && <PlanRow k={label} v={identity||"UNKNOWN"} />}
+-          <PlanRow k="Exact contract" v={sample?identity:"Exact contract unavailable"} color={sample?labelLight:muted} />
++          <PlanRow k="Exact contract" v={chainPending?"Pending chain receipt":sample?identity:"Exact contract unavailable"} color={sample?labelLight:muted} />
+           {sample && <>
+             <PlanRow k="LSE IV / Delta" v={`${iv??"UNKNOWN"} / ${delta??"UNKNOWN"}`} />
+             <PlanRow k="LSE Bid / Ask" v={bid===null||ask===null||bid>ask?"UNKNOWN":`${bid} / ${ask}`} />
+@@ -899,7 +916,9 @@
+   return Boolean(contractIdentity({...row.instrument,underlying:row.ticker},normalTicker(row.ticker)));
+ }
+ function boundLseRows(payload,ticker) {
+-  if(!isDeskRecord(payload)||payload.ok!==true||payload.error||payload.degraded||normalTicker(payload.underlying)!==ticker||!Array.isArray(payload.rows))return null;
++  if(!isDeskRecord(payload)||payload.ok!==true||payload.error||payload.degraded||
++    payload.provider!=="london_strategic_edge"||normalTicker(payload.underlying)!==ticker||
++    (payload.symbol!=null && normalTicker(payload.symbol)!==ticker)||!Array.isArray(payload.rows))return null;
+   return payload.rows.every(row=>{const f=contractFields(row,ticker);return f&&(f.occ||f.underlying===ticker);})?payload.rows:null;
+ }
+ function numberField(row,names,min,max=Infinity) {
