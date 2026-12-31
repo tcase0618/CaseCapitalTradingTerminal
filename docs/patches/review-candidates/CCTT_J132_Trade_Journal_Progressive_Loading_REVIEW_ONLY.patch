@@ -1,0 +1,351 @@
+diff --git a/frontend/src/components/TradeJournalDisplay.test.jsx b/frontend/src/components/TradeJournalDisplay.test.jsx
+--- a/frontend/src/components/TradeJournalDisplay.test.jsx
++++ b/frontend/src/components/TradeJournalDisplay.test.jsx
+@@ -95,3 +95,138 @@
+   expect(container.textContent).toContain("RETAINED QUEUE");
+   expect(container.textContent).toContain("SAVED ONLY");
+ });
++
++const deferredRead = () => {
++  let resolve;
++  const promise = new Promise(done => { resolve = done; });
++  return { resolve: data => resolve({data}), promise };
++};
++test("validated equity and independent options candidate receipts render before slow orders",async()=>{
++  const slow=deferredRead();
++  axios.get.mockImplementation(url=>url.endsWith("/orders")?slow.promise:Promise.resolve({data:url.includes("trade_journal")?savedJournal():optionCandidates}));
++  await act(async()=>{root.render(<TradeJournalView/>);await flush()});
++  // The unrelated orders request remains unresolved. A valid equity receipt is not delayed.
++  expect(container.textContent).toContain("PM Decisions: 2");
++  expect(container.textContent).toContain("PUBLIC POSTED CLOSED1");
++  expect(container.textContent).toContain("READING");
++  await click("OPTIONS");
++  expect(container.textContent).toContain("Candidates: 0");
++  expect(container.textContent).toContain("Candidates receipt: REPORTED");
++  expect(container.textContent).toContain("Orders: --");
++  expect(container.textContent).toContain("Orders receipt: PENDING");
++  expect(container.textContent).toContain("Options order source pending.");
++  expect(container.textContent).not.toContain("No orders returned in this scope.");
++  expect(container.textContent).not.toContain("JOURNAL SYNC DEGRADED");
++  await act(async()=>{slow.resolve(optionOrders);await flush()});
++  expect(container.textContent).toContain("Orders: 0");
++  expect(container.textContent).toContain("No orders returned in this scope.");
++  expect(container.textContent).toContain("REFRESH JOURNAL");
++  expect(axios.get).toHaveBeenCalledTimes(3);
++});
++
++test("an options failure neither hides pending equity nor discards same-scope retained evidence",async()=>{
++  let refresh=false;
++  const slow=deferredRead();
++  axios.get.mockImplementation(url=> {
++    if (url.includes("trade_journal")) return refresh?slow.promise:Promise.resolve({data:savedJournal()});
++    if (url.endsWith("/orders")) return Promise.resolve({data:refresh?{orders:[],route:{ok:true},order_fetch_receipt:{status:"UNAVAILABLE"}}:optionOrders});
++    return Promise.resolve({data:optionCandidates});
++  });
++  await act(async()=>{root.render(<TradeJournalView/>);await flush()});
++  refresh=true;await click("REFRESH JOURNAL");
++  expect(container.textContent).toContain("Receipt: RETAINED / PENDING");
++  expect(container.textContent).toContain("PM Decisions: 2");
++  expect(container.textContent).toContain("JOURNAL SYNC DEGRADED");
++  await click("OPTIONS");
++  expect(container.textContent).toContain("Orders: 0");
++  expect(container.textContent).toContain("Orders receipt: RETAINED / UNAVAILABLE");
++  expect(container.textContent).toContain("Candidate");
++  expect(container.textContent).not.toContain("No orders returned in this scope.");
++  await act(async()=>{slow.resolve({...savedJournal(),summary:{...savedJournal().summary,decision_count:3}});await flush()});
++  await click("EQUITIES");
++  expect(container.textContent).toContain("PM Decisions: 3");
++  expect(container.textContent).toContain("Receipt: SAVED RECORDS");
++  expect(axios.get).toHaveBeenCalledTimes(6);
++});
++
++test("scope change clears prior equity/options receipts and ignores a late aborted read",async()=>{
++  const key="case_capital_terminal_session_v1";
++  sessionStorage.setItem(key,"journal-fixture-A");
++  const oldOrders=deferredRead(), newJournal=deferredRead(), newOrders=deferredRead();
++  const oldCandidates={...optionCandidates,candidates:[{ticker:"PRIVATEA",route:"PASS"}],summary:{total:1}};
++  axios.get.mockImplementation(url=>{
++    if(sessionStorage.getItem(key)==="journal-fixture-A"){
++      if(url.endsWith("/orders"))return oldOrders.promise;
++      return Promise.resolve({data:url.includes("trade_journal")?savedJournal():oldCandidates});
++    }
++    if(url.endsWith("/orders"))return newOrders.promise;
++    return url.includes("trade_journal")?newJournal.promise:Promise.resolve({data:optionCandidates});
++  });
++  try {
++    await act(async()=>{root.render(<TradeJournalView/>);await flush()});
++    expect(container.textContent).toContain("PM Decisions: 2");
++    const oldSignal=axios.get.mock.calls[0][1].signal;
++    await click("OPTIONS");
++    expect(container.textContent).toContain("$PRIVATEA");
++    sessionStorage.setItem(key,"journal-fixture-B");
++    await act(async()=>{root.render(<TradeJournalView/>);await flush()});
++    expect(oldSignal.aborted).toBe(true);
++    expect(container.textContent).not.toContain("$PRIVATEA");
++    expect(container.textContent).toContain("Candidates: 0");
++    await click("EQUITIES");
++    expect(container.textContent).toContain("PM Decisions: --");
++    expect(container.textContent).not.toContain("PUBLIC POSTED CLOSED1");
++    await act(async()=>{oldOrders.resolve({...optionOrders,orders:[{symbol:"OLD_ORDER"}],order_fetch_receipt:{...optionOrders.order_fetch_receipt,returned_rows:1}});await flush()});
++    await click("OPTIONS");
++    expect(container.textContent).not.toContain("OLD_ORDER");
++    expect(container.textContent).toContain("Orders: --");
++    await act(async()=>{newOrders.resolve(optionOrders);newJournal.resolve({...savedJournal(),summary:{...savedJournal().summary,decision_count:7}});await flush()});
++    await click("EQUITIES");
++    expect(container.textContent).toContain("PM Decisions: 7");
++    expect(axios.get).toHaveBeenCalledTimes(6);
++  }finally{sessionStorage.removeItem(key)}
++});
++
++test("a settled prior account's receipts are hidden immediately upon a changed display scope",async()=>{
++  const key="case_capital_terminal_session_v1";
++  sessionStorage.setItem(key,"settled-A");
++  const pending=deferredRead();
++  axios.get.mockImplementation(url=>sessionStorage.getItem(key)==="settled-A"?
++    Promise.resolve({data:url.includes("trade_journal")?savedJournal():url.endsWith("/orders")?optionOrders:optionCandidates}):pending.promise);
++  try{
++    await act(async()=>{root.render(<TradeJournalView/>);await flush()});
++    expect(container.textContent).toContain("PM Decisions: 2");
++    sessionStorage.setItem(key,"settled-B");
++    await act(async()=>{root.render(<TradeJournalView/>);await flush()});
++    expect(container.textContent).toContain("PM Decisions: --");
++    expect(container.textContent).not.toContain("PUBLIC POSTED CLOSED1");
++    expect(axios.get).toHaveBeenCalledTimes(6);
++    await click("OPTIONS");
++    expect(container.textContent).toContain("Candidates: --");
++    expect(container.textContent).toContain("Orders: --");
++  }finally{sessionStorage.removeItem(key)}
++});
++
++test("controlled clock: journal at 100ms, candidate at 200ms, order at 1000ms without extra reads",async()=>{
++  jest.useFakeTimers();
++  try {
++    axios.get.mockImplementation(url=>new Promise(resolve=>{
++      const [when,data]=url.includes("trade_journal")?[100,savedJournal()]:url.endsWith("/orders")?[1000,optionOrders]:[200,optionCandidates];
++      setTimeout(()=>resolve({data}),when);
++    }));
++    await act(async()=>{root.render(<TradeJournalView/>);await flush()});
++    expect(container.textContent).toContain("PM Decisions: --");
++    await act(async()=>{jest.advanceTimersByTime(100);await flush()});
++    expect(container.textContent).toContain("PM Decisions: 2");
++    await click("OPTIONS");
++    expect(container.textContent).toContain("Candidates: --");
++    await act(async()=>{jest.advanceTimersByTime(100);await flush()});
++    expect(container.textContent).toContain("Candidates: 0");
++    expect(container.textContent).toContain("Orders: --");
++    expect(container.textContent).toContain("READING");
++    await act(async()=>{jest.advanceTimersByTime(800);await flush()});
++    expect(container.textContent).toContain("Orders: 0");
++    expect(container.textContent).toContain("REFRESH JOURNAL");
++    expect(axios.get).toHaveBeenCalledTimes(3);
++  }finally{jest.useRealTimers()}
++});
+diff --git a/frontend/src/components/TradeJournalPage.jsx b/frontend/src/components/TradeJournalPage.jsx
+--- a/frontend/src/components/TradeJournalPage.jsx
++++ b/frontend/src/components/TradeJournalPage.jsx
+@@ -1,8 +1,9 @@
+ import { reportedNumber, reportedPrice } from "./ScannerEntryEvidence";
+-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
++import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+ import axios from "axios";
+ import { API } from "../config";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ import { DataConfidenceStrip } from "./Institutional";
+ 
+@@ -45,48 +46,72 @@
+ 
+ const TABS = ["CAPSULES", "GRAVEYARD", "ALT UNIVERSE", "EVIDENCE", "DNA"];
+ 
++const journalSources = [
++  ["journal", "/trade_journal/overview", validJournal],
++  ["orders", "/options_desk/orders", validOrders],
++  ["candidates", "/options_desk/candidates", validCandidates],
++];
++const pendingSources = () => ({ journal: "PENDING", orders: "PENDING", candidates: "PENDING" });
++const emptyScope = scope => ({ scope, journal: null, optionsJournal: null, status: pendingSources() });
++const receiptStatus = (status, hasData, currentLabel) => status === "READY" ? currentLabel :
++  status === "PENDING" ? (hasData ? "RETAINED / PENDING" : "PENDING") :
++    (hasData ? "RETAINED / UNAVAILABLE" : "UNVERIFIED");
++const sourceNotice = (status, hasData, label) => status === "READY" ? null : status === "PENDING" ?
++  (hasData ? `LAST LOADED · ${label} receipt pending.` : `${label} source pending.`) :
++  (hasData ? `LAST LOADED · ${label} receipt unavailable.` : `${label} source unavailable.`);
++
+ export function TradeJournalView() {
+-  const [journal, setJournal] = useState(null);
+-  const [optionsJournal, setOptionsJournal] = useState(null);
++  const session = displaySessionIdentity();
++  const [receipt, setReceipt] = useState(() => emptyScope(session));
+   const [instrument, setInstrument] = useState("EQUITIES");
+   const [tab, setTab] = useState("CAPSULES");
+-  const [loading, setLoading] = useState(false);
+-  const [error, setError] = useState(null);
+-  const [fresh, setFresh] = useState({journal:false,orders:false,candidates:false});
+   const controllerRef = useRef(null);
+ 
++  // A rendered scope change immediately hides the preceding account's
++  // receipts, even before the layout effect starts the replacement reads.
++  const { journal, optionsJournal, status } = receipt.scope === session ? receipt : emptyScope(session);
++  const loading = Object.values(status).includes("PENDING");
++  const error = Object.values(status).includes("UNAVAILABLE");
++
+   const load = useCallback(async () => {
++    if (displaySessionIdentity() !== session) return;
+     controllerRef.current?.abort();
+-    const controller = new AbortController(); controllerRef.current = controller;
+-    setLoading(true);
+-    setFresh({journal:false,orders:false,candidates:false});
+-    setError(null);
+-    try {
+-      const results = await Promise.allSettled(["/trade_journal/overview", "/options_desk/orders", "/options_desk/candidates"].map(path => axios.get(`${API}${path}`, { signal: controller.signal, timeout: 20000 })));
+-      if (controller.signal.aborted) return;
+-      const [journalResult,ordersResult,candidatesResult]=results.map(result=>result.status==="fulfilled"?result.value.data:null);
+-      const status={journal:validJournal(journalResult),orders:validOrders(ordersResult),candidates:validCandidates(candidatesResult)};
+-      setFresh(status);
+-      if (status.journal) {
+-        const normalized={...journalResult};
+-        normalized.decision_time_capsules=normalized.decision_time_capsules.map(row=>({...row,reasons:list(row.reasons).filter(v=>typeof v==="string"),cautions:list(row.cautions).filter(v=>typeof v==="string")}));
+-        setJournal(normalized);
+-      }
+-      if (status.orders || status.candidates) setOptionsJournal(previous=>({
+-        orders:status.orders?ordersResult.orders:previous?.orders,
+-        candidates:status.candidates?candidatesResult.candidates:previous?.candidates,
+-        summary:status.candidates?candidatesResult.summary:previous?.summary,
+-        receipt:status.candidates?candidatesResult.snapshot_receipt:previous?.receipt,
+-      }));
+-      if (!status.journal || !status.orders || !status.candidates) setError("Journal refresh incomplete. Available prior data is retained; missing sources are not empty results.");
+-    } catch (err) {
+-      if (!controller.signal.aborted) setError(err?.response?.data?.detail || err?.message || "Trade journal unavailable");
+-    } finally {
+-      if (!controller.signal.aborted) setLoading(false);
+-    }
+-  }, []);
+-
+-  useEffect(() => { load(); return () => controllerRef.current?.abort(); }, [load]);
++    const controller = new AbortController();
++    controllerRef.current = controller;
++    const current = () => controllerRef.current === controller && !controller.signal.aborted &&
++      displaySessionIdentity() === session;
++    setReceipt(previous => ({ ...(previous.scope === session ? previous : emptyScope(session)), status: pendingSources() }));
++    // Read each source once. A bounded saved equity journal must not wait for
++    // independent options receipts; candidate summaries and their rows are
++    // published together. Failed reads never replace a previously valid receipt.
++    await Promise.all(journalSources.map(async ([key, path, validate]) => {
++      let data = null;
++      let valid = false;
++      try {
++        data = (await axios.get(`${API}${path}`, { signal: controller.signal, timeout: 20000 })).data;
++        valid = validate(data);
++      } catch { /* This source is unavailable; other reads can still settle. */ }
++      if (!current()) return;
++      setReceipt(previous => {
++        if (!current() || previous.scope !== session) return previous;
++        const next = { ...previous, status: { ...previous.status, [key]: valid ? "READY" : "UNAVAILABLE" } };
++        if (!valid) return next;
++        if (key === "journal") {
++          next.journal = { ...data, decision_time_capsules: data.decision_time_capsules.map(row => ({
++            ...row, reasons: list(row.reasons).filter(v => typeof v === "string"),
++            cautions: list(row.cautions).filter(v => typeof v === "string"),
++          })) };
++        } else if (key === "orders") {
++          next.optionsJournal = { ...previous.optionsJournal, orders: data.orders };
++        } else {
++          next.optionsJournal = { ...previous.optionsJournal, candidates: data.candidates, summary: data.summary, receipt: data.snapshot_receipt };
++        }
++        return next;
++      });
++    }));
++  }, [session]);
++
++  useLayoutEffect(() => { load(); return () => controllerRef.current?.abort(); }, [load]);
+   useDisplayRefresh(load);
+ 
+   const summary = journal?.summary || {};
+@@ -133,30 +158,31 @@
+           { label: "Orders", value: optionsJournal?.orders?.length ?? "--", color: accent },
+           { label: "Candidates", value: optionsJournal?.candidates?.length ?? "--", color: accent2 },
+           { label: "Source", value: "OPTIONS DESK", detail: "separate account records" },
+-          { label: "Receipt", value: fresh.orders && fresh.candidates ? "REPORTED" : "UNVERIFIED", color: muted },
++          { label: "Orders receipt", value: receiptStatus(status.orders, optionsJournal?.orders != null, "REPORTED"), color: muted },
++          { label: "Candidates receipt", value: receiptStatus(status.candidates, optionsJournal?.candidates != null, optionsJournal?.receipt?.display_only ? "SAVED ONLY" : "REPORTED"), color: muted },
+         ] : [
+           { label: "PM Decisions", value: summary.decision_count ?? "--", color: accent },
+           { label: "Matured", value: summary.matured_outcomes ?? "--", color: accent2 },
+           { label: "Pending", value: summary.pending_outcomes ?? "--", color: "#fbbf24" },
+           { label: "Evidence Rows", value: journal?.evidence_locker?.length ?? "--" },
+-          { label: "Receipt", value: fresh.journal ? "SAVED RECORDS" : "UNVERIFIED", color: muted },
++          { label: "Receipt", value: receiptStatus(status.journal, journal != null, "SAVED RECORDS"), color: muted },
+         ]}
+       />
+ 
+       {error && (
+         <Card title="JOURNAL SYNC DEGRADED" accentColor="#f87171">
+           <div style={{ color: "#f87171", padding: 14, fontSize: 12, letterSpacing: "0.04em" }}>
+-            {error}
++            Journal refresh incomplete. Available prior data is retained; missing sources are not empty results.
+           </div>
+         </Card>
+       )}
+ 
+-      {instrument === "OPTIONS" && <OptionsJournalView data={optionsJournal} fresh={fresh} />}
++      {instrument === "OPTIONS" && <OptionsJournalView data={optionsJournal} status={status} />}
+ 
+       {instrument === "EQUITIES" && (
+         <>
+       <div role="status" style={{color:muted,marginBottom:10}}>ACCOUNT CONTINUITY NOT VERIFIED · bounded mixed-broker saved records, not current Public account totals. Seven-session scan-mark proxies are not realized trades.</div>
+-      {journal && !fresh.journal && <div role="status" style={{color:muted}}>LAST LOADED · Journal receipt is not current.</div>}
++      {sourceNotice(status.journal, journal != null, "Journal") && journal && <div role="status" style={{color:muted}}>{sourceNotice(status.journal, true, "Journal")}</div>}
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label="PM DECISIONS" value={summary.decision_count ?? "--"} sub={`${summary.accepted_count ?? "--"} ACCEPTED`} color={accent} accentBar />
+         <Stat label="REJECT/WATCH" value={summary.rejected_or_watch ?? "--"} sub="FALSE-NEGATIVE WATCH" color="#fbbf24" />
+@@ -194,7 +220,7 @@
+       </div>
+ 
+       {!journal ? (
+-        <Card title={error ? "UNAVAILABLE" : "LOADING"}><div style={{ color: muted, padding: 20 }}>{error ? "Journal source unavailable." : "Loading journal..."}</div></Card>
++        <Card title={status.journal === "UNAVAILABLE" ? "UNAVAILABLE" : "LOADING"}><div style={{ color: muted, padding: 20 }}>{status.journal === "UNAVAILABLE" ? "Journal source unavailable." : "Loading journal..."}</div></Card>
+       ) : (
+         <>
+           {tab === "CAPSULES" && <Capsules rows={journal.decision_time_capsules || []} />}
+@@ -372,7 +398,7 @@
+   );
+ }
+ 
+-function OptionsJournalView({ data, fresh }) {
++function OptionsJournalView({ data, status }) {
+   const candidates = list(data?.candidates);
+   const orders = list(data?.orders);
+   const summary = data?.summary || {};
+@@ -385,7 +411,7 @@
+         <Stat label="PASS/EQUITY" value={summary.pass != null && summary.equity != null ? Number(summary.pass) + Number(summary.equity) : "--"} sub="NOT OPTIONS" color={labelLight} />
+       </div>
+       <Card title="OPTIONS ORDER RECORDS · RETURNED SCOPE">
+-        {!fresh.orders && data?.orders && <div role="status">LAST LOADED · Order receipt unavailable.</div>}
++        {data?.orders != null && status.orders !== "READY" && <div role="status">{sourceNotice(status.orders, true, "Order")}</div>}
+         <DataTable minWidth={980}
+           head={["SUBMITTED", "SYMBOL", "SIDE", "QTY", "TYPE", "LIMIT", "STATUS"]}
+           rows={orders.map(o => [
+@@ -398,11 +424,11 @@
+             o.status || "--",
+           ])}
+         />
+-        {!orders.length && <Empty text={!fresh.orders ? "Options order source unavailable." : "No orders returned in this scope."} />}
++        {!orders.length && <Empty text={status.orders === "READY" ? "No orders returned in this scope." : sourceNotice(status.orders, false, "Options order")} />}
+       </Card>
+       <Card title="OPTIONS PM DECISION CAPSULES">
+         {data?.receipt?.display_only && <div role="status">RETAINED QUEUE · {data.receipt.status} · Saved evidence only.</div>}
+-        {!fresh.candidates && data?.candidates && <div role="status">LAST LOADED · Candidate receipt unavailable.</div>}
++        {data?.candidates != null && status.candidates !== "READY" && <div role="status">{sourceNotice(status.candidates, true, "Candidate")}</div>}
+         <DataTable minWidth={1060}
+           head={["TICKER", "ROUTE", "STRATEGY", "PM", "R/R", "RISK", "READY", "LESSON"]}
+           rows={candidates.slice(0, 40).map(c => [
+@@ -416,7 +442,7 @@
+             (c.blocked_reasons || c.route_reasons || ["Collect paper outcome data."])[0],
+           ])}
+         />
+-        {!candidates.length && <Empty text={!fresh.candidates ? "Options candidate source unavailable." : "No options candidates returned."} />}
++        {!candidates.length && <Empty text={status.candidates === "READY" ? "No options candidates returned." : sourceNotice(status.candidates, false, "Options candidate")} />}
+       </Card>
+     </>
+   );
