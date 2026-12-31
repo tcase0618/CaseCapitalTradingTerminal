@@ -1,0 +1,13 @@
+# J152 — Options Replay: retained display only
+
+Parent exact J151 source 07a1947cccc02e7adfa801b52146e8ac54b6debe7442a2abbc8956f3599e2b0e (1023 files). Candidate 1025 files source fa9307590d5c2e643f502c9c7cb3c298cf02a498c253cf7fd88348d4da2dab4e. Patch commit ced3a66042a2378c24be0eb54c9e67cd012d0dc1, blob 257419b2101bfa5e65fd42bb0d102a257532d674, SHA256 8b46660027970744b82f0265d6495ceeee16901d3720730ecfb776b7f288920e.
+
+## Reproduced defects
+- The options backtest GET called build_candidates(persist=False); the implementation still calls strategy_screeners.pm_rows(persist=True), may refresh option chains and record contract learning. It was neither a historical P&L backtest nor passive.
+- The frontend retained options backtest across authorization changes; absent/malformed totals and risk rendered as zero and current configured equity was used as a historical basis.
+
+## Repair
+One bounded passive SQL acquisition projects 13 candidate fields and latest scan clock, cap 101/1, no initialization, requalification, provider calls, persistence or order authority. A saved queue with no rows cannot prove a successful zero build. Single retained scan clock and generated clock must reconcile; future/mixed/duplicate/truncated scopes unknown. Saved Boolean flags counted only when all are known. Risk is the recorded budget, not fill, return, current approval or historical equity-based percent. Sample max60 from at most100 retained records, sanitized display projection. Equity basis and risk percent explicitly unknown. Frontend validates exact sample/aggregate receipt, hides old session, handles delayed receipts and explicit refresh; same-session retained failure distinct. Legacy observations remain labeled unverified, no new automatic calls per session. No change to actual strategy/PM/execution paths.
+
+## Verification
+Baseline 13 backend failures and 3 frontend failures (55 frontend passes), repaired focused 27 backend passed/3 actual PG skipped; 58 mounted frontend tests passed. Exact ASGI synthetic fixture SHA256 b4b5a54c530ff5e8b15831c1dc634be3cb2caa327792e340b449f3511afee929. Backend full 5922 passed, 16 skipped, 157 deselected, 128 subtests; frontend full 1650/1650, 79 suites, 16 shards; optimized build compiled (54 assets). Actual PG isolated J151 test extended; real database not executed. No live scan, code deployment, browser timing or speed claim. Structural before/after: candidate rebuild path with possible external refresh + writes versus bounded saved-data read 1 pool acquisition; actual latency pending. No production changes. T-Dot review only, main unchanged.
