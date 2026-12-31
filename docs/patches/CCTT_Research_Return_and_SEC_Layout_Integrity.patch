@@ -1,0 +1,356 @@
+diff --git a/backend/services/pm_backtest.py b/backend/services/pm_backtest.py
+--- a/backend/services/pm_backtest.py
++++ b/backend/services/pm_backtest.py
+@@ -197,9 +197,10 @@
+     try:
+         start = datetime.fromisoformat(date_key).date()
+         end = add_trading_days(start, int(basis[:-1]))
+-        entry = await pricer.get_close_on_date("SPY", start.isoformat())
+-        exit_price = await pricer.get_close_on_date("SPY", end.isoformat())
+-        result = round((float(exit_price) - float(entry)) / float(entry) * 100.0, 4) if entry and exit_price else None
++        entry = research_replay._measured_number(await pricer.get_close_on_date("SPY", start.isoformat()))
++        exit_price = research_replay._measured_number(await pricer.get_close_on_date("SPY", end.isoformat()))
++        result = (research_replay._rounded_metric((exit_price - entry) / entry * 100.0, 4)
++                  if entry is not None and entry > 0 and exit_price is not None and exit_price > 0 else None)
+     except Exception:
+         result = None
+     cache[cache_key] = result
+@@ -251,11 +252,8 @@
+     """Use one horizon in comparisons; never mix 7/30/90-day outcomes."""
+     if not perf:
+         return None, None
+-    try:
+-        value = perf.get("return_7d")
+-        return (float(value), "7d") if value is not None else (None, None)
+-    except (TypeError, ValueError):
+-        return None, None
++    value = research_replay._measured_number(perf.get("return_7d"))
++    return (value, "7d") if value is not None else (None, None)
+ 
+ 
+ async def run(
+diff --git a/backend/services/research_replay.py b/backend/services/research_replay.py
+--- a/backend/services/research_replay.py
++++ b/backend/services/research_replay.py
+@@ -9,9 +9,11 @@
+ 
+ from collections import defaultdict
+ from datetime import date, datetime
+-from math import sqrt
++from math import isfinite, sqrt
+ from statistics import median, stdev
+ from typing import Any, Iterable
++
++from numpy import bool_
+ 
+ 
+ def _as_date(value: Any) -> date | None:
+@@ -125,6 +127,22 @@
+     return ordered[lower] * (1 - (position - lower)) + ordered[upper] * (position - lower)
+ 
+ 
++def _measured_number(value: Any) -> float | None:
++    """Unknown is not a measured return, including raw JSON/array booleans."""
++    if isinstance(value, (bool, bool_)):
++        return None
++    try:
++        number = float(value)
++        return number if isfinite(number) else None
++    except (TypeError, ValueError, OverflowError):
++        return None
++
++
++def _rounded_metric(value: float | None, digits: int) -> float | None:
++    """A valid observation can still yield an unrepresentable derived metric."""
++    return round(value, digits) if value is not None and isfinite(value) else None
++
++
+ def summarize_returns(rows: Iterable[dict[str, Any]], *, return_key: str = "return_pct") -> dict[str, Any]:
+     """Summarize explicit outcomes, retaining missingness in the output."""
+     rows = list(rows)
+@@ -133,15 +151,13 @@
+     alphas: list[float] = []
+     excluded: dict[str, int] = defaultdict(int)
+     for row in rows:
+-        try:
+-            value = float(row.get(return_key))
+-        except (TypeError, ValueError):
++        value = _measured_number(row.get(return_key))
++        if value is None:
+             excluded["missing_return"] += 1
+             continue
+         values.append(value)
+-        try:
+-            benchmark = float(row.get("benchmark_return_pct"))
+-        except (TypeError, ValueError):
++        benchmark = _measured_number(row.get("benchmark_return_pct"))
++        if benchmark is None:
+             excluded["missing_benchmark"] += 1
+             continue
+         benchmarks.append(benchmark)
+@@ -149,16 +165,23 @@
+     if not values:
+         return {"observations": len(rows), "matured": 0, "excluded": dict(excluded), "mean_return_pct": None, "median_return_pct": None, "win_rate": None, "mean_benchmark_return_pct": None, "mean_alpha_pct": None, "ci95_mean_return_pct": None}
+     n = len(values)
+-    deviation = stdev(values) if n > 1 else 0.0
+-    margin = 1.96 * deviation / sqrt(n) if n > 1 else None
++    try:
++        deviation = stdev(values) if n > 1 else 0.0
++    except OverflowError:
++        # Finite observations can still have dispersion outside float range.
++        deviation = None
++    margin = 1.96 * deviation / sqrt(n) if n > 1 and deviation is not None else None
+     average = sum(values) / n
++    ci = [_rounded_metric(average - margin, 2), _rounded_metric(average + margin, 2)] if margin is not None else None
++    if ci is not None and any(value is None for value in ci):
++        ci = None
+     return {
+         "observations": len(rows), "matured": n, "excluded": dict(excluded),
+-        "mean_return_pct": round(average, 2), "median_return_pct": round(median(values), 2),
++        "mean_return_pct": _rounded_metric(average, 2), "median_return_pct": _rounded_metric(median(values), 2),
+         "win_rate": round(sum(value > 0 for value in values) / n, 3),
+-        "p10_return_pct": round(_percentile(values, 0.10), 2), "p90_return_pct": round(_percentile(values, 0.90), 2),
+-        "stdev_return_pct": round(deviation, 2),
+-        "ci95_mean_return_pct": [round(average - margin, 2), round(average + margin, 2)] if margin is not None else None,
+-        "mean_benchmark_return_pct": round(sum(benchmarks) / len(benchmarks), 2) if benchmarks else None,
+-        "mean_alpha_pct": round(sum(alphas) / len(alphas), 2) if alphas else None,
++        "p10_return_pct": _rounded_metric(_percentile(values, 0.10), 2), "p90_return_pct": _rounded_metric(_percentile(values, 0.90), 2),
++        "stdev_return_pct": _rounded_metric(deviation, 2),
++        "ci95_mean_return_pct": ci,
++        "mean_benchmark_return_pct": _rounded_metric(sum(benchmarks) / len(benchmarks), 2) if benchmarks else None,
++        "mean_alpha_pct": _rounded_metric(sum(alphas) / len(alphas), 2) if alphas else None,
+     }
+diff --git a/backend/tests/test_pm_research_return_evidence_j126.py b/backend/tests/test_pm_research_return_evidence_j126.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_pm_research_return_evidence_j126.py
+@@ -0,0 +1,148 @@
++"""Passive PM research outcome integrity through actual ASGI GET and pure helpers."""
++from datetime import timedelta
++from decimal import Decimal
++from types import SimpleNamespace
++import json
++import numpy as np
++import httpx
++import pytest
++import server
++from services import pm_backtest as pm, pm_rules, research_replay as rr
++
++@pytest.mark.parametrize("value",[True,False,np.bool_(True),float("nan"),float("inf"),float("-inf"),"NaN","Infinity",10**400])
++def test_research_7d_invalid_never_coerced_or_substituted(value):
++    assert pm._research_return({"return_7d":value,"return_30d":5}) == (None,None)
++
++@pytest.mark.parametrize("value", [0,0.0,"0",Decimal("0"),"2.5",Decimal("2.5")])
++def test_research_valid_numeric_values_preserved(value):
++    assert pm._research_return({"return_7d":value,"return_30d":5}) == (float(value),"7d")
++
++@pytest.mark.parametrize("value",[True,False,np.bool_(True),float("nan"),float("inf"),float("-inf"),"NaN","Infinity",10**400])
++def test_invalid_return_or_benchmark_remains_unknown_with_valid_neighbors(value):
++    rows=[{"return_pct":value,"benchmark_return_pct":2},
++          {"return_pct":"0","benchmark_return_pct":value},
++          {"return_pct":"2.5","benchmark_return_pct":"1.0"}]
++    summary=rr.summarize_returns(rows)
++    assert summary["observations"]==3 and summary["matured"]==2
++    assert summary["excluded"]=={"missing_return":1,"missing_benchmark":1}
++    assert summary["mean_return_pct"]==1.25 and summary["win_rate"]==.5
++    assert summary["mean_benchmark_return_pct"]==1 and summary["mean_alpha_pct"]==1.5
++    json.dumps(summary,allow_nan=False)
++
++def test_finite_extreme_input_does_not_emit_nonfinite_metric():
++    rows=[{"return_pct":1e308,"benchmark_return_pct":-1e308},{"return_pct":1e308,"benchmark_return_pct":-1e308}]
++    result=rr.summarize_returns(rows)
++    assert result["matured"]==2 and result["win_rate"]==1
++    json.dumps(result,allow_nan=False)
++    assert result["mean_return_pct"] is None and result["mean_alpha_pct"] is None
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("entry,exit_price",[(True,10),(10,True),(float("nan"),10),(10,float("inf")),(-1,10),(1e-300,1e300)])
++async def test_spy_unmeasured_close_or_nonfinite_computed_return_is_unknown(monkeypatch,entry,exit_price):
++    calls=[]
++    async def get_close(ticker,d,*args,**kwargs):
++        calls.append((ticker,d));return entry if len(calls)==1 else exit_price
++    monkeypatch.setattr(pm.pricer,"get_close_on_date",get_close)
++    monkeypatch.setattr(pm,"add_trading_days",lambda d,n:d+timedelta(days=n))
++    cache={}
++    assert await pm._spy_return("2026-12-01","7d",cache) is None
++    assert await pm._spy_return("2026-12-01","7d",cache) is None
++    assert len(calls)==2
++
++@pytest.mark.asyncio
++async def test_spy_numeric_string_and_measured_flat_preserved(monkeypatch):
++    async def get_close(*args,**kwargs):return "10.5"
++    monkeypatch.setattr(pm.pricer,"get_close_on_date",get_close)
++    monkeypatch.setattr(pm,"add_trading_days",lambda d,n:d+timedelta(days=n))
++    assert await pm._spy_return("2026-12-01","7d",{})==0
++
++class Scans:
++    def __init__(self, rows):self.rows=rows
++    def find(self,*args,**kwargs):return self
++    def sort(self,*args,**kwargs):return self
++    async def to_list(self,limit):return self.rows[:limit]
++class Outcomes:
++    def __init__(self, values):self.values=values;self.calls=[]
++    async def find_one(self,query,projection):
++        self.calls.append((query,projection));return self.values[query["ticker"]]
++
++def docket(ticker):
++    return dict(ticker=ticker,source_scan="CORE",action="STARTER",pm_score=70,allocation_usd=6,risk_usd=1,
++                risk_reward=2,price=10,target=12,stop=9,downside_pct=10,upside_pct=20,sector="TECH")
++
++async def actual_route(monkeypatch,outcomes,spy_values=("10","11")):
++    pm_rows=[docket(t) for t in outcomes]
++    db=SimpleNamespace(scan_results=Scans([{"finished_at":"2026-12-01T20:00:00Z","results":pm_rows,
++                                            "pm_payload":{"recommendations":pm_rows}}]),
++                       signal_performance=Outcomes(outcomes))
++    monkeypatch.setattr(pm,"get_db",lambda:db)
++    monkeypatch.setattr(server,"_auth_required",lambda:False)
++    calls=[]
++    async def ruleset(*args,**kwargs):return {"ruleset_id":"synthetic-review","name":"Synthetic"}
++    async def override(*args,**kwargs):return {}
++    monkeypatch.setattr(pm_rules,"get_ruleset",ruleset)
++    monkeypatch.setattr(pm_rules,"profile_override_for",override)
++    def forbidden(*a,**k):raise AssertionError("stored PM replay attempted current evaluator")
++    monkeypatch.setattr(pm.portfolio_manager,"evaluate_rows",forbidden)
++    async def get_close(ticker,d,*args,**kwargs):
++        calls.append((ticker,d));return spy_values[0] if len(calls)%2 else spy_values[1]
++    monkeypatch.setattr(pm.pricer,"get_close_on_date",get_close)
++    monkeypatch.setattr(pm,"add_trading_days",lambda d,n:d+timedelta(days=n))
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://test.invalid") as c:
++        response=await c.get("/api/portfolio_manager/backtest",params={"limit_scans":1})
++    return response,calls
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("invalid",[True,False,float("nan"),float("inf"),"NaN",10**400])
++async def test_actual_pm_backtest_invalid_7d_does_not_poison_report_or_legacy_valid_30d(monkeypatch,invalid):
++    outcomes={"AAA":{"return_7d":invalid,"return_30d":5},"BBB":{"return_7d":"0","return_30d":3}}
++    response,calls=await actual_route(monkeypatch,outcomes)
++    assert response.status_code==200,response.text
++    result=response.json()
++    assert result["summary"]["matured"]==2 and result["summary"]["avg_return"]==4
++    assert result["basis_counts"]=={"30d":2}
++    summary=result["research_replay"]["overall_raw_sightings"]
++    assert summary["observations"]==2 and summary["matured"]==1
++    assert summary["mean_return_pct"]==0 and summary["win_rate"]==0
++    assert summary["excluded"]["missing_return"]==1
++    assert len(calls)==2
++    json.dumps(result,allow_nan=False)
++
++@pytest.mark.asyncio
++async def test_actual_pm_backtest_all_malformed_7d_never_requests_benchmark(monkeypatch):
++    response,calls=await actual_route(monkeypatch,{"AAA":{"return_7d":True,"return_30d":5}})
++    assert response.status_code==200,response.text
++    assert response.json()["summary"]["matured"]==1
++    assert response.json()["research_replay"]["overall_raw_sightings"]["matured"]==0
++    assert calls==[]
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("spy",[ (True,10),(10,float("inf")) ])
++async def test_actual_pm_backtest_valid_return_with_bad_benchmark_keeps_stock_outcome(monkeypatch,spy):
++    response,calls=await actual_route(monkeypatch,{"AAA":{"return_7d":2,"return_30d":5}},spy_values=spy)
++    assert response.status_code==200,response.text
++    summary=response.json()["research_replay"]["overall_raw_sightings"]
++    assert summary["matured"]==1 and summary["mean_return_pct"]==2
++    assert summary["mean_benchmark_return_pct"] is None and summary["mean_alpha_pct"] is None
++    assert summary["excluded"]["missing_benchmark"]==1
++    assert len(calls)==2
++
++
++def test_finite_large_dispersion_does_not_crash_or_emit_nonfinite_metric():
++    result=rr.summarize_returns([{"return_pct":1.7e308},{"return_pct":-1.7e308}])
++    assert result["matured"]==2 and result["win_rate"]==.5
++    assert result["stdev_return_pct"] is None and result["ci95_mean_return_pct"] is None
++    assert result["mean_return_pct"]==0
++    json.dumps(result,allow_nan=False)
++
++
++@pytest.mark.asyncio
++async def test_actual_pm_backtest_extreme_finite_research_stats_fail_individually(monkeypatch):
++    outcomes={"AAA":{"return_7d":1.7e308,"return_30d":5},"BBB":{"return_7d":-1.7e308,"return_30d":3}}
++    response,_=await actual_route(monkeypatch,outcomes)
++    assert response.status_code==200,response.text
++    result=response.json()
++    summary=result["research_replay"]["overall_raw_sightings"]
++    assert result["summary"]["avg_return"]==4
++    assert summary["matured"]==2 and summary["mean_return_pct"]==0
++    assert summary["stdev_return_pct"] is None and summary["ci95_mean_return_pct"] is None
+diff --git a/frontend/src/components/SECPage.jsx b/frontend/src/components/SECPage.jsx
+--- a/frontend/src/components/SECPage.jsx
++++ b/frontend/src/components/SECPage.jsx
+@@ -132,14 +132,14 @@
+       }
+     >
+       {(loading || error || incomplete || pollError) && <div role={error || incomplete || pollError ? "alert" : "status"} style={{ color: "#fbbf24", marginBottom: 12 }}>{pollError || (error ? "SEC filings unavailable. Retained filings may be stale." : incomplete ? "SEC response is incomplete; only valid filings are shown." : "Loading SEC filings...")}</div>}
+-      <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
++      <div className="sec-stat-strip" data-testid="sec-stat-strip" style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label={`FILINGS - ${days}D`} value={observed ? filings.length : "-"} sub="PUBLIC TICKERS" color={accent} accentBar />
+-        <Stat label="VERIFIED DIRECTION" value="UNKNOWN" sub="BODY NOT VERIFIED" color="#fbbf24" />
+-        <Stat label="ACTIVIST INTENT" value="UNKNOWN" sub="BODY NOT VERIFIED" color="#f87171" />
++        <Stat testid="sec-status-direction" label="VERIFIED DIRECTION" value="UNKNOWN" sub="BODY NOT VERIFIED" color="#fbbf24" />
++        <Stat testid="sec-status-activist" label="ACTIVIST INTENT" value="UNKNOWN" sub="BODY NOT VERIFIED" color="#f87171" />
+         <Stat label="8-K ITEM WATCH" value={observed ? summary.material8k : "-"} sub="ITEM REPORTED" color={accent2} />
+         <Stat label="FORM 4" value={observed ? summary.form4 : "-"} sub="INSIDER TAPE" color="#4ade80" />
+         <Stat label="FRESHEST EDGAR" value={formatAge(summary.freshest?.ageHours)} sub="ACCEPTED AGE" color={freshnessColor(summary.freshest?.ageHours)} />
+-        <Stat label="SEC SOURCE" value={error ? (data == null ? "UNAVAILABLE" : "STALE") : loading ? "PENDING" : incomplete ? "PARTIAL" : "STORED"} sub="RETAINED EDGAR ATOM" color={error || incomplete ? "#fbbf24" : labelLight} />
++        <Stat testid="sec-status-source" label="SEC SOURCE" value={error ? (data == null ? "UNAVAILABLE" : "STALE") : loading ? "PENDING" : incomplete ? "PARTIAL" : "STORED"} sub="RETAINED EDGAR ATOM" color={error || incomplete ? "#fbbf24" : labelLight} />
+       </div>
+ 
+       <div style={commandGrid}>
+diff --git a/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx b/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx
+--- a/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx
++++ b/frontend/src/components/SecEarningsAuditOwnedDisplay.test.jsx
+@@ -13,7 +13,7 @@
+   tokens: { accent: "#c8a84b", accent2: "#00f5d4", dim: "#777", muted: "#999", labelLight: "#ddd", hairline: "1px solid #333", cardBg: "#08090d" },
+   CrtShell: ({ children, title, headerRight }) => <main><h1>{title}</h1>{headerRight}{children}</main>,
+   Card: ({ children, title }) => <section><h2>{title}</h2>{children}</section>,
+-  Stat: ({ label, value }) => <div data-stat={label}>{label}: {value}</div>,
++  Stat: ({ label, value, testid }) => <div data-stat={label} data-testid={testid}>{label}: {value}</div>,
+ }));
+ 
+ let host, root, snapshot;
+@@ -369,3 +369,18 @@
+    expect(signal.aborted).toBe(true);expect(host.textContent).not.toContain("OLD SESSION");
+  } finally { sessionStorage.removeItem("case_capital_terminal_session_v1"); }
+ });
++
++test("SEC seven-stat strip retains complete uncertain status text and explicit scoped responsive targets", async () => {
++  snapshot = { ...snapshot, error: new Error("offline"), loading: false, data: null };
++  await mount(SECPage);
++  const strip = host.querySelector('[data-testid="sec-stat-strip"]');
++  expect(strip.classList.contains("sec-stat-strip")).toBe(true);
++  expect(strip.querySelectorAll("[data-stat]")).toHaveLength(7);
++  expect(strip.querySelector('[data-testid="sec-status-direction"]').textContent).toBe("VERIFIED DIRECTION: UNKNOWN");
++  expect(strip.querySelector('[data-testid="sec-status-activist"]').textContent).toBe("ACTIVIST INTENT: UNKNOWN");
++  expect(strip.querySelector('[data-testid="sec-status-source"]').textContent).toBe("SEC SOURCE: UNAVAILABLE");
++  snapshot = { ...snapshot, error: null, data: { filings: [], count: 0 } };
++  await mount(SECPage);
++  expect(host.querySelector('[data-testid="sec-status-source"]').textContent).toBe("SEC SOURCE: STORED");
++  expect(host.querySelector('[data-stat="FILINGS - 7D"]').textContent).toBe("FILINGS - 7D: 0");
++});
+diff --git a/frontend/src/index.css b/frontend/src/index.css
+--- a/frontend/src/index.css
++++ b/frontend/src/index.css
+@@ -3172,3 +3172,24 @@
+   }
+ }
+ 
++
++/* SEC's seven-stat row includes honest long text values, not just numbers.
++   Keep the existing flex strip, but avoid desktop text painting out of a
++   narrow stat or forcing the page wider. Mobile retains existing layout. */
++@media (min-width: 769px) {
++  .sec-stat-strip .terminal-stat {
++    flex: 1 1 145px !important;
++    min-width: 0;
++    padding: 17px 12px !important;
++  }
++  .sec-stat-strip .terminal-stat .num {
++    display: block !important;
++    max-width: 100%;
++    white-space: normal;
++    overflow-wrap: anywhere !important;
++    word-break: normal;
++  }
++  .sec-stat-strip [data-testid^="sec-status-"] .num {
++    font-size: clamp(16px, 1.25vw, 20px) !important;
++  }
++}
