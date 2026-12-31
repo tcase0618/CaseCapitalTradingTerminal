@@ -1,0 +1,238 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -303,6 +303,61 @@
+         {"key": "operator_secret", "ok": not cloud or bool(_operator_hash()), "severity": "critical"},
+     ]
+     return {"ok": all(item["ok"] for item in checks), "cloud": cloud, "checks": checks}
++
++
++def _scan_status_receipt(snapshot, state, available, now):
++    """Passive scan evidence; never conflate bot-state mirror with persisted row."""
++    def utc_clock(value):
++        if not isinstance(value, str):
++            return None
++        try:
++            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
++            return parsed if parsed.tzinfo is not None and parsed <= now else None
++        except (ValueError, TypeError, OverflowError):
++            return None
++
++    def count(value):
++        return value if type(value) is int and value >= 0 else None
++
++    base = {
++        "scope": "LATEST_RETAINED_CORE_SCAN_NOT_EXECUTION",
++        "observed_at": now.isoformat(),
++        "status": "UNAVAILABLE" if not available else "NO_RETAINED_SCAN",
++        "started_at": None, "candidate_ready_at": None,
++        "candidate_ready_duration_sec": None,
++        "duration_basis": "RECORDED_START_TO_CANDIDATE_READY_NOT_SAVE_OR_FILL",
++        "bot_state_clock_match": "UNKNOWN",
++        "counts": {"pre_filter_passed": None, "results_count": None, "claude_calls_made": None, "claude_cache_hits": None},
++        "execution_authority": False,
++    }
++    if not available or snapshot is None:
++        return base
++    if not isinstance(snapshot, dict):
++        return {**base, "status": "UNVERIFIED_CLOCK"}
++    started = utc_clock(snapshot.get("started_at"))
++    ready = utc_clock(snapshot.get("finished_at"))
++    mirror = utc_clock(state.get("last_scan_at")) if isinstance(state, dict) else None
++    if ready is None or started is None or started > ready:
++        return {**base, "status": "UNVERIFIED_CLOCK"}
++    elapsed = snapshot.get("duration_sec")
++    try:
++        duration_valid = (type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0
++                          and abs(elapsed - (ready - started).total_seconds()) <= 0.011)
++    except (TypeError, OverflowError):
++        duration_valid = False
++    return {
++        **base,
++        "status": "RETAINED_SCAN" if duration_valid else "RETAINED_CLOCK_ONLY",
++        "started_at": snapshot["started_at"], "candidate_ready_at": snapshot["finished_at"],
++        "candidate_ready_duration_sec": elapsed if duration_valid else None,
++        "bot_state_clock_match": "MATCH" if mirror == ready else "MISMATCH" if mirror is not None else "UNKNOWN",
++        "counts": {
++            "pre_filter_passed": count(snapshot.get("raw_pre_filter_passed")),
++            "results_count": count(snapshot.get("results_count")),
++            "claude_calls_made": count(snapshot.get("raw_claude_calls_made")),
++            "claude_cache_hits": count(snapshot.get("raw_claude_cache_hits")),
++        },
++    }
+ 
+ 
+ @api.get("/status")
+@@ -330,9 +385,17 @@
+             last_scan = await scan_collection.latest_scan_status_fields()
+         else:
+             last_scan = await scan_collection.find_one(
+-                {}, {"_id": 0, "pre_filter_passed": 1, "claude_calls_made": 1, "claude_cache_hits": 1},
++                {}, {"_id": 0, "pre_filter_passed": 1, "claude_calls_made": 1, "claude_cache_hits": 1,
++                     "started_at": 1, "finished_at": 1, "duration_sec": 1, "results": 1},
+                 sort=[("finished_at", -1)],
+             )
++            if isinstance(last_scan, dict):
++                last_scan = {**last_scan,
++                    "raw_pre_filter_passed": last_scan.get("pre_filter_passed"),
++                    "raw_claude_calls_made": last_scan.get("claude_calls_made"),
++                    "raw_claude_cache_hits": last_scan.get("claude_cache_hits"),
++                    "results_count": len(last_scan["results"]) if isinstance(last_scan.get("results"), list) else None,
++                }
+         failed_read = "watchlist"
+         watchlist_count = await db.watchlist.count_documents({})
+         failed_read = "alerts"
+@@ -358,6 +421,7 @@
+         "webhook_set_at": state.get("webhook_set_at"),
+         "last_scan_at": state.get("last_scan_at"),
+         "last_scan_summary": state.get("last_scan_summary"),
++        "scan_status_receipt": _scan_status_receipt(last_scan, state, db_available, datetime.now(timezone.utc)),
+         "stats": {key: value if db_available else None for key, value in {
+             "cached_analyses_today": cache_today,
+             "watchlist_count": watchlist_count,
+diff --git a/backend/services/postgres_store.py b/backend/services/postgres_store.py
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -968,11 +968,10 @@
+         return [_decode_payload(row) for row in rows]
+ 
+     async def latest_scan_status_fields(self) -> dict[str, Any] | None:
+-        """Read only the three counters consumed by the shell status route.
+-
+-        Preserve the ordinary latest scan window and JSON null values, while
+-        supplying the shell's existing zero defaults for absent counters.
+-        No change to generic document projection or full scan consumers.
++        """Read compact status counters and scan timing identity from one row.
++
++        Legacy zero defaults stay unchanged; the independent receipt fields
++        preserve absent values as null. No result bodies are transferred.
+         """
+         if self.name != "scan_results":
+             raise ValueError("Scan status counters require scan_results")
+@@ -986,7 +985,15 @@
+                     jsonb_build_object(
+                         'pre_filter_passed', coalesce(s.payload -> 'pre_filter_passed', '0'::jsonb),
+                         'claude_calls_made', coalesce(s.payload -> 'claude_calls_made', '0'::jsonb),
+-                        'claude_cache_hits', coalesce(s.payload -> 'claude_cache_hits', '0'::jsonb)
++                        'claude_cache_hits', coalesce(s.payload -> 'claude_cache_hits', '0'::jsonb),
++                        'started_at', s.payload -> 'started_at',
++                        'finished_at', s.payload -> 'finished_at',
++                        'duration_sec', s.payload -> 'duration_sec',
++                        'raw_pre_filter_passed', s.payload -> 'pre_filter_passed',
++                        'raw_claude_calls_made', s.payload -> 'claude_calls_made',
++                        'raw_claude_cache_hits', s.payload -> 'claude_cache_hits',
++                        'results_count', case when jsonb_typeof(s.payload -> 'results') = 'array'
++                          then jsonb_array_length(s.payload -> 'results') else null end
+                     ) else '{}'::jsonb end as payload
+                 from cc_collection_snapshots as s
+                 where s.collection=$1 and (true)
+diff --git a/backend/tests/test_options_selection_resident_j96.py b/backend/tests/test_options_selection_resident_j96.py
+--- a/backend/tests/test_options_selection_resident_j96.py
++++ b/backend/tests/test_options_selection_resident_j96.py
+@@ -140,7 +140,16 @@
+         c = chain([quote(delta=0), quote(11., delta=1)])
+         c["calls"]["delta"] = c["calls"]["delta"].astype("Float32")
+         result = options_engine.find_best_contract(c, "BULL")
+-        expected = .130000023841858 if int(pd.__version__.split(".")[0]) >= 3 else .13000000000000017
++        # Exact J95 dataframe arithmetic, not a pandas-major-version guess.
++        # Different builds of the same pandas version may infer a different
++        # dtype after apply(float). The fixture's ATM estimated delta is .5,
++        # target delta .55, target strike 10*1.03; all other penalties are 0.
++        original_delta = c["calls"]["delta"].copy()
++        original_delta.loc[original_delta == 0] = .5
++        original_penalty = (original_delta.apply(float).abs() - .55).abs() * 2
++        expected = float(original_penalty.iloc[0]) + abs(10.0 - 10.0 * 1.03) / 10.0
++        self.assertEqual(result["strike"], 10.0)
++        self.assertTrue(result["delta_estimated"])
+         self.assertAlmostEqual(result["selection_score"], expected, places=12)
+ 
+     def test_boolean_greek_preserves_legacy_malformed_behavior(self):
+diff --git a/backend/tests/test_scan_status_projection.py b/backend/tests/test_scan_status_projection.py
+--- a/backend/tests/test_scan_status_projection.py
++++ b/backend/tests/test_scan_status_projection.py
+@@ -37,7 +37,18 @@
+         if "jsonb_build_object" in sql.lower():
+             assert "jsonb_typeof" in sql.lower()
+             assert all(f"'{k}'" in sql and f"coalesce(s.payload -> '{k}'" in sql.lower() for k in FIELDS)
+-            selected = [{k: row.get(k, 0) for k in FIELDS} if isinstance(row, dict) else {} for row in selected]
++            projected = []
++            for row in selected:
++                if not isinstance(row, dict):
++                    projected.append({})
++                    continue
++                out = {k: row.get(k, 0) for k in FIELDS}
++                if "'started_at'" in sql:
++                    out.update({k: row.get(k) for k in ("started_at", "finished_at", "duration_sec")})
++                    out.update({f"raw_{k}": row.get(k) for k in FIELDS})
++                    out["results_count"] = len(row["results"]) if isinstance(row.get("results"), list) else None
++                projected.append(out)
++            selected = projected
+         encoded = [json.dumps(row) for row in selected]
+         self.transferred += sum(len(x.encode()) for x in encoded)
+         return [{"payload": x} for x in encoded]
+@@ -72,7 +83,7 @@
+     assert response["last_scan_at"] == "retained"
+     assert response["stats"]["watchlist_count"] == 4
+     assert len(pool.calls) == 1
+-    assert pool.transferred < 150
++    assert pool.transferred < 500  # bounded receipt, never a result body
+     assert "jsonb_build_object" in pool.calls[0][0].lower()
+     assert pg.init_schema.await_count == 1
+ 
+@@ -123,3 +134,56 @@
+     result = await db.scan_results.find_one({}, {"_id": 0}, sort=[("finished_at", -1)])
+     assert result["results"] == [{"ticker": "SYN"}]
+     assert "jsonb_build_object" not in pool.calls[0][0].lower()
++
++@pytest.mark.parametrize("mirror,match", [
++    ("2026-12-29T09:01:00-05:00", "MATCH"),
++    ("2026-12-28T14:01:00+00:00", "MISMATCH"),
++    ("not-a-clock", "UNKNOWN"),
++])
++async def test_status_binds_persisted_scan_clock_and_timing_not_bot_state(monkeypatch, mirror, match):
++    pool, db = setup(monkeypatch, [{
++        "started_at": "2026-12-29T14:00:00+00:00",
++        "finished_at": "2026-12-29T14:01:00+00:00",
++        "duration_sec": 60, "pre_filter_passed": 0, "claude_cache_hits": False,
++        "results": [],
++    }])
++    db.bot_state.find_one.return_value = {"last_scan_at": mirror}
++    response = await server.status()
++    receipt = response["scan_status_receipt"]
++    assert receipt["status"] == "RETAINED_SCAN"
++    assert receipt["candidate_ready_at"] == "2026-12-29T14:01:00+00:00"
++    assert receipt["candidate_ready_duration_sec"] == 60
++    assert receipt["bot_state_clock_match"] == match
++    assert receipt["counts"] == {"pre_filter_passed": 0, "results_count": 0, "claude_calls_made": None, "claude_cache_hits": None}
++    assert receipt["execution_authority"] is False
++    assert response["last_scan_at"] == mirror  # preserve legacy state, explicitly separate receipt
++    assert len(pool.calls) == 1
++    assert pool.transferred < 500
++
++
++@pytest.mark.parametrize("rows,expected", [
++    ([], "NO_RETAINED_SCAN"),
++    ([{}], "UNVERIFIED_CLOCK"),
++    ([{"started_at": "2026-12-29T14:00:00", "finished_at": "2026-12-29T14:01:00Z"}], "UNVERIFIED_CLOCK"),
++    ([{"started_at": "2026-12-29T14:02:00Z", "finished_at": "2026-12-29T14:01:00Z"}], "UNVERIFIED_CLOCK"),
++    ([{"started_at": "2199-12-29T14:00:00Z", "finished_at": "2199-12-29T14:01:00Z"}], "UNVERIFIED_CLOCK"),
++    ([{"started_at": "2026-12-29T14:00:00Z", "finished_at": "2026-12-29T14:01:00Z", "duration_sec": 0}], "RETAINED_CLOCK_ONLY"),
++    ([{"started_at": "2026-12-29T14:00:00Z", "finished_at": "2026-12-29T14:01:00Z", "duration_sec": True}], "RETAINED_CLOCK_ONLY"),
++])
++async def test_status_does_not_manufacture_scan_time_or_duration(monkeypatch, rows, expected):
++    pool, db = setup(monkeypatch, rows)
++    receipt = (await server.status())["scan_status_receipt"]
++    assert receipt["status"] == expected
++    assert receipt["candidate_ready_duration_sec"] is None
++    assert receipt["counts"] == {k: None for k in receipt["counts"]}
++    assert len(pool.calls) == 1
++
++
++async def test_status_unavailable_not_zero_or_last_good(monkeypatch):
++    pool, db = setup(monkeypatch, [])
++    pool.fail = True
++    receipt = (await server.status())["scan_status_receipt"]
++    assert receipt["status"] == "UNAVAILABLE"
++    assert receipt["candidate_ready_at"] is None and receipt["candidate_ready_duration_sec"] is None
++    assert all(v is None for v in receipt["counts"].values())
++    assert receipt["execution_authority"] is False
