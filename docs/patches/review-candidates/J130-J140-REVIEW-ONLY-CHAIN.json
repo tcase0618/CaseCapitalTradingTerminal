@@ -1,0 +1,123 @@
+{
+  "schema": "CCTT_REVIEW_CHAIN_V1",
+  "status": "REVIEW_ONLY_NOT_ORDERED_RELEASE",
+  "base": {
+    "stage": "J129",
+    "source_sha256": "817e142623aa52d6e8eeb3973c9887e3910ba76ea8653e05a01eedefa4f889d3",
+    "source_files": 1019,
+    "physical_acceptance": "docs/patches/CCTT_J129_Physical_Page_Timing_Acceptance_2026-12-30.md"
+  },
+  "ordered_patches": [
+    {
+      "stage": "J130",
+      "path": "docs/patches/review-candidates/CCTT_J130_Router_Security_REVIEW_ONLY.patch",
+      "ref": "fe0b716ffcb389bb0350f6ec668a669ff3f7643c",
+      "patch_sha256": "af76c56c3f75868c01e269f5c3082a35455db961211d38a52a13634a6f8deb9c",
+      "blob": "efabedcca5b918a1f520145bb00f78b4b1165dad",
+      "source_sha256": "425a7f40bc1d6680e23ae64d1e4e14ccc45298536fa045408df39c74864e8798",
+      "tests": 1566
+    },
+    {
+      "stage": "J131",
+      "path": "docs/patches/review-candidates/CCTT_J131_Intel_Progressive_Loading_REVIEW_ONLY.patch",
+      "ref": "80824447e8db69585d6afc9ae978bd6c9c4ec264",
+      "patch_sha256": "b1390d9bab7dc31a1595805904d27a45b694e856e946b61d166c627fbf6c29d1",
+      "blob": "b78637a56dd191b2a16cfdc2f8db939ddd8d7bce",
+      "source_sha256": "6c495bd96d5aae84ee17d9dce3b0a06fda538d21892e19df462611660a4ca85b",
+      "tests": 1572
+    },
+    {
+      "stage": "J132",
+      "path": "docs/patches/review-candidates/CCTT_J132_Trade_Journal_Progressive_Loading_REVIEW_ONLY.patch",
+      "ref": "dfda633320325be78acf91f2fef7210a5630d822",
+      "patch_sha256": "b47213e6ff4f1e177d1db803be782992a9f3a305f5c32f088c6940a781c0953d",
+      "blob": "fbf8e8d4c2c4a89f70930022e29569db1736e734",
+      "source_sha256": "d3a2f3415e8fd6c49f7772059774f66f06fa49ea4cc2dcd2bbb7fefb4b8e9d03",
+      "tests": 1577
+    },
+    {
+      "stage": "J133",
+      "path": "docs/patches/review-candidates/CCTT_J133_Trade_Floor_Progressive_Loading_REVIEW_ONLY.patch",
+      "ref": "64617e33c347a97fc3fed153421406c786163676",
+      "patch_sha256": "308178a6910bb9f526e2799e69c4a42c627926acc154d5428ab5993a5b5fc660",
+      "blob": "a51a35d056e71296ac75086d80097c1480cf3410",
+      "source_sha256": "702392efab7003987f7fd1134c701791dd46c01a17ae51eda89a551286fa339b",
+      "tests": 1586
+    },
+    {
+      "stage": "J134",
+      "path": "docs/patches/review-candidates/CCTT_J134_Kronos_Chart_Progressive_Session_REVIEW_ONLY.patch",
+      "ref": "41fd499b3e30b54ba6b4ba5073b75ac628151f3a",
+      "patch_sha256": "d4c25ae1b1b94aa0f5b6e438476242264ce0bfe3ff013379f7cd1a6512ec792e",
+      "blob": "066cda11978d42f09d1dc15701812fd66aad6331",
+      "source_sha256": "1cf7b97ae328058f4bda98e791845244f32057839464941a56c70b0ef166459d",
+      "tests": 1594
+    },
+    {
+      "stage": "J135",
+      "path": "docs/patches/review-candidates/CCTT_J135_Pharma_Issuer_Progressive_Loading_REVIEW_ONLY.patch",
+      "ref": "c9d3db0f5e3c27c3b211345113ffdaf79352eacd",
+      "patch_sha256": "d9eb51fdaeef81d54608076992a0c5ba6ccdf06c60e3c86fb368ac25934ce53a",
+      "blob": "e2cd932d24c6844ee4b46f6cfc6a27d92ec87e37",
+      "source_sha256": "e780e384d0faa53d791341ed6ccecfef4b0e74dc5ee2ec29614355fb39f579c0",
+      "tests": 1600
+    },
+    {
+      "stage": "J136",
+      "path": "docs/patches/review-candidates/CCTT_J136_Options_Desk_Research_Progressive_Loading_REVIEW_ONLY.patch",
+      "ref": "eb0699047f2f5aedee42e333c008a330fd2c10d9",
+      "patch_sha256": "850c3381b539e1b82d76efe8474ce12e6ca7cf38b2c9a0a8f6dd6574010e7bd5",
+      "blob": "0db3d047fcd3aa51f8ed23a8eeb90978206d2411",
+      "source_sha256": "09830d36b12a2bbf18dd27e56a3f0b4a938fea5d47772d337c16f7f93cdcf3ec",
+      "tests": 1607
+    },
+    {
+      "stage": "J137",
+      "path": "docs/patches/review-candidates/CCTT_J137_Ticker_Detail_Progressive_Loading_REVIEW_ONLY.patch",
+      "ref": "16c0a501bc43b7b91f1aef73208e1b13fb03dbab",
+      "patch_sha256": "5ad0cb261796e32a8c319fe25b05c7af4b49334e959f58f6e690c8bd2264a4f2",
+      "blob": "293c37538ba23f92499f4de78fd8a50ecddb716e",
+      "source_sha256": "15a4c99f0d7a13ede12b5150103d1454c327751628db5f8a05dddfa5c29d99a6",
+      "tests": 1610
+    },
+    {
+      "stage": "J138",
+      "path": "docs/patches/review-candidates/CCTT_J138_Portfolio_Manager_Options_Receipt_Integrity_REVIEW_ONLY.patch",
+      "ref": "bb6082adec2c51cfb015be4cff5f47ad4e5fd1b3",
+      "patch_sha256": "3c937dfb8979623352f472629f72d38d771eeedf80ae495becbffe3428591411",
+      "blob": "6a70ebbdc3a5e1cbf399e8f9705d703bd1f01798",
+      "source_sha256": "9008369bd4a94b6f40b11fb6c1579fb5b0cc27d8552054c2f5ba56a7f4aec001",
+      "tests": 1617
+    },
+    {
+      "stage": "J139",
+      "path": "docs/patches/review-candidates/CCTT_J139_PM_Option_Row_Integrity_REVIEW_ONLY.patch",
+      "ref": "03e48c19d2766a9d42ea5698e9b5166f54add11f",
+      "patch_sha256": "135e0eb4398abef5b6ee6a7da2c2eed00226fa6addb2ddb9ba4d4de192ada439",
+      "blob": "71904c57dd88870c37e218faa9d30c27d6832b39",
+      "source_sha256": "ceaf6163fc6c303ddfcd0eb443b1c1e6491efe39939cb4a410f11ddbe1987905",
+      "tests": 1620
+    },
+    {
+      "stage": "J140",
+      "path": "docs/patches/review-candidates/CCTT_J140_PM_Sandbox_Request_Scope_REVIEW_ONLY.patch",
+      "ref": "49e2d2bedac20fdc0a329accb26cd0005cffad0d",
+      "patch_sha256": "f8086ea86f87d61d53dd9e84d5f8ec7b293f7d577a233ce12399b67df398329b",
+      "blob": "b34717c31445c35cd7b2c42d28192a4ee0bd048b",
+      "source_sha256": "efc18338468eb098418e356bf3e7e72c0e1e811bab1e8f4ec019320355eccb92",
+      "tests": 1623
+    }
+  ],
+  "verification": {
+    "reverse_to_J129_and_forward_all": 11,
+    "all_patch_remote_blob_and_sha256_match": true,
+    "all_source_stage_digests_match": true,
+    "final_FE_tests": 1623,
+    "final_FE_suites": 79,
+    "optimized_build": "PASS",
+    "physical_browser_gate": "PENDING",
+    "production": "UNCHANGED",
+    "main": "e1912bf355d35ea90cb60c1aa492509fa64229f4",
+    "note": "No live/risk/order authorization; branch contains review artifacts, not deployed source."
+  }
+}
