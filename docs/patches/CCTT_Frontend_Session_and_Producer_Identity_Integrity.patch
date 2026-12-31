@@ -1,0 +1,969 @@
+diff --git a/frontend/src/components/CrtShell.jsx b/frontend/src/components/CrtShell.jsx
+--- a/frontend/src/components/CrtShell.jsx
++++ b/frontend/src/components/CrtShell.jsx
+@@ -262,15 +262,48 @@
+   };
+ }
+ 
++// A retained producer can be partially malformed in transit. Never coerce
++// arbitrary JSON values into headline text, keys, links or evidence labels.
++const NEWS_CACHE_STATES=new Set(["SAVED","PARTIAL","STALE","FAILED","UNAVAILABLE","LEGACY"]);
++const NEWS_VISIBLE_STATES=new Set(["SAVED","PARTIAL","STALE"]);
++function globalNewsLane(resource,expectedLane) {
++  const data=resource.data;
++  const loading=Boolean(resource.loading);
++  const cache=resource.error?"DOWN":NEWS_CACHE_STATES.has(data?.cache)?data.cache:(data?"UNKNOWN":"SYNC");
++  if(!data||typeof data!=="object"||Array.isArray(data))return {items:[],loading,cache};
++  if(data.lane!==expectedLane||data.display_only!==true)
++    return {items:[],loading,cache:resource.error?"DOWN":"UNAVAILABLE"};
++  if(data.ok!==true||!NEWS_VISIBLE_STATES.has(data.cache))return {items:[],loading,cache:cache==="SAVED"?"UNAVAILABLE":cache};
++  if(data.attribution_version!==2)return {items:[],loading,cache:resource.error?"DOWN":"UNAVAILABLE"};
++  if(!Array.isArray(data.articles))return {items:[],loading,cache:resource.error?"DOWN":"UNAVAILABLE"};
++  // This lane requests 18 articles. Bound even malformed transport responses
++  // and retain the first 14 valid, distinct article identities.
++  const raw=data.articles.slice(0,18),ids=new Map();
++  const counts=[data.source_count,data.live_source_count,data.failed_source_count];
++  const validCounts=counts.every(n=>Number.isSafeInteger(n)&&n>=0)&&counts[0]>0&&counts[1]>0&&counts[1]+counts[2]===counts[0];
++  let partial=data.articles.length>18||data.summary?.articles!==data.articles.length||!validCounts||(data.cache==="SAVED"&&counts[2]!==0);
++  for(const row of raw){
++    if(row&&typeof row==="object"&&!Array.isArray(row)&&typeof row.id==="string"&&row.id.trim())
++      ids.set(row.id,(ids.get(row.id)||0)+1);
++  }
++  const items=[];
++  for(const row of raw){
++    if(!row||typeof row!=="object"||Array.isArray(row)||typeof row.id!=="string"||!row.id.trim()||ids.get(row.id)!==1||typeof row.title!=="string"||!row.title.trim()){
++      partial=true;continue;
++    }
++    const validTickers=Array.isArray(row.tickers)&&row.tickers.every(t=>typeof t==="string"&&cleanNewsTicker(t)!=="");
++    const source=typeof row.source==="string"&&row.source.trim()?row.source:"SOURCE UNKNOWN";
++    if(!validTickers||source==="SOURCE UNKNOWN")partial=true;
++    const tone=row.bias==="BULLISH"?"bullish":row.bias==="BEARISH"?"bearish":["bullish","bearish","neutral"].includes(row.tone)?row.tone:"neutral";
++    items.push({id:row.id,title:row.title,source,ticker:validTickers?cleanNewsTicker(row.tickers[0]):"",tone});
++  }
++  const projectedCache=resource.error?"DOWN":partial?"PARTIAL":cache;
++  return {items:items.slice(0,14),loading,cache:projectedCache};
++}
+ function useNewsStrip() {
+   const active = useDisplayResource(`${API}/news_intel/latest?limit=18&lane=active`, 120000, -1);
+   const discovery = useDisplayResource(`${API}/news_intel/latest?limit=18&lane=discovery`, 120000, -1);
+-  const lane = resource => ({
+-    items: resource.data?.articles?.slice(0, 14) || [],
+-    loading: resource.loading,
+-    cache: resource.error ? "DOWN" : resource.data?.cache || (resource.data ? "UNKNOWN" : "SYNC"),
+-  });
+-  return { active: lane(active), discovery: lane(discovery) };
++  return {active:globalNewsLane(active,"active"),discovery:globalNewsLane(discovery,"discovery")};
+ }
+ 
+ function NewsTapes() {
+@@ -405,22 +438,22 @@
+         {tape.length ? (
+           <div className="newswire-marquee" style={{ animationDuration: `${speed}s` }}>
+             {loopTape.map((item, idx) => {
+-              const ticker = cleanNewsTicker(item?.tickers?.[0]);
+-              const tone = item?.bias === "BULLISH" ? "bullish" : item?.bias === "BEARISH" ? "bearish" : item?.tone || "neutral";
++              const ticker = item.ticker;
++              const tone = item.tone;
+               const color = tone === "bullish" ? "#4ade80" : tone === "bearish" ? "#f87171" : accent;
+               const content = (
+                 <>
+                   {ticker && <span style={{ color, marginRight: 6 }}>${ticker}</span>}
+-                  <span style={{ color: labelLight }}>{String(item?.title || "Untitled headline").slice(0, 92)}</span>
+-                  <span style={{ color: dim, marginLeft: 7 }}>{item?.source || "RSS"}</span>
++                  <span style={{ color: labelLight }}>{item.title.slice(0,92)}</span>
++                  <span style={{ color: dim, marginLeft: 7 }}>{item.source}</span>
+                 </>
+               );
+               return ticker ? (
+-                <Link key={`${item?.id || item?.url || item?.title}-${idx}`} to={`/ticker/${ticker}`} style={newsStripItem(color)}>
++                <Link key={`${item.id}-${idx}`} to={`/ticker/${ticker}`} style={newsStripItem(color)}>
+                   {content}
+                 </Link>
+               ) : (
+-                <span key={`${item?.id || item?.url || item?.title}-${idx}`} style={newsStripItem(color)}>
++                <span key={`${item.id}-${idx}`} style={newsStripItem(color)}>
+                   {content}
+                 </span>
+               );
+@@ -463,7 +496,7 @@
+ }
+ 
+ function cleanNewsTicker(ticker) {
+-  const value = String(ticker || "").replace(/^\$/, "").trim().toUpperCase();
++  const value = typeof ticker==="string"?ticker.replace(/^\$/, "").trim().toUpperCase():"";
+   return /^[A-Z][A-Z0-9.]{0,9}$/.test(value) ? value : "";
+ }
+ 
+diff --git a/frontend/src/components/EarningsConflictProducerFixture.json b/frontend/src/components/EarningsConflictProducerFixture.json
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/EarningsConflictProducerFixture.json
+@@ -0,0 +1 @@
++{"basis":"ACTUAL_SYNTHETIC_PRODUCER_J126_CONFLICTED_RETAINED_POSITIVE","data":{"week_of":"2026-12-21","week_end":"2026-12-25","week_offset":0,"by_day":{"WEDNESDAY":[{"ticker":"TEST","earnings_date":"2026-12-23","date_status":"confirmed","time_status":"unknown","calendar_evidence":[{"source":"Nasdaq earnings calendar","source_timestamp":null,"fiscal_date_ending":"2026-11-30","report_time":null,"earnings_date":"2026-12-23"}],"confirmation_urls":["https://example.invalid/results"],"release_evidence":[{"ticker":"TEST","earnings_date":"2026-12-23","fiscal_date_ending":"2026-11-30","authority":"issuer","published_at":"2026-12-01T12:00:00Z","url":"https://example.invalid/results","report_time":null}],"corroborated":false,"conflicting_dates":["2026-12-24"],"identity_conflict":false,"fiscal_date_ending":"2026-11-30","fiscal_period":null,"source_timestamp":null,"am_pm":null,"calendar_source":"Nasdaq earnings calendar","calendar_sources":["Nasdaq earnings calendar"],"company_name":"Example","report_time":null,"eps_forecast":null,"estimates_count":null,"last_year_eps":null,"market_cap_calendar":null,"beat_probability_pct":null,"beat_components":{},"strategy":"CALENDAR ONLY","iv_cheap":null,"axiom_match":false,"options":{},"historical_moves":{},"beat_miss_history":{},"eps_history":[],"post_earnings_reaction":{"status":"pending_enrichment"},"earnings_call_tone":{"tone":"PENDING","bull":0,"bear":0,"source":"calendar_only"},"earnings_divergence":{"active":false,"label":"Pending enrichment","severity":"LOW"},"setup":{"score":null,"rating":"PENDING","pricing_signal":"PENDING","avoid_flags":[]},"earnings_setup_score":null,"earnings_setup_rating":"PENDING","options_pricing_signal":"PENDING","avoid_flags":[],"option_strategy":{"name":"PENDING ENRICHMENT","reason":"Calendar row loaded; fundamentals/options enrichment is still refreshing."},"battle_card":{"rating":"PENDING","bull_case":[],"bear_case":[],"earnings_call_synopsis":{"source":"calendar_only","text":"Scheduled date may be estimated; check issuer evidence. Full battle card enrichment is still refreshing."}},"data_quality":"calendar_only"}],"THURSDAY":[{"ticker":"TEST","earnings_date":"2026-12-24","date_status":"estimated","time_status":"unknown","calendar_evidence":[{"source":"FMP","source_timestamp":null,"fiscal_date_ending":"2026-11-30","report_time":null,"earnings_date":"2026-12-24"}],"confirmation_urls":[],"release_evidence":[],"corroborated":false,"conflicting_dates":["2026-12-23"],"identity_conflict":false,"fiscal_date_ending":"2026-11-30","fiscal_period":null,"source_timestamp":null,"am_pm":null,"calendar_source":"FMP","calendar_sources":["FMP"],"company_name":"Example","report_time":null,"eps_forecast":null,"estimates_count":null,"last_year_eps":null,"market_cap_calendar":null,"beat_probability_pct":null,"beat_components":{},"strategy":"CALENDAR ONLY","iv_cheap":null,"axiom_match":false,"options":{},"historical_moves":{},"beat_miss_history":{},"eps_history":[],"post_earnings_reaction":{"status":"pending_enrichment"},"earnings_call_tone":{"tone":"PENDING","bull":0,"bear":0,"source":"calendar_only"},"earnings_divergence":{"active":false,"label":"Pending enrichment","severity":"LOW"},"setup":{"score":null,"rating":"PENDING","pricing_signal":"PENDING","avoid_flags":[]},"earnings_setup_score":null,"earnings_setup_rating":"PENDING","options_pricing_signal":"PENDING","avoid_flags":[],"option_strategy":{"name":"PENDING ENRICHMENT","reason":"Calendar row loaded; fundamentals/options enrichment is still refreshing."},"battle_card":{"rating":"PENDING","bull_case":[],"bear_case":[],"earnings_call_synopsis":{"source":"calendar_only","text":"Scheduled date may be estimated; check issuer evidence. Full battle card enrichment is still refreshing."}},"data_quality":"calendar_only"}]},"total":2,"raw_calendar_total":2,"enriched_total":0,"calendar_limited":false,"calendar_coverage":{"providers":{"Nasdaq":{"2026-12-21":"missing","2026-12-22":"missing","2026-12-23":"observed","2026-12-24":"missing","2026-12-25":"missing"},"FMP":{"2026-12-21":"missing","2026-12-22":"missing","2026-12-23":"missing","2026-12-24":"observed","2026-12-25":"missing"},"Alpha Vantage":{"2026-12-21":"failed","2026-12-22":"failed","2026-12-23":"failed","2026-12-24":"failed","2026-12-25":"failed"}},"receipts":"reviewed"},"requested_week_coverage":{"providers":{"Nasdaq":{"2026-12-21":"missing","2026-12-22":"missing","2026-12-23":"observed","2026-12-24":"missing","2026-12-25":"missing"},"FMP":{"2026-12-21":"missing","2026-12-22":"missing","2026-12-23":"missing","2026-12-24":"observed","2026-12-25":"missing"},"Alpha Vantage":{"2026-12-21":"failed","2026-12-22":"failed","2026-12-23":"failed","2026-12-24":"failed","2026-12-25":"failed"}},"receipts":"reviewed"},"calendar_source_counts":{"Nasdaq earnings calendar":1,"FMP":1},"calendar_sources":["Nasdaq earnings calendar","FMP"],"earnings_divergences":[],"earnings_divergence_count":0,"feature_version":"3.3","cache_status":"CALENDAR_ONLY_REFRESHING","cache_age_minutes":null,"refresh_error":"Full earnings enrichment timed out or failed: TimeoutError"}}
+diff --git a/frontend/src/components/EarningsPage.jsx b/frontend/src/components/EarningsPage.jsx
+--- a/frontend/src/components/EarningsPage.jsx
++++ b/frontend/src/components/EarningsPage.jsx
+@@ -213,8 +213,8 @@
+       {topSetups.length > 0 && (
+         <Card title="SETUP LEADERBOARD">
+           <div className="earnings-setup-grid" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 12 }}>
+-            {topSetups.map((r, i) => (
+-              <button key={`${r.ticker}-${r.earnings_date}-top`} onClick={() => setSelected(r)}
++            {keyedRows(topSetups,"top").map(({row:r,key}, i) => (
++              <button key={key} onClick={() => setSelected(r)}
+                 className="corner-brackets" style={setupCardStyle(r)}>
+                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                   <span style={{ color: muted, fontSize: 9, letterSpacing: "0.16em" }}>#{i + 1} | {earningsEvidence(r)}</span>
+@@ -268,8 +268,8 @@
+                     </tr>
+                   </thead>
+                   <tbody>
+-                    {rows.map(r => (
+-                      <tr key={`${r.ticker}-${r.earnings_date}`} data-testid={`earnings-${r.ticker}`}
++                    {keyedRows(rows,"board").map(({row:r,key}) => (
++                      <tr key={key} data-testid={`earnings-${r.ticker}`}
+                         className="row-hover" style={{ borderTop: hairline }}>
+                         <td style={{ ...td, color: accent, fontWeight: 900 }}>${r.ticker}</td>
+                         <td style={{ ...td, color: r.am_pm === "AM" ? "#fb923c" : "#60a5fa", fontWeight: 800 }}>
+@@ -315,10 +315,10 @@
+             {dispatchStatus && <div style={{ color: dispatchStatus.includes("NOT CONFIRMED") ? "#f87171" : "#4ade80", fontSize: 11, marginBottom: 8 }}>{dispatchStatus}</div>}
+             {divergences.length === 0 ? (
+               <div style={{ color: muted, fontSize: 13 }}>{!Array.isArray(data?.earnings_divergences) || loading || error ? "Divergence data unavailable." : "No active divergences in this selected week."}</div>
+-            ) : divergences.map(r => {
++            ) : keyedRows(divergences,"divergence").map(({row:r,key}) => {
+               const div = r.earnings_divergence || {};
+               return (
+-                <button key={`${r.ticker}-divergence`} onClick={() => setSelected(r)} style={divergenceRow}>
++                <button key={key} onClick={() => setSelected(r)} style={divergenceRow}>
+                   <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center" }}>
+                     <div>
+                       <div style={{ color: accent, fontWeight: 900 }}>${r.ticker}</div>
+@@ -339,8 +339,8 @@
+           <Card title="AVOID ZONE">
+             {avoidZone.length === 0 ? (
+               <div style={{ color: muted, fontSize: 13 }}>{!data || incomplete ? "Avoid flags unavailable." : "No hard avoid flags in the current week."}</div>
+-            ) : avoidZone.map(r => (
+-              <button key={`${r.ticker}-avoid`} onClick={() => setSelected(r)} style={sideRow}>
++            ) : keyedRows(avoidZone,"avoid").map(({row:r,key}) => (
++              <button key={key} onClick={() => setSelected(r)} style={sideRow}>
+                 <div>
+                   <div style={{ color: accent, fontWeight: 900 }}>${r.ticker}</div>
+                   <div style={{ color: muted, fontSize: 11 }}>{textRows(r.avoid_flags)[0] || "No flag detail reported"}</div>
+@@ -355,8 +355,8 @@
+               <div style={{ color: muted, fontSize: 13 }}>
+                 {data && !incomplete ? "No past-dated earnings events in this selected week." : "Post-earnings data unavailable."}
+               </div>
+-            ) : postPrint.map(r => (
+-              <button key={`${r.ticker}-post`} onClick={() => setSelected(r)} style={postRow}>
++            ) : keyedRows(postPrint,"post").map(({row:r,key}) => (
++              <button key={key} onClick={() => setSelected(r)} style={postRow}>
+                 <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center" }}>
+                   <div>
+                     <div style={{ color: accent, fontWeight: 900 }}>${r.ticker}</div>
+@@ -735,6 +735,38 @@
+   return d < today;
+ }
+ 
++
++// One issuer may have several retained calendar events (e.g. conflicting
++// provider dates). A ticker is not an event identity. Keep all rows and use
++// typed, dated source fields rather than their current ranking/list position.
++function eventIdentity(row, section) {
++  const field = value => typeof value === "string" && value.trim() ? value.trim() : null;
++  return JSON.stringify([section, field(row.ticker), canonicalDay(row.earnings_date),
++    field(row.am_pm), field(row.report_time), canonicalDay(row.fiscal_date_ending),
++    field(row.fiscal_period), field(row.calendar_source)]);
++}
++function canonicalContent(row) {
++  // The API returns JSON records. Only identity collisions need this additional
++  // content witness. Sort object fields so a rearranged JSON property order
++  // cannot change an otherwise identical row's key.
++  return JSON.stringify(row, (_key,value) => value && typeof value === "object" && !Array.isArray(value)
++    ? Object.fromEntries(Object.keys(value).sort().map(k=>[k,value[k]])) : value);
++}
++function keyedRows(rows, section) {
++  const identities = rows.map(row=>eventIdentity(row,section));
++  const counts=new Map(), occurrences=new Map();
++  for(const id of identities)counts.set(id,(counts.get(id)||0)+1);
++  return rows.map((row,index)=>{
++    const id=identities[index];
++    if(counts.get(id)===1)return {row,key:id};
++    // A malformed duplicate identity is not authority to discard a record.
++    // Distinct content disambiguates that identity; only identical copies need
++    // an occurrence suffix (they carry no distinguishing evidence to reorder).
++    const content=canonicalContent(row), common=JSON.stringify([id,content]);
++    const occurrence=(occurrences.get(common)||0)+1;occurrences.set(common,occurrence);
++    return {row,key:JSON.stringify([id,content,occurrence])};
++  });
++}
+ function canonicalDay(value) {
+   if(typeof value!=="string" || !/^\d{4}-\d{2}-\d{2}$/.test(value))return null;
+   return canonicalUtcReceiptClock(value+"T00:00:00Z")?value:null;
+diff --git a/frontend/src/components/EarningsStress.test.jsx b/frontend/src/components/EarningsStress.test.jsx
+--- a/frontend/src/components/EarningsStress.test.jsx
++++ b/frontend/src/components/EarningsStress.test.jsx
+@@ -50,3 +50,56 @@
+  expect(host.querySelector('[data-stat="CASE MATCHES"]').textContent).toBe("CASE MATCHES:-");
+  expect(host.querySelector('[data-testid="earnings-VALID"]').textContent).toContain("+0.0%");
+ });
++
++const conflictProducer=require("./EarningsConflictProducerFixture.json");
++const cardByTitle=title=>[...host.querySelectorAll("section")].find(section=>section.querySelector("h2")?.textContent===title);
++const duplicateKeys=spy=>spy.mock.calls.filter(parts=>parts.some(v=>typeof v==="string"&&v.includes("Encountered two children with the same key")));
++const openAndClose=async(button,date)=>{
++ await act(async()=>button.click());const dialog=host.querySelector('[role="dialog"]');expect(dialog?.textContent).toContain(date);
++ await act(async()=>[...dialog.querySelectorAll("button")].find(el=>el.textContent==="CLOSE").click());
++};
++test("actual conflicted calendar producer retains both dates and correct post-print selection without duplicate keys",async()=>{
++ const spy=jest.spyOn(console,"error").mockImplementation(()=>{});
++ try{
++  // Exact real ASGI synthetic producer packet, both dates are past for the fixture run.
++  const data=conflictProducer.data;
++  await render(data);
++  const post=cardByTitle("POST-EARNINGS TRACKER"),buttons=[...post.querySelectorAll("button")];
++  expect(buttons).toHaveLength(2);
++  expect(host.querySelectorAll('[data-testid="earnings-TEST"]')).toHaveLength(2);
++  await openAndClose(buttons.find(el=>el.textContent.includes("2026-12-23")),"2026-12-23");
++  await openAndClose(buttons.find(el=>el.textContent.includes("2026-12-24")),"2026-12-24");
++  expect(duplicateKeys(spy)).toHaveLength(0);
++ } finally {spy.mockRestore();}
++});
++test("same issuer events across dates and source/phase retain every valid avoid and divergence selection",async()=>{
++ const spy=jest.spyOn(console,"error").mockImplementation(()=>{});
++ try{
++  const rows=[{...okRow,ticker:"SAME",earnings_date:"2020-01-06",am_pm:"AM",calendar_source:"Nasdaq",earnings_setup_rating:"AVOID",avoid_flags:["FIRST SOURCE"],earnings_divergence:{label:"FIRST SOURCE",severity:"HIGH"}},
++   {...okRow,ticker:"SAME",earnings_date:"2020-01-06",am_pm:"PM",calendar_source:"FMP",earnings_setup_rating:"AVOID",avoid_flags:["SECOND SOURCE"],earnings_divergence:{label:"SECOND SOURCE",severity:"HIGH"}},
++   {...okRow,ticker:"SAME",earnings_date:"2020-01-07",am_pm:"PM",calendar_source:"FMP",earnings_setup_rating:"AVOID",avoid_flags:["THIRD SOURCE"],earnings_divergence:{label:"THIRD SOURCE",severity:"HIGH"}}];
++  await render(board(rows,{earnings_divergences:[...rows].reverse()}));
++  for(const title of ["AVOID ZONE","DIVERGENCE RADAR"]){
++   const section=cardByTitle(title),buttons=[...section.querySelectorAll("button")].filter(el=>!el.textContent.includes("SEND TO TELEGRAM"));expect(buttons).toHaveLength(3);
++   await openAndClose(buttons.find(el=>el.textContent.includes("FIRST SOURCE")),"2020-01-06");
++   await openAndClose(buttons.find(el=>el.textContent.includes("SECOND SOURCE")),"2020-01-06");
++   await openAndClose(buttons.find(el=>el.textContent.includes("THIRD SOURCE")),"2020-01-07");
++  }
++  expect(duplicateKeys(spy)).toHaveLength(0);expect(axios.post).not.toHaveBeenCalled();
++ } finally {spy.mockRestore();}
++});
++
++test("ambiguous exact event identity keeps distinct content and indistinguishable copies without list index keys",async()=>{
++ const spy=jest.spyOn(console,"error").mockImplementation(()=>{});
++ try{
++  const first={...okRow,ticker:"CLONE",calendar_source:"FMP",am_pm:"AM",earnings_setup_rating:"AVOID",avoid_flags:["FIRST CONTENT"]};
++  const second={...first,avoid_flags:["SECOND CONTENT"]};
++  const reordered=Object.fromEntries(Object.entries(first).reverse());
++  await render(board([first,second,reordered]));
++  const buttons=[...cardByTitle("AVOID ZONE").querySelectorAll("button")];
++  expect(buttons).toHaveLength(3);expect(buttons.filter(el=>el.textContent.includes("FIRST CONTENT"))).toHaveLength(2);
++  expect(buttons.filter(el=>el.textContent.includes("SECOND CONTENT"))).toHaveLength(1);
++  expect(host.querySelectorAll('[data-testid="earnings-CLONE"]')).toHaveLength(3);
++  expect(duplicateKeys(spy)).toHaveLength(0);
++ }finally{spy.mockRestore()}
++});
+diff --git a/frontend/src/components/FrontendExpandedWarmFaultJ127.test.jsx b/frontend/src/components/FrontendExpandedWarmFaultJ127.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/FrontendExpandedWarmFaultJ127.test.jsx
+@@ -0,0 +1,162 @@
++import React,{act} from "react";
++import {createRoot} from "react-dom/client";
++import axios from "axios";
++import {pages} from "../lib/pageRegistry";
++import {displayResource,refreshActiveDisplays} from "../hooks/useDisplayResource";
++import fs from "fs";
++import config from "../testFixtures/expandedPopulationFixture.json";
++const {compileFixtureQueries,allowedFixtureQuery}=require("../testFixtures/expandedFixtureQueryGuard.cjs");
++const queryPolicies=compileFixtureQueries(config.query_guards,config.fixtures);
++const focus=new Set(["/pharma","/sec","/earnings","/case-court","/truth-review","/settings"]);
++const expectedProducer={ "/earnings":["/v32/earnings_week"],"/truth-review":["/truth_review/overview"],"/settings":["/admin/pipeline_criteria","/admin/integration_status","/data_truth/overview"] };
++let mockPath="/";
++jest.mock("react-router-dom",()=>({
++ Link:({to,children,...props})=><a href={to} {...props}>{children}</a>,
++ useLocation:()=>({pathname:mockPath}),useNavigate:()=>jest.fn(),useParams:()=>({ticker:"AAA"}),
++ useSearchParams:()=>[new URLSearchParams(),jest.fn()],
++}));
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn(),delete:jest.fn(),put:jest.fn(),patch:jest.fn(),defaults:{headers:{common:{}}},isCancel:()=>false}));
++jest.mock("sonner",()=>({toast:Object.assign(jest.fn(),{success:jest.fn(),error:jest.fn(),loading:jest.fn(),dismiss:jest.fn()})}));
++const copy=v=>JSON.parse(JSON.stringify(v));
++const poison={toString:null,valueOf:null};
++const badRows=[null,false,42,{ticker:poison,symbol:poison,title:poison,name:poison,status:poison,reason:poison,label:poison,score:poison,date:poison,description:poison}];
++// Preserve each original list member. Insert only JSON-representable malformed neighbours.
++// Object-valued scalar fields retain other valid fields, avoiding non-JSON getters/code.
++function mix(v,depth=0){
++ if(depth>5)return v;
++ if(Array.isArray(v))return [...v,...badRows];
++ if(v&&typeof v==="object"){
++  const out={...v};
++  for(const [k,x] of Object.entries(v)){
++   if(Array.isArray(x))out[k]=[...x,...badRows];
++   else if(x&&typeof x==="object")out[k]=mix(x,depth+1);
++  }
++  return out;
++ }
++ return v;
++}
++const known=config.registered_get.map(p=>new RegExp("^"+p.replace(/\{[^}]+\}/g,"[^/]+")+"$"));
++const corePaths=new Set(["/auth/config","/status","/desktop/diagnostics","/admin/trading_status","/execution_gate/overview","/trade_floor/regime"]);
++const source=Object.fromEntries(Object.entries(config.fixtures).map(([k,v])=>[k,v.data]));
++const flush=async()=>{for(let i=0;i<120;i++)await Promise.resolve()};
++let serial=0,report=[];
++beforeAll(()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;
++ global.ResizeObserver=class{observe(){}unobserve(){}disconnect(){}};
++ window.matchMedia=window.matchMedia||(()=>({matches:false,addListener(){},removeListener(){},addEventListener(){},removeEventListener(){}}));
++ HTMLElement.prototype.scrollIntoView=()=>{};
++});
++afterAll(()=>{if(process.env.FRONTEND_FAULT_REPORT)fs.writeFileSync(process.env.FRONTEND_FAULT_REPORT,JSON.stringify(report,null,2));});
++// Modify only actual retained receipt fields where the fixture carries them.
++// Contradictory metadata is intentionally synthetic; it is not a second live observation.
++function contradict(v,depth=0,inReceipt=false){
++ if(depth>6||v==null||typeof v!=="object")return v;
++ if(Array.isArray(v))return v.map(x=>contradict(x,depth+1,inReceipt));
++ const out={};
++ for(const [k,x] of Object.entries(v)){
++  const receipt=inReceipt||/receipt|coverage|evidence|scope|binding|summary/i.test(k);
++  if(receipt&&typeof x==="string"&&/^(ticker|symbol|underlying|cycle_id|account_id|order_id|requested_award_id)$/.test(k))out[k]="WRONG_SYNTHETIC_SCOPE";
++  else if(receipt&&typeof x==="string"&&/(?:^|_)(?:as_of|observed_at|generated_at|finished_at|scan_at|scan_clock|timestamp|date)$/.test(k))out[k]="2099-01-01T00:00:00Z";
++  else if(receipt&&typeof x==="number"&&/^(?:.*_)?(?:count|total|rows|returned|observed|mapped_rows)$/.test(k))out[k]=x+999;
++  else if(receipt&&typeof x==="boolean"&&/^(?:.*_)?(?:verified|complete|bound)$/.test(k))out[k]=!x;
++  else out[k]=contradict(x,depth+1,receipt);
++ }
++ return out;
++}
++const modeList=["warm-null","warm-contradictory","warm-nested-mixed","warm-503","delayed-auth-rollover"];
++const urlKey=url=>new URL(url,"http://fixture.invalid").pathname.slice(4);
++const meta=value=>({hasData:value?.data!=null,hasError:!!value?.error,updatedAt:value?.updatedAt??null,refreshing:!!value?.refreshing});
++const snap=(host,phase)=>({phase,rendered:!!host.querySelector(".terminal-page-body"),boundary:host.textContent.includes("Terminal view failed to render"),objectToken:host.textContent.includes("[object Object]"),bodyText:host.querySelector(".terminal-page-body")?.textContent.slice(0,4000)||""});
++for(const mode of modeList)for(const page of pages.filter(p=>focus.has(p.path))){
++ test(mode+" "+page.path,async()=>{
++  mockPath=page.path.replace(":ticker","AAA");
++  window.innerWidth=mode==="warm-nested-mixed"?390:1440;
++  const oldAuth="fixture-warm-A-"+serial++;
++  axios.defaults.headers.common.Authorization=oldAuth;
++  displayResource("/audit-reset").dispose();
++  for(const method of ["get","post","put","delete","patch"])axios[method].mockReset();
++  for(const method of ["post","put","delete","patch"])axios[method].mockRejectedValue(new Error("ALL WRITES BLOCKED"));
++  let phase="baseline",events=[],deferred=[],oldResources=[],states=[],resourceEvidence=[],pendingRefresh=null,exception=null;
++  const fail=(status,reason)=>{const e=new Error(reason);e.response={status};throw e};
++  axios.get.mockImplementation(async(url,options)=>{
++   const parsed=new URL(url,"http://fixture.invalid"),path=parsed.pathname,key=path.slice(4);
++   // Axios params are part of the actual wire query, not just URL literals.
++   for(const [k,v] of Object.entries(options?.params||{})){
++    if(v==null)continue;
++    if(Array.isArray(v)){for(const item of v)parsed.searchParams.append(k+"[]",String(item))}
++    else parsed.searchParams.append(k,typeof v==="object"?"<unsupported-object>":String(v));
++   }
++   const exactQuery=allowedFixtureQuery(queryPolicies,key,parsed.searchParams);
++   const has=Object.hasOwn(source,key)&&exactQuery;
++   const actualProducer=has&&config.fixtures[key].basis.startsWith("ACTUAL_SYNTHETIC_PRODUCER");
++   const event={url,key,phase,fixture:has,actualProducer,queryKeys:[...new Set(parsed.searchParams.keys())].sort(),authScope:axios.defaults.headers.common.Authorization===oldAuth?"A":"B",outcome:null,hadAbortSignal:!!options?.signal};events.push(event);
++   if(!known.some(r=>r.test(path))){event.outcome="unregistered404";return fail(404,"unregistered fixture route")}
++   if(corePaths.has(key)&&has){event.outcome="stable baseline shell";return {data:copy(source[key])}}
++   if(!exactQuery){event.outcome="query-scope-not-covered503";return fail(503,"fixture query scope absent")}
++   if(!has){event.outcome="no-explicit-fixture503";return fail(503,"fixture absent, not live outage")}
++   if(phase==="warm-null"){event.outcome="injected-null";return {data:null}}
++   if(phase==="warm-503"){event.outcome="injected503";return fail(503,"synthetic unavailable")}
++   if(phase==="warm-nested-mixed"){event.outcome="mixed-neighbours";return {data:copy(mix(source[key]))}}
++   if(phase==="warm-contradictory"){
++    const modified=contradict(source[key]);event.outcome=JSON.stringify(modified)===JSON.stringify(source[key])?"no-typed-receipt-to-conflict":"contradictory-receipt";
++    return {data:copy(modified)};
++   }
++   if(phase==="delayed-auth-rollover"){
++    event.outcome="held-old-auth-response";
++    return new Promise(resolve=>deferred.push({release:()=>{event.abortedAtRelease=!!options?.signal?.aborted;event.outcome="released-old-auth-response";resolve({data:copy(mix(source[key]))});}}));
++   }
++   event.outcome="explicit-fixture";return {data:copy(source[key])};
++  });
++  const host=document.createElement("div"),root=createRoot(host);document.body.append(host);
++  const {default:Component}=await page.load();
++  const consoleErrors=[];
++  const spy=jest.spyOn(console,"error").mockImplementation((...args)=>{consoleErrors.push(args.map(a=>a instanceof Error?a.message:typeof a==="string"?a:String(typeof a)).join(" ").slice(0,500))});
++  try{
++   await act(async()=>{root.render(<Component/>);await flush()});
++   states.push(snap(host,"baseline"));
++   // Resource lookup does not fetch. Check isIdle to distinguish actual active shared
++   // reads from direct loaders; global refresh only calls registered subscriptions/listeners.
++   oldResources=[...new Set(events.filter(e=>!corePaths.has(e.key)&&e.fixture).map(e=>e.url))].map(url=>({url,ref:displayResource(url)})).filter(x=>!x.ref.isIdle()).map(x=>({...x,baseline:x.ref.getSnapshot()}));
++   phase=mode;
++   if(mode==="delayed-auth-rollover"){
++    await act(async()=>{pendingRefresh=refreshActiveDisplays();await flush()});
++    states.push(snap(host,"old-pending"));
++    phase="new-auth";
++    axios.defaults.headers.common.Authorization="fixture-warm-B-"+serial++;
++    await act(async()=>{root.render(<Component/>);await flush()});
++    states.push(snap(host,"new-auth-before-late"));
++    // Release every old response, including transports ignoring AbortSignal.
++    await act(async()=>{for(const d of deferred)d.release();await pendingRefresh;await flush()});
++    states.push(snap(host,"new-auth-after-late"));
++    resourceEvidence=oldResources.map(({url,ref,baseline})=>({url,before:meta(baseline),oldAfter:meta(ref.getSnapshot()),oldDisposed:ref.getSnapshot().data==null&&!ref.getSnapshot().refreshing}));
++   }else{
++    await act(async()=>{await refreshActiveDisplays();await flush()});
++    states.push(snap(host,"fault"));
++    resourceEvidence=oldResources.map(({url,ref,baseline})=>({url,before:meta(baseline),after:meta(ref.getSnapshot()),samePayload:ref.getSnapshot().data===baseline.data,retentionExpected:["warm-null","warm-503"].includes(mode)&&baseline.data!=null&&events.some(e=>e.url===url&&e.phase===mode&&["injected-null","injected503"].includes(e.outcome))}));
++    phase="recovery";
++    await act(async()=>{await refreshActiveDisplays();await flush()});
++    states.push(snap(host,"recovery"));
++   }
++  }catch(e){exception=String(e);console.log("EXPANDED_FAULT_STACK",mockPath,mode,e.stack)}
++  const target=expectedProducer[page.path]||[];
++  const baselineProducerPaths=[...new Set(events.filter(e=>e.actualProducer&&e.phase==="baseline"&&e.outcome==="explicit-fixture").map(e=>e.key))].filter(k=>target.includes(k));
++  const faultProducerPaths=[...new Set(events.filter(e=>e.actualProducer&&e.phase===mode&&!corePaths.has(e.key)).map(e=>e.key))].filter(k=>target.includes(k));
++  const entry={mode,path:mockPath,width:window.innerWidth,exception,states,events,resourceEvidence,baselineProducerPaths,faultProducerPaths,expectedProducerPaths:target,heldOldResponses:deferred.length,consoleErrors,mutations:["post","put","patch","delete"].flatMap(m=>axios[m].mock.calls.map(c=>[m,c[0]]))};
++  report.push(entry);
++  try{await act(async()=>{for(const d of deferred)d.release();root.unmount();await flush()})}finally{host.remove();spy.mockRestore()}
++  expect(entry.exception).toBeNull();
++  expect(states.length).toBe(mode==="delayed-auth-rollover"?4:3);
++  for(const state of states){expect(state.rendered).toBe(true);expect(state.boundary).toBe(false)}
++  // No generic stale-label/content expectation on direct Axios loaders; actual
++  // supported refresh paths and old/new responses are captured for route-specific follow-up.
++  for(const evidence of resourceEvidence){if(evidence.retentionExpected){expect(evidence.samePayload).toBe(true);expect(evidence.after.hasError).toBe(true)}if(mode==="delayed-auth-rollover")expect(evidence.oldDisposed).toBe(true)}
++  expect(entry.mutations).toEqual([]);
++  expect(entry.consoleErrors).toEqual([]);
++  for(const state of states)expect(state.objectToken).toBe(false);
++  expect(entry.baselineProducerPaths.sort()).toEqual(target.slice().sort());
++  // The route-driven global refresh should exercise each backed critical read;
++  // missing routes must never be mistaken for a positive producer coverage pass.
++  expect(entry.faultProducerPaths.sort()).toEqual(target.slice().sort());
++  if(!target.length)expect(events.some(e=>e.phase===mode&&e.outcome==="no-explicit-fixture503")).toBe(true);
++ },30000);
++}
+diff --git a/frontend/src/components/FrontendWarmFaultJ127.test.jsx b/frontend/src/components/FrontendWarmFaultJ127.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/FrontendWarmFaultJ127.test.jsx
+@@ -0,0 +1,146 @@
++import React,{act} from "react";
++import {createRoot} from "react-dom/client";
++import axios from "axios";
++import {pages} from "../lib/pageRegistry";
++import {displayResource,refreshActiveDisplays} from "../hooks/useDisplayResource";
++import fs from "fs";
++import config from "../testFixtures/physicalAuditFixture.json";
++let mockPath="/";
++jest.mock("react-router-dom",()=>({
++ Link:({to,children,...props})=><a href={to} {...props}>{children}</a>,
++ useLocation:()=>({pathname:mockPath}),useNavigate:()=>jest.fn(),useParams:()=>({ticker:"AAA"}),
++ useSearchParams:()=>[new URLSearchParams(),jest.fn()],
++}));
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn(),delete:jest.fn(),put:jest.fn(),patch:jest.fn(),defaults:{headers:{common:{}}},isCancel:()=>false}));
++jest.mock("sonner",()=>({toast:Object.assign(jest.fn(),{success:jest.fn(),error:jest.fn(),loading:jest.fn(),dismiss:jest.fn()})}));
++const copy=v=>JSON.parse(JSON.stringify(v));
++const poison={toString:null,valueOf:null};
++const badRows=[null,false,42,{ticker:poison,symbol:poison,title:poison,name:poison,status:poison,reason:poison,label:poison,score:poison,date:poison,description:poison}];
++// Preserve each original list member. Insert only JSON-representable malformed neighbours.
++// Object-valued scalar fields retain other valid fields, avoiding non-JSON getters/code.
++function mix(v,depth=0){
++ if(depth>5)return v;
++ if(Array.isArray(v))return [...v,...badRows];
++ if(v&&typeof v==="object"){
++  const out={...v};
++  for(const [k,x] of Object.entries(v)){
++   if(Array.isArray(x))out[k]=[...x,...badRows];
++   else if(x&&typeof x==="object")out[k]=mix(x,depth+1);
++  }
++  return out;
++ }
++ return v;
++}
++const known=config.registered_get.map(p=>new RegExp("^"+p.replace(/\{[^}]+\}/g,"[^/]+")+"$"));
++const corePaths=new Set(["/auth/config","/status","/desktop/diagnostics","/admin/trading_status","/execution_gate/overview","/trade_floor/regime"]);
++const safeCore={
++ "/status":{bot:{online:true},stats:{}},
++ "/auth/config":{cloud:true,operator_login_enabled:true,preview_enabled:true},
++ "/admin/trading_status":{trading_enabled:false,public_equity_session_window:{source:"PUBLIC_EQUITY_CALENDAR_MODEL",session:"CLOSED",as_of:"2026-12-30T16:00:00Z",early_close_entry_hold:false,broker_eligibility_verified:false}},
++ "/execution_gate/overview":{ok:false,decision:"UNKNOWN"},
++ "/trade_floor/regime":{status:"unknown"},
++ "/desktop/diagnostics":{ok:false}
++};
++const source=Object.fromEntries(Object.entries(config.fixtures).map(([k,v])=>[k,v.data]));
++const flush=async()=>{for(let i=0;i<120;i++)await Promise.resolve()};
++let serial=0,report=[];
++beforeAll(()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;
++ global.ResizeObserver=class{observe(){}unobserve(){}disconnect(){}};
++ window.matchMedia=window.matchMedia||(()=>({matches:false,addListener(){},removeListener(){},addEventListener(){},removeEventListener(){}}));
++ HTMLElement.prototype.scrollIntoView=()=>{};
++});
++afterAll(()=>{if(process.env.FRONTEND_FAULT_REPORT)fs.writeFileSync(process.env.FRONTEND_FAULT_REPORT,JSON.stringify(report,null,2));});
++// Modify only actual retained receipt fields where the fixture carries them.
++// Contradictory metadata is intentionally synthetic; it is not a second live observation.
++function contradict(v,depth=0,inReceipt=false){
++ if(depth>6||v==null||typeof v!=="object")return v;
++ if(Array.isArray(v))return v.map(x=>contradict(x,depth+1,inReceipt));
++ const out={};
++ for(const [k,x] of Object.entries(v)){
++  const receipt=inReceipt||/receipt|coverage|evidence|scope|binding|summary/i.test(k);
++  if(receipt&&typeof x==="string"&&/^(ticker|symbol|underlying|cycle_id|account_id|order_id|requested_award_id)$/.test(k))out[k]="WRONG_SYNTHETIC_SCOPE";
++  else if(receipt&&typeof x==="string"&&/(?:^|_)(?:as_of|observed_at|generated_at|finished_at|scan_at|scan_clock|timestamp|date)$/.test(k))out[k]="2099-01-01T00:00:00Z";
++  else if(receipt&&typeof x==="number"&&/^(?:.*_)?(?:count|total|rows|returned|observed|mapped_rows)$/.test(k))out[k]=x+999;
++  else if(receipt&&typeof x==="boolean"&&/^(?:.*_)?(?:verified|complete|bound)$/.test(k))out[k]=!x;
++  else out[k]=contradict(x,depth+1,receipt);
++ }
++ return out;
++}
++const modeList=["warm-null","warm-contradictory","warm-nested-mixed","warm-503","delayed-auth-rollover"];
++const urlKey=url=>new URL(url,"http://fixture.invalid").pathname.slice(4);
++const meta=value=>({hasData:value?.data!=null,hasError:!!value?.error,updatedAt:value?.updatedAt??null,refreshing:!!value?.refreshing});
++const snap=(host,phase)=>({phase,rendered:!!host.querySelector(".terminal-page-body"),boundary:host.textContent.includes("Terminal view failed to render"),objectToken:host.textContent.includes("[object Object]"),bodyText:host.querySelector(".terminal-page-body")?.textContent.slice(0,4000)||""});
++for(const mode of modeList)for(const page of pages){
++ test(mode+" "+page.path,async()=>{
++  mockPath=page.path.replace(":ticker","AAA");
++  window.innerWidth=mode==="warm-nested-mixed"?390:1440;
++  const oldAuth="fixture-warm-A-"+serial++;
++  axios.defaults.headers.common.Authorization=oldAuth;
++  displayResource("/audit-reset").dispose();
++  for(const method of ["get","post","put","delete","patch"])axios[method].mockReset();
++  for(const method of ["post","put","delete","patch"])axios[method].mockRejectedValue(new Error("ALL WRITES BLOCKED"));
++  let phase="baseline",events=[],deferred=[],oldResources=[],states=[],resourceEvidence=[],pendingRefresh=null,exception=null;
++  const fail=(status,reason)=>{const e=new Error(reason);e.response={status};throw e};
++  axios.get.mockImplementation(async(url,options)=>{
++   const path=new URL(url,"http://fixture.invalid").pathname,key=path.slice(4),has=Object.hasOwn(source,key);
++   const event={url,key,phase,fixture:has,authScope:axios.defaults.headers.common.Authorization===oldAuth?"A":"B",outcome:null,hadAbortSignal:!!options?.signal};events.push(event);
++   if(!known.some(r=>r.test(path))){event.outcome="unregistered404";return fail(404,"unregistered fixture route")}
++   if(corePaths.has(key)){event.outcome="stable safety shell";return {data:copy(safeCore[key]??source[key]??{ok:false})}}
++   if(!has){event.outcome="no-explicit-fixture503";return fail(503,"fixture absent, not live outage")}
++   if(phase==="warm-null"){event.outcome="injected-null";return {data:null}}
++   if(phase==="warm-503"){event.outcome="injected503";return fail(503,"synthetic unavailable")}
++   if(phase==="warm-nested-mixed"){event.outcome="mixed-neighbours";return {data:copy(mix(source[key]))}}
++   if(phase==="warm-contradictory"){
++    const modified=contradict(source[key]);event.outcome=JSON.stringify(modified)===JSON.stringify(source[key])?"no-typed-receipt-to-conflict":"contradictory-receipt";
++    return {data:copy(modified)};
++   }
++   if(phase==="delayed-auth-rollover"){
++    event.outcome="held-old-auth-response";
++    return new Promise(resolve=>deferred.push({release:()=>{event.abortedAtRelease=!!options?.signal?.aborted;event.outcome="released-old-auth-response";resolve({data:copy(mix(source[key]))});}}));
++   }
++   event.outcome="explicit-fixture";return {data:copy(source[key])};
++  });
++  const host=document.createElement("div"),root=createRoot(host);document.body.append(host);
++  const {default:Component}=await page.load();
++  const consoleErrors=[];
++  const spy=jest.spyOn(console,"error").mockImplementation((...args)=>{consoleErrors.push(args.map(a=>a instanceof Error?a.message:typeof a==="string"?a:String(typeof a)).join(" ").slice(0,500))});
++  try{
++   await act(async()=>{root.render(<Component/>);await flush()});
++   states.push(snap(host,"baseline"));
++   // Resource lookup does not fetch. Check isIdle to distinguish actual active shared
++   // reads from direct loaders; global refresh only calls registered subscriptions/listeners.
++   oldResources=[...new Set(events.filter(e=>!corePaths.has(e.key)&&e.fixture).map(e=>e.url))].map(url=>({url,ref:displayResource(url)})).filter(x=>!x.ref.isIdle()).map(x=>({...x,baseline:x.ref.getSnapshot()}));
++   phase=mode;
++   if(mode==="delayed-auth-rollover"){
++    await act(async()=>{pendingRefresh=refreshActiveDisplays();await flush()});
++    states.push(snap(host,"old-pending"));
++    phase="new-auth";
++    axios.defaults.headers.common.Authorization="fixture-warm-B-"+serial++;
++    await act(async()=>{root.render(<Component/>);await flush()});
++    states.push(snap(host,"new-auth-before-late"));
++    // Release every old response, including transports ignoring AbortSignal.
++    await act(async()=>{for(const d of deferred)d.release();await pendingRefresh;await flush()});
++    states.push(snap(host,"new-auth-after-late"));
++    resourceEvidence=oldResources.map(({url,ref,baseline})=>({url,before:meta(baseline),oldAfter:meta(ref.getSnapshot()),oldDisposed:ref.getSnapshot().data==null&&!ref.getSnapshot().refreshing}));
++   }else{
++    await act(async()=>{await refreshActiveDisplays();await flush()});
++    states.push(snap(host,"fault"));
++    resourceEvidence=oldResources.map(({url,ref,baseline})=>({url,before:meta(baseline),after:meta(ref.getSnapshot()),samePayload:ref.getSnapshot().data===baseline.data,retentionExpected:["warm-null","warm-503"].includes(mode)&&baseline.data!=null&&events.some(e=>e.url===url&&e.phase===mode&&["injected-null","injected503"].includes(e.outcome))}));
++    phase="recovery";
++    await act(async()=>{await refreshActiveDisplays();await flush()});
++    states.push(snap(host,"recovery"));
++   }
++  }catch(e){exception=String(e)}
++  const entry={mode,path:mockPath,width:window.innerWidth,exception,states,events,resourceEvidence,heldOldResponses:deferred.length,consoleErrors,mutations:["post","put","patch","delete"].flatMap(m=>axios[m].mock.calls.map(c=>[m,c[0]]))};
++  report.push(entry);
++  try{await act(async()=>{for(const d of deferred)d.release();root.unmount();await flush()})}finally{host.remove();spy.mockRestore()}
++  expect(entry.exception).toBeNull();
++  expect(states.length).toBe(mode==="delayed-auth-rollover"?4:3);
++  for(const state of states){expect(state.rendered).toBe(true);expect(state.boundary).toBe(false)}
++  // No generic stale-label/content expectation on direct Axios loaders; actual
++  // supported refresh paths and old/new responses are captured for route-specific follow-up.
++  for(const evidence of resourceEvidence){if(evidence.retentionExpected){expect(evidence.samePayload).toBe(true);expect(evidence.after.hasError).toBe(true)}if(mode==="delayed-auth-rollover")expect(evidence.oldDisposed).toBe(true)}
++  expect(entry.mutations).toEqual([]);
++ },30000);
++}
+diff --git a/frontend/src/components/GlobalNewsShellReceipt.test.jsx b/frontend/src/components/GlobalNewsShellReceipt.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/GlobalNewsShellReceipt.test.jsx
+@@ -0,0 +1,70 @@
++import React,{act} from "react";
++import {createRoot} from "react-dom/client";
++import axios from "axios";
++import {CrtShell} from "./CrtShell";
++import {displayResource,refreshActiveDisplays} from "../hooks/useDisplayResource";
++import producer from "./GlobalNewsSyntheticProducer.json";
++jest.mock("../config",()=>({API:"/api"}));
++jest.mock("react-router-dom",()=>({Link:({to,children,...props})=><a href={to} {...props}>{children}</a>,useLocation:()=>({pathname:"/scanner"}),useNavigate:()=>jest.fn()}));
++jest.mock("../lib/pageRegistry",()=>({pages:[],prefetchPage:jest.fn()}));
++jest.mock("axios",()=>({get:jest.fn(),post:jest.fn(),defaults:{headers:{common:{}}}}));
++jest.mock("sonner",()=>({toast:jest.fn()}));
++const copy=v=>JSON.parse(JSON.stringify(v)),poison={toString:null,valueOf:null};
++let root,host,serial=0,active,discovery,errors;
++const flush=async()=>{for(let i=0;i<120;i++)await Promise.resolve()};
++const render=async()=>act(async()=>{root.render(<CrtShell title="Scanner"><div>BODY</div></CrtShell>);await flush()});
++const refresh=async()=>act(async()=>{await refreshActiveDisplays();await flush()});
++const tape=(n=0)=>host.querySelectorAll('[data-testid="global-news-strip"]')[n];
++beforeEach(()=>{
++ global.IS_REACT_ACT_ENVIRONMENT=true;window.innerWidth=1440;
++ axios.defaults.headers.common.Authorization="fixture-news-shell-"+serial++;
++ displayResource("/test-news-reset").dispose();
++ axios.get.mockReset();axios.post.mockReset();
++ active=copy(producer.PARTIAL_POSITIVE);discovery={ok:false,cache:"UNAVAILABLE",lane:"discovery",display_only:true,articles:null,summary:null};
++ axios.get.mockImplementation(url=>{
++  if(url==="/api/news_intel/latest?limit=18&lane=active")return Promise.resolve({data:copy(active)});
++  if(url==="/api/news_intel/latest?limit=18&lane=discovery")return Promise.resolve({data:copy(discovery)});
++  return Promise.reject(new Error("No explicit synthetic fixture"));
++ });
++ host=document.createElement("div");document.body.append(host);root=createRoot(host);
++ errors=jest.spyOn(console,"error");
++});
++afterEach(async()=>{try{await act(async()=>{root.unmount();await flush()})}finally{host.remove();expect(axios.post).not.toHaveBeenCalled();expect(errors).not.toHaveBeenCalled();errors.mockRestore()}});
++test("actual retained partial producer keeps healthy neighbour through malformed warm refresh",async()=>{
++ await render();
++ expect(tape().textContent).toContain("$LOVE reports earnings");
++ expect(tape().textContent).toContain("Google News");
++ expect(tape().textContent).toContain("PARTIAL");
++ const count=axios.get.mock.calls.filter(([p])=>p.includes("/news_intel/latest")).length;
++ active.articles.push(null,false,42,{id:"poison",title:poison,source:poison,tickers:[poison]});
++ await refresh();
++ expect(tape().textContent).toContain("$LOVE reports earnings");
++ expect(tape().textContent).toContain("PARTIAL");
++ expect(tape().textContent).not.toContain("[object Object]");
++ expect(axios.get.mock.calls.filter(([p])=>p.includes("/news_intel/latest"))).toHaveLength(count+2);
++});
++test("missing or malformed source/ticker are unknown; duplicate article conflicts do not displace valid neighbour",async()=>{
++ await render();
++ const valid=active.articles[0];
++ active.articles=[valid,{id:"unknown",title:"Unbound headline",source:poison,tickers:[poison]}, {id:"dup",title:"conflicting one",tickers:["AAA"],source:"synthetic"},{id:"dup",title:"conflicting two",tickers:["AAA"],source:"synthetic"}];
++ active.summary.articles=4;
++ await refresh();
++ expect(tape().textContent).toContain("Unbound headline");
++ expect(tape().textContent).toContain("SOURCE UNKNOWN");
++ expect(tape().textContent).not.toContain("conflicting one");
++ expect(tape().textContent).not.toContain("conflicting two");
++ expect(tape().querySelectorAll('a[href="/ticker/LOVE"]')).toHaveLength(2); // marquee duplicates exact valid article only
++ expect(tape().querySelector('a[href="/ticker/AAA"]')).toBeNull();
++});
++test("verified actual empty differs from malformed, unavailable and contradictory scope",async()=>{
++ active=copy(producer.OBSERVED_EMPTY);await render();
++ expect(tape().textContent).toContain("NO SAVED HEADLINES ON THE TAPE");
++ active.articles={not:"array"};await refresh();
++ expect(tape().textContent).toContain("EVIDENCE UNAVAILABLE");
++ expect(tape().textContent).not.toContain("NO SAVED HEADLINES");
++ active=copy(producer.OBSERVED_EMPTY);active.summary.articles=2;await refresh();
++ expect(tape().textContent).toContain("PARTIAL");expect(tape().textContent).not.toContain("NO SAVED HEADLINES");
++ active=copy(producer.PARTIAL_POSITIVE);active.lane="discovery";await refresh();
++ expect(tape().textContent).not.toContain("$LOVE reports earnings");
++ expect(tape().textContent).toContain("EVIDENCE UNAVAILABLE");
++});
+diff --git a/frontend/src/components/GlobalNewsSyntheticProducer.json b/frontend/src/components/GlobalNewsSyntheticProducer.json
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/GlobalNewsSyntheticProducer.json
+@@ -0,0 +1,57 @@
++{
++  "PARTIAL_POSITIVE": {
++    "attribution_version": 2,
++    "lane": "active",
++    "generated_at": "2026-12-31T01:28:28.558389+00:00",
++    "articles": [
++      {
++        "id": "r1",
++        "title": "$LOVE reports earnings",
++        "ticker_hint": "LOVE",
++        "tickers": [
++          "LOVE"
++        ],
++        "source": "Google News",
++        "score": 60,
++        "bias": "NEUTRAL",
++        "intel_lane": "WATCH"
++      }
++    ],
++    "source_count": 3,
++    "live_source_count": 2,
++    "failed_source_count": 1,
++    "ok": true,
++    "cache": "PARTIAL",
++    "display_only": true,
++    "age_seconds": 0.0,
++    "stale": false,
++    "summary": {
++      "articles": 1,
++      "urgent": 0,
++      "ticker_mapped": 1,
++      "bullish": 0,
++      "bearish": 0
++    }
++  },
++  "OBSERVED_EMPTY": {
++    "attribution_version": 2,
++    "lane": "active",
++    "generated_at": "2026-12-31T01:28:28.561793+00:00",
++    "articles": [],
++    "source_count": 3,
++    "live_source_count": 3,
++    "failed_source_count": 0,
++    "ok": true,
++    "cache": "SAVED",
++    "display_only": true,
++    "age_seconds": 0.0,
++    "stale": false,
++    "summary": {
++      "articles": 0,
++      "urgent": 0,
++      "ticker_mapped": 0,
++      "bullish": 0,
++      "bearish": 0
++    }
++  }
++}
+diff --git a/frontend/src/components/TickerDisplay.test.jsx b/frontend/src/components/TickerDisplay.test.jsx
+--- a/frontend/src/components/TickerDisplay.test.jsx
++++ b/frontend/src/components/TickerDisplay.test.jsx
+@@ -8,7 +8,7 @@
+ let mockTicker = "AAA";
+ jest.mock("react-router-dom", () => ({ useParams: () => ({ ticker: mockTicker }), Link: ({ children }) => <span>{children}</span> }));
+ jest.mock("../config", () => ({ API: "/api" }));
+-jest.mock("axios", () => ({ get: jest.fn(), CanceledError: class extends Error { constructor(message) { super(message); this.name = "CanceledError"; } } }));
++jest.mock("axios", () => ({ get: jest.fn(), defaults:{headers:{common:{}}}, CanceledError: class extends Error { constructor(message) { super(message); this.name = "CanceledError"; } } }));
+ jest.mock("./TradingViewMiniChart", () => () => <div>Chart fixture</div>);
+ jest.mock("./CrtShell", () => ({ tokens: {}, CrtShell: ({ children, headerRight }) => <main>{headerRight}{children}</main>, Card: ({ children }) => <section>{children}</section>, Stat: ({ label, value, sub }) => <div>{label}{value}{sub}</div> }));
+ 
+@@ -17,11 +17,13 @@
+ beforeEach(() => {
+   mockTicker = "AAA";
+   axios.get.mockReset();
++  delete axios.defaults.headers.common.Authorization;
++  sessionStorage.removeItem("case_capital_terminal_session_v1");
+   global.IS_REACT_ACT_ENVIRONMENT = true;
+   container = document.createElement("div"); document.body.append(container);
+   root = createRoot(container);
+ });
+-afterEach(async () => { await act(async () => root.unmount()); container.remove(); });
++afterEach(async () => { await act(async () => root.unmount()); container.remove();delete axios.defaults.headers.common.Authorization;sessionStorage.removeItem("case_capital_terminal_session_v1"); });
+ 
+ test("numeric strings and malformed signal lists cannot crash a company profile", async () => {
+   axios.get.mockImplementation(url => Promise.resolve({ data: url === "/api/ticker/AAA" ? { ticker: "AAA", price: "12.5", entry_low: "12", stop_loss: "11", signals: {} } : {} }));
+@@ -341,3 +343,69 @@
+   expect(container.textContent).toContain("Flow source unavailable");
+   expect(container.textContent).not.toContain("CALL_VOLUME_DOMINANT");
+ });
++
++// All values here are synthetic session sentinels, not real credentials or account data.
++const AUTH_FIXTURE_A="fixture-ticker-session-A",AUTH_FIXTURE_B="fixture-ticker-session-B";
++const SESSION_FIXTURE_KEY="case_capital_terminal_session_v1";
++const profilePacket=(url,scope)=>{
++ const mark=scope===AUTH_FIXTURE_A?"OLD_A":"NEW_B";
++ const old=mark==="OLD_A";
++ if(url==="/api/ticker/AAA")return {ticker:"AAA",price:old?11.11:22.22,signals:[`${mark}_SIGNAL`]};
++ if(url==="/api/pm/company/AAA?limit=12")return {ticker:"AAA",ok:true,profile:{ticker:"AAA",latest_action:"WATCH",latest_pm_score:old?11:22,latest_synopsis:`${mark}_PM`},decisions:[],observations:[]};
++ if(url==="/api/options/AAA")return {ticker:"AAA",ok:true,options:{strategy:`${mark}_OPTION`,iv_rank:0}};
++ if(url==="/api/research/accountant/AAA")return {ticker:"AAA",ok:true,report:{stance:`${mark}_RESEARCH`,composite_score:old?11:22},integration:{},cache_state:"retained"};
++ return {};
++};
++function authHarness({deferA=false,deferB=false}={}){
++ let pending=[];const calls=[];
++ axios.defaults.headers.common.Authorization=AUTH_FIXTURE_A;
++ sessionStorage.setItem(SESSION_FIXTURE_KEY,"fixture-storage-A");
++ axios.get.mockImplementation((url,config)=>{
++   const scope=axios.defaults.headers.common.Authorization;
++   calls.push({url,scope,signal:config.signal});
++   if((deferA&&scope===AUTH_FIXTURE_A)||(deferB&&scope===AUTH_FIXTURE_B))return new Promise((resolve,reject)=>pending.push({scope,url,resolve,reject}));
++   return Promise.resolve({data:profilePacket(url,scope)});
++ });
++ return {calls,pending,switchB(){axios.defaults.headers.common.Authorization=AUTH_FIXTURE_B;sessionStorage.setItem(SESSION_FIXTURE_KEY,"fixture-storage-B");},
++  resolve(scope){const requests=pending.filter(r=>r.scope===scope);pending=pending.filter(r=>r.scope!==scope);requests.forEach(r=>r.resolve({data:profilePacket(r.url,r.scope)}));},
++  reject(scope){const requests=pending.filter(r=>r.scope===scope);pending=pending.filter(r=>r.scope!==scope);requests.forEach(r=>r.reject(new Error("fixture late old failure")));}};
++}
++const renderTicker=async()=>act(async()=>{root.render(<TickerPage/>);await flush()});
++const assertFreshScope=(calls)=>{
++ expect(calls.filter(r=>r.scope===AUTH_FIXTURE_A)).toHaveLength(7);
++ expect(calls.filter(r=>r.scope===AUTH_FIXTURE_B)).toHaveLength(7);
++ expect(calls.filter(r=>r.scope===AUTH_FIXTURE_A).every(r=>r.signal.aborted)).toBe(true);
++ expect(calls.filter(r=>r.scope===AUTH_FIXTURE_B).every(r=>!r.signal.aborted)).toBe(true);
++};
++test("same ticker auth rollover rejects late valid OLD_A primary and dossier while B loads",async()=>{
++ const h=authHarness({deferA:true,deferB:true});await renderTicker();
++ h.switchB();await renderTicker();
++ await act(async()=>{h.resolve(AUTH_FIXTURE_A);await flush()});
++ expect(container.textContent).not.toMatch(/OLD_A_|\$11\.11/);
++ expect(container.textContent).toContain("FETCHING INTELLIGENCE");
++ assertFreshScope(h.calls);
++ await act(async()=>{h.resolve(AUTH_FIXTURE_B);await flush()});
++ expect(container.textContent).toContain("$22.22");expect(container.textContent).toContain("NEW_B_PM");expect(container.textContent).toContain("NEW_B_RESEARCH");
++ expect(container.textContent).not.toMatch(/OLD_A_|\$11\.11/);
++});
++test("same ticker auth rollover removes already visible A evidence synchronously rather than stale carry-over",async()=>{
++ const h=authHarness({deferB:true});await renderTicker();
++ expect(container.textContent).toContain("OLD_A_PM");expect(container.textContent).toContain("$11.11");
++ h.switchB();await renderTicker();
++ expect(container.textContent).not.toMatch(/OLD_A_|\$11\.11/);expect(container.textContent).toContain("FETCHING INTELLIGENCE");assertFreshScope(h.calls);
++ await act(async()=>{h.resolve(AUTH_FIXTURE_B);await flush()});expect(container.textContent).toContain("NEW_B_PM");
++ await renderTicker();assertFreshScope(h.calls); // Same-scope ordinary rerender creates no extra reads.
++});
++test("display refresh on new auth scope resets Ticker evidence even without parent rerender",async()=>{
++ const h=authHarness({deferB:true});await renderTicker();expect(container.textContent).toContain("OLD_A_PM");
++ h.switchB();await act(async()=>{window.dispatchEvent(new Event(DISPLAY_REFRESH_EVENT));await flush()});
++ expect(container.textContent).not.toMatch(/OLD_A_|\$11\.11/);expect(container.textContent).toContain("FETCHING INTELLIGENCE");assertFreshScope(h.calls);
++ await act(async()=>{h.resolve(AUTH_FIXTURE_B);await flush()});expect(container.textContent).toContain("NEW_B_PM");
++});
++test("old Ticker responses cannot commit after auth changed before first new-scope render",async()=>{
++ const h=authHarness({deferA:true,deferB:true});await renderTicker();h.switchB();
++ await act(async()=>{h.resolve(AUTH_FIXTURE_A);await flush()});
++ expect(container.textContent).not.toMatch(/OLD_A_|\$11\.11/);expect(container.textContent).toContain("FETCHING INTELLIGENCE");
++ await renderTicker();assertFreshScope(h.calls);
++ await act(async()=>{h.resolve(AUTH_FIXTURE_B);await flush()});expect(container.textContent).toContain("NEW_B_PM");
++});
+diff --git a/frontend/src/components/TickerPage.jsx b/frontend/src/components/TickerPage.jsx
+--- a/frontend/src/components/TickerPage.jsx
++++ b/frontend/src/components/TickerPage.jsx
+@@ -7,6 +7,7 @@
+ import axios from "axios";
+ import { API } from "../config";
+ import useDisplayRefresh from "../hooks/useDisplayRefresh";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import { CrtShell, Card, Stat, tokens } from "./CrtShell";
+ import TradingViewMiniChart from "./TradingViewMiniChart";
+ 
+@@ -84,13 +85,16 @@
+ 
+ export default function TickerPage() {
+   const ticker = symbolOf(useParams().ticker);
+-  if (!/^[A-Z][A-Z0-9.-]{0,14}$/.test(ticker)) return <CrtShell title="COMPANY PROFILE"><div role="status">Invalid company symbol.</div></CrtShell>;
+-  // Unmount the old company's entire evidence frame synchronously on route change.
+-  return <TickerProfile key={ticker} ticker={ticker} />;
+-}
+-function TickerProfile({ ticker }) {
++  const session = displaySessionIdentity();
+   const [refreshVersion, setRefreshVersion] = useState(0);
+   useDisplayRefresh(() => setRefreshVersion(value => value + 1));
++  if (!/^[A-Z][A-Z0-9.-]{0,14}$/.test(ticker)) return <CrtShell title="COMPANY PROFILE"><div role="status">Invalid company symbol.</div></CrtShell>;
++  // Neither a new ticker nor a new authenticated session may inherit the old
++  // evidence frame. Ordinary same-session refreshes still retain prior primary
++  // evidence with the existing refresh/failure labels.
++  return <TickerProfile key={JSON.stringify([ticker,session])} ticker={ticker} session={session} refreshVersion={refreshVersion} />;
++}
++function TickerProfile({ ticker, session, refreshVersion }) {
+   const [data, setData] = useState(null);
+   const [opts, setOpts] = useState(null);
+   const [flow, setFlow] = useState(null);
+@@ -106,9 +110,12 @@
+   useEffect(() => {
+     const controller = new AbortController();
+     let active = true;
++    // Auth can change before React commits a new frame; late transport results
++    // must not update either data or loading/error state in that interval.
++    const current = () => active && !controller.signal.aborted && displaySessionIdentity() === session;
+     const pathTicker = encodeURIComponent(ticker);
+     const request = path => axios.get(`${API}${path}`, { signal: controller.signal, timeout: 12000 }).then(response => {
+-      if (!active) throw new Error("Ticker request superseded");
++      if (!current()) throw new Error("Ticker request superseded");
+       return response.data;
+     });
+     setLoadError(false); setPrimaryLoading(true);
+@@ -118,33 +125,33 @@
+     setPmDossier(null); setAccountant(null);
+     setDossierStatus("loading"); setAccountantStatus("loading");
+     request(`/ticker/${pathTicker}`).then(payload => {
+-      if (!active) return;
++      if (!current()) return;
+       if (!valid(payload, ticker)) throw new Error("Company receipt unavailable");
+       setData(payload);
+-    }).catch(() => { if (active) { setData(previous => previous || { ticker }); setLoadError(true); } }).finally(() => { if (active) setPrimaryLoading(false); });
+-    const sourceState = (key, value) => { if (active) setSourceStatus(previous => ({ ...previous, [key]: value })); };
++    }).catch(() => { if (current()) { setData(previous => previous || { ticker }); setLoadError(true); } }).finally(() => { if (current()) setPrimaryLoading(false); });
++    const sourceState = (key, value) => { if (current()) setSourceStatus(previous => ({ ...previous, [key]: value })); };
+     request(`/options/${pathTicker}`).then(payload => {
+-      if (!active) return;
++      if (!current()) return;
+       if (!valid(payload, ticker) || !isRecord(payload.options) || typeof payload.options.strategy !== "string") throw new Error("Options receipt unavailable");
+       setOpts(payload.options); sourceState("options", "ready");
+     }).catch(() => sourceState("options", "unavailable"));
+     request(`/flow/${pathTicker}`).then(payload => {
+-      if (!active) return;
++      if (!current()) return;
+       if (!valid(payload, ticker) || !boundFlow(payload.flow,ticker)) throw new Error("Flow receipt unavailable");
+       setFlow(payload.flow); sourceState("flow", "ready");
+     }).catch(() => sourceState("flow", "unavailable"));
+     request(`/data/free/ticker/${pathTicker}`).then(payload => {
+-      if (!active) return;
++      if (!current()) return;
+       if (!valid(payload, ticker) || payload.ok !== true || !Array.isArray(payload.sources)) throw new Error("Source bundle unavailable");
+       setFreeData(payload); sourceState("freeData", "ready");
+     }).catch(() => sourceState("freeData", "unavailable"));
+     request(`/kronos/battle_card/${pathTicker}`).then(payload => {
+-      if (!active) return;
++      if (!current()) return;
+       if (!valid(payload, ticker) || payload.ok !== true || !isRecord(payload.battle_card) || symbolOf(payload.battle_card.ticker) !== ticker) throw new Error("Kronos receipt unavailable");
+       setKronos(payload);
+-    }).catch(() => { if (active) setKronos({error:"Kronos receipt unavailable"}); });
++    }).catch(() => { if (current()) setKronos({error:"Kronos receipt unavailable"}); });
+     request(`/pm/company/${pathTicker}?limit=12`).then(payload => {
+-      if (!active) return;
++      if (!current()) return;
+       // The actual backend returns ok:false for a confirmed empty dossier.
+       const empty = matches(payload,ticker) && payload.ok === false && payload.data_role === "pm_memory_and_decision_audit" &&
+         payload.profile === null && Array.isArray(payload.decisions) && !payload.decisions.length &&
+@@ -154,14 +161,14 @@
+         payload.decisions.every(row => isRecord(row) && symbolOf(row.ticker) === ticker);
+       if (!empty && !accepted) throw new Error("PM receipt unavailable");
+       setPmDossier(payload); setDossierStatus("ready");
+-    }).catch(() => { if (active) setDossierStatus("unavailable"); });
++    }).catch(() => { if (current()) setDossierStatus("unavailable"); });
+     request(`/research/accountant/${pathTicker}`).then(payload => {
+-      if (!active) return;
++      if (!current()) return;
+       if (!valid(payload,ticker) || payload.ok !== true) throw new Error("Accountant receipt unavailable");
+       setAccountant(payload); setAccountantStatus("ready");
+-    }).catch(() => { if (active) setAccountantStatus("unavailable"); });
++    }).catch(() => { if (current()) setAccountantStatus("unavailable"); });
+     return () => { active = false; controller.abort(); };
+-  }, [ticker, refreshVersion]);
++  }, [ticker, session, refreshVersion]);
+ 
+   if (!data) return (
+     <CrtShell title={`LOADING ${ticker?.toUpperCase()}...`}>
+diff --git a/frontend/src/testFixtures/expandedFixtureQueryGuard.cjs b/frontend/src/testFixtures/expandedFixtureQueryGuard.cjs
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/testFixtures/expandedFixtureQueryGuard.cjs
+@@ -0,0 +1,35 @@
++'use strict';
++// Exact query allowlist for fixture-only path responses. Never logs query values.
++function compileFixtureQueries(spec,fixtures){
++ if(spec===null||typeof spec!=='object'||Array.isArray(spec))throw Error('Malformed query fixture policy');
++ const policies=new Map();
++ for(const [path,variants] of Object.entries(spec)){
++  if(!Object.hasOwn(fixtures,path)||!Array.isArray(variants)||variants.length===0||variants.length>8)throw Error('Malformed scoped fixture path');
++  const keys=new Set();
++  const signatures=new Set();
++  for(const variant of variants){
++   if(variant===null||typeof variant!=='object'||Array.isArray(variant))throw Error('Malformed scoped query variant');
++   const entries=Object.entries(variant).sort(([a],[b])=>a.localeCompare(b));
++   if(entries.length>8||entries.some(([k,v])=>!/^[a-zA-Z][a-zA-Z0-9_]{0,31}$/.test(k)||typeof v!=='string'||! /^[a-zA-Z0-9_-]{1,64}$/.test(v)))throw Error('Unsafe scoped query variant');
++   for(const [k] of entries)keys.add(k);
++   const signature=JSON.stringify(entries);
++   if(signatures.has(signature))throw Error('Duplicate scoped query variant');
++   signatures.add(signature);
++  }
++  policies.set(path,{keys,signatures});
++ }
++ return policies;
++}
++function allowedFixtureQuery(policies,path,params){
++ const policy=policies.get(path);
++ if(!policy)return true; // Existing baseline unscoped fixtures untouched; claims remain path-only.
++ const entries=[...params.entries()];
++ if(entries.length>8)return false;
++ const seen=new Set();
++ for(const [k,v] of entries){
++  if(!policy.keys.has(k)||seen.has(k)||v.length>64)return false;
++  seen.add(k);
++ }
++ return policy.signatures.has(JSON.stringify(entries.sort(([a],[b])=>a.localeCompare(b))));
++}
++module.exports={compileFixtureQueries,allowedFixtureQuery};
+diff --git a/frontend/src/testFixtures/expandedPopulationFixture.json b/frontend/src/testFixtures/expandedPopulationFixture.json
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/testFixtures/expandedPopulationFixture.json
+@@ -0,0 +1 @@
++{"fixture_only":true,"release":"J127","registered_get":["/api/","/api/activity","/api/admin/config/validation","/api/admin/integration_status","/api/admin/pipeline_criteria","/api/admin/price_source","/api/admin/trading_status","/api/agency/{name}","/api/alerts","/api/audit_logs","/api/auth/config","/api/backtest/summary","/api/case_court/latest","/api/case_court/record","/api/case_court/sessions","/api/case_court/trial/{ticker}","/api/compare/{t1}/{t2}","/api/congress/recent","/api/contracts","/api/contracts/recent","/api/contracts/sub_awards","/api/data/finance-toolkit/profile/{ticker}","/api/data/finance-toolkit/research/{ticker}","/api/data/finance-toolkit/status","/api/data/free/catalog","/api/data/free/fred/latest/{series_id}","/api/data/free/sec/companyfacts/{cik}","/api/data/free/ticker/{ticker}","/api/data/lse/applicability","/api/data/lse/candles/{symbol}","/api/data/lse/health","/api/data/lse/macro","/api/data/lse/options/{underlying}","/api/data/lse/options_flow","/api/data/lse/ticker/{symbol}","/api/data_quality/events","/api/data_quality/overview","/api/data_truth/overview","/api/desktop/diagnostics","/api/desktop/update_strategy","/api/edge/overview","/api/execution/funnel/latest","/api/execution_gate/check","/api/execution_gate/overview","/api/flow/{ticker}","/api/fy/status","/api/georisk/live","/api/gov/intel","/api/iv/{ticker}","/api/kronos/accuracy","/api/kronos/battle_card/{ticker}","/api/kronos/calendar","/api/kronos/candle_forecast/{symbol}","/api/kronos/disagreements","/api/kronos/forecast","/api/kronos/learning","/api/kronos/market_forecast","/api/kronos/positions","/api/kronos/status","/api/learning/combos","/api/learning/preview","/api/learning/runs","/api/learning/signal_stats","/api/learning/status","/api/learning/weight_history","/api/lottery/board","/api/lottery/candidates","/api/lottery/learning/status","/api/lottery/manual_plays","/api/lottery/manual_track_record","/api/lottery/screener","/api/lottery/tickets","/api/lottery/truth","/api/macro/overview","/api/news_intel/latest","/api/news_intel/snapshots","/api/options/flow/today","/api/options/low_iv","/api/options/{ticker}","/api/options_desk/account","/api/options_desk/account_identity","/api/options_desk/alpaca_workflow","/api/options_desk/candidates","/api/options_desk/expectancy","/api/options_desk/leaps","/api/options_desk/marks/audit","/api/options_desk/orders","/api/options_desk/positions","/api/options_desk/risk","/api/options_desk/tail","/api/options_desk/trades","/api/performance/audit","/api/performance/summary","/api/pharma/active","/api/pharma/fda_calendar","/api/pharma/options_snapshots","/api/pharma/pdufa","/api/pharma/pm_decisions","/api/pharma/shocks","/api/pharma/track_record","/api/pm/company/{ticker}","/api/pm/policy/latest","/api/pm/portfolio/latest","/api/portfolio_manager/backtest","/api/portfolio_manager/equity-shadow/status","/api/portfolio_manager/forward-holds/status","/api/portfolio_manager/latest","/api/portfolio_manager/learning/status","/api/portfolio_manager/options/backtest","/api/portfolio_manager/options/latest","/api/portfolio_manager/options/learning/contracts","/api/portfolio_manager/options/learning/status","/api/portfolio_manager/ratchet/events","/api/portfolio_manager/rebound-pilot/status","/api/portfolio_manager/rulesets","/api/portfolio_manager/strategy-cohorts/status","/api/portfolio_manager/strategy-contracts/latest","/api/portfolio_manager/watch-review/status","/api/position_monitor/history","/api/position_monitor/latest","/api/position_monitor/public_protection","/api/postgres/status","/api/price/history/{ticker}","/api/public/accounting","/api/public/accounting/daily-pnl","/api/public/execution/analytics","/api/public/loss_leak_scoreboard","/api/public/price-stream","/api/public/status","/api/public/strategy-review","/api/quote/{ticker}","/api/readiness/overview","/api/research/accountant/status","/api/research/accountant/{ticker}","/api/research/dashboard","/api/research/experiments","/api/research/strategy-evidence","/api/risk/{ticker}","/api/robinhood/status","/api/scan/candidate_ledger","/api/scan/early_finding","/api/scan/funnel/today","/api/scan/history","/api/scan/latest","/api/scan/preview","/api/scan/replay_calendar","/api/scan/strategy_screeners","/api/scan/tabs","/api/scheduler/overview","/api/sec/battle_card/{ticker}","/api/sec/edgartools/{ticker}","/api/sec/filings","/api/signals/benchmark_curve","/api/signals/curve","/api/signals/options_curve","/api/signals/options_gap","/api/signals/tracker","/api/spread/{ticker}","/api/squeeze/leaderboard/top","/api/squeeze/{ticker}","/api/status","/api/system/health","/api/target/{ticker}","/api/telegram/events","/api/telegram/events/preview","/api/telegram/info","/api/ticker/{ticker}","/api/trade_floor/24h_status","/api/trade_floor/account","/api/trade_floor/engine/combos","/api/trade_floor/engine/status","/api/trade_floor/history","/api/trade_floor/journal","/api/trade_floor/orders","/api/trade_floor/phase_outcomes","/api/trade_floor/positions","/api/trade_floor/regime","/api/trade_journal/overview","/api/trading_halts/latest","/api/truth_review/ledger","/api/truth_review/overview","/api/truth_review/packets","/api/v32/conviction","/api/v32/dark_horse","/api/v32/earnings_pm/decisions","/api/v32/earnings_week","/api/v32/lottery","/api/v32/lottery/current","/api/v32/macro","/api/v32/macro/saved","/api/v32/sentiment/{ticker}","/api/v32/x_factor","/api/v32/x_factor/discoveries","/api/watchlist"],"routes":[{"path":"/","label":"Command Center","safe_actions":[{"text":"Operations"},{"text":"Overview"}]},{"path":"/scanner","label":"Scanner","safe_actions":[{"testid":"scanner-tab-core"},{"testid":"scanner-tab-docket"},{"testid":"scanner-tab-lottery"},{"testid":"scanner-tab-options"},{"testid":"scanner-tab-pharma"},{"testid":"scanner-tab-earnings"},{"testid":"scanner-tab-court"},{"testid":"scanner-tab-calendar"}]},{"path":"/early-finding","label":"Early Finding","safe_actions":[]},{"path":"/lottery","label":"Lottery","safe_actions":[{"text":"OPEN PAPER TICKETS"},{"text":"TRUTH BOARD"},{"text":"LEARNING ENGINE"},{"text":"VARIANT BOOK"},{"text":"METHODOLOGY"},{"text":"CANDIDATE BOARD"}]},{"path":"/pharma","label":"Pharma","safe_actions":[{"text":"Command"},{"text":"Track Record"},{"text":"FDA Calendar"}]},{"path":"/portfolio-manager","label":"Portfolio Manager","safe_actions":[{"text":"TOTAL"},{"text":"EQUITIES"},{"text":"OPTIONS"},{"text":"P/L CALENDAR"},{"text":"LEARNING"},{"text":"OPTIONS"},{"text":"EQUITIES"},{"text":"BACKTEST"},{"text":"OPTIONS"},{"text":"EQUITIES"},{"text":"TRADE JOURNAL"},{"text":"FUND"}]},{"path":"/trade-floor","label":"Trade Floor","safe_actions":[{"testid":"tf-tab-filter"},{"testid":"tf-tab-account"},{"testid":"tf-tab-risk"},{"testid":"tf-tab-journal"},{"testid":"tf-tab-positions"}]},{"path":"/options-desk","label":"Options Desk","safe_actions":[{"text":"TAIL HUNTER"},{"text":"LEAPS SLEEVE"},{"text":"OPTIONS DESK"}]},{"path":"/performance","label":"Performance","safe_actions":[{"testid":"loss-leak-scoreboard-toggle"},{"testid":"loss-leak-scoreboard-toggle"}]},{"path":"/learning","label":"Learning","safe_actions":[]},{"path":"/tf-engine","label":"Trade Engine","safe_actions":[]},{"path":"/intel","label":"Intelligence","safe_actions":[]},{"path":"/contracts","label":"Contracts","safe_actions":[]},{"path":"/sec","label":"SEC Filings","safe_actions":[]},{"path":"/earnings","label":"Earnings","safe_actions":[]},{"path":"/georisk","label":"Geopolitical Risk","safe_actions":[]},{"path":"/macro","label":"Macro","safe_actions":[{"text":"EVENTS"}]},{"path":"/kronos","label":"Kronos","safe_actions":[{"text":"SANDBOX"},{"text":"CALENDAR"},{"text":"PM DISAGREEMENTS"},{"text":"FORECAST MEMORY"},{"text":"FORECAST"}]},{"path":"/case-court","label":"Case Court","safe_actions":[{"text":"COURT DOCS"},{"text":"ADVISORY ALIGNMENT"},{"text":"DOCKET"}]},{"path":"/audit-logs","label":"Audit Logs","safe_actions":[]},{"path":"/quality","label":"Data Quality","safe_actions":[{"text":"SCHEDULER"},{"text":"QC"}]},{"path":"/truth-review","label":"Truth Review","safe_actions":[]},{"path":"/settings","label":"Settings","safe_actions":[]},{"path":"/ticker/AAA","label":"Company Profile","safe_actions":[]}],"fixtures":{"/status":{"basis":"SOURCE_DERIVED_SYNTHETIC_BOOT_FIXTURE_ONLY_NO_LIVE_READ","data":{"bot":{"online":true,"db_available":true,"db_reason":null,"db_failed_read":null,"protection_status":"NOT_ASSESSED","telegram_configured":false,"claude_configured":false,"default_chat_id_set":false},"webhook_url":null,"webhook_set_at":null,"last_scan_at":"2026-12-01T14:00:00+00:00","last_scan_summary":{"results_count":3},"stats":{"cached_analyses_today":null,"watchlist_count":null,"active_alerts":null,"tickers_in_last_scan":3,"claude_calls_in_last_scan":null,"claude_cache_hits_in_last_scan":null},"now":"2026-12-31T01:23:53.925995+00:00"}},"/activity":{"data":[],"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/watchlist":{"data":[],"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/alerts":{"data":[],"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/congress/recent":{"data":[],"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/squeeze/leaderboard/top":{"data":[],"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/scan/latest":{"data":{"cycle_id":"synthetic-cycle","finished_at":"2026-12-01T14:00:00+00:00","results":[{"ticker":"ABC","price":10,"price_source":"Public","price_timestamp":"2026-12-01T14:00:00+00:00","price_age_seconds":0,"price_fresh":true},{"ticker":"DEF","price":2,"price_source":"Public","price_timestamp":"2026-12-01T14:00:00+00:00","price_age_seconds":100,"price_fresh":false},{"ticker":"GHI","price":3,"price_source":"Public","price_timestamp":null,"price_fresh":false}],"raw_counts":{"legacy":12},"pre_filter_passed":3,"freshness":{"status":"DUPLICATE_SIGNATURE"},"full_cycle_finished_at":"2026-12-01T14:00:15+00:00","strategy_payload":{"ok":true,"scan_finished_at":"2026-12-01T14:00:00+00:00","generated_at":"2026-12-01T14:00:10+00:00","qualification_timing":{"source_health":{"scope":"LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY","status":"PARTIAL","sources":{"options_momentum_underlying_finviz":{"status":"OBSERVED","rows":20,"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","observed_at":"2026-12-01T14:00:10+00:00","requested_limit":20,"attempted_pages":1,"returned_pages":1,"matched_pages":1,"coverage_end":"REQUESTED_LIMIT","page_failure":null},"options_breakout_underlying_finviz":{"status":"VERIFIED_EMPTY","rows":0,"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","observed_at":"2026-12-01T14:00:10+00:00","requested_limit":20,"attempted_pages":1,"returned_pages":1,"matched_pages":1,"coverage_end":"EXPLICIT_TERMINAL","page_failure":null},"options_liquid_largecap_leaps_finviz":{"status":"EMPTY_UNVERIFIED","rows":0,"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","observed_at":"2026-12-01T14:00:10+00:00","requested_limit":20,"attempted_pages":1,"returned_pages":1,"matched_pages":0,"coverage_end":null,"page_failure":null},"options_finviz_high_short":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"options_yahoo_trending":{"status":"UNAVAILABLE","rows":null,"basis":"YAHOO_RETURNED_SET","observed_at":"2026-12-01T14:00:10+00:00"},"options_pharma_calendar":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"options_underlying_marks":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"options_contracts":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"pharma_calendar":{"status":"VERIFIED_EMPTY","rows":0,"basis":"RETAINED_90_DAY_CALENDAR","observed_at":"2026-12-01T14:00:10+00:00"},"pharma_marks":{"status":"NOT_ATTEMPTED","rows":null,"observed_at":null},"earnings_calendar":{"status":"PARTIAL","rows":2,"basis":"REQUESTED_WEEK_CALENDAR","observed_at":"2026-12-01T14:00:10+00:00","observed_provider_days":8,"failed_provider_days":3,"expected_provider_days":15,"stale_retained":true},"sec_filings":{"status":"PARTIAL","rows":3,"basis":"LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS","observed_at":"2026-12-01T14:00:10+00:00","local_query_clock":"CREATED_AT","feed_clock":"ATOM_UPDATED_NOT_PRIMARY_ACCEPTANCE","upstream_coverage":"UNKNOWN","window_asof":"2026-12-01T14:00:10+00:00","window_days":7,"returned_rows":4,"malformed_rows":1,"within_local_and_feed_window":1,"feed_stale_rows":1,"feed_future_rows":0,"feed_unknown_rows":1,"local_window_unverified_rows":1,"verified_primary_within_window":1,"storage_limit_reached":false,"qualifier_limit_reached":false}}}}},"pm_payload":{"scan_finished_at":"2026-12-01T14:00:00+00:00","generated_at":"2026-12-01T14:00:11+00:00","qualification_handoff":{"scope":"QUALIFICATION_HANDOFF_NOT_PM_APPROVAL","state":"MATCHED_SOURCE_SCAN","core_cycle_id":"synthetic-cycle","strategy_cycle_id":null,"core_scan_finished_at":"2026-12-01T14:00:00+00:00","strategy_scan_finished_at":"2026-12-01T14:00:00+00:00","qualification_generated_at":"2026-12-01T14:00:10+00:00","provided_rows":4,"handed_off_rows":4,"excluded_rows":0}},"execution_summary":{"equity_freshness":{"scope":"PUBLIC_EXECUTION_QUOTE_BATCH","checked_at":"2026-12-01T14:00:13+00:00","rows":[{"ticker":"ABC","provider_data_state":"EXECUTABLE","fresh":true,"quote_time":"2026-12-01T14:00:00+00:00","response_received_at":"2026-12-01T14:00:12+00:00","age_seconds":12,"source":"public","attempt":1,"receipt_time_used_for_execution":false,"monitor_window_open":true},{"ticker":"DEF","provider_data_state":"PROVIDER_STALE_BID_ASK","fresh":false,"quote_time":"2026-12-01T14:00:00+00:00","response_received_at":"2026-12-01T14:00:12+00:00","age_seconds":12,"source":"public","attempt":1,"receipt_time_used_for_execution":false,"monitor_window_open":true},{"ticker":"GHI","provider_data_state":"PROVIDER_REQUEST_FAILED","fresh":false,"quote_time":null,"response_received_at":"2026-12-01T14:00:12+00:00","age_seconds":null,"source":"public","attempt":1,"receipt_time_used_for_execution":false,"monitor_window_open":true}],"approved_row_count":4,"queried_symbol_count":3,"attempts":1,"fresh":1,"stale":2}},"coverage_worklist":{"version":"SOURCE_COVERAGE_WORKLIST_V1","scope":"ONE_RETAINED_SCAN_LOCAL_SOURCE_OBSERVATIONS","status":"RETAINED_SCAN_PROJECTED","observed_at":"2026-12-30T23:53:00.970733+00:00","cycle_id":"synthetic-cycle","scan_finished_at":"2026-12-01T14:00:00+00:00","scan_clock_et":"2026-12-01T09:00:00-05:00","scan_clock_basis":"RECORDED_CORE_SCAN_INSTANT_NOT_BROKER_SESSION_OR_PROVIDER_CLOCK","display_only":true,"read_only":true,"execution_effect":"none","provider_calls":0,"additional_db_reads":0,"population_complete":false,"row_limit":1000,"example_limit":25,"core_prices":{"status":"PARTIAL","basis":"RETAINED_CORE_PRICE_FLAGS_AT_SCAN_NOT_CURRENT_PROVIDER_HEALTH","observed_at":"2026-12-01T14:00:00+00:00","returned_rows":3,"examined_rows":3,"capped":false,"status_counts":{"FRESH_REPORTED_AT_SCAN":1,"NOT_FRESH_REPORTED_AT_SCAN":1,"UNVERIFIED_MARK":1},"affected_examples":[{"ticker":"DEF","status":"NOT_FRESH_REPORTED_AT_SCAN","provider_quote_at":"2026-12-01T14:00:00+00:00","source":"Public","reported_age_seconds":100,"premarket_confirmed":null},{"ticker":"GHI","status":"UNVERIFIED_MARK","provider_quote_at":null,"source":null,"reported_age_seconds":null,"premarket_confirmed":null}],"affected_examples_capped":false,"signature_status":"DUPLICATE_SIGNATURE"},"specialist_sources":{"status":"PARTIAL","basis":"LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY","generated_at":"2026-12-01T14:00:10+00:00","reported_status":"PARTIAL","source_rows":[{"key":"options_momentum_underlying_finviz","status":"OBSERVED","reported_status":"OBSERVED","basis":"FINVIZ_BOUNDED_LOCAL_PAGES","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":20,"reported_rows":20,"expected_rows":null,"coverage_end":"REQUESTED_LIMIT","local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":{"requested_limit":20,"attempted":1,"returned":1,"matched":1,"failure_reported":false},"scope_capped":true,"window_counts":null},{"key":"options_breakout_underlying_finviz","status":"VERIFIED_EMPTY","reported_status":"VERIFIED_EMPTY","basis":"FINVIZ_BOUNDED_LOCAL_PAGES","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":0,"reported_rows":0,"expected_rows":null,"coverage_end":"EXPLICIT_TERMINAL","local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":{"requested_limit":20,"attempted":1,"returned":1,"matched":1,"failure_reported":false},"scope_capped":false,"window_counts":null},{"key":"options_liquid_largecap_leaps_finviz","status":"EMPTY_UNVERIFIED","reported_status":"EMPTY_UNVERIFIED","basis":"FINVIZ_BOUNDED_LOCAL_PAGES","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":null,"reported_rows":0,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":{"requested_limit":20,"attempted":1,"returned":1,"matched":0,"failure_reported":false},"scope_capped":null,"window_counts":null},{"key":"options_finviz_high_short","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_yahoo_trending","status":"UNAVAILABLE","reported_status":"UNAVAILABLE","basis":"YAHOO_RETURNED_SET","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_pharma_calendar","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_underlying_marks","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"options_contracts","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"pharma_calendar","status":"VERIFIED_EMPTY","reported_status":"VERIFIED_EMPTY","basis":"RETAINED_90_DAY_CALENDAR","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":0,"reported_rows":0,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"NOT_REPORTED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"pharma_marks","status":"NOT_ATTEMPTED","reported_status":"NOT_ATTEMPTED","basis":null,"local_observed_at":null,"returned_rows":null,"reported_rows":null,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"UNVERIFIED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":null},{"key":"earnings_calendar","status":"PARTIAL","reported_status":"PARTIAL","basis":"REQUESTED_WEEK_CALENDAR","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":2,"reported_rows":2,"expected_rows":null,"coverage_end":null,"local_window_asof":null,"window_days":null,"provider_clock_basis":null,"freshness_evidence":"STALE_RETAINED_REPORTED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":null,"window_counts":{"observed_provider_days":8,"failed_provider_days":3,"expected_provider_days":15}},{"key":"sec_filings","status":"PARTIAL","reported_status":"PARTIAL","basis":"LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS","local_observed_at":"2026-12-01T14:00:10+00:00","returned_rows":3,"reported_rows":3,"expected_rows":null,"coverage_end":null,"local_window_asof":"2026-12-01T14:00:10+00:00","window_days":7,"provider_clock_basis":"ATOM_UPDATED_NOT_PRIMARY_ACCEPTANCE","freshness_evidence":"STALE_ROWS_REPORTED","upstream_coverage":"UNKNOWN","page_counts":null,"scope_capped":false,"window_counts":{"returned_rows":4,"malformed_rows":1,"within_local_and_feed_window":1,"feed_stale_rows":1,"feed_future_rows":0,"feed_unknown_rows":1,"local_window_unverified_rows":1,"verified_primary_within_window":1}}],"status_counts":{"EMPTY_UNVERIFIED":1,"NOT_ATTEMPTED":5,"OBSERVED":1,"PARTIAL":2,"UNAVAILABLE":1,"VERIFIED_EMPTY":2},"unexpected_source_count":0},"qualification_handoff":{"status":"OBSERVED_RETAINED_HANDOFF","basis":"QUALIFICATION_HANDOFF_NOT_PM_APPROVAL","pm_generated_at":"2026-12-01T14:00:11+00:00","qualification_generated_at":"2026-12-01T14:00:10+00:00","provided_rows":4,"handed_off_rows":4,"excluded_rows":0,"reported_state":"MATCHED_SOURCE_SCAN"},"public_quote_batch":{"status":"PARTIAL","basis":"PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_OR_LIVE_HEALTH","checked_at":"2026-12-01T14:00:13+00:00","returned_rows":3,"examined_rows":3,"capped":false,"status_counts":{"EXECUTABLE":1,"PROVIDER_REQUEST_FAILED":1,"PROVIDER_STALE_BID_ASK":1},"affected_examples":[{"ticker":"DEF","status":"PROVIDER_STALE_BID_ASK","local_response_received_at":"2026-12-01T14:00:12+00:00","provider_quote_at":"2026-12-01T14:00:00+00:00","reported_age_seconds":12,"attempt":1,"monitor_window_open":true},{"ticker":"GHI","status":"PROVIDER_REQUEST_FAILED","local_response_received_at":"2026-12-01T14:00:12+00:00","provider_quote_at":null,"reported_age_seconds":null,"attempt":1,"monitor_window_open":true}],"affected_examples_capped":false,"approved_rows":4,"queried_symbols":3,"attempts":1},"limitations":["LOCAL_RETURNED_SCOPE_ONLY_NOT_ALL_MARKET_COVERAGE","NO_CURRENT_PROVIDER_HEALTH_OR_TRADE_AUTHORITY","SOURCE_OBSERVATION_CLOCKS_NOT_FRESHNESS_RENEWAL","QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE"]}},"basis":"ACTUAL_SYNTHETIC_PRODUCER_RETAINED"},"/scan/tabs":{"data":{"tabs":{},"errors":{}},"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/scheduler/overview":{"data":{"jobs":[],"rows":[]},"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/contracts":{"data":{"contracts":[{"ticker":"TEST0","recipient":"Fixture recipient 0","agency":"Fixture agency","amount":125000000,"award_id":"fixture-0","period_start":"2026-10-08","description":"Synthetic contract, not a real award.","sub_awards":[{"ticker":"SUB","recipient":"Fixture subcontractor","amount":10000000}]},{"ticker":"TEST1","recipient":"Fixture recipient 1","agency":"Fixture agency","amount":250000000,"award_id":"fixture-1","period_start":"2026-10-08","description":"Synthetic contract, not a real award.","sub_awards":[{"ticker":"SUB","recipient":"Fixture subcontractor","amount":10000000}]},{"ticker":"TEST2","recipient":"Fixture recipient 2","agency":"Fixture agency","amount":375000000,"award_id":"fixture-2","period_start":"2026-10-08","description":"Synthetic contract, not a real award.","sub_awards":[{"ticker":"SUB","recipient":"Fixture subcontractor","amount":10000000}]}]},"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/learning/combos":{"data":{"combos":[]},"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/trade_floor/engine/combos":{"basis":"ACTUAL_SYNTHETIC_PRODUCER_RETAINED_J111_NO_PROVIDER","data":{"combos":[{"combo":["SIGNAL"],"attribution_policy":"UNSIGNED_OPTION_FLOW_QUARANTINE_V1","wins":0,"losses":6,"n":6,"win_rate":0.0,"avg_return_pct":-20.0,"generation_started_at":"2026-12-30T22:53:16.537184+00:00","generation_completed_at":"2026-12-30T22:53:16.537610+00:00","generation_scope":"https://paper-api.alpaca.markets","generation_coverage":{"closed_trades":6,"observed":6,"reported_closed_trades":7,"source_limit":1000,"source_limit_reached":false,"invalid_realized_observations":0,"outcome_basis":"alpaca-equity-close-v2"}}]}},"/trade_floor/positions":{"data":{"db_positions":[],"live_alpaca":[]},"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/trade_floor/history":{"data":{"trades":[]},"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/lottery/board":{"data":{"candidates":[{"ticker":"TEST0","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST1","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST2","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST3","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST4","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST5","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST6","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST7","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST8","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST9","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST10","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST11","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST12","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST13","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST14","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST15","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST16","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST17","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST18","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST19","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST20","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST21","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST22","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST23","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST24","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST25","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST26","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST27","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST28","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST29","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST30","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST31","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST32","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST33","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST34","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST35","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST36","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST37","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST38","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST39","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST40","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST41","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST42","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST43","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST44","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST45","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST46","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST47","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST48","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST49","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST50","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST51","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST52","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST53","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST54","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST55","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST56","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST57","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST58","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST59","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST60","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST61","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST62","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST63","score":50,"signals":[],"triggers":[],"penalties":[]},{"ticker":"TEST64","score":50,"signals":[],"triggers":[],"penalties":[]}],"tickets":[],"truth_board":{"segments":{},"latest_grades":[],"learning":{"notes":[]},"learned_config":{}}},"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/macro/overview":{"data":{"ok":true,"regions":[{"key":"WORLD","label":"World","proxy":"SPY","signal":{"color":"#5eead4","label":"NEUTRAL","score":50,"reason":"Synthetic fixture"},"coverage":{"fresh":3,"stale":0,"missing":0,"total":3},"categories":[{"key":"growth","label":"Growth","indicators":[{"key":"fixture0","label":"Fixture indicator 0","value":2,"unit":"%","bias":"neutral","freshness":"fresh","trend":"flat","date":"2026-10-08"},{"key":"fixture1","label":"Fixture indicator 1","value":2,"unit":"%","bias":"neutral","freshness":"fresh","trend":"flat","date":"2026-10-08"},{"key":"fixture2","label":"Fixture indicator 2","value":2,"unit":"%","bias":"neutral","freshness":"fresh","trend":"flat","date":"2026-10-08"}]}]}]},"basis":"EXPLICIT_SYNTHETIC_SHELL_OR_UNAVAILABLE_NOT_VERIFIED_SOURCE"},"/v32/macro":{"data":{"events":[]},"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/georisk/live":{"data":{"events":[],"chokepoints":[]},"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/ticker/AAA":{"data":{"ticker":"AAA","price":"12.5","signals":[],"targets":{}},"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/pm/company/AAA":{"data":{"profile":null,"decisions":[]},"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/research/strategy-evidence":{"data":{"ok":true,"scorecards":[]},"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/kronos/disagreements":{"data":{"rows":[{"ticker":"ROW0","status":"OPEN_AUDIT"},{"ticker":"ROW1","status":"OPEN_AUDIT"},{"ticker":"ROW2","status":"OPEN_AUDIT"},{"ticker":"ROW3","status":"OPEN_AUDIT"},{"ticker":"ROW4","status":"OPEN_AUDIT"},{"ticker":"ROW5","status":"OPEN_AUDIT"},{"ticker":"ROW6","status":"OPEN_AUDIT"},{"ticker":"ROW7","status":"OPEN_AUDIT"},{"ticker":"ROW8","status":"OPEN_AUDIT"},{"ticker":"ROW9","status":"OPEN_AUDIT"},{"ticker":"ROW10","status":"OPEN_AUDIT"},{"ticker":"ROW11","status":"OPEN_AUDIT"},{"ticker":"ROW12","status":"OPEN_AUDIT"},{"ticker":"ROW13","status":"OPEN_AUDIT"},{"ticker":"ROW14","status":"OPEN_AUDIT"},{"ticker":"ROW15","status":"OPEN_AUDIT"},{"ticker":"ROW16","status":"OPEN_AUDIT"},{"ticker":"ROW17","status":"OPEN_AUDIT"},{"ticker":"ROW18","status":"OPEN_AUDIT"},{"ticker":"ROW19","status":"OPEN_AUDIT"},{"ticker":"ROW20","status":"OPEN_AUDIT"},{"ticker":"ROW21","status":"OPEN_AUDIT"},{"ticker":"ROW22","status":"OPEN_AUDIT"},{"ticker":"ROW23","status":"OPEN_AUDIT"},{"ticker":"ROW24","status":"OPEN_AUDIT"},{"ticker":"ROW25","status":"OPEN_AUDIT"},{"ticker":"ROW26","status":"OPEN_AUDIT"},{"ticker":"ROW27","status":"OPEN_AUDIT"},{"ticker":"ROW28","status":"OPEN_AUDIT"},{"ticker":"ROW29","status":"OPEN_AUDIT"},{"ticker":"ROW30","status":"OPEN_AUDIT"},{"ticker":"ROW31","status":"OPEN_AUDIT"},{"ticker":"ROW32","status":"OPEN_AUDIT"},{"ticker":"ROW33","status":"OPEN_AUDIT"},{"ticker":"ROW34","status":"OPEN_AUDIT"},{"ticker":"ROW35","status":"OPEN_AUDIT"},{"ticker":"ROW36","status":"OPEN_AUDIT"},{"ticker":"ROW37","status":"OPEN_AUDIT"},{"ticker":"ROW38","status":"OPEN_AUDIT"},{"ticker":"ROW39","status":"OPEN_AUDIT"},{"ticker":"ROW40","status":"OPEN_AUDIT"},{"ticker":"ROW41","status":"OPEN_AUDIT"},{"ticker":"ROW42","status":"OPEN_AUDIT"},{"ticker":"ROW43","status":"OPEN_AUDIT"},{"ticker":"ROW44","status":"OPEN_AUDIT"},{"ticker":"ROW45","status":"OPEN_AUDIT"},{"ticker":"ROW46","status":"OPEN_AUDIT"},{"ticker":"ROW47","status":"OPEN_AUDIT"},{"ticker":"ROW48","status":"OPEN_AUDIT"},{"ticker":"ROW49","status":"OPEN_AUDIT"},{"ticker":"ROW50","status":"OPEN_AUDIT"},{"ticker":"ROW51","status":"OPEN_AUDIT"},{"ticker":"ROW52","status":"OPEN_AUDIT"},{"ticker":"ROW53","status":"OPEN_AUDIT"},{"ticker":"ROW54","status":"OPEN_AUDIT"},{"ticker":"ROW55","status":"OPEN_AUDIT"},{"ticker":"ROW56","status":"OPEN_AUDIT"},{"ticker":"ROW57","status":"OPEN_AUDIT"},{"ticker":"ROW58","status":"OPEN_AUDIT"},{"ticker":"ROW59","status":"OPEN_AUDIT"},{"ticker":"ROW60","status":"OPEN_AUDIT"},{"ticker":"ROW61","status":"OPEN_AUDIT"},{"ticker":"ROW62","status":"OPEN_AUDIT"},{"ticker":"ROW63","status":"OPEN_AUDIT"},{"ticker":"ROW64","status":"OPEN_AUDIT"},{"ticker":"ROW65","status":"OPEN_AUDIT"},{"ticker":"ROW66","status":"OPEN_AUDIT"},{"ticker":"ROW67","status":"OPEN_AUDIT"},{"ticker":"ROW68","status":"OPEN_AUDIT"},{"ticker":"ROW69","status":"OPEN_AUDIT"},{"ticker":"ROW70","status":"OPEN_AUDIT"},{"ticker":"ROW71","status":"OPEN_AUDIT"},{"ticker":"ROW72","status":"OPEN_AUDIT"},{"ticker":"ROW73","status":"OPEN_AUDIT"},{"ticker":"ROW74","status":"OPEN_AUDIT"},{"ticker":"ROW75","status":"OPEN_AUDIT"},{"ticker":"ROW76","status":"OPEN_AUDIT"},{"ticker":"ROW77","status":"OPEN_AUDIT"},{"ticker":"ROW78","status":"OPEN_AUDIT"},{"ticker":"ROW79","status":"OPEN_AUDIT"},{"ticker":"ROW80","status":"OPEN_AUDIT"}],"summary":[]},"basis":"SYNTHETIC_PRIOR_SMOKE_SHAPE_NOT_CURRENT_RECEIPT"},"/auth/config":{"data":{"cloud":true,"operator_login_enabled":true,"preview_enabled":true,"setup_enabled":false},"basis":"EXPLICIT_SYNTHETIC_SHELL_OR_UNAVAILABLE_NOT_VERIFIED_SOURCE"},"/desktop/diagnostics":{"basis":"SOURCE_DERIVED_SYNTHETIC_BOOT_FIXTURE_ONLY_NO_LIVE_READ","data":{"ok":true,"readiness_basis":"TERMINAL_DATA_LOADED_ONLY","generated_at":"2026-12-31T01:23:53.925995+00:00","app":{"name":"CaseCapitalTradingTerminal","version":"J125 FIXTURE ONLY","version_basis":"SYNTHETIC_OFFLINE_TEST","build_channel":"offline-fixture","backend_pid":null,"python":null,"platform":null},"backend":{"url":null,"pid":null,"cwd":null,"root":null,"price_source":"unavailable"},"status":{"bot":{"online":true,"db_available":true,"db_reason":null,"db_failed_read":null,"protection_status":"NOT_ASSESSED","telegram_configured":false,"claude_configured":false,"default_chat_id_set":false},"webhook_url":null,"webhook_set_at":null,"last_scan_at":"2026-12-01T14:00:00+00:00","last_scan_summary":{"results_count":3},"stats":{"cached_analyses_today":null,"watchlist_count":null,"active_alerts":null,"tickers_in_last_scan":3,"claude_calls_in_last_scan":null,"claude_cache_hits_in_last_scan":null},"now":"2026-12-31T01:23:53.925995+00:00"},"health":{"generated_at":"2026-12-31T01:23:53.925995+00:00","display_receipt":{"basis":"PASSIVE_DIAGNOSTICS","execution_authority":false},"protection_status":"NOT_ASSESSED","ready_for_scanning":null,"ready_for_pm":null,"ready_for_trade_floor":null,"ready_for_journal_learning":null,"database":{"ok":true,"latest_scan_at":"2026-12-01T14:00:00+00:00"},"backup":{"ok":false,"status":"UNVERIFIED","restore_status":"UNVERIFIED","off_host_status":"UNVERIFIED"},"postgres":{"schema_initialized":true},"alpaca":{"ok":null,"reason":"not_probed_by_display"},"public_book":{"basis":"SAVED_PUBLIC_RECEIVED_EQUITY_LIST_ONLY","status":"UNAVAILABLE","snapshot_at":null},"blockers":["Synthetic fixture only; execution and broker readiness not assessed."],"env":{}},"signals":{"latest_scan_at":"2026-12-01T14:00:00+00:00","latest_scan_results":3,"dark_horse_2d":null,"xfactor_2d":null},"earnings_cache":null,"checklist":[{"key":"backend","label":"Backend API response","ok":true,"detail":"Synthetic fixture response only"},{"key":"postgres","label":"Database read","ok":true,"detail":"Synthetic retained fixture read only"},{"key":"latest_scan","label":"Saved Scan","ok":true,"detail":"2026-12-01T14:00:00+00:00"},{"key":"pm","label":"PM readiness","ok":null,"detail":"Not assessed by synthetic display"},{"key":"trade_floor","label":"Public book receipt","ok":null,"detail":"Not assessed by synthetic display"},{"key":"telegram","label":"Telegram configuration","ok":null,"detail":"Not assessed by synthetic display"},{"key":"earnings_cache","label":"Saved Earnings Cache","ok":null,"detail":"Not assessed by synthetic display"},{"key":"xfactor","label":"X Factor Alerts","ok":null,"detail":"Not assessed by synthetic display"}],"integrations_count":null,"source_state":{"backend_root":null,"frontend_root":null,"installer_path":null,"installer_exists":false,"version_basis":"SYNTHETIC_OFFLINE_TEST"}}},"/admin/trading_status":{"basis":"SOURCE_DERIVED_SYNTHETIC_BOOT_FIXTURE_ONLY_NO_LIVE_READ","data":{"trading_enabled":false,"halt_reason":"SYNTHETIC_FIXTURE_ONLY","daily_loss_breaker":{"last_check":null},"public_equity_session_window":{"source":"PUBLIC_EQUITY_CALENDAR_MODEL","session":"UNKNOWN","as_of":"2026-12-31T01:23:53.925995+00:00","early_close_entry_hold":null,"broker_eligibility_verified":false}}},"/trade_floor/regime":{"data":{"status":"unknown"},"basis":"EXPLICIT_SYNTHETIC_SHELL_OR_UNAVAILABLE_NOT_VERIFIED_SOURCE"},"/position_monitor/latest":{"data":{"snapshot_at":"2026-12-31T01:05:04.097398+00:00","public_protection_binding":"43f7ddc865f906553017992c13f1acd757bfec5c39bebb000147952afb594cae","equities":{"broker":"public","status":"OBSERVED","account":{"account_identity_status":"MATCHED_RESPONSE"},"positions":[{"symbol":"AAA","qty":3.0,"asset_class":"public_equity","market_value":30.0,"unrealized_pl":0.0},{"symbol":"BBB","qty":3.125,"asset_class":"public_equity","market_value":31.25,"unrealized_pl":0.0},{"symbol":"CCC","qty":0.12345678,"asset_class":"public_equity","market_value":1.2346,"unrealized_pl":0.0},{"symbol":"DDD","qty":1.0,"asset_class":"public_equity","market_value":10.0,"unrealized_pl":0.0},{"symbol":"EEE","qty":2.0,"asset_class":"public_equity","market_value":20.0,"unrealized_pl":0.0},{"symbol":"FFF","qty":4.0,"asset_class":"public_equity","market_value":40.0,"unrealized_pl":0.0},{"symbol":"GGG","qty":0.5,"asset_class":"public_equity","market_value":5.0,"unrealized_pl":0.0},{"symbol":"HHH","qty":1.0,"asset_class":"public_equity","market_value":10.0,"unrealized_pl":0.0},{"symbol":"III","qty":2.0,"asset_class":"public_equity","market_value":20.0,"unrealized_pl":0.0},{"symbol":"JJJ","qty":0.25,"asset_class":"public_equity","market_value":2.5,"unrealized_pl":0.0},{"symbol":"KKK","qty":2.0,"asset_class":"public_equity","market_value":20.0,"unrealized_pl":0.0},{"symbol":"LLL","qty":2.0,"asset_class":"public_equity","market_value":20.0,"unrealized_pl":0.0}],"position_count":12,"open_orders":[{"id":"AAA-stop","symbol":"AAA","status":"WORKING"},{"id":"BBB-stop","symbol":"BBB","status":"WORKING"},{"id":"FFF-stop","symbol":"FFF","status":"WORKING"},{"id":"LLL-stop","symbol":"LLL","status":"WORKING"}],"open_order_count":4,"membership_evidence":{"scope":"RECEIVED_LISTS_ONLY","positions_status":"CONSISTENT_RECEIVED_LIST","orders_status":"CONSISTENT_RECEIVED_LIST","raw_position_count":12,"normalized_position_count":12,"raw_order_count":4,"normalized_open_order_count":4,"terminal_order_count":0}},"options":{"positions":[],"open_orders":[],"position_count":0,"open_order_count":0},"totals":{"positions":12},"display_book_receipt":{"version":1,"execution_authority":false,"state":"RETURNED_SCOPES","equities_observed":true,"options_positions_observed":true,"options_orders_observed":true,"stale":false,"snapshot_at":"2026-12-31T01:05:04.097398+00:00"}},"basis":"SYNTHETIC_MATCHED_UI_ONLY_NO_BROKER_OBSERVATION"},"/position_monitor/history":{"data":{"snapshots":[]},"basis":"EXPLICIT_SYNTHETIC_SHELL_OR_UNAVAILABLE_NOT_VERIFIED_SOURCE"},"/trade_floor/account":{"data":{"alpaca_configured":false},"basis":"EXPLICIT_SYNTHETIC_SHELL_OR_UNAVAILABLE_NOT_VERIFIED_SOURCE"},"/options_desk/positions":{"data":{"positions":[]},"basis":"EXPLICIT_SYNTHETIC_SHELL_OR_UNAVAILABLE_NOT_VERIFIED_SOURCE"},"/options_desk/orders":{"data":{"orders":[]},"basis":"EXPLICIT_SYNTHETIC_SHELL_OR_UNAVAILABLE_NOT_VERIFIED_SOURCE"},"/backtest/summary":{"data":{"ok":false,"reason":"SYNTHETIC_UNAVAILABLE"},"basis":"EXPLICIT_SYNTHETIC_SHELL_OR_UNAVAILABLE_NOT_VERIFIED_SOURCE"},"/signals/tracker":{"data":{"ok":false,"reason":"SYNTHETIC_UNAVAILABLE","rows":[]},"basis":"EXPLICIT_SYNTHETIC_SHELL_OR_UNAVAILABLE_NOT_VERIFIED_SOURCE"},"/signals/curve":{"data":{"ok":false,"reason":"SYNTHETIC_UNAVAILABLE","curve":[]},"basis":"EXPLICIT_SYNTHETIC_SHELL_OR_UNAVAILABLE_NOT_VERIFIED_SOURCE"},"/signals/options_curve":{"data":{"ok":false,"reason":"SYNTHETIC_UNAVAILABLE","curve":[]},"basis":"EXPLICIT_SYNTHETIC_SHELL_OR_UNAVAILABLE_NOT_VERIFIED_SOURCE"},"/signals/benchmark_curve":{"data":{"ok":false,"reason":"SYNTHETIC_UNAVAILABLE","curve":[]},"basis":"EXPLICIT_SYNTHETIC_SHELL_OR_UNAVAILABLE_NOT_VERIFIED_SOURCE"},"/signals/options_gap":{"data":{"ok":false,"reason":"SYNTHETIC_UNAVAILABLE"},"basis":"EXPLICIT_SYNTHETIC_SHELL_OR_UNAVAILABLE_NOT_VERIFIED_SOURCE"},"/admin/price_source":{"data":{"source":"unavailable","finnhub_available":false,"massive_available":false},"basis":"EXPLICIT_SYNTHETIC_SHELL_OR_UNAVAILABLE_NOT_VERIFIED_SOURCE"},"/data_quality/overview":{"data":{"ok":false,"reason":"SYNTHETIC_UNAVAILABLE"},"basis":"EXPLICIT_SYNTHETIC_SHELL_OR_UNAVAILABLE_NOT_VERIFIED_SOURCE"},"/data_quality/events":{"data":{"events":[]},"basis":"EXPLICIT_SYNTHETIC_SHELL_OR_UNAVAILABLE_NOT_VERIFIED_SOURCE"},"/scan/funnel/today":{"data":{"ok":true,"coverage_complete":true,"status":"RETAINED_COMPLETE","version":"daily-retained-funnel-v2","scope":"RETAINED_DAY_DIAGNOSTICS_NOT_LIVE_BROKER_OR_LINKED_CONVERSION","date_et":"2026-12-30","window_receipt":{"version":"daily-funnel-et-window-v1","basis":"EXTENDED_DATE_PREFIX_RETAINED_ET_DAY_NOT_UNDATED_LEGACY_OR_LIVE","start_at":"2026-12-30T05:00:00+00:00","end_at_exclusive":"2026-12-31T05:00:00+00:00","as_of":"2026-12-30T16:00:00+00:00","read_only":true,"provider_calls":0},"counts":{"core_scanned":2,"scanned":2,"strategy_candidates":3,"strategy_tickers":3,"discovered":5,"routable_candidates":3,"pm_reviewed":3,"pm_approved":1,"pm_watch":1,"pm_rejected":1,"unclassified":0,"unbound_strategy_rows":1,"unbound_pm_rows":2,"gate_allowed":1,"gate_blocked":1,"gate_unknown":1,"submitted_orders":4,"filled_orders":2,"partial_fills":0,"fill_unknown_orders":2,"queued_rows":1,"unverified_order_rows":1,"excluded_order_rows":2,"routed":null,"gated":null,"executed":null},"observed_counts":{"core_scanned":2,"scanned":2,"strategy_candidates":3,"strategy_tickers":3,"discovered":5,"routable_candidates":3,"pm_reviewed":3,"pm_approved":1,"pm_watch":1,"pm_rejected":1,"unclassified":0,"unbound_strategy_rows":1,"unbound_pm_rows":2,"gate_allowed":1,"gate_blocked":1,"gate_unknown":1,"submitted_orders":4,"filled_orders":2,"partial_fills":0,"fill_unknown_orders":2,"queued_rows":1,"unverified_order_rows":1,"excluded_order_rows":2},"coverage":{"core":{"clock":"finished_at","clock_scope":"EXTENDED_DATE_PREFIX_ONLY","prefix_start_date":"2026-12-29","prefix_end_date_exclusive":"2027-01-02","prefix_limit":400,"limit":100,"state":"RETAINED_READ","rows":1,"invalid_rows":0,"outside_day_rows":0,"prefix_rows":1,"prefix_truncated":false,"day_truncated":false},"strategy":{"clock":"generated_at","clock_scope":"EXTENDED_DATE_PREFIX_ONLY","prefix_start_date":"2026-12-29","prefix_end_date_exclusive":"2027-01-02","prefix_limit":400,"limit":100,"state":"RETAINED_READ","rows":2,"invalid_rows":0,"outside_day_rows":0,"prefix_rows":2,"prefix_truncated":false,"day_truncated":false},"pm":{"clock":"generated_at","clock_scope":"EXTENDED_DATE_PREFIX_ONLY","prefix_start_date":"2026-12-29","prefix_end_date_exclusive":"2027-01-02","prefix_limit":400,"limit":100,"state":"RETAINED_READ","rows":2,"invalid_rows":0,"outside_day_rows":0,"prefix_rows":2,"prefix_truncated":false,"day_truncated":false},"gate":{"clock":"generated_at","clock_scope":"EXTENDED_DATE_PREFIX_ONLY","prefix_start_date":"2026-12-29","prefix_end_date_exclusive":"2027-01-02","prefix_limit":2000,"limit":500,"state":"RETAINED_READ","rows":4,"invalid_rows":0,"outside_day_rows":0,"prefix_rows":4,"prefix_truncated":false,"day_truncated":false},"equity_orders":{"clock":"submitted_at","clock_scope":"EXTENDED_DATE_PREFIX_ONLY","prefix_start_date":"2026-12-29","prefix_end_date_exclusive":"2027-01-02","prefix_limit":2000,"limit":500,"state":"RETAINED_READ","rows":6,"invalid_rows":0,"outside_day_rows":0,"prefix_rows":6,"prefix_truncated":false,"day_truncated":false},"option_orders":{"clock":"submitted_at","clock_scope":"EXTENDED_DATE_PREFIX_ONLY","prefix_start_date":"2026-12-29","prefix_end_date_exclusive":"2027-01-02","prefix_limit":2000,"limit":500,"state":"RETAINED_READ","rows":3,"invalid_rows":0,"outside_day_rows":0,"prefix_rows":3,"prefix_truncated":false,"day_truncated":false}},"families":{"LOTTERY":1,"UNKNOWN":2},"gate_by_scope":{"equity":{"allowed":1,"blocked":0,"unknown":1},"options":{"allowed":0,"blocked":1,"unknown":0}},"order_by_scope":{"PUBLIC_EQUITY":{"submitted_orders":2,"filled_orders":1,"partial_fills":0,"fill_unknown_orders":1,"ambiguous_order_ids":0},"ALPACA_OPTION_PAPER":{"submitted_orders":2,"filled_orders":1,"partial_fills":0,"fill_unknown_orders":1,"ambiguous_order_ids":0}},"order_identity_scope":"BROKER_BASE_AND_ORDER_ID_RETAINED_NAMESPACE_NOT_ACCOUNT_IDENTITY","scans":[{"finished_at":"2026-12-30T13:00:00+00:00","started_at":null,"triggered_by":null,"duration_sec":null,"pre_filter_passed":null}],"latest_scan_at":"2026-12-30T13:00:00+00:00","latest_pm_at":"2026-12-30T14:00:00+00:00","latest_retained_pm_history_at":"2026-12-30T15:00:00+00:00","history_rows":{"core":1,"strategy":2,"pm":2,"gate":4,"equity_orders":6,"option_orders":3}},"basis":"ACTUAL_SYNTHETIC_PRODUCER_RETAINED"},"/scan/early_finding":{"data":{"configured_cadence":{"scope":"SOURCE_CONFIGURATION_ONLY","slots_et":["00:00","08:00","10:00","10:30","12:00","15:00","18:30"],"next_today_at":"2026-12-01T20:00:00+00:00"},"as_of":"2026-12-01T18:00:00+00:00","day":"2026-12-01","session":true,"latest":"2026-12-01T15:00:00+00:00","latest_core_timing":null,"snapshots":2,"invalid":0,"duplicates":0,"latest_count":1,"rows":[{"ticker":"ABC","events":[{"at":"2026-12-01T15:00:00+00:00","signals":["earnings","news"],"screen":"Pass","score":7.0,"price":12.0,"source":"Public","quoted":"2026-12-01T15:00:00+00:00","warning":"","average_volume":null,"volume_source":"","short_float_pct":null,"cycle_id":"synthetic-after","index":0,"period":"Current session"},{"at":"2026-12-01T14:00:00+00:00","signals":["news","short_interest"],"screen":"Pass","score":5.0,"price":10.0,"source":"Public","quoted":"2026-12-01T14:00:00+00:00","warning":"Provider flagged stale","average_volume":null,"volume_source":"","short_float_pct":null,"cycle_id":"synthetic-before","index":1,"period":"Current session"}]}]},"basis":"ACTUAL_SYNTHETIC_PRODUCER_RETAINED"},"/performance/summary":{"data":{"ok":true,"display_receipt":{"basis":"RETAINED_GRADED_SIGNAL_OBSERVATIONS_NOT_FILLS","display_only":true,"observed_at":"2026-12-26T18:00:00+00:00","status":"SAVED_SAMPLE","sample_limit":5000,"examined":0,"truncated":false,"valid_identities":0,"synthetic_excluded":0},"signals":[],"options":{"status":"SAVED_FIELD_COUNTS_ONLY","examined":0,"truncated":false,"by_strategy":[],"by_crush_risk":[]},"proof":{"latest_regime":null,"latest_scan_tags":{},"forward":{"7d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"30d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"90d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}}},"signals_30d":[],"trades":{"basis":"SAVED_PUBLIC_POSTED_CLOSED_ROWS_NOT_CURRENT_ACCOUNT_RETURN","total_records":1,"closed_records":1,"closed_with_pct":1,"truncated":false,"distribution":{"n":1,"avg_pct":10.0,"median_pct":10.0,"expectancy_pct":10.0,"wins":1,"losses":0,"flat":0,"win_rate_pct":100.0,"best_pct":10,"worst_pct":10,"sharpe":{"value":null,"n":1,"reason":"not_an_independent_period_return_series"}},"by_regime":[],"multiple_account_basis":false,"owner_coverage_status":"RETAINED_WINDOW_NOT_CAPPED","shared_sell_claim_rows":0,"shared_sell_verified_rows":0,"shared_sell_excluded_rows":0,"shared_sell_receipt_status":"NOT_REQUIRED","sample_sum_pct":10,"sample_net_cash_pnl":1},"notes":["Saved research observations, not trades. Exact-session close source is retained metadata, not independent price verification.","No matched SPY entry-time basis. Alpha and Sharpe unavailable. Original signal tags require matching immutable scan evidence.","Mature coverage and actual measured counts differ; repeated symbols and overlapping holding periods are not independent trials."]}},"basis":"ACTUAL_SYNTHETIC_PRODUCER_RETAINED"},"/portfolio_manager/rulesets":{"data":{"active_ruleset_id":"RULE","active_ruleset":{"ruleset_id":"RULE","name":"RULE","description":"fixture","active":true,"mode_overrides":{"BALANCED":{"starter_score":65}},"base_profiles":{"RISK_OFF":{"max_position_pct":0.025,"max_single_name_risk_pct":0.004,"max_gross_deployment_pct":0.1,"max_sector_deployment_pct":0.18,"accumulate_score":82,"accumulate_rr":2.4,"starter_score":72,"starter_rr":1.9,"watch_score":55},"CONSERVATIVE":{"max_position_pct":0.05,"max_single_name_risk_pct":0.008,"max_gross_deployment_pct":0.22,"max_sector_deployment_pct":0.22,"accumulate_score":76,"accumulate_rr":2.1,"starter_score":64,"starter_rr":1.6,"watch_score":50},"BALANCED":{"max_position_pct":0.08,"max_single_name_risk_pct":0.0125,"max_gross_deployment_pct":0.35,"max_sector_deployment_pct":0.25,"accumulate_score":70,"accumulate_rr":1.8,"starter_score":58,"starter_rr":1.3,"watch_score":45},"AGGRESSIVE":{"max_position_pct":0.12,"max_single_name_risk_pct":0.018,"max_gross_deployment_pct":0.55,"max_sector_deployment_pct":0.3,"accumulate_score":64,"accumulate_rr":1.5,"starter_score":52,"starter_rr":1.1,"watch_score":40}},"created_at":"2026-12-01T13:00:00Z","updated_at":"2026-12-01T13:00:00Z","identity_status":"VERIFIED_ACTIVE"},"rulesets":[{"ruleset_id":"RULE","name":"RULE","description":"fixture","active":true,"mode_overrides":{"BALANCED":{"starter_score":65}},"base_profiles":{"RISK_OFF":{"max_position_pct":0.025,"max_single_name_risk_pct":0.004,"max_gross_deployment_pct":0.1,"max_sector_deployment_pct":0.18,"accumulate_score":82,"accumulate_rr":2.4,"starter_score":72,"starter_rr":1.9,"watch_score":55},"CONSERVATIVE":{"max_position_pct":0.05,"max_single_name_risk_pct":0.008,"max_gross_deployment_pct":0.22,"max_sector_deployment_pct":0.22,"accumulate_score":76,"accumulate_rr":2.1,"starter_score":64,"starter_rr":1.6,"watch_score":50},"BALANCED":{"max_position_pct":0.08,"max_single_name_risk_pct":0.0125,"max_gross_deployment_pct":0.35,"max_sector_deployment_pct":0.25,"accumulate_score":70,"accumulate_rr":1.8,"starter_score":58,"starter_rr":1.3,"watch_score":45},"AGGRESSIVE":{"max_position_pct":0.12,"max_single_name_risk_pct":0.018,"max_gross_deployment_pct":0.55,"max_sector_deployment_pct":0.3,"accumulate_score":64,"accumulate_rr":1.5,"starter_score":52,"starter_rr":1.1,"watch_score":40}},"created_at":"2026-12-01T13:00:00Z","updated_at":"2026-12-01T13:00:00Z","identity_status":"VERIFIED_ACTIVE"},{"ruleset_id":"pm-default-v1","name":"pm-default-v1","description":"fixture","active":false,"mode_overrides":{"BALANCED":{"starter_score":65}},"base_profiles":{"RISK_OFF":{"max_position_pct":0.025,"max_single_name_risk_pct":0.004,"max_gross_deployment_pct":0.1,"max_sector_deployment_pct":0.18,"accumulate_score":82,"accumulate_rr":2.4,"starter_score":72,"starter_rr":1.9,"watch_score":55},"CONSERVATIVE":{"max_position_pct":0.05,"max_single_name_risk_pct":0.008,"max_gross_deployment_pct":0.22,"max_sector_deployment_pct":0.22,"accumulate_score":76,"accumulate_rr":2.1,"starter_score":64,"starter_rr":1.6,"watch_score":50},"BALANCED":{"max_position_pct":0.08,"max_single_name_risk_pct":0.0125,"max_gross_deployment_pct":0.35,"max_sector_deployment_pct":0.25,"accumulate_score":70,"accumulate_rr":1.8,"starter_score":58,"starter_rr":1.3,"watch_score":45},"AGGRESSIVE":{"max_position_pct":0.12,"max_single_name_risk_pct":0.018,"max_gross_deployment_pct":0.55,"max_sector_deployment_pct":0.3,"accumulate_score":64,"accumulate_rr":1.5,"starter_score":52,"starter_rr":1.1,"watch_score":40}},"created_at":"2026-12-01T13:00:00Z","updated_at":"2026-12-01T13:00:00Z","identity_status":"OBSERVED_UNIQUE_IN_WINDOW"}],"allowed_fields":["accumulate_rr","accumulate_score","max_gross_deployment_pct","max_position_pct","max_single_name_risk_pct","starter_rr","starter_score","watch_score"],"display_receipt":{"version":"PM_RULESET_DISPLAY_V1","scope":"RETAINED_RULESET_STATE_AND_DEFINITIONS","status":"VERIFIED","configured_active_ruleset_id":"RULE","state_updated_at":"2026-12-01T14:00:00Z","state_observed_at":"2026-12-30T22:45:46.569153+00:00","state_rows":1,"active_definition_rows":1,"identity_read_limit":2,"active_in_window":true,"history_status":"OBSERVED_SCOPE_ONLY","history_returned_rows":2,"history_has_more":false,"history_limit":100,"duplicate_visible_ids":[],"malformed_visible_rows":0,"built_in_default_ruleset_id":"pm-default-v1","research_only":true,"execution_effect":"none","atomic_snapshot":false,"observed_at":"2026-12-30T22:45:46.570121+00:00"}},"basis":"ACTUAL_SYNTHETIC_PRODUCER_RETAINED"},"/audit_logs":{"data":{"ok":true,"generated_at":"2026-12-30T23:05:21.765516+00:00","count":1,"filters":{"source":"scanner","event_type":"scan_complete","ticker":""},"source_counts":{"scanner":1},"type_counts":{"scan_complete":1},"events":[{"ts":"2026-12-01T14:00:00+00:00","timestamp_basis":"finished_at","source":"scanner","event_type":"scan_complete","title":"Scanner run complete","ticker":null,"severity":"success","status":"scheduled","summary":"0 candidates, 0 Claude calls","ref_id":"scan-1","payload":{"finished_at":"2026-12-01T14:00:00Z","pre_filter_passed":0,"results_count":999,"claude_calls_made":0,"scan_id":"scan-1","triggered_by":"scheduled"},"event_receipt":{"version":"AUDIT_EVENT_DISPLAY_V1","timestamp_status":"OBSERVED","payload_status":"OBSERVED","redacted_fields":0,"truncated_fields":0,"malformed_fields":0,"evidence_basis":"RETAINED_RECORD_NOT_BROKER_OR_PROVIDER_PROOF","display_only":true}}],"display_receipt":{"version":"AUDIT_LOG_DISPLAY_V1","scope":"RETAINED_SOURCE_WINDOWS_ONLY","status":"OBSERVED_SCOPE_ONLY","observed_at":"2026-12-30T23:05:21.765516+00:00","population_complete":false,"display_only":true,"execution_effect":"none","provider_probe_count":0,"source_window_limit":300,"display_limit":300,"returned_events":1,"collectors":[{"collector":"activity","source":"system","event_types":["activity"],"status":"NOT_REQUESTED","returned_source_rows":null,"malformed_rows":null,"matching_events":null},{"collector":"scan","source":"scanner","event_types":["scan_complete","scan_record"],"status":"OBSERVED_WINDOW","returned_source_rows":1,"malformed_rows":0,"matching_events":1,"source_window_maybe_capped":false},{"collector":"trade_decision","source":"trade_floor","event_types":["equity_decision"],"status":"NOT_REQUESTED","returned_source_rows":null,"malformed_rows":null,"matching_events":null},{"collector":"option_order","source":"options_desk","event_types":["option_order"],"status":"NOT_REQUESTED","returned_source_rows":null,"malformed_rows":null,"matching_events":null},{"collector":"option_trade","source":"options_desk","event_types":["option_fill","option_exit","option_trade_observation"],"status":"NOT_REQUESTED","returned_source_rows":null,"malformed_rows":null,"matching_events":null},{"collector":"risk","source":"options_desk","event_types":["risk_check"],"status":"NOT_REQUESTED","returned_source_rows":null,"malformed_rows":null,"matching_events":null},{"collector":"telegram","source":"telegram","event_types":["telegram_report"],"status":"NOT_REQUESTED","returned_source_rows":null,"malformed_rows":null,"matching_events":null},{"collector":"lse_health","source":"london_strategic_edge","event_types":["provider_health"],"status":"NOT_REQUESTED","returned_source_rows":null,"malformed_rows":null,"matching_events":null}],"redacted_fields":0,"truncated_fields":0,"malformed_fields":0,"unverified_timestamps":0}},"basis":"ACTUAL_SYNTHETIC_PRODUCER_RETAINED"},"/position_monitor/public_protection":{"data":{"ok":true,"status":"SAVED_EVIDENCE","observed_at":"2026-12-31T01:05:04.097398+00:00","account_status":"MATCHED_RESPONSE","rows":[{"ticker":"AAA","qty":3.0,"status":"BROKER_ORDER_OBSERVED","ledger_stop":9.5,"peak":null,"ratchet_level":null,"native_stop_price":9.5,"native_order_id":"AAA-stop","native_stop_qty":3.0,"uncovered_qty":0,"monitor_at":"2026-12-31T01:05:04.097398+00:00","order_checked_at":"2026-12-31T01:05:04.097398+00:00","pending_exit":false},{"ticker":"BBB","qty":3.125,"status":"BROKER_STOP_PARTIAL_QUANTITY","ledger_stop":9.5,"peak":null,"ratchet_level":null,"native_stop_price":9.5,"native_order_id":"BBB-stop","native_stop_qty":3.0,"uncovered_qty":0.125,"monitor_at":"2026-12-31T01:05:04.097398+00:00","order_checked_at":"2026-12-31T01:05:04.097398+00:00","pending_exit":false},{"ticker":"CCC","qty":0.12345678,"status":"MONITORED_ONLY","ledger_stop":9.5,"peak":null,"ratchet_level":null,"native_stop_price":null,"native_order_id":null,"native_stop_qty":null,"uncovered_qty":null,"monitor_at":"2026-12-31T01:05:04.097398+00:00","order_checked_at":null,"pending_exit":false},{"ticker":"DDD","qty":1.0,"status":"EXIT_PENDING_OR_TRIGGERED","ledger_stop":9.5,"peak":null,"ratchet_level":null,"native_stop_price":null,"native_order_id":null,"native_stop_qty":null,"uncovered_qty":null,"monitor_at":"2026-12-31T01:05:04.097398+00:00","order_checked_at":null,"pending_exit":true},{"ticker":"EEE","qty":2.0,"status":"LOT_ACCOUNT_UNVERIFIED","ledger_stop":null,"peak":null,"ratchet_level":null,"native_stop_price":null,"native_order_id":null,"native_stop_qty":null,"uncovered_qty":null,"monitor_at":null,"order_checked_at":null,"pending_exit":null},{"ticker":"FFF","qty":4.0,"status":"BROKER_STOP_BELOW_LEDGER","ledger_stop":9.5,"peak":null,"ratchet_level":null,"native_stop_price":9.25,"native_order_id":"FFF-stop","native_stop_qty":4.0,"uncovered_qty":0,"monitor_at":"2026-12-31T01:05:04.097398+00:00","order_checked_at":"2026-12-31T01:05:04.097398+00:00","pending_exit":false},{"ticker":"GGG","qty":0.5,"status":"MONITORED_LAST_TRADE_ONLY","ledger_stop":9.5,"peak":null,"ratchet_level":null,"native_stop_price":null,"native_order_id":null,"native_stop_qty":null,"uncovered_qty":null,"monitor_at":"2026-12-31T01:05:04.097398+00:00","order_checked_at":null,"pending_exit":false},{"ticker":"HHH","qty":1.0,"status":"PROTECTIVE_REPLACEMENT_PENDING","ledger_stop":9.5,"peak":null,"ratchet_level":null,"native_stop_price":null,"native_order_id":null,"native_stop_qty":null,"uncovered_qty":null,"monitor_at":"2026-12-31T01:05:04.097398+00:00","order_checked_at":null,"pending_exit":false},{"ticker":"III","qty":2.0,"status":"PROTECTIVE_SUBMISSION_UNVERIFIED","ledger_stop":9.5,"peak":null,"ratchet_level":null,"native_stop_price":null,"native_order_id":null,"native_stop_qty":null,"uncovered_qty":null,"monitor_at":"2026-12-31T01:05:04.097398+00:00","order_checked_at":null,"pending_exit":false},{"ticker":"JJJ","qty":0.25,"status":"MONITOR_BREACH_OBSERVED","ledger_stop":9.5,"peak":null,"ratchet_level":null,"native_stop_price":null,"native_order_id":null,"native_stop_qty":null,"uncovered_qty":null,"monitor_at":"2026-12-31T01:05:04.097398+00:00","order_checked_at":null,"pending_exit":false},{"ticker":"KKK","qty":2.0,"status":"NO_VERIFIED_STOP","ledger_stop":9.5,"peak":null,"ratchet_level":null,"native_stop_price":null,"native_order_id":null,"native_stop_qty":null,"uncovered_qty":null,"monitor_at":"2026-12-31T01:05:04.097398+00:00","order_checked_at":null,"pending_exit":false},{"ticker":"LLL","qty":2.0,"status":"BROKER_STOP_OVERSIZED_QUANTITY","ledger_stop":9.5,"peak":null,"ratchet_level":null,"native_stop_price":9.5,"native_order_id":"LLL-stop","native_stop_qty":3.0,"uncovered_qty":null,"monitor_at":"2026-12-31T01:05:04.097398+00:00","order_checked_at":"2026-12-31T01:05:04.097398+00:00","pending_exit":false}],"count":12,"snapshot_binding":"43f7ddc865f906553017992c13f1acd757bfec5c39bebb000147952afb594cae","reason":"Saved observations only; not live confirmation or guaranteed execution."},"basis":"RECLOCKED_SYNTHETIC_UI_ONLY_NO_BROKER_OBSERVATION"},"/system/health":{"basis":"SOURCE_DERIVED_SYNTHETIC_BOOT_FIXTURE_ONLY_NO_LIVE_READ","data":{"generated_at":"2026-12-31T01:23:53.925995+00:00","display_receipt":{"basis":"PASSIVE_DIAGNOSTICS","execution_authority":false},"protection_status":"NOT_ASSESSED","ready_for_scanning":null,"ready_for_pm":null,"ready_for_trade_floor":null,"ready_for_journal_learning":null,"database":{"ok":true,"latest_scan_at":"2026-12-01T14:00:00+00:00"},"backup":{"ok":false,"status":"UNVERIFIED","restore_status":"UNVERIFIED","off_host_status":"UNVERIFIED"},"postgres":{"schema_initialized":true},"alpaca":{"ok":null,"reason":"not_probed_by_display"},"public_book":{"basis":"SAVED_PUBLIC_RECEIVED_EQUITY_LIST_ONLY","status":"UNAVAILABLE","snapshot_at":null},"blockers":["Synthetic fixture only; execution and broker readiness not assessed."],"env":{}}},"/execution_gate/overview":{"basis":"ACTUAL_SYNTHETIC_PRODUCER_J126_RETAINED_NO_AUTHORITY","data":{"ok":true,"decision":"UNKNOWN","scope":"SYSTEM_DISPLAY_ONLY","display_receipt":{"display_only":true,"status":"SAVED_FRESH","source":"bot_state.data_truth_latest","generated_at":"2026-12-31T01:28:18.571985+00:00","observed_at":"2026-12-31T01:28:28.572726+00:00","age_seconds":10.0,"saved_decision":"PASS","saved_truth_grade":"A","force_refresh_ignored":false,"max_age_seconds":300},"kill_switches":{"global":false,"equity":false,"options":false,"qc_strict":false,"ticker_kill_list":[],"sector_kill_list":[]},"kill_switch_source":"CURRENT_PROCESS_CONFIGURATION","generated_at":"2026-12-31T01:28:18.571985+00:00","saved_scope_counts":{"system":0,"equity":0,"options":0},"saved_scope_blockers":{"system":[],"equity":[],"options":[]},"saved_warnings":[],"saved_execution":{"equity_execution_enabled":true,"options_execution_enabled":false}}},"/v32/macro/saved":{"basis":"ACTUAL_SYNTHETIC_PRODUCER_J126_RETAINED_POSITIVE","data":{"events":[{"name":"CPI","tag":"CPI","country":"USD","source":"ForexFactory/FairEconomy XML","source_url":"https://nfs.faireconomy.media/ff_calendar_thisweek.xml","impact":null,"forecast":null,"previous":null,"actual":null,"date":"2026-12-28","warns_sectors":["TECH","REAL_ESTATE","CONSUMER_DISCRETIONARY"],"boosts_sectors":["FINANCIALS","ENERGY"],"datetime_et":"2026-12-28T11:00:00-05:00","time_et":"11:00","hours_until":1.0,"days_until":0,"is_imminent":true}],"last_good_events":[],"next_event":{"name":"CPI","tag":"CPI","country":"USD","source":"ForexFactory/FairEconomy XML","source_url":"https://nfs.faireconomy.media/ff_calendar_thisweek.xml","impact":null,"forecast":null,"previous":null,"actual":null,"date":"2026-12-28","warns_sectors":["TECH","REAL_ESTATE","CONSUMER_DISCRETIONARY"],"boosts_sectors":["FINANCIALS","ENERGY"],"datetime_et":"2026-12-28T11:00:00-05:00","time_et":"11:00","hours_until":1.0,"days_until":0,"is_imminent":true},"imminent_warnings":[{"name":"CPI","tag":"CPI","country":"USD","source":"ForexFactory/FairEconomy XML","source_url":"https://nfs.faireconomy.media/ff_calendar_thisweek.xml","impact":null,"forecast":null,"previous":null,"actual":null,"date":"2026-12-28","warns_sectors":["TECH","REAL_ESTATE","CONSUMER_DISCRETIONARY"],"boosts_sectors":["FINANCIALS","ENERGY"],"datetime_et":"2026-12-28T11:00:00-05:00","time_et":"11:00","hours_until":1.0,"days_until":0,"is_imminent":true}],"source":{"source":"forex_factory","display_only":true,"fresh":true,"status":"fresh","fetched_at":"2026-12-28T15:00:00+00:00","attempted_at":"2026-12-28T15:00:00+00:00","age_minutes":0.0,"coverage_end":"2027-01-03T00:00:00-05:00","events_count":1,"same_week":true,"coverage_scope":"this_week_only","requested_through":"2027-01-11T15:00:00+00:00","window_covered":false,"warning_coverage":"feed_window"},"macro_source":"forex_factory","fred_available":false}},"/portfolio_manager/latest":{"basis":"SOURCE_DERIVED_SYNTHETIC_BOOT_FIXTURE_ONLY_NO_LIVE_READ","data":{"ok":false,"reason":"SYNTHETIC_PM_RECEIPT_UNAVAILABLE","generated_at":null,"scan_finished_at":null,"summary":null,"recommendations":null}},"/public/loss_leak_scoreboard":{"basis":"ACTUAL_SYNTHETIC_PRODUCER_RETAINED_J117_NO_PROVIDER","data":{"ok":true,"display_receipt":{"version":"LOSS_LEAK_SCOREBOARD_V1","scope":"CONFIGURED_PUBLIC_ACCOUNT_RETAINED_CLOSED_ENTRY_SAMPLE","status":"OBSERVED_SCOPE_ONLY","observed_at":"2026-12-30T23:34:54.955222+00:00","accounting_at":"2026-12-01T14:00:00+00:00","accounting_stale":true,"read_only":true,"execution_effect":"none","provider_calls":0,"population_complete":false,"atomic_generation_verified":false,"source_receipts":{"accounting":{"status":"VERIFIED_RETAINED_REPORT","rows":1},"owners":{"status":"OBSERVED_SCOPE_ONLY","rows":2},"lots":{"status":"RETAINED_RECEIPTS_CHECKED","rows":2},"postings":{"status":"RETAINED_RECEIPTS_CHECKED","rows":4}},"account_scope":"CONFIGURED_SINGLE_ACCOUNT","currency":"USD","currency_status":"EXPLICIT_MATCHED_POSTINGS","owner_limit":2000,"owner_capped":false},"summary":{"closed_records":2,"validated_receipt_records":2,"measured_records":2,"unknown_records":0,"wins":1,"losses":1,"flat":0,"net_cash_pnl":-3.0,"closed_cost":20.1,"net_proceeds":17.1,"weighted_return_pct":-14.925373134328359,"average_win":0.9,"average_loss":-3.9,"profit_factor":0.23076923076923078,"payoff_ratio":0.23076923076923078,"expectancy":-1.5,"gainer_loser_ratio":1.0},"groups":[{"strategy":"UNATTRIBUTED","pm_action":"UNKNOWN","closed_records":2,"validated_receipt_records":2,"measured_records":2,"unknown_records":0,"wins":1,"losses":1,"flat":0,"net_cash_pnl":-3.0,"closed_cost":20.1,"net_proceeds":17.1,"weighted_return_pct":-14.925373134328359,"average_win":0.9,"average_loss":-3.9,"profit_factor":0.23076923076923078,"payoff_ratio":0.23076923076923078,"expectancy":-1.5,"gainer_loser_ratio":1.0}],"limitations":["SAVED_CLOSED_GROUPED_ENTRY_SAMPLE_NOT_PORTFOLIO_RETURN","NO_ATOMIC_ACCOUNTING_GENERATION_RECEIPT","ORIGINAL_PM_STRATEGY_AND_ENTRY_EXIT_TIMING_NOT_BOUND_IN_V1","NO_DAILY_ACCOUNT_BRIDGE_OR_UNREALIZED_OR_MFE_IN_V1","POSTED_NET_CASH_FEES_ALREADY_INCLUDED","STALE_RETAINED_ACCOUNTING_REPORT"]}},"/trade_floor/engine/status":{"basis":"ACTUAL_SYNTHETIC_PRODUCER_RETAINED_J111_NO_PROVIDER","data":{"mode":"SHADOW","applied":false,"phase":"signal_weight_adjustment","closed_trades":6,"learning_coverage":{"closed_trades":6,"observed":6,"reported_closed_trades":7,"source_limit":1000,"source_limit_reached":false,"invalid_realized_observations":0,"outcome_basis":"alpaca-equity-close-v2"},"combos_with_data":1,"inherited_weight_count":1,"weights":{"SIGNAL":0.75},"days_until_next_recalibration":7,"min_for_signal_phase":5,"min_for_full_phase":30}},"/truth_review/overview":{"basis":"ACTUAL_SYNTHETIC_PRODUCER_J126_RETAINED_POSITIVE_MIXED","data":{"ok":true,"display_receipt":{"display_only":true,"source":"truth_review_latest","status":"SAVED_FRESH","current_gate":"UNKNOWN","force_refresh_ignored":false,"persist_ignored":false,"generated_at":"2026-12-31T00:28:28.550559+00:00","age_hours":1.0},"review_version":"truth-review-v1.0","generated_at":"2026-12-31T00:28:28.550559+00:00","overall":{"score":95,"rating":"INVESTOR_READY_PAPER","holes":[]},"systems":{"scanner":{"latest_scan_at":null,"latest_scan_freshness":{},"latest_count":0,"samples":{"7d":null,"30d":0,"90d":null},"returns":{"avg_7d":null,"avg_30d":null,"avg_90d":null,"win_7d":null,"win_30d":null,"win_90d":null},"grade":null},"options":{"trades":null,"closed":null,"active":null,"realized":{"sample":0,"avg_pct":null,"win_rate":null,"median_pct":null,"grade":null},"unrealized":{},"candidates":{},"mark_audit":{}},"case_court":{"latest_trials":null,"decision_grade":null,"advisory_alignment":null,"record":{},"grade":null},"kronos":{"snapshots":null,"latest_snapshot_at":null,"disagreements":null,"calendar_days_scored":null,"direction_win_rate":null,"grade":null,"latest_freshness":{}},"lottery":{"grade_count":null,"combined":{},"learning_status":null,"grade":null},"scheduler":{"jobs":[{"id":"scan","name":"Scan","cron":"8:00","last_seen_at":null,"last_seen_freshness":{"label":"unknown","age_hours":null},"last_level":null}]},"qc":{"qc_score":null,"critical_score":null,"truth_grade":"A","truth_decision":"PASS","gate_decision":"PASS","blockers":[],"warnings":[],"execution":{"equity_execution_enabled":true,"options_execution_enabled":null},"scoped_blockers":{}}},"investor_packet":{"title":"Case Capital Terminal Truth Review","readiness_score":95,"rating":"INVESTOR_READY_PAPER","headline":null,"proof_points":[],"diligence_gaps":null,"recommended_next_actions":[]}}},"/data_truth/overview":{"basis":"ACTUAL_SYNTHETIC_PRODUCER_J126_RETAINED_NO_AUTHORITY","data":{"ok":true,"decision":"UNKNOWN","scope":"DATA_TRUTH_DISPLAY_ONLY","display_receipt":{"display_only":true,"status":"SAVED_FRESH","source":"bot_state.data_truth_latest","generated_at":"2026-12-31T01:28:23.564704+00:00","observed_at":"2026-12-31T01:28:28.566557+00:00","age_seconds":5.0,"saved_decision":"PASS","saved_truth_grade":"A","force_refresh_ignored":false,"max_age_seconds":300},"kill_switches":{"global":false,"equity":false,"options":false,"qc_strict":false,"ticker_kill_list":[],"sector_kill_list":[]},"kill_switch_source":"CURRENT_PROCESS_CONFIGURATION","generated_at":"2026-12-31T01:28:23.564704+00:00","saved_scope_counts":{"system":0,"equity":0,"options":0},"saved_scope_blockers":{"system":[],"equity":[],"options":[]},"saved_warnings":[],"saved_execution":{"equity_execution_enabled":true,"options_execution_enabled":false},"truth_grade":null,"tradable":null}},"/admin/integration_status":{"basis":"ACTUAL_SYNTHETIC_PRODUCER_J126_RETAINED_MIXED_NOT_LIVE","data":{"ok":true,"integrations":[{"key":"alpaca","name":"Alpaca Paper Trading","ok":null,"display_only":true,"status":"SAVED","reported_status":"LIVE","reported_provider_quality":"LIVE","last":"2026-12-31T01:26:28.568530+00:00","age_minutes":2.0,"cache_generated_at":"2026-12-31T01:27:28.568512+00:00","evidence_basis":"RETAINED_PROVIDER_STATUS"},{"key":"edgar","name":"SEC EDGAR RSS","ok":null,"display_only":true,"status":"DOWN","reported_status":"DOWN","reported_provider_quality":"DOWN","last":"2026-12-31T01:26:28.568537+00:00","age_minutes":2.0,"cache_generated_at":"2026-12-31T01:27:28.568512+00:00","evidence_basis":"ACTIVITY_TIMESTAMP_NOT_PROBE"},{"key":"public_api","name":"Public.com API (Research)","ok":null,"display_only":true,"status":"DOWN","reported_status":"DOWN","reported_provider_quality":"RESEARCH","last":"2026-12-31T01:26:28.568541+00:00","age_minutes":2.0,"cache_generated_at":"2026-12-31T01:27:28.568512+00:00","evidence_basis":"RETAINED_PROVIDER_STATUS"},{"key":"finnhub","name":"Finnhub","ok":null,"display_only":true,"status":"WARN","reported_status":"WARN","reported_provider_quality":"OPTIONAL","last":"2026-12-31T01:26:28.568545+00:00","age_minutes":2.0,"cache_generated_at":"2026-12-31T01:27:28.568512+00:00","evidence_basis":"RETAINED_PROVIDER_STATUS"},{"key":"finance_toolkit_fmp","name":"FinanceToolkit / FMP Research Data","ok":null,"display_only":true,"status":"DOWN","reported_status":"DOWN","reported_provider_quality":"CONFIGURED","last":"2026-12-31T01:26:28.568548+00:00","age_minutes":2.0,"cache_generated_at":"2026-12-31T01:27:28.568512+00:00","evidence_basis":"CONFIGURATION_ONLY"},{"key":"yahoo_news","name":"Yahoo Finance RSS / Trending","ok":null,"display_only":true,"status":"STALE","reported_status":"LIVE","reported_provider_quality":null,"last":"2026-12-31T00:43:28.568550+00:00","age_minutes":45.0,"cache_generated_at":"2026-12-31T01:27:28.568512+00:00","evidence_basis":"ACTIVITY_TIMESTAMP_NOT_PROBE"}],"display_receipt":{"display_only":true,"source":"bot_state.data_quality_integrations_cache","status":"RETAINED","observed_at":"2026-12-31T01:28:28.569575+00:00","cache_generated_at":"2026-12-31T01:27:28.568512+00:00","returned_rows":6},"jobs":[{"id":"main_scans","name":"Main Scan","cron":"00:00, 08:00, 12:00, 15:00, 18:30 ET daily"},{"id":"regime_gate","name":"Regime Gate","cron":"Every 30 min (Mon-Fri, 09:00-16:30 ET)"},{"id":"position_monitor","name":"Position Monitor","cron":"Every 15 min (Mon-Fri, 09:00-16:30 ET)"},{"id":"kronos_morning_forecast_930","name":"Kronos Morning Forecast","cron":"09:30 ET Mon-Fri"},{"id":"stale_order_sweep","name":"Stale Order Sweep - 24h Day-Order Cancel","cron":"Hourly :05 ET"},{"id":"pharma_scrape","name":"Pharma PDUFA Calendar Scrape","cron":"Weekly (auto on first scan of week)"},{"id":"learning_recal","name":"Signal Learning Engine Recalibration","cron":"Weekly Sunday 04:00 ET"},{"id":"tf_engine_recal","name":"Trade Floor Engine Recalibration","cron":"Weekly Sunday 03:00 ET"},{"id":"db_backup","name":"Daily DB Backup","cron":"Daily 02:00 ET"}],"jobs_basis":"DOCUMENTED_SCHEDULE_NOT_RUNTIME","commands":[{"cmd":"/status","desc":"System status + last scan summary"},{"cmd":"/scan","desc":"Trigger an on-demand scan"},{"cmd":"/positions","desc":"All current open Trade Floor positions"},{"cmd":"/account","desc":"Account value, total return, win rate"},{"cmd":"/regime","desc":"Current regime status + VIX level"},{"cmd":"/risk","desc":"Circuit breaker + active risk tier"},{"cmd":"/journal","desc":"Last 3 closed trade journal entries"},{"cmd":"/sec","desc":"Last 5 SEC filings (meet filter criteria)"},{"cmd":"/pharma","desc":"Top 3 pharma plays by Binary Event Score"},{"cmd":"/contracts","desc":"Most recent 5 gov contracts detected"},{"cmd":"/checkup","desc":"Buys/sells + unrealized P/L since last check-up"}],"commands_basis":"DOCUMENTED_COMMANDS_NOT_RUNTIME"}},"/edge/overview":{"basis":"ACTUAL_SYNTHETIC_PRODUCER_J126_POSITIVE_RETAINED_SAMPLE","data":{"ok":true,"display_receipt":{"display_only":true,"status":"HISTORICAL_EVIDENCE","observed_at":"2026-12-31T01:28:29.881173+00:00"},"truth":{"truth_grade":null,"decision":"UNKNOWN","saved_truth_grade":"A","saved_decision":"PASS","status":"SAVED_STALE","generated_at":"2026-12-31T00:28:28.515588+00:00"},"edge":{"basis":"SAVED_30_SESSION_SIGNAL_RETURN","status":"SAVED_SAMPLE","sample":1,"wins":1,"losses":0,"flat":0,"win_rate":100.0,"avg_return_pct":5.0,"avg_win_pct":5.0,"avg_loss_pct":null,"expectancy_pct":5.0,"sample_grade":"RECORDED_SAMPLE","alpha_grade":"UNPROVEN","examined":1,"excluded":0,"sample_unit":"TICKER_DATE_SCREENER","limit":500,"unique_tickers":1,"first_date":"2025-01-02","last_date":"2025-01-02"},"buckets":{"sector":[{"bucket":"HEALTHCARE","sample":1,"win_rate":100.0,"avg_return_pct":5.0,"wins":1,"losses":0,"grade":"DESCRIPTIVE_ONLY"}],"strategy":[{"bucket":"CORE","sample":1,"win_rate":100.0,"avg_return_pct":5.0,"wins":1,"losses":0,"grade":"DESCRIPTIVE_ONLY"}]},"options":{"total":null,"ready":null,"saved_ready":null,"research_only":null,"by_lane":null,"status":"NO_RETAINED_ROWS","generated_at":null},"case_court":{"trials":null,"advisory_alignment":null,"decision_grade":null,"neutralized_exhibits":null,"needs_data":null,"authority":"READ_ONLY_UNTIL_FORWARD_VALIDATED","status":"NO_RETAINED_TRIALS","generated_at":null},"attribution":{"options_strategy_lanes":null,"options_routes":null,"case_postures":null,"data_truth":{"grade":null,"decision":"UNKNOWN","ticker_rejects":null,"single_letter_tickers":null,"status":"UNAVAILABLE","generated_at":null}},"holes":["Insufficient verified saved 30-session signal outcomes for a credible edge read.","Options candidate coverage is unavailable; not a confirmed empty queue.","Saved Case Court coverage is unavailable."]}},"/kronos/status":{"basis":"ACTUAL_SYNTHETIC_PRODUCER_J126_PARTIAL_POSITIVE","data":{"ok":true,"health":"DEGRADED","forecast_context_receipt":{"status":"VERIFIED","snapshot_key":"kronos-latest-2026-10-08","generated_at":"2026-10-08T14:55:00+00:00","age_minutes":5.0,"latest_audit_scope":"SESSION_BUCKET","positions":2,"mapped_pm":1,"unmapped_pm":1,"stale_position_context":1,"risk_flags":1,"pm_context_health":"PARTIAL"},"pm_context_health":"PARTIAL","latest_snapshot_at":"2026-10-08T14:55:00+00:00","snapshot_age_minutes":5.0,"positions":2,"mapped_pm":1,"unmapped_pm":1,"stale_position_context":1,"risk_flags":1,"open_disagreement_audits":3,"latest_snapshot_open_disagreement_audits":3,"resolved_disagreement_audits":3,"archived_unmapped_disagreement_audits":3,"learning_health":"UNKNOWN","calendar":{"direction_win_rate_pct":null,"cone_win_rate_pct":null,"scored_days":0},"proof":{},"input_asof":"2026-10-08T14:50:00Z","model_version":"ohlcv_baseline_v2.1","research_only":true}},"/admin/pipeline_criteria":{"basis":"ACTUAL_SYNTHETIC_PRODUCER_J126_RETAINED_DESCRIPTOR","data":{"scope":"CORE_SCANNER_POLICY_DESCRIPTION_ONLY","execution_authority":false,"display_receipt":{"scope":"CORE_SCANNER_POLICY_DESCRIPTION_ONLY","observed_at":"2026-12-31T01:28:29.900054+00:00","state":"RETAINED_READ","read_count":1,"invalid_key_count":0,"ignored_row_count":0,"execution_authority":false},"pre_filter":[{"rule":"Core candidate pre-filter","detail":"At least two distinct retained signal labels after finalization. Provisional concentration can trigger fundamentals collection before final filtering; unbound one-character symbols are excluded."},{"rule":"Insider cluster buy","detail":"OpenInsider reported purchase groups: at least two distinct insiders within 90 days; bounded source discovery, not a completeness claim."},{"rule":"High short interest","detail":"Finviz >10% screen membership or measured numeric short float meeting the minimum; missing measurement is not an exact 10%."},{"rule":"Upcoming earnings","detail":"Finviz next-week/this-month discovery plus Yahoo 14-day discovery; membership does not verify a release timestamp or reaction."},{"rule":"Government award context","detail":"Research only. Current award-search packets do not prove issuer binding, incremental obligation or announcement time; positive labels withheld."},{"rule":"Congressional disclosure context","detail":"No verified active source; research fixtures do not populate the scanner's active by_ticker map."},{"rule":"Option activity","detail":"Observed scoped contract counts are not signed buying pressure. Unverified flow labels are removed from Core score inputs."},{"rule":"Concentration finalize","detail":"Requires a provisional concentration label and finite positive market cap below $2B; current government research-only packets do not supply that label."},{"rule":"Narrative Lock","detail":"Measured option flow score >75 required alongside qualifying evidence. Current producer supplies no validated 0\u2013100 flow score; lock unavailable."},{"rule":"Execution boundary","detail":"Core discovery and score description only; separate PM and execution policies decide authority."}],"final_screener":[{"key":"insider_cluster_buy","weight":18.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Reported purchase groups; at least two distinct insiders within 90 days."},{"key":"CONGRESSIONAL_BUY","weight":15.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Current Congress active source unavailable; retained/default weight is not active admission."},{"key":"CONTRACT_SURGE","weight":15.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Stored/default reference weight; current government source research only."},{"key":"CALL_SWEEP","weight":12.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Legacy unsigned activity weight; excluded from Core learning score."},{"key":"NEW_WINNER","weight":10.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Stored/default reference weight; current government source research only."},{"key":"BUDGET_SURGE","weight":8.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Stored/default reference weight; current government source research only."},{"key":"upcoming_earnings","weight":6.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Calendar discovery; publication time and reaction not established by membership."},{"key":"squeeze_bonus","weight":6.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Core learning score adds configured bonus when squeeze score \u226565."},{"key":"CATALYST_RUNNER","weight":5.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Configured strategy label; strategy-specific qualification is outside this Core descriptor."},{"key":"UNUSUAL_FLOW","weight":5.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Legacy unsigned activity weight; excluded from Core learning score."},{"key":"DAY2_CONTINUATION","weight":4.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Configured strategy label; strategy-specific qualification is outside this Core descriptor."},{"key":"SUPERNOVA","weight":4.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Configured strategy label; strategy-specific qualification is outside this Core descriptor."},{"key":"RED_GREEN","weight":4.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Configured strategy label; strategy-specific qualification is outside this Core descriptor."},{"key":"SERIAL_RUNNER","weight":4.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Configured strategy label; strategy-specific qualification is outside this Core descriptor."},{"key":"TACTICAL_MOMENTUM_CALL","weight":4.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Configured strategy label; strategy-specific qualification is outside this Core descriptor."},{"key":"BREAKOUT_CALL","weight":4.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Configured strategy label; strategy-specific qualification is outside this Core descriptor."},{"key":"LEAPS_TREND","weight":4.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Configured strategy label; strategy-specific qualification is outside this Core descriptor."},{"key":"MOMENTUM_STACK","weight":4.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Stored/default reference weight; current government source research only."},{"key":"CONCENTRATION_WIN","weight":4.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Stored/default reference weight; current government source research only."},{"key":"high_short_interest","weight":2.5,"weight_source":"RETAINED","description":"Finviz measured or screen-membership evidence; not an exact value when unknown."},{"key":"committee_match_bonus","weight":2.0,"weight_source":"CODE_DEFAULT_NO_RETAINED_ROW","description":"Code-level conditional bonus; current Congress active source unavailable."}],"axiom_score_formula":"Core signal_score: bound model score or deterministic fallback, then conditional fiscal-year overlay. Separate learning_score: sum of configured/default weights for retained eligible labels, plus committee-match and squeeze \u226565 bonuses when present. Unsigned option flow labels excluded. Narrative Lock score overlay requires unavailable verified flow measurement. No PM approval implied."}},"/options_desk/expectancy":{"basis":"ACTUAL_SYNTHETIC_PRODUCER_J126_RETAINED_MIXED","data":{"ok":true,"generated_at":"2026-12-31T01:28:29.903029+00:00","display_receipt":{"display_only":true,"basis":"BOUNDED_RETAINED_LEDGER","broker_fill_continuity":"NOT_VERIFIED"},"grind":{"lane":"GRIND","basis":"SAVED_REPORTED_FILL_RETURN","window":100,"receipt_status":"RETAINED_ROWS","returned_rows":8,"sample_size":3,"excluded_rows":5,"reported_mean_pct":2.0,"win_rate":33.33,"avg_spread_cost":null,"spread_sample_size":0,"latest_closed_at":"2026-12-24T18:00:00+00:00","bounded_scope":true},"tail":{"lane":"TAIL","basis":"SAVED_REPORTED_FILL_RETURN","window":100,"receipt_status":"RETAINED_ROWS","returned_rows":1,"sample_size":1,"excluded_rows":0,"reported_mean_pct":5.0,"win_rate":100.0,"avg_spread_cost":null,"spread_sample_size":0,"latest_closed_at":"2026-12-24T18:00:00+00:00","bounded_scope":true},"throttle":{"receipt_status":"SAVED_RECORDED","generated_at":"2026-12-24T18:00:00Z","throttles":{"SWING":{"multiplier":0.5,"stats":{"lane":"GRIND","strategy_lane":"SWING","sample_size":20,"expectancy_pct":-2}}},"invalid_lanes":0,"saved_only":true}}},"/news_intel/latest":{"basis":"ACTUAL_SYNTHETIC_PRODUCER_J126_PARTIAL_POSITIVE","data":{"attribution_version":2,"lane":"active","generated_at":"2026-12-31T01:28:28.558389+00:00","articles":[{"id":"r1","title":"$LOVE reports earnings","ticker_hint":"LOVE","tickers":["LOVE"],"source":"Google News","score":60,"bias":"NEUTRAL","intel_lane":"WATCH"}],"source_count":3,"live_source_count":2,"failed_source_count":1,"ok":true,"cache":"PARTIAL","display_only":true,"age_seconds":0.0,"stale":false,"summary":{"articles":1,"urgent":0,"ticker_mapped":1,"bullish":0,"bearish":0}}},"/v32/earnings_week":{"basis":"ACTUAL_SYNTHETIC_PRODUCER_J126_CONFLICTED_RETAINED_POSITIVE","data":{"week_of":"2026-12-21","week_end":"2026-12-25","week_offset":0,"by_day":{"WEDNESDAY":[{"ticker":"TEST","earnings_date":"2026-12-23","date_status":"confirmed","time_status":"unknown","calendar_evidence":[{"source":"Nasdaq earnings calendar","source_timestamp":null,"fiscal_date_ending":"2026-11-30","report_time":null,"earnings_date":"2026-12-23"}],"confirmation_urls":["https://example.invalid/results"],"release_evidence":[{"ticker":"TEST","earnings_date":"2026-12-23","fiscal_date_ending":"2026-11-30","authority":"issuer","published_at":"2026-12-01T12:00:00Z","url":"https://example.invalid/results","report_time":null}],"corroborated":false,"conflicting_dates":["2026-12-24"],"identity_conflict":false,"fiscal_date_ending":"2026-11-30","fiscal_period":null,"source_timestamp":null,"am_pm":null,"calendar_source":"Nasdaq earnings calendar","calendar_sources":["Nasdaq earnings calendar"],"company_name":"Example","report_time":null,"eps_forecast":null,"estimates_count":null,"last_year_eps":null,"market_cap_calendar":null,"beat_probability_pct":null,"beat_components":{},"strategy":"CALENDAR ONLY","iv_cheap":null,"axiom_match":false,"options":{},"historical_moves":{},"beat_miss_history":{},"eps_history":[],"post_earnings_reaction":{"status":"pending_enrichment"},"earnings_call_tone":{"tone":"PENDING","bull":0,"bear":0,"source":"calendar_only"},"earnings_divergence":{"active":false,"label":"Pending enrichment","severity":"LOW"},"setup":{"score":null,"rating":"PENDING","pricing_signal":"PENDING","avoid_flags":[]},"earnings_setup_score":null,"earnings_setup_rating":"PENDING","options_pricing_signal":"PENDING","avoid_flags":[],"option_strategy":{"name":"PENDING ENRICHMENT","reason":"Calendar row loaded; fundamentals/options enrichment is still refreshing."},"battle_card":{"rating":"PENDING","bull_case":[],"bear_case":[],"earnings_call_synopsis":{"source":"calendar_only","text":"Scheduled date may be estimated; check issuer evidence. Full battle card enrichment is still refreshing."}},"data_quality":"calendar_only"}],"THURSDAY":[{"ticker":"TEST","earnings_date":"2026-12-24","date_status":"estimated","time_status":"unknown","calendar_evidence":[{"source":"FMP","source_timestamp":null,"fiscal_date_ending":"2026-11-30","report_time":null,"earnings_date":"2026-12-24"}],"confirmation_urls":[],"release_evidence":[],"corroborated":false,"conflicting_dates":["2026-12-23"],"identity_conflict":false,"fiscal_date_ending":"2026-11-30","fiscal_period":null,"source_timestamp":null,"am_pm":null,"calendar_source":"FMP","calendar_sources":["FMP"],"company_name":"Example","report_time":null,"eps_forecast":null,"estimates_count":null,"last_year_eps":null,"market_cap_calendar":null,"beat_probability_pct":null,"beat_components":{},"strategy":"CALENDAR ONLY","iv_cheap":null,"axiom_match":false,"options":{},"historical_moves":{},"beat_miss_history":{},"eps_history":[],"post_earnings_reaction":{"status":"pending_enrichment"},"earnings_call_tone":{"tone":"PENDING","bull":0,"bear":0,"source":"calendar_only"},"earnings_divergence":{"active":false,"label":"Pending enrichment","severity":"LOW"},"setup":{"score":null,"rating":"PENDING","pricing_signal":"PENDING","avoid_flags":[]},"earnings_setup_score":null,"earnings_setup_rating":"PENDING","options_pricing_signal":"PENDING","avoid_flags":[],"option_strategy":{"name":"PENDING ENRICHMENT","reason":"Calendar row loaded; fundamentals/options enrichment is still refreshing."},"battle_card":{"rating":"PENDING","bull_case":[],"bear_case":[],"earnings_call_synopsis":{"source":"calendar_only","text":"Scheduled date may be estimated; check issuer evidence. Full battle card enrichment is still refreshing."}},"data_quality":"calendar_only"}]},"total":2,"raw_calendar_total":2,"enriched_total":0,"calendar_limited":false,"calendar_coverage":{"providers":{"Nasdaq":{"2026-12-21":"missing","2026-12-22":"missing","2026-12-23":"observed","2026-12-24":"missing","2026-12-25":"missing"},"FMP":{"2026-12-21":"missing","2026-12-22":"missing","2026-12-23":"missing","2026-12-24":"observed","2026-12-25":"missing"},"Alpha Vantage":{"2026-12-21":"failed","2026-12-22":"failed","2026-12-23":"failed","2026-12-24":"failed","2026-12-25":"failed"}},"receipts":"reviewed"},"requested_week_coverage":{"providers":{"Nasdaq":{"2026-12-21":"missing","2026-12-22":"missing","2026-12-23":"observed","2026-12-24":"missing","2026-12-25":"missing"},"FMP":{"2026-12-21":"missing","2026-12-22":"missing","2026-12-23":"missing","2026-12-24":"observed","2026-12-25":"missing"},"Alpha Vantage":{"2026-12-21":"failed","2026-12-22":"failed","2026-12-23":"failed","2026-12-24":"failed","2026-12-25":"failed"}},"receipts":"reviewed"},"calendar_source_counts":{"Nasdaq earnings calendar":1,"FMP":1},"calendar_sources":["Nasdaq earnings calendar","FMP"],"earnings_divergences":[],"earnings_divergence_count":0,"feature_version":"3.3","cache_status":"CALENDAR_ONLY_REFRESHING","cache_age_minutes":null,"refresh_error":"Full earnings enrichment timed out or failed: TimeoutError"}}},"cohort":"EXPANDED_ACTUAL_SYNTHETIC_PRODUCER","query_guards":{"/news_intel/latest":[{"limit":"18","lane":"active"},{"limit":"80"}],"/v32/macro/saved":[{},{"days_ahead":"14"}],"/v32/earnings_week":[{},{"week_offset":"0"}]}}
+\ No newline at end of file
