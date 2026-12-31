@@ -1,0 +1,457 @@
+diff --git a/backend/services/source_coverage_worklist.py b/backend/services/source_coverage_worklist.py
+--- a/backend/services/source_coverage_worklist.py
++++ b/backend/services/source_coverage_worklist.py
+@@ -1,6 +1,7 @@
+ """Pure display projection of one already-loaded retained scan. No I/O."""
+ from collections import Counter
+ from datetime import datetime, timezone
++from functools import lru_cache
+ import math
+ import re
+ from zoneinfo import ZoneInfo
+@@ -49,6 +50,19 @@
+         return None
+ 
+ 
++def _request_clock(now):
++    """Reuse strict parsing of identical strings inside this one projection."""
++    @lru_cache(maxsize=2048)
++    def parsed(value):
++        return _clock(value,now)
++
++    def clock(value):
++        if type(value) is str and len(value)<=80:
++            return parsed(value)
++        return _clock(value,now)
++    return clock
++
++
+ def _iso(x):
+     return x.isoformat() if x is not None else None
+ 
+@@ -70,7 +84,7 @@
+     return dict(sorted(Counter(r["status"] for r in rows).items()))
+ 
+ 
+-def _core(scan,at,now):
++def _core(scan,at,clock):
+     basis="RETAINED_CORE_PRICE_FLAGS_AT_SCAN_NOT_CURRENT_PROVIDER_HEALTH"
+     rows=scan.get("results")
+     if not at or not isinstance(rows,list):
+@@ -78,10 +92,12 @@
+                 "examined_rows":None,"capped":None,"status_counts":None,"affected_examples":[],"affected_examples_capped":None,
+                 "signature_status":None}
+     sample=rows[:ROW_LIMIT];identities=Counter(_ticker(r.get("ticker")) for r in sample if isinstance(r,dict))
+-    projected=[]
++    counts=Counter()
++    affected=[]
++    affected_count=0
+     for raw in sample:
+         row=_map(raw);ticker=_ticker(row.get("ticker"));source=_code(row.get("price_source"))
+-        q=_clock(row.get("price_timestamp"),now)
++        q=clock(row.get("price_timestamp"))
+         flag=row.get("price_fresh")
+         price=_num(row.get("price"),positive=True)
+         valid=bool(q and q<=at and source and price is not None)
+@@ -91,15 +107,18 @@
+             state="UNVERIFIED_MARK"
+         else:
+             state="FRESH_REPORTED_AT_SCAN" if flag else "NOT_FRESH_REPORTED_AT_SCAN"
+-        projected.append({"ticker":ticker,"status":state,"provider_quote_at":_iso(q) if valid else None,
+-                          "source":source if valid else None,"reported_age_seconds":_num(row.get("price_age_seconds")) if valid else None,
+-                          "premarket_confirmed":row.get("premarket_confirmed") if valid and type(row.get("premarket_confirmed")) is bool else None})
+-    affected=[r for r in projected if r["status"]!="FRESH_REPORTED_AT_SCAN"]
+-    status="CAPPED" if len(rows)>ROW_LIMIT else "PARTIAL" if affected else "OBSERVED_RETURNED_SCOPE" if rows else "VERIFIED_LOCAL_EMPTY"
++        counts[state]+=1
++        if state!="FRESH_REPORTED_AT_SCAN":
++            affected_count+=1
++            if len(affected)<EXAMPLE_LIMIT:
++                affected.append({"ticker":ticker,"status":state,"provider_quote_at":_iso(q) if valid else None,
++                                 "source":source if valid else None,"reported_age_seconds":_num(row.get("price_age_seconds")) if valid else None,
++                                 "premarket_confirmed":row.get("premarket_confirmed") if valid and type(row.get("premarket_confirmed")) is bool else None})
++    status="CAPPED" if len(rows)>ROW_LIMIT else "PARTIAL" if affected_count else "OBSERVED_RETURNED_SCOPE" if rows else "VERIFIED_LOCAL_EMPTY"
+     sign=_map(scan.get("freshness")).get("status")
+     return {"status":status,"basis":basis,"observed_at":_iso(at),"returned_rows":len(rows),
+-            "examined_rows":len(sample),"capped":len(rows)>ROW_LIMIT,"status_counts":_counts(projected),
+-            "affected_examples":affected[:EXAMPLE_LIMIT],"affected_examples_capped":len(affected)>EXAMPLE_LIMIT,
++            "examined_rows":len(sample),"capped":len(rows)>ROW_LIMIT,"status_counts":dict(sorted(counts.items())),
++            "affected_examples":affected,"affected_examples_capped":affected_count>EXAMPLE_LIMIT,
+             "signature_status":sign if sign in ("DUPLICATE_SIGNATURE","FRESH_SIGNATURE") else None}
+ 
+ 
+@@ -110,13 +129,13 @@
+             "upstream_coverage":"UNKNOWN","page_counts":None,"scope_capped":None,"window_counts":None}
+ 
+ 
+-def _source(name,raw,at,core,now):
++def _source(name,raw,at,core,clock):
+     if not isinstance(raw,dict):
+         return _unknown_source(name,"MISSING_RECEIPT")
+     raw_status=raw.get("status")
+     if raw_status not in _STATES:
+         return _unknown_source(name,"MALFORMED_RECEIPT")
+-    local=_clock(raw.get("observed_at"),now)
++    local=clock(raw.get("observed_at"))
+     rows=_count(raw.get("rows"));expected=_count(raw.get("expected_rows"))
+     no_attempt=raw_status in ("DISABLED","NOT_ATTEMPTED")
+     # These states intentionally have no clock, not a successful read.
+@@ -175,7 +194,7 @@
+                    page_counts={"requested_limit":limit,"attempted":attempt,"returned":returned,"matched":matched,
+                                 "failure_reported":raw.get("page_failure") is not None})
+     elif basis=="LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS":
+-        window=_clock(raw.get("window_asof"),now);days=_count(raw.get("window_days"))
++        window=clock(raw.get("window_asof"));days=_count(raw.get("window_days"))
+         names=("returned_rows","malformed_rows","within_local_and_feed_window","feed_stale_rows",
+                "feed_future_rows","feed_unknown_rows","local_window_unverified_rows","verified_primary_within_window")
+         counts={k:_count(raw.get(k)) for k in names}
+@@ -204,18 +223,18 @@
+     return ret
+ 
+ 
+-def _qualification(scan,at,cycle,now):
++def _qualification(scan,at,cycle,clock):
+     p=_map(scan.get("strategy_payload"));q=_map(p.get("qualification_timing"))
+     h=_map(q.get("source_health"))
+-    generated=_clock(p.get("generated_at"),now)
+-    bound=bool(cycle and at and generated and at<=generated and _clock(p.get("scan_finished_at"),now)==at
++    generated=clock(p.get("generated_at"))
++    bound=bool(cycle and at and generated and at<=generated and clock(p.get("scan_finished_at"))==at
+                and p.get("ok") is True and p.get("cycle_id") in (None,cycle))
+     raw=h.get("sources")
+     if not bound or h.get("scope")!=QUAL_SCOPE or not isinstance(raw,dict):
+         return {"status":"UNVERIFIED","basis":QUAL_SCOPE,"generated_at":None,"reported_status":None,
+                 "source_rows":[_unknown_source(name) for name in _EXPECTED],"status_counts":None,
+                 "unexpected_source_count":None}
+-    rows=[_source(name,raw.get(name),generated,at,now) for name in _EXPECTED]
++    rows=[_source(name,raw.get(name),generated,at,clock) for name in _EXPECTED]
+     unknown=len(raw)-sum(k in raw for k in _EXPECTED)
+     known_complete=("OBSERVED","VERIFIED_EMPTY","DISABLED","NOT_APPLICABLE")
+     status=("UNAVAILABLE" if not any(r["local_observed_at"] for r in rows) else
+@@ -225,23 +244,23 @@
+             "source_rows":rows,"status_counts":_counts(rows),"unexpected_source_count":unknown}
+ 
+ 
+-def _handoff(scan,at,cycle,now):
++def _handoff(scan,at,cycle,clock):
+     basis="QUALIFICATION_HANDOFF_NOT_PM_APPROVAL"
+     pm=_map(scan.get("pm_payload"));raw=_map(pm.get("qualification_handoff"))
+-    generated=_clock(pm.get("generated_at"),now)
++    generated=clock(pm.get("generated_at"))
+     base={"status":"UNVERIFIED","basis":basis,"pm_generated_at":None,"qualification_generated_at":None,
+           "provided_rows":None,"handed_off_rows":None,"excluded_rows":None,"reported_state":None}
+-    if (not cycle or not at or not generated or not at<=generated or _clock(pm.get("scan_finished_at"),now)!=at
++    if (not cycle or not at or not generated or not at<=generated or clock(pm.get("scan_finished_at"))!=at
+             or raw.get("scope")!=basis or raw.get("state") not in _HANDOFF_STATES
+-            or raw.get("core_cycle_id")!=cycle or _clock(raw.get("core_scan_finished_at"),now)!=at):
++            or raw.get("core_cycle_id")!=cycle or clock(raw.get("core_scan_finished_at"))!=at):
+         return base
+     counts={k:_count(raw.get(k)) for k in ("provided_rows","handed_off_rows","excluded_rows")}
+     if any(v is None for v in counts.values()) or counts["provided_rows"]!=counts["handed_off_rows"]+counts["excluded_rows"]:
+         return base
+-    q=_clock(raw.get("qualification_generated_at"),now)
++    q=clock(raw.get("qualification_generated_at"))
+     reported=raw["state"]
+     if reported=="MATCHED_SOURCE_SCAN":
+-        if (not q or not at<=q<=generated or _clock(raw.get("strategy_scan_finished_at"),now)!=at
++        if (not q or not at<=q<=generated or clock(raw.get("strategy_scan_finished_at"))!=at
+                 or raw.get("strategy_cycle_id") not in (None,cycle) or counts["excluded_rows"]!=0):
+             return base
+     elif reported=="UNVERIFIED_LEGACY_SCOPE":
+@@ -254,7 +273,7 @@
+             "qualification_generated_at":_iso(q) if q and q<=generated else None,**counts}
+ 
+ 
+-def _quote_batch(scan,at,cycle,now):
++def _quote_batch(scan,at,cycle,clock):
+     basis="PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_OR_LIVE_HEALTH"
+     eq=_map(scan.get("execution_summary"));raw=_map(eq.get("equity_freshness"))
+     out={"status":"UNVERIFIED","basis":basis,"checked_at":None,"returned_rows":None,"examined_rows":None,
+@@ -267,49 +286,55 @@
+             return out
+         return {**out,"status":"NOT_ATTEMPTED","attempts":_count(raw.get("attempts")),
+                 "approved_rows":_count(raw.get("approved_row_count")),"queried_symbols":_count(raw.get("queried_symbol_count"))}
+-    checked=_clock(raw.get("checked_at"),now)
+-    full_at=_clock(scan.get("full_cycle_finished_at"),now)
++    checked=clock(raw.get("checked_at"))
++    full_at=clock(scan.get("full_cycle_finished_at"))
+     rows=raw.get("rows")
+     if not checked or checked<at or full_at and checked>full_at or not isinstance(rows,list) or not rows:
+         return out
+     n=len(rows);sample=rows[:ROW_LIMIT]
+     owners=Counter(_ticker(r.get("ticker")) for r in sample if isinstance(r,dict))
+-    projected=[]
++    counts=Counter()
++    affected=[]
++    affected_count=0
+     for r in sample:
+         row=_map(r);ticker=_ticker(row.get("ticker"));state=row.get("provider_data_state")
+-        received=_clock(row.get("response_received_at"),now)
+-        quote=_clock(row.get("quote_time"),now)
++        received=clock(row.get("response_received_at"))
++        quote=clock(row.get("quote_time"))
+         if (not ticker or owners[ticker]!=1 or state not in _QUOTE_STATES or not received
+                 or not at<=received<=checked or row.get("source")!="public"
+                 or row.get("receipt_time_used_for_execution") is not False or type(row.get("fresh")) is not bool
+                 or (state=="EXECUTABLE") is not row["fresh"] or state=="EXECUTABLE" and (not quote or quote>received)):
+             state="MALFORMED_OR_UNVERIFIED_DIAGNOSTIC"
+         valid=state!="MALFORMED_OR_UNVERIFIED_DIAGNOSTIC"
+-        projected.append({"ticker":ticker,"status":state,"local_response_received_at":_iso(received) if valid else None,
+-                          "provider_quote_at":_iso(quote) if valid and quote and quote<=received else None,
+-                          "reported_age_seconds":_num(row.get("age_seconds")) if valid and quote and quote<=received else None,
+-                          "attempt":_count(row.get("attempt")) if valid else None,
+-                          "monitor_window_open":row.get("monitor_window_open") if valid and type(row.get("monitor_window_open")) is bool else None})
+-    affected=[r for r in projected if r["status"]!="EXECUTABLE"]
+-    counts=_counts(projected)
++        counts[state]+=1
++        if state!="EXECUTABLE":
++            affected_count+=1
++            if len(affected)<EXAMPLE_LIMIT:
++                affected.append({"ticker":ticker,"status":state,"local_response_received_at":_iso(received) if valid else None,
++                                 "provider_quote_at":_iso(quote) if valid and quote and quote<=received else None,
++                                 "reported_age_seconds":_num(row.get("age_seconds")) if valid and quote and quote<=received else None,
++                                 "attempt":_count(row.get("attempt")) if valid else None,
++                                 "monitor_window_open":row.get("monitor_window_open") if valid and type(row.get("monitor_window_open")) is bool else None})
++    counts=dict(sorted(counts.items()))
+     fresh=_count(raw.get("fresh"));stale=_count(raw.get("stale"));queried=_count(raw.get("queried_symbol_count"))
+     consistent=bool(n<=ROW_LIMIT and fresh is not None and stale is not None and fresh+stale==n
+                     and fresh==counts.get("EXECUTABLE",0) and queried==n)
+-    return {**out,"status":"CAPPED" if n>ROW_LIMIT else "PARTIAL" if affected or not consistent else "OBSERVED_RETURNED_SCOPE_ONLY",
++    return {**out,"status":"CAPPED" if n>ROW_LIMIT else "PARTIAL" if affected_count or not consistent else "OBSERVED_RETURNED_SCOPE_ONLY",
+             "checked_at":_iso(checked),"returned_rows":n,"examined_rows":len(sample),"capped":n>ROW_LIMIT,
+-            "status_counts":counts,"affected_examples":affected[:EXAMPLE_LIMIT],"affected_examples_capped":len(affected)>EXAMPLE_LIMIT,
++            "status_counts":counts,"affected_examples":affected,"affected_examples_capped":affected_count>EXAMPLE_LIMIT,
+             "approved_rows":_count(raw.get("approved_row_count")),
+             "queried_symbols":queried if consistent else None,"attempts":_count(raw.get("attempts"))}
+ 
+ 
+ def project(raw,now=None):
+     now=now or datetime.now(timezone.utc);scan=_map(raw)
+-    at=_clock(scan.get("finished_at"),now)
++    clock=_request_clock(now)
++    at=clock(scan.get("finished_at"))
+     key=scan.get("cycle_id");cycle=key if isinstance(key,str) and _ID.fullmatch(key) and at else None
+-    core=_core(scan,at,now)
+-    specialist=_qualification(scan,at,cycle,now)
+-    handoff=_handoff(scan,at,cycle,now)
+-    quotes=_quote_batch(scan,at,cycle,now)
++    core=_core(scan,at,clock)
++    specialist=_qualification(scan,at,cycle,clock)
++    handoff=_handoff(scan,at,cycle,clock)
++    quotes=_quote_batch(scan,at,cycle,clock)
+     # Never present global clear/health. Even all observed local sources do
+     # not establish a provider census, current freshness or entry authority.
+     return {"version":VERSION,"scope":SCOPE,"status":"RETAINED_SCAN_PROJECTED" if at else "UNAVAILABLE",
+diff --git a/backend/tests/test_source_coverage_overhead_j120.py b/backend/tests/test_source_coverage_overhead_j120.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_source_coverage_overhead_j120.py
+@@ -0,0 +1,30 @@
++from datetime import datetime,timedelta
++from services import source_coverage_worklist as w
++from test_source_coverage_worklist_j119 import fixture,CORE,QUAL
++
++
++def test_request_clock_memo_is_strict_and_not_shared_across_requests(monkeypatch):
++    old=w._clock;calls=[]
++    def counted(x,now):
++        calls.append((x,now));return old(x,now)
++    monkeypatch.setattr(w,"_clock",counted)
++    raw=fixture()
++    raw["results"]=[{**raw["results"][0],"ticker":f"T{i:04d}"} for i in range(1000)]
++    now=datetime.fromisoformat(QUAL)+timedelta(hours=2)
++    one=w.project(raw,now)
++    first=len(calls)
++    assert first<30  # same quote strings parsed once in this projection
++    two=w.project(raw,now)
++    assert one==two and len(calls)==2*first
++    before=datetime.fromisoformat(CORE)-timedelta(seconds=1)
++    assert w.project(raw,before)["status"]=="UNAVAILABLE"
++    assert w.project(raw,now)==one
++
++
++def test_local_parser_preserves_malformed_and_offset_equivalence():
++    now=datetime.fromisoformat(QUAL)
++    clock=w._request_clock(now)
++    for x in (None,False,1,[],{},float("nan"),"bad","2026-12-01T14:00:00",CORE,
++              "2026-12-01T09:00:00-05:00","2030-01-01T00:00:00Z"):
++        assert clock(x)==w._clock(x,now)
++        assert clock(x)==w._clock(x,now)
+diff --git a/frontend/src/components/EarlyFindingMemo.test.jsx b/frontend/src/components/EarlyFindingMemo.test.jsx
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/EarlyFindingMemo.test.jsx
+@@ -0,0 +1,51 @@
++import {act} from "react";
++import {createRoot} from "react-dom/client";
++import Page from "./EarlyFindingPage";
++import useDisplayResource from "../hooks/useDisplayResource";
++jest.mock("./CrtShell",()=>({tokens:{},CrtShell:({children})=>children,Card:({children,action})=><section>{action}{children}</section>,Stat:({label,value})=><div data-stat={label}>{String(value)}</div>}));
++jest.mock("../hooks/useDisplayResource",()=>jest.fn());
++const at=Date.parse("2026-12-28T20:16:00Z");
++const hits=(n=45,depth=24)=>Array.from({length:n},(_,i)=>({ticker:"T"+String(n-i).padStart(3,"0"),events:Array.from({length:depth-(i%3)},(_,j)=>({at:new Date(at-(j+1)*60e3).toISOString(),index:j,signals:i%2?["short","news"]:["earnings","news"],screen:i%3?"Pass":"Fail",price:2,score:i,quoted:new Date(at-(j+1)*60e3).toISOString(),period:i%2?"Earlier":"Current session"}))}));
++const receipt=rows=>({as_of:new Date(at).toISOString(),latest:new Date(at-60000).toISOString(),latest_count:rows.length,snapshots:24,rows});
++let host,root,refresh;
++const order=()=>[...host.querySelectorAll("details summary strong")].map(e=>e.textContent);
++const stat=key=>host.querySelector('[data-stat="'+key+'"]').textContent;
++const render=async()=>{await act(async()=>root.render(<Page/>));};
++const dataRead=(data,extra={})=>useDisplayResource.mockReturnValue({data,refresh,updatedAt:at,...extra});
++const select=async(label,value)=>{const el=host.querySelector('[aria-label="'+label+'"]');await act(async()=>{el.value=value;el.dispatchEvent(new Event("change",{bubbles:true}));});};
++const input=async(value)=>{const el=host.querySelector('[aria-label="Ticker"]');await act(async()=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(el,value);el.dispatchEvent(new Event("input",{bubbles:true}));});};
++const button=async(label)=>{const el=[...host.querySelectorAll("button")].find(x=>x.textContent===label);await act(async()=>el.click());};
++beforeEach(()=>{
++ jest.useFakeTimers();jest.setSystemTime(at);global.IS_REACT_ACT_ENVIRONMENT=true;localStorage.clear();host=document.createElement("div");document.body.append(host);root=createRoot(host);refresh=jest.fn();
++});
++afterEach(async()=>{await act(async()=>root.unmount());host.remove();jest.useRealTimers();});
++test("same immutable full history clock tick and metadata updates do not revalidate every historical event; age remains current",async()=>{
++ const rows=hits(45,24);let oldReads=0,currentReads=0;
++ for(const row of rows)for(const [i,e] of row.events.entries()){const signals=e.signals;Object.defineProperty(e,"signals",{get(){if(i)oldReads++;else currentReads++;return signals;}});}
++ const data=receipt(rows);dataRead(data);await render();expect(oldReads).toBeGreaterThan(900);
++ const mounted=order();const first=oldReads;const firstCurrent=currentReads;
++ await act(async()=>jest.advanceTimersByTime(15*1000));expect(oldReads).toBe(first);expect(currentReads).toBe(firstCurrent);expect(order()).toEqual(mounted);
++ dataRead(data,{error:new Error("offline")});await render();expect(oldReads).toBe(first);expect(stat("PASS")).toBe("—");expect(order()).toEqual(mounted);
++ expect(host.textContent).toContain("Latest read failed");
++ await act(async()=>jest.advanceTimersByTime(61*60*1000));expect(oldReads).toBe(first);expect(host.textContent).toContain("Stale");
++ expect(refresh).not.toHaveBeenCalled();
++});
++test("new receipt and malformed/recovery rebuild safely; exact candidate counts, sort and filters preserved",async()=>{
++ const rows=hits(6,4);localStorage.setItem("case-capital.early-finding.watch.v1",JSON.stringify(["T006","T003","MISSING"]));
++ const original=receipt(rows);dataRead(original);await render();
++ expect(order()).toEqual(rows.map(r=>r.ticker));expect(stat("PASS")).toBe("4");expect(stat("WATCHLIST")).toBe("3");
++ await select("Sort","Ticker A–Z");expect(order()).toEqual(["T001","T002","T003","T004","T005","T006"]);
++ await select("Sort","Most scans");expect(order()).toEqual(["T006","T003","T005","T002","T004","T001"]);
++ await select("Signal lane","short");expect(order()).toEqual(["T003","T005","T001"]);
++ await select("Period","Current session");expect(order()).toEqual([]);
++ await select("Period","Earlier");expect(order()).toEqual(["T003","T005","T001"]);
++ await select("Outcome","Pass");expect(order()).toEqual(["T005","T001"]);
++ await select("Signal lane","All lanes");await select("Outcome","All outcomes");await select("Period","All periods");
++ await input(" t00 ");expect(order()).toHaveLength(6);
++ await input(" t003 ");expect(order()).toEqual(["T003"]);await input("");
++ await button("Watchlist");expect(order()).toEqual(["T006","T003"]);expect(host.textContent).toContain("MISSING · No observation available");
++ await button("Show all");const replacement=rows.map(r=>r.ticker==="T006"?{...r,events:[{...r.events[0],screen:"Pass"},...r.events.slice(1)]}:r);
++ dataRead(receipt(replacement));await render();expect(stat("PASS")).toBe("5");
++ dataRead(receipt([{ticker:"INVALID",events:[{signals:null}]}]));await render();expect(order()).toEqual([]);expect(stat("UNIQUE")).toBe("—");
++ dataRead(receipt(rows.slice(0,2)));await render();expect(stat("UNIQUE")).toBe("2");expect(order()).toEqual(["T006","T005"]);expect(refresh).not.toHaveBeenCalled();
++});
+diff --git a/frontend/src/components/EarlyFindingPage.jsx b/frontend/src/components/EarlyFindingPage.jsx
+--- a/frontend/src/components/EarlyFindingPage.jsx
++++ b/frontend/src/components/EarlyFindingPage.jsx
+@@ -1,6 +1,7 @@
+-import { useEffect, useMemo, useState } from "react";
++import { memo, useCallback, useEffect, useMemo, useState } from "react";
+ import { API } from "../config";
+ import useDisplayResource from "../hooks/useDisplayResource";
++import { displaySessionIdentity } from "../hooks/displaySessionIdentity";
+ import DecisionDiff from "./DecisionDiff";
+ import { ambiguousCycleIds } from "./DecisionDiffReceipt";
+ import { Card, CrtShell, Stat, tokens } from "./CrtShell";
+@@ -85,11 +86,13 @@
+   </select>;
+ }
+ 
+-function Finding({ row, now, watched, toggle, partial, receiptClock, blockedCycles, comparisonAvailable }) {
++// Each row only consumes the displayed minute-bucket quote age, not the
++// full parent clock. Preserve local expanded state; session is also a prop
++// so a new auth scope forces the nested DecisionDiff to rebind.
++const Finding = memo(function Finding({ row, quoteAge, watched, toggle, partial, receiptClock, blockedCycles, comparisonAvailable }) {
+   const [expanded, setExpanded] = useState(false);
+   const [hit, prior] = row.events;
+   const returned = prior && prior.index > hit.index + 1 && !partial;
+-  const quoteAge = hit.warning || hit.price == null ? "Unverified" : age(hit.quoted, now, 15);
+   return <div style={{ borderTop: hairline, padding: "14px 0" }}>
+     <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+       <details style={{ flex: 1, minWidth: 0 }} onToggle={event => setExpanded(event.currentTarget.open)}>
+@@ -117,10 +120,10 @@
+           <DecisionDiff row={row} receiptClock={receiptClock} blocked={blockedCycles} available={comparisonAvailable}/>
+         </div>}
+       </details>
+-      <button style={{ ...control, color: watched ? accent : labelLight }} aria-pressed={watched} onClick={toggle}>{watched ? "Saved" : "+ Watch"}</button>
++      <button style={{ ...control, color: watched ? accent : labelLight }} aria-pressed={watched} onClick={()=>toggle(row.ticker)}>{watched ? "Saved" : "+ Watch"}</button>
+     </div>
+   </div>;
+-}
++});
+ 
+ export default function EarlyFindingPage() {
+   const { data, loading, error, refresh, refreshing, updatedAt } = useDisplayResource(API + "/scan/early_finding", 60000, 1);
+@@ -148,32 +151,54 @@
+   const [lane, setLane] = useState("All lanes");
+   const [sort, setSort] = useState("Last observed");
+   const [saved, setSaved] = useState(false);
+-  function toggle(ticker) {
++  const toggle = useCallback(ticker => {
+     const next = watch.includes(ticker) ? watch.filter(t => t !== ticker) : [...watch, ticker];
+     setWatch(next);
+     try { localStorage.setItem(key, JSON.stringify(next)); } catch { setVolatile(true); }
+-  }
+-  const valid = Array.isArray(data?.rows) && data.rows.every(r =>
+-    typeof r?.ticker === "string" && Array.isArray(r.events) && r.events.length && r.events.every(e => Array.isArray(e?.signals)));
++  }, [watch]);
+   const rawRows = data?.rows;
+-  const rows = useMemo(() => valid ? rawRows : [], [valid, rawRows]);
++  // Display resources replace the immutable HTTP receipt on a successful
++  // read; retained errors/clock ticks keep that reference. Validate and
++  // index its complete history just once per returned rows array.
++  const {valid,rows,lanes,tickers,passCount} = useMemo(() => {
++    const valid = Array.isArray(rawRows) && rawRows.every(r =>
++      typeof r?.ticker === "string" && Array.isArray(r.events) && r.events.length && r.events.every(e => Array.isArray(e?.signals)));
++    const rows = valid ? rawRows : [];
++    const tags = new Set(), tickers = new Set();
++    let passCount = 0;
++    rows.forEach(row => {
++      const hit = row.events[0];
++      hit.signals.forEach(tag=>tags.add(tag));
++      tickers.add(row.ticker);
++      if (hit.screen === "Pass") passCount++;
++    });
++    return {valid,rows,lanes:[...tags].sort(),tickers,passCount};
++  }, [rawRows]);
+   const blockedCycles = useMemo(() => ambiguousCycleIds(rows), [rows]);
+   const available = valid && data.latest;
+   const currentRead = available && !error;
+-  const lanes = [...new Set(rows.flatMap(row => row.events[0].signals))].sort();
+-  const visible = rows.filter(({ ticker, events: [hit] }) =>
+-    (!saved || watch.includes(ticker)) && ticker.includes(query.trim().toUpperCase()) &&
+-    (lane === "All lanes" || hit.signals.includes(lane)) &&
+-    (period === "All periods" || hit.period === period) && (screen === "All outcomes" || hit.screen === screen));
+-  if (sort === "Ticker A–Z") visible.sort((a,b) => a.ticker.localeCompare(b.ticker));
+-  if (sort === "Most scans") visible.sort((a,b) => b.events.length - a.events.length);
+-  const missing = watch.filter(t => !rows.some(r => r.ticker === t));
++  const session = displaySessionIdentity();
++  const watched = useMemo(() => new Set(watch), [watch]);
++  const selectedWatch = saved ? watched : null;
++  const normalizedQuery = query.trim().toUpperCase();
++  // Only inputs to the current projection invalidate filter/sort. Receipt
++  // status, age, focus and pending/error updates still update presentation.
++  const visible = useMemo(() => {
++    const selected = rows.filter(({ ticker, events: [hit] }) =>
++      (!selectedWatch || selectedWatch.has(ticker)) && ticker.includes(normalizedQuery) &&
++      (lane === "All lanes" || hit.signals.includes(lane)) &&
++      (period === "All periods" || hit.period === period) && (screen === "All outcomes" || hit.screen === screen));
++    if (sort === "Ticker A–Z") selected.sort((a,b) => a.ticker.localeCompare(b.ticker));
++    if (sort === "Most scans") selected.sort((a,b) => b.events.length - a.events.length);
++    return selected;
++  }, [rows,selectedWatch,normalizedQuery,lane,period,screen,sort]);
++  const missing = useMemo(() => watch.filter(t => !tickers.has(t)), [watch,tickers]);
+   return <CrtShell title="EARLY FINDING">
+     <div style={{ display: "grid", gap: 16, fontSize: 12, lineHeight: 1.65, color: labelLight, overflowWrap: "anywhere", minWidth: 0 }}>
+       <div style={grid}>
+         <Stat label="LATEST HITS" value={currentRead && !(data.invalid && data.latest_count === 0) ? data.latest_count : "—"} color={accent} accentBar />
+         <Stat label="UNIQUE" value={currentRead ? rows.length : "—"} sub="SCAN WINDOW"/>
+-        <Stat label="PASS" value={currentRead ? rows.filter(r => r.events[0].screen === "Pass").length : "—"} color={accent2} sub="LAST OBSERVATION"/>
++        <Stat label="PASS" value={currentRead ? passCount : "—"} color={accent2} sub="LAST OBSERVATION"/>
+         <Stat label="WATCHLIST" value={watch.length} sub={volatile ? "IN MEMORY" : "THIS BROWSER"}/>
+       </div>
+       <Card title="SCAN EVIDENCE" action={<button style={control} disabled={refreshing} aria-busy={!!refreshing} onClick={() => refresh()}>{refreshing ? "Reading…" : "Refresh"}</button>}>
+@@ -203,7 +228,11 @@
+         </div>
+         {available && !visible.length && (rows.length ? "No matches for these filters." : data.invalid ? "No usable rows." : "No hits in the saved window.")}
+         {saved && missing.map(t => <div key={t}>{t} · No observation available <button style={control} onClick={() => toggle(t)}>Remove</button></div>)}
+-        {visible.map(row => <Finding key={row.ticker} row={row} now={ageClock} partial={data.invalid} receiptClock={data.as_of} blockedCycles={blockedCycles} comparisonAvailable={!!currentRead} watched={watch.includes(row.ticker)} toggle={() => toggle(row.ticker)}/>)}
++        {visible.map(row => {
++          const hit = row.events[0];
++          const quoteAge = hit.warning || hit.price == null ? "Unverified" : age(hit.quoted, ageClock, 15);
++          return <Finding key={row.ticker} row={row} quoteAge={quoteAge} session={session} partial={data.invalid} receiptClock={data.as_of} blockedCycles={blockedCycles} comparisonAvailable={!!currentRead} watched={watched.has(row.ticker)} toggle={toggle}/>;
++        })}
+       </Card>
+     </div>
+   </CrtShell>;
