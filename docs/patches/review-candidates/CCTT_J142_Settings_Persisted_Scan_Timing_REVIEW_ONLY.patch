@@ -1,0 +1,214 @@
+diff --git a/backend/server.py b/backend/server.py
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -820,6 +820,54 @@
+             "installer_exists": installer_exists}
+ 
+ 
++def _desktop_scan_timing_receipt(raw_status):
++    """Reproject only the fixed passive timing fields; never forward raw blobs."""
++    if not isinstance(raw_status, dict):
++        return None
++    receipt = raw_status.get("scan_status_receipt")
++    bot = raw_status.get("bot")
++    if not isinstance(receipt, dict) or not isinstance(bot, dict):
++        return None
++    if (receipt.get("scope") != "LATEST_RETAINED_CORE_SCAN_NOT_EXECUTION"
++            or receipt.get("execution_authority") is not False
++            or receipt.get("duration_basis") != "RECORDED_START_TO_CANDIDATE_READY_NOT_SAVE_OR_FILL"
++            or type(bot.get("db_available")) is not bool):
++        return None
++    observed = receipt.get("observed_at")
++    if not isinstance(observed, str):
++        return None
++    try:
++        observed_at = datetime.fromisoformat(observed.replace("Z", "+00:00"))
++        if observed_at.tzinfo is None or observed_at > datetime.now(timezone.utc):
++            return None
++    except (ValueError, TypeError, OverflowError):
++        return None
++    state = receipt.get("status")
++    if not isinstance(state, str) or state not in {"NO_RETAINED_SCAN", "UNAVAILABLE", "UNVERIFIED_CLOCK", "RETAINED_SCAN", "RETAINED_CLOCK_ONLY"}:
++        return None
++    counts = receipt.get("counts")
++    counts = counts if isinstance(counts, dict) else {}
++    if state in {"NO_RETAINED_SCAN", "UNAVAILABLE", "UNVERIFIED_CLOCK"} and (
++        any(receipt.get(key) is not None for key in ("started_at", "candidate_ready_at", "candidate_ready_duration_sec"))
++        or any(counts.get(key) is not None for key in ("pre_filter_passed", "results_count", "claude_calls_made", "claude_cache_hits"))
++    ):
++        return None
++    snapshot = None if state in {"NO_RETAINED_SCAN", "UNAVAILABLE"} else {
++        "started_at": receipt.get("started_at"),
++        "finished_at": receipt.get("candidate_ready_at"),
++        "duration_sec": receipt.get("candidate_ready_duration_sec"),
++        "raw_pre_filter_passed": counts.get("pre_filter_passed"),
++        "results_count": counts.get("results_count"),
++        "raw_claude_calls_made": counts.get("claude_calls_made"),
++        "raw_claude_cache_hits": counts.get("claude_cache_hits"),
++    }
++    projected = _scan_status_receipt(snapshot, raw_status, bot["db_available"], observed_at)
++    # Raw clock/status mirror must match the independently reconstructed receipt.
++    if projected["status"] != receipt.get("status") or projected["bot_state_clock_match"] != receipt.get("bot_state_clock_match"):
++        return None
++    return projected
++
++
+ @api.get("/desktop/diagnostics")
+ async def desktop_diagnostics():
+     """Single fast desktop readiness payload for startup + Settings diagnostics."""
+@@ -866,6 +914,7 @@
+                 for key in ("online", "db_available", "telegram_configured", "claude_configured", "default_chat_id_set")},
+         "last_scan_at": _clock(raw_status.get("last_scan_at")),
+         "last_scan_summary": {"results_count": _count(raw_summary.get("results_count"))},
++        "scan_status_receipt": _desktop_scan_timing_receipt(raw_status),
+         "stats": {key: _count(raw_stats.get(key)) for key in
+                   ("cached_analyses_today", "watchlist_count", "active_alerts", "tickers_in_last_scan",
+                    "claude_calls_in_last_scan", "claude_cache_hits_in_last_scan")},
+diff --git a/backend/tests/test_settings_passive_metadata.py b/backend/tests/test_settings_passive_metadata.py
+--- a/backend/tests/test_settings_passive_metadata.py
++++ b/backend/tests/test_settings_passive_metadata.py
+@@ -45,3 +45,41 @@
+     assert result["status"]["bot"]["telegram_configured"] is True
+     assert marker not in str(result)
+     assert result["readiness_basis"]=="TERMINAL_DATA_LOADED_ONLY"
++
++@pytest.mark.asyncio
++async def test_desktop_scan_timing_projects_exact_status_without_extra_reads_or_raw_metadata(monkeypatch):
++    fixtures(monkeypatch)
++    marker = "SYNTHETIC-SECRET-MARKER"
++    raw = {
++        "bot": {"db_available": True}, "last_scan_at": "2026-10-07T14:01:00Z",
++        "scan_status_receipt": {
++            "scope": "LATEST_RETAINED_CORE_SCAN_NOT_EXECUTION", "observed_at": "2026-10-08T15:00:00Z",
++            "status": "RETAINED_SCAN", "started_at": "2026-10-08T14:00:00Z",
++            "candidate_ready_at": "2026-10-08T14:01:00Z", "candidate_ready_duration_sec": 60,
++            "duration_basis": "RECORDED_START_TO_CANDIDATE_READY_NOT_SAVE_OR_FILL",
++            "bot_state_clock_match": "MISMATCH", "execution_authority": False,
++            "counts": {"results_count": 0, "pre_filter_passed": 0, "claude_calls_made": None, "claude_cache_hits": None, "extra": marker},
++            "extra": marker,
++        },
++    }
++    monkeypatch.setattr(server, "status", AsyncMock(return_value=raw))
++    result = await server.desktop_diagnostics()
++    receipt = result["status"]["scan_status_receipt"]
++    assert receipt["status"] == "RETAINED_SCAN" and receipt["candidate_ready_duration_sec"] == 60
++    assert receipt["bot_state_clock_match"] == "MISMATCH" and receipt["counts"]["results_count"] == 0
++    assert marker not in str(result)
++    server.status.assert_awaited_once()
++
++@pytest.mark.parametrize("patch", [
++    {"execution_authority": True}, {"status": {"imposter": 1}},
++    {"candidate_ready_duration_sec": 0}, {"bot_state_clock_match": "MATCH"},
++    {"observed_at": "2199-01-01T00:00:00Z"}
++])
++def test_desktop_scan_timing_rejects_conflicting_or_malformed_receipt(patch):
++    raw = {"bot":{"db_available":True},"last_scan_at":"2026-10-07T14:01:00Z",
++        "scan_status_receipt":{"scope":"LATEST_RETAINED_CORE_SCAN_NOT_EXECUTION","observed_at":"2026-10-08T15:00:00Z",
++            "status":"RETAINED_SCAN","started_at":"2026-10-08T14:00:00Z","candidate_ready_at":"2026-10-08T14:01:00Z",
++            "candidate_ready_duration_sec":60,"duration_basis":"RECORDED_START_TO_CANDIDATE_READY_NOT_SAVE_OR_FILL",
++            "bot_state_clock_match":"MISMATCH","execution_authority":False,"counts":{} }}
++    raw["scan_status_receipt"].update(patch)
++    assert server._desktop_scan_timing_receipt(raw) is None
+diff --git a/frontend/src/components/SettingsDisplay.test.jsx b/frontend/src/components/SettingsDisplay.test.jsx
+--- a/frontend/src/components/SettingsDisplay.test.jsx
++++ b/frontend/src/components/SettingsDisplay.test.jsx
+@@ -484,3 +484,27 @@
+  expect(container.querySelector('[data-testid="manual-integration-receipt"]')).toBeNull();
+  confirm.mockRestore();
+ });
++
++test("persisted scan timing is independently visible and copied without extra requests or raw metadata", async()=>{
++ const raw={scope:"LATEST_RETAINED_CORE_SCAN_NOT_EXECUTION",observed_at:"2026-10-08T15:00:00Z",status:"RETAINED_SCAN",
++   started_at:"2026-10-08T14:00:00Z",candidate_ready_at:"2026-10-08T14:01:00Z",candidate_ready_duration_sec:60,
++   duration_basis:"RECORDED_START_TO_CANDIDATE_READY_NOT_SAVE_OR_FILL",bot_state_clock_match:"MISMATCH",execution_authority:false,
++   counts:{results_count:0,secret:"DO_NOT_EXPORT"},secret:"DO_NOT_EXPORT"};
++ fixtures["/desktop/diagnostics"].status={bot:{db_available:true},scan_status_receipt:raw};
++ const copy=jest.fn().mockResolvedValue(undefined);
++ Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:copy}});
++ await renderPage();
++ const box=()=>container.querySelector('[data-testid="persisted-scan-timing"]')?.textContent;
++ expect(box()).toContain("PERSISTED SCAN RECEIPTRETAINED_SCAN");
++ expect(box()).toContain("START TO CANDIDATE READY60.00 s");
++ expect(box()).toContain("BOT STATE CLOCKMISMATCH");expect(box()).toContain("RETURNED SCAN ROWS0");
++ expect(box()).toContain("not save completion, scan-to-fill");expect(box()).not.toContain("DO_NOT_EXPORT");
++ await act(async()=>{container.querySelector('[data-testid="copy-desktop-diagnostics"]').click();await flush()});
++ const copied=JSON.parse(copy.mock.calls[0][0]);expect(copied.persisted_scan_timing.candidate_ready_duration_sec).toBe(60);
++ expect(copy.mock.calls[0][0]).not.toContain("DO_NOT_EXPORT");
++ expect(axios.get.mock.calls.map(([u])=>u).sort()).toEqual(paths.map(path=>`/api${path}`).sort());
++ fixtures["/desktop/diagnostics"].status={bot:{db_available:false},scan_status_receipt:{...raw,status:"UNAVAILABLE",started_at:null,candidate_ready_at:null,candidate_ready_duration_sec:null,bot_state_clock_match:"UNKNOWN",counts:{}}};
++ await advance(30000);expect(box()).toContain("PERSISTED SCAN RECEIPTUNAVAILABLE");expect(box()).not.toContain("60.00 s");
++ fixtures["/desktop/diagnostics"].status={bot:{db_available:true},scan_status_receipt:{...raw,candidate_ready_duration_sec:0}};
++ await advance(30000);expect(box()).toContain("PERSISTED SCAN RECEIPTUNVERIFIED");expect(box()).toContain("START TO CANDIDATE READYUNKNOWN");
++});
+diff --git a/frontend/src/components/SettingsPage.jsx b/frontend/src/components/SettingsPage.jsx
+--- a/frontend/src/components/SettingsPage.jsx
++++ b/frontend/src/components/SettingsPage.jsx
+@@ -1,3 +1,4 @@
++import { canonicalUtcReceiptClock, browserUtcReceiptClock } from "./UtcReceiptClock";
+ import { diagnosticDarkHorse } from "./DarkHorseDisplay";
+ import { diagnosticXFactorCount } from "./XFactorDisplay";
+ import { passiveDiagnostic, terminalDataLoaded } from "./SystemDiagnosticReceipt";
+@@ -26,6 +27,31 @@
+ const safeClock = value => typeof value === "string" && Number.isFinite(Date.parse(value)) &&
+   Date.parse(value) <= Date.now() ? new Date(value).toISOString() : null;
+ const responsiveColumns = width => `repeat(auto-fit, minmax(min(${width}px, 100%), 1fr))`;
++function scanTimingDisplay(diagnostics, failed) {
++  const receipt = diagnostics?.status?.scan_status_receipt;
++  const db = diagnostics?.status?.bot?.db_available;
++  const empty = status => ({status, observed_at:null, started_at:null, candidate_ready_at:null, candidate_ready_duration_sec:null, bot_state_clock_match:"UNKNOWN", results_count:null});
++  if (failed) return empty("READ FAILED");
++  const observed = canonicalUtcReceiptClock(receipt?.observed_at);
++  if (receipt?.scope !== "LATEST_RETAINED_CORE_SCAN_NOT_EXECUTION" ||
++      receipt?.execution_authority !== false ||
++      receipt?.duration_basis !== "RECORDED_START_TO_CANDIDATE_READY_NOT_SAVE_OR_FILL" ||
++      typeof db !== "boolean" || !observed || observed > browserUtcReceiptClock(Date.now())) return empty("UNVERIFIED");
++  if (db === false) return receipt.status === "UNAVAILABLE" ? {...empty("UNAVAILABLE"),observed_at:observed} : empty("UNVERIFIED");
++  if (["NO_RETAINED_SCAN","UNVERIFIED_CLOCK"].includes(receipt.status)) return {...empty(receipt.status),observed_at:observed};
++  if (!["RETAINED_SCAN","RETAINED_CLOCK_ONLY"].includes(receipt.status)) return empty("UNVERIFIED");
++  const start=canonicalUtcReceiptClock(receipt.started_at), ready=canonicalUtcReceiptClock(receipt.candidate_ready_at);
++  if (!start || !ready || start>ready || ready>observed) return empty("UNVERIFIED");
++  const duration=receipt.candidate_ready_duration_sec;
++  if (receipt.status==="RETAINED_SCAN" && (!Number.isFinite(duration) || duration<0 || Math.abs(duration-(Date.parse(ready)-Date.parse(start))/1000)>0.013)) return empty("UNVERIFIED");
++  if (receipt.status==="RETAINED_CLOCK_ONLY" && duration!==null) return empty("UNVERIFIED");
++  const mirror = ["MATCH","MISMATCH","UNKNOWN"].includes(receipt.bot_state_clock_match) ? receipt.bot_state_clock_match : "UNKNOWN";
++  const count=receipt.counts?.results_count;
++  return {status:receipt.status, observed_at:observed, started_at:start, candidate_ready_at:ready,
++    candidate_ready_duration_sec:receipt.status==="RETAINED_SCAN"?duration:null,bot_state_clock_match:mirror,
++    results_count:Number.isSafeInteger(count)&&count>=0?count:null};
++}
++
+ 
+ function useSettingsDisplay(path, setter) {
+   const resource = useDisplayResource(`${API}${path}`, 30000);
+@@ -110,6 +136,7 @@
+   const diagnosticsDisplay = useSettingsDisplay("/desktop/diagnostics", setDiagnostics);
+   const diagnosticHealth = passiveDiagnostic(diagnostics?.health, Boolean(diagnosticsDisplay.error));
+   const dataLoaded = !diagnosticsDisplay.error && terminalDataLoaded(diagnostics);
++  const scanTiming = scanTimingDisplay(diagnostics, Boolean(diagnosticsDisplay.error));
+   const updateDisplay = useSettingsDisplay("/desktop/update_strategy", setUpdateStrategy);
+   const researchDisplay = useSettingsDisplay("/research/dashboard?limit_scans=180", setResearch);
+   const telegramDisplay = useSettingsDisplay("/telegram/events?limit=20", setTelegramOps);
+@@ -252,6 +279,7 @@
+       status_database_read: !diagnosticsDisplay.error && typeof diagnostics?.status?.bot?.db_available === "boolean" ?
+         diagnostics.status.bot.db_available : null,
+       latest_saved_scan_at: safeClock(diagnosticHealth?.database?.latest_scan_at),
++      persisted_scan_timing: scanTiming,
+       backend_pid: positiveInteger(diagnostics?.backend?.pid),
+       checkout_version: diagnosticsDisplay.error ? null : checkoutVersion(diagnostics?.app?.version, diagnostics?.app?.version_basis),
+       installer_on_backend_host: typeof updateStrategy?.installer_exists === "boolean" &&
+@@ -309,6 +337,15 @@
+           <Row k="BACKEND PID" v={diagnostics?.backend?.pid || "--"} c={accent2} />
+           <Row k="BACKEND URL" v={diagnostics?.backend?.url || BACKEND_BASE_URL || "Same-origin /api"} />
+           <Row k="LATEST SCAN" v={dataLoaded ? diagnosticHealth?.database?.latest_scan_at || "UNKNOWN" : "UNKNOWN"} />
++          <div data-testid="persisted-scan-timing">
++            <Row k="PERSISTED SCAN RECEIPT" v={scanTiming.status} c={accent2} />
++            <Row k="SCAN START (UTC)" v={scanTiming.started_at ?? "UNKNOWN"} />
++            <Row k="CANDIDATE READY (UTC)" v={scanTiming.candidate_ready_at ?? "UNKNOWN"} />
++            <Row k="START TO CANDIDATE READY" v={scanTiming.candidate_ready_duration_sec === null ? "UNKNOWN" : `${scanTiming.candidate_ready_duration_sec.toFixed(2)} s`} />
++            <Row k="BOT STATE CLOCK" v={scanTiming.bot_state_clock_match} />
++            <Row k="RETURNED SCAN ROWS" v={scanTiming.results_count ?? "UNKNOWN"} />
++            <div style={{color:muted,fontSize:10}}>Receipt observed {scanTiming.observed_at ?? "UNKNOWN"} · not save completion, scan-to-fill, or live provider coverage.</div>
++          </div>
+           <Row k="DARK HORSE 2D SAVED" v={diagnosticDarkHorse(diagnostics?.signals,Boolean(diagnosticsDisplay.error)).displayCount ?? "--"} c={accent2} />
+           <Row k="DARK HORSE COVERAGE" v={diagnosticDarkHorse(diagnostics?.signals,Boolean(diagnosticsDisplay.error)).coverage.label} c={muted} />
+           <Row k="X FACTOR 2D SAVED" v={diagnosticXFactorCount(diagnostics?.signals,Boolean(diagnosticsDisplay.error)) ?? "--"} c={accent2} />
