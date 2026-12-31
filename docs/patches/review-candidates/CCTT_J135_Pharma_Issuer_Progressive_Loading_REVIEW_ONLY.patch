@@ -1,0 +1,297 @@
+diff --git a/frontend/src/components/PharmaPage.jsx b/frontend/src/components/PharmaPage.jsx
+--- a/frontend/src/components/PharmaPage.jsx
++++ b/frontend/src/components/PharmaPage.jsx
+@@ -16,6 +16,7 @@
+ const number = pharmaNumber;
+ const fixed = (value, digits = 0) => number(value) == null ? "-" : number(value).toFixed(digits);
+ const count = value => number(value) ?? "-";
++const EMPTY_PDUFA = Object.freeze([]);
+ 
+ // One-shot shared reads: do not introduce polling or cache the forced FDA import.
+ async function readDisplay(path, force = false) {
+@@ -46,11 +47,14 @@
+ export default function PharmaPage() {
+   const now = new Date();
+   const session = displaySessionIdentity();
+-  const [pdufa, setPdufa] = useState([]);
++  // Bind the rendered issuer list to the session that received it. A
++  // session transition must not issue enrichment reads for the old list.
++  const [pdufaReceipt, setPdufaReceipt] = useState(null);
++  const pdufa = pdufaReceipt?.session === session ? pdufaReceipt.rows : EMPTY_PDUFA;
+   const [active, setActive] = useState([]);
+   const [shocks, setShocks] = useState([]);
+   const [track, setTrack] = useState({});
+-  const [freeIntel, setFreeIntel] = useState({});
++  const [freeIntel, setFreeIntel] = useState(null);
+   const [expanded, setExpanded] = useState(null);
+   const [scanning, setScanning] = useState(false);
+   const [calendar, setCalendar] = useState(null);
+@@ -111,7 +115,7 @@
+         }
+       });
+     const results = await Promise.allSettled([
+-      read("/pharma/pdufa?days=90", "pdufa", setPdufa, "results"),
++      read("/pharma/pdufa?days=90", "pdufa", received => setPdufaReceipt({session,rows:received}), "results"),
+       read("/pharma/shocks?limit=50", "shocks", setShocks, "results"),
+       read("/pharma/active", "active", setActive, "plays", false),
+       read("/pharma/track_record", "track", setTrack, null, false),
+@@ -120,7 +124,7 @@
+   }, [session]);
+ 
+   useEffect(() => {
+-    setPdufa([]);setActive([]);setShocks([]);setTrack({});setLoaded({});setFreeIntel({});setCalendar(null);setExpanded(null);scanVisit.current=null;setScanning(false);
++    setPdufaReceipt(null);setActive([]);setShocks([]);setTrack({});setLoaded({});setFreeIntel(null);setCalendar(null);setExpanded(null);scanVisit.current=null;setScanning(false);
+     mounted.current = true;
+     reload();
+     return () => { mounted.current = false; feedController.current?.abort(); calendarController.current?.abort(); };
+@@ -128,27 +132,46 @@
+   useEffect(() => { loadCalendar(); }, [loadCalendar]);
+   useDisplayRefresh(() => { reload(true); loadCalendar(); });
+ 
++  // Preserve the original ranking, top-four row limit and ticker dedupe.
++  // A new accepted PDUFA result intentionally starts the same refresh even
++  // if its top ticker set is unchanged; no new cache lifetime or polling.
++  const topTickers = useMemo(() => [...new Set([...pdufa]
++    .sort((a, b) => (b.binary_event_score || 0) - (a.binary_event_score || 0))
++    .slice(0, 4).map(p => p.ticker).filter(Boolean))], [pdufa]);
+   useEffect(() => {
+-    const top = [...pdufa]
+-      .sort((a, b) => (b.binary_event_score || 0) - (a.binary_event_score || 0))
+-      .slice(0, 4)
+-      .map(p => p.ticker)
+-      .filter(Boolean);
+-    setFreeIntel({});
+-    if (!top.length) return;
++    if (!topTickers.length) {
++      setFreeIntel(null);
++      return;
++    }
++    const generation = {session, rows:pdufa};
+     let cancelled = false;
+     const controller = new AbortController();
+-    Promise.allSettled([...new Set(top)].map(async ticker => [ticker, (await axios.get(`${API}/data/free/ticker/${encodeURIComponent(ticker)}`, { signal: controller.signal, timeout: 15000 })).data]))
+-      .then(results => {
+-        if (cancelled || displaySessionIdentity() !== session) return;
+-        const next = Object.create(null);
+-        results.forEach((r, index) => {
+-          next[[...new Set(top)][index]] = r.status === "fulfilled" ? projectFreeIntel(r.value[1], [...new Set(top)][index]) : { ok: false, unavailable: true };
+-        });
+-        setFreeIntel(next);
+-      });
++    const current = () => mounted.current && !cancelled && !controller.signal.aborted &&
++      displaySessionIdentity() === session;
++    setFreeIntel({generation, entries:new Map(topTickers.map(ticker => [ticker,{status:"PENDING"}]))});
++    // Each response is independently projected against its exact requested
++    // ticker. One slow or failed issuer cannot hold another valid receipt.
++    topTickers.forEach(async ticker => {
++      let entry;
++      try {
++        const response = await axios.get(`${API}/data/free/ticker/${encodeURIComponent(ticker)}`, { signal: controller.signal, timeout: 15000 });
++        const intel = projectFreeIntel(response.data, ticker);
++        entry = intel.ok === true ? {status:"RETURNED",intel} : {status:"UNAVAILABLE"};
++      } catch {
++        entry = {status:"FAILED"};
++      }
++      if (!current()) return;
++      setFreeIntel(previous => previous?.generation === generation
++        ? {generation,entries:new Map(previous.entries).set(ticker,entry)} : previous);
++    });
+     return () => { cancelled = true; controller.abort(); };
+-  }, [pdufa, session]);
++  }, [pdufa, topTickers, session]);
++
++  // Never render receipts from another session or prior accepted list,
++  // including the render before the effect starts a fresh generation.
++  const freeIntelEntry = ticker => !topTickers.includes(ticker) ? {status:"NOT_REQUESTED"}
++    : freeIntel?.generation.session === session && freeIntel.generation.rows === pdufa
++      ? freeIntel.entries.get(ticker) || {status:"PENDING"} : {status:"PENDING"};
+ 
+   const runScan = async () => {
+     if(scanVisit.current)return;
+@@ -318,7 +341,7 @@
+           <Card title="SPECULATIVE DATA DEPTH - FREE SOURCE LEDGER" accentColor="#93c5fd">
+         <div style={sourceLedgerGrid}>
+           {summary.speculative.slice(0, 4).map(p => (
+-            <DataDepthCard key={p._entryKey || eventIdentity(p)} p={p} intel={freeIntel[p.ticker]} />
++            <DataDepthCard key={p._entryKey || eventIdentity(p)} p={p} receipt={freeIntelEntry(p.ticker)} />
+           ))}
+           {!summary.speculative.length && <div style={{ color: muted, padding: 20 }}>No pharma candidates loaded.</div>}
+         </div>
+@@ -626,7 +649,12 @@
+   );
+ }
+ 
+-function DataDepthCard({ p, intel }) {
++function DataDepthCard({ p, receipt }) {
++  const intel = receipt?.status === "RETURNED" ? receipt.intel : null;
++  const status = receipt?.status === "RETURNED" ? "RECEIPT RETURNED" :
++    receipt?.status === "FAILED" ? "UNAVAILABLE / REQUEST FAILED" :
++    receipt?.status === "UNAVAILABLE" ? "UNAVAILABLE / NO MATCHED RECEIPT" :
++    receipt?.status === "PENDING" ? "PENDING" : "NO RECEIPT / NOT REQUESTED";
+   const facts = intel?.sec?.companyfacts || {};
+   const metrics = facts.metrics || {};
+   const trials = intel?.clinical_trials || {};
+@@ -635,15 +663,15 @@
+   const trialCount = trials.returned_count ?? trials.trial_count;
+   const fdaCount = fda.returned_count ?? fda.event_count ?? fda.events?.length;
+   return (
+-    <div style={depthCard}>
++    <div data-testid={`pharma-free-intel-${p.ticker}`} style={depthCard}>
+       <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}>
+         <Link to={`/ticker/${p.ticker}`} style={{ color: accent, fontWeight: 900, fontSize: 18, textDecoration: "none" }}>${p.ticker}</Link>
+-        <span style={badge(intel?.ok ? "#4ade80" : "#fb923c")}>{intel?.unavailable || intel?.ok === false ? "UNAVAILABLE" : intel ? "LOADED" : "FETCHING"}</span>
++        <span role="status" style={badge(intel ? accent2 : receipt?.status === "PENDING" || receipt?.status === "NOT_REQUESTED" ? muted : "#fb923c")}>{status}</span>
+       </div>
+       <div style={{ color: labelLight, fontSize: 12, marginTop: 8, minHeight: 34 }}>{intel?.company_name || p.drug || p.indication}</div>
+       <div style={depthMetrics}>
+         <DepthMetric label="Revenue" value={money(metrics.revenue?.value)} sub={metrics.revenue?.period_end} />
+-        <DepthMetric label="Net Income" value={money(metrics.net_income?.value)} sub={metrics.net_income?.period_end} color={(metrics.net_income?.value || 0) >= 0 ? "#4ade80" : "#f87171"} />
++        <DepthMetric label="Net Income" value={money(metrics.net_income?.value)} sub={metrics.net_income?.period_end} color={number(metrics.net_income?.value) == null ? muted : number(metrics.net_income.value) >= 0 ? "#4ade80" : "#f87171"} />
+         <DepthMetric label="Cash" value={money(metrics.cash?.value ?? metrics.cash_and_equivalents?.value)} sub={metrics.cash?.period_end || metrics.cash_and_equivalents?.period_end} />
+         <DepthMetric label="Facts" value={count(facts.fact_count)} sub={facts.source || "SEC"} />
+       </div>
+diff --git a/frontend/src/components/PharmaTabDisplayAudit.test.jsx b/frontend/src/components/PharmaTabDisplayAudit.test.jsx
+--- a/frontend/src/components/PharmaTabDisplayAudit.test.jsx
++++ b/frontend/src/components/PharmaTabDisplayAudit.test.jsx
+@@ -293,3 +293,141 @@
+  expect(container.textContent).not.toContain("HOT 2");
+  expect(axios.post).not.toHaveBeenCalled();
+ });
++
++const freePath = ticker => `/api/data/free/ticker/${ticker}`;
++const freeCards = (container,ticker) => [...(container.querySelector('[aria-label="SPECULATIVE DATA DEPTH - FREE SOURCE LEDGER"]')?.querySelectorAll("a") || [])]
++  .filter(link=>link.textContent===`$${ticker}`).map(link=>link.parentElement.parentElement);
++const freeCard = (container,ticker) => freeCards(container,ticker)[0];
++const freeReads = () => axios.get.mock.calls.filter(([url])=>url.includes("/data/free/ticker/"));
++const freeReceipt = (ticker,name,value=12000000) => ({
++  ok:true,ticker,company_name:name,identity_receipt_version:1,
++  sec:{lookup:{ok:true,ticker,cik:"0000000001"},companyfacts:{ok:true,identity_verified:true,cik:"1",metrics:{revenue:{value,period_end:"2026-09-30"},net_income:{value:null}}}},
++  sources:[{key:"sec_edgar",ok:true,quality:"live"}],
++});
++test("J135 independently publishes exact issuer at 100ms while second waits 1000ms",async()=>{
++  jest.useFakeTimers();
++  try {
++    fixtures["/pharma/pdufa?days=90"]={results:[eventRow("Alpha",{ticker:"AAA",binary_event_score:90}),eventRow("Beta",{ticker:"BBB",binary_event_score:80})]};
++    const original=axios.get.getMockImplementation();
++    axios.get.mockImplementation((url,c)=>url===freePath("AAA")?new Promise(resolve=>setTimeout(()=>resolve({data:freeReceipt("AAA","EXACT FAST ISSUER")}),100)):
++      url===freePath("BBB")?new Promise(resolve=>setTimeout(()=>resolve({data:freeReceipt("BBB","EXACT SLOW ISSUER")}),1000)):original(url,c));
++    const start=Date.now();
++    await act(async()=>root.render(<PharmaPage/>));
++    await clickText("Command");
++    await act(async()=>jest.advanceTimersByTime(100));
++    expect(Date.now()-start).toBe(100);
++    expect(container.textContent).toContain("EXACT FAST ISSUER");
++    expect(freeCard(container,"AAA").textContent).toContain("RECEIPT RETURNED");
++    expect(freeCard(container,"AAA").textContent).toContain("$12.0M");
++    expect(freeCard(container,"BBB").textContent).toContain("PENDING");
++    expect(container.textContent).not.toContain("EXACT SLOW ISSUER");
++    await act(async()=>jest.advanceTimersByTime(900));
++    expect(Date.now()-start).toBe(1000);
++    expect(freeCard(container,"BBB").textContent).toContain("EXACT SLOW ISSUER");
++    expect(freeReads().map(([url])=>url)).toEqual([freePath("AAA"),freePath("BBB")]);
++    expect(freeReads().every(([,options])=>options.timeout===15000)).toBe(true);
++    expect(axios.post).not.toHaveBeenCalled();
++  } finally {jest.useRealTimers();}
++});
++test("J135 top-four row selection dedupes unchanged tickers, failure and wrong issuer cannot block valid sibling",async()=>{
++  fixtures["/pharma/pdufa?days=90"]={results:[
++    eventRow("Drug A1",{ticker:"AAA",binary_event_score:99}),eventRow("Drug A2",{ticker:"AAA",binary_event_score:98}),
++    eventRow("Drug B",{ticker:"BBB",binary_event_score:97}),eventRow("Drug C",{ticker:"CCC",binary_event_score:96}),
++    eventRow("Drug D",{ticker:"DDD",binary_event_score:95}),
++  ]};
++  const original=axios.get.getMockImplementation();
++  let rejectC;
++  const c=new Promise((resolve,reject)=>{rejectC=reject;});
++  axios.get.mockImplementation((url,config)=>url===freePath("AAA")?Promise.resolve({data:freeReceipt("AAA","EXACT VALID")})
++    :url===freePath("BBB")?Promise.resolve({data:freeReceipt("OTHER","WRONG ISSUER")})
++    :url===freePath("CCC")?c:original(url,config));
++  await act(async()=>root.render(<PharmaPage/>));
++  await clickText("Command");
++  expect(freeCards(container,"AAA")).toHaveLength(2);
++  expect(freeCard(container,"AAA").textContent).toContain("EXACT VALID");
++  expect(freeCard(container,"BBB").textContent).toContain("UNAVAILABLE / NO MATCHED RECEIPT");
++  expect(freeCard(container,"CCC").textContent).toContain("PENDING");
++  expect(container.textContent).not.toContain("WRONG ISSUER");
++  await act(async()=>rejectC(new Error("fixture offline")));
++  expect(freeCard(container,"CCC").textContent).toContain("UNAVAILABLE / REQUEST FAILED");
++  expect(freeReads().map(([url])=>url)).toEqual([freePath("AAA"),freePath("BBB"),freePath("CCC")]);
++  expect(axios.post).not.toHaveBeenCalled();
++});
++test("J135 PDUFA list replacement cancels old receipts and does not clear new exact issuer",async()=>{
++  fixtures["/pharma/pdufa?days=90"]={results:[eventRow("Old",{ticker:"OLD"})]};
++  const original=axios.get.getMockImplementation();
++  let resolveOld;
++  const old=new Promise(resolve=>{resolveOld=resolve;});
++  axios.get.mockImplementation((url,c)=>url===freePath("OLD")?old:url===freePath("NEW")?Promise.resolve({data:freeReceipt("NEW","NEW ISSUER")}):original(url,c));
++  await act(async()=>root.render(<PharmaPage/>)); await clickText("Command");
++  expect(freeCard(container,"OLD").textContent).toContain("PENDING");
++  const oldSignal=freeReads()[0][1].signal;
++  fixtures["/pharma/pdufa?days=90"]={results:[eventRow("New",{ticker:"NEW"})]};
++  await act(async()=>window.dispatchEvent(new Event("case-capital:display-refresh")));
++  expect(oldSignal.aborted).toBe(true);
++  expect(freeCard(container,"NEW").textContent).toContain("NEW ISSUER");
++  await act(async()=>resolveOld({data:freeReceipt("OLD","OBSOLETE ISSUER")}));
++  expect(container.textContent).not.toContain("OBSOLETE ISSUER");
++  expect(freeCard(container,"NEW").textContent).toContain("NEW ISSUER");
++  // An explicit refresh with the accepted same top list still re-reads once.
++  await act(async()=>window.dispatchEvent(new Event("case-capital:display-refresh")));
++  expect(freeReads().map(([url])=>url)).toEqual([freePath("OLD"),freePath("NEW"),freePath("NEW")]);
++  expect(axios.post).not.toHaveBeenCalled();
++});
++test("J135 session transition does not refetch old issuer list or publish old receipt",async()=>{
++  const key="case_capital_terminal_session_v1";
++  sessionStorage.setItem(key,"old-synthetic");
++  let oldResolve;
++  const old=new Promise(resolve=>{oldResolve=resolve;});
++  fixtures["/pharma/pdufa?days=90"]={results:[eventRow("Old",{ticker:"OLD"})]};
++  const original=axios.get.getMockImplementation();
++  axios.get.mockImplementation((url,c)=>url===freePath("OLD")?old:url===freePath("NEW")?Promise.resolve({data:freeReceipt("NEW","NEW SESSION ISSUER")}):original(url,c));
++  try {
++    await act(async()=>root.render(<PharmaPage/>)); await clickText("Command");
++    const oldSignal=freeReads()[0][1].signal;
++    fixtures["/pharma/pdufa?days=90"]={results:[eventRow("New",{ticker:"NEW"})]};
++    cache=new Map();
++    sessionStorage.setItem(key,"new-synthetic");
++    await act(async()=>root.render(<PharmaPage/>));
++    expect(oldSignal.aborted).toBe(true);
++    expect(freeReads().map(([url])=>url)).toEqual([freePath("OLD"),freePath("NEW")]);
++    expect(freeCard(container,"NEW").textContent).toContain("NEW SESSION ISSUER");
++    await act(async()=>oldResolve({data:freeReceipt("OLD","OLD SESSION ISSUER")}));
++    expect(container.textContent).not.toContain("OLD SESSION ISSUER");
++    expect(freeCard(container,"NEW").textContent).toContain("NEW SESSION ISSUER");
++    expect(axios.post).not.toHaveBeenCalled();
++  } finally {sessionStorage.removeItem(key);}
++});
++test("J135 fallback calendar-only display shows not requested rather than perpetual fetching",async()=>{
++  fixtures["/pharma/pdufa?days=90"]={results:{}};
++  await act(async()=>root.render(<PharmaPage/>)); await clickText("Command");
++  expect(freeCard(container,"FDA").textContent).toContain("NO RECEIPT / NOT REQUESTED");
++  expect(freeReads()).toHaveLength(0);
++  expect(axios.post).not.toHaveBeenCalled();
++});
++
++test("J135 same ticker across session transition cannot accept old exact ticker receipt",async()=>{
++  const key="case_capital_terminal_session_v1";
++  sessionStorage.setItem(key,"same-old");
++  fixtures["/pharma/pdufa?days=90"]={results:[eventRow("Old event",{ticker:"SAME"})]};
++  const original=axios.get.getMockImplementation();
++  let oldResolve;
++  const old=new Promise(resolve=>{oldResolve=resolve;});
++  axios.get.mockImplementation((url,c)=>url===freePath("SAME")?old:original(url,c));
++  try {
++    await act(async()=>root.render(<PharmaPage/>)); await clickText("Command");
++    expect(freeReads()).toHaveLength(1);
++    fixtures["/pharma/pdufa?days=90"]={results:[eventRow("New event",{ticker:"SAME"})]};
++    cache=new Map();
++    axios.get.mockImplementation((url,c)=>url===freePath("SAME")?Promise.resolve({data:freeReceipt("SAME","NEW EXACT SAME ISSUER")}):original(url,c));
++    sessionStorage.setItem(key,"same-new");
++    await act(async()=>root.render(<PharmaPage/>));
++    expect(freeReads()).toHaveLength(2);
++    expect(freeReads()[0][1].signal.aborted).toBe(true);
++    expect(freeCard(container,"SAME").textContent).toContain("NEW EXACT SAME ISSUER");
++    await act(async()=>oldResolve({data:freeReceipt("SAME","OLD EXACT SAME ISSUER")}));
++    expect(freeCard(container,"SAME").textContent).not.toContain("OLD EXACT SAME ISSUER");
++    expect(freeCard(container,"SAME").textContent).toContain("NEW EXACT SAME ISSUER");
++    expect(axios.post).not.toHaveBeenCalled();
++  } finally {sessionStorage.removeItem(key);}
++});
