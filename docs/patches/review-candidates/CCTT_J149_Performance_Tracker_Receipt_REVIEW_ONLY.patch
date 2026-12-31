@@ -1,0 +1,618 @@
+--- a/frontend/src/components/PerformancePage.jsx
++++ b/frontend/src/components/PerformancePage.jsx
+@@ -1,4 +1,4 @@
+-import { useCallback, useState } from "react";
++import { useCallback, useMemo, useState } from "react";
+ import axios from "axios";
+ import { RefreshCw } from "lucide-react";
+ import { retainedCurve, curveCoverage } from "./retainedCurve";
+@@ -19,6 +19,73 @@
+ const pickText = row => row && typeof row.ticker==="string" && row.ticker.trim() && Number.isFinite(row.gain_pct)?`${row.ticker} ${pctText(row.gain_pct)}`:"—";
+ 
+ 
++// Producer receipt describes saved cache acquisition, not a live quote or a
++// fill. Reconcile row-level price arithmetic and bounded aggregate counts.
++const trackerSymbol = v => typeof v==="string" && /^[A-Z0-9][A-Z0-9.-]{0,15}$/.test(v);
++const trackerNumber = v => typeof v==="number" && Number.isFinite(v) && Math.abs(v)<1e100;
++const trackerCount = v => Number.isSafeInteger(v) && v>=0;
++const trackerDay = v => typeof v==="string" && /^\d{4}-\d{2}-\d{2}$/.test(v) &&
++  Number.isFinite(Date.parse(v+"T00:00:00Z")) && new Date(v+"T00:00:00Z").toISOString().slice(0,10)===v;
++function trackerInstant(v) {
++  if (typeof v!=="string" || !trackerDay(v.slice(0,10)) || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(v)) return null;
++  const t=Date.parse(v);
++  return Number.isFinite(t) ? t : null;
++}
++let trackerDayFormatter;
++function trackerEtDay(at) {
++  if (at===null) return null;
++  try {
++    trackerDayFormatter ??= new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",year:"numeric",month:"2-digit",day:"2-digit"});
++    const parts=Object.fromEntries(trackerDayFormatter.formatToParts(at).map(p=>[p.type,p.value]));
++    return `${parts.year}-${parts.month}-${parts.day}`;
++  } catch { return null; }
++}
++const trackerMarkSources=["public","public_quote","alpaca","alpaca_trade","alpaca_quote","finnhub","finnhub_quote","massive"];
++const roundedMatch=(reported,calculated)=>trackerNumber(reported)&&Number.isFinite(calculated)&&Math.abs(reported-calculated)<=.005000001;
++function projectTracker(tracker) {
++  const receipt=tracker?.display_receipt, observed=trackerInstant(receipt?.observed_at);
++  const observedDay=trackerEtDay(observed);
++  const raw=Array.isArray(tracker?.rows)?tracker.rows:[];
++  const verified=tracker?.ok===true && receipt?.display_only===true && receipt.basis==="RETAINED_SIGNAL_MARK_NOT_FILL" &&
++    receipt.status==="SAVED_SIGNAL_ROWS" && receipt.market_time_verified===false && receipt.limit===200 &&
++    observed!==null && observedDay!==null && observed<=Date.now() && ["SAVED_CACHE_READ","UNAVAILABLE"].includes(receipt.cache_status) &&
++    Array.isArray(tracker.rows) && raw.length<=receipt.limit;
++  const counts=new Map();
++  for(const row of raw) if(trackerSymbol(row?.ticker)) counts.set(row.ticker,(counts.get(row.ticker)||0)+1);
++  const rows=raw.filter(r=>trackerSymbol(r?.ticker)).map(r=>{
++    const unique=counts.get(r.ticker)===1;
++    const first=trackerDay(r.first_seen_date)?r.first_seen_date:null;
++    const end=trackerDay(r.hold_end_date)?r.hold_end_date:null;
++    const hold=verified && unique && first && first<=observedDay && end && end>=first && r.hold_state===(end>=observedDay?"OPEN":"EXPIRED") && r.hold_basis==="RECORDED_OR_DEFAULT_CALENDAR_WINDOW_NOT_BROKER_POSITION" &&
++      ["OPEN","EXPIRED"].includes(r.hold_state)?r.hold_state:"UNKNOWN";
++    const mark=r.mark_receipt, at=trackerInstant(mark?.fetched_at);
++    const markValid=verified&&unique&&receipt.cache_status==="SAVED_CACHE_READ"&&first&&
++      ["SAVED_RECENT","SAVED_STALE"].includes(mark?.status)&&trackerMarkSources.includes(mark?.source)&&mark.market_time_verified===false&&
++      at!==null&&at<=observed&&first<=observedDay&&trackerEtDay(at)>=first&&trackerNumber(r.current_price)&&r.current_price>0;
++    const entry=trackerNumber(r.first_seen_price)&&r.first_seen_price>0?r.first_seen_price:null;
++    const current=markValid?r.current_price:null;
++    const gain=current!==null&&entry!==null&&roundedMatch(r.gain_pct,(current-entry)/entry*100)?r.gain_pct:null;
++    const abs=gain!==null&&roundedMatch(r.gain_abs,current-entry)?r.gain_abs:null;
++    const proxy=hold==="OPEN"&&markValid&&mark.status==="SAVED_RECENT"&&gain!==null&&
++      r.options_proxy_basis==="STATIC_DELTA_SENSITIVITY_NOT_OPTION_PRICE_OR_FILL"&&trackerNumber(r.options_return_proxy_pct)&&
++      trackerDay(r.options_expiration)&&r.options_expiration>observedDay&&
++      ["C","P","CALL","PUT"].includes(r.options_type)&&trackerNumber(r.options_premium_at_entry)&&r.options_premium_at_entry>0?r.options_return_proxy_pct:null;
++    return {...r,first_seen_date:first,hold_end_date:end,times_found:trackerCount(r.times_found)?r.times_found:null,
++      mark_receipt:markValid?{status:mark.status,source:mark.source,fetched_at:mark.fetched_at}:null,
++      options_strike:trackerNumber(r.options_strike)&&r.options_strike>0?r.options_strike:null,options_type:typeof r.options_type==="string"?r.options_type:null,
++      hold_state:hold,signals:Array.isArray(r.signals)?r.signals.filter(v=>typeof v==="string"):[],
++      gain_pct:gain,gain_abs:abs,current_price:current,first_seen_price:entry,options_return_proxy_pct:proxy};
++  });
++  const measured=rows.filter(r=>r.gain_pct!==null), values=measured.map(r=>r.gain_pct), n=values.length;
++  const extreme=(reported,fn)=>n===0?reported===null:trackerSymbol(reported?.ticker)&&
++    reported.gain_pct===fn(...values)&&measured.some(r=>r.ticker===reported.ticker&&r.gain_pct===reported.gain_pct);
++  const aggregate=verified&&rows.length===raw.length&&[tracker.total,tracker.raw_rows,tracker.excluded_invalid_symbol,tracker.tracked,tracker.winners,tracker.losers,tracker.flat].every(trackerCount)&&
++    tracker.total===rows.length&&tracker.raw_rows===tracker.total+tracker.excluded_invalid_symbol&&tracker.raw_rows<=receipt.limit&&tracker.tracked===n&&
++    tracker.winners===values.filter(v=>v>0).length&&tracker.losers===values.filter(v=>v<0).length&&tracker.flat===values.filter(v=>v===0).length&&
++    (n===0?tracker.avg_gain_pct===null:roundedMatch(tracker.avg_gain_pct,values.reduce((a,b)=>a+b,0)/n))&&extreme(tracker.best,Math.max)&&extreme(tracker.worst,Math.min);
++  return {verified,rows,summary:aggregate?tracker:null};
++}
++
+ const performanceDisplayStyles = `
+   .performance-display { min-width: 0; max-width: 100%; }
+   .performance-display [class^="performance-grid"] > * { min-width: 0; overflow-wrap: anywhere; }
+@@ -53,25 +120,7 @@
+   const perf = perfRead.data;
+   const backtest = backtestRead.data;
+   const tracker = trackerRead.data;
+-  const trackerVerified = tracker?.ok === true && tracker?.display_receipt?.display_only === true
+-    && tracker.display_receipt.basis === "RETAINED_SIGNAL_MARK_NOT_FILL";
+-  const trackerRows = Array.isArray(tracker?.rows) ? tracker.rows.filter(r => r && typeof r.ticker === "string").map(r => ({
+-    ...r, first_seen_date:shownText(r.first_seen_date),hold_end_date:shownText(r.hold_end_date),
+-    times_found:Number.isSafeInteger(r.times_found) && r.times_found>=0?r.times_found:null,
+-    mark_receipt:r.mark_receipt && typeof r.mark_receipt==="object" && !Array.isArray(r.mark_receipt)?{
+-      ...r.mark_receipt, fetched_at:typeof r.mark_receipt.fetched_at==="string"?r.mark_receipt.fetched_at:null,
+-      status:typeof r.mark_receipt.status==="string"?r.mark_receipt.status:null}:null,
+-    options_strike:Number.isFinite(r.options_strike)&&r.options_strike>0?r.options_strike:null,
+-    options_type:typeof r.options_type==="string"?r.options_type:null,
+-    hold_state: trackerVerified && ["OPEN","EXPIRED","UNKNOWN"].includes(r.hold_state) ? r.hold_state : "UNKNOWN",
+-    signals: Array.isArray(r.signals) ? r.signals.filter(v => typeof v === "string") : [],
+-    gain_pct: trackerVerified && Number.isFinite(r.gain_pct) ? r.gain_pct : null,
+-    gain_abs: trackerVerified && Number.isFinite(r.gain_abs) ? r.gain_abs : null,
+-    current_price: trackerVerified && Number.isFinite(r.current_price) ? r.current_price : null,
+-    first_seen_price: Number.isFinite(r.first_seen_price) ? r.first_seen_price : null,
+-    options_return_proxy_pct: trackerVerified && r.hold_state === "OPEN" &&
+-      r.options_proxy_basis === "STATIC_DELTA_SENSITIVITY_NOT_OPTION_PRICE_OR_FILL" && Number.isFinite(r.options_return_proxy_pct) ? r.options_return_proxy_pct : null,
+-  })) : [];
++  const {verified:trackerVerified,rows:trackerRows,summary:trackerSummary}=useMemo(()=>projectTracker(tracker),[tracker]);
+   const curve = retainedCurve(curveRead.data, "stock");
+   const optionsCurve = retainedCurve(optionsCurveRead.data, "options");
+   const benchmarkCurve = benchmarkRead.data;
+@@ -174,7 +223,7 @@
+         title="PERFORMANCE DATA CONFIDENCE"
+         items={[
+           { label: "Price Source", value: priceRead.loading ? "CHECKING" : priceSourceLabel, color: priceSource?.finnhub_available || priceSource?.massive_available ? "#4ade80" : "#fbbf24" },
+-          { label: "Signals", value: countText(tracker?.tracked), detail: trackerVerified ? "retained mark comparisons" : "legacy/unverified receipt" },
++          { label: "Signals", value: countText(trackerSummary?.tracked), detail: trackerVerified ? "retained mark comparisons" : "legacy/unverified receipt" },
+           { label: "Benchmark", value: shownText(benchmarkCurve?.benchmark), color: accent },
+           { label: "Forward Proof", value: countText(proof?.forward?.["30d"]?.terminal?.n), color: accent2 },
+           { label: "Edge State", value: edge?.display_receipt?.display_only === true ? "HISTORICAL" : "UNVERIFIED" },
+@@ -183,13 +232,13 @@
+ 
+       {/* Summary stat strip */}
+       <div style={{ display: "flex", background: tokens.cardBg, border: hairline, marginBottom: 20 }}>
+-        <Stat label="SIGNALS TRACKED" value={countText(tracker?.tracked)}
+-              sub={`${countText(tracker?.total)} TOTAL · ${countText(tracker?.winners)}W / ${countText(tracker?.losers)}L`} color={accent} />
+-        <Stat label="AVG SAVED MARK VS SIGNAL" value={trackerVerified && Number.isFinite(tracker?.avg_gain_pct) ? fmt(tracker.avg_gain_pct) + "%" : "—"}
+-              color={trackerVerified ? pctColor(tracker?.avg_gain_pct) : muted} sub="INCLUDES STALE MARKS · NOT REALIZED P&L" />
+-        <Stat label="BEST PICK" value={trackerVerified ? pickText(tracker?.best) : "—"}
++        <Stat label="SIGNALS TRACKED" value={countText(trackerSummary?.tracked)}
++              sub={`${countText(trackerSummary?.total)} TOTAL · ${countText(trackerSummary?.winners)}W / ${countText(trackerSummary?.losers)}L`} color={accent} />
++        <Stat label="AVG SAVED MARK VS SIGNAL" value={trackerSummary && Number.isFinite(trackerSummary.avg_gain_pct) ? fmt(trackerSummary.avg_gain_pct) + "%" : "—"}
++              color={trackerSummary ? pctColor(trackerSummary.avg_gain_pct) : muted} sub="INCLUDES STALE MARKS · NOT REALIZED P&L" />
++        <Stat label="BEST PICK" value={trackerSummary ? pickText(trackerSummary.best) : "—"}
+               color="#4ade80" sub="SAVED MARK COMPARISON" />
+-        <Stat label="WORST PICK" value={trackerVerified ? pickText(tracker?.worst) : "—"}
++        <Stat label="WORST PICK" value={trackerSummary ? pickText(trackerSummary.worst) : "—"}
+               color="#f87171" sub="SAVED MARK COMPARISON" />
+         <Stat label="SIGNAL COMBOS" value={savedSignals ? signals.length : "--"} sub="WITH 7/30/90D" />
+         <Stat label="REPLAY SOURCE" value="RETAINED" sub="SOURCE VARIES BY RECEIPT" color={accent} />
+@@ -222,6 +271,7 @@
+         {trackerVerified ? "Saved signal reference and price-cache observations only. Cache fetch time is not quote time. Not broker positions, fills, or locked returns." :
+           "Signal tracker receipt unavailable or legacy/unverified. No verified hold or return claims."}
+         {trackerVerified && tracker.display_receipt.cache_status === "UNAVAILABLE" && " Price-cache read unavailable."}
++        {tracker && !trackerSummary && " TRACKER TOTALS UNVERIFIED · Returned counts or mark evidence did not reconcile."}
+       </div>
+       {(() => {
+         const active = trackerRows.filter(r => r.hold_state === "OPEN");
+@@ -239,7 +289,7 @@
+           </>
+         );
+       })()}
+-      <CollapsibleSection title={`ALL SIGNALS · SAVED MARK COMPARISONS · ${countText(tracker?.tracked)} TRACKED`}
++      <CollapsibleSection title={`ALL SIGNALS · SAVED MARK COMPARISONS · ${countText(trackerSummary?.tracked)} TRACKED`}
+         defaultOpen={false} rows={trackerRows} tag="legacy-all" />
+ 
+       <Card title="OPTIONS RESEARCH · STATIC-DELTA SENSITIVITY">
+@@ -269,7 +319,7 @@
+ 
+       {/* Legacy detailed table — DEPRECATED replaced by Active/Closed split + Options bar chart above */}
+       <details onToggle={event => setLegacyOpen(event.currentTarget.open)} style={{ marginBottom: 20 }}>
+-      <summary style={{ color: muted, fontSize: 12, padding: "10px 0", cursor: "pointer" }}>LEGACY SIGNAL DETAIL · {countText(tracker?.tracked)} TRACKED</summary>
++      <summary style={{ color: muted, fontSize: 12, padding: "10px 0", cursor: "pointer" }}>LEGACY SIGNAL DETAIL · {countText(trackerSummary?.tracked)} TRACKED</summary>
+       {legacyOpen && <Card title="LEGACY SIGNAL DETAIL">
+         {!trackerVerified || trackerRows.length === 0 ? (
+           <div style={{ color: muted, fontSize: 13, padding: "10px 0" }}>
+--- a/frontend/src/components/PerformanceDisplay.test.jsx
++++ b/frontend/src/components/PerformanceDisplay.test.jsx
+@@ -33,10 +33,23 @@
+ let visibility;
+ let serial = 0;
+ const flush = async () => { for (let step = 0; step < 80; step += 1) await Promise.resolve(); };
++const trackerObservation = "2026-10-08T15:00:00Z";
++const trackerReceipt = cache_status => ({display_only:true,basis:"RETAINED_SIGNAL_MARK_NOT_FILL",status:"SAVED_SIGNAL_ROWS",market_time_verified:false,observed_at:trackerObservation,limit:200,cache_status});
++const markedRow=(ticker,gain,overrides={})=>({ticker,first_seen_date:"2026-09-01",first_seen_price:100,
++ current_price:100+gain,gain_pct:gain,gain_abs:gain,hold_state:"OPEN",hold_end_date:"2026-10-16",
++ hold_basis:"RECORDED_OR_DEFAULT_CALENDAR_WINDOW_NOT_BROKER_POSITION",
++ mark_receipt:{status:"SAVED_RECENT",source:"public",fetched_at:"2026-10-08T14:55:00Z",market_time_verified:false},...overrides});
++const trackerPacket=(rows,extra={})=>{
++ const measured=rows.filter(r=>Number.isFinite(r.gain_pct)), gains=measured.map(r=>r.gain_pct);
++ const extreme=fn=>measured.length?{ticker:measured.reduce((a,b)=>fn(a.gain_pct,b.gain_pct)===a.gain_pct?a:b).ticker,gain_pct:fn(...gains)}:null;
++ return {ok:true,display_receipt:trackerReceipt("SAVED_CACHE_READ"),rows,total:rows.length,raw_rows:rows.length,excluded_invalid_symbol:0,
++ tracked:measured.length,winners:gains.filter(v=>v>0).length,losers:gains.filter(v=>v<0).length,flat:gains.filter(v=>v===0).length,
++ avg_gain_pct:measured.length?Math.round(gains.reduce((a,b)=>a+b,0)/gains.length*100)/100:null,best:extreme(Math.max),worst:extreme(Math.min),...extra};
++};
+ const fixture = url => {
+   if (url.includes("/performance/summary")) return { ok:true, display_receipt:{display_only:true,basis:"RETAINED_GRADED_SIGNAL_OBSERVATIONS_NOT_FILLS",status:"SAVED_SAMPLE",examined:2,synthetic_excluded:0}, signals: [], options: { status:"SAVED_FIELD_COUNTS_ONLY", by_strategy: [{strategy:"LONG_CALL",n:2,proxy_field_count:1,actual_field_count:1}] },
+     proof: { signals_30d: [{ signal: "long_signal_label", n: 2, win_rate_pct: 50, expectancy_pct: 4 }] } };
+-  if (url.includes("/signals/tracker")) return { ok:true, display_receipt:{display_only:true,basis:"RETAINED_SIGNAL_MARK_NOT_FILL"}, tracked: 7, total: 7, winners: 4, losers: 3, avg_gain_pct: 5, rows: [] };
++  if (url.includes("/signals/tracker")) return trackerPacket([20,10,10,10,-5,-5,-5].map((gain,i)=>markedRow("T"+i,gain)));
+   if (url.includes("/admin/price_source")) return { source: "finnhub", finnhub_available: true };
+   if (url.includes("curve?days=")) return { curve: [{ date: "2026-10-08", avg_gain_pct: Number(url.split("days=")[1]), positions: 2 }] };
+   return {};
+@@ -232,12 +245,11 @@
+ 
+ test("tracker uses retained hold and mark receipts, not recomputed dates or fake peaks",async()=>{
+  const rows=[
+-  {ticker:"OPEN",first_seen_date:"2026-01-01",hold_state:"OPEN",hold_end_date:"2026-11-01",gain_pct:12,
+-    options_return_proxy_pct:20,options_peak_return_pct:999,options_proxy_basis:"STATIC_DELTA_SENSITIVITY_NOT_OPTION_PRICE_OR_FILL"},
+-  {ticker:"EXPIRED",hold_state:"EXPIRED",hold_end_date:"2026-01-01",gain_pct:90,options_peak_return_pct:999,options_return_proxy_pct:999},
++  markedRow("OPEN",12,{options_return_proxy_pct:20,options_peak_return_pct:999,options_proxy_basis:"STATIC_DELTA_SENSITIVITY_NOT_OPTION_PRICE_OR_FILL",options_type:"C",options_expiration:"2026-11-01",options_premium_at_entry:1}),
++  markedRow("EXPIRED",90,{first_seen_date:"2025-12-01",hold_state:"EXPIRED",hold_end_date:"2026-01-01",options_peak_return_pct:999,options_return_proxy_pct:999}),
+   {ticker:"UNKNOWN",hold_state:"UNKNOWN",gain_pct:null}
+  ];
+- axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/signals/tracker")?{ok:true,display_receipt:{display_only:true,basis:"RETAINED_SIGNAL_MARK_NOT_FILL"},rows,total:3,tracked:2}:fixture(url)}));
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/signals/tracker")?trackerPacket(rows):fixture(url)}));
+  await renderPage();
+  expect(container.querySelector('[data-testid="perf-active"]').textContent).toContain("OPEN SIGNAL WINDOWS · 1");
+  expect(container.querySelector('[data-testid="perf-closed"]').textContent).toContain("EXPIRED SIGNAL WINDOWS · 1 · NO LOCKED RETURN");
+@@ -510,3 +522,75 @@
+   expect(container.textContent).toContain("Historical evidence only");
+   expect(container.textContent).not.toMatch(/\[object Object\]|Infinity|true ready/);
+ });
++
++test("tracker refuses forged mark arithmetic, future cache time, and stale option sensitivity while keeping valid zero neighbor",async()=>{
++ const good=markedRow("GOOD",0);
++ const bad=markedRow("FORGED",90,{current_price:101,gain_abs:1});
++ const future=markedRow("FUTURE",34,{mark_receipt:{status:"SAVED_RECENT",source:"public",fetched_at:"2026-10-09T14:55:00Z",market_time_verified:false}});
++ const stale=markedRow("STALE",5,{mark_receipt:{status:"SAVED_STALE",source:"public",fetched_at:"2026-10-07T14:55:00Z",market_time_verified:false},
++  options_return_proxy_pct:900,options_proxy_basis:"STATIC_DELTA_SENSITIVITY_NOT_OPTION_PRICE_OR_FILL",options_type:"C",options_expiration:"2026-11-01",options_premium_at_entry:1});
++ await stressPerformance({"/api/signals/tracker?limit=200":trackerPacket([good,bad,future,stale])});
++ await click('[data-testid="perf-legacy-all"] > div:first-child');
++ const row=name=>[...container.querySelectorAll('[data-testid="perf-legacy-all"] tbody tr')].find(r=>r.textContent.includes("$"+name));
++ expect(row("GOOD").textContent).toContain("+0.00%");
++ expect(row("FORGED").textContent).not.toContain("+90.00%");
++ expect(row("FUTURE").textContent).not.toContain("+34.00%");
++ expect(row("STALE").textContent).toContain("+5.00%");
++ expect(row("STALE").textContent).not.toContain("900");
++ expect(container.textContent).toContain("TRACKER TOTALS UNVERIFIED");
++ expect(container.textContent).toContain("SIGNALS TRACKED: —");
++ expect(container.querySelector('[data-testid="opts-bar-chart"]')).toBeNull();
++});
++test("unverified tracker aggregate counts and unrelated extrema do not appear as measured",async()=>{
++ const r=trackerPacket([markedRow("FLAT",0)],{tracked:99,total:1,winners:99,losers:0,flat:0,avg_gain_pct:99,best:{ticker:"ALIEN",gain_pct:99}});
++ await stressPerformance({"/api/signals/tracker?limit=200":r});
++ expect(container.textContent).toContain("TRACKER TOTALS UNVERIFIED");
++ expect(container.textContent).toContain("SIGNALS TRACKED: —");
++ expect(container.textContent).not.toContain("ALIEN +99");
++ expect(container.textContent).toContain("AVG SAVED MARK VS SIGNAL: —");
++});
++test("duplicate ticker in returned tracker packet cannot supply measured gain",async()=>{
++ const rows=[markedRow("DUPE",80),markedRow("DUPE",-5),markedRow("NEAR",0)];
++ await stressPerformance({"/api/signals/tracker?limit=200":trackerPacket(rows)});
++ await click('[data-testid="perf-legacy-all"] > div:first-child');
++ const section=container.querySelector('[data-testid="perf-legacy-all"]');
++ expect(section.textContent).not.toContain("+80.00%");expect(section.textContent).not.toContain("-5.00%");
++ expect(section.textContent).toContain("+0.00%");expect(container.textContent).toContain("TRACKER TOTALS UNVERIFIED");
++});
++test("verified empty tracker and cache-unavailable are distinguished",async()=>{
++ await stressPerformance({"/api/signals/tracker?limit=200":trackerPacket([])});
++ expect(container.textContent).toContain("SIGNALS TRACKED: 0");
++ expect(container.textContent).not.toContain("TRACKER TOTALS UNVERIFIED");
++});
++
++test("actual ASGI tracker payload reconciles three returns and ET versus UTC midnight expiry",async()=>{
++ jest.setSystemTime(new Date("2026-10-09T01:00:01Z"));
++ const packet=require("./PerformanceTrackerExactSynthetic.json");
++ await stressPerformance({"/api/signals/tracker?limit=200":packet});
++ expect(container.textContent).toContain("SIGNALS TRACKED: 3");
++ expect(container.textContent).not.toContain("TRACKER TOTALS UNVERIFIED");
++ expect(container.querySelector('[data-testid="opts-bar-chart"]').textContent).toContain("not option price");
++ expect([...container.querySelectorAll('[data-testid="opts-bar-chart"] [title]')].some(n=>n.title.includes("EARLY"))).toBe(true);
++ await click('[data-testid="perf-legacy-all"] > div:first-child');
++ const section=container.querySelector('[data-testid="perf-legacy-all"]');
++ expect(section.textContent).toContain("+0.00%");
++ expect(section.textContent).toContain("-20.00%");
++ expect(section.textContent).not.toContain("+400.00%");
++});
++test("pre-signal cache fetch and contradictory hold state cannot supply display claims",async()=>{
++ const r=markedRow("EARLY",32,{first_seen_date:"2026-10-08",mark_receipt:{status:"SAVED_STALE",source:"public",fetched_at:"2026-10-07T14:55:00Z",market_time_verified:false},hold_end_date:"2026-11-01",hold_state:"EXPIRED"});
++ await stressPerformance({"/api/signals/tracker?limit=200":trackerPacket([r])});
++ await click('[data-testid="perf-legacy-all"] > div:first-child');
++ expect(container.querySelector('[data-testid="perf-legacy-all"]').textContent).not.toContain("+32.00%");
++ expect(container.querySelector('[data-testid="perf-unknown"]').textContent).toContain("UNKNOWN SIGNAL WINDOWS · 1");
++});
++
++test("unavailable cache is explicitly identified and has no return or invented proxy",async()=>{
++ const row=markedRow("NOCACHE",0,{current_price:null,gain_pct:null,gain_abs:null,mark_receipt:{status:"UNVERIFIED",source:null,fetched_at:null,market_time_verified:false}});
++ const packet=trackerPacket([row],{display_receipt:trackerReceipt("UNAVAILABLE")});
++ await stressPerformance({"/api/signals/tracker?limit=200":packet});
++ expect(container.textContent).toContain("Price-cache read unavailable");
++ expect(container.textContent).toContain("SIGNALS TRACKED: 0");
++ expect(container.textContent).toContain("AVG SAVED MARK VS SIGNAL: —");
++ expect(container.querySelector('[data-testid="opts-bar-chart"]')).toBeNull();
++});
+--- a/frontend/src/components/PerformanceRetainedCharts.test.jsx
++++ b/frontend/src/components/PerformanceRetainedCharts.test.jsx
+@@ -1,6 +1,7 @@
+ import React,{act} from "react";
+ import {createRoot} from "react-dom/client";
+ import PerformancePage from "./PerformancePage";
++import trackerFixture from "./PerformanceTrackerExactSynthetic.json";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import axios from "axios";
+ const mockLoadChart=jest.fn();
+@@ -26,7 +27,7 @@
+  global.IS_REACT_ACT_ENVIRONMENT=true;const container=document.createElement("div");document.body.append(container);const root=createRoot(container);
+  let curves={stock:null,options:null,benchmark:null},resolveChart;
+  mockLoadChart.mockImplementation(()=>new Promise(resolve=>{resolveChart=resolve;}));
+- useDisplayResource.mockImplementation(url=>({data:url.includes("/signals/benchmark_curve")?curves.benchmark:url.includes("/signals/options_curve")?curves.options:url.includes("/signals/curve")?curves.stock:url.includes("/signals/tracker")?{tracked:7,total:7}:null,error:null,loading:false,refresh:jest.fn()}));
++ useDisplayResource.mockImplementation(url=>({data:url.includes("/signals/benchmark_curve")?curves.benchmark:url.includes("/signals/options_curve")?curves.options:url.includes("/signals/curve")?curves.stock:url.includes("/signals/tracker")?trackerFixture:null,error:null,loading:false,refresh:jest.fn()}));
+  try{
+    await act(async()=>root.render(<PerformancePage/>));
+    expect(mockLoadChart).not.toHaveBeenCalled();
+@@ -38,7 +39,7 @@
+    curves={stock,options,benchmark};await act(async()=>root.render(<PerformancePage/>));
+    expect(mockLoadChart).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("Loading chart…");
+-   expect(container.textContent).toContain("SIGNALS TRACKED: 7");
++   expect(container.textContent).toContain("SIGNALS TRACKED: 3");
+    expect(container.textContent).toContain("No actual fills or portfolio returns.");
+    expect(container.textContent).toContain("Separate descriptive series; not matched returns, fund P/L, or relative edge.");
+    expect(container.querySelector('[data-testid="benchmark-curve-range-30"]')).not.toBeNull();
+--- a/frontend/src/components/PerformanceRetainedChartsFailure.test.jsx
++++ b/frontend/src/components/PerformanceRetainedChartsFailure.test.jsx
+@@ -1,6 +1,7 @@
+ import React,{act} from "react";
+ import {createRoot} from "react-dom/client";
+ import PerformancePage from "./PerformancePage";
++import trackerFixture from "./PerformanceTrackerExactSynthetic.json";
+ import useDisplayResource from "../hooks/useDisplayResource";
+ import axios from "axios";
+ const mockLoadChart=jest.fn();
+@@ -16,11 +17,11 @@
+  const error=new Error("fixture: unavailable Performance chart chunk"),caught=jest.fn();const root=createRoot(container,{onCaughtError:caught});
+  mockLoadChart.mockImplementation(()=>Promise.reject(error));
+  const packet=kind=>({ok:true,display_receipt:{display_only:true,basis:"RETAINED_DAILY_OBSERVATIONS_NOT_PORTFOLIO_RETURN",kind,history_tickers:1,requested_tickers:2},curve:[{date:"2026-10-08",avg_gain_pct:0,positions:1,eligible:2,stock_gain_pct:-3,spy_return_pct:1,stock_positions:1,stock_eligible:2}]});
+- useDisplayResource.mockImplementation(url=>({data:url.includes("/signals/benchmark_curve")?packet("benchmark"):url.includes("/signals/options_curve")?packet("options"):url.includes("/signals/curve")?packet("stock"):url.includes("/signals/tracker")?{tracked:7,total:7}:null,error:null,refresh:jest.fn()}));
++ useDisplayResource.mockImplementation(url=>({data:url.includes("/signals/benchmark_curve")?packet("benchmark"):url.includes("/signals/options_curve")?packet("options"):url.includes("/signals/curve")?packet("stock"):url.includes("/signals/tracker")?trackerFixture:null,error:null,refresh:jest.fn()}));
+  try{
+    await act(async()=>root.render(<PerformancePage/>));
+    expect([...container.querySelectorAll('[role="status"]')].filter(e=>e.textContent.includes("Chart unavailable. Retained observations remain visible.")).length).toBe(3);
+-   expect(container.textContent).toContain("SIGNALS TRACKED: 7");
++   expect(container.textContent).toContain("SIGNALS TRACKED: 3");
+    expect(container.textContent).toContain("STOCK SIGNAL AVG-3.0%");
+    expect(container.textContent).toContain("LAST SESSION+0.0%");
+    expect(container.textContent).toContain("No actual fills or portfolio returns.");
+--- a/frontend/src/hooks/DisplayAdmissionMounted.test.jsx
++++ b/frontend/src/hooks/DisplayAdmissionMounted.test.jsx
+@@ -2,6 +2,7 @@
+ import {createRoot} from "react-dom/client";
+ import axios from "axios";
+ import PerformancePage from "../components/PerformancePage";
++import trackerFixture from "../components/PerformanceTrackerExactSynthetic.json";
+ import {displayResource} from "./useDisplayResource";
+ 
+ jest.mock("../config",()=>({API:"/api"}));
+@@ -11,7 +12,7 @@
+ jest.mock("../lib/pageRegistry",()=>({pages:[],prefetchPage:jest.fn()}));
+ const flush=async()=>{for(let i=0;i<100;i++)await Promise.resolve();};
+ const isBackground=url=>url.includes("/v32/dark_horse")||url.includes("/v32/x_factor")||url.includes("/v32/conviction")||url.includes("/v32/lottery/current")||url.includes("/news_intel/latest");
+-const fixture=url=>url.includes("/signals/tracker")?{ok:true,display_receipt:{display_only:true,basis:"RETAINED_SIGNAL_MARK_NOT_FILL"},tracked:7,total:7,rows:[]}:url.includes("/admin/trading_status")?{trading_enabled:false}:url.includes("/news_intel/latest")?{articles:[]}:{};
++const fixture=url=>url.includes("/signals/tracker")?trackerFixture:url.includes("/admin/trading_status")?{trading_enabled:false}:url.includes("/news_intel/latest")?{articles:[]}:{};
+ const pagePaths=["/performance/summary","/backtest/summary","/signals/tracker?limit=200","/signals/curve?days=90","/signals/options_curve?days=90","/signals/benchmark_curve?days=90","/admin/price_source","/edge/overview","/signals/options_gap?limit=500&threshold_pct=50"].map(p=>`/api${p}`);
+ 
+ test("actual mounted Performance + shell dispatch same-turn visible reads ahead of tapes without dropping or repeating GETs",async()=>{
+@@ -28,7 +29,7 @@
+   const firstFour=started.slice(0,4).map(r=>r.url);
+   for(let i=0;i<200;i++){
+    await act(async()=>{jest.advanceTimersByTime(50);await flush();});
+-   if(firstUsable===null&&el.textContent.includes("SIGNALS TRACKED")&&el.textContent.includes("7 TOTAL"))firstUsable=Date.now()-start;
++   if(firstUsable===null&&el.textContent.includes("SIGNALS TRACKED")&&el.textContent.includes("6 TOTAL"))firstUsable=Date.now()-start;
+   }
+   const pageCompletions=completed.filter(r=>pagePaths.includes(r.url));const summary={firstFour,firstUsable,allPageMs:Math.max(...pageCompletions.map(r=>r.at)),lastBackgroundMs:Math.max(...completed.filter(r=>isBackground(r.url)).map(r=>r.at)),allCompleteMs:Math.max(...completed.map(r=>r.at)),requests:started.length,unique:new Set(started.map(r=>r.url)).size,completed:completed.length,peak,bgPeak};
+   console.log("DISPLAY_ADMISSION_MOUNTED",JSON.stringify(summary));
+--- /dev/null
++++ b/frontend/src/components/PerformanceTrackerExactSynthetic.json
+@@ -0,0 +1,252 @@
++{
++  "ok": true,
++  "display_receipt": {
++    "display_only": true,
++    "basis": "RETAINED_SIGNAL_MARK_NOT_FILL",
++    "observed_at": "2026-10-09T01:00:00+00:00",
++    "status": "SAVED_SIGNAL_ROWS",
++    "market_time_verified": false,
++    "limit": 200,
++    "cache_status": "SAVED_CACHE_READ"
++  },
++  "rows": [
++    {
++      "ticker": "ZERO",
++      "first_seen_date": "2026-09-01",
++      "first_seen_price": 10,
++      "first_seen_price_source": "RECORDED_BASIS_UNVERIFIED",
++      "current_price": 10,
++      "gain_pct": 0.0,
++      "gain_abs": 0,
++      "peak_gain_pct": null,
++      "locked_return_pct": null,
++      "hold_state": "OPEN",
++      "recommended_hold_days": 45,
++      "hold_end_date": "2026-10-16",
++      "is_active": true,
++      "hold_basis": "RECORDED_OR_DEFAULT_CALENDAR_WINDOW_NOT_BROKER_POSITION",
++      "mark_receipt": {
++        "status": "SAVED_RECENT",
++        "source": "public",
++        "fetched_at": "2026-10-09T00:55:00+00:00",
++        "market_time_verified": false
++      },
++      "signals": [
++        "MOMENTUM_STACK"
++      ],
++      "signal_score": null,
++      "times_found": null,
++      "options_strategy": null,
++      "options_strike": null,
++      "options_type": "C",
++      "options_expiration": "2027-02-01",
++      "options_premium_at_entry": 1,
++      "options_iv_rank_at_entry": null,
++      "options_return_proxy_pct": 0.0,
++      "options_peak_return_pct": null,
++      "options_proxy_basis": "STATIC_DELTA_SENSITIVITY_NOT_OPTION_PRICE_OR_FILL",
++      "risk_level": null
++    },
++    {
++      "ticker": "EARLY",
++      "first_seen_date": "2026-10-01",
++      "first_seen_price": 10,
++      "first_seen_price_source": "RECORDED_BASIS_UNVERIFIED",
++      "current_price": 12,
++      "gain_pct": 20.0,
++      "gain_abs": 2,
++      "peak_gain_pct": null,
++      "locked_return_pct": null,
++      "hold_state": "OPEN",
++      "recommended_hold_days": 45,
++      "hold_end_date": "2026-11-15",
++      "is_active": true,
++      "hold_basis": "RECORDED_OR_DEFAULT_CALENDAR_WINDOW_NOT_BROKER_POSITION",
++      "mark_receipt": {
++        "status": "SAVED_RECENT",
++        "source": "public",
++        "fetched_at": "2026-10-09T00:55:00+00:00",
++        "market_time_verified": false
++      },
++      "signals": [
++        "MOMENTUM_STACK"
++      ],
++      "signal_score": null,
++      "times_found": null,
++      "options_strategy": null,
++      "options_strike": null,
++      "options_type": "C",
++      "options_expiration": "2026-10-09",
++      "options_premium_at_entry": 1,
++      "options_iv_rank_at_entry": null,
++      "options_return_proxy_pct": 100.0,
++      "options_peak_return_pct": null,
++      "options_proxy_basis": "STATIC_DELTA_SENSITIVITY_NOT_OPTION_PRICE_OR_FILL",
++      "risk_level": null
++    },
++    {
++      "ticker": "STALE",
++      "first_seen_date": "2026-06-01",
++      "first_seen_price": 10,
++      "first_seen_price_source": "RECORDED_BASIS_UNVERIFIED",
++      "current_price": 8,
++      "gain_pct": -20.0,
++      "gain_abs": -2,
++      "peak_gain_pct": null,
++      "locked_return_pct": null,
++      "hold_state": "EXPIRED",
++      "recommended_hold_days": 45,
++      "hold_end_date": "2026-07-16",
++      "is_active": false,
++      "hold_basis": "RECORDED_OR_DEFAULT_CALENDAR_WINDOW_NOT_BROKER_POSITION",
++      "mark_receipt": {
++        "status": "SAVED_STALE",
++        "source": "public",
++        "fetched_at": "2026-10-07T15:00:00+00:00",
++        "market_time_verified": false
++      },
++      "signals": [
++        "MOMENTUM_STACK"
++      ],
++      "signal_score": null,
++      "times_found": null,
++      "options_strategy": null,
++      "options_strike": null,
++      "options_type": "C",
++      "options_expiration": "2027-02-01",
++      "options_premium_at_entry": 1,
++      "options_iv_rank_at_entry": null,
++      "options_return_proxy_pct": null,
++      "options_peak_return_pct": null,
++      "options_proxy_basis": null,
++      "risk_level": null
++    },
++    {
++      "ticker": "DUP",
++      "first_seen_date": "2026-09-01",
++      "first_seen_price": 10,
++      "first_seen_price_source": "RECORDED_BASIS_UNVERIFIED",
++      "current_price": null,
++      "gain_pct": null,
++      "gain_abs": null,
++      "peak_gain_pct": null,
++      "locked_return_pct": null,
++      "hold_state": "UNKNOWN",
++      "recommended_hold_days": 45,
++      "hold_end_date": null,
++      "is_active": null,
++      "hold_basis": "RECORDED_OR_DEFAULT_CALENDAR_WINDOW_NOT_BROKER_POSITION",
++      "mark_receipt": {
++        "status": "UNVERIFIED",
++        "source": null,
++        "fetched_at": null,
++        "market_time_verified": false
++      },
++      "signals": [
++        "MOMENTUM_STACK"
++      ],
++      "signal_score": null,
++      "times_found": null,
++      "options_strategy": null,
++      "options_strike": null,
++      "options_type": "C",
++      "options_expiration": "2027-02-01",
++      "options_premium_at_entry": 1,
++      "options_iv_rank_at_entry": null,
++      "options_return_proxy_pct": null,
++      "options_peak_return_pct": null,
++      "options_proxy_basis": null,
++      "risk_level": null
++    },
++    {
++      "ticker": "DUP",
++      "first_seen_date": "2026-09-01",
++      "first_seen_price": 10,
++      "first_seen_price_source": "RECORDED_BASIS_UNVERIFIED",
++      "current_price": null,
++      "gain_pct": null,
++      "gain_abs": null,
++      "peak_gain_pct": null,
++      "locked_return_pct": null,
++      "hold_state": "UNKNOWN",
++      "recommended_hold_days": 45,
++      "hold_end_date": null,
++      "is_active": null,
++      "hold_basis": "RECORDED_OR_DEFAULT_CALENDAR_WINDOW_NOT_BROKER_POSITION",
++      "mark_receipt": {
++        "status": "UNVERIFIED",
++        "source": null,
++        "fetched_at": null,
++        "market_time_verified": false
++      },
++      "signals": [
++        "MOMENTUM_STACK"
++      ],
++      "signal_score": null,
++      "times_found": null,
++      "options_strategy": null,
++      "options_strike": null,
++      "options_type": "C",
++      "options_expiration": "2027-02-01",
++      "options_premium_at_entry": 1,
++      "options_iv_rank_at_entry": null,
++      "options_return_proxy_pct": null,
++      "options_peak_return_pct": null,
++      "options_proxy_basis": null,
++      "risk_level": null
++    },
++    {
++      "ticker": "MISS",
++      "first_seen_date": "2026-09-01",
++      "first_seen_price": 10,
++      "first_seen_price_source": "RECORDED_BASIS_UNVERIFIED",
++      "current_price": null,
++      "gain_pct": null,
++      "gain_abs": null,
++      "peak_gain_pct": null,
++      "locked_return_pct": null,
++      "hold_state": "OPEN",
++      "recommended_hold_days": 45,
++      "hold_end_date": "2026-10-16",
++      "is_active": true,
++      "hold_basis": "RECORDED_OR_DEFAULT_CALENDAR_WINDOW_NOT_BROKER_POSITION",
++      "mark_receipt": {
++        "status": "UNVERIFIED",
++        "source": null,
++        "fetched_at": null,
++        "market_time_verified": false
++      },
++      "signals": [
++        "MOMENTUM_STACK"
++      ],
++      "signal_score": null,
++      "times_found": null,
++      "options_strategy": null,
++      "options_strike": null,
++      "options_type": "C",
++      "options_expiration": "2027-02-01",
++      "options_premium_at_entry": 1,
++      "options_iv_rank_at_entry": null,
++      "options_return_proxy_pct": null,
++      "options_peak_return_pct": null,
++      "options_proxy_basis": null,
++      "risk_level": null
++    }
++  ],
++  "total": 6,
++  "tracked": 3,
++  "winners": 1,
++  "losers": 1,
++  "flat": 1,
++  "avg_gain_pct": 0.0,
++  "best": {
++    "ticker": "EARLY",
++    "gain_pct": 20.0
++  },
++  "worst": {
++    "ticker": "STALE",
++    "gain_pct": -20.0
++  },
++  "raw_rows": 6,
++  "excluded_invalid_symbol": 0
++}
