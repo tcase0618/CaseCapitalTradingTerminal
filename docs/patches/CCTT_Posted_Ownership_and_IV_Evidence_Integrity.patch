@@ -1,0 +1,609 @@
+diff --git a/backend/services/iv_history.py b/backend/services/iv_history.py
+--- a/backend/services/iv_history.py
++++ b/backend/services/iv_history.py
+@@ -11,6 +11,8 @@
+ import statistics
+ from datetime import datetime, timedelta, timezone
+ from typing import Any
++
++from numpy import bool_
+ 
+ from .db import get_db
+ 
+@@ -34,7 +36,14 @@
+         return None
+ 
+ 
++def _is_boolean_measurement(value: Any) -> bool:
++    # Raw JSON booleans and NumPy/pandas bool scalars are not observations.
++    return isinstance(value, (bool, bool_))
++
++
+ def _positive(value: Any) -> float | None:
++    if _is_boolean_measurement(value):
++        return None
+     try:
+         number = float(value)
+         return number if math.isfinite(number) and number > 0 else None
+diff --git a/backend/services/options_engine.py b/backend/services/options_engine.py
+--- a/backend/services/options_engine.py
++++ b/backend/services/options_engine.py
+@@ -94,6 +94,13 @@
+         return float(v)
+     except (TypeError, ValueError):
+         return default
++
++
++def _iv_measurement_float(value: Any, default: float = 0.0) -> float:
++    """Normalize measured underlying/strike/IV without converting bool to 1/0."""
++    if iv_history._is_boolean_measurement(value):
++        return default
++    return _safe_float(value, default)
+ 
+ 
+ def _days_to_expiration(expiration: Any, *, today: date | None = None) -> int | None:
+@@ -148,7 +155,7 @@
+             r = await client.get(f"{ALPACA_DATA_BASE}/v2/stocks/{ticker}/trades/latest", params={"feed": "iex"})
+         if r.status_code == 200:
+             trade = (r.json() or {}).get("trade") or {}
+-            price = _safe_float(trade.get("p"))
++            price = _iv_measurement_float(trade.get("p"))
+             if price > 0:
+                 return price
+     except Exception:
+@@ -169,10 +176,11 @@
+     try:
+         today = datetime.now(timezone.utc).date()
+         candidates = []
++        spot = _iv_measurement_float(spot)
+         for row in calls.to_dict("records"):
+             dte = (datetime.fromisoformat(str(row.get("expiration"))).date() - today).days
+-            strike = _safe_float(row.get("strike"))
+-            iv = _safe_float(row.get("impliedVolatility"))
++            strike = _iv_measurement_float(row.get("strike"))
++            iv = _iv_measurement_float(row.get("impliedVolatility"))
+             if 21 <= dte <= 45 and strike > 0 and iv > 0 and spot > 0 and abs(strike / spot - 1) <= .05:
+                 candidates.append((abs(dte - 30), abs(strike - spot), str(row.get("contractSymbol")), row))
+         if not candidates:
+@@ -201,7 +209,7 @@
+         import pandas as pd
+ 
+         ticker = ticker.upper()
+-        spot = _safe_float(spot_hint) or await _alpaca_stock_price(ticker)
++        spot = _iv_measurement_float(spot_hint) or await _alpaca_stock_price(ticker)
+         if not spot or spot <= 0:
+             return None
+         target_lo, target_hi = _option_expiration_target(catalyst_date, horizon=horizon)
+@@ -247,7 +255,7 @@
+                 "lastPrice": last,
+                 "bid": bid,
+                 "ask": ask,
+-                "impliedVolatility": _safe_float(snap.get("impliedVolatility")),
++                "impliedVolatility": _iv_measurement_float(snap.get("impliedVolatility")),
+                 "openInterest": _safe_int(snap.get("openInterest"), -1),
+                 "volume": _safe_int(daily.get("v") or trade.get("s") or 0),
+                 "flowVolumeObserved": _flow_count_observed(_safe_int(daily.get("v") or trade.get("s") or 0), daily.get("v")),
+@@ -364,7 +372,7 @@
+                 continue
+             symbol = item.get("symbol") or item.get("contractSymbol") or item.get("optionSymbol")
+             option_type = str(item.get("type") or item.get("optionType") or item.get("right") or "").upper()[:1]
+-            strike = _safe_float(item.get("strike") or item.get("strikePrice"))
++            strike = _iv_measurement_float(item.get("strike") or item.get("strikePrice"))
+             if not symbol or option_type not in {"C", "P"} or strike <= 0:
+                 continue
+             bid = _safe_float(item.get("bid") or item.get("bidPrice"))
+@@ -376,7 +384,7 @@
+                 "lastPrice": last,
+                 "bid": bid,
+                 "ask": ask,
+-                "impliedVolatility": _safe_float(item.get("impliedVolatility") or item.get("iv")),
++                "impliedVolatility": _iv_measurement_float(item.get("impliedVolatility") or item.get("iv")),
+                 "openInterest": _safe_int(item.get("openInterest") or item.get("oi"), -1),
+                 "volume": _safe_int(item.get("volume") or item.get("dayVolume")),
+                 "flowVolumeObserved": _flow_count_observed(_safe_int(item.get("volume") or item.get("dayVolume")), item.get("volume"), item.get("dayVolume")),
+@@ -399,12 +407,12 @@
+         calls, puts = df[df["type"] == "C"].copy(), df[df["type"] == "P"].copy()
+         if calls.empty and puts.empty:
+             return None
+-        spot = _safe_float(spot_hint)
++        spot = _iv_measurement_float(spot_hint)
+         if not spot:
+             quote_payload = await client.quotes([ticker.upper()])
+             quote_rows = quote_payload.get("quotes") or quote_payload.get("results") or quote_payload.get("data") or []
+             quote = quote_rows.get(ticker.upper(), {}) if isinstance(quote_rows, dict) else (quote_rows[0] if quote_rows else {})
+-            spot = _safe_float((quote or {}).get("lastPrice") or (quote or {}).get("price"))
++            spot = _iv_measurement_float((quote or {}).get("lastPrice") or (quote or {}).get("price"))
+         if spot <= 0:
+             return None
+         valid = df[df["impliedVolatility"] > 0]
+diff --git a/backend/services/performance_audit.py b/backend/services/performance_audit.py
+--- a/backend/services/performance_audit.py
++++ b/backend/services/performance_audit.py
+@@ -167,6 +167,7 @@
+             "equity_basis": equity["basis"],
+             "equity_multiple_account_basis": equity["multiple_account_basis"],
+             "equity_truncated": tf_truncated,
++            "equity_owner_coverage_status": equity["owner_coverage_status"],
+             "equity_shared_sell_claim_rows": equity["shared_sell_claim_rows"],
+             "equity_shared_sell_verified_rows": equity["shared_sell_verified_rows"],
+             "equity_shared_sell_excluded_rows": equity["shared_sell_excluded_rows"],
+diff --git a/backend/services/retained_performance.py b/backend/services/retained_performance.py
+--- a/backend/services/retained_performance.py
++++ b/backend/services/retained_performance.py
+@@ -277,14 +277,29 @@
+ 
+ def _summarize_posted(rows, prepared, *, truncated=False, shared_verified=frozenset(), receipt_status="NOT_REQUIRED"):
+     closed,shared_claim_rows,_,eligible=prepared
++    basis="SAVED_PUBLIC_POSTED_CLOSED_ROWS_NOT_CURRENT_ACCOUNT_RETURN"
++    if truncated:
++        # The omitted owner can claim the same buy/sell posting, so even a
++        # seemingly unique row within the returned window is not verified.
++        # Keep raw observed counts, but never present a measured zero or
++        # aggregate of claims whose ownership scope is incomplete.
++        return {"basis":basis,"total_records":len(rows),"closed_records":closed,
++                "closed_with_pct":None,"truncated":True,"distribution":None,
++                "by_regime":[],"multiple_account_basis":None,
++                "owner_coverage_status":"CAPPED_UNVERIFIED",
++                "shared_sell_claim_rows":shared_claim_rows,
++                "shared_sell_verified_rows":None,"shared_sell_excluded_rows":None,
++                "shared_sell_receipt_status":"OWNER_WINDOW_CAPPED",
++                "sample_sum_pct":None,"sample_net_cash_pnl":None}
+     vals=[];dollars=[];accounts=set();verified_rows=0
+     for _,k,_,_,pct,pnl,shared in eligible:
+         if shared and k not in shared_verified: continue
+         verified_rows+=shared
+         accounts.add(k[0]);vals.append(pct);dollars.append(pnl)
+-    return {"basis":"SAVED_PUBLIC_POSTED_CLOSED_ROWS_NOT_CURRENT_ACCOUNT_RETURN","total_records":len(rows),
++    return {"basis":basis,"total_records":len(rows),
+             "closed_records":closed,"closed_with_pct":len(vals) if len(accounts)<=1 else None,"truncated":truncated,
+             "distribution":distribution(vals) if len(accounts)<=1 else None,"by_regime":[],"multiple_account_basis":len(accounts)>1,
++            "owner_coverage_status":"RETAINED_WINDOW_NOT_CAPPED",
+             "shared_sell_claim_rows":shared_claim_rows,"shared_sell_verified_rows":verified_rows,"shared_sell_excluded_rows":shared_claim_rows-verified_rows,
+             "shared_sell_receipt_status":receipt_status,
+             "sample_sum_pct":round(sum(vals),4) if vals and len(accounts)==1 else None,
+@@ -299,6 +314,10 @@
+ 
+ async def posted_trade_evidence_from_db(db, rows, *, truncated=False, now=None):
+     prepared=_posted_candidates(rows)
++    if truncated:
++        # No receipt can certify ownership beyond the bounded read. Avoid
++        # redundant lot/posting reads when they cannot resolve the missing owner.
++        return _summarize_posted(rows,prepared,truncated=True)
+     _,shared_claim_rows,sells,eligible=prepared
+     shared=[(k,buy_ids,sale_ids) for _,k,buy_ids,sale_ids,_,_,is_shared in eligible if is_shared]
+     verified=set();status="NOT_REQUIRED" if not shared_claim_rows else "NO_ELIGIBLE_CLAIMS"
+diff --git a/backend/tests/test_iv_history.py b/backend/tests/test_iv_history.py
+--- a/backend/tests/test_iv_history.py
++++ b/backend/tests/test_iv_history.py
+@@ -5,6 +5,7 @@
+ import statistics
+ from types import SimpleNamespace
+ 
++import numpy as np
+ import pandas as pd
+ import pytest
+ 
+@@ -559,3 +560,165 @@
+     assert len(messages) == 1
+     assert "$ZERO" in messages[0]
+     assert "$UNKNOWN" not in messages[0] and "$MISSING" not in messages[0]
++
++
++# Boolean wire values are not measured prices/IVs. Normalization must not erase
++# this distinction before the retained history calculator sees the evidence.
++@pytest.mark.parametrize("value", [True, False, pytest.param(np.bool_(True), id="numpy-bool")])
++def test_boolean_current_iv_is_unknown_at_rank_and_absolute_label(value):
++    assert rank(history(), value)["iv_rank_history"]["status"] == "INVALID_CURRENT_IV"
++    assert iv_history.absolute_iv_label(value) == "UNKNOWN"
++
++
++def test_boolean_history_cannot_manufacture_observation_or_poison_earliest_day():
++    rows = history()
++    latest = rows[-1]
++    invalid = [*rows[:-1], {**latest, "atm_iv": True}]
++    assert rank(invalid) == rank(rows[:-1])
++    earlier = datetime.fromisoformat(latest["observed_at"]) - timedelta(hours=1)
++    poisoned = observation(earlier, True)
++    assert rank([poisoned, *rows]) == rank(rows)
++    strings = [{**r, "atm_iv": str(r["atm_iv"])} for r in rows]
++    assert rank(strings, ".4") == rank(rows, .4)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("field", ["atm_iv", "strike", "spot"])
++async def test_boolean_observe_inputs_do_not_read_prices_or_retained_store(monkeypatch, field):
++    calls = []
++    from services import pricer
++
++    async def forbidden_prices(*args, **kwargs):
++        calls.append("price")
++        return {}
++
++    def forbidden_store():
++        calls.append("store")
++        return SimpleNamespace(iv_history=Collection())
++
++    monkeypatch.setattr(pricer, "get_history", forbidden_prices)
++    monkeypatch.setattr(iv_history, "get_db", forbidden_store)
++    monkeypatch.setattr(iv_history, "_now", lambda: NOW)
++    args = dict(ticker="AAA", atm_iv=.4, provider=PROVIDER, feed=FEED,
++                expiration="2026-11-06", strike=1., spot=1.,
++                contract_symbol="AAA261106C00001000")
++    args[field] = True
++    result = await iv_history.observe_atm_iv(**args)
++    assert result["iv_rank_history"]["status"] == "INVALID_CURRENT_IV"
++    assert not calls
++
++
++@pytest.mark.asyncio
++async def test_boolean_realized_input_preserves_independent_rv_but_not_iv_spread(monkeypatch):
++    mock_prices(monkeypatch, price_history())
++    valid = await iv_history.realized_iv_metrics("AAA", ".4")
++    invalid = await iv_history.realized_iv_metrics("AAA", True)
++    assert invalid["rv_20"] == valid["rv_20"]
++    assert invalid["iv_rv"] is None
++    assert invalid["rv_history"]["current_iv"] is None
++    prices = price_history()
++    prices[sorted(prices)[-10]] = True
++    mock_prices(monkeypatch, prices)
++    unknown = await iv_history.realized_iv_metrics("AAA", .4)
++    assert unknown["rv_20"] is None and unknown["rv_history"]["status"] == "INVALID_PRICE_WINDOW"
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad_field", ["impliedVolatility", "strike", "spot"])
++async def test_historical_iv_selection_does_not_let_boolean_win_atm(monkeypatch, bad_field):
++    store = setup_store(monkeypatch)
++    class FixedDateTime(datetime):
++        @classmethod
++        def now(cls, tz=None):
++            return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
++    monkeypatch.setattr(options_engine, "datetime", FixedDateTime)
++    bad = {"contractSymbol": "bad", "strike": 1., "impliedVolatility": .8, "expiration": "2026-11-06"}
++    good = {"contractSymbol": "good", "strike": "1.02", "impliedVolatility": ".4", "expiration": "2026-11-06"}
++    spot = True if bad_field == "spot" else 1.
++    if bad_field != "spot":
++        bad[bad_field] = True
++    frame = pd.DataFrame([bad, good])
++    prior = frame.copy(deep=True)
++    result = await options_engine._historical_iv_metrics("AAA", frame, spot, PROVIDER, FEED)
++    if bad_field == "spot":
++        assert result["iv_rank_history"]["status"] == "NO_COMPARABLE_ATM_CONTRACT"
++        assert not store.rows
++    else:
++        assert len(store.rows) == 1
++        assert store.rows[0]["contract_symbol"] == "good"
++        assert store.rows[0]["atm_iv"] == .4
++    pd.testing.assert_frame_equal(frame, prior)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("provider", ["alpaca", "public"])
++@pytest.mark.parametrize("bad_field", ["iv", "strike", "spot"])
++async def test_provider_raw_boolean_never_becomes_measured_iv_strike_or_spot(monkeypatch, provider, bad_field):
++    from services import public_api
++    store = setup_store(monkeypatch)
++    class FixedDateTime(datetime):
++        @classmethod
++        def now(cls, tz=None):
++            return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
++    monkeypatch.setattr(options_engine, "datetime", FixedDateTime)
++    monkeypatch.setattr(options_engine, "_alpaca_options_configured", lambda: True)
++    monkeypatch.setattr(public_api, "configured", lambda: True)
++    expiry = "2026-11-06"
++    bad_symbol, good_symbol = "AAA261106C00001000", "AAA261106C00001020"
++    class HTTPClient:
++        def __init__(self, **kwargs): pass
++        async def __aenter__(self): return self
++        async def __aexit__(self, *args): pass
++
++    async def pages(client, ticker, params):
++        return {"snapshots": {
++            bad_symbol: {"impliedVolatility": True if bad_field == "iv" else .8, "latestQuote": {"bp": 1, "ap": 1.1, "t": NOW.isoformat()}},
++            good_symbol: {"impliedVolatility": ".4", "latestQuote": {"bp": 1, "ap": 1.1, "t": NOW.isoformat()}},
++        }}
++
++    class PublicClient:
++        async def option_expirations(self, ticker): return {"expirations": [expiry]}
++        async def option_chain(self, ticker, expiration):
++            return {"options": [
++                {"symbol": bad_symbol, "type": "CALL", "strike": True if bad_field == "strike" else 1.,
++                 "iv": True if bad_field == "iv" else .8, "bid": 1, "ask": 1.1, "expiration": expiry, "updatedAt": NOW.isoformat()},
++                {"symbol": good_symbol, "type": "CALL", "strike": "1.02", "iv": ".4", "bid": 1, "ask": 1.1, "expiration": expiry, "updatedAt": NOW.isoformat()},
++            ]}
++        async def quotes(self, symbols):
++            return {"quotes": [{"lastPrice": True}]}
++
++    monkeypatch.setattr(options_engine.httpx, "AsyncClient", HTTPClient)
++    monkeypatch.setattr(options_engine, "_alpaca_chain_page", pages)
++    async def no_spot(*args, **kwargs): return None
++    monkeypatch.setattr(options_engine, "_alpaca_stock_price", no_spot)
++    if provider == "alpaca" and bad_field == "strike":
++        pytest.skip("Alpaca strike comes from the OCC symbol, not a raw numeric field")
++    spot = True if bad_field == "spot" else "1"
++    chain = (await options_engine._fetch_alpaca_options_data("AAA", spot_hint=spot) if provider == "alpaca"
++             else await options_engine._fetch_public_options_data("AAA", spot_hint=spot, public_client=PublicClient()))
++    if bad_field == "spot":
++        assert chain is None and not store.rows
++    else:
++        assert chain is not None
++        assert chain["atm_iv"] == .4
++        assert chain["absolute_iv_label"] == "MODERATE"
++        assert chain["price"] == 1.
++        assert store.rows[0]["atm_iv"] == .4
++        assert store.rows[0]["contract_symbol"] == good_symbol
++        assert good_symbol in chain["calls"]["contractSymbol"].tolist()
++        if bad_field == "iv":
++            assert bad_symbol in chain["calls"]["contractSymbol"].tolist()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("raw,expected", [(True, None), ("1.25", 1.25)])
++async def test_alpaca_underlying_trade_boolean_not_measured_price(monkeypatch, raw, expected):
++    monkeypatch.setattr(options_engine, "_alpaca_options_configured", lambda: True)
++    class Client:
++        def __init__(self, **kwargs): pass
++        async def __aenter__(self): return self
++        async def __aexit__(self, *args): pass
++        async def get(self, *args, **kwargs):
++            return SimpleNamespace(status_code=200, json=lambda: {"trade": {"p": raw}})
++    monkeypatch.setattr(options_engine.httpx, "AsyncClient", Client)
++    assert await options_engine._alpaca_stock_price("AAA") == expected
+diff --git a/backend/tests/test_performance_audit_cash_scope.py b/backend/tests/test_performance_audit_cash_scope.py
+--- a/backend/tests/test_performance_audit_cash_scope.py
++++ b/backend/tests/test_performance_audit_cash_scope.py
+@@ -62,7 +62,9 @@
+     db_for(monkeypatch,[equity(1),equity(2)],[option(1),option(2)])
+     e=(await a.overview(limit=1))["realized_evidence"]
+     assert e["equity_truncated"] and e["options_truncated"]
+-    assert e["equity_records_with_realized_pct"]==1 and e["options_records_with_realized_dollars"]==1
++    assert e["equity_records_with_realized_pct"] is None and e["options_records_with_realized_dollars"]==1
++    assert e["equity_owner_coverage_status"]=="CAPPED_UNVERIFIED"
++    assert e["equity_posted_cash_pnl"] is None and e["equity_sum_realized_pct"] is None
+ 
+ def test_shared_sell_without_retained_allocation_cannot_certify_fifo_split():
+     rows=[equity(i,broker_exit_transaction_ids=["shared"]) for i in range(2)]
+diff --git a/backend/tests/test_posted_owner_coverage_j122.py b/backend/tests/test_posted_owner_coverage_j122.py
+new file mode 100644
+--- /dev/null
++++ b/backend/tests/test_posted_owner_coverage_j122.py
+@@ -0,0 +1,98 @@
++"""Capped owner windows cannot certify retained posted cash. Synthetic ASGI only."""
++from copy import deepcopy
++from datetime import datetime,timezone,timedelta
++import httpx
++import pytest
++import server
++from services import retained_performance as rp
++from test_performance_audit_cash_scope import equity
++from test_shared_sell_performance_truth_j102 import setup,fixture
++
++
++async def both(monkeypatch):
++    monkeypatch.setattr(server,"_auth_required",lambda:False)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),
++                                 base_url="http://test.invalid") as client:
++        a=await client.get("/api/performance/audit")
++        s=await client.get("/api/performance/summary")
++    assert a.status_code==s.status_code==200,(a.text,s.text)
++    return a.json(),s.json()
++
++
++def capped_rows(*, shared=False):
++    # Preordered exactly newest→oldest. Both shipped 2k/5k caps omit the
++    # last claimant, while the first apparent unique claimant is retained.
++    first=equity(1,ticker="AAA",submitted_at="2026-12-30T14:00:00Z")
++    old=deepcopy(first);old.update(client_order_id="older-claim",submitted_at="2026-12-01T14:00:00Z")
++    rows=[first]
++    if shared:
++        sibling=equity(2,ticker="AAA",broker_exit_transaction_ids=first["broker_exit_transaction_ids"],submitted_at="2026-12-30T13:00:00Z")
++        rows.append(sibling)
++    rows.extend(dict(status="OPEN",broker_base="unknown",submitted_at=(datetime(2026,12,30,12,tzinfo=timezone.utc)-timedelta(seconds=i)).isoformat())
++                for i in range(5000-len(rows)))
++    rows.append(old)
++    return rows
++
++
++def assert_capped(a,s,observed_claims):
++    audit=a["realized_evidence"];sample=s["proof"]["trades"]
++    assert audit["equity_truncated"] is True and sample["truncated"] is True
++    assert audit["equity_owner_coverage_status"]==sample["owner_coverage_status"]=="CAPPED_UNVERIFIED"
++    assert audit["equity_shared_sell_receipt_status"]==sample["shared_sell_receipt_status"]=="OWNER_WINDOW_CAPPED"
++    assert a["equity_execution"]["records"]==2000 and sample["total_records"]==5000
++    assert sample["closed_records"]==observed_claims and a["equity_execution"]["filled_or_closed_records"]==observed_claims
++    assert sample["closed_with_pct"] is None and sample["distribution"] is None
++    assert audit["equity_records_with_realized_pct"] is None
++    assert audit["equity_posted_cash_pnl"] is None and audit["equity_sum_realized_pct"] is None
++    assert sample["sample_net_cash_pnl"] is None and sample["sample_sum_pct"] is None
++    assert sample["multiple_account_basis"] is None and audit["equity_multiple_account_basis"] is None
++    assert sample["shared_sell_verified_rows"] is None and sample["shared_sell_excluded_rows"] is None
++    assert audit["equity_shared_sell_verified_rows"] is None and audit["equity_shared_sell_excluded_rows"] is None
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("shared",[False,True])
++async def test_both_shipped_routes_capped_hidden_owner_never_verified(monkeypatch,shared):
++    rows=capped_rows(shared=shared);before=deepcopy(rows)
++    db=setup(monkeypatch,rows)
++    a,s=await both(monkeypatch)
++    assert rows==before
++    assert_capped(a,s,2 if shared else 1)
++    assert s["proof"]["trades"]["shared_sell_claim_rows"]==(2 if shared else 0)
++    assert a["realized_evidence"]["equity_shared_sell_claim_rows"]==(2 if shared else 0)
++    assert db.public_accounting_lots.calls==db.public_accounting_transactions.calls==[]
++    for collection in vars(db).values():
++        collection.update_one.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("kind",["unique","shared","zero","conflict"])
++async def test_uncapped_valid_and_unknown_outcomes_preserved(monkeypatch,kind):
++    lots=[];cash=[]
++    if kind=="shared":
++        trades,lots,cash=fixture()
++    elif kind=="unique":
++        trades=[equity(1,ticker="AAA")]
++    elif kind=="conflict":
++        trades=[equity(1),equity(2,broker_entry_transaction_ids=["buy1"])]
++    else:
++        trades=[]
++    db=setup(monkeypatch,trades,lots,cash)
++    a,s=await both(monkeypatch)
++    r=a["realized_evidence"];t=s["proof"]["trades"]
++    assert t["owner_coverage_status"]==r["equity_owner_coverage_status"]=="RETAINED_WINDOW_NOT_CAPPED"
++    assert t["truncated"] is False and r["equity_truncated"] is False
++    count={"unique":1,"shared":2,"zero":0,"conflict":0}[kind]
++    net={"unique":1,"shared":3,"zero":None,"conflict":None}[kind]
++    assert t["closed_with_pct"]==r["equity_records_with_realized_pct"]==count
++    assert t["sample_net_cash_pnl"]==r["equity_posted_cash_pnl"]==net
++    assert t["distribution"]["n"]==count
++    assert len(db.public_accounting_lots.calls)==len(db.public_accounting_transactions.calls)==(2 if kind=="shared" else 0)
++
++
++def test_pure_capped_projection_preserves_observed_claims_and_no_measurement():
++    rows=[equity(1),equity(2,broker_exit_transaction_ids=["sell1"])]
++    result=rp.posted_trade_evidence(rows,truncated=True)
++    assert result["total_records"]==result["closed_records"]==result["shared_sell_claim_rows"]==2
++    assert result["closed_with_pct"] is result["distribution"] is result["sample_net_cash_pnl"] is None
++    assert result["owner_coverage_status"]=="CAPPED_UNVERIFIED"
+diff --git a/frontend/src/components/PerformanceDisplay.test.jsx b/frontend/src/components/PerformanceDisplay.test.jsx
+--- a/frontend/src/components/PerformanceDisplay.test.jsx
++++ b/frontend/src/components/PerformanceDisplay.test.jsx
+@@ -397,3 +397,73 @@
+  await renderPage();expect(scorePane()).toBeNull();
+  expect(scoreReads()).toHaveLength(1);
+ });
++
++const postedTradeFixture = (overrides={}) => ({
++  basis:"SAVED_PUBLIC_POSTED_CLOSED_ROWS_NOT_CURRENT_ACCOUNT_RETURN", total_records:4, closed_records:2,
++  closed_with_pct:2, truncated:false, distribution:{n:2,avg_pct:4.5,wins:1,losses:1,flat:0},
++  multiple_account_basis:false,shared_sell_claim_rows:0,shared_sell_verified_rows:0,shared_sell_excluded_rows:0,
++  shared_sell_receipt_status:"NOT_REQUIRED",...overrides,
++});
++const postedCard = () => Array.from(container.querySelectorAll("section")).find(x=>x.querySelector("h2")?.textContent==="PUBLIC POSTED CLOSED-TRADE SAMPLE");
++const mountPosted = async trades => {
++ axios.get.mockImplementation(url=>{const data=fixture(url);if(url.includes("/performance/summary"))data.proof.trades=trades;return Promise.resolve({data});});
++ await renderPage();
++};
++const cardMetric=(label)=>Array.from(postedCard().querySelectorAll("div")).find(x=>x.textContent===label)?.nextElementSibling?.textContent;
++
++test("legacy capped ownership window cannot display apparently measured win/loss or mean", async()=>{
++ await mountPosted(postedTradeFixture({truncated:true,total_records:2000,closed_records:137,closed_with_pct:2}));
++ expect(postedCard().textContent).toMatch(/owner.*capped/i);
++ expect(cardMetric("MEASURED / CLOSED RECORDS")).toBe("— / 137");
++ expect(cardMetric("AVG CLOSED ROW")).toBe("—");
++ expect(cardMetric("W / L / FLAT")).toBe("—");
++ expect(axios.get).toHaveBeenCalledTimes(9);expect(axios.post).not.toHaveBeenCalled();
++});
++test("new capped receipt preserves raw bounded closed and owner counts, not verified outcomes", async()=>{
++ await mountPosted(postedTradeFixture({truncated:true,owner_coverage_status:"CAPPED_UNVERIFIED",total_records:2000,closed_records:137,closed_with_pct:null,distribution:null,multiple_account_basis:null,shared_sell_claim_rows:3,shared_sell_verified_rows:null,shared_sell_excluded_rows:null,shared_sell_receipt_status:"OWNER_WINDOW_CAPPED"}));
++ expect(postedCard().textContent).toMatch(/owner.*capped/i);
++ expect(postedCard().textContent).toContain("2000");
++ expect(postedCard().textContent).toContain("137");
++ expect(cardMetric("MEASURED / CLOSED RECORDS")).toBe("— / 137");
++ expect(cardMetric("AVG CLOSED ROW")).toBe("—");
++ expect(cardMetric("W / L / FLAT")).toBe("—");
++});
++test("uncapped same-basis valid retained rows preserve measured numbers", async()=>{
++ await mountPosted(postedTradeFixture({owner_coverage_status:"RETAINED_WINDOW_NOT_CAPPED"}));
++ expect(cardMetric("MEASURED / CLOSED RECORDS")).toBe("2 / 2");
++ expect(cardMetric("AVG CLOSED ROW")).toBe("+4.5%");
++ expect(cardMetric("W / L / FLAT")).toBe("1 / 1 / 0");
++ expect(postedCard().textContent).not.toMatch(/owner.*capped/i);
++});
++test("contradictory explicit owner coverage or wrong basis cannot publish measured claims", async()=>{
++ await mountPosted(postedTradeFixture({owner_coverage_status:"CAPPED_UNVERIFIED",truncated:false}));
++ expect(cardMetric("AVG CLOSED ROW")).toBe("—");
++ expect(cardMetric("W / L / FLAT")).toBe("—");
++});
++test("unknown owner coverage must not render malformed raw counts or distribution", async()=>{
++ await mountPosted(postedTradeFixture({truncated:undefined,closed_records:"2",closed_with_pct:2,distribution:{n:2,avg_pct:99,wins:2,losses:0,flat:0}}));
++ expect(cardMetric("MEASURED / CLOSED RECORDS")).toBe("— / —");
++ expect(cardMetric("AVG CLOSED ROW")).toBe("—");
++ expect(cardMetric("W / L / FLAT")).toBe("—");
++});
++
++const ownerFixtures=require("./PostedOwnershipFixture.json");
++test.each([
++ ["baseline capped","baseline","capped","— / 1","—","—",true],
++ ["baseline shared capped","baseline","capped_shared","— / 2","—","—",true],
++ ["new capped","candidate","capped","— / 1","—","—",true],
++ ["new shared capped","candidate","capped_shared","— / 2","—","—",true],
++ ["new valid unique","candidate","unique","1 / 1","+10.0%","1 / 0 / 0",false],
++ ["new valid shared","candidate","shared","2 / 2","+10.0%","2 / 0 / 0",false],
++ ["new valid empty","candidate","empty","0 / 0","—","—",false],
++ ["new conflicting claims","candidate","conflict","0 / 2","—","—",false],
++])("actual saved producer response %s preserves exact scope",async(_label,kind,key,measured,average,wlf,capped)=>{
++ axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("/performance/summary")?ownerFixtures[kind][key]:fixture(url)}));
++ await renderPage();
++ expect(cardMetric("MEASURED / CLOSED RECORDS")).toBe(measured);
++ expect(cardMetric("AVG CLOSED ROW")).toBe(average);
++ expect(cardMetric("W / L / FLAT")).toBe(wlf);
++ if(capped){expect(postedCard().textContent).toContain("Owner window capped");expect(postedCard().textContent).toContain("5000 retained trade records");}
++ else expect(postedCard().textContent).not.toContain("Owner window capped");
++ expect(axios.get).toHaveBeenCalledTimes(9);expect(axios.post).not.toHaveBeenCalled();
++});
+diff --git a/frontend/src/components/PerformancePage.jsx b/frontend/src/components/PerformancePage.jsx
+--- a/frontend/src/components/PerformancePage.jsx
++++ b/frontend/src/components/PerformancePage.jsx
+@@ -126,6 +126,7 @@
+   const signals = savedSignals && Array.isArray(perf.signals) ? perf.signals.filter(x=>x && typeof x.combo==="string") : [];
+   const options = verifiedSummary && perf.options?.status==="SAVED_FIELD_COUNTS_ONLY" ? perf.options : {};
+   const proof = verifiedSummary ? perf.proof : null;
++  const posted = postedTradeSample(proof?.trades);
+   const fwd = verifiedBacktest && Array.isArray(backtest.forward) ? backtest.forward.filter(x=>x && typeof x.combo==="string") : [];
+   const syn = verifiedBacktest && Array.isArray(backtest.synthetic) ? backtest.synthetic.filter(x=>x && typeof x.combo==="string") : [];
+ 
+@@ -188,11 +189,15 @@
+           "Performance summary unavailable or legacy/unverified."}
+       </div>
+       <Card title="PUBLIC POSTED CLOSED-TRADE SAMPLE">
+-        <div style={{color:muted,padding:10,fontSize:12}}>Saved cash-reconciled closed rows only; not current account return, not a portfolio-weighted return. Other brokers and unverified receipts excluded.</div>
++        <div style={{color:muted,padding:10,fontSize:12}}>Saved cash-reconciled closed rows only when ownership is verified within the retained window; not current account return, not a portfolio-weighted return. Other brokers and unverified receipts excluded.</div>
++        {perfRead.error && <div role="note" style={{color:"#fbbf24",padding:"0 10px"}}>Last read failed; previous saved evidence may be outdated.</div>}
++        {posted.capped && <div role="note" style={{color:"#fbbf24",padding:"0 10px"}}>Owner window capped; ownership and duplicate claims outside this retained window are unverified. Cash, return and win/loss measurements withheld.</div>}
++        {!posted.capped && posted.unknown && <div role="note" style={{color:muted,padding:"0 10px"}}>Closed-trade ownership or outcome evidence unavailable or unverified; no measured outcome inferred.</div>}
++        {posted.total!==null && <div style={{color:muted,padding:"0 10px",fontSize:11}}>{posted.total} retained trade records · {posted.closed} raw closed records · {posted.shared??"—"} shared-sale claim rows in the returned window (not verified ownership).</div>}
+         <div style={{display:"flex",gap:22,flexWrap:"wrap",padding:10}}>
+-          <Metric label="MEASURED / CLOSED RECORDS" value={`${proof?.trades?.closed_with_pct ?? "—"} / ${proof?.trades?.closed_records ?? "—"}`} color={muted}/>
+-          <Metric label="AVG CLOSED ROW" value={pctText(proof?.trades?.distribution?.avg_pct)} color={pctColor(proof?.trades?.distribution?.avg_pct)}/>
+-          <Metric label="W / L / FLAT" value={proof?.trades?.distribution?.n ? `${proof.trades.distribution.wins} / ${proof.trades.distribution.losses} / ${proof.trades.distribution.flat}` : "—"} color={muted}/>
++          <Metric label="MEASURED / CLOSED RECORDS" value={`${posted.measured ?? "—"} / ${posted.closed ?? "—"}`} color={muted}/>
++          <Metric label="AVG CLOSED ROW" value={pctText(posted.dist?.avg_pct)} color={pctColor(posted.dist?.avg_pct)}/>
++          <Metric label="W / L / FLAT" value={posted.dist?.n ? `${posted.dist.wins} / ${posted.dist.losses} / ${posted.dist.flat}` : "—"} color={muted}/>
+         </div>
+       </Card>
+ 
+@@ -701,6 +706,26 @@
+   );
+ }
+ 
++// A bounded record count is not a complete ownership check. Older servers
++// returned measured metrics even with truncated:true; do not display them.
++function postedTradeSample(t) {
++  const unknown={total:null,closed:null,shared:null,measured:null,dist:null,capped:false,unknown:true};
++  const count=v=>Number.isSafeInteger(v)&&v>=0;
++  if(!t||typeof t!=="object"||Array.isArray(t)||t.basis!=="SAVED_PUBLIC_POSTED_CLOSED_ROWS_NOT_CURRENT_ACCOUNT_RETURN")return unknown;
++  const capped=t.truncated===true||t.owner_coverage_status==="CAPPED_UNVERIFIED"||t.shared_sell_receipt_status==="OWNER_WINDOW_CAPPED";
++  const validCounts=count(t.total_records)&&count(t.closed_records)&&t.closed_records<=t.total_records;
++  const raw={...unknown,capped,total:validCounts?t.total_records:null,closed:validCounts?t.closed_records:null,
++    shared:validCounts&&count(t.shared_sell_claim_rows)&&t.shared_sell_claim_rows<=t.closed_records?t.shared_sell_claim_rows:null};
++  // Explicit false on old exact-basis responses retains the existing uncapped path.
++  const uncapped=t.truncated===false&&(t.owner_coverage_status===undefined||t.owner_coverage_status==="RETAINED_WINDOW_NOT_CAPPED");
++  if(capped||!uncapped||!validCounts||t.multiple_account_basis!==false||!count(t.closed_with_pct)||t.closed_with_pct>t.closed_records)return raw;
++  const d=t.distribution;
++  if(!d||typeof d!=="object"||Array.isArray(d)||d.n!==t.closed_with_pct||
++    ![d.wins,d.losses,d.flat].every(count)||d.wins+d.losses+d.flat!==d.n||
++    (d.n===0?d.avg_pct!==null:!Number.isFinite(d.avg_pct)))return raw;
++  return {...raw,measured:t.closed_with_pct,dist:d,unknown:false};
++}
++
+ function Metric({ label, value, color }) {
+   return (
+     <div>
+diff --git a/frontend/src/components/PostedOwnershipFixture.json b/frontend/src/components/PostedOwnershipFixture.json
+new file mode 100644
+--- /dev/null
++++ b/frontend/src/components/PostedOwnershipFixture.json
+@@ -0,0 +1 @@
++{"baseline":{"capped":{"ok":true,"display_receipt":{"basis":"RETAINED_GRADED_SIGNAL_OBSERVATIONS_NOT_FILLS","display_only":true,"observed_at":"2026-12-26T18:00:00+00:00","status":"SAVED_SAMPLE","sample_limit":5000,"examined":0,"truncated":false,"valid_identities":0,"synthetic_excluded":0},"signals":[],"options":{"status":"SAVED_FIELD_COUNTS_ONLY","examined":0,"truncated":false,"by_strategy":[],"by_crush_risk":[]},"proof":{"latest_regime":null,"latest_scan_tags":{},"forward":{"7d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"30d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"90d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}}},"signals_30d":[],"trades":{"basis":"SAVED_PUBLIC_POSTED_CLOSED_ROWS_NOT_CURRENT_ACCOUNT_RETURN","total_records":5000,"closed_records":1,"closed_with_pct":1,"truncated":true,"distribution":{"n":1,"avg_pct":10.0,"median_pct":10.0,"expectancy_pct":10.0,"wins":1,"losses":0,"flat":0,"win_rate_pct":100.0,"best_pct":10,"worst_pct":10,"sharpe":{"value":null,"n":1,"reason":"not_an_independent_period_return_series"}},"by_regime":[],"multiple_account_basis":false,"shared_sell_claim_rows":0,"shared_sell_verified_rows":0,"shared_sell_excluded_rows":0,"shared_sell_receipt_status":"NOT_REQUIRED","sample_sum_pct":10,"sample_net_cash_pnl":1},"notes":["Saved research observations, not trades. Exact-session close source is retained metadata, not independent price verification.","No matched SPY entry-time basis. Alpha and Sharpe unavailable. Original signal tags require matching immutable scan evidence.","Mature coverage and actual measured counts differ; repeated symbols and overlapping holding periods are not independent trials."]}},"capped_shared":{"ok":true,"display_receipt":{"basis":"RETAINED_GRADED_SIGNAL_OBSERVATIONS_NOT_FILLS","display_only":true,"observed_at":"2026-12-26T18:00:00+00:00","status":"SAVED_SAMPLE","sample_limit":5000,"examined":0,"truncated":false,"valid_identities":0,"synthetic_excluded":0},"signals":[],"options":{"status":"SAVED_FIELD_COUNTS_ONLY","examined":0,"truncated":false,"by_strategy":[],"by_crush_risk":[]},"proof":{"latest_regime":null,"latest_scan_tags":{},"forward":{"7d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"30d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"90d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}}},"signals_30d":[],"trades":{"basis":"SAVED_PUBLIC_POSTED_CLOSED_ROWS_NOT_CURRENT_ACCOUNT_RETURN","total_records":5000,"closed_records":2,"closed_with_pct":0,"truncated":true,"distribution":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"by_regime":[],"multiple_account_basis":false,"shared_sell_claim_rows":2,"shared_sell_verified_rows":0,"shared_sell_excluded_rows":2,"shared_sell_receipt_status":"RETAINED_RECEIPTS_CHECKED","sample_sum_pct":null,"sample_net_cash_pnl":null},"notes":["Saved research observations, not trades. Exact-session close source is retained metadata, not independent price verification.","No matched SPY entry-time basis. Alpha and Sharpe unavailable. Original signal tags require matching immutable scan evidence.","Mature coverage and actual measured counts differ; repeated symbols and overlapping holding periods are not independent trials."]}}},"candidate":{"capped":{"ok":true,"display_receipt":{"basis":"RETAINED_GRADED_SIGNAL_OBSERVATIONS_NOT_FILLS","display_only":true,"observed_at":"2026-12-26T18:00:00+00:00","status":"SAVED_SAMPLE","sample_limit":5000,"examined":0,"truncated":false,"valid_identities":0,"synthetic_excluded":0},"signals":[],"options":{"status":"SAVED_FIELD_COUNTS_ONLY","examined":0,"truncated":false,"by_strategy":[],"by_crush_risk":[]},"proof":{"latest_regime":null,"latest_scan_tags":{},"forward":{"7d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"30d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"90d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}}},"signals_30d":[],"trades":{"basis":"SAVED_PUBLIC_POSTED_CLOSED_ROWS_NOT_CURRENT_ACCOUNT_RETURN","total_records":5000,"closed_records":1,"closed_with_pct":null,"truncated":true,"distribution":null,"by_regime":[],"multiple_account_basis":null,"owner_coverage_status":"CAPPED_UNVERIFIED","shared_sell_claim_rows":0,"shared_sell_verified_rows":null,"shared_sell_excluded_rows":null,"shared_sell_receipt_status":"OWNER_WINDOW_CAPPED","sample_sum_pct":null,"sample_net_cash_pnl":null},"notes":["Saved research observations, not trades. Exact-session close source is retained metadata, not independent price verification.","No matched SPY entry-time basis. Alpha and Sharpe unavailable. Original signal tags require matching immutable scan evidence.","Mature coverage and actual measured counts differ; repeated symbols and overlapping holding periods are not independent trials."]}},"capped_shared":{"ok":true,"display_receipt":{"basis":"RETAINED_GRADED_SIGNAL_OBSERVATIONS_NOT_FILLS","display_only":true,"observed_at":"2026-12-26T18:00:00+00:00","status":"SAVED_SAMPLE","sample_limit":5000,"examined":0,"truncated":false,"valid_identities":0,"synthetic_excluded":0},"signals":[],"options":{"status":"SAVED_FIELD_COUNTS_ONLY","examined":0,"truncated":false,"by_strategy":[],"by_crush_risk":[]},"proof":{"latest_regime":null,"latest_scan_tags":{},"forward":{"7d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"30d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"90d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}}},"signals_30d":[],"trades":{"basis":"SAVED_PUBLIC_POSTED_CLOSED_ROWS_NOT_CURRENT_ACCOUNT_RETURN","total_records":5000,"closed_records":2,"closed_with_pct":null,"truncated":true,"distribution":null,"by_regime":[],"multiple_account_basis":null,"owner_coverage_status":"CAPPED_UNVERIFIED","shared_sell_claim_rows":2,"shared_sell_verified_rows":null,"shared_sell_excluded_rows":null,"shared_sell_receipt_status":"OWNER_WINDOW_CAPPED","sample_sum_pct":null,"sample_net_cash_pnl":null},"notes":["Saved research observations, not trades. Exact-session close source is retained metadata, not independent price verification.","No matched SPY entry-time basis. Alpha and Sharpe unavailable. Original signal tags require matching immutable scan evidence.","Mature coverage and actual measured counts differ; repeated symbols and overlapping holding periods are not independent trials."]}},"unique":{"ok":true,"display_receipt":{"basis":"RETAINED_GRADED_SIGNAL_OBSERVATIONS_NOT_FILLS","display_only":true,"observed_at":"2026-12-26T18:00:00+00:00","status":"SAVED_SAMPLE","sample_limit":5000,"examined":0,"truncated":false,"valid_identities":0,"synthetic_excluded":0},"signals":[],"options":{"status":"SAVED_FIELD_COUNTS_ONLY","examined":0,"truncated":false,"by_strategy":[],"by_crush_risk":[]},"proof":{"latest_regime":null,"latest_scan_tags":{},"forward":{"7d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"30d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"90d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}}},"signals_30d":[],"trades":{"basis":"SAVED_PUBLIC_POSTED_CLOSED_ROWS_NOT_CURRENT_ACCOUNT_RETURN","total_records":1,"closed_records":1,"closed_with_pct":1,"truncated":false,"distribution":{"n":1,"avg_pct":10.0,"median_pct":10.0,"expectancy_pct":10.0,"wins":1,"losses":0,"flat":0,"win_rate_pct":100.0,"best_pct":10,"worst_pct":10,"sharpe":{"value":null,"n":1,"reason":"not_an_independent_period_return_series"}},"by_regime":[],"multiple_account_basis":false,"owner_coverage_status":"RETAINED_WINDOW_NOT_CAPPED","shared_sell_claim_rows":0,"shared_sell_verified_rows":0,"shared_sell_excluded_rows":0,"shared_sell_receipt_status":"NOT_REQUIRED","sample_sum_pct":10,"sample_net_cash_pnl":1},"notes":["Saved research observations, not trades. Exact-session close source is retained metadata, not independent price verification.","No matched SPY entry-time basis. Alpha and Sharpe unavailable. Original signal tags require matching immutable scan evidence.","Mature coverage and actual measured counts differ; repeated symbols and overlapping holding periods are not independent trials."]}},"shared":{"ok":true,"display_receipt":{"basis":"RETAINED_GRADED_SIGNAL_OBSERVATIONS_NOT_FILLS","display_only":true,"observed_at":"2026-12-26T18:00:00+00:00","status":"SAVED_SAMPLE","sample_limit":5000,"examined":0,"truncated":false,"valid_identities":0,"synthetic_excluded":0},"signals":[],"options":{"status":"SAVED_FIELD_COUNTS_ONLY","examined":0,"truncated":false,"by_strategy":[],"by_crush_risk":[]},"proof":{"latest_regime":null,"latest_scan_tags":{},"forward":{"7d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"30d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"90d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}}},"signals_30d":[],"trades":{"basis":"SAVED_PUBLIC_POSTED_CLOSED_ROWS_NOT_CURRENT_ACCOUNT_RETURN","total_records":2,"closed_records":2,"closed_with_pct":2,"truncated":false,"distribution":{"n":2,"avg_pct":10.0,"median_pct":10.0,"expectancy_pct":10.0,"wins":2,"losses":0,"flat":0,"win_rate_pct":100.0,"best_pct":10,"worst_pct":10,"sharpe":{"value":null,"n":2,"reason":"not_an_independent_period_return_series"}},"by_regime":[],"multiple_account_basis":false,"owner_coverage_status":"RETAINED_WINDOW_NOT_CAPPED","shared_sell_claim_rows":2,"shared_sell_verified_rows":2,"shared_sell_excluded_rows":0,"shared_sell_receipt_status":"RETAINED_RECEIPTS_CHECKED","sample_sum_pct":20,"sample_net_cash_pnl":3},"notes":["Saved research observations, not trades. Exact-session close source is retained metadata, not independent price verification.","No matched SPY entry-time basis. Alpha and Sharpe unavailable. Original signal tags require matching immutable scan evidence.","Mature coverage and actual measured counts differ; repeated symbols and overlapping holding periods are not independent trials."]}},"empty":{"ok":true,"display_receipt":{"basis":"RETAINED_GRADED_SIGNAL_OBSERVATIONS_NOT_FILLS","display_only":true,"observed_at":"2026-12-26T18:00:00+00:00","status":"SAVED_SAMPLE","sample_limit":5000,"examined":0,"truncated":false,"valid_identities":0,"synthetic_excluded":0},"signals":[],"options":{"status":"SAVED_FIELD_COUNTS_ONLY","examined":0,"truncated":false,"by_strategy":[],"by_crush_risk":[]},"proof":{"latest_regime":null,"latest_scan_tags":{},"forward":{"7d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"30d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"90d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}}},"signals_30d":[],"trades":{"basis":"SAVED_PUBLIC_POSTED_CLOSED_ROWS_NOT_CURRENT_ACCOUNT_RETURN","total_records":0,"closed_records":0,"closed_with_pct":0,"truncated":false,"distribution":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"by_regime":[],"multiple_account_basis":false,"owner_coverage_status":"RETAINED_WINDOW_NOT_CAPPED","shared_sell_claim_rows":0,"shared_sell_verified_rows":0,"shared_sell_excluded_rows":0,"shared_sell_receipt_status":"NOT_REQUIRED","sample_sum_pct":null,"sample_net_cash_pnl":null},"notes":["Saved research observations, not trades. Exact-session close source is retained metadata, not independent price verification.","No matched SPY entry-time basis. Alpha and Sharpe unavailable. Original signal tags require matching immutable scan evidence.","Mature coverage and actual measured counts differ; repeated symbols and overlapping holding periods are not independent trials."]}},"conflict":{"ok":true,"display_receipt":{"basis":"RETAINED_GRADED_SIGNAL_OBSERVATIONS_NOT_FILLS","display_only":true,"observed_at":"2026-12-26T18:00:00+00:00","status":"SAVED_SAMPLE","sample_limit":5000,"examined":0,"truncated":false,"valid_identities":0,"synthetic_excluded":0},"signals":[],"options":{"status":"SAVED_FIELD_COUNTS_ONLY","examined":0,"truncated":false,"by_strategy":[],"by_crush_risk":[]},"proof":{"latest_regime":null,"latest_scan_tags":{},"forward":{"7d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"30d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}},"90d":{"terminal":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"spy":null,"alpha_vs_spy":null,"coverage":{"eligible_n":0,"terminal_n":0,"ungraded_n":0,"unbound_signal_n":0,"spy_n":null,"alpha_n":null}}},"signals_30d":[],"trades":{"basis":"SAVED_PUBLIC_POSTED_CLOSED_ROWS_NOT_CURRENT_ACCOUNT_RETURN","total_records":2,"closed_records":2,"closed_with_pct":0,"truncated":false,"distribution":{"n":0,"avg_pct":null,"median_pct":null,"expectancy_pct":null,"wins":0,"losses":0,"flat":0,"win_rate_pct":null,"best_pct":null,"worst_pct":null,"sharpe":{"value":null,"n":0,"reason":"not_an_independent_period_return_series"}},"by_regime":[],"multiple_account_basis":false,"owner_coverage_status":"RETAINED_WINDOW_NOT_CAPPED","shared_sell_claim_rows":0,"shared_sell_verified_rows":0,"shared_sell_excluded_rows":0,"shared_sell_receipt_status":"NOT_REQUIRED","sample_sum_pct":null,"sample_net_cash_pnl":null},"notes":["Saved research observations, not trades. Exact-session close source is retained metadata, not independent price verification.","No matched SPY entry-time basis. Alpha and Sharpe unavailable. Original signal tags require matching immutable scan evidence.","Mature coverage and actual measured counts differ; repeated symbols and overlapping holding periods are not independent trials."]}}}}
