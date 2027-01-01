@@ -1,0 +1,532 @@
+--- a/backend/services/options_desk.py
++++ b/backend/services/options_desk.py
+@@ -1610,24 +1610,58 @@
+ 
+ 
+ async def display_candidate_snapshot() -> dict[str, Any]:
+-    """Read the retained queue only. Never run a scan, normalize qualification, or write.
+-
+-    An empty collection is not a retained successful zero-result build: the
+-    existing producer deletes the queue before inserting and saves no empty receipt.
++    """Bounded retained evidence only; never refresh, qualify, or write.
++
++    Preserve the raw queue's identity/overflow guard. Score and scan-clock
++    evidence are independent: an invalid score or failed clock read cannot
++    hide otherwise valid saved rows or grant current execution readiness.
+     """
++    now = datetime.now(timezone.utc)
++
+     def instant(value):
+-        dt = _parse_dt(value)
+-        return dt if dt is not None and dt.tzinfo is not None else None
++        dt = _parse_dt(value) if isinstance(value, str) else None
++        return dt if dt is not None and dt.tzinfo is not None and dt <= now else None
++
++    def saved_score(value):
++        try:
++            return value if type(value) in (int, float) and math.isfinite(value) else None
++        except OverflowError:
++            return None
+ 
+     status = "UNAVAILABLE"
+     rows = []
+     latest = cached = generated = None
+     summary = {key: None for key in _summary([])}
++    queue_read = scan_read = "NOT_ATTEMPTED"
++    ranking = "UNAVAILABLE"
++    missing_scores = None
++    raw = None
+     try:
+         db = get_db()
+-        raw = await db.options_desk_candidates.find({}, {"_id": 0}).sort("pm_score", -1).to_list(101)
+-        scan = await db.scan_results.find_one({}, {"_id": 0, "finished_at": 1}, sort=[("finished_at", -1)])
+-        latest = (scan or {}).get("finished_at")
++    except Exception:
++        logger.warning("Retained options display database unavailable")
++        db = None
++    if db is not None:
++        try:
++            raw = await db.options_desk_candidates.retained_options_display_rows()
++            queue_read = "OBSERVED" if isinstance(raw, list) else "MALFORMED"
++        except Exception:
++            queue_read = "FAILED"
++            logger.warning("Retained options candidate rows unavailable")
++        try:
++            refs = await db.scan_results.retained_options_display_scan()
++            if isinstance(refs, list) and len(refs) <= 1:
++                if refs and instant(refs[0]):
++                    latest, scan_read = refs[0], "OBSERVED"
++                else:
++                    scan_read = "MALFORMED" if refs else "NO_RETAINED_SCAN"
++            else:
++                scan_read = "MALFORMED"
++        except Exception:
++            scan_read = "FAILED"
++            logger.warning("Retained options latest scan unavailable")
++
++    if queue_read == "OBSERVED":
+         if not raw:
+             status = "NO_RETAINED_ROWS"
+         elif len(raw) > 100 or any(
+@@ -1640,31 +1674,43 @@
+         else:
+             scans = [instant(row.get("scan_finished_at")) for row in raw]
+             times = [instant(row.get("generated_at")) for row in raw]
+-            if None in scans or None in times or not instant(latest) or any(t < a for t, a in zip(times, scans)):
++            if None in scans or None in times or any(t < a for t, a in zip(times, scans)):
+                 status = "UNVERIFIED_SCAN"
+             elif len(set(scans)) != 1:
+                 status = "MIXED_SCAN"
+             else:
+                 cached = raw[0]["scan_finished_at"]
+                 generated = raw[times.index(max(times))]["generated_at"]
+-                status = "RETAINED_MATCH" if scans[0] == instant(latest) else "RETAINED_STALE"
+-            rows = [{**row, "saved_manual_fire_ready": row.get("manual_fire_ready"),
+-                     "manual_fire_ready": None, "display_only": True} for row in raw]
++                current = instant(latest)
++                status = ("UNVERIFIED_SCAN" if current is None or scans[0] > current else
++                          "RETAINED_MATCH" if scans[0] == current else "RETAINED_STALE")
++            routes = {"OPTION", "BOTH", "EQUITY", "PASS", "WATCH", "REJECT"}
++            for row in raw:
++                route = row.get("route")
++                rows.append({**{k: v for k, v in row.items() if k != "_id"}, "pm_score": saved_score(row.get("pm_score")),
++                             "route": route if isinstance(route, str) and route in routes else None,
++                             "saved_manual_fire_ready": row.get("manual_fire_ready") if type(row.get("manual_fire_ready")) is bool else None,
++                             "manual_fire_ready": None, "display_only": True})
++            missing_scores = sum(row["pm_score"] is None for row in rows)
++            ranking = "PARTIAL" if missing_scores else "VERIFIED"
++            # Stable descending numeric rank; missing/malformed scores last.
++            rows.sort(key=lambda row: (row["pm_score"] is not None, row["pm_score"] or 0), reverse=True)
+             summary = _summary(rows)
+-            # Saved decision evidence is not a fresh execution qualification.
++            if any(row["route"] is None for row in rows):
++                for key in ("equity", "option", "both", "pass", "routed", "contract_selected"):
++                    summary[key] = None
+             for key in ("ready", "execution_grade", "blocked"):
+                 summary[key] = None
+-    except Exception:
+-        logger.warning("Retained options candidate snapshot unavailable")
+-        rows = []
+-        summary = {key: None for key in _summary([])}
+-        status = "UNAVAILABLE"
++    elif queue_read == "MALFORMED":
++        status = "UNVERIFIED_ROWS"
+     return {
+         "generated_at": generated,
+         "scan_finished_at": cached,
+         "snapshot_receipt": {"status": status, "display_only": True,
+                              "latest_scan_finished_at": latest,
+                              "retained_scan_finished_at": cached,
++                             "queue_read": queue_read, "scan_read": scan_read,
++                             "ranking_status": ranking, "unknown_score_rows": missing_scores,
+                              "observed_at": _now()},
+         "summary": summary,
+         "candidates": rows,
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -1074,6 +1074,33 @@
+             rows=await conn.fetch(
+                 f"select payload from cc_collection_snapshots where collection=$1 and ({predicate}) "
+                 f"offset ${len(params)-1} limit ${len(params)}",*params)
++        return [_decode_payload(row) for row in rows]
++
++    async def retained_options_display_rows(self):
++        """Bounded raw saved queue; never sort untrusted scores or initialize storage."""
++        if self.name != "options_desk_candidates" or not schema_ready() or _pool is None:
++            raise RuntimeError("Retained options display unavailable")
++        pool = _pool
++        _read_stats["reads"] += 1
++        async with pool.acquire() as conn:
++            rows = await conn.fetch(
++                "select payload from cc_collection_snapshots where collection=$1 order by doc_key limit 101",
++                self.name,
++            )
++        return [_decode_payload(row) for row in rows]
++
++    async def retained_options_display_scan(self):
++        """Independent passive scan reference; a failed clock must not erase rows."""
++        if self.name != "scan_results" or not schema_ready() or _pool is None:
++            raise RuntimeError("Retained options scan unavailable")
++        pool = _pool
++        _read_stats["reads"] += 1
++        async with pool.acquire() as conn:
++            rows = await conn.fetch(
++                "select s.payload->'finished_at' as payload from cc_collection_snapshots s "
++                "where s.collection=$1 order by s.payload->>'finished_at' desc nulls last limit 1",
++                self.name,
++            )
+         return [_decode_payload(row) for row in rows]
+ 
+     async def retained_options_replay_window(self):
+--- a/backend/tests/test_options_display_snapshot.py
++++ b/backend/tests/test_options_display_snapshot.py
+@@ -24,12 +24,8 @@
+ async def test_display_reads_do_not_refresh_or_requalify(monkeypatch,endpoint,rows,latest,expected):
+     rows=deepcopy(rows)
+     original=deepcopy(rows)
+-    query=Mock()
+-    query.sort.return_value=query
+-    query.to_list=AsyncMock(return_value=rows)
+-    coll=Mock()
+-    coll.find.return_value=query
+-    scan=SimpleNamespace(find_one=AsyncMock(return_value={"finished_at":latest} if latest else None))
++    coll=SimpleNamespace(retained_options_display_rows=AsyncMock(return_value=rows))
++    scan=SimpleNamespace(retained_options_display_scan=AsyncMock(return_value=[latest] if latest else []))
+     monkeypatch.setattr(desk,"get_db",lambda:SimpleNamespace(options_desk_candidates=coll,scan_results=scan))
+     build=AsyncMock(return_value={"refreshed":True})
+     normalize=Mock(side_effect=AssertionError("display must not requalify"))
+@@ -45,7 +41,8 @@
+     assert rows==original
+     build.assert_not_awaited()
+     normalize.assert_not_called()
+-    assert [call[0] for call in coll.mock_calls]==["find","find().sort","find().to_list"]
++    coll.retained_options_display_rows.assert_awaited_once_with()
++    scan.retained_options_display_scan.assert_awaited_once_with()
+ 
+ @pytest.mark.asyncio
+ async def test_internal_candidate_refresh_unchanged(monkeypatch):
+--- /dev/null
++++ b/backend/tests/test_postgres_options_display_j176.py
+@@ -0,0 +1,79 @@
++"""Real local PG -> existing GETs: corrupted ranking and independent clock faults."""
++import json
++import os
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import httpx
++import pytest
++import server
++from services import postgres_store as pg, options_desk as desk
++from test_postgres_retained_review_j151 import isolated_table
++
++SCAN="2026-12-24T17:00:00Z"
++GEN="2026-12-24T17:01:00Z"
++def row(i,score,**kw):
++    return {"ticker":f"TEST{i}","candidate_id":f"id{i}","route":"OPTION",
++            "manual_fire_ready":True,"scan_finished_at":SCAN,"generated_at":GEN,
++            "instrument":{},"pm_score":score,**kw}
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++@pytest.mark.parametrize("case",["mixed_scores","clock_fault","valid","scalar","overflow","duplicate","future","malformed_route"])
++async def test_actual_saved_queue(monkeypatch,case):
++    docs = [row(1,74),row(2,92),row(3,0)]
++    latest = SCAN
++    if case=="mixed_scores":
++        docs += [row(4, "99"),row(5, []),row(6, {"value":88}),row(7,True),row(8,None)]
++    if case=="scalar": docs.append("broken saved document")
++    if case=="overflow": docs = [row(i, i) for i in range(101)]
++    if case=="duplicate": docs.append(row(4,91,candidate_id="id2"))
++    if case=="future": latest="2099-01-01T00:00:00Z"
++    if case=="malformed_route": docs.append(row(4,81,route={}))
++    rows=[("options_desk_candidates",r) for r in docs]+[("scan_results",{"finished_at":latest})]
++    async with isolated_table(monkeypatch,rows) as pool:
++        class Denied(pg.PostgresCollection):
++            async def _read(self,*a,**kw):
++                async with pool.acquire() as conn:
++                    await conn.fetch("select cast('fixture denied' as integer)")
++            async def retained_options_display_scan(self):
++                await self._read()
++        db=SimpleNamespace(options_desk_candidates=pg.PostgresCollection("options_desk_candidates"),
++            scan_results=(Denied if case=="clock_fault" else pg.PostgresCollection)("scan_results"))
++        monkeypatch.setattr(desk,"get_db",lambda:db)
++        monkeypatch.setattr(server,"_auth_required",lambda:False)
++        build=AsyncMock(side_effect=AssertionError("no live qualification"))
++        monkeypatch.setattr(desk,"build_candidates",build)
++        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://fixture.invalid") as client:
++            response=await client.get("/api/options_desk/candidates")
++            other=await client.get("/api/portfolio_manager/options/latest")
++        assert response.status_code==other.status_code==200
++        result=response.json(); alternate=other.json()
++        assert result["candidates"]==alternate["candidates"]
++        assert not pool.held
++        assert pool.acquisitions == 4
++        build.assert_not_awaited()
++        receipt=result["snapshot_receipt"]
++        assert result["summary"]["ready"] is None
++        assert all(r["manual_fire_ready"] is None and r["display_only"] for r in result["candidates"])
++        if case in ("scalar","overflow","duplicate"):
++            assert receipt["status"]=="UNVERIFIED_ROWS" and not result["candidates"]
++            assert result["summary"]["total"] is None
++        elif case=="mixed_scores":
++            assert receipt["ranking_status"]=="PARTIAL" and receipt["unknown_score_rows"]==5
++            assert receipt["status"]=="RETAINED_MATCH"
++            assert [r["pm_score"] for r in result["candidates"]]==[92,74,0,None,None,None,None,None]
++            assert result["summary"]["total"]==8
++        elif case in ("clock_fault","future"):
++            assert receipt["status"]=="UNVERIFIED_SCAN" and receipt["scan_read"]==("FAILED" if case=="clock_fault" else "MALFORMED")
++            assert result["scan_finished_at"]==SCAN and result["summary"]["total"]==3
++            assert result["candidates"][0]["ticker"]=="TEST2"
++        elif case=="malformed_route":
++            assert result["summary"]["total"]==4 and result["summary"]["option"] is None
++            assert result["candidates"][1]["route"] is None
++        else:
++            assert receipt["status"]=="RETAINED_MATCH" and receipt["ranking_status"]=="VERIFIED"
++            assert [r["pm_score"] for r in result["candidates"]]==[92,74,0]
++        dest=os.getenv("CCTT_J176_SYNTHETIC_DIR")
++        if dest and case in ("mixed_scores","clock_fault"):
++            Path(dest,f"OptionsDeskJ176_{case}.json").write_text(json.dumps(result,indent=2)+"\n")
+--- /dev/null
++++ b/frontend/src/components/OptionsDeskJ176_clock_fault.json
+@@ -0,0 +1,65 @@
++{
++  "generated_at": "2026-12-24T17:01:00Z",
++  "scan_finished_at": "2026-12-24T17:00:00Z",
++  "snapshot_receipt": {
++    "status": "UNVERIFIED_SCAN",
++    "display_only": true,
++    "latest_scan_finished_at": null,
++    "retained_scan_finished_at": "2026-12-24T17:00:00Z",
++    "queue_read": "OBSERVED",
++    "scan_read": "FAILED",
++    "ranking_status": "VERIFIED",
++    "unknown_score_rows": 0,
++    "observed_at": "2027-01-01T21:02:40.985025+00:00"
++  },
++  "summary": {
++    "total": 3,
++    "equity": 0,
++    "option": 3,
++    "both": 0,
++    "pass": 0,
++    "ready": null,
++    "routed": 3,
++    "contract_selected": 0,
++    "execution_grade": null,
++    "blocked": null
++  },
++  "candidates": [
++    {
++      "route": "OPTION",
++      "ticker": "TEST2",
++      "pm_score": 92,
++      "instrument": {},
++      "candidate_id": "id2",
++      "generated_at": "2026-12-24T17:01:00Z",
++      "scan_finished_at": "2026-12-24T17:00:00Z",
++      "manual_fire_ready": null,
++      "saved_manual_fire_ready": true,
++      "display_only": true
++    },
++    {
++      "route": "OPTION",
++      "ticker": "TEST1",
++      "pm_score": 74,
++      "instrument": {},
++      "candidate_id": "id1",
++      "generated_at": "2026-12-24T17:01:00Z",
++      "scan_finished_at": "2026-12-24T17:00:00Z",
++      "manual_fire_ready": null,
++      "saved_manual_fire_ready": true,
++      "display_only": true
++    },
++    {
++      "route": "OPTION",
++      "ticker": "TEST3",
++      "pm_score": 0,
++      "instrument": {},
++      "candidate_id": "id3",
++      "generated_at": "2026-12-24T17:01:00Z",
++      "scan_finished_at": "2026-12-24T17:00:00Z",
++      "manual_fire_ready": null,
++      "saved_manual_fire_ready": true,
++      "display_only": true
++    }
++  ]
++}
+--- /dev/null
++++ b/frontend/src/components/OptionsDeskJ176_mixed_scores.json
+@@ -0,0 +1,125 @@
++{
++  "generated_at": "2026-12-24T17:01:00Z",
++  "scan_finished_at": "2026-12-24T17:00:00Z",
++  "snapshot_receipt": {
++    "status": "RETAINED_MATCH",
++    "display_only": true,
++    "latest_scan_finished_at": "2026-12-24T17:00:00Z",
++    "retained_scan_finished_at": "2026-12-24T17:00:00Z",
++    "queue_read": "OBSERVED",
++    "scan_read": "OBSERVED",
++    "ranking_status": "PARTIAL",
++    "unknown_score_rows": 5,
++    "observed_at": "2027-01-01T21:02:40.934187+00:00"
++  },
++  "summary": {
++    "total": 8,
++    "equity": 0,
++    "option": 8,
++    "both": 0,
++    "pass": 0,
++    "ready": null,
++    "routed": 8,
++    "contract_selected": 0,
++    "execution_grade": null,
++    "blocked": null
++  },
++  "candidates": [
++    {
++      "route": "OPTION",
++      "ticker": "TEST2",
++      "pm_score": 92,
++      "instrument": {},
++      "candidate_id": "id2",
++      "generated_at": "2026-12-24T17:01:00Z",
++      "scan_finished_at": "2026-12-24T17:00:00Z",
++      "manual_fire_ready": null,
++      "saved_manual_fire_ready": true,
++      "display_only": true
++    },
++    {
++      "route": "OPTION",
++      "ticker": "TEST1",
++      "pm_score": 74,
++      "instrument": {},
++      "candidate_id": "id1",
++      "generated_at": "2026-12-24T17:01:00Z",
++      "scan_finished_at": "2026-12-24T17:00:00Z",
++      "manual_fire_ready": null,
++      "saved_manual_fire_ready": true,
++      "display_only": true
++    },
++    {
++      "route": "OPTION",
++      "ticker": "TEST3",
++      "pm_score": 0,
++      "instrument": {},
++      "candidate_id": "id3",
++      "generated_at": "2026-12-24T17:01:00Z",
++      "scan_finished_at": "2026-12-24T17:00:00Z",
++      "manual_fire_ready": null,
++      "saved_manual_fire_ready": true,
++      "display_only": true
++    },
++    {
++      "route": "OPTION",
++      "ticker": "TEST4",
++      "pm_score": null,
++      "instrument": {},
++      "candidate_id": "id4",
++      "generated_at": "2026-12-24T17:01:00Z",
++      "scan_finished_at": "2026-12-24T17:00:00Z",
++      "manual_fire_ready": null,
++      "saved_manual_fire_ready": true,
++      "display_only": true
++    },
++    {
++      "route": "OPTION",
++      "ticker": "TEST5",
++      "pm_score": null,
++      "instrument": {},
++      "candidate_id": "id5",
++      "generated_at": "2026-12-24T17:01:00Z",
++      "scan_finished_at": "2026-12-24T17:00:00Z",
++      "manual_fire_ready": null,
++      "saved_manual_fire_ready": true,
++      "display_only": true
++    },
++    {
++      "route": "OPTION",
++      "ticker": "TEST6",
++      "pm_score": null,
++      "instrument": {},
++      "candidate_id": "id6",
++      "generated_at": "2026-12-24T17:01:00Z",
++      "scan_finished_at": "2026-12-24T17:00:00Z",
++      "manual_fire_ready": null,
++      "saved_manual_fire_ready": true,
++      "display_only": true
++    },
++    {
++      "route": "OPTION",
++      "ticker": "TEST7",
++      "pm_score": null,
++      "instrument": {},
++      "candidate_id": "id7",
++      "generated_at": "2026-12-24T17:01:00Z",
++      "scan_finished_at": "2026-12-24T17:00:00Z",
++      "manual_fire_ready": null,
++      "saved_manual_fire_ready": true,
++      "display_only": true
++    },
++    {
++      "route": "OPTION",
++      "ticker": "TEST8",
++      "pm_score": null,
++      "instrument": {},
++      "candidate_id": "id8",
++      "generated_at": "2026-12-24T17:01:00Z",
++      "scan_finished_at": "2026-12-24T17:00:00Z",
++      "manual_fire_ready": null,
++      "saved_manual_fire_ready": true,
++      "display_only": true
++    }
++  ]
++}
+--- a/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
++++ b/frontend/src/components/OptionsDeskOwnedAudit.test.jsx
+@@ -1,3 +1,5 @@
++import mixedQueue from "./OptionsDeskJ176_mixed_scores.json";
++import failedQueueClock from "./OptionsDeskJ176_clock_fault.json";
+ import React, { act } from "react";
+ import { createRoot } from "react-dom/client";
+ import axios from "axios";
+@@ -847,3 +849,12 @@
+   expect(axios.post.mock.calls.map(([url])=>url)).toEqual(["/api/options_desk/candidates/refresh"]);
+   } finally { confirmation.mockRestore(); }
+ });
++
++test.each([[mixedQueue,"PARTIAL SAVED RANKING · 5 scores unavailable"],[failedQueueClock,"LATEST SCAN UNVERIFIED · FAILED"]])("actual isolated PG queue keeps valid saved rows and labels independent faults",async(packet,notice)=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.endsWith("/candidates")?packet:fixture(url)}));
++  await mount();
++  expect(container.textContent).toContain(notice);
++  expect(container.textContent).toContain("TEST2");
++  expect(container.textContent).toContain("READY: UNKNOWN");
++  expect(axios.post).not.toHaveBeenCalled();
++});
+--- a/frontend/src/components/OptionsDeskPage.jsx
++++ b/frontend/src/components/OptionsDeskPage.jsx
+@@ -261,6 +261,8 @@
+       <style>{optionsResponsiveCss}</style>
+       <DisplayFreshness updatedAt={display.states["/options_desk/candidates"]?.updatedAt} data={candidates} error={display.states["/options_desk/candidates"]?.error} refreshing={display.refreshing} onRefresh={load} />
+       {savedQueue && <div role="status" style={notice}>RETAINED QUEUE · {deskLabel(candidates.snapshot_receipt.status)||"UNKNOWN"} · {validObservedAt(candidates.generated_at)?candidates.generated_at:"SCAN TIME UNKNOWN"} · Saved evidence only. Use REFRESH CANDIDATES for a fresh ticket.</div>}
++      {savedQueue && candidates.snapshot_receipt.ranking_status === "PARTIAL" && <div role="status" style={notice}>PARTIAL SAVED RANKING · {validCount(candidates.snapshot_receipt.unknown_score_rows) ? candidates.snapshot_receipt.unknown_score_rows : "UNKNOWN"} scores unavailable. Saved rows remain visible; no current qualification.</div>}
++      {savedQueue && ["FAILED","MALFORMED","NO_RETAINED_SCAN"].includes(candidates.snapshot_receipt.scan_read) && <div role="status" style={notice}>LATEST SCAN UNVERIFIED · {deskLabel(candidates.snapshot_receipt.scan_read)} · Saved rows remain visible.</div>}
+       {displayLoading && <div role="status" style={messageBox}>Loading options display...</div>}
+       <div style={notice}>
+         OPTIONS DESK / PAPER ACCOUNT INTENDED. PM ROUTES THE EXPRESSION. EQUITY TRADE FLOOR IS SEPARATE. PAPER ROUTE MUST BE VERIFIED.
+--- a/frontend/src/components/TradeJournalDisplay.test.jsx
++++ b/frontend/src/components/TradeJournalDisplay.test.jsx
+@@ -1,3 +1,5 @@
++import mixedQueue from "./OptionsDeskJ176_mixed_scores.json";
++import failedQueueClock from "./OptionsDeskJ176_clock_fault.json";
+ import React, { act } from "react";
+ import { createRoot } from "react-dom/client";
+ import axios from "axios";
+@@ -290,3 +292,14 @@
+   }
+   expect(axios.get).toHaveBeenCalledTimes(3);
+ });
++
++test.each([[mixedQueue,"PARTIAL SAVED RANKING · 5 scores unavailable"],[failedQueueClock,"LATEST SCAN UNVERIFIED · FAILED"]])("actual isolated PG saved queue remains visible with independent uncertainty",async(packet,notice)=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("trade_journal")?savedJournal():url.endsWith("/orders")?optionOrders:packet}));
++  await act(async()=>{root.render(<TradeJournalView/>);await flush()});
++  await click("OPTIONS");
++  expect(container.textContent).toContain(notice);
++  expect(container.textContent).toContain("$TEST2");
++  expect(container.textContent).toContain("SAVED ONLY");
++  expect(container.textContent).not.toContain("No options candidates returned.");
++  expect(axios.get).toHaveBeenCalledTimes(3);
++});
+--- a/frontend/src/components/TradeJournalPage.jsx
++++ b/frontend/src/components/TradeJournalPage.jsx
+@@ -440,6 +440,9 @@
+       </Card>
+       <Card title="OPTIONS PM DECISION CAPSULES">
+         {data?.receipt?.display_only && <div role="status">RETAINED QUEUE · {data.receipt.status} · Saved evidence only.</div>}
++        {data?.receipt?.display_only && data.receipt.ranking_status === "PARTIAL" && <div role="status">PARTIAL SAVED RANKING · {Number.isInteger(data.receipt.unknown_score_rows) && data.receipt.unknown_score_rows >= 0 ? data.receipt.unknown_score_rows : "UNKNOWN"} scores unavailable. Saved rows remain visible; no current qualification.</div>}
++        {data?.receipt?.display_only && ["FAILED","MALFORMED","NO_RETAINED_SCAN"].includes(data.receipt.scan_read) && <div role="status">LATEST SCAN UNVERIFIED · {data.receipt.scan_read} · Saved rows remain visible.</div>}
++
+         {data?.candidates != null && status.candidates !== "READY" && <div role="status">{sourceNotice(status.candidates, true, "Candidate")}</div>}
+         <DataTable minWidth={1060}
+           head={["TICKER", "ROUTE", "STRATEGY", "PM", "R/R", "RISK", "READY", "LESSON"]}
