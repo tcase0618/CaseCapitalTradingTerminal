@@ -1,0 +1,360 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -877,7 +877,7 @@
+ async def desktop_diagnostics():
+     """Single fast desktop readiness payload for startup + Settings diagnostics."""
+     from services import integration_status as integration_svc, pricer
+-    from services import system_health as health_svc
++    from services import system_health as health_svc, infrastructure_receipts
+ 
+     generated_at = datetime.now(timezone.utc).isoformat()
+     async def _status_probe():
+@@ -990,6 +990,7 @@
+     return {
+         "ok": core_ready,
+         "readiness_basis": "TERMINAL_DATA_LOADED_ONLY",
++        "infrastructure_receipts": infrastructure_receipts.view(),
+         "generated_at": generated_at,
+         "app": {
+             "name": "CaseCapitalTradingTerminal",
+--- a/backend/services/event_write_metrics.py
++++ b/backend/services/event_write_metrics.py
+@@ -236,6 +236,9 @@
+ 
+ async def publish_interval():
+     receipt=_meter.flush()
++    from . import infrastructure_receipts
++    try: infrastructure_receipts.publish_events(receipt)
++    except Exception: pass
+     try:
+         if not logger.isEnabledFor(logging.INFO):
+             with _meter._lock:_meter.dropped_intervals+=1
+--- /dev/null
++++ b/backend/services/infrastructure_receipts.py
+@@ -0,0 +1,133 @@
++"""Compact process-local scheduled observations for passive diagnostics.
++
++No new storage, database, provider or logging work on a display read.
++Unknown/unpublished/expired observations cannot become measured zeros.
++"""
++from datetime import datetime, timezone
++import os
++from threading import Lock
++from copy import deepcopy
++
++MAX_AGE_SECONDS = 180
++MAX_SAFE = 2**53-1
++BASIS = "PROCESS_LOCAL_SCHEDULED_OBSERVATIONS_ONLY"
++_lock = Lock()
++_pid = os.getpid()
++_latest = {}
++
++
++def _reset():
++    global _lock, _pid, _latest
++    _lock=Lock();_pid=os.getpid();_latest={}
++
++
++if hasattr(os, "register_at_fork"):
++    os.register_at_fork(after_in_child=_reset)
++
++
++def _count(n):
++    return type(n) is int and 0 <= n <= MAX_SAFE
++
++
++def _stamp(v):
++    if not isinstance(v,str) or "T" not in v or len(v)>40:
++        return None
++    try:
++        t=datetime.fromisoformat(v.replace("Z","+00:00"))
++        return t if t.tzinfo is not None else None
++    except (ValueError,OverflowError):
++        return None
++
++
++def _now():
++    return datetime.now(timezone.utc)
++
++
++def _store(key, value):
++    with _lock:
++        if _pid == os.getpid():
++            _latest[key]=value
++
++
++def _unknown(at):
++    return {"state":"UNVERIFIED","observed_at":at.isoformat()}
++
++
++def publish_storage(raw):
++    """Store bounded root reserve and backup metadata only, not raw host paths."""
++    now=_now()
++    out=_unknown(now)
++    try:
++        at=_stamp(raw.get("observed_at"))
++        if at is None or at>now:
++            raise ValueError
++        paths=raw["paths"]; root=paths["root"]; free=root["available_bytes"]; total=root["total_bytes"]
++        if not _count(free) or not _count(total) or not 0<=free<=total or total==0:
++            raise ValueError
++        status=raw["status"]
++        if status not in ("OBSERVED","PARTIAL","WARNING","CRITICAL"):
++            raise ValueError
++        out={"state":status,"observed_at":at.isoformat(),"root_available_bytes":free,"root_total_bytes":total}
++        groups=raw.get("storage_float",{}).get("groups",[])
++        group=None
++        if isinstance(groups,list) and len(groups)<=3:
++            matching=[g for g in groups if isinstance(g,dict) and isinstance(g.get("paths"),list) and "root" in g["paths"]]
++            if len(matching)==1: group=matching[0]
++        if group:
++            target=group.get("advisory_before_next_backup_bytes"); gap=group.get("bytes_needed_to_reach_advisory_target")
++            lower=group.get("target_is_lower_bound")
++            if group.get("available_bytes")==free and group.get("total_bytes")==total and _count(target) and target>0 and _count(gap) and gap==max(0,target-free) and type(lower) is bool:
++                out.update(advisory_target_bytes=target,advisory_gap_bytes=gap,target_is_lower_bound=lower)
++        b=raw.get("backup_completion")
++        if isinstance(b,dict):
++            completion=b.get("status"); stamp=_stamp(b.get("last_success_at"))
++            if completion in ("RECENT","STALE") and stamp is not None and stamp<=at:
++                age=(at-stamp).total_seconds()
++                if (completion=="RECENT")==(age<=26*3600):
++                    out.update(backup_status=completion,last_backup_at=stamp.isoformat())
++            elif completion in ("MISSING","UNVERIFIED") and b.get("last_success_at") is None:
++                out["backup_status"]=completion
++    except (KeyError,TypeError,ValueError,AttributeError,OverflowError):
++        out=_unknown(now)
++    _store("storage",out)
++
++
++def publish_events(raw):
++    now=_now();out=_unknown(now)
++    try:
++        start=_stamp(raw.get("interval_start")); end=_stamp(raw.get("interval_end"))
++        if start is None or end is None or not start<=end<=now or raw.get("basis")!="ACKNOWLEDGED_COMMITTED_RUNTIME_EVENT_SERIALIZED_JSON_UTF8_NOT_DISK_BYTES":
++            raise ValueError
++        if not _count(raw.get("sequence")) or raw["sequence"]<1 or not _count(raw.get("metric_errors")) or not _count(raw.get("dropped_intervals")):
++            raise ValueError
++        from .event_write_metrics import KNOWN_COLLECTIONS
++        events=raw["events"]
++        if not isinstance(events,dict) or len(events)>len(KNOWN_COLLECTIONS)+1:raise ValueError
++        totals={k:0 for k in ("attempts","committed","serialized_utf8_bytes","confirmed_no_event","ack_unverified","failed_or_commit_unverified")}
++        for key,row in events.items():
++            if key not in KNOWN_COLLECTIONS and key!="OTHER" or not isinstance(row,dict):raise ValueError
++            values={k:row.get(k,0) for k in totals}
++            if not all(_count(n) for n in values.values()) or values["attempts"]<1 or values["attempts"]!=sum(values[k] for k in ("committed","confirmed_no_event","ack_unverified","failed_or_commit_unverified")) or (values["committed"]==0 and values["serialized_utf8_bytes"]!=0):raise ValueError
++            for k,n in values.items():totals[k]+=n
++        if not all(_count(n) for n in totals.values()):raise ValueError
++        out={"state":"PARTIAL" if raw["metric_errors"] or totals["ack_unverified"] or totals["failed_or_commit_unverified"] else "OBSERVED",
++             "observed_at":end.isoformat(),"interval_start":start.isoformat(),"sequence":raw["sequence"],
++             "metric_errors":raw["metric_errors"],"dropped_intervals":raw["dropped_intervals"],**totals}
++    except (KeyError,TypeError,ValueError,AttributeError,OverflowError):
++        out=_unknown(now)
++    _store("events",out)
++
++
++def view(*,now=None):
++    checked=now or _now()
++    with _lock:
++        cache=deepcopy(_latest) if _pid==os.getpid() else {}
++    out={"basis":BASIS,"observed_at":checked.isoformat(),"execution_authority":False}
++    for key in ("storage","events"):
++        r=cache.get(key)
++        if not r:out[key]={"state":"UNPUBLISHED","observed_at":None};continue
++        at=_stamp(r.get("observed_at"))
++        if at is None or at>checked:out[key]={"state":"UNVERIFIED","observed_at":None}
++        elif (checked-at).total_seconds()>MAX_AGE_SECONDS:out[key]={"state":"STALE","observed_at":at.isoformat()}
++        else:out[key]=r
++    return out
+--- a/backend/services/storage_watchdog.py
++++ b/backend/services/storage_watchdog.py
+@@ -239,6 +239,9 @@
+         receipt=await asyncio.wait_for(asyncio.shield(_snapshot_task),timeout=METADATA_TIMEOUT_SECONDS)
+     except Exception:
+         receipt={"status":"UNKNOWN","reason":"capacity_read_unavailable","execution_effect":"NONE"}
++        from . import infrastructure_receipts
++        try: infrastructure_receipts.publish_storage(receipt)
++        except Exception: pass
+         receipt["notification"]=await _notifier.observe(receipt)
+         return receipt
+     if "storage_float" in receipt:
+@@ -249,5 +252,8 @@
+                 import json
+                 logger.info("STORAGE_FLOAT %s",json.dumps({"observed_at":receipt["observed_at"],**receipt["storage_float"]},separators=(",",":")))
+             except Exception:pass
++    from . import infrastructure_receipts
++    try: infrastructure_receipts.publish_storage(receipt)
++    except Exception: pass
+     receipt["notification"]=await _notifier.observe(receipt)
+     return receipt
+--- /dev/null
++++ b/backend/tests/test_infrastructure_receipts_j182.py
+@@ -0,0 +1,62 @@
++from datetime import datetime,timezone,timedelta
++from copy import deepcopy
++from unittest.mock import AsyncMock
++import pytest
++from services import infrastructure_receipts as ir, storage_watchdog as sw, event_write_metrics as ew
++from test_diagnostics_display_receipts import fixtures
++import server
++
++NOW=datetime(2027,1,1,18,tzinfo=timezone.utc)
++
++@pytest.fixture(autouse=True)
++def reset(monkeypatch):
++    monkeypatch.setattr(ir,"_latest",{})
++    monkeypatch.setattr(ir,"_now",lambda:NOW)
++
++def storage():
++    return {"status":"WARNING","observed_at":NOW.isoformat(),"paths":{"root":{"available_bytes":12_000_000_000,"total_bytes":50_000_000_000}},
++        "storage_float":{"groups":[{"paths":["root","backup"],"available_bytes":12_000_000_000,"total_bytes":50_000_000_000,"advisory_before_next_backup_bytes":16_000_000_000,"bytes_needed_to_reach_advisory_target":4_000_000_000,"target_is_lower_bound":True}]},
++        "backup_completion":{"status":"STALE","last_success_at":(NOW-timedelta(days=20)).isoformat(),"private_path":"NOT_FOR_UI"},"private":"NOT_FOR_UI"}
++
++def events():
++    return {"basis":"ACKNOWLEDGED_COMMITTED_RUNTIME_EVENT_SERIALIZED_JSON_UTF8_NOT_DISK_BYTES","interval_start":(NOW-timedelta(minutes=1)).isoformat(),"interval_end":NOW.isoformat(),"sequence":1,"metric_errors":0,"dropped_intervals":0,
++            "events":{"tf_trades":{"attempts":3,"committed":2,"serialized_utf8_bytes":4,"confirmed_no_event":1}},"private":"NOT_FOR_UI"}
++
++def test_independent_unpublished_and_fresh():
++    assert ir.view()["storage"]["state"]==ir.view()["events"]["state"]=="UNPUBLISHED"
++    ir.publish_storage(storage())
++    r=ir.view();assert r["storage"]["state"]=="WARNING" and r["storage"]["advisory_gap_bytes"]==4_000_000_000 and r["events"]["state"]=="UNPUBLISHED"
++    ir.publish_events(events());r=ir.view()
++    assert r["events"]["committed"]==2 and r["events"]["serialized_utf8_bytes"]==4 and r["storage"]["backup_status"]=="STALE"
++    assert "NOT_FOR_UI" not in str(r) and "tf_trades" not in str(r)
++    assert ir.view(now=NOW+timedelta(seconds=181))["events"]=={"state":"STALE","observed_at":NOW.isoformat()}
++    assert ir.view(now=NOW-timedelta(seconds=1))["storage"]["state"]=="UNVERIFIED"
++
++def test_bad_target_does_not_hide_storage_and_bad_event_does_not_create_zero():
++    raw=storage();raw["storage_float"]["groups"][0]["bytes_needed_to_reach_advisory_target"]=0
++    ir.publish_storage(raw); assert ir.view()["storage"]["root_available_bytes"]==12_000_000_000 and "advisory_gap_bytes" not in ir.view()["storage"]
++    e=events();e["events"]["tf_trades"]["committed"]=0
++    ir.publish_events(e);assert ir.view()["events"]["state"]=="UNVERIFIED" and "committed" not in ir.view()["events"]
++    e=events();e["events"]={};ir.publish_events(e);assert ir.view()["events"]["committed"]==0
++
++@pytest.mark.parametrize("mutator",[lambda x:x.update(observed_at=(NOW+timedelta(seconds=1)).isoformat()),lambda x:x["paths"]["root"].update(available_bytes=True),lambda x:x.update(paths=[]),lambda x:x.update(status="UNKNOWN")])
++def test_fault_overwrites_old_good_storage(mutator):
++    ir.publish_storage(storage());raw=storage();mutator(raw);ir.publish_storage(raw)
++    r=ir.view()["storage"];assert r["state"]=="UNVERIFIED" and "root_available_bytes" not in r
++
++@pytest.mark.asyncio
++async def test_scheduler_publishes_and_desktop_reads_no_added_work(monkeypatch):
++    monkeypatch.setattr(sw,"_safe_snapshot",storage);monkeypatch.setattr(sw,"_snapshot_task",None)
++    monkeypatch.setattr(sw._notifier,"observe",AsyncMock(return_value={"sent":False}))
++    monkeypatch.setattr(ew,"_meter",ew.Meter());monkeypatch.setattr(ew,"_clock",lambda:NOW.isoformat())
++    ew._meter.interval_started_at=(NOW-timedelta(minutes=1)).isoformat()
++    await sw.check();await ew.publish_interval();assert ir.view()["events"]["committed"]==0
++    # Display must not call scheduler, probe, logfile, meter.flush or initiate storage work.
++    monkeypatch.setattr(sw,"check",AsyncMock(side_effect=AssertionError("unexpected probe")))
++    monkeypatch.setattr(ew._meter,"flush",lambda: pytest.fail("display drained telemetry"))
++    fixtures(monkeypatch,initialized=False)
++    r=await server.desktop_diagnostics()
++    assert r["infrastructure_receipts"]["storage"]["advisory_gap_bytes"]==4_000_000_000
++    assert r["infrastructure_receipts"]["events"]["committed"]==0
++    assert r["infrastructure_receipts"]["execution_authority"] is False
++    sw.check.assert_not_awaited()
+--- /dev/null
++++ b/frontend/src/components/InfrastructureReceipt.jsx
+@@ -0,0 +1,58 @@
++import React from "react";
++
++const count = n => Number.isSafeInteger(n) && n >= 0;
++const clock = v => typeof v === "string" && /T.*(?:Z|[+-]\d{2}:\d{2})$/.test(v) && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null;
++function state(row, now, failed) {
++  if (failed) return "READ FAILED";
++  if (row?.state === "UNPUBLISHED" && row?.observed_at === null) return "UNPUBLISHED";
++  const at=clock(row?.observed_at);
++  if (at === null || at > now) return "UNVERIFIED";
++  if (now-at > 180000 || row.state==="STALE") return "STALE";
++  return ["OBSERVED","PARTIAL","WARNING","CRITICAL","UNVERIFIED"].includes(row.state) ? row.state : "UNVERIFIED";
++}
++const GB=n=>count(n)?`${(n/1e9).toFixed(2)} GB`:"UNKNOWN";
++export function infrastructureView(raw, failed, now=Date.now()) {
++  const bound=raw?.basis==="PROCESS_LOCAL_SCHEDULED_OBSERVATIONS_ONLY"&&raw?.execution_authority===false&&clock(raw.observed_at)!==null&&clock(raw.observed_at)<=now;
++  const staleEnvelope=bound&&now-clock(raw.observed_at)>180000;
++  const valid=bound&&!staleEnvelope;
++  const storage=valid?raw.storage:null, events=valid?raw.events:null;
++  let ss=state(storage,now,failed), es=state(events,now,failed);
++  if (!failed&&staleEnvelope) ss=es="STALE";
++  const good=s=>["OBSERVED","PARTIAL","WARNING","CRITICAL"].includes(s);
++  const root=good(ss)&&count(storage.root_available_bytes)&&count(storage.root_total_bytes)&&storage.root_total_bytes>0&&storage.root_available_bytes<=storage.root_total_bytes;
++  if (good(ss)&&!root) ss="UNVERIFIED";
++  const at=root?clock(storage.observed_at):null;
++  const target=root&&count(storage.advisory_target_bytes)&&storage.advisory_target_bytes>0&&count(storage.advisory_gap_bytes)&&storage.advisory_gap_bytes===Math.max(0,storage.advisory_target_bytes-storage.root_available_bytes)&&typeof storage.target_is_lower_bound==="boolean";
++  const b=storage?.backup_status, bAt=clock(storage?.last_backup_at);
++  const backup=root&&(["MISSING","UNVERIFIED"].includes(b)&&storage.last_backup_at==null || ["RECENT","STALE"].includes(b)&&bAt!==null&&bAt<=at&&((at-bAt)<=26*3600000)===(b==="RECENT"))?b:"UNKNOWN";
++  const keys=["attempts","committed","serialized_utf8_bytes","confirmed_no_event","ack_unverified","failed_or_commit_unverified","metric_errors","dropped_intervals","sequence"];
++  const eventOK=good(es)&&keys.every(k=>count(events[k]))&&events.sequence>0&&clock(events.interval_start)!==null&&clock(events.interval_start)<=clock(events.observed_at)&&events.attempts===events.committed+events.confirmed_no_event+events.ack_unverified+events.failed_or_commit_unverified&&(events.committed!==0||events.serialized_utf8_bytes===0)&&((es==="PARTIAL")===Boolean(events.metric_errors||events.ack_unverified||events.failed_or_commit_unverified))&&["OBSERVED","PARTIAL"].includes(es);
++  if (good(es)&&!eventOK) es="UNVERIFIED";
++  return {ss,es,free:root?GB(storage.root_available_bytes):"UNKNOWN",target:target?GB(storage.advisory_target_bytes):"UNKNOWN",gap:target?GB(storage.advisory_gap_bytes):"UNKNOWN",
++    lower:target?storage.target_is_lower_bound:null,backup,backupAt:backup==="RECENT"||backup==="STALE"?storage.last_backup_at:null,
++    storeAt:root?storage.observed_at:null,eventsAt:eventOK?events.observed_at:null,interval:eventOK?events.interval_start:null,
++    committed:eventOK?String(events.committed):"UNKNOWN",bytes:eventOK?String(events.serialized_utf8_bytes):"UNKNOWN",
++    failed:eventOK?String(events.failed_or_commit_unverified+events.ack_unverified):"UNKNOWN",gaps:eventOK?String(events.metric_errors):"UNKNOWN",dropped:eventOK?String(events.dropped_intervals):"UNKNOWN"};
++}
++
++export default function InfrastructureReceipt({data,failed,Row}) {
++  const r=infrastructureView(data,failed);
++  return <div data-testid="infrastructure-receipts">
++    <Row k="STORAGE OBSERVATION" v={r.ss}/>
++    <Row k="ROOT FREE SPACE" v={r.free}/>
++    <Row k="PRE-BACKUP FLOAT TARGET" v={r.target+(r.lower===true?" (LOWER BOUND)":"")}/>
++    <Row k="FLOAT DEFICIT" v={r.gap}/>
++    <Row k="LAST LOCAL BACKUP" v={r.backup}/>
++    <Row k="LOCAL BACKUP TIME (UTC)" v={r.backupAt??"UNKNOWN"}/>
++    <Row k="OFF-HOST / RESTORE" v="NOT VERIFIED BY THIS RECEIPT"/>
++    <Row k="STORAGE OBSERVED (UTC)" v={r.storeAt??"UNKNOWN"}/>
++    <Row k="EVENT WRITE OBSERVATION" v={r.es}/>
++    <Row k="COMMITTED EVENTS" v={r.committed}/>
++    <Row k="SERIALIZED JSON UTF8 BYTES" v={r.bytes}/>
++    <Row k="FAILED / UNVERIFIED EVENT ATTEMPTS" v={r.failed}/>
++    <Row k="METRIC ERRORS / PRIOR LOG GAPS" v={r.gaps+" / "+r.dropped}/>
++    <Row k="INTERVAL START (UTC)" v={r.interval??"UNKNOWN"}/>
++    <Row k="INTERVAL END (UTC)" v={r.eventsAt??"UNKNOWN"}/>
++    <div style={{fontSize:10,opacity:.8}}>Scheduled observation from this backend process only; no new storage probe. Event bytes are serialized input, not physical database or WAL growth. No recovery, scan, or execution authority.</div>
++  </div>;
++}
+--- a/frontend/src/components/SettingsDisplay.test.jsx
++++ b/frontend/src/components/SettingsDisplay.test.jsx
+@@ -508,3 +508,28 @@
+  fixtures["/desktop/diagnostics"].status={bot:{db_available:true},scan_status_receipt:{...raw,candidate_ready_duration_sec:0}};
+  await advance(30000);expect(box()).toContain("PERSISTED SCAN RECEIPTUNVERIFIED");expect(box()).toContain("START TO CANDIDATE READYUNKNOWN");
+ });
++
++test("storage and event receipts populate from existing diagnostics, then age and failures withhold values", async () => {
++  const at=new Date().toISOString();
++  fixtures["/desktop/diagnostics"].infrastructure_receipts={
++    basis:"PROCESS_LOCAL_SCHEDULED_OBSERVATIONS_ONLY",execution_authority:false,observed_at:at,
++    storage:{state:"WARNING",observed_at:at,root_available_bytes:12000000000, root_total_bytes:50000000000,advisory_target_bytes:16000000000,advisory_gap_bytes:4000000000,target_is_lower_bound:true,backup_status:"STALE",last_backup_at:"2026-09-18T15:00:00Z"},
++    events:{state:"OBSERVED",observed_at:at,interval_start:"2026-10-08T14:59:00Z",sequence:1,attempts:0,committed:0,serialized_utf8_bytes:0,confirmed_no_event:0,ack_unverified:0,failed_or_commit_unverified:0,metric_errors:0,dropped_intervals:0}
++  };
++  await renderPage();
++  const panel=()=>container.querySelector('[data-testid="infrastructure-receipts"]').textContent;
++  expect(panel()).toContain("12.00 GB");expect(panel()).toContain("16.00 GB (LOWER BOUND)");expect(panel()).toContain("4.00 GB");expect(panel()).toContain("COMMITTED EVENTS0");expect(panel()).toContain("STALE");
++  expect(axios.get).toHaveBeenCalledTimes(7);
++  await advance(210000);
++  expect(panel()).not.toContain("12.00 GB");expect(panel()).not.toContain("COMMITTED EVENTS0");expect(panel()).toContain("UNKNOWN");
++});
++
++test("malformed infrastructure evidence cannot invent deficit or write counts",async()=>{
++ const at=new Date().toISOString();
++ fixtures["/desktop/diagnostics"].infrastructure_receipts={basis:"PROCESS_LOCAL_SCHEDULED_OBSERVATIONS_ONLY",execution_authority:false,observed_at:at,
++ storage:{state:"WARNING",observed_at:at,root_available_bytes:12000000000,root_total_bytes:50000000000,advisory_target_bytes:16000000000,advisory_gap_bytes:0,target_is_lower_bound:true},
++ events:{state:"OBSERVED",observed_at:at,interval_start:at,sequence:1,attempts:10,committed:0,serialized_utf8_bytes:7,confirmed_no_event:0,ack_unverified:0,failed_or_commit_unverified:0,metric_errors:0,dropped_intervals:0}};
++ await renderPage();
++ const text=container.querySelector('[data-testid="infrastructure-receipts"]').textContent;
++ expect(text).toContain("12.00 GB");expect(text).toContain("FLOAT DEFICITUNKNOWN");expect(text).toContain("COMMITTED EVENTSUNKNOWN");
++});
+--- a/frontend/src/components/SettingsPage.jsx
++++ b/frontend/src/components/SettingsPage.jsx
+@@ -1,3 +1,4 @@
++import InfrastructureReceipt from "./InfrastructureReceipt";
+ import { diagnosticDarkHorse } from "./DarkHorseDisplay";
+ import { diagnosticXFactorCount } from "./XFactorDisplay";
+ import { passiveDiagnostic, terminalDataLoaded, scanTimingDisplay } from "./SystemDiagnosticReceipt";
+@@ -321,6 +322,7 @@
+             <Row k="RETURNED SCAN ROWS" v={scanTiming.results_count ?? "UNKNOWN"} />
+             <div style={{color:muted,fontSize:10}}>Receipt observed {scanTiming.observed_at ?? "UNKNOWN"} · not save completion, scan-to-fill, or live provider coverage.</div>
+           </div>
++          <InfrastructureReceipt data={diagnostics?.infrastructure_receipts} failed={Boolean(diagnosticsDisplay.error)} Row={Row} />
+           <Row k="DARK HORSE 2D SAVED" v={diagnosticDarkHorse(diagnostics?.signals,Boolean(diagnosticsDisplay.error)).displayCount ?? "--"} c={accent2} />
+           <Row k="DARK HORSE COVERAGE" v={diagnosticDarkHorse(diagnostics?.signals,Boolean(diagnosticsDisplay.error)).coverage.label} c={muted} />
+           <Row k="X FACTOR 2D SAVED" v={diagnosticXFactorCount(diagnostics?.signals,Boolean(diagnosticsDisplay.error)) ?? "--"} c={accent2} />
