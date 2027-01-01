@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J172",
+    "source_sha256": "f124cf9fca189618a4d8b10eaa3397f5f30c8381d6e71ca2496965ee138d9f31",
+    "manifest_path": "docs/patches/review-candidates/J172-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "18fde2616f30cefc1f49a290181e422133f1fcc4"
+  },
+  "ordered_patches": [
+    {
+      "id": "J173",
+      "path": "docs/patches/review-candidates/CCTT_J173_Postgres_Duplicate_Observation_REVIEW_ONLY.patch",
+      "commit": "dc1250266ac07c3b7e7bb9f23760be818d93e313",
+      "blob": "e752aec9bdcd200f651a56a8f5b32dfdc9b116b3",
+      "sha256": "35494415a963e57a3ea8eb143b2419744e69ddb68994b065f7378f1ed61fc88d",
+      "source_count": 1060,
+      "source_sha256": "b372ff378d93e33219540dd9a8b29ced5afd75813bfc9c3f93430bd87bc9f8b4",
+      "backend_tests": 6122,
+      "actual_local_postgres_tests": 7,
+      "frontend_tests": 1684,
+      "frontend_gate": "384 paths identical; inherited verified J167 FE/build, 132 mounted Scanner/Settings tests with actual PG producer and passive routes"
+    }
+  ],
+  "verification": "Exact immutable readback; independently replayed source. Selected actual isolated PG16.11 tests passed. Physical browser/live VPS deployment unverified."
+}
