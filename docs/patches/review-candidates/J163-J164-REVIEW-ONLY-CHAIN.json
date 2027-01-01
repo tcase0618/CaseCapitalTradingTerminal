@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J162",
+    "source_sha256": "9f770e3897dcd404d7278f806aac407b690a30a4a1c5549f5062e72a7a9460a2",
+    "manifest_path": "docs/patches/review-candidates/J161-J162-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "767f816e8d074d36aff2edf0f97c6152f5d9309b"
+  },
+  "ordered_patches": [
+    {
+      "id": "J163",
+      "path": "docs/patches/review-candidates/CCTT_J163_Calendar_Fault_Isolation_REVIEW_ONLY.patch",
+      "commit": "4f04508fc8f6d0f0c7357906d401abb7c9df7123",
+      "blob": "8526b7232572b54762107b565804b18a59e536ff",
+      "sha256": "e9e4d04cb475ff0534d526159f745cef0917b01393b40931ca54e0e0b3be9d6a",
+      "source_count": 1048,
+      "source_sha256": "8d7b9b1fd5a89c51a1f5bfdbf7a930e53d82db706552f1bac4e7c4c01cc99e94",
+      "backend_tests": 5982,
+      "frontend_tests": 1681,
+      "frontend_gate": "identical J162, inherited"
+    },
+    {
+      "id": "J164",
+      "path": "docs/patches/review-candidates/CCTT_J164_Lottery_Packet_Fault_REVIEW_ONLY.patch",
+      "commit": "82712be1a096205ab766b5c92ae53a05f78635bf",
+      "blob": "3190ef1f26825f6e5be3814fd44cc9328ee4c7c1",
+      "sha256": "0259fb266bcef9a2e05486465174c434e4401f53038f99e61f0c7ddd6b7efde2",
+      "source_count": 1049,
+      "source_sha256": "5d750a5069e49ee45cc0e92e89edea86c5f3701b37041d5cb0c915edcbe394d8",
+      "backend_tests": 6001,
+      "frontend_tests": 1681,
+      "frontend_gate": "identical J162, inherited"
+    }
+  ],
+  "verification": "Independent exact immutable readback and chronological changed-path replay, complete manifests equal each tested source. No real PG, physical browser, live runtime or deployment verification."
+}
