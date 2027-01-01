@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J164",
+    "source_sha256": "5d750a5069e49ee45cc0e92e89edea86c5f3701b37041d5cb0c915edcbe394d8",
+    "manifest_path": "docs/patches/review-candidates/J163-J164-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "522084c33cb14d8d899902e6604a33e36f5b625b"
+  },
+  "ordered_patches": [
+    {
+      "id": "J165",
+      "path": "docs/patches/review-candidates/CCTT_J165_Pharma_Packet_Fault_REVIEW_ONLY.patch",
+      "commit": "23f0a49bea17e7f39adc18a0e3588aee182d2b50",
+      "blob": "456304ef8e17a666789069d90b31d775208146f6",
+      "sha256": "d354bda5bd5da1a3d620e77892be1523a9dbdaaa3d3df3c24f46101bdce9b0d4",
+      "source_count": 1051,
+      "source_sha256": "3d03cf70fc222208e00985152055975d9dab33d4f5398201e165cdad69a378c4",
+      "backend_tests": 6040,
+      "frontend_tests": 1681,
+      "frontend_gate": "identical J162, inherited"
+    },
+    {
+      "id": "J166",
+      "path": "docs/patches/review-candidates/CCTT_J166_Scanner_Single_Window_REVIEW_ONLY.patch",
+      "commit": "0a1f27c8c66bcd89c51c9ac49d81f11ed1302f94",
+      "blob": "9e396dc95b4514df4bcd454ef28a46301ff4957c",
+      "sha256": "8959a3f8fde97cb13b8397965aac561502dd9e0027655f1c3694ddea4a7439c3",
+      "source_count": 1052,
+      "source_sha256": "1a8a75d2e7d8340b4201d4c1fae692d890179cb1553ed0de82706495e2f562c9",
+      "backend_tests": 6048,
+      "frontend_tests": 1681,
+      "frontend_gate": "identical J162, inherited"
+    }
+  ],
+  "verification": "Exact immutable readback and independently replayed changed paths matched complete tested manifests. No real PG, physical browser, live runtime or deployment verification."
+}
