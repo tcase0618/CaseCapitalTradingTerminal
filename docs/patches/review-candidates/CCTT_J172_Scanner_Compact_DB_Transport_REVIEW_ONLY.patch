@@ -1,0 +1,227 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -1863,7 +1863,7 @@
+     db = get_db()
+     # Read the current and comparison window together, rather than fetch
+     # the current scan twice in two separate database snapshots.
+-    scan, recent_scans = await db.scan_results.scan_tabs_window()
++    scan, recent_scans = await db.scan_results.scan_tabs_window(compact=compact)
+     # Scanner tabs are read views of persisted scan artifacts. Rebuilding the
+     # ledger, options candidates, and strategy fan-out on every browser poll
+     # made a simple tab load wait on network/API work. The scheduler owns
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -637,7 +637,7 @@
+         rows = await cursor.to_list(1)
+         return rows[0] if rows else None
+ 
+-    async def scan_tabs_window(self):
++    async def scan_tabs_window(self, *, compact: bool = False):
+         """Load current and comparison rows in one bounded SQL snapshot.
+ 
+         Match the generic temporal window exactly, including its raw timestamp
+@@ -649,12 +649,36 @@
+         if not await init_schema() or _pool is None:
+             raise RuntimeError(_last_error or "Postgres is unavailable")
+         _read_stats["reads"] += 1
++        # The compact HTTP consumer does not return Core rows or the full
++        # scan packet. Retain every field used by comparison/receipt logic,
++        # and only ticker identities from oversized Core result arrays. Keep small
++        # arrays intact to avoid per-row projection overhead. Keep malformed
++        # row shapes, explicit nulls, array order and absent keys intact.
++        selected = "payload"
++        params = [self.name, "finished_at", 0, 2]
++        if compact:
++            params.extend([
++                ["finished_at", "results", "candidate_ledger", "strategy_payload", "lottery_result", "earnings_week"],
++                ["ticker", "underlying", "symbol", "rows"],
++            ])
++            selected = (
++                "case when jsonb_typeof(payload) = 'object' then "
++                "(select coalesce(jsonb_object_agg(e.key, case "
++                "when e.key = 'results' and jsonb_typeof(e.value) = 'array' "
++                "and pg_column_size(e.value) > 131072 then "
++                "(select coalesce(jsonb_agg(case when jsonb_typeof(r.item) = 'object' then "
++                "r.item - array(select k.key from jsonb_object_keys(r.item) as k(key) "
++                "where not (k.key = any($6::text[]))) "
++                "else r.item end order by r.ord),'[]'::jsonb) "
++                "from jsonb_array_elements(e.value) with ordinality as r(item,ord)) "
++                "else e.value end),'{}'::jsonb) from jsonb_each(payload) as e(key,value) "
++                "where e.key = any($5::text[])) else payload end"
++            )
+         async with _pool.acquire() as conn:
+             raw = await conn.fetch(
+-                "select payload from cc_collection_snapshots where collection=$1 and (true)"
++                f"select {selected}{' as payload' if compact else ''} from cc_collection_snapshots where collection=$1 and (true)"
+                 " order by payload #>> string_to_array($2, '.') DESC nulls last"
+-                " offset $3 limit $4",
+-                self.name, "finished_at", 0, 2,
++                " offset $3 limit $4", *params,
+             )
+         latest = None
+         retained = []
+--- /dev/null
++++ b/backend/tests/test_scan_tabs_database_projection_j172.py
+@@ -0,0 +1,134 @@
++"""Scanner compact database projection: real ASGI + opt-in isolated PG."""
++from contextlib import asynccontextmanager
++from copy import deepcopy
++import json
++
++import httpx
++import pytest
++import server
++from services import postgres_store as pg
++from test_scan_tabs_projection_j167 import configure, fixture, projection
++from test_postgres_retained_review_j151 import isolated_table
++
++FULL="/api/scan/tabs"
++COMPACT=FULL+"?compact=true"
++
++
++def data_for(state="populated", n=84, padding=2048):
++    docs,sp,ld,lot,opts=fixture(n,state)
++    for doc in docs:
++        if not isinstance(doc,dict):
++            continue
++        doc["other_pm_receipt"]={"not_needed":"x"*padding}
++        if isinstance(doc.get("results"),list):
++            for row in doc["results"]:
++                row["unused_indicators"]="y"*padding
++    if state=="identities":
++        docs[0]["results"] += [
++            {"ticker":None,"underlying":"EXTRA","unused":"a"*padding},
++            {"symbol":"SYMBOL","rows":None,"unused":"b"*padding},
++            {"rows":{"core_scan":{"ticker":"NEST","evidence":None}},"unused":"c"*padding},
++            {"ticker":"PRIMARY","underlying":"SUPPRESSED","rows":{"core_scan":{"ticker":"OTHER"}}},
++            {"ticker":None,"underlying":None,"symbol":None,"rows":None},
++            None, "malformed", [], {"ticker":0,"symbol":"ZERO_FALLBACK"},
++        ]
++    elif state=="null_results":
++        docs[0]["results"]=None
++    elif state=="missing_results":
++        docs[0].pop("results",None)
++    elif state=="empty_results":
++        docs[0]["results"]=[]
++    return docs,sp,ld,lot,opts
++
++
++class ActualScanWire:
++    def __init__(self, conn):
++        self.conn=conn
++        self.calls=[]
++        self.bytes=0
++    @asynccontextmanager
++    async def acquire(self):
++        yield self
++    async def fetch(self,sql,*params):
++        self.calls.append(params)
++        rows=await self.conn.fetch(sql,*params)
++        self.bytes+=sum(len(r["payload"].encode()) for r in rows)
++        return rows
++
++
++async def compare(monkeypatch,data,*,actual=False,require_reduction=False):
++    async def read_pair(wire,forbidden):
++        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),
++                                     base_url="http://fixture.invalid") as client:
++            r=await client.get(FULL)
++            full_bytes=wire.bytes
++            p=await client.get(COMPACT)
++            compact_bytes=wire.bytes-full_bytes
++        assert r.status_code==p.status_code==200,(r.text,p.text)
++        assert p.json()==projection(r.json())
++        assert len(wire.calls)==2
++        forbidden.assert_not_awaited()
++        if require_reduction:
++            assert compact_bytes < full_bytes * .35
++        return r.json(),p.json(),full_bytes,compact_bytes
++    if not actual:
++        wire,_,forbidden=configure(monkeypatch,data)
++        return await read_pair(wire,forbidden)
++    # Only scan_results is real in this test. Unrelated passive sources are
++    # deterministic test doubles; avoid real provider data or app DB setup.
++    docs=data[0]
++    async with isolated_table(monkeypatch,[("scan_results",row) for row in docs]) as local:
++        _,_,forbidden=configure(monkeypatch,data)
++        wire=ActualScanWire(local.conn)
++        monkeypatch.setattr(pg,"_pool",wire)
++        return await read_pair(wire,forbidden)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("state",["populated","identities","null_results","missing_results","empty_results","empty","single"])
++async def test_mock_compact_transport_preserves_exact_legacy_projection(monkeypatch,state):
++    _,p,full,compact=await compare(monkeypatch,data_for(state),require_reduction=state in ("populated","identities"))
++    if state=="identities":
++        assert {"EXTRA","SYMBOL","NEST","PRIMARY","ZERO_FALLBACK"} <= set(p["new_since_previous"]["core"]["tickers"])
++    if state in ("null_results","missing_results"):
++        assert p["new_since_previous"]["core"]["total"] is None
++    if state=="empty_results":
++        assert p["new_since_previous"]["core"]["total"]==0
++
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++@pytest.mark.parametrize("state",["populated","identities","null_results","missing_results","empty_results","single","empty"])
++async def test_actual_pg_compact_transport_preserves_exact_response(monkeypatch,state):
++    await compare(monkeypatch,data_for(state),actual=True,require_reduction=state in ("populated","identities"))
++
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_direct_sql_projection_keeps_absent_null_nested_and_order(monkeypatch):
++    data=data_for("identities",n=2,padding=65536)[0]
++    async with isolated_table(monkeypatch,[("scan_results",r) for r in data]) as local:
++        collection=pg.PostgresCollection("scan_results")
++        full,all_full=await collection.scan_tabs_window()
++        compact,all_compact=await collection.scan_tabs_window(compact=True)
++        assert full["cycle_id"]=="new" and len(all_full)==len(all_compact)==2
++        expected={k:v for k,v in full.items() if k in ["finished_at","results","candidate_ledger","strategy_payload","lottery_result","earnings_week"]}
++        expected["results"]=[{k:v for k,v in item.items() if k in ["ticker","underlying","symbol","rows"]} if isinstance(item,dict) else item
++                             for item in full["results"]]
++        assert compact==expected
++        assert "ticker" not in compact["results"][3] and compact["results"][2]["ticker"] is None
++        assert compact["results"][4]["rows"]["core_scan"]["evidence"] is None
++        assert local.acquisitions==2
++
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_actual_pg_small_result_arrays_skip_expensive_row_projection(monkeypatch):
++    data=data_for("populated",n=2,padding=0)[0]
++    async with isolated_table(monkeypatch,[("scan_results",r) for r in data]) as local:
++        c=pg.PostgresCollection("scan_results")
++        full,_=await c.scan_tabs_window()
++        compact,_=await c.scan_tabs_window(compact=True)
++        assert compact["results"]==full["results"]
++        assert "other_pm_receipt" not in compact
++        assert local.acquisitions==2
+--- a/backend/tests/test_scan_tabs_window_j166.py
++++ b/backend/tests/test_scan_tabs_window_j166.py
+@@ -29,13 +29,22 @@
+     async def fetch(self,sql,*params):
+         assert self.held
+         assert params[:2]==("scan_results","finished_at")
+-        assert params[-2]==0 and params[-1] in (1,2)
++        assert params[2]==0 and params[3] in (1,2)
++        assert len(params) in (4,6)
+         assert "order by payload #>> string_to_array($2, '.') DESC nulls last" in sql
+         assert "offset $3 limit $4" in sql
+-        limit=params[-1]
++        limit=params[3]
+         self.calls.append(limit)
+         await asyncio.sleep(self.delay)
+-        rows=[json.dumps(r,separators=(",",":")) for r in self.docs[:limit]]
++        def project(row):
++            if len(params)==4 or not isinstance(row,dict):
++                return row
++            out={k:v for k,v in row.items() if k in params[4]}
++            if isinstance(out.get("results"),list) and len(json.dumps(out["results"]).encode()) > 131072:
++                out["results"]=[{k:v for k,v in item.items() if k in params[5]} if isinstance(item,dict) else item
++                                for item in out["results"]]
++            return out
++        rows=[json.dumps(project(r),separators=(",",":")) for r in self.docs[:limit]]
+         self.bytes+=sum(len(r.encode()) for r in rows)
+         return [{"payload":r} for r in rows]
+ 
