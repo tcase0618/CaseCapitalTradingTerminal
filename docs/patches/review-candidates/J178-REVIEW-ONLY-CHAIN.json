@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J177",
+    "source_sha256": "1f705d9e37444193e5118f521fa7c678cdfc646c5b5d7c164f9d38d27d175ca0",
+    "manifest_path": "docs/patches/review-candidates/J177-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "f4861b3f33dff65c1293bb4335956debe137b7fc"
+  },
+  "ordered_patches": [
+    {
+      "id": "J178",
+      "path": "docs/patches/review-candidates/CCTT_J178_Event_Write_Telemetry_REVIEW_ONLY.patch",
+      "commit": "3fb3641487a52c9197ddf3a8bed7e7bfb680f42c",
+      "blob": "3846453f22923337bf3810a34f26db391cf972da",
+      "sha256": "4bf6bdd339bc354e59383c91e134ab028bdd86c02dc18fd83546c28c40c46080",
+      "source_count": 1074,
+      "source_sha256": "8ecdf047dfe9fa858bb847e1f4b4dba36dca073090123ebde2d04911425a410a",
+      "backend_tests": 6167,
+      "actual_local_postgres_tests": 12,
+      "frontend_tests": 1694,
+      "frontend_gate": "Byte-identical frontend inherited J176; 79 suites, optimized 54-file build"
+    }
+  ],
+  "verification": "Actual isolated PostgreSQL commit/rollback, duplicate and parity tests; bounded process-local telemetry only; no live data, changes, or throughput claims."
+}
