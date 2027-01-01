@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J168",
+    "source_sha256": "4a3435663b6466de65f80bca830352d03e5188fc0d7648c22c7263f8b98d45a0",
+    "manifest_path": "docs/patches/review-candidates/J168-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "86cbdf7529d3040ec1927360f4187d6c8a3a16db"
+  },
+  "ordered_patches": [
+    {
+      "id": "J169",
+      "path": "docs/patches/review-candidates/CCTT_J169_Daily_Funnel_Causal_Binding_REVIEW_ONLY.patch",
+      "commit": "f605c80b1efd3c6fac4d1f02ae73c9b839c5a670",
+      "blob": "6e7f602901bdec0ba5c7560c1e199f4f0e36f61d",
+      "sha256": "0de446e239276f8f4fd6642dffad5d88e6eb92cbb7a73bf3c074fbf1c37af92b",
+      "source_count": 1056,
+      "source_sha256": "11855ec43361278612500933beca295c33bb1ad23f029e05d1f1186b43b635f9",
+      "backend_tests": 6088,
+      "frontend_tests": 1684,
+      "frontend_gate": "384 paths byte-identical; inherited verified J167 FE/build, 11 mounted tests in separate harness including actual new API output"
+    }
+  ],
+  "verification": "Exact immutable readback; independently replayed source. Real PG/browser/live deployment unverified."
+}
