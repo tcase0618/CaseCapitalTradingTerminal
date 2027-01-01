@@ -1,0 +1,383 @@
+--- a/backend/services/data_truth.py
++++ b/backend/services/data_truth.py
+@@ -282,14 +282,17 @@
+     }
+     if persist:
+         try:
+-            await db.data_truth_snapshots.insert_one(stamped(payload))
+-            await db.bot_state.update_one({"_id": "data_truth_latest"}, {"$set": payload}, upsert=True)
+-            try:
+-                from . import postgres_store
+-                await postgres_store.mirror_document("data_truth_snapshots", payload)
+-                await postgres_store.upsert_snapshot("bot_state", "data_truth_latest", {"_id": "data_truth_latest", **payload}, source="data_truth")
+-            except Exception:
+-                pass
++            persisted = await db.data_truth_snapshots.insert_one(stamped(payload))
++            if getattr(persisted, "duplicate", False) is True:
++                raise RuntimeError("data_truth_snapshot_duplicate")
++            # This is a dedicated latest-receipt cache, not the shared
++            # bot_state row. Retain its intended replacement semantics, but
++            # perform exactly one snapshot-only write (no duplicate event).
++            from . import postgres_store
++            if not await postgres_store.upsert_snapshot(
++                    "bot_state", "data_truth_latest", {"_id": "data_truth_latest", **payload},
++                    source="data_truth", record_event=False):
++                raise RuntimeError("database_unavailable")
+             payload["persistence"] = {"ok": True}
+         except Exception as exc:
+             blocker = _persistence_blocker(exc)
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -1215,6 +1215,37 @@
+         key = doc_key(self.name, clean)
+         if not await init_schema() or _pool is None:
+             raise RuntimeError(_last_error or "Postgres insert failed")
++        # These completed observations previously needed no explicit mirror
++        # in the PostgreSQL-only runtime. Store the snapshot and its one audit
++        # event in a single atomic statement. A duplicate remains a no-op;
++        # an event failure rolls back the corresponding snapshot insert.
++        if self.name in {"scan_results", "data_truth_snapshots"}:
++            try:
++                raw = json.dumps(clean, default=_json_default)
++                async with _pool.acquire() as conn:
++                    result = await conn.execute(
++                        """
++                        with inserted as (
++                            insert into cc_collection_snapshots(collection, doc_key, payload, updated_at)
++                            values($1, $2, $3::jsonb, now())
++                            on conflict(collection, doc_key) do nothing
++                            returning collection, doc_key, payload
++                        )
++                        insert into cc_events(collection, natural_key, event_type, source, occurred_at, payload)
++                        select collection, doc_key, 'insert', 'case-capital', $4, payload from inserted
++                        """,
++                        self.name, key, raw, occurred_at(clean),
++                    )
++                if result == "INSERT 0 0":
++                    return PostgresResult(inserted_id=None, duplicate=True)
++                if result != "INSERT 0 1":
++                    raise RuntimeError("Postgres observation insert acknowledgement invalid")
++                _last_error = None
++                return PostgresResult(inserted_id=clean.get("_id", key), duplicate=False)
++            except Exception as exc:
++                from .db import database_failure_reason
++                _last_error = database_failure_reason(exc)
++                raise RuntimeError(_last_error) from exc
+         try:
+             async with _pool.acquire() as conn:
+                 result = await conn.execute(
+--- a/backend/services/scanner.py
++++ b/backend/services/scanner.py
+@@ -585,12 +585,14 @@
+         "aggregate_includes_substages": ["discovery_and_analysis"],
+         "interpretation": "Elapsed wall time, not provider success or execution latency; absent unattempted stages are not zero.",
+     }
+-    await timed("core_snapshot_insert", db.scan_results.insert_one(dict(scan_doc)))
+-    try:
+-        from . import postgres_store
+-        await timed("core_postgres_mirror", postgres_store.mirror_document("scan_results", scan_doc))
+-    except Exception:
+-        pass
++    # get_db is PostgreSQL-only. The primary insert owns both the completed
++    # snapshot and its immutable event; a second mirror would rewrite it and
++    # append the same full evidence again.
++    persisted = await timed("core_snapshot_insert", db.scan_results.insert_one(dict(scan_doc)))
++    if getattr(persisted, "duplicate", False) is True:
++        # A conflicting retained scan key is not evidence that this new
++        # completed observation was saved. Do not route its downstream work.
++        raise RuntimeError("core_scan_snapshot_duplicate")
+     # Record P&L tracking rows (one per ticker, signal & options)
+     try:
+         await timed("core_performance_ledger", pnl_tracker.record_scan_picks(scan_doc))
+@@ -665,20 +667,8 @@
+         }},
+         upsert=True,
+     ))
+-    try:
+-        from . import postgres_store
+-        await timed("core_bot_state_mirror", postgres_store.upsert_snapshot("bot_state", "state", {
+-            "_id": "state",
+-            "last_scan_at": finished.isoformat(),
+-            "last_scan_summary": {
+-                "pre_filter_passed": pre_filter_count,
+-                "results_count": len(final),
+-                "claude_calls_made": fresh_calls,
+-                "claude_cache_hits": cache_hits,
+-            },
+-        }, source="scanner"))
+-    except Exception:
+-        pass
++    # The merged current-state write above is authoritative. Do not replace
++    # the entire shared bot_state document with only the scan's two fields.
+     await log_activity(
+         f"Scan complete: {len(final)} analyses ({fresh_calls} batched Claude call, "
+         f"{cache_hits} cached) in {scan_doc['duration_sec']}s",
+--- a/backend/tests/test_catalyst_timing_receipt.py
++++ b/backend/tests/test_catalyst_timing_receipt.py
+@@ -62,9 +62,7 @@
+         catalyst + timedelta(days=5), catalyst + timedelta(days=45))
+ 
+ 
+-@pytest.mark.asyncio
+-@pytest.mark.parametrize("count,overlay_error",[(0,False),(2,False),(84,False),(2,True)])
+-async def test_bad_analyst_date_cannot_abort_whole_core_scan(monkeypatch,count,overlay_error):
++def setup_core_scan(monkeypatch, count, overlay_error=False, *, db=None, mock_mirrors=True, real_stamps=False):
+     from services import scanner, trade_floor, trade_floor_learning, postgres_store, candidate_ledger
+     symbols = (["BADDATE", "VALID"] + [f"TEST{i:02d}" for i in range(count-2)]) if count else []
+     # A private monotonic clock avoids altering async scheduling/timestamps.
+@@ -102,13 +100,24 @@
+     weight_read = AsyncMock(return_value={"weights":{"high_short_interest":0.4,"upcoming_earnings":0.6}})
+     monkeypatch.setattr(trade_floor_learning,"get_db",lambda:Obj(tf_weights=Obj(find_one=weight_read)))
+     mock(candidate_ledger, "build_from_scan", {})
+-    mock(postgres_store, "mirror_document", None)
+-    mock(postgres_store, "upsert_snapshot", None)
++    if mock_mirrors:
++        mock(postgres_store, "mirror_document", None)
++        mock(postgres_store, "upsert_snapshot", None)
+     mock(scanner.pnl_tracker, "record_scan_picks", 2)
+-    db = Obj(scan_results=Obj(find_one=AsyncMock(return_value=None), insert_one=AsyncMock()),
+-             bot_state=Obj(update_one=AsyncMock()))
++    if db is None:
++        db = Obj(scan_results=Obj(find_one=AsyncMock(return_value=None), insert_one=AsyncMock()),
++                 bot_state=Obj(update_one=AsyncMock()))
+     monkeypatch.setattr(scanner, "get_db", lambda: db)
+-    monkeypatch.setattr(scanner, "stamped", lambda r: r)
++    if not real_stamps:
++        monkeypatch.setattr(scanner, "stamped", lambda r: r)
++    return symbols, db, weight_read
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("count,overlay_error",[(0,False),(2,False),(84,False),(2,True)])
++async def test_bad_analyst_date_cannot_abort_whole_core_scan(monkeypatch,count,overlay_error):
++    from services import scanner, postgres_store
++    symbols, db, weight_read = setup_core_scan(monkeypatch,count,overlay_error)
+     scan = await scanner.run_scan(auto_execute=False, run_sidecars=False)
+     rows = {r["ticker"]: r for r in scan["results"]}
+     assert set(rows) == set(symbols)
+@@ -145,12 +154,12 @@
+     assert all(isinstance(v, (int, float)) and v >= 0 for v in stages.values())
+     assert receipt["elapsed_sec"] >= stages["discovery_and_analysis"]
+     assert scan["core_stage_timing_receipt"] == receipt
+-    assert scan["core_stage_times"] == {**stages, **{k:scan["core_stage_times"][k] for k in ("core_snapshot_insert","core_postgres_mirror","core_performance_ledger","core_bot_state","core_bot_state_mirror")}}
++    assert scan["core_stage_times"] == {**stages, **{k:scan["core_stage_times"][k] for k in ("core_snapshot_insert","core_performance_ledger","core_bot_state")}}
+     assert scan["core_total_duration_sec"] >= receipt["elapsed_sec"]
+     db.scan_results.find_one.assert_awaited_once()
+     db.bot_state.update_one.assert_awaited_once()
+-    postgres_store.mirror_document.assert_awaited_once()
+-    postgres_store.upsert_snapshot.assert_awaited_once()
++    postgres_store.mirror_document.assert_not_awaited()
++    postgres_store.upsert_snapshot.assert_not_awaited()
+     assert scanner.risk_target.fetch_fundamentals.await_count == count
+     assert scanner.pricer.batch_live_price_meta.await_count == bool(count)
+     assert scanner.options_engine.analyze_ticker.await_count == count
+--- a/backend/tests/test_data_truth_passive_display.py
++++ b/backend/tests/test_data_truth_passive_display.py
+@@ -20,7 +20,7 @@
+     monkeypatch.setattr(data_truth,"get_db",lambda:db)
+     qc=AsyncMock(return_value={"score":95,"critical_score":95,"summary":{"blockers":0},"checks":[],"trading_gate":{"decision":"ALLOW"}})
+     pm=AsyncMock(return_value={});options=AsyncMock(return_value={});court=AsyncMock(return_value={})
+-    mirror=AsyncMock();upsert=AsyncMock()
++    mirror=AsyncMock();upsert=AsyncMock(return_value=True)
+     monkeypatch.setattr(data_quality,"overview",qc)
+     monkeypatch.setattr(portfolio_manager,"latest_portfolio_plan",pm)
+     monkeypatch.setattr(options_desk,"candidates",options)
+@@ -96,7 +96,10 @@
+     result=await data_truth.overview(force_refresh=True,persist=True)
+     assert result["decision"]=="PASS" and result["persistence"]["ok"] is True
+     producers[0].assert_awaited_once_with(force_refresh=True,record_event=False)
+-    for call in producers[1:]:call.assert_awaited_once()
+-    db.bot_state.update_one.assert_awaited_once()
++    for call in producers[1:4]:call.assert_awaited_once()
++    producers[4].assert_not_awaited()
++    producers[5].assert_awaited_once()
++    assert producers[5].await_args.args[:2]==("bot_state","data_truth_latest")
++    assert producers[5].await_args.kwargs=={"source":"data_truth","record_event":False}
++    db.bot_state.update_one.assert_not_awaited()
+     db.data_truth_snapshots.insert_one.assert_awaited_once()
+-    assert db.bot_state.update_one.await_args.args[0]=={"_id":"data_truth_latest"}
+--- /dev/null
++++ b/backend/tests/test_postgres_duplicate_observation_j173.py
+@@ -0,0 +1,159 @@
++"""Actual completed observation producers, isolated PostgreSQL only.
++No market feeds, execution, production schema, live account, or existing history.
++"""
++from contextlib import asynccontextmanager
++import json
++import os
++from uuid import uuid4
++import pytest
++
++from services import postgres_store as pg, scanner, data_truth, execution_gate
++from test_postgres_retained_review_j151 import isolated_dsn, MeasuredLocalPool
++from test_catalyst_timing_receipt import setup_core_scan
++from test_data_truth_passive_display import setup as setup_truth
++
++
++@asynccontextmanager
++async def isolated_storage(monkeypatch):
++    dsn=os.getenv("CCTT_ISOLATED_PG_TEST_DSN")
++    if not dsn:
++        pytest.skip("No explicit isolated database; actual PostgreSQL not verified")
++    dsn=isolated_dsn(dsn)
++    asyncpg=pytest.importorskip("asyncpg")
++    conn=await asyncpg.connect(dsn,timeout=5,command_timeout=15)
++    schema="j173_"+uuid4().hex
++    try:
++        await conn.execute(f'create schema "{schema}"')
++        await conn.execute(f'set search_path to "{schema}"')
++        await conn.execute("create table cc_collection_snapshots(collection text,doc_key text,payload jsonb,updated_at timestamptz default now(),primary key(collection,doc_key))")
++        await conn.execute("create table cc_events(id bigserial primary key,collection text,natural_key text,event_type text,source text,occurred_at timestamptz,payload jsonb)")
++        await conn.execute("create index on cc_events(collection,natural_key)")
++        await conn.execute("create index on cc_events(collection,occurred_at desc)")
++        pool=MeasuredLocalPool(conn)
++        monkeypatch.setattr(pg,"_pool",pool);monkeypatch.setattr(pg,"_schema_ready",True)
++        async def ready_only():
++            assert pg._pool is pool and pg._schema_ready
++            return True
++        monkeypatch.setattr(pg,"init_schema",ready_only)
++        yield conn,pg.get_database(),pool
++        assert not pool.held
++    finally:
++        await conn.execute("reset search_path")
++        await conn.execute(f'drop schema if exists "{schema}" cascade')
++        await conn.close()
++
++
++async def seed(conn,key,payload):
++    await conn.execute("insert into cc_collection_snapshots(collection,doc_key,payload) values('bot_state',$1,$2::jsonb)",
++                       key,json.dumps(payload))
++
++
++async def run_core(monkeypatch,db,n=84):
++    symbols,_,_=setup_core_scan(monkeypatch,n,db=db,mock_mirrors=False,real_stamps=True)
++    result=await scanner.run_scan(auto_execute=False,run_sidecars=False)
++    assert {r["ticker"] for r in result["results"]}==set(symbols)
++    return result
++
++
++async def run_truth(monkeypatch,db):
++    real_mirror,real_upsert=pg.mirror_document,pg.upsert_snapshot
++    setup_truth(monkeypatch,None)
++    monkeypatch.setattr(pg,"mirror_document",real_mirror)
++    monkeypatch.setattr(pg,"upsert_snapshot",real_upsert)
++    monkeypatch.setattr(data_truth,"get_db",lambda:db)
++    monkeypatch.setattr(execution_gate,"get_db",lambda:db)
++    return await data_truth.overview(force_refresh=True,persist=True)
++
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++@pytest.mark.parametrize("count",[0,84])
++async def test_actual_core_one_event_and_preserved_shared_state(monkeypatch,count):
++    async with isolated_storage(monkeypatch) as (conn,db,pool):
++        await seed(conn,"state",{"_id":"state","last_scan_at":"old","other_scheduler_field":{"keep":True}})
++        r=await run_core(monkeypatch,db,count)
++        state=json.loads(await conn.fetchval("select payload from cc_collection_snapshots where collection='bot_state' and doc_key='state'"))
++        assert state["other_scheduler_field"]=={"keep":True}
++        assert state["last_scan_at"]==r["finished_at"]
++        assert state["last_scan_summary"]["results_count"]==count
++        assert await conn.fetchval("select count(*) from cc_collection_snapshots where collection='scan_results'")==1
++        assert await conn.fetchval("select count(*) from cc_events where collection='scan_results'")==1
++        assert await conn.fetchval("select count(*) from cc_events where collection='bot_state'")==0
++        assert await conn.fetchval("select e.payload=s.payload from cc_events e join cc_collection_snapshots s on e.collection=s.collection and e.natural_key=s.doc_key where e.collection='scan_results'") is True
++        assert "core_postgres_mirror" not in r["core_stage_times"]
++        assert "core_bot_state_mirror" not in r["core_stage_times"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_actual_truth_once_and_dedicated_cache_replaces_stale_flags(monkeypatch):
++    async with isolated_storage(monkeypatch) as (conn,db,pool):
++        await seed(conn,"data_truth_latest",{"_id":"data_truth_latest","refresh_error":"old outage"})
++        r=await run_truth(monkeypatch,db)
++        assert r["persistence"]["ok"] is True
++        latest=json.loads(await conn.fetchval("select payload from cc_collection_snapshots where collection='bot_state' and doc_key='data_truth_latest'"))
++        assert "refresh_error" not in latest
++        assert latest["generated_at"]==r["generated_at"]
++        assert await conn.fetchval("select count(*) from cc_events where collection='data_truth_snapshots'")==1
++        assert await conn.fetchval("select count(*) from cc_events where collection='bot_state'")==0
++        historical=json.loads(await conn.fetchval("select payload from cc_collection_snapshots where collection='data_truth_snapshots'"))
++        assert historical["generated_at"]==r["generated_at"] and historical["created_at"] and historical["feature_version"]
++        assert await conn.fetchval("select e.payload=s.payload from cc_events e join cc_collection_snapshots s on e.collection=s.collection and e.natural_key=s.doc_key where e.collection='data_truth_snapshots'") is True
++
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++@pytest.mark.parametrize("collection,clock",[("scan_results","finished_at"),("data_truth_snapshots","generated_at")])
++async def test_actual_atomic_observation_rejects_failed_journal_without_orphan(monkeypatch,collection,clock):
++    async with isolated_storage(monkeypatch) as (conn,db,pool):
++        await conn.execute("alter table cc_events add constraint synthetic_fault check (false)")
++        c=getattr(db,collection)
++        with pytest.raises(RuntimeError):
++            await c.insert_one({clock:"2026-12-30T16:00:00Z","payload":"test"})
++        assert await conn.fetchval("select count(*) from cc_collection_snapshots")==0
++        assert await conn.fetchval("select count(*) from cc_events")==0
++
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++@pytest.mark.parametrize("collection,clock",[("scan_results","finished_at"),("data_truth_snapshots","generated_at")])
++async def test_actual_duplicate_observation_preserves_first_exact_evidence(monkeypatch,collection,clock):
++    async with isolated_storage(monkeypatch) as (conn,db,pool):
++        c=getattr(db,collection);doc={clock:"2026-12-30T16:00:00Z","payload":"first"}
++        first=await c.insert_one(doc)
++        duplicate=await c.insert_one({**doc,"payload":"second"})
++        assert first.duplicate is False and duplicate.duplicate is True
++        assert await conn.fetchval("select count(*) from cc_events")==1
++        assert json.loads(await conn.fetchval("select payload from cc_collection_snapshots"))==doc
++
++
++@pytest.mark.asyncio
++async def test_truth_current_cache_failed_write_cannot_report_persisted(monkeypatch):
++    db,producers=setup_truth(monkeypatch,None)
++    producers[5].return_value=False
++    r=await data_truth.overview(force_refresh=True,persist=True)
++    assert r["persistence"]["ok"] is False
++    producers[4].assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_duplicate_core_receipt_cannot_publish_downstream_state(monkeypatch):
++    from types import SimpleNamespace
++    _,db,_=setup_core_scan(monkeypatch,2)
++    db.scan_results.insert_one.return_value=SimpleNamespace(duplicate=True)
++    with pytest.raises(RuntimeError,match="core_scan_snapshot_duplicate"):
++        await scanner.run_scan(auto_execute=False,run_sidecars=False)
++    db.bot_state.update_one.assert_not_awaited()
++    scanner.pnl_tracker.record_scan_picks.assert_not_awaited()
++    pg.mirror_document.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_duplicate_truth_receipt_cannot_replace_latest_cache(monkeypatch):
++    from types import SimpleNamespace
++    db,producers=setup_truth(monkeypatch,None)
++    db.data_truth_snapshots.insert_one.return_value=SimpleNamespace(duplicate=True)
++    r=await data_truth.overview(force_refresh=True,persist=True)
++    assert r["persistence"]["ok"] is False
++    producers[5].assert_not_awaited()
++    producers[4].assert_not_awaited()
+--- a/backend/tests/test_probe_configuration_lifecycle.py
++++ b/backend/tests/test_probe_configuration_lifecycle.py
+@@ -111,11 +111,18 @@
+     monkeypatch.setattr(options_desk,"candidates",AsyncMock(return_value={}))
+     monkeypatch.setattr(case_court,"latest",AsyncMock(return_value={}))
+     monkeypatch.setattr(postgres_store,"mirror_document",AsyncMock())
+-    monkeypatch.setattr(postgres_store,"upsert_snapshot",AsyncMock())
++    monkeypatch.setattr(postgres_store,"upsert_snapshot",AsyncMock(return_value=True))
+     result=await data_truth.overview(force_refresh=False,persist=True)
+     assert_configuration_unchanged(loader)
+     assert result["execution"]["options_execution_enabled"] is False
+     assert result["persistence"]["ok"] is True
+     db.data_truth_snapshots.insert_one.assert_awaited_once()
+-    assert db.bot_state.update_one.await_count==2 # retained integrations, then truth
++    # Retained integrations still merge once. The dedicated truth cache
++    # has one snapshot-only replacement, with no redundant historical mirror.
++    assert db.bot_state.update_one.await_count==1
++    assert db.bot_state.update_one.await_args.args[0]=={"_id":"data_quality_integrations_cache"}
++    postgres_store.mirror_document.assert_not_awaited()
++    postgres_store.upsert_snapshot.assert_awaited_once()
++    assert postgres_store.upsert_snapshot.await_args.args[:2]==("bot_state","data_truth_latest")
++    assert postgres_store.upsert_snapshot.await_args.kwargs=={"source":"data_truth","record_event":False}
+     public.assert_awaited_once()
