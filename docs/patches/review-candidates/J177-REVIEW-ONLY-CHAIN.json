@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J176",
+    "source_sha256": "56b1282dfcf25d2856a60de8e2eea6106669f961b729f3a2d182aa7d62a65d49",
+    "manifest_path": "docs/patches/review-candidates/J176-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "19ab109068cbd9204249795365329be29201801c"
+  },
+  "ordered_patches": [
+    {
+      "id": "J177",
+      "path": "docs/patches/review-candidates/CCTT_J177_Storage_Backup_Watchdog_REVIEW_ONLY.patch",
+      "commit": "1d31e9130015ff913a9d7b0ec961d3ac0eef76f0",
+      "blob": "edf40ca1f9792b2a23a491aebbd83e9a48b06197",
+      "sha256": "4dcb339fc9cd830e296fcbc71e883ceecc91e10a1282fa8879949dcf02751ea2",
+      "source_count": 1072,
+      "source_sha256": "1f705d9e37444193e5118f521fa7c678cdfc646c5b5d7c164f9d38d27d175ca0",
+      "backend_tests": 6156,
+      "frontend_tests": 1694,
+      "frontend_gate": "Byte-identical frontend to J176, 79 suites and optimized 54-file build; inherited, not new run."
+    }
+  ],
+  "verification": "Offline storage metadata fault injection and actual synthetic local filesystem checks. No live server, credentials, production alert delivery, maintenance, reboot or trading changes."
+}
