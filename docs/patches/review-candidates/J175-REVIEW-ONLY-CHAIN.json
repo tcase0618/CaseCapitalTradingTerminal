@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J174",
+    "source_sha256": "b70e335173f6d7e6cae0f4a99d481127f29d5ca87f536e367d3c9fc3b71ef546",
+    "manifest_path": "docs/patches/review-candidates/J174-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "2adf2920fbd09636185e0971d9622200771b8897"
+  },
+  "ordered_patches": [
+    {
+      "id": "J175",
+      "path": "docs/patches/review-candidates/CCTT_J175_Trade_Journal_Source_Isolation_REVIEW_ONLY.patch",
+      "commit": "e24c208fa78e6e97ce743347beb761d8dc689776",
+      "blob": "7407e54dfdd9f8bee78b8af6961f3735932e384b",
+      "sha256": "dc6e4bb57cd902669c99367b9f83a834155b27b5d232e42b3a46e1950c6aa1d5",
+      "source_count": 1067,
+      "source_sha256": "4017df761130502ea438b8aeab7313ac6d6f2c101ebb1ee2a86e9636148b4f21",
+      "backend_tests": 6139,
+      "actual_local_postgres_tests": 5,
+      "frontend_tests": 1690,
+      "frontend_gate": "79 suites, optimized 54-file build, actual isolated PostgreSQL/ASGI fault fixtures mounted in Journal"
+    }
+  ],
+  "verification": "No production changes. Physical browser fixture unreachable; actual live page and scan-to-fill timing unverified. Native read-only access work separate."
+}
