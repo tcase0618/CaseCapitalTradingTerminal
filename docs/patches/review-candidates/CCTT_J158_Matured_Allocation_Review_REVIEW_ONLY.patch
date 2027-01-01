@@ -1,0 +1,1418 @@
+--- a/backend/services/pm_backtest.py
++++ b/backend/services/pm_backtest.py
+@@ -108,6 +108,10 @@
+         "wins": 0,
+         "avg_return": 0.0,
+         "deployed_usd": 0.0,
++        "matured_allocated": 0,
++        "pending_allocated": 0,
++        "matured_allocation_usd": 0.0,
++        "pending_allocation_usd": 0.0,
+         "pnl_usd": 0.0,
+     }
+ 
+@@ -239,8 +243,14 @@
+         bucket["deployed_usd"] += allocation
+     if ret is None:
+         bucket["pending"] += 1
++        if allocation > 0:
++            bucket["pending_allocated"] += 1
++            bucket["pending_allocation_usd"] += allocation
+         return
+     bucket["matured"] += 1
++    if allocation > 0:
++        bucket["matured_allocated"] += 1
++        bucket["matured_allocation_usd"] += allocation
+     bucket["wins"] += 1 if ret > 0 else 0
+     n = bucket["matured"]
+     bucket["avg_return"] = ((bucket["avg_return"] * (n - 1)) + ret) / n
+@@ -250,6 +260,11 @@
+ def _finalize_bucket(key: str, bucket: dict[str, Any]) -> dict[str, Any]:
+     matured = bucket["matured"]
+     deployed = bucket["deployed_usd"]
++    matured_allocation = bucket["matured_allocation_usd"]
++    # Only positive allocations with a measured terminal return can contribute
++    # to the dollar P/L or its denominator. Pending and zero-allocation
++    # observations still count in the corresponding decision populations.
++    capital_return = round((bucket["pnl_usd"] / matured_allocation) * 100.0, 2) if matured_allocation > 0 else None
+     return {
+         "key": key,
+         "decisions": bucket["decisions"],
+@@ -259,14 +274,20 @@
+         "win_rate": round(bucket["wins"] / matured, 3) if matured else None,
+         "avg_return": round(bucket["avg_return"], 2),
+         "deployed_usd": round(deployed, 2),
+-        "pnl_usd": round(bucket["pnl_usd"], 2),
+-        "return_on_deployed_pct": round((bucket["pnl_usd"] / deployed) * 100.0, 2) if deployed > 0 else None,
++        "matured_allocated": bucket["matured_allocated"],
++        "pending_allocated": bucket["pending_allocated"],
++        "matured_allocation_usd": round(matured_allocation, 2),
++        "pending_allocation_usd": round(bucket["pending_allocation_usd"], 2),
++        "pnl_usd": round(bucket["pnl_usd"], 2) if matured_allocation > 0 else None,
++        "return_on_matured_allocation_pct": capital_return,
++        # Preserve the legacy field, now using the matching outcome denominator.
++        "return_on_deployed_pct": capital_return,
+     }
+ 
+ 
+ def _ranked(stats: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+     rows = [_finalize_bucket(k, v) for k, v in stats.items()]
+-    rows.sort(key=lambda r: (r["matured"], r["pnl_usd"], r["allocated"]), reverse=True)
++    rows.sort(key=lambda r: (r["matured"], r["pnl_usd"] is not None, r["pnl_usd"] if r["pnl_usd"] is not None else 0, r["allocated"]), reverse=True)
+     return rows
+ 
+ 
+@@ -553,6 +574,11 @@
+             "withheld_decisions": sum(withhold_reasons.values()),
+             "row_reasons": dict(withhold_reasons),
+         },
++        "capital_outcome_receipt": {
++            "version": "PM_REPLAY_CAPITAL_V1",
++            "basis": "MATURED_ALLOCATED_TERMINAL_RETURN",
++            "scope": "HYPOTHETICAL_NOT_ACTUAL_FILLS",
++        },
+         "exit_simulation_receipt": {
+             "version": "PM_CLOSE_ONLY_EXIT_V1",
+             "method": "close_only_terminal_return",
+--- /dev/null
++++ b/backend/tests/test_pm_capital_outcome_j158.py
+@@ -0,0 +1,62 @@
++"""Offline ASGI equity replay weights only allocated decisions with outcomes."""
++import json
++import os
++from pathlib import Path
++import pytest
++from test_pm_replay_origin_j153 import decision,scan
++from test_pm_replay_integrity_j156 import run,outcome
++
++def fixture(name, response):
++    if os.environ.get("CCTT_J158_FIXTURE_DIR"):
++        Path(os.environ["CCTT_J158_FIXTURE_DIR"],name).write_text(json.dumps(response,indent=2,allow_nan=False)+"\n")
++
++@pytest.mark.asyncio
++async def test_pending_capital_does_not_dilute_matured_return(monkeypatch):
++    rows=[dict(decision("UP"),allocation_usd=10),dict(decision("PENDING"),allocation_usd=90),
++          dict(decision("WATCH"),action="WATCH",allocation_usd=0)]
++    r,reads=await run(monkeypatch,[scan("UP",pm_payload={"recommendations":rows})],[outcome("UP",10),outcome("WATCH",-20)])
++    s=r["summary"]
++    assert s["decisions"]==3 and s["matured"]==2 and s["pending"]==1
++    assert s["avg_return"]==-5 and s["win_rate"]==.5
++    assert s["deployed_usd"]==100 and s["pnl_usd"]==1
++    assert s["return_on_deployed_pct"]==10
++    assert s["return_on_matured_allocation_pct"]==10
++    assert s["matured_allocated"]==s["pending_allocated"]==1
++    assert s["matured_allocation_usd"]==10 and s["pending_allocation_usd"]==90
++    assert r["capital_outcome_receipt"]=={"version":"PM_REPLAY_CAPITAL_V1","basis":"MATURED_ALLOCATED_TERMINAL_RETURN","scope":"HYPOTHETICAL_NOT_ACTUAL_FILLS"}
++    assert len(reads)==1
++    by={x["key"]:x for x in r["action_stats"]}
++    assert by["STARTER"]["return_on_matured_allocation_pct"]==10
++    assert by["WATCH"]["pnl_usd"] is None and by["WATCH"]["return_on_matured_allocation_pct"] is None
++    fixture("PMCapitalOutcomeMixedSynthetic.json",r)
++
++@pytest.mark.asyncio
++async def test_pending_allocations_and_matured_watch_are_not_measured_dollar_pnl(monkeypatch):
++    rows=[dict(decision("PENDING"),allocation_usd=100),dict(decision("WATCH"),allocation_usd=0,action="WATCH")]
++    r,reads=await run(monkeypatch,[scan("PENDING",pm_payload={"recommendations":rows})],[outcome("WATCH",20)])
++    s=r["summary"]
++    assert s["matured"]==1 and s["allocated"]==1 and s["avg_return"]==20
++    assert s["matured_allocated"]==0 and s["pending_allocated"]==1
++    assert s["deployed_usd"]==100 and s["matured_allocation_usd"]==0 and s["pending_allocation_usd"]==100
++    assert s["pnl_usd"] is None and s["return_on_deployed_pct"] is None
++    assert s["return_on_matured_allocation_pct"] is None
++    fixture("PMCapitalOutcomePendingSynthetic.json",r)
++
++@pytest.mark.asyncio
++async def test_real_measured_flat_allocation_preserves_zero(monkeypatch):
++    r,_=await run(monkeypatch,[scan("FLAT",pm_payload={"recommendations":[decision("FLAT")]})],[outcome("FLAT",0)])
++    s=r["summary"]
++    assert s["matured_allocated"]==1 and s["pending_allocated"]==0
++    assert s["pnl_usd"]==s["return_on_matured_allocation_pct"]==s["return_on_deployed_pct"]==0
++    assert s["matured_allocation_usd"]==6 and s["pending_allocation_usd"]==0
++    fixture("PMCapitalOutcomeFlatSynthetic.json",r)
++
++@pytest.mark.asyncio
++async def test_all_pending_and_empty_packets_have_unknown_pnl(monkeypatch):
++    for rows in ([decision("PENDING")],[]):
++        r,_=await run(monkeypatch,[scan("PENDING",pm_payload={"recommendations":rows})],[])
++        s=r["summary"]
++        assert s["matured_allocated"]==0
++        assert s["pnl_usd"] is None and s["return_on_deployed_pct"] is None
++        assert s["matured_allocation_usd"]==0
++        assert s["pending_allocation_usd"]==s["deployed_usd"]==(6 if rows else 0)
+--- /dev/null
++++ b/frontend/src/components/PMCapitalOutcomeMixedSynthetic.json
+@@ -0,0 +1,387 @@
++{
++  "generated_at": "2027-01-01T05:00:54.371189+00:00",
++  "summary": {
++    "key": "TOTAL",
++    "decisions": 3,
++    "allocated": 2,
++    "matured": 2,
++    "pending": 1,
++    "win_rate": 0.5,
++    "avg_return": -5.0,
++    "deployed_usd": 100.0,
++    "matured_allocated": 1,
++    "pending_allocated": 1,
++    "matured_allocation_usd": 10.0,
++    "pending_allocation_usd": 90.0,
++    "pnl_usd": 1.0,
++    "return_on_matured_allocation_pct": 10.0,
++    "return_on_deployed_pct": 10.0,
++    "scans": 1,
++    "sandbox": true,
++    "equity": 1000.0,
++    "mode": "BALANCED",
++    "exit_simulation": {
++      "key": "TOTAL",
++      "simulated": 1,
++      "target_hits": 0,
++      "stop_hits": 0,
++      "hold_exits": 1,
++      "target_rate": 0.0,
++      "stop_rate": 0.0,
++      "avg_sim_return": 10.0,
++      "sim_pnl_usd": 1.0
++    },
++    "exit_simulation_note": "Hypothetical terminal-return model only: cannot establish intraperiod high/low path, order sequence, stop/target execution, fees, or actual fills."
++  },
++  "profile_used": {
++    "max_position_pct": 0.08,
++    "max_single_name_risk_pct": 0.0125,
++    "max_gross_deployment_pct": 0.35,
++    "max_sector_deployment_pct": 0.25,
++    "accumulate_score": 70,
++    "accumulate_rr": 1.8,
++    "starter_score": 77,
++    "starter_rr": 1.3,
++    "watch_score": 45
++  },
++  "ruleset": {
++    "ruleset_id": "fixture",
++    "name": "fixture",
++    "active": true
++  },
++  "replay_origin": {
++    "version": "PM_REPLAY_ORIGIN_V1",
++    "ruleset_status": "RETAINED_DEFINITION",
++    "retained_scans": 1,
++    "reconstructed_scans": 0,
++    "withheld_scans": 0,
++    "retained_decisions": 3,
++    "reconstructed_decisions": 0
++  },
++  "replay_integrity": {
++    "version": "PM_REPLAY_INTEGRITY_V1",
++    "scans_read": 1,
++    "empty_scans": 0,
++    "invalid_scan_scopes": 0,
++    "input_decisions": 3,
++    "accepted_decisions": 3,
++    "withheld_decisions": 0,
++    "row_reasons": {}
++  },
++  "capital_outcome_receipt": {
++    "version": "PM_REPLAY_CAPITAL_V1",
++    "basis": "MATURED_ALLOCATED_TERMINAL_RETURN",
++    "scope": "HYPOTHETICAL_NOT_ACTUAL_FILLS"
++  },
++  "exit_simulation_receipt": {
++    "version": "PM_CLOSE_ONLY_EXIT_V1",
++    "method": "close_only_terminal_return",
++    "eligible_decisions": 1,
++    "simulated_decisions": 1,
++    "withheld_decisions": 0,
++    "withhold_reasons": {}
++  },
++  "profile_overrides": {
++    "starter_score": 77
++  },
++  "basis_counts": {
++    "7d": 2
++  },
++  "outcome_join_counts": {
++    "EXACT_STRATEGY_RETURN": 2,
++    "MISSING_EXACT_RETURN": 1
++  },
++  "action_stats": [
++    {
++      "key": "STARTER",
++      "decisions": 2,
++      "allocated": 2,
++      "matured": 1,
++      "pending": 1,
++      "win_rate": 1.0,
++      "avg_return": 10.0,
++      "deployed_usd": 100.0,
++      "matured_allocated": 1,
++      "pending_allocated": 1,
++      "matured_allocation_usd": 10.0,
++      "pending_allocation_usd": 90.0,
++      "pnl_usd": 1.0,
++      "return_on_matured_allocation_pct": 10.0,
++      "return_on_deployed_pct": 10.0
++    },
++    {
++      "key": "WATCH",
++      "decisions": 1,
++      "allocated": 0,
++      "matured": 1,
++      "pending": 0,
++      "win_rate": 0.0,
++      "avg_return": -20.0,
++      "deployed_usd": 0.0,
++      "matured_allocated": 0,
++      "pending_allocated": 0,
++      "matured_allocation_usd": 0.0,
++      "pending_allocation_usd": 0.0,
++      "pnl_usd": null,
++      "return_on_matured_allocation_pct": null,
++      "return_on_deployed_pct": null
++    }
++  ],
++  "sector_stats": [
++    {
++      "key": "TECH",
++      "decisions": 3,
++      "allocated": 2,
++      "matured": 2,
++      "pending": 1,
++      "win_rate": 0.5,
++      "avg_return": -5.0,
++      "deployed_usd": 100.0,
++      "matured_allocated": 1,
++      "pending_allocated": 1,
++      "matured_allocation_usd": 10.0,
++      "pending_allocation_usd": 90.0,
++      "pnl_usd": 1.0,
++      "return_on_matured_allocation_pct": 10.0,
++      "return_on_deployed_pct": 10.0
++    }
++  ],
++  "ratchet_stats": [
++    {
++      "key": "OFF",
++      "decisions": 3,
++      "allocated": 2,
++      "matured": 2,
++      "pending": 1,
++      "win_rate": 0.5,
++      "avg_return": -5.0,
++      "deployed_usd": 100.0,
++      "matured_allocated": 1,
++      "pending_allocated": 1,
++      "matured_allocation_usd": 10.0,
++      "pending_allocation_usd": 90.0,
++      "pnl_usd": 1.0,
++      "return_on_matured_allocation_pct": 10.0,
++      "return_on_deployed_pct": 10.0
++    }
++  ],
++  "exit_simulation_by_ratchet": [
++    {
++      "key": "OFF",
++      "simulated": 1,
++      "target_hits": 0,
++      "stop_hits": 0,
++      "hold_exits": 1,
++      "target_rate": 0.0,
++      "stop_rate": 0.0,
++      "avg_sim_return": 10.0,
++      "sim_pnl_usd": 1.0
++    }
++  ],
++  "sample_decisions": [
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "UP",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 10,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_join_status": "EXACT_STRATEGY_RETURN",
++      "sim_exit": {
++        "exit_reason": "HOLD_TO_BASIS",
++        "sim_return_pct": 10.0,
++        "terminal_return_pct": 10.0,
++        "basis": "7d",
++        "ratchet_level": 0,
++        "active_stop_pct": -10.0,
++        "active_target_pct": 20.0,
++        "method": "close_only_terminal_return"
++      },
++      "sim_exit_status": "MODELED"
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "PENDING",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 90,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": null,
++      "outcome_basis": null,
++      "outcome_join_status": "MISSING_EXACT_RETURN",
++      "sim_exit": null,
++      "sim_exit_status": "OUTCOME_PENDING"
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "WATCH",
++      "action": "WATCH",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 0,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": -20.0,
++      "outcome_basis": "7d",
++      "outcome_join_status": "EXACT_STRATEGY_RETURN",
++      "sim_exit": null,
++      "sim_exit_status": "NOT_ALLOCATED"
++    }
++  ],
++  "benchmark_receipt": {
++    "version": "PM_REPLAY_BENCHMARK_V1",
++    "requested": false,
++    "status": "NOT_REQUESTED",
++    "eligible_decisions": 2,
++    "measured_decisions": 0,
++    "date_basis": "EXACT_7_TRADING_SESSION_CLOSE_TO_CLOSE"
++  },
++  "research_replay": {
++    "method": "frozen PM decisions joined to a single explicit 7-trading-session outcome; repeated ticker/strategy sightings collapsed by inactivity gap",
++    "outcome_horizon": "7_trading_sessions",
++    "limitations": [
++      "seven sessions is a standardized diagnostic, not a substitute for each strategy's intended lifecycle horizon",
++      "close-to-close returns do not establish intraday stop, target, ratchet, or limit-order fill order",
++      "options strategy results are underlying returns until contract-level outcomes exist",
++      "episode reset is a conservative inactivity approximation until explicit lifecycle exits are persisted"
++    ],
++    "episode_gap_calendar_days": 5,
++    "overall_raw_sightings": {
++      "observations": 3,
++      "matured": 2,
++      "excluded": {
++        "missing_benchmark": 2,
++        "missing_return": 1
++      },
++      "mean_return_pct": -5.0,
++      "median_return_pct": -5.0,
++      "win_rate": 0.5,
++      "p10_return_pct": -17.0,
++      "p90_return_pct": 7.0,
++      "stdev_return_pct": 21.21,
++      "ci95_mean_return_pct": [
++        -34.4,
++        24.4
++      ],
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "overall_episode_deduped": {
++      "observations": 3,
++      "matured": 2,
++      "excluded": {
++        "missing_return": 1,
++        "missing_benchmark": 2
++      },
++      "mean_return_pct": -5.0,
++      "median_return_pct": -5.0,
++      "win_rate": 0.5,
++      "p10_return_pct": -17.0,
++      "p90_return_pct": 7.0,
++      "stdev_return_pct": 21.21,
++      "ci95_mean_return_pct": [
++        -34.4,
++        24.4
++      ],
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "overall_quality_qualified": {
++      "observations": 3,
++      "matured": 2,
++      "excluded": {
++        "missing_return": 1,
++        "missing_benchmark": 2
++      },
++      "mean_return_pct": -5.0,
++      "median_return_pct": -5.0,
++      "win_rate": 0.5,
++      "p10_return_pct": -17.0,
++      "p90_return_pct": 7.0,
++      "stdev_return_pct": 21.21,
++      "ci95_mean_return_pct": [
++        -34.4,
++        24.4
++      ],
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "quality_exclusion_counts": {},
++    "by_strategy": [
++      {
++        "strategy_id": "CORE",
++        "raw_sightings": {
++          "observations": 3,
++          "matured": 2,
++          "excluded": {
++            "missing_benchmark": 2,
++            "missing_return": 1
++          },
++          "mean_return_pct": -5.0,
++          "median_return_pct": -5.0,
++          "win_rate": 0.5,
++          "p10_return_pct": -17.0,
++          "p90_return_pct": 7.0,
++          "stdev_return_pct": 21.21,
++          "ci95_mean_return_pct": [
++            -34.4,
++            24.4
++          ],
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_deduped": {
++          "observations": 3,
++          "matured": 2,
++          "excluded": {
++            "missing_return": 1,
++            "missing_benchmark": 2
++          },
++          "mean_return_pct": -5.0,
++          "median_return_pct": -5.0,
++          "win_rate": 0.5,
++          "p10_return_pct": -17.0,
++          "p90_return_pct": 7.0,
++          "stdev_return_pct": 21.21,
++          "ci95_mean_return_pct": [
++            -34.4,
++            24.4
++          ],
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_quality_qualified": {
++          "observations": 3,
++          "matured": 2,
++          "excluded": {
++            "missing_return": 1,
++            "missing_benchmark": 2
++          },
++          "mean_return_pct": -5.0,
++          "median_return_pct": -5.0,
++          "win_rate": 0.5,
++          "p10_return_pct": -17.0,
++          "p90_return_pct": 7.0,
++          "stdev_return_pct": 21.21,
++          "ci95_mean_return_pct": [
++            -34.4,
++            24.4
++          ],
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_count": 3,
++        "replayable_episode_count": 3
++      }
++    ]
++  }
++}
+--- /dev/null
++++ b/frontend/src/components/PMCapitalOutcomePendingSynthetic.json
+@@ -0,0 +1,344 @@
++{
++  "generated_at": "2027-01-01T05:00:54.382024+00:00",
++  "summary": {
++    "key": "TOTAL",
++    "decisions": 2,
++    "allocated": 1,
++    "matured": 1,
++    "pending": 1,
++    "win_rate": 1.0,
++    "avg_return": 20.0,
++    "deployed_usd": 100.0,
++    "matured_allocated": 0,
++    "pending_allocated": 1,
++    "matured_allocation_usd": 0.0,
++    "pending_allocation_usd": 100.0,
++    "pnl_usd": null,
++    "return_on_matured_allocation_pct": null,
++    "return_on_deployed_pct": null,
++    "scans": 1,
++    "sandbox": true,
++    "equity": 1000.0,
++    "mode": "BALANCED",
++    "exit_simulation": {
++      "key": "TOTAL",
++      "simulated": 0,
++      "target_hits": 0,
++      "stop_hits": 0,
++      "hold_exits": 0,
++      "target_rate": null,
++      "stop_rate": null,
++      "avg_sim_return": null,
++      "sim_pnl_usd": null
++    },
++    "exit_simulation_note": "Hypothetical terminal-return model only: cannot establish intraperiod high/low path, order sequence, stop/target execution, fees, or actual fills."
++  },
++  "profile_used": {
++    "max_position_pct": 0.08,
++    "max_single_name_risk_pct": 0.0125,
++    "max_gross_deployment_pct": 0.35,
++    "max_sector_deployment_pct": 0.25,
++    "accumulate_score": 70,
++    "accumulate_rr": 1.8,
++    "starter_score": 77,
++    "starter_rr": 1.3,
++    "watch_score": 45
++  },
++  "ruleset": {
++    "ruleset_id": "fixture",
++    "name": "fixture",
++    "active": true
++  },
++  "replay_origin": {
++    "version": "PM_REPLAY_ORIGIN_V1",
++    "ruleset_status": "RETAINED_DEFINITION",
++    "retained_scans": 1,
++    "reconstructed_scans": 0,
++    "withheld_scans": 0,
++    "retained_decisions": 2,
++    "reconstructed_decisions": 0
++  },
++  "replay_integrity": {
++    "version": "PM_REPLAY_INTEGRITY_V1",
++    "scans_read": 1,
++    "empty_scans": 0,
++    "invalid_scan_scopes": 0,
++    "input_decisions": 2,
++    "accepted_decisions": 2,
++    "withheld_decisions": 0,
++    "row_reasons": {}
++  },
++  "capital_outcome_receipt": {
++    "version": "PM_REPLAY_CAPITAL_V1",
++    "basis": "MATURED_ALLOCATED_TERMINAL_RETURN",
++    "scope": "HYPOTHETICAL_NOT_ACTUAL_FILLS"
++  },
++  "exit_simulation_receipt": {
++    "version": "PM_CLOSE_ONLY_EXIT_V1",
++    "method": "close_only_terminal_return",
++    "eligible_decisions": 0,
++    "simulated_decisions": 0,
++    "withheld_decisions": 0,
++    "withhold_reasons": {}
++  },
++  "profile_overrides": {
++    "starter_score": 77
++  },
++  "basis_counts": {
++    "7d": 1
++  },
++  "outcome_join_counts": {
++    "MISSING_EXACT_RETURN": 1,
++    "EXACT_STRATEGY_RETURN": 1
++  },
++  "action_stats": [
++    {
++      "key": "WATCH",
++      "decisions": 1,
++      "allocated": 0,
++      "matured": 1,
++      "pending": 0,
++      "win_rate": 1.0,
++      "avg_return": 20.0,
++      "deployed_usd": 0.0,
++      "matured_allocated": 0,
++      "pending_allocated": 0,
++      "matured_allocation_usd": 0.0,
++      "pending_allocation_usd": 0.0,
++      "pnl_usd": null,
++      "return_on_matured_allocation_pct": null,
++      "return_on_deployed_pct": null
++    },
++    {
++      "key": "STARTER",
++      "decisions": 1,
++      "allocated": 1,
++      "matured": 0,
++      "pending": 1,
++      "win_rate": null,
++      "avg_return": 0.0,
++      "deployed_usd": 100.0,
++      "matured_allocated": 0,
++      "pending_allocated": 1,
++      "matured_allocation_usd": 0.0,
++      "pending_allocation_usd": 100.0,
++      "pnl_usd": null,
++      "return_on_matured_allocation_pct": null,
++      "return_on_deployed_pct": null
++    }
++  ],
++  "sector_stats": [
++    {
++      "key": "TECH",
++      "decisions": 2,
++      "allocated": 1,
++      "matured": 1,
++      "pending": 1,
++      "win_rate": 1.0,
++      "avg_return": 20.0,
++      "deployed_usd": 100.0,
++      "matured_allocated": 0,
++      "pending_allocated": 1,
++      "matured_allocation_usd": 0.0,
++      "pending_allocation_usd": 100.0,
++      "pnl_usd": null,
++      "return_on_matured_allocation_pct": null,
++      "return_on_deployed_pct": null
++    }
++  ],
++  "ratchet_stats": [
++    {
++      "key": "OFF",
++      "decisions": 2,
++      "allocated": 1,
++      "matured": 1,
++      "pending": 1,
++      "win_rate": 1.0,
++      "avg_return": 20.0,
++      "deployed_usd": 100.0,
++      "matured_allocated": 0,
++      "pending_allocated": 1,
++      "matured_allocation_usd": 0.0,
++      "pending_allocation_usd": 100.0,
++      "pnl_usd": null,
++      "return_on_matured_allocation_pct": null,
++      "return_on_deployed_pct": null
++    }
++  ],
++  "exit_simulation_by_ratchet": [
++    {
++      "key": "OFF",
++      "simulated": 0,
++      "target_hits": 0,
++      "stop_hits": 0,
++      "hold_exits": 0,
++      "target_rate": null,
++      "stop_rate": null,
++      "avg_sim_return": null,
++      "sim_pnl_usd": null
++    }
++  ],
++  "sample_decisions": [
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "PENDING",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 100,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": null,
++      "outcome_basis": null,
++      "outcome_join_status": "MISSING_EXACT_RETURN",
++      "sim_exit": null,
++      "sim_exit_status": "OUTCOME_PENDING"
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "WATCH",
++      "action": "WATCH",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 0,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": 20.0,
++      "outcome_basis": "7d",
++      "outcome_join_status": "EXACT_STRATEGY_RETURN",
++      "sim_exit": null,
++      "sim_exit_status": "NOT_ALLOCATED"
++    }
++  ],
++  "benchmark_receipt": {
++    "version": "PM_REPLAY_BENCHMARK_V1",
++    "requested": false,
++    "status": "NOT_REQUESTED",
++    "eligible_decisions": 1,
++    "measured_decisions": 0,
++    "date_basis": "EXACT_7_TRADING_SESSION_CLOSE_TO_CLOSE"
++  },
++  "research_replay": {
++    "method": "frozen PM decisions joined to a single explicit 7-trading-session outcome; repeated ticker/strategy sightings collapsed by inactivity gap",
++    "outcome_horizon": "7_trading_sessions",
++    "limitations": [
++      "seven sessions is a standardized diagnostic, not a substitute for each strategy's intended lifecycle horizon",
++      "close-to-close returns do not establish intraday stop, target, ratchet, or limit-order fill order",
++      "options strategy results are underlying returns until contract-level outcomes exist",
++      "episode reset is a conservative inactivity approximation until explicit lifecycle exits are persisted"
++    ],
++    "episode_gap_calendar_days": 5,
++    "overall_raw_sightings": {
++      "observations": 2,
++      "matured": 1,
++      "excluded": {
++        "missing_return": 1,
++        "missing_benchmark": 1
++      },
++      "mean_return_pct": 20.0,
++      "median_return_pct": 20.0,
++      "win_rate": 1.0,
++      "p10_return_pct": 20.0,
++      "p90_return_pct": 20.0,
++      "stdev_return_pct": 0.0,
++      "ci95_mean_return_pct": null,
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "overall_episode_deduped": {
++      "observations": 2,
++      "matured": 1,
++      "excluded": {
++        "missing_return": 1,
++        "missing_benchmark": 1
++      },
++      "mean_return_pct": 20.0,
++      "median_return_pct": 20.0,
++      "win_rate": 1.0,
++      "p10_return_pct": 20.0,
++      "p90_return_pct": 20.0,
++      "stdev_return_pct": 0.0,
++      "ci95_mean_return_pct": null,
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "overall_quality_qualified": {
++      "observations": 2,
++      "matured": 1,
++      "excluded": {
++        "missing_return": 1,
++        "missing_benchmark": 1
++      },
++      "mean_return_pct": 20.0,
++      "median_return_pct": 20.0,
++      "win_rate": 1.0,
++      "p10_return_pct": 20.0,
++      "p90_return_pct": 20.0,
++      "stdev_return_pct": 0.0,
++      "ci95_mean_return_pct": null,
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "quality_exclusion_counts": {},
++    "by_strategy": [
++      {
++        "strategy_id": "CORE",
++        "raw_sightings": {
++          "observations": 2,
++          "matured": 1,
++          "excluded": {
++            "missing_return": 1,
++            "missing_benchmark": 1
++          },
++          "mean_return_pct": 20.0,
++          "median_return_pct": 20.0,
++          "win_rate": 1.0,
++          "p10_return_pct": 20.0,
++          "p90_return_pct": 20.0,
++          "stdev_return_pct": 0.0,
++          "ci95_mean_return_pct": null,
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_deduped": {
++          "observations": 2,
++          "matured": 1,
++          "excluded": {
++            "missing_return": 1,
++            "missing_benchmark": 1
++          },
++          "mean_return_pct": 20.0,
++          "median_return_pct": 20.0,
++          "win_rate": 1.0,
++          "p10_return_pct": 20.0,
++          "p90_return_pct": 20.0,
++          "stdev_return_pct": 0.0,
++          "ci95_mean_return_pct": null,
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_quality_qualified": {
++          "observations": 2,
++          "matured": 1,
++          "excluded": {
++            "missing_return": 1,
++            "missing_benchmark": 1
++          },
++          "mean_return_pct": 20.0,
++          "median_return_pct": 20.0,
++          "win_rate": 1.0,
++          "p10_return_pct": 20.0,
++          "p90_return_pct": 20.0,
++          "stdev_return_pct": 0.0,
++          "ci95_mean_return_pct": null,
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_count": 2,
++        "replayable_episode_count": 2
++      }
++    ]
++  }
++}
+--- /dev/null
++++ b/frontend/src/components/PMCapitalOutcomeFlatSynthetic.json
+@@ -0,0 +1,313 @@
++{
++  "generated_at": "2027-01-01T05:00:54.390427+00:00",
++  "summary": {
++    "key": "TOTAL",
++    "decisions": 1,
++    "allocated": 1,
++    "matured": 1,
++    "pending": 0,
++    "win_rate": 0.0,
++    "avg_return": 0.0,
++    "deployed_usd": 6.0,
++    "matured_allocated": 1,
++    "pending_allocated": 0,
++    "matured_allocation_usd": 6.0,
++    "pending_allocation_usd": 0.0,
++    "pnl_usd": 0.0,
++    "return_on_matured_allocation_pct": 0.0,
++    "return_on_deployed_pct": 0.0,
++    "scans": 1,
++    "sandbox": true,
++    "equity": 1000.0,
++    "mode": "BALANCED",
++    "exit_simulation": {
++      "key": "TOTAL",
++      "simulated": 1,
++      "target_hits": 0,
++      "stop_hits": 0,
++      "hold_exits": 1,
++      "target_rate": 0.0,
++      "stop_rate": 0.0,
++      "avg_sim_return": 0.0,
++      "sim_pnl_usd": 0.0
++    },
++    "exit_simulation_note": "Hypothetical terminal-return model only: cannot establish intraperiod high/low path, order sequence, stop/target execution, fees, or actual fills."
++  },
++  "profile_used": {
++    "max_position_pct": 0.08,
++    "max_single_name_risk_pct": 0.0125,
++    "max_gross_deployment_pct": 0.35,
++    "max_sector_deployment_pct": 0.25,
++    "accumulate_score": 70,
++    "accumulate_rr": 1.8,
++    "starter_score": 77,
++    "starter_rr": 1.3,
++    "watch_score": 45
++  },
++  "ruleset": {
++    "ruleset_id": "fixture",
++    "name": "fixture",
++    "active": true
++  },
++  "replay_origin": {
++    "version": "PM_REPLAY_ORIGIN_V1",
++    "ruleset_status": "RETAINED_DEFINITION",
++    "retained_scans": 1,
++    "reconstructed_scans": 0,
++    "withheld_scans": 0,
++    "retained_decisions": 1,
++    "reconstructed_decisions": 0
++  },
++  "replay_integrity": {
++    "version": "PM_REPLAY_INTEGRITY_V1",
++    "scans_read": 1,
++    "empty_scans": 0,
++    "invalid_scan_scopes": 0,
++    "input_decisions": 1,
++    "accepted_decisions": 1,
++    "withheld_decisions": 0,
++    "row_reasons": {}
++  },
++  "capital_outcome_receipt": {
++    "version": "PM_REPLAY_CAPITAL_V1",
++    "basis": "MATURED_ALLOCATED_TERMINAL_RETURN",
++    "scope": "HYPOTHETICAL_NOT_ACTUAL_FILLS"
++  },
++  "exit_simulation_receipt": {
++    "version": "PM_CLOSE_ONLY_EXIT_V1",
++    "method": "close_only_terminal_return",
++    "eligible_decisions": 1,
++    "simulated_decisions": 1,
++    "withheld_decisions": 0,
++    "withhold_reasons": {}
++  },
++  "profile_overrides": {
++    "starter_score": 77
++  },
++  "basis_counts": {
++    "7d": 1
++  },
++  "outcome_join_counts": {
++    "EXACT_STRATEGY_RETURN": 1
++  },
++  "action_stats": [
++    {
++      "key": "STARTER",
++      "decisions": 1,
++      "allocated": 1,
++      "matured": 1,
++      "pending": 0,
++      "win_rate": 0.0,
++      "avg_return": 0.0,
++      "deployed_usd": 6.0,
++      "matured_allocated": 1,
++      "pending_allocated": 0,
++      "matured_allocation_usd": 6.0,
++      "pending_allocation_usd": 0.0,
++      "pnl_usd": 0.0,
++      "return_on_matured_allocation_pct": 0.0,
++      "return_on_deployed_pct": 0.0
++    }
++  ],
++  "sector_stats": [
++    {
++      "key": "TECH",
++      "decisions": 1,
++      "allocated": 1,
++      "matured": 1,
++      "pending": 0,
++      "win_rate": 0.0,
++      "avg_return": 0.0,
++      "deployed_usd": 6.0,
++      "matured_allocated": 1,
++      "pending_allocated": 0,
++      "matured_allocation_usd": 6.0,
++      "pending_allocation_usd": 0.0,
++      "pnl_usd": 0.0,
++      "return_on_matured_allocation_pct": 0.0,
++      "return_on_deployed_pct": 0.0
++    }
++  ],
++  "ratchet_stats": [
++    {
++      "key": "OFF",
++      "decisions": 1,
++      "allocated": 1,
++      "matured": 1,
++      "pending": 0,
++      "win_rate": 0.0,
++      "avg_return": 0.0,
++      "deployed_usd": 6.0,
++      "matured_allocated": 1,
++      "pending_allocated": 0,
++      "matured_allocation_usd": 6.0,
++      "pending_allocation_usd": 0.0,
++      "pnl_usd": 0.0,
++      "return_on_matured_allocation_pct": 0.0,
++      "return_on_deployed_pct": 0.0
++    }
++  ],
++  "exit_simulation_by_ratchet": [
++    {
++      "key": "OFF",
++      "simulated": 1,
++      "target_hits": 0,
++      "stop_hits": 0,
++      "hold_exits": 1,
++      "target_rate": 0.0,
++      "stop_rate": 0.0,
++      "avg_sim_return": 0.0,
++      "sim_pnl_usd": 0.0
++    }
++  ],
++  "sample_decisions": [
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "FLAT",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": 0.0,
++      "outcome_basis": "7d",
++      "outcome_join_status": "EXACT_STRATEGY_RETURN",
++      "sim_exit": {
++        "exit_reason": "HOLD_TO_BASIS",
++        "sim_return_pct": 0.0,
++        "terminal_return_pct": 0.0,
++        "basis": "7d",
++        "ratchet_level": 0,
++        "active_stop_pct": -10.0,
++        "active_target_pct": 20.0,
++        "method": "close_only_terminal_return"
++      },
++      "sim_exit_status": "MODELED"
++    }
++  ],
++  "benchmark_receipt": {
++    "version": "PM_REPLAY_BENCHMARK_V1",
++    "requested": false,
++    "status": "NOT_REQUESTED",
++    "eligible_decisions": 1,
++    "measured_decisions": 0,
++    "date_basis": "EXACT_7_TRADING_SESSION_CLOSE_TO_CLOSE"
++  },
++  "research_replay": {
++    "method": "frozen PM decisions joined to a single explicit 7-trading-session outcome; repeated ticker/strategy sightings collapsed by inactivity gap",
++    "outcome_horizon": "7_trading_sessions",
++    "limitations": [
++      "seven sessions is a standardized diagnostic, not a substitute for each strategy's intended lifecycle horizon",
++      "close-to-close returns do not establish intraday stop, target, ratchet, or limit-order fill order",
++      "options strategy results are underlying returns until contract-level outcomes exist",
++      "episode reset is a conservative inactivity approximation until explicit lifecycle exits are persisted"
++    ],
++    "episode_gap_calendar_days": 5,
++    "overall_raw_sightings": {
++      "observations": 1,
++      "matured": 1,
++      "excluded": {
++        "missing_benchmark": 1
++      },
++      "mean_return_pct": 0.0,
++      "median_return_pct": 0.0,
++      "win_rate": 0.0,
++      "p10_return_pct": 0.0,
++      "p90_return_pct": 0.0,
++      "stdev_return_pct": 0.0,
++      "ci95_mean_return_pct": null,
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "overall_episode_deduped": {
++      "observations": 1,
++      "matured": 1,
++      "excluded": {
++        "missing_benchmark": 1
++      },
++      "mean_return_pct": 0.0,
++      "median_return_pct": 0.0,
++      "win_rate": 0.0,
++      "p10_return_pct": 0.0,
++      "p90_return_pct": 0.0,
++      "stdev_return_pct": 0.0,
++      "ci95_mean_return_pct": null,
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "overall_quality_qualified": {
++      "observations": 1,
++      "matured": 1,
++      "excluded": {
++        "missing_benchmark": 1
++      },
++      "mean_return_pct": 0.0,
++      "median_return_pct": 0.0,
++      "win_rate": 0.0,
++      "p10_return_pct": 0.0,
++      "p90_return_pct": 0.0,
++      "stdev_return_pct": 0.0,
++      "ci95_mean_return_pct": null,
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "quality_exclusion_counts": {},
++    "by_strategy": [
++      {
++        "strategy_id": "CORE",
++        "raw_sightings": {
++          "observations": 1,
++          "matured": 1,
++          "excluded": {
++            "missing_benchmark": 1
++          },
++          "mean_return_pct": 0.0,
++          "median_return_pct": 0.0,
++          "win_rate": 0.0,
++          "p10_return_pct": 0.0,
++          "p90_return_pct": 0.0,
++          "stdev_return_pct": 0.0,
++          "ci95_mean_return_pct": null,
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_deduped": {
++          "observations": 1,
++          "matured": 1,
++          "excluded": {
++            "missing_benchmark": 1
++          },
++          "mean_return_pct": 0.0,
++          "median_return_pct": 0.0,
++          "win_rate": 0.0,
++          "p10_return_pct": 0.0,
++          "p90_return_pct": 0.0,
++          "stdev_return_pct": 0.0,
++          "ci95_mean_return_pct": null,
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_quality_qualified": {
++          "observations": 1,
++          "matured": 1,
++          "excluded": {
++            "missing_benchmark": 1
++          },
++          "mean_return_pct": 0.0,
++          "median_return_pct": 0.0,
++          "win_rate": 0.0,
++          "p10_return_pct": 0.0,
++          "p90_return_pct": 0.0,
++          "stdev_return_pct": 0.0,
++          "ci95_mean_return_pct": null,
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_count": 1,
++        "replayable_episode_count": 1
++      }
++    ]
++  }
++}
+--- a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
++++ b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+@@ -658,7 +658,7 @@
+  axios.get.mockImplementation(url=>Promise.resolve({data:url==="/api/portfolio_manager/backtest"?sandboxResult(0,0,0):fixture(url)}));
+  await mount();await click("BACKTEST");
+  expect(container.textContent).toContain("SCANS: 0");expect(container.textContent).toContain("MATURED: 0");
+- expect(container.textContent).toContain("AVG RETURN: UNKNOWN");expect(container.textContent).toContain("P/L TEST: +$0.00");
++ expect(container.textContent).toContain("AVG RETURN: UNKNOWN");expect(container.textContent).toContain("P/L TEST: UNKNOWN");
+  const retry=deferred();axios.get.mockImplementation(url=>url==="/api/portfolio_manager/backtest"?retry.promise:Promise.resolve({data:fixture(url)}));
+  await click("RUN SANDBOX");expect(container.textContent).toContain("LAST RETURNED · REFRESHING");
+  await act(async()=>{retry.reject(new Error("offline"));await flush()});expect(container.textContent).toContain("LAST RETURNED · REFRESH FAILED");
+@@ -710,7 +710,7 @@
+  expect(backtestCells("SAMPLE PM BACKTEST DECISIONS",1)).toContain("AMBIGUOUS RETURN IDENTITY");
+  expect(backtestCells("SAMPLE PM BACKTEST DECISIONS",1)).toContain("UNKNOWN");
+  expect(backtestCells("ACTION BACKTEST",0)).toEqual(["STARTER","1","1","0%","+0.00%","+$0.00"]);
+- expect(backtestCells("ACTION BACKTEST",1)).toEqual(["WATCH","0","0","UNKNOWN","UNKNOWN","+$0.00"]);
++ expect(backtestCells("ACTION BACKTEST",1)).toEqual(["WATCH","0","0","UNKNOWN","UNKNOWN","UNKNOWN"]);
+  expect(backtestCells("EXIT / RATCHET SIMULATION",0)).toEqual(["OFF","0","0","0","0","UNKNOWN","+$0.00"]);
+ });
+ test("backtest count contradiction and impossible row outcome cannot be represented as verified",async()=>{
+@@ -901,3 +901,45 @@
+  expect(backtestCells("EXIT / RATCHET SIMULATION",0)).toEqual(["OFF","0","0","0","0","UNKNOWN","UNKNOWN"]);
+  expect(container.textContent).toContain("P/L TEST: -$0.90");
+ });
++
++test("weighted replay return uses matured allocated dollars from the actual ASGI receipt",async()=>{
++ const r=require("./PMCapitalOutcomeMixedSynthetic.json");
++ await showJoinedBacktest(r);
++ expect(container.textContent).toContain("CAPITAL BASIS RECONCILED");
++ expect(container.textContent).toContain("MATURED ALLOCATION: $10.00");
++ expect(container.textContent).toContain("PENDING ALLOCATION: $90.00");
++ expect(container.textContent).toContain("WEIGHTED RETURN: +10.00%");
++ expect(container.textContent).toContain("AVG RETURN: -5.00%");
++ expect(container.textContent).toContain("P/L TEST: +$1.00");
++});
++test("matured unallocated watch outcome does not fabricate allocated P/L or weighted return",async()=>{
++ await showJoinedBacktest(require("./PMCapitalOutcomePendingSynthetic.json"));
++ expect(container.textContent).toContain("CAPITAL BASIS RECONCILED");
++ expect(container.textContent).toContain("P/L TEST: UNKNOWN");
++ expect(container.textContent).toContain("WEIGHTED RETURN: UNKNOWN");
++ expect(container.textContent).toContain("AVG RETURN: +20.00%");
++ expect(container.textContent).toContain("PENDING ALLOCATION: $100.00");
++});
++test("flat matured allocated receipt preserves observed zero P/L and return",async()=>{
++ await showJoinedBacktest(require("./PMCapitalOutcomeFlatSynthetic.json"));
++ expect(container.textContent).toContain("CAPITAL BASIS RECONCILED");
++ expect(container.textContent).toContain("P/L TEST: +$0.00");
++ expect(container.textContent).toContain("WEIGHTED RETURN: +0.00%");
++});
++test("contradictory capital denominator is not displayed as reconciled",async()=>{
++ const r=JSON.parse(JSON.stringify(require("./PMCapitalOutcomeMixedSynthetic.json")));
++ r.summary.matured_allocation_usd=100;
++ await showJoinedBacktest(r);
++ expect(container.textContent).toContain("CAPITAL BASIS UNVERIFIED");
++ expect(container.textContent).toContain("P/L TEST: UNKNOWN");
++ expect(container.textContent).toContain("WEIGHTED RETURN: UNKNOWN");
++ expect(container.textContent).toContain("AVG RETURN: -5.00%");
++});
++test("capital totals cannot certify a contradictory outcome join receipt",async()=>{
++ const r=JSON.parse(JSON.stringify(require("./PMCapitalOutcomeMixedSynthetic.json")));
++ r.outcome_join_counts.EXACT_STRATEGY_RETURN=99;
++ await showJoinedBacktest(r);
++ expect(container.textContent).toContain("CAPITAL BASIS UNVERIFIED");
++ expect(container.textContent).toContain("WEIGHTED RETURN: UNKNOWN");
++ expect(container.textContent).toContain("JOIN COUNTS UNVERIFIED");
++});
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -1712,12 +1712,75 @@
+   return receipt;
+ }
+ 
++function pmCapitalBucket(b) {
++  const count=v=>Number.isSafeInteger(v)&&v>=0;
++  const number=v=>typeof v==="number"&&Number.isFinite(v);
++  if (!b || ![b.decisions,b.allocated,b.matured,b.pending,b.matured_allocated,b.pending_allocated].every(count) ||
++      b.decisions!==b.matured+b.pending || b.allocated!==b.matured_allocated+b.pending_allocated ||
++      b.matured_allocated>b.matured || b.pending_allocated>b.pending ||
++      ![b.deployed_usd,b.matured_allocation_usd,b.pending_allocation_usd].every(v=>number(v)&&v>=0) ||
++      Math.abs(b.deployed_usd-b.matured_allocation_usd-b.pending_allocation_usd)>0.0150001 ||
++      (b.matured_allocated===0 && b.matured_allocation_usd!==0) ||
++      (b.pending_allocated===0 && b.pending_allocation_usd!==0)) return false;
++  if (b.matured_allocated===0) return b.pnl_usd===null && b.return_on_deployed_pct===null && b.return_on_matured_allocation_pct===null;
++  const pnl=b.pnl_usd, ratio=b.return_on_matured_allocation_pct, dollars=b.matured_allocation_usd;
++  if (!number(pnl)||!number(ratio)||b.return_on_deployed_pct!==ratio) return false;
++  // Rounded cents/rate are independently reported: permit the full rounding
++  // interval, not a false exact calculation from already rounded values.
++  if (dollars>0.005) {
++    const candidates=[(pnl-.005)/(dollars-.005),(pnl-.005)/(dollars+.005),
++      (pnl+.005)/(dollars-.005),(pnl+.005)/(dollars+.005)].map(v=>v*100);
++    if (ratio<Math.min(...candidates)-.0050001||ratio>Math.max(...candidates)+.0050001) return false;
++  }
++  return true;
++}
++
++function pmCapitalReceipt(report) {
++  const receipt=report?.capital_outcome_receipt, total=report?.summary;
++  if (receipt?.version!=="PM_REPLAY_CAPITAL_V1" || receipt.basis!=="MATURED_ALLOCATED_TERMINAL_RETURN" ||
++      receipt.scope!=="HYPOTHETICAL_NOT_ACTUAL_FILLS" || !pmCapitalBucket(total) ||
++      !pmJoinReceipt(report) || !pmReplayIntegrity(report)) return null;
++  for (const groups of [report.action_stats,report.ratchet_stats]) {
++    if (!Array.isArray(groups)||!groups.every(pmCapitalBucket)||
++        new Set(groups.map(g=>g.key)).size!==groups.length) return null;
++    for (const key of ["decisions","allocated","matured","pending","matured_allocated","pending_allocated"]) {
++      if (groups.reduce((sum,g)=>sum+g[key],0)!==total[key]) return null;
++    }
++    for (const key of ["deployed_usd","matured_allocation_usd","pending_allocation_usd","pnl_usd"]) {
++      if (Math.abs(groups.reduce((sum,g)=>sum+(g[key]??0),0)-(total[key]??0))>(groups.length+1)*.0050001) return null;
++    }
++  }
++  const sample=report.sample_decisions;
++  if (!Array.isArray(sample)||sample.length!==Math.min(total.decisions,60)) return null;
++  let matured=0,pending=0,ma=0,pa=0,md=0,pd=0,pnl=0;
++  for (const row of sample) {
++    const alloc=pmOptionNumber(row?.allocation_usd), ret=pmOptionNumber(row?.outcome_return);
++    if (alloc===null||alloc<0||(row?.outcome_return!=null&&ret===null)) return null;
++    if (ret===null) {pending++;if(alloc>0){pa++;pd+=alloc;}}
++    else {matured++;if(alloc>0){ma++;md+=alloc;pnl+=alloc*ret/100;}}
++  }
++  if (matured>total.matured||pending>total.pending||ma>total.matured_allocated||pa>total.pending_allocated||
++      md>total.matured_allocation_usd+.0050001||pd>total.pending_allocation_usd+.0050001) return null;
++  if (sample.length===total.decisions &&
++      (ma!==total.matured_allocated||pa!==total.pending_allocated||
++       Math.abs(md-total.matured_allocation_usd)>.0050001||Math.abs(pd-total.pending_allocation_usd)>.0050001||
++       (ma>0&&(Math.abs(pnl-total.pnl_usd)>.0050001||
++         Math.abs(pnl/md*100-total.return_on_matured_allocation_pct)>.0050001)))) return null;
++  return receipt;
++}
++function pmAllocationLabel(value,count) {
++  const v=pmOptionNumber(value);
++  return v===null?"UNKNOWN":v===0&&pmPositiveCount(count)?"<$0.01":`$${v.toFixed(2)}`;
++}
++
+ function PMBacktestView({ backtest, sandbox, setSandbox, loadBacktest, loading, backtestStatus }) {
+   const summary = backtest?.summary || {};
+   const joinReceipt = useMemo(()=>pmJoinReceipt(backtest),[backtest]);
+   const originReceipt = useMemo(()=>pmReplayOrigin(backtest),[backtest]);
+   const integrityReceipt = useMemo(()=>pmReplayIntegrity(backtest),[backtest]);
+   const exitReceipt = useMemo(()=>pmExitSimulationReceipt(backtest),[backtest]);
++  const capitalReceipt = useMemo(()=>pmCapitalReceipt(backtest),[backtest]);
++  const hasCapitalReceipt = backtest?.capital_outcome_receipt != null;
+   const hasExitReceipt = backtest?.exit_simulation_receipt != null;
+   const exitMetrics = hasExitReceipt && !exitReceipt ? null : summary.exit_simulation;
+   const partialInput = integrityReceipt && (integrityReceipt.withheld_decisions>0 || integrityReceipt.invalid_scan_scopes>0 || originReceipt.withheld_scans>0);
+@@ -1726,7 +1789,8 @@
+   const rawWin = pmOptionNumber(summary.win_rate);
+   const win = observed && rawWin !== null && rawWin >= 0 && rawWin <= 1 ? rawWin : null;
+   const avg = observed ? pmOptionNumber(summary.avg_return) : null;
+-  const pnl = partialInput && integrityReceipt.accepted_decisions===0 ? null : pmOptionNumber(summary.pnl_usd);
++  const pnl = capitalReceipt ? pmOptionNumber(summary.pnl_usd) : hasCapitalReceipt || !observed || !pmPositiveCount(summary.allocated) || (partialInput && integrityReceipt.accepted_decisions===0) ? null : pmOptionNumber(summary.pnl_usd);
++  const capitalReturn = capitalReceipt ? pmOptionNumber(summary.return_on_matured_allocation_pct) : null;
+   const resultLabel = backtestStatus === "PENDING" ? (backtest ? "LAST RETURNED · REFRESHING" : "SANDBOX PENDING") :
+     backtestStatus === "FAILED" ? (backtest ? "LAST RETURNED · REFRESH FAILED" : "SANDBOX UNAVAILABLE") :
+     backtest ? "RETURNED REPLAY · SELECTED REQUEST SCOPE" : "RUN SANDBOX FOR SELECTED SETTINGS";
+@@ -1739,7 +1803,10 @@
+         <Stat label="MATURED" value={matured} sub={`${pmOptionCount(summary.pending)} PENDING`} color="#fbbf24" />
+         <Stat label="WIN RATE" value={win === null ? "UNKNOWN" : `${(win * 100).toFixed(0)}%`} sub={matured === 0 ? "NO MATURED OUTCOMES" : "MATURED ONLY"} color={win === null ? muted : win >= 0.5 ? "#4ade80" : "#f87171"} />
+         <Stat label="AVG RETURN" value={avg === null ? "UNKNOWN" : `${avg >= 0 ? "+" : ""}${avg.toFixed(2)}%`} sub={matured === 0 ? "NO MATURED OUTCOMES" : "MATURED ONLY"} color={avg === null ? muted : avg >= 0 ? "#4ade80" : "#f87171"} />
+-        <Stat label="P/L TEST" value={pnl === null ? "UNKNOWN" : `${pnl >= 0 ? "+" : "-"}$${Math.abs(pnl).toFixed(2)}`} sub="SANDBOX NOT LIVE" color={pnl === null ? muted : pnl >= 0 ? "#4ade80" : "#f87171"} />
++        <Stat label="P/L TEST" value={pnl === null ? "UNKNOWN" : `${pnl >= 0 ? "+" : "-"}$${Math.abs(pnl).toFixed(2)}`} sub={capitalReceipt?"MATURED ALLOCATION · NOT LIVE":"CAPITAL BASIS UNVERIFIED"} color={pnl === null ? muted : pnl >= 0 ? "#4ade80" : "#f87171"} />
++        <Stat label="MATURED ALLOCATION" value={capitalReceipt?pmAllocationLabel(summary.matured_allocation_usd,summary.matured_allocated):"UNKNOWN"} sub={capitalReceipt?`${summary.matured_allocated} MEASURED ALLOCATIONS`:"BASIS UNVERIFIED"} color={accent2} />
++        <Stat label="PENDING ALLOCATION" value={capitalReceipt?pmAllocationLabel(summary.pending_allocation_usd,summary.pending_allocated):"UNKNOWN"} sub="EXCLUDED FROM RETURN" color="#fbbf24" />
++        <Stat label="WEIGHTED RETURN" value={pmSigned(capitalReturn)} sub="MATURED ALLOCATION ONLY · NOT LIVE" color={pmReturnColor(capitalReturn)} />
+         <Stat label="SIM EXITS" value={pmOptionCount(exitMetrics?.simulated)} sub={`${pmOptionCount(exitMetrics?.target_hits)} TARGET / ${pmOptionCount(exitMetrics?.stop_hits)} STOP`} color={accent} />
+       </div>
+ 
+@@ -1791,6 +1858,7 @@
+       </Card>
+ 
+       <Card title="OUTCOME JOIN EVIDENCE" accentColor={accent2}>
++        {backtest && <div role="status" style={{color:muted,fontSize:11,lineHeight:1.6}}>{capitalReceipt?"CAPITAL BASIS RECONCILED · Hypothetical allocated dollars only; pending capital and zero-allocation outcomes are not in weighted return.":"CAPITAL BASIS UNVERIFIED · Older or inconsistent replay receipt."}</div>}
+         <div role="status" style={{color:muted,fontSize:11,lineHeight:1.6}}>
+           {!backtest ? "NO RETURNED REPLAY" : joinReceipt ? "RECONCILED RETURNED COUNTS · Per decision, not unique stocks or live approvals." : "JOIN COUNTS UNVERIFIED · Older or inconsistent replay receipt."}
+         </div>
+@@ -1800,10 +1868,10 @@
+       </Card>
+       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))", gap: 18 }}>
+         <Card title="ACTION BACKTEST" accentColor={accent}>
+-          <BacktestTable rows={pmRows(backtest?.action_stats)} label="ACTION" />
++          <BacktestTable rows={pmRows(backtest?.action_stats)} label="ACTION" capitalReceipt={capitalReceipt} hasCapitalReceipt={hasCapitalReceipt} />
+         </Card>
+         <Card title="RATCHET BACKTEST" accentColor={accent2}>
+-          <BacktestTable rows={pmRows(backtest?.ratchet_stats)} label="RATCHET" />
++          <BacktestTable rows={pmRows(backtest?.ratchet_stats)} label="RATCHET" capitalReceipt={capitalReceipt} hasCapitalReceipt={hasCapitalReceipt} />
+         </Card>
+       </div>
+ 
+@@ -1890,7 +1958,7 @@
+   );
+ }
+ 
+-function BacktestTable({ rows, label }) {
++function BacktestTable({ rows, label, capitalReceipt, hasCapitalReceipt }) {
+   if (!rows.length) return <div style={{ color: muted, padding: 20 }}>No backtest rows yet.</div>;
+   return (
+     <table className="pm-owned-table" style={{ width: "100%", borderCollapse: "collapse" }}>
+@@ -1910,7 +1978,7 @@
+           const w=pmOptionNumber(r.win_rate);
+           const win=measured && w !== null && w >= 0 && w <= 1 ? w : null;
+           const avg=measured ? pmOptionNumber(r.avg_return) : null;
+-          const pnl=pmOptionNumber(r.pnl_usd);
++          const pnl=capitalReceipt?pmOptionNumber(r.pnl_usd):hasCapitalReceipt||!measured||!pmPositiveCount(r.allocated)?null:pmOptionNumber(r.pnl_usd);
+           return <tr key={i} style={{ borderTop: hairline }}>
+             <td style={{...td,color:accent2,fontWeight:800}}>{pmOptionText(r.key)}</td>
+             <td style={td}>{pmOptionCount(r.allocated)}</td>
+@@ -1963,6 +2031,7 @@
+   const [saving, setSaving] = useState(false);
+   const [draftTest, setDraftTest] = useState(null);
+   const draftExitReceipt = useMemo(()=>pmExitSimulationReceipt(draftTest),[draftTest]);
++  const draftCapitalReceipt = useMemo(()=>pmCapitalReceipt(draftTest),[draftTest]);
+   const [testingDraft, setTestingDraft] = useState(false);
+   const [draft, setDraft] = useState({
+     name: "Custom PM Rules",
+@@ -2163,7 +2232,9 @@
+         {draftTest && (
+           <div style={{ display: "flex", background: "#050509", border: hairline, marginTop: 14, flexWrap: "wrap" }}>
+             <Stat label="DRAFT DECISIONS" value={draftTest.summary?.decisions || 0} sub={`${draftTest.summary?.allocated || 0} ALLOCATED`} color={accent2} accentBar />
+-            <Stat label="DRAFT DEPLOYED" value={`$${Number(draftTest.summary?.deployed_usd || 0).toFixed(0)}`} sub="REPLAY" color={accent} />
++            <Stat label="DRAFT ALLOCATION" value={draftCapitalReceipt?pmAllocationLabel(draftTest.summary.deployed_usd,draftTest.summary.allocated):"UNKNOWN"} sub="REPLAY · NOT LIVE" color={accent} />
++            <Stat label="MATURED ALLOCATION" value={draftCapitalReceipt?pmAllocationLabel(draftTest.summary.matured_allocation_usd,draftTest.summary.matured_allocated):"UNKNOWN"} sub="MEASURED ONLY" color={accent2} />
++            <Stat label="WEIGHTED RETURN" value={draftCapitalReceipt?pmSigned(pmOptionNumber(draftTest.summary.return_on_matured_allocation_pct)):"UNKNOWN"} sub="MATURED ALLOCATION · NOT LIVE" color={accent2} />
+             <Stat label="MATURED" value={draftTest.summary?.matured || 0} sub={`${draftTest.summary?.pending || 0} PENDING`} color="#fbbf24" />
+             <Stat label="SIM EXITS" value={pmOptionCount(draftExitReceipt?.simulated_decisions)} sub={draftExitReceipt ? "CLOSE-ONLY MODEL" : "MODEL RECEIPT UNVERIFIED"} color="#4ade80" />
+           </div>
