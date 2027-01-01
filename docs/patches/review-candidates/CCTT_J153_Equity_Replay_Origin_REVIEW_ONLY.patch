@@ -1,0 +1,336 @@
+diff --git a/backend/services/pm_backtest.py b/backend/services/pm_backtest.py
+index 8271d90..80f90df 100644
+--- a/backend/services/pm_backtest.py
++++ b/backend/services/pm_backtest.py
+@@ -197,8 +197,8 @@ async def _spy_return(
+     try:
+         start = datetime.fromisoformat(date_key).date()
+         end = add_trading_days(start, int(basis[:-1]))
+-        entry = research_replay._measured_number(await pricer.get_close_on_date("SPY", start.isoformat()))
+-        exit_price = research_replay._measured_number(await pricer.get_close_on_date("SPY", end.isoformat()))
++        entry = research_replay._measured_number(await pricer.get_close_on_date("SPY", start.isoformat(), exact=True))
++        exit_price = research_replay._measured_number(await pricer.get_close_on_date("SPY", end.isoformat(), exact=True))
+         result = (research_replay._rounded_metric((exit_price - entry) / entry * 100.0, 4)
+                   if entry is not None and entry > 0 and exit_price is not None and exit_price > 0 else None)
+     except Exception:
+@@ -268,17 +268,13 @@ async def run(
+     if active_mode not in portfolio_manager.MODE_PROFILES:
+         active_mode = "BALANCED"
+     clean_override = _clean_overrides(profile_override)
+-    ruleset = None
+-    try:
+-        from . import pm_rules
+-        ruleset = await pm_rules.get_ruleset(ruleset_id)
+-        clean_override = {
+-            **(await pm_rules.profile_override_for(active_mode, ruleset_id)),
+-            **clean_override,
+-        }
+-    except Exception:
+-        ruleset = {"ruleset_id": "pm-default-v1", "name": "PM Default v1"}
+-    profile = portfolio_manager._profile_for(active_mode, clean_override)
++    from . import pm_rules
++    ruleset, ruleset_status = await pm_rules.replay_ruleset(db, ruleset_id)
++    if ruleset is not None:
++        clean_override = {**pm_rules.profile_override_from_ruleset(active_mode, ruleset), **clean_override}
++    profile = portfolio_manager._profile_for(active_mode, clean_override) if ruleset is not None else None
++    origin_scans = Counter()
++    origin_decisions = Counter()
+ 
+     scans = await db.scan_results.find({}, {"_id": 0}).sort("finished_at", -1).to_list(limit_scans)
+     action_stats: dict[str, dict[str, Any]] = defaultdict(_bucket)
+@@ -300,12 +296,28 @@ async def run(
+         if not date or not rows:
+             continue
+         scan_count += 1
+-        # Stored PM recommendations are the historical decision record. Only
+-        # old scans without that packet are reconstructed under this run's
+-        # declared ruleset and remain visibly mixed in the legacy summary.
+-        pm_rows = (scan.get("pm_payload") or {}).get("recommendations") or portfolio_manager.evaluate_rows(
+-            rows, equity=equity, mode=active_mode, profile_override=clean_override,
+-        )
++        # Only absent packets are legacy reconstruction candidates. A saved
++        # empty recommendation list is an observed zero, not permission to
++        # run today's evaluator. Malformed or explicitly mismatched packets
++        # are withheld rather than relabelled as historical decisions.
++        if "pm_payload" not in scan:
++            if ruleset is None:
++                origin_scans["WITHHELD"] += 1
++                continue
++            pm_rows = portfolio_manager.evaluate_rows(
++                rows, equity=equity, mode=active_mode, profile_override=clean_override,
++            )
++            origin = "RECONSTRUCTED"
++        else:
++            packet = scan["pm_payload"]
++            pm_rows = packet.get("recommendations") if isinstance(packet, dict) else None
++            if (not isinstance(pm_rows, list) or
++                    ("scan_finished_at" in packet and packet["scan_finished_at"] != scan.get("finished_at"))):
++                origin_scans["WITHHELD"] += 1
++                continue
++            origin = "RETAINED"
++        origin_scans[origin] += 1
++        origin_decisions[origin] += len(pm_rows)
+         # Use the existing bounded exact-strategy join from PM learning.
+         # One read per group/chunk, not one (or two identical CORE reads)
+         # per recommendation. Ambiguous and unscoped rows are never outcomes.
+@@ -371,9 +383,18 @@ async def run(
+         "summary": summary,
+         "profile_used": profile,
+         "ruleset": {
+-            "ruleset_id": ruleset.get("ruleset_id"),
+-            "name": ruleset.get("name"),
+-            "active": ruleset.get("active"),
++            "ruleset_id": (ruleset or {}).get("ruleset_id"),
++            "name": (ruleset or {}).get("name"),
++            "active": (ruleset or {}).get("active"),
++        },
++        "replay_origin": {
++            "version": "PM_REPLAY_ORIGIN_V1",
++            "ruleset_status": ruleset_status,
++            "retained_scans": origin_scans["RETAINED"],
++            "reconstructed_scans": origin_scans["RECONSTRUCTED"],
++            "withheld_scans": origin_scans["WITHHELD"],
++            "retained_decisions": origin_decisions["RETAINED"],
++            "reconstructed_decisions": origin_decisions["RECONSTRUCTED"],
+         },
+         "profile_overrides": clean_override,
+         "basis_counts": dict(basis_counts),
+diff --git a/backend/services/pm_rules.py b/backend/services/pm_rules.py
+index 6cf801c..c443594 100644
+--- a/backend/services/pm_rules.py
++++ b/backend/services/pm_rules.py
+@@ -275,6 +275,46 @@ async def display_rulesets() -> dict[str, Any]:
+             "rulesets": projected, "allowed_fields": sorted(ALLOWED_FIELDS), "display_receipt": receipt}
+ 
+ 
++async def replay_ruleset(db, ruleset_id: str | None = None) -> tuple[dict[str, Any] | None, str]:
++    """Resolve one retained rule definition, without seeding or activating it.
++
++    The built-in profile is explicit only when no saved active state exists.
++    Missing, conflicting or unreadable saved evidence cannot silently turn
++    into a different historical sandbox profile.
++    """
++    try:
++        states = await db.pm_rulesets_state.find({"_id": ACTIVE_DOC_ID}).to_list(2)
++        if not isinstance(states, list) or len(states) > 1:
++            return None, "AMBIGUOUS_STATE"
++        active_id = None
++        if states:
++            state = states[0]
++            if not isinstance(state, dict) or state.get("_id") != ACTIVE_DOC_ID:
++                return None, "MALFORMED_STATE"
++            active_id = _display_id(state.get("ruleset_id"))
++            stamp = state.get("updated_at")
++            if active_id is None or (stamp is not None and _display_clock(stamp, datetime.now(timezone.utc)) is None):
++                return None, "MALFORMED_STATE"
++        if ruleset_id is not None and _display_id(ruleset_id) is None:
++            return None, "MALFORMED_REQUEST"
++        rid = ruleset_id if ruleset_id is not None else active_id
++        if rid is None:
++            rid = DEFAULT_RULESET_ID
++        matches = await db.pm_rulesets.find({"ruleset_id": rid}, {"_id": 0}).to_list(2)
++        if not isinstance(matches, list) or len(matches) > 1:
++            return None, "AMBIGUOUS_DEFINITION"
++        if not matches:
++            if rid == DEFAULT_RULESET_ID and active_id is None:
++                return {**default_ruleset(), "active": None}, "BUILT_IN_NOT_ACTIVATED"
++            return None, "MISSING_DEFINITION"
++        doc = matches[0]
++        if not _display_definition_valid(doc) or doc.get("ruleset_id") != rid:
++            return None, "MALFORMED_DEFINITION"
++        return {**doc, "active": active_id == rid if active_id is not None else None}, "RETAINED_DEFINITION"
++    except Exception:
++        return None, "UNAVAILABLE"
++
++
+ async def active_ruleset_id() -> str:
+     db = get_db()
+     state = await db.pm_rulesets_state.find_one({"_id": ACTIVE_DOC_ID}, {"_id": 0})
+diff --git a/backend/tests/test_pm_replay_origin_j153.py b/backend/tests/test_pm_replay_origin_j153.py
+new file mode 100644
+index 0000000..c3d4cce
+--- /dev/null
++++ b/backend/tests/test_pm_replay_origin_j153.py
+@@ -0,0 +1,103 @@
++"""Offline source-to-route regression for the equity replay decision origin."""
++from types import SimpleNamespace
++from datetime import timedelta
++from unittest.mock import AsyncMock
++import httpx
++import pytest
++import server
++from services import pm_backtest as pm, pm_rules, postgres_store as pg
++
++class Collection:
++    def __init__(self, rows, fail=False):
++        self.rows=rows; self.reads=[]; self.fail=fail
++    def find(self, query, projection=None):
++        self.reads.append(query)
++        if self.fail: raise RuntimeError("fixture unavailable")
++        rows=[pg._project(r,projection) if projection else r.copy() for r in self.rows if pg._matches(r,query)]
++        class Cursor:
++            def sort(self,*args):return self
++            async def to_list(self,limit):return rows[:limit]
++        return Cursor()
++    async def insert_one(self,*args,**kwargs):raise AssertionError("replay must not seed or write")
++
++def rule(rid="fixture", score=77):
++    return {"ruleset_id":rid,"name":rid,"mode_overrides":{"BALANCED":{"starter_score":score}}}
++def decision(ticker):
++    return dict(ticker=ticker,source_scan="CORE",action="STARTER",pm_score=70,allocation_usd=6,risk_usd=1,
++                risk_reward=2,price=10,target=12,stop=9,downside_pct=10,upside_pct=20,sector="TECH")
++def scan(ticker, **fields):
++    return {"finished_at":"2026-12-01T20:00:00Z","results":[decision(ticker)],**fields}
++
++@pytest.mark.asyncio
++async def test_route_preserves_explicit_zero_and_labels_reconstruction(monkeypatch):
++    stock=decision("AAA")
++    db=SimpleNamespace(
++        pm_rulesets_state=Collection([{"_id":"active","ruleset_id":"fixture"}]),
++        pm_rulesets=Collection([rule()]),
++        scan_results=Collection([scan("AAA",pm_payload={"recommendations":[stock]}),
++            scan("EMPTY",pm_payload={"recommendations":[]}),scan("LEGACY"),
++            scan("BAD",pm_payload={"recommendations":{}}),
++            scan("FOREIGN",pm_payload={"recommendations":[decision("FOREIGN")],"scan_finished_at":"other"})]),
++        signal_performance=Collection([]),
++    )
++    monkeypatch.setattr(pm,"get_db",lambda:db)
++    monkeypatch.setattr(pm_rules,"get_db",lambda:db)
++    monkeypatch.setattr(server,"_auth_required",lambda:False)
++    proposals=[]
++    def evaluate(rows,**kw):
++        proposals.append((rows,kw));return rows
++    monkeypatch.setattr(pm.portfolio_manager,"evaluate_rows",evaluate)
++    monkeypatch.setattr(pm.pricer,"get_close_on_date",AsyncMock(side_effect=AssertionError("no outcomes")))
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://test.invalid") as c:
++        result=await c.get("/api/portfolio_manager/backtest",params={"starter_score":79})
++    assert result.status_code==200,result.text
++    r=result.json()
++    assert r["summary"]["decisions"]==2 and r["summary"]["scans"]==5
++    assert r["replay_origin"]=={"version":"PM_REPLAY_ORIGIN_V1","ruleset_status":"RETAINED_DEFINITION",
++        "retained_scans":2,"reconstructed_scans":1,"withheld_scans":2,"retained_decisions":1,"reconstructed_decisions":1}
++    assert len(proposals)==1 and proposals[0][0][0]["ticker"]=="LEGACY"
++    assert proposals[0][1]["profile_override"]["starter_score"]==79
++    assert r["ruleset"]["ruleset_id"]=="fixture" and r["profile_used"]["starter_score"]==79
++    assert len(db.pm_rulesets_state.reads)==len(db.pm_rulesets.reads)==1
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("rows,requested,expected",[
++    ([rule()],None,"RETAINED_DEFINITION"),([],None,"MISSING_DEFINITION"),
++    ([rule(),rule()],None,"AMBIGUOUS_DEFINITION"),
++    ([rule(score=float("nan"))],None,"MALFORMED_DEFINITION"),
++    ([rule()], "missing","MISSING_DEFINITION"),
++])
++async def test_exact_ruleset_no_arbitrary_fallback(rows,requested,expected):
++    db=SimpleNamespace(pm_rulesets_state=Collection([{"_id":"active","ruleset_id":"fixture"}]),
++                        pm_rulesets=Collection(rows))
++    doc,status=await pm_rules.replay_ruleset(db,requested)
++    assert status==expected
++    assert (doc is not None)==(expected=="RETAINED_DEFINITION")
++    assert len(db.pm_rulesets_state.reads)==len(db.pm_rulesets.reads)==1
++
++@pytest.mark.asyncio
++async def test_missing_active_state_is_explicit_builtin_not_activated():
++    db=SimpleNamespace(pm_rulesets_state=Collection([]),pm_rulesets=Collection([]))
++    doc,status=await pm_rules.replay_ruleset(db)
++    assert status=="BUILT_IN_NOT_ACTIVATED"
++    assert doc["active"] is None and doc["ruleset_id"]==pm_rules.DEFAULT_RULESET_ID
++
++@pytest.mark.asyncio
++async def test_unavailable_ruleset_retained_still_visible_legacy_not_requalified(monkeypatch):
++    db=SimpleNamespace(pm_rulesets_state=Collection([],fail=True),pm_rulesets=Collection([]),
++        scan_results=Collection([scan("SAVED",pm_payload={"recommendations":[decision("SAVED")]}),scan("LEGACY")]),
++        signal_performance=Collection([]))
++    monkeypatch.setattr(pm,"get_db",lambda:db)
++    monkeypatch.setattr(pm.portfolio_manager,"evaluate_rows",lambda *a,**k:pytest.fail("unknown ruleset may not reconstruct"))
++    r=await pm.run()
++    assert r["summary"]["decisions"]==1
++    assert r["replay_origin"]["withheld_scans"]==1 and r["replay_origin"]["ruleset_status"]=="UNAVAILABLE"
++    assert r["ruleset"]["ruleset_id"] is None and r["profile_used"] is None
++
++@pytest.mark.asyncio
++async def test_benchmark_never_substitutes_nearest_date(monkeypatch):
++    close=AsyncMock(return_value=10)
++    monkeypatch.setattr(pm.pricer,"get_close_on_date",close)
++    monkeypatch.setattr(pm,"add_trading_days",lambda d,n:d+timedelta(days=n))
++    assert await pm._spy_return("2026-12-01","7d",{})==0
++    assert all(call.kwargs=={"exact":True} for call in close.await_args_list)
+diff --git a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+index a80392e..119c5a8 100644
+--- a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
++++ b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+@@ -801,3 +801,22 @@ test("options replay pending, failed and inconsistent receipts never become zero
+   expect(container.textContent).toContain("OPTIONS REPLAY UNVERIFIED · MIXED_SCAN");expect(container.textContent).toContain("CANDIDATES: UNKNOWN");
+   expect(container.textContent).not.toContain("$SAVEONE");expect(axios.post).not.toHaveBeenCalled();
+ });
++
++test("equity sandbox explicitly distinguishes retained, reconstructed and withheld scans",async()=>{
++ const r=joinedBacktest();r.summary.scans=5;
++ r.replay_origin={version:"PM_REPLAY_ORIGIN_V1",ruleset_status:"RETAINED_DEFINITION",retained_scans:2,reconstructed_scans:1,withheld_scans:2,retained_decisions:3,reconstructed_decisions:1};
++ await showJoinedBacktest(r);
++ const panel=backtestSection("SANDBOX RULE TESTER").textContent;
++ expect(panel).toContain("RETAINED: 2 SCANS / 3 DECISIONS");
++ expect(panel).toContain("RECONSTRUCTED: 1 SCANS / 1 DECISIONS");
++ expect(panel).toContain("WITHHELD: 2 SCANS");
++ expect(panel).toContain("SETTINGS APPLY ONLY TO RECONSTRUCTED DECISIONS");
++});
++test("equity sandbox with contradictory origin counts will not claim settings affected decisions",async()=>{
++ const r=joinedBacktest();
++ r.replay_origin={version:"PM_REPLAY_ORIGIN_V1",ruleset_status:"UNAVAILABLE",retained_scans:0,reconstructed_scans:1,withheld_scans:0,retained_decisions:0,reconstructed_decisions:4};
++ await showJoinedBacktest(r);
++ const panel=backtestSection("SANDBOX RULE TESTER").textContent;
++ expect(panel).toContain("DECISION ORIGIN UNVERIFIED");
++ expect(panel).not.toContain("RECONSTRUCTED: 1 SCANS");
++});
+diff --git a/frontend/src/components/PortfolioManagerPage.jsx b/frontend/src/components/PortfolioManagerPage.jsx
+index 27213e1..2848888 100644
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -1607,9 +1607,25 @@ function PMBacktestSampleRow({ row, verified }) {
+   </tr>;
+ }
+ 
++const PM_REPLAY_RULESET_STATES = new Set(["RETAINED_DEFINITION","BUILT_IN_NOT_ACTIVATED","AMBIGUOUS_STATE","MALFORMED_STATE","MALFORMED_REQUEST","AMBIGUOUS_DEFINITION","MISSING_DEFINITION","MALFORMED_DEFINITION","UNAVAILABLE"]);
++function pmReplayOrigin(report) {
++  const r = report?.replay_origin;
++  if (r?.version !== "PM_REPLAY_ORIGIN_V1" || !PM_REPLAY_RULESET_STATES.has(r.ruleset_status)) return null;
++  const keys = ["retained_scans","reconstructed_scans","withheld_scans","retained_decisions","reconstructed_decisions"];
++  if (keys.some(key=>!Number.isSafeInteger(r[key]) || r[key]<0)) return null;
++  if (r.retained_scans+r.reconstructed_scans+r.withheld_scans !== report?.summary?.scans ||
++      r.retained_decisions+r.reconstructed_decisions !== report?.summary?.decisions ||
++      (r.retained_scans===0 && r.retained_decisions!==0) ||
++      (r.reconstructed_scans===0 && r.reconstructed_decisions!==0)) return null;
++  const hasRules = ["RETAINED_DEFINITION","BUILT_IN_NOT_ACTIVATED"].includes(r.ruleset_status);
++  if (!hasRules && (r.reconstructed_scans!==0 || r.reconstructed_decisions!==0)) return null;
++  return r;
++}
++
+ function PMBacktestView({ backtest, sandbox, setSandbox, loadBacktest, loading, backtestStatus }) {
+   const summary = backtest?.summary || {};
+   const joinReceipt = useMemo(()=>pmJoinReceipt(backtest),[backtest]);
++  const originReceipt = useMemo(()=>pmReplayOrigin(backtest),[backtest]);
+   const matured = pmOptionCount(summary.matured);
+   const observed = typeof matured === "number" && matured > 0;
+   const rawWin = pmOptionNumber(summary.win_rate);
+@@ -1623,7 +1639,7 @@ function PMBacktestView({ backtest, sandbox, setSandbox, loadBacktest, loading,
+   return (
+     <>
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+-        <Stat label="SCANS" value={pmOptionCount(summary.scans)} sub="REPLAYED" color={accent} accentBar />
++        <Stat label="SCANS" value={pmOptionCount(summary.scans)} sub="IN REPLAY SCOPE" color={accent} accentBar />
+         <Stat label="DECISIONS" value={pmOptionCount(summary.decisions)} sub={`${pmOptionCount(summary.allocated)} ALLOCATED`} color={accent2} />
+         <Stat label="MATURED" value={matured} sub={`${pmOptionCount(summary.pending)} PENDING`} color="#fbbf24" />
+         <Stat label="WIN RATE" value={win === null ? "UNKNOWN" : `${(win * 100).toFixed(0)}%`} sub={matured === 0 ? "NO MATURED OUTCOMES" : "MATURED ONLY"} color={win === null ? muted : win >= 0.5 ? "#4ade80" : "#f87171"} />
+@@ -1634,6 +1650,12 @@ function PMBacktestView({ backtest, sandbox, setSandbox, loadBacktest, loading,
+ 
+       <Card title="SANDBOX RULE TESTER" accentColor={accent2}>
+         <div role="status" style={{color:muted,fontSize:11,marginBottom:8}}>{resultLabel} · Saved-scan replay may include retained PM decisions; not a guarantee that every historical decision was recalculated from the selected settings.</div>
++        <div role="status" style={{color:muted,fontSize:11,lineHeight:1.6,marginBottom:8}}>
++          {originReceipt ? <>
++            RETAINED: {originReceipt.retained_scans} SCANS / {originReceipt.retained_decisions} DECISIONS · RECONSTRUCTED: {originReceipt.reconstructed_scans} SCANS / {originReceipt.reconstructed_decisions} DECISIONS · WITHHELD: {originReceipt.withheld_scans} SCANS
++            <br/>RULESET: {originReceipt.ruleset_status.replaceAll("_"," ")} · SETTINGS APPLY ONLY TO RECONSTRUCTED DECISIONS.
++          </> : backtest ? "DECISION ORIGIN UNVERIFIED · Selected settings are not proven to have been applied." : "NO REPLAY ORIGIN RECEIPT"}
++        </div>
+         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 150px), 1fr))", gap: 10 }}>
+           <SandboxSelect label="MODE" value={sandbox.mode} onChange={v => setField("mode", v)} />
+           <SandboxInput label="EQUITY" value={sandbox.equity} onChange={v => setField("equity", v)} />
