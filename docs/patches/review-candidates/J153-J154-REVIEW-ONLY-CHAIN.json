@@ -1,0 +1,35 @@
+{
+  "scope": "Review only. Independently fetched immutable patches and verified each exact intermediate source digest. Not a runnable branch, VPS release, or live validation.",
+  "parent": {
+    "manifest": "docs/patches/review-candidates/J151-J152-REVIEW-ONLY-CHAIN.json",
+    "commit": "6f1196a3491b399ab2cf57690f96bf5b197ace2a",
+    "source_sha256": "fa9307590d5c2e643f502c9c7cb3c298cf02a498c253cf7fd88348d4da2dab4e",
+    "files": 1025
+  },
+  "ordered_patches": [
+    {
+      "id": "J153",
+      "path": "docs/patches/review-candidates/CCTT_J153_Equity_Replay_Origin_REVIEW_ONLY.patch",
+      "commit": "fc631a0d9212948f678a380f2089962483b12f5e",
+      "blob": "75ec69b7fd29f8a0197cc36a4b5d33893e216c08",
+      "patch_sha256": "183b9415c2f7ef84ef335b8ca30488785ff9c5d57411f8f6fe38f75ded7a69ff",
+      "source_sha256": "d74f548462bafee32aa710d5280aa015f99c6ce862efa2b866f567307be56b64",
+      "files": 1026,
+      "backend_passed": 5931,
+      "frontend_passed": 1652
+    },
+    {
+      "id": "J154",
+      "path": "docs/patches/review-candidates/CCTT_J154_Equity_Benchmark_Scope_REVIEW_ONLY.patch",
+      "commit": "cd2e1c1fdb034a0eb539a5ddbe5c42f2c367df40",
+      "blob": "bd895a319791f8644a5ced34fe310cd99114092c",
+      "patch_sha256": "428d6619d989bbc3f16c5d34e45b363bfcb4802673e5bfbc61e8e95c0ec5332b",
+      "source_sha256": "1d659024820d8132b9e22c936b73efad31c8d12ddbc171dfc1478f61710e866f",
+      "files": 1028,
+      "backend_passed": 5935,
+      "frontend_passed": 1654
+    }
+  ],
+  "main_unchanged": "e1912bf355d35ea90cb60c1aa492509fa64229f4",
+  "verification": "All patch bytes SHA-256 matched immutable GitHub blobs; sequential patch application without rejects and canonical source digests verified. Actual PostgreSQL, physical browser and loaded VPS runtime remain unverified."
+}
