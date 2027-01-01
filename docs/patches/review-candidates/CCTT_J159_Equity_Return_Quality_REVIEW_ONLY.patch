@@ -1,0 +1,949 @@
+--- a/backend/services/pm_backtest.py
++++ b/backend/services/pm_backtest.py
+@@ -14,7 +14,7 @@
+ from . import portfolio_manager, pricer, research_replay
+ from .db import get_db
+ from .market_dates import add_trading_days
+-from .pm_learning import _ret_basis, _return_identity, _scan_returns
++from .pm_learning import _return_identity, _scan_returns
+ 
+ 
+ ALLOWED_OVERRIDES = {
+@@ -377,12 +377,31 @@
+     }
+ 
+ 
++def _equity_return(perf: dict[str, Any] | None, horizons: tuple[str, ...]) -> tuple[float | None, str | None, str]:
++    """The retained equity ledger stores (positive close / positive entry - 1) * 100.
++
++    A loss below -100% is impossible for this price-return series, regardless
++    of any observed trading P/L. Do not impose an arbitrary upside ceiling.
++    The first non-null requested horizon stays authoritative even if invalid.
++    """
++    if perf is None:
++        return None, None, "NO_EXACT_JOIN"
++    for horizon in horizons:
++        raw = perf.get("return_" + horizon)
++        if raw is None:
++            continue
++        value = research_replay._measured_number(raw)
++        if value is None:
++            return None, None, "INVALID_NUMERIC"
++        if value < -100:
++            return None, None, "BELOW_TOTAL_LOSS"
++        return value, horizon, "MEASURED"
++    return None, None, "ABSENT"
++
++
+ def _research_return(perf: dict[str, Any] | None) -> tuple[float | None, str | None]:
+-    """Use one horizon in comparisons; never mix 7/30/90-day outcomes."""
+-    if not perf:
+-        return None, None
+-    value = research_replay._measured_number(perf.get("return_7d"))
+-    return (value, "7d") if value is not None else (None, None)
++    value, horizon, _ = _equity_return(perf, ("7d",))
++    return value, horizon
+ 
+ 
+ async def run(
+@@ -420,6 +439,8 @@
+     scan_count = 0
+     basis_counts: dict[str, int] = defaultdict(int)
+     outcome_join_counts: Counter[str] = Counter()
++    display_quality: Counter[str] = Counter()
++    research_quality: Counter[str] = Counter()
+ 
+     empty_scans = invalid_scan_scopes = input_decisions = 0
+     withhold_reasons: Counter[str] = Counter()
+@@ -480,8 +501,10 @@
+             ticker = pm_row["ticker"]
+             strategy = _research_key(pm_row)
+             perf, join_status = matched.get(_return_identity(pm_row), (None, "INVALID_DECISION_IDENTITY"))
+-            ret, basis = _ret_basis(perf)
+-            research_ret, research_basis = _research_return(perf)
++            ret, basis, display_status = _equity_return(perf, ("30d", "7d", "90d"))
++            research_ret, research_basis, research_status = _equity_return(perf, ("7d",))
++            display_quality[display_status] += 1
++            research_quality[research_status] += 1
+             if join_status == "EXACT_STRATEGY_RETURN" and ret is None and research_ret is None:
+                 join_status = "EXACT_RETURN_UNAVAILABLE"
+             outcome_join_counts[join_status] += 1
+@@ -522,6 +545,7 @@
+                     "outcome_return": ret,
+                     "outcome_basis": basis,
+                     "outcome_join_status": join_status,
++                    "return_evidence": {"display": display_status, "research": research_status},
+                     "sim_exit": sim,
+                     "sim_exit_status": sim_status,
+                 })
+@@ -590,6 +614,12 @@
+         "profile_overrides": clean_override,
+         "basis_counts": dict(basis_counts),
+         "outcome_join_counts": dict(outcome_join_counts),
++        "return_quality_receipt": {
++            "version": "PM_EQUITY_RETURN_QUALITY_V1",
++            "basis": "LONG_EQUITY_PRICE_RETURN",
++            "display_counts": dict(display_quality),
++            "research_counts": dict(research_quality),
++        },
+         "action_stats": _ranked(action_stats),
+         "sector_stats": _ranked(sector_stats)[:20],
+         "ratchet_stats": _ranked(ratchet_stats),
+--- a/backend/tests/test_pm_research_return_evidence_j126.py
++++ b/backend/tests/test_pm_research_return_evidence_j126.py
+@@ -149,8 +149,11 @@
+     result=response.json()
+     summary=result["research_replay"]["overall_raw_sightings"]
+     assert result["summary"]["avg_return"]==4
+-    assert summary["matured"]==2 and summary["mean_return_pct"]==0
+-    assert summary["stdev_return_pct"] is None and summary["ci95_mean_return_pct"] is None
++    # Generic statistics still test signed extreme values above. The actual
++    # long-equity price-return endpoint now withholds an impossible total loss.
++    assert summary["matured"]==1 and summary["mean_return_pct"]==1.7e308
++    assert summary["stdev_return_pct"]==0 and summary["ci95_mean_return_pct"] is None
++    assert result["return_quality_receipt"]["research_counts"]=={"MEASURED":1,"BELOW_TOTAL_LOSS":1}
+ 
+ class RetainedOutcomes:
+     def __init__(self, rows, *, fault=False):
+--- /dev/null
++++ b/backend/tests/test_pm_return_quality_j159.py
+@@ -0,0 +1,56 @@
++"""Actual retained equity return horizons, with impossible values withheld."""
++import json, os
++from pathlib import Path
++import pytest
++from test_pm_replay_origin_j153 import decision,scan
++from test_pm_replay_integrity_j156 import run,outcome
++
++@pytest.mark.asyncio
++async def test_impossible_loss_is_not_a_matured_stock_outcome(monkeypatch):
++    rows=[decision(k) for k in ("BAD30","BAD7","BADBOTH","FULLLOSS","FLAT","RUNNER","ABSENT","BAD90","UNJOINED")]
++    outcomes=[
++        dict(outcome("BAD30",20),return_30d=-110),
++        dict(outcome("BAD7",-150),return_30d=8),
++        dict(outcome("BADBOTH",-101),return_30d=-120),
++        outcome("FULLLOSS",-100),outcome("FLAT",0),outcome("RUNNER",450),
++        outcome("ABSENT",None),dict(outcome("BAD90",None),return_90d=-101),
++    ]
++    r,reads=await run(monkeypatch,[scan("BAD30",pm_payload={"recommendations":rows})],outcomes)
++    assert r["summary"]["decisions"]==9 and r["summary"]["matured"]==4
++    assert r["summary"]["avg_return"]==89.5
++    assert r["basis_counts"]=={"30d":1,"7d":3}
++    assert r["research_replay"]["overall_raw_sightings"]["matured"]==4
++    assert r["research_replay"]["overall_raw_sightings"]["mean_return_pct"]==92.5
++    assert r["outcome_join_counts"]=={"EXACT_STRATEGY_RETURN":5,"EXACT_RETURN_UNAVAILABLE":3,"MISSING_EXACT_RETURN":1}
++    expected=[("BELOW_TOTAL_LOSS","MEASURED"),("MEASURED","BELOW_TOTAL_LOSS"),
++              ("BELOW_TOTAL_LOSS","BELOW_TOTAL_LOSS"),("MEASURED","MEASURED"),
++              ("MEASURED","MEASURED"),("MEASURED","MEASURED"),
++              ("ABSENT","ABSENT"),("BELOW_TOTAL_LOSS","ABSENT"),("NO_EXACT_JOIN","NO_EXACT_JOIN")]
++    assert [(x["return_evidence"]["display"],x["return_evidence"]["research"]) for x in r["sample_decisions"]]==expected
++    assert r["return_quality_receipt"]=={"version":"PM_EQUITY_RETURN_QUALITY_V1","basis":"LONG_EQUITY_PRICE_RETURN",
++        "display_counts":{"BELOW_TOTAL_LOSS":3,"MEASURED":4,"ABSENT":1,"NO_EXACT_JOIN":1},
++        "research_counts":{"MEASURED":4,"BELOW_TOTAL_LOSS":2,"ABSENT":2,"NO_EXACT_JOIN":1}}
++    assert r["sample_decisions"][0]["outcome_return"] is None and r["sample_decisions"][0]["sim_exit"] is None
++    assert r["sample_decisions"][1]["outcome_return"]==8
++    assert r["sample_decisions"][3]["outcome_return"]==-100
++    assert r["sample_decisions"][5]["outcome_return"]==450
++    assert len(reads)==1
++    if os.environ.get("CCTT_J159_FIXTURE"):
++        Path(os.environ["CCTT_J159_FIXTURE"]).write_text(json.dumps(r,indent=2,allow_nan=False)+"\n")
++
++@pytest.mark.asyncio
++async def test_invalid_preferred_horizon_not_overwritten_by_valid_shorter_horizon(monkeypatch):
++    rows=[decision(k) for k in ("BOOL","STRING","BAD","MISSING","NEGBOUND")]
++    outcomes=[dict(outcome("BOOL",3),return_30d=True),
++              dict(outcome("STRING","0"),return_30d=" -100 "),
++              dict(outcome("BAD","not numeric"),return_90d=20),
++              dict(outcome("MISSING",None),return_90d="15"),
++              outcome("NEGBOUND",-100.000001)]
++    r,reads=await run(monkeypatch,[scan("BOOL",pm_payload={"recommendations":rows})],outcomes)
++    assert r["summary"]["matured"]==2 and r["basis_counts"]=={"30d":1,"90d":1}
++    assert [x["return_evidence"]["display"] for x in r["sample_decisions"]]==[
++        "INVALID_NUMERIC","MEASURED","INVALID_NUMERIC","MEASURED","BELOW_TOTAL_LOSS"]
++    assert r["sample_decisions"][0]["outcome_return"] is None
++    assert r["sample_decisions"][1]["outcome_return"]==-100
++    assert r["research_replay"]["overall_raw_sightings"]["matured"]==2
++    assert len(reads)==1
+--- /dev/null
++++ b/frontend/src/components/PMReturnQualityExactSynthetic.json
+@@ -0,0 +1,547 @@
++{
++  "generated_at": "2027-01-01T05:58:06.249270+00:00",
++  "summary": {
++    "key": "TOTAL",
++    "decisions": 9,
++    "allocated": 9,
++    "matured": 4,
++    "pending": 5,
++    "win_rate": 0.5,
++    "avg_return": 89.5,
++    "deployed_usd": 54.0,
++    "matured_allocated": 4,
++    "pending_allocated": 5,
++    "matured_allocation_usd": 24.0,
++    "pending_allocation_usd": 30.0,
++    "pnl_usd": 21.48,
++    "return_on_matured_allocation_pct": 89.5,
++    "return_on_deployed_pct": 89.5,
++    "scans": 1,
++    "sandbox": true,
++    "equity": 1000.0,
++    "mode": "BALANCED",
++    "exit_simulation": {
++      "key": "TOTAL",
++      "simulated": 4,
++      "target_hits": 1,
++      "stop_hits": 1,
++      "hold_exits": 2,
++      "target_rate": 0.25,
++      "stop_rate": 0.25,
++      "avg_sim_return": 4.5,
++      "sim_pnl_usd": 1.08
++    },
++    "exit_simulation_note": "Hypothetical terminal-return model only: cannot establish intraperiod high/low path, order sequence, stop/target execution, fees, or actual fills."
++  },
++  "profile_used": {
++    "max_position_pct": 0.08,
++    "max_single_name_risk_pct": 0.0125,
++    "max_gross_deployment_pct": 0.35,
++    "max_sector_deployment_pct": 0.25,
++    "accumulate_score": 70,
++    "accumulate_rr": 1.8,
++    "starter_score": 77,
++    "starter_rr": 1.3,
++    "watch_score": 45
++  },
++  "ruleset": {
++    "ruleset_id": "fixture",
++    "name": "fixture",
++    "active": true
++  },
++  "replay_origin": {
++    "version": "PM_REPLAY_ORIGIN_V1",
++    "ruleset_status": "RETAINED_DEFINITION",
++    "retained_scans": 1,
++    "reconstructed_scans": 0,
++    "withheld_scans": 0,
++    "retained_decisions": 9,
++    "reconstructed_decisions": 0
++  },
++  "replay_integrity": {
++    "version": "PM_REPLAY_INTEGRITY_V1",
++    "scans_read": 1,
++    "empty_scans": 0,
++    "invalid_scan_scopes": 0,
++    "input_decisions": 9,
++    "accepted_decisions": 9,
++    "withheld_decisions": 0,
++    "row_reasons": {}
++  },
++  "capital_outcome_receipt": {
++    "version": "PM_REPLAY_CAPITAL_V1",
++    "basis": "MATURED_ALLOCATED_TERMINAL_RETURN",
++    "scope": "HYPOTHETICAL_NOT_ACTUAL_FILLS"
++  },
++  "exit_simulation_receipt": {
++    "version": "PM_CLOSE_ONLY_EXIT_V1",
++    "method": "close_only_terminal_return",
++    "eligible_decisions": 4,
++    "simulated_decisions": 4,
++    "withheld_decisions": 0,
++    "withhold_reasons": {}
++  },
++  "profile_overrides": {
++    "starter_score": 77
++  },
++  "basis_counts": {
++    "30d": 1,
++    "7d": 3
++  },
++  "outcome_join_counts": {
++    "EXACT_STRATEGY_RETURN": 5,
++    "EXACT_RETURN_UNAVAILABLE": 3,
++    "MISSING_EXACT_RETURN": 1
++  },
++  "return_quality_receipt": {
++    "version": "PM_EQUITY_RETURN_QUALITY_V1",
++    "basis": "LONG_EQUITY_PRICE_RETURN",
++    "display_counts": {
++      "BELOW_TOTAL_LOSS": 3,
++      "MEASURED": 4,
++      "ABSENT": 1,
++      "NO_EXACT_JOIN": 1
++    },
++    "research_counts": {
++      "MEASURED": 4,
++      "BELOW_TOTAL_LOSS": 2,
++      "ABSENT": 2,
++      "NO_EXACT_JOIN": 1
++    }
++  },
++  "action_stats": [
++    {
++      "key": "STARTER",
++      "decisions": 9,
++      "allocated": 9,
++      "matured": 4,
++      "pending": 5,
++      "win_rate": 0.5,
++      "avg_return": 89.5,
++      "deployed_usd": 54.0,
++      "matured_allocated": 4,
++      "pending_allocated": 5,
++      "matured_allocation_usd": 24.0,
++      "pending_allocation_usd": 30.0,
++      "pnl_usd": 21.48,
++      "return_on_matured_allocation_pct": 89.5,
++      "return_on_deployed_pct": 89.5
++    }
++  ],
++  "sector_stats": [
++    {
++      "key": "TECH",
++      "decisions": 9,
++      "allocated": 9,
++      "matured": 4,
++      "pending": 5,
++      "win_rate": 0.5,
++      "avg_return": 89.5,
++      "deployed_usd": 54.0,
++      "matured_allocated": 4,
++      "pending_allocated": 5,
++      "matured_allocation_usd": 24.0,
++      "pending_allocation_usd": 30.0,
++      "pnl_usd": 21.48,
++      "return_on_matured_allocation_pct": 89.5,
++      "return_on_deployed_pct": 89.5
++    }
++  ],
++  "ratchet_stats": [
++    {
++      "key": "OFF",
++      "decisions": 9,
++      "allocated": 9,
++      "matured": 4,
++      "pending": 5,
++      "win_rate": 0.5,
++      "avg_return": 89.5,
++      "deployed_usd": 54.0,
++      "matured_allocated": 4,
++      "pending_allocated": 5,
++      "matured_allocation_usd": 24.0,
++      "pending_allocation_usd": 30.0,
++      "pnl_usd": 21.48,
++      "return_on_matured_allocation_pct": 89.5,
++      "return_on_deployed_pct": 89.5
++    }
++  ],
++  "exit_simulation_by_ratchet": [
++    {
++      "key": "OFF",
++      "simulated": 4,
++      "target_hits": 1,
++      "stop_hits": 1,
++      "hold_exits": 2,
++      "target_rate": 0.25,
++      "stop_rate": 0.25,
++      "avg_sim_return": 4.5,
++      "sim_pnl_usd": 1.08
++    }
++  ],
++  "sample_decisions": [
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "BAD30",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": null,
++      "outcome_basis": null,
++      "outcome_join_status": "EXACT_STRATEGY_RETURN",
++      "return_evidence": {
++        "display": "BELOW_TOTAL_LOSS",
++        "research": "MEASURED"
++      },
++      "sim_exit": null,
++      "sim_exit_status": "OUTCOME_PENDING"
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "BAD7",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": 8.0,
++      "outcome_basis": "30d",
++      "outcome_join_status": "EXACT_STRATEGY_RETURN",
++      "return_evidence": {
++        "display": "MEASURED",
++        "research": "BELOW_TOTAL_LOSS"
++      },
++      "sim_exit": {
++        "exit_reason": "HOLD_TO_BASIS",
++        "sim_return_pct": 8.0,
++        "terminal_return_pct": 8.0,
++        "basis": "30d",
++        "ratchet_level": 0,
++        "active_stop_pct": -10.0,
++        "active_target_pct": 20.0,
++        "method": "close_only_terminal_return"
++      },
++      "sim_exit_status": "MODELED"
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "BADBOTH",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": null,
++      "outcome_basis": null,
++      "outcome_join_status": "EXACT_RETURN_UNAVAILABLE",
++      "return_evidence": {
++        "display": "BELOW_TOTAL_LOSS",
++        "research": "BELOW_TOTAL_LOSS"
++      },
++      "sim_exit": null,
++      "sim_exit_status": "OUTCOME_PENDING"
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "FULLLOSS",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": -100.0,
++      "outcome_basis": "7d",
++      "outcome_join_status": "EXACT_STRATEGY_RETURN",
++      "return_evidence": {
++        "display": "MEASURED",
++        "research": "MEASURED"
++      },
++      "sim_exit": {
++        "exit_reason": "STOP",
++        "sim_return_pct": -10.0,
++        "terminal_return_pct": -100.0,
++        "basis": "7d",
++        "ratchet_level": 0,
++        "active_stop_pct": -10.0,
++        "active_target_pct": 20.0,
++        "method": "close_only_terminal_return"
++      },
++      "sim_exit_status": "MODELED"
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "FLAT",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": 0.0,
++      "outcome_basis": "7d",
++      "outcome_join_status": "EXACT_STRATEGY_RETURN",
++      "return_evidence": {
++        "display": "MEASURED",
++        "research": "MEASURED"
++      },
++      "sim_exit": {
++        "exit_reason": "HOLD_TO_BASIS",
++        "sim_return_pct": 0.0,
++        "terminal_return_pct": 0.0,
++        "basis": "7d",
++        "ratchet_level": 0,
++        "active_stop_pct": -10.0,
++        "active_target_pct": 20.0,
++        "method": "close_only_terminal_return"
++      },
++      "sim_exit_status": "MODELED"
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "RUNNER",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": 450.0,
++      "outcome_basis": "7d",
++      "outcome_join_status": "EXACT_STRATEGY_RETURN",
++      "return_evidence": {
++        "display": "MEASURED",
++        "research": "MEASURED"
++      },
++      "sim_exit": {
++        "exit_reason": "TARGET",
++        "sim_return_pct": 20.0,
++        "terminal_return_pct": 450.0,
++        "basis": "7d",
++        "ratchet_level": 0,
++        "active_stop_pct": -10.0,
++        "active_target_pct": 20.0,
++        "method": "close_only_terminal_return"
++      },
++      "sim_exit_status": "MODELED"
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "ABSENT",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": null,
++      "outcome_basis": null,
++      "outcome_join_status": "EXACT_RETURN_UNAVAILABLE",
++      "return_evidence": {
++        "display": "ABSENT",
++        "research": "ABSENT"
++      },
++      "sim_exit": null,
++      "sim_exit_status": "OUTCOME_PENDING"
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "BAD90",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": null,
++      "outcome_basis": null,
++      "outcome_join_status": "EXACT_RETURN_UNAVAILABLE",
++      "return_evidence": {
++        "display": "BELOW_TOTAL_LOSS",
++        "research": "ABSENT"
++      },
++      "sim_exit": null,
++      "sim_exit_status": "OUTCOME_PENDING"
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "UNJOINED",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": null,
++      "outcome_basis": null,
++      "outcome_join_status": "MISSING_EXACT_RETURN",
++      "return_evidence": {
++        "display": "NO_EXACT_JOIN",
++        "research": "NO_EXACT_JOIN"
++      },
++      "sim_exit": null,
++      "sim_exit_status": "OUTCOME_PENDING"
++    }
++  ],
++  "benchmark_receipt": {
++    "version": "PM_REPLAY_BENCHMARK_V1",
++    "requested": false,
++    "status": "NOT_REQUESTED",
++    "eligible_decisions": 4,
++    "measured_decisions": 0,
++    "date_basis": "EXACT_7_TRADING_SESSION_CLOSE_TO_CLOSE"
++  },
++  "research_replay": {
++    "method": "frozen PM decisions joined to a single explicit 7-trading-session outcome; repeated ticker/strategy sightings collapsed by inactivity gap",
++    "outcome_horizon": "7_trading_sessions",
++    "limitations": [
++      "seven sessions is a standardized diagnostic, not a substitute for each strategy's intended lifecycle horizon",
++      "close-to-close returns do not establish intraday stop, target, ratchet, or limit-order fill order",
++      "options strategy results are underlying returns until contract-level outcomes exist",
++      "episode reset is a conservative inactivity approximation until explicit lifecycle exits are persisted"
++    ],
++    "episode_gap_calendar_days": 5,
++    "overall_raw_sightings": {
++      "observations": 9,
++      "matured": 4,
++      "excluded": {
++        "missing_benchmark": 4,
++        "missing_return": 5
++      },
++      "mean_return_pct": 92.5,
++      "median_return_pct": 10.0,
++      "win_rate": 0.5,
++      "p10_return_pct": -70.0,
++      "p90_return_pct": 321.0,
++      "stdev_return_pct": 244.05,
++      "ci95_mean_return_pct": [
++        -146.66,
++        331.66
++      ],
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "overall_episode_deduped": {
++      "observations": 9,
++      "matured": 4,
++      "excluded": {
++        "missing_return": 5,
++        "missing_benchmark": 4
++      },
++      "mean_return_pct": 92.5,
++      "median_return_pct": 10.0,
++      "win_rate": 0.5,
++      "p10_return_pct": -70.0,
++      "p90_return_pct": 321.0,
++      "stdev_return_pct": 244.05,
++      "ci95_mean_return_pct": [
++        -146.66,
++        331.66
++      ],
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "overall_quality_qualified": {
++      "observations": 9,
++      "matured": 4,
++      "excluded": {
++        "missing_return": 5,
++        "missing_benchmark": 4
++      },
++      "mean_return_pct": 92.5,
++      "median_return_pct": 10.0,
++      "win_rate": 0.5,
++      "p10_return_pct": -70.0,
++      "p90_return_pct": 321.0,
++      "stdev_return_pct": 244.05,
++      "ci95_mean_return_pct": [
++        -146.66,
++        331.66
++      ],
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "quality_exclusion_counts": {},
++    "by_strategy": [
++      {
++        "strategy_id": "CORE",
++        "raw_sightings": {
++          "observations": 9,
++          "matured": 4,
++          "excluded": {
++            "missing_benchmark": 4,
++            "missing_return": 5
++          },
++          "mean_return_pct": 92.5,
++          "median_return_pct": 10.0,
++          "win_rate": 0.5,
++          "p10_return_pct": -70.0,
++          "p90_return_pct": 321.0,
++          "stdev_return_pct": 244.05,
++          "ci95_mean_return_pct": [
++            -146.66,
++            331.66
++          ],
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_deduped": {
++          "observations": 9,
++          "matured": 4,
++          "excluded": {
++            "missing_return": 5,
++            "missing_benchmark": 4
++          },
++          "mean_return_pct": 92.5,
++          "median_return_pct": 10.0,
++          "win_rate": 0.5,
++          "p10_return_pct": -70.0,
++          "p90_return_pct": 321.0,
++          "stdev_return_pct": 244.05,
++          "ci95_mean_return_pct": [
++            -146.66,
++            331.66
++          ],
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_quality_qualified": {
++          "observations": 9,
++          "matured": 4,
++          "excluded": {
++            "missing_return": 5,
++            "missing_benchmark": 4
++          },
++          "mean_return_pct": 92.5,
++          "median_return_pct": 10.0,
++          "win_rate": 0.5,
++          "p10_return_pct": -70.0,
++          "p90_return_pct": 321.0,
++          "stdev_return_pct": 244.05,
++          "ci95_mean_return_pct": [
++            -146.66,
++            331.66
++          ],
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_count": 9,
++        "replayable_episode_count": 9
++      }
++    ]
++  }
++}
+--- a/frontend/src/components/PharmaTabDisplayAudit.test.jsx
++++ b/frontend/src/components/PharmaTabDisplayAudit.test.jsx
+@@ -68,13 +68,18 @@
+   axios.get.mockImplementation((url, config) => new Promise(resolve => pending.push({ url, config, resolve })));
+   const select = container.querySelector('[aria-label="FDA calendar month"]');
+   const change = async month => act(async () => { select.value = String(month); select.dispatchEvent(new Event("change", { bubbles: true })); });
+-  await change(1); await change(2);
++  // Choose two genuinely different months, even if the suite runs in January
++  // or February. Selecting the already-selected month correctly sends no GET.
++  const first=Number(select.value)%12+1, second=first%12+1;
++  await change(first); await change(second);
+   expect(pending).toHaveLength(2);
++  expect(pending.map(item=>item.config.params.month)).toEqual([first,second]);
++  expect(pending.every(item=>item.url.endsWith("/pharma/fda_calendar"))).toBe(true);
+   expect(pending[0].config.signal.aborted).toBe(true);
+-  await act(async () => pending[1].resolve({ data: calendar(pending[1].config.params.year, 2) }));
+-  await act(async () => pending[0].resolve({ data: { ...calendar(pending[0].config.params.year, 1), summary: { events: 999 } } }));
++  await act(async () => pending[1].resolve({ data: calendar(pending[1].config.params.year, second) }));
++  await act(async () => pending[0].resolve({ data: { ...calendar(pending[0].config.params.year, first), summary: { events: 999 } } }));
+   expect(container.textContent).not.toContain("999");
+-  expect(container.querySelector('[aria-label="FDA calendar month"]').value).toBe("2");
++  expect(container.querySelector('[aria-label="FDA calendar month"]').value).toBe(String(second));
+ });
+ 
+ test("Command and Track Record tolerate partial arrays and numeric strings with unavailable fields", async () => {
+--- a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
++++ b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+@@ -943,3 +943,35 @@
+  expect(container.textContent).toContain("WEIGHTED RETURN: UNKNOWN");
+  expect(container.textContent).toContain("JOIN COUNTS UNVERIFIED");
+ });
++
++test("actual ASGI quality receipt distinguishes impossible display and independent research outcomes",async()=>{
++ const r=require("./PMReturnQualityExactSynthetic.json");
++ await showJoinedBacktest(r);
++ const section=backtestSection("OUTCOME JOIN EVIDENCE").textContent;
++ expect(section).toContain("RETURN QUALITY RECONCILED");
++ expect(section).toContain("DISPLAY: MEASURED: 4 · ABSENT: 1 · INVALID NUMERIC: 0 · BELOW TOTAL LOSS: 3");
++ expect(section).toContain("RESEARCH 7D: MEASURED: 4 · ABSENT: 2 · INVALID NUMERIC: 0 · BELOW TOTAL LOSS: 2");
++ expect(backtestCells("SAMPLE PM BACKTEST DECISIONS",0)).toContain("UNKNOWN · BELOW TOTAL LOSS");
++ expect(backtestCells("SAMPLE PM BACKTEST DECISIONS",1)).toContain("+8.00% 30d");
++ expect(backtestCells("SAMPLE PM BACKTEST DECISIONS",3)).toContain("-100.00% 7d");
++ expect(backtestCells("SAMPLE PM BACKTEST DECISIONS",5)).toContain("+450.00% 7d");
++ expect(container.textContent).toContain("CAPITAL BASIS RECONCILED");
++});
++test("contradictory per-horizon counts never certify capital evidence",async()=>{
++ const r=JSON.parse(JSON.stringify(require("./PMReturnQualityExactSynthetic.json")));
++ r.return_quality_receipt.display_counts.BELOW_TOTAL_LOSS=99;
++ await showJoinedBacktest(r);
++ expect(container.textContent).toContain("RETURN QUALITY UNVERIFIED");
++ expect(container.textContent).toContain("CAPITAL BASIS UNVERIFIED");
++ expect(container.textContent).toContain("P/L TEST: UNKNOWN");
++ expect(container.textContent).toContain("AVG RETURN: UNKNOWN");
++ expect(container.textContent).toContain("SIM EXITS: UNKNOWN");
++});
++test("legacy impossible stock return cannot appear as measured in the sample",async()=>{
++ const r=joinedBacktest();
++ r.sample_decisions[0].outcome_return=-101;
++ await showJoinedBacktest(r);
++ expect(container.textContent).toContain("JOIN COUNTS UNVERIFIED");
++ expect(backtestCells("SAMPLE PM BACKTEST DECISIONS",0)).not.toContain("-101.00% 7d");
++ expect(backtestCells("SAMPLE PM BACKTEST DECISIONS",0)).toContain("UNKNOWN");
++});
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -1555,6 +1555,7 @@
+ const pmReturnColor = value => value === null ? muted : value >= 0 ? "#4ade80" : "#f87171";
+ const pmPositiveCount = value => typeof pmOptionCount(value) === "number" && pmOptionCount(value) > 0;
+ const pmBasis = value => ["7d", "30d", "90d"].includes(value) ? value : null;
++const pmEquityReturn = value => { const n=pmOptionNumber(value);return n!==null&&n>=-100?n:null; };
+ function pmJoinReceipt(backtest) {
+   const counts = backtest?.outcome_join_counts;
+   if (!counts || typeof counts !== "object" || Array.isArray(counts)) return null;
+@@ -1574,12 +1575,41 @@
+     if (seen[status] > (counts[status] ?? 0)) return null;
+     // A missing/ambiguous/unavailable receipt cannot supply an outcome.
+     if (status !== "EXACT_STRATEGY_RETURN" && (row.outcome_return != null || row.outcome_basis != null || row.sim_exit != null)) return null;
+-    if ((row.outcome_return != null && (pmOptionNumber(row.outcome_return) === null || !pmBasis(row.outcome_basis))) ||
++    if ((row.outcome_return != null && (pmEquityReturn(row.outcome_return) === null || !pmBasis(row.outcome_basis))) ||
+         (row.outcome_return == null && (row.outcome_basis != null || row.sim_exit != null))) return null;
+   }
+   return counts;
+ }
+-function PMBacktestSampleRow({ row, verified, exitReceipt, hasExitReceipt }) {
++const PM_RETURN_QUALITY_STATES = ["MEASURED","ABSENT","INVALID_NUMERIC","BELOW_TOTAL_LOSS","NO_EXACT_JOIN"];
++function pmReturnQualityReceipt(report) {
++  const receipt=report?.return_quality_receipt, joins=pmJoinReceipt(report), summary=report?.summary;
++  if (receipt?.version!=="PM_EQUITY_RETURN_QUALITY_V1" || receipt.basis!=="LONG_EQUITY_PRICE_RETURN" || !joins) return null;
++  const noJoin=Object.entries(joins).filter(([k])=>!["EXACT_STRATEGY_RETURN","EXACT_RETURN_UNAVAILABLE"].includes(k)).reduce((sum,[,v])=>sum+v,0);
++  const raw=report?.research_replay?.overall_raw_sightings;
++  if (!raw || raw.observations!==summary.decisions || !Number.isSafeInteger(raw.matured) || raw.matured<0) return null;
++  for (const [counts,matured] of [[receipt.display_counts,summary.matured],[receipt.research_counts,raw.matured]]) {
++    if (!counts||typeof counts!=="object"||Array.isArray(counts)||
++        Object.entries(counts).some(([k,v])=>!PM_RETURN_QUALITY_STATES.includes(k)||!Number.isSafeInteger(v)||v<=0)||
++        Object.values(counts).reduce((sum,v)=>sum+v,0)!==summary.decisions||
++        (counts.MEASURED??0)!==matured||(counts.NO_EXACT_JOIN??0)!==noJoin) return null;
++  }
++  const seen={display:{},research:{}};
++  for (const row of report.sample_decisions) {
++    const q=row.return_evidence;
++    if (!q||!PM_RETURN_QUALITY_STATES.includes(q.display)||!PM_RETURN_QUALITY_STATES.includes(q.research)) return null;
++    const exact=["EXACT_STRATEGY_RETURN","EXACT_RETURN_UNAVAILABLE"].includes(row.outcome_join_status);
++    if ((q.display==="NO_EXACT_JOIN")!==!exact||(q.research==="NO_EXACT_JOIN")!==!exact||
++        (q.display==="MEASURED")!==(pmEquityReturn(row.outcome_return)!==null)||
++        (row.outcome_join_status==="EXACT_STRATEGY_RETURN")!==(q.display==="MEASURED"||q.research==="MEASURED")) return null;
++    for (const field of ["display","research"]) {
++      const status=q[field];
++      seen[field][status]=(seen[field][status]??0)+1;
++      if(seen[field][status]>(receipt[field+"_counts"][status]??0))return null;
++    }
++  }
++  return receipt;
++}
++function PMBacktestSampleRow({ row, verified, exitReceipt, hasExitReceipt, returnQuality }) {
+   const r = row;
+   const status = r.outcome_join_status;
+   const recognized = PM_JOIN_STATES.includes(status);
+@@ -1588,7 +1618,8 @@
+   // Legacy receipts may display a reported numeric outcome, visibly unverified.
+   // Explicit malformed or non-exact status must never display a return.
+   const basis = pmBasis(r.outcome_basis);
+-  const outcome = eligible && (recognized || legacy) && basis ? pmOptionNumber(r.outcome_return) : null;
++  const outcome = eligible && (recognized || legacy) && basis && (!r.return_evidence || r.return_evidence.display==="MEASURED") ? pmEquityReturn(r.outcome_return) : null;
++  const returnFault = returnQuality && ["INVALID_NUMERIC","BELOW_TOTAL_LOSS"].includes(r.return_evidence?.display) ? r.return_evidence.display.replaceAll("_"," ") : null;
+   const sim = r.sim_exit;
+   const reason = ["TARGET","RATCHET_TARGET","STOP","HOLD_TO_BASIS"].includes(sim?.exit_reason) ? sim.exit_reason : null;
+   const simReturn = (!hasExitReceipt || (exitReceipt && r.sim_exit_status === "MODELED")) && outcome !== null && reason && (sim.basis == null || sim.basis === basis) ? pmOptionNumber(sim.sim_return_pct) : null;
+@@ -1602,7 +1633,7 @@
+     <td style={{...td,color:pmOptionNumber(r.risk_reward) === null ? muted : pmOptionNumber(r.risk_reward) >= 1.8 ? "#4ade80" : "#fbbf24",fontWeight:800}}>{pmOptionFixed(r.risk_reward,2)}</td>
+     <td style={td}>{pmOptionNumber(r.allocation_usd) === null ? "UNKNOWN" : `$${pmOptionFixed(r.allocation_usd,2)}`}</td>
+     <td style={{...td,color:r.ratchet_profile === "OFF" ? muted : accent2,fontWeight:700}}>{pmOptionText(r.ratchet_profile)}</td>
+-    <td style={{...td,color:pmReturnColor(outcome),fontWeight:700}}>{outcome === null ? "UNKNOWN" : `${pmSigned(outcome)} ${basis}`}</td>
++    <td style={{...td,color:pmReturnColor(outcome),fontWeight:700}}>{outcome === null ? (returnFault ? `UNKNOWN · ${returnFault}` : "UNKNOWN") : `${pmSigned(outcome)} ${basis}`}</td>
+     <td style={{...td,color:verified ? labelLight : muted}}>{verified ? pmJoinLabel(status) : "UNVERIFIED"}</td>
+     <td style={{...td,color:simReturn === null ? muted : accent2,fontWeight:700}}>{simReturn === null ? simLabel : `${reason} ${simReturn.toFixed(2)}%`}</td>
+   </tr>;
+@@ -1662,6 +1693,7 @@
+   const receipt=report?.exit_simulation_receipt, summary=report?.summary, total=summary?.exit_simulation;
+   const count=v=>Number.isSafeInteger(v) && v>=0;
+   if (receipt?.version!=="PM_CLOSE_ONLY_EXIT_V1" || receipt.method!=="close_only_terminal_return" ||
++      (report.return_quality_receipt!=null && !pmReturnQualityReceipt(report)) ||
+       ![receipt.eligible_decisions,receipt.simulated_decisions,receipt.withheld_decisions,summary?.allocated,summary?.matured].every(count) ||
+       receipt.eligible_decisions!==receipt.simulated_decisions+receipt.withheld_decisions ||
+       receipt.eligible_decisions>Math.min(summary.allocated,summary.matured)) return null;
+@@ -1739,7 +1771,8 @@
+   const receipt=report?.capital_outcome_receipt, total=report?.summary;
+   if (receipt?.version!=="PM_REPLAY_CAPITAL_V1" || receipt.basis!=="MATURED_ALLOCATED_TERMINAL_RETURN" ||
+       receipt.scope!=="HYPOTHETICAL_NOT_ACTUAL_FILLS" || !pmCapitalBucket(total) ||
+-      !pmJoinReceipt(report) || !pmReplayIntegrity(report)) return null;
++      !pmJoinReceipt(report) || !pmReplayIntegrity(report) ||
++      (report.return_quality_receipt!=null && !pmReturnQualityReceipt(report))) return null;
+   for (const groups of [report.action_stats,report.ratchet_stats]) {
+     if (!Array.isArray(groups)||!groups.every(pmCapitalBucket)||
+         new Set(groups.map(g=>g.key)).size!==groups.length) return null;
+@@ -1776,6 +1809,8 @@
+ function PMBacktestView({ backtest, sandbox, setSandbox, loadBacktest, loading, backtestStatus }) {
+   const summary = backtest?.summary || {};
+   const joinReceipt = useMemo(()=>pmJoinReceipt(backtest),[backtest]);
++  const returnQuality = useMemo(()=>pmReturnQualityReceipt(backtest),[backtest]);
++  const qualityAvailable = backtest?.return_quality_receipt==null || !!returnQuality;
+   const originReceipt = useMemo(()=>pmReplayOrigin(backtest),[backtest]);
+   const integrityReceipt = useMemo(()=>pmReplayIntegrity(backtest),[backtest]);
+   const exitReceipt = useMemo(()=>pmExitSimulationReceipt(backtest),[backtest]);
+@@ -1785,7 +1820,7 @@
+   const exitMetrics = hasExitReceipt && !exitReceipt ? null : summary.exit_simulation;
+   const partialInput = integrityReceipt && (integrityReceipt.withheld_decisions>0 || integrityReceipt.invalid_scan_scopes>0 || originReceipt.withheld_scans>0);
+   const matured = pmOptionCount(summary.matured);
+-  const observed = typeof matured === "number" && matured > 0;
++  const observed = qualityAvailable && typeof matured === "number" && matured > 0;
+   const rawWin = pmOptionNumber(summary.win_rate);
+   const win = observed && rawWin !== null && rawWin >= 0 && rawWin <= 1 ? rawWin : null;
+   const avg = observed ? pmOptionNumber(summary.avg_return) : null;
+@@ -1800,7 +1835,7 @@
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label="SCANS" value={pmOptionCount(summary.scans)} sub="IN REPLAY SCOPE" color={accent} accentBar />
+         <Stat label="DECISIONS" value={pmOptionCount(summary.decisions)} sub={`${pmOptionCount(summary.allocated)} ALLOCATED`} color={accent2} />
+-        <Stat label="MATURED" value={matured} sub={`${pmOptionCount(summary.pending)} PENDING`} color="#fbbf24" />
++        <Stat label="MATURED" value={matured} sub={`${pmOptionCount(summary.pending)} ${returnQuality?"UNMEASURED":"PENDING"}`} color="#fbbf24" />
+         <Stat label="WIN RATE" value={win === null ? "UNKNOWN" : `${(win * 100).toFixed(0)}%`} sub={matured === 0 ? "NO MATURED OUTCOMES" : "MATURED ONLY"} color={win === null ? muted : win >= 0.5 ? "#4ade80" : "#f87171"} />
+         <Stat label="AVG RETURN" value={avg === null ? "UNKNOWN" : `${avg >= 0 ? "+" : ""}${avg.toFixed(2)}%`} sub={matured === 0 ? "NO MATURED OUTCOMES" : "MATURED ONLY"} color={avg === null ? muted : avg >= 0 ? "#4ade80" : "#f87171"} />
+         <Stat label="P/L TEST" value={pnl === null ? "UNKNOWN" : `${pnl >= 0 ? "+" : "-"}$${Math.abs(pnl).toFixed(2)}`} sub={capitalReceipt?"MATURED ALLOCATION · NOT LIVE":"CAPITAL BASIS UNVERIFIED"} color={pnl === null ? muted : pnl >= 0 ? "#4ade80" : "#f87171"} />
+@@ -1862,16 +1897,22 @@
+         <div role="status" style={{color:muted,fontSize:11,lineHeight:1.6}}>
+           {!backtest ? "NO RETURNED REPLAY" : joinReceipt ? "RECONCILED RETURNED COUNTS · Per decision, not unique stocks or live approvals." : "JOIN COUNTS UNVERIFIED · Older or inconsistent replay receipt."}
+         </div>
++        {backtest && <div role="status" style={{fontSize:11,color:muted,paddingTop:8,lineHeight:1.6}}>
++          {returnQuality ? <>RETURN QUALITY RECONCILED · LONG EQUITY PRICE RETURNS
++            <br/>DISPLAY: {PM_RETURN_QUALITY_STATES.map(k=>`${k.replaceAll("_"," ")}: ${returnQuality.display_counts[k]??0}`).join(" · ")}
++            <br/>RESEARCH 7D: {PM_RETURN_QUALITY_STATES.map(k=>`${k.replaceAll("_"," ")}: ${returnQuality.research_counts[k]??0}`).join(" · ")}
++          </> : "RETURN QUALITY UNVERIFIED · Older or inconsistent receipt."}
++        </div>}
+         {joinReceipt && <div style={{display:"flex",gap:12,flexWrap:"wrap",fontSize:11,paddingTop:8}}>{PM_JOIN_STATES.map(status=>
+           <span key={status}>{pmJoinLabel(status)}: {joinReceipt[status] ?? 0}</span>
+         )}</div>}
+       </Card>
+       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))", gap: 18 }}>
+         <Card title="ACTION BACKTEST" accentColor={accent}>
+-          <BacktestTable rows={pmRows(backtest?.action_stats)} label="ACTION" capitalReceipt={capitalReceipt} hasCapitalReceipt={hasCapitalReceipt} />
++          <BacktestTable rows={pmRows(backtest?.action_stats)} label="ACTION" capitalReceipt={capitalReceipt} hasCapitalReceipt={hasCapitalReceipt} qualityAvailable={qualityAvailable} />
+         </Card>
+         <Card title="RATCHET BACKTEST" accentColor={accent2}>
+-          <BacktestTable rows={pmRows(backtest?.ratchet_stats)} label="RATCHET" capitalReceipt={capitalReceipt} hasCapitalReceipt={hasCapitalReceipt} />
++          <BacktestTable rows={pmRows(backtest?.ratchet_stats)} label="RATCHET" capitalReceipt={capitalReceipt} hasCapitalReceipt={hasCapitalReceipt} qualityAvailable={qualityAvailable} />
+         </Card>
+       </div>
+ 
+@@ -1909,7 +1950,7 @@
+               </thead>
+               <tbody>
+                 {pmRows(backtest.sample_decisions).map((r, i) => (
+-                  <PMBacktestSampleRow key={i} row={r} verified={joinReceipt !== null} exitReceipt={exitReceipt} hasExitReceipt={hasExitReceipt} />
++                  <PMBacktestSampleRow key={i} row={r} verified={joinReceipt !== null} exitReceipt={exitReceipt} hasExitReceipt={hasExitReceipt} returnQuality={returnQuality} />
+                 ))}
+               </tbody>
+             </table>
+@@ -1958,7 +1999,7 @@
+   );
+ }
+ 
+-function BacktestTable({ rows, label, capitalReceipt, hasCapitalReceipt }) {
++function BacktestTable({ rows, label, capitalReceipt, hasCapitalReceipt, qualityAvailable }) {
+   if (!rows.length) return <div style={{ color: muted, padding: 20 }}>No backtest rows yet.</div>;
+   return (
+     <table className="pm-owned-table" style={{ width: "100%", borderCollapse: "collapse" }}>
+@@ -1974,7 +2015,7 @@
+       </thead>
+       <tbody>
+         {rows.map((r,i) => {
+-          const measured=pmPositiveCount(r.matured);
++          const measured=qualityAvailable && pmPositiveCount(r.matured);
+           const w=pmOptionNumber(r.win_rate);
+           const win=measured && w !== null && w >= 0 && w <= 1 ? w : null;
+           const avg=measured ? pmOptionNumber(r.avg_return) : null;
