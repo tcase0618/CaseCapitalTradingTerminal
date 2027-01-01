@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J167",
+    "source_sha256": "c9f58343d89e3f9768da7dca3942955bce8864b57bffa961688d8195d8e12557",
+    "manifest_path": "docs/patches/review-candidates/J167-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "4f7e7a13ddb04812457ec9968387178d39c32448"
+  },
+  "ordered_patches": [
+    {
+      "id": "J168",
+      "path": "docs/patches/review-candidates/CCTT_J168_DB_Outage_Deadlines_REVIEW_ONLY.patch",
+      "commit": "9c87d18ef831138002de05960ab0a248fde314f8",
+      "blob": "41845332bf1989b08a115897c09656387f48ca76",
+      "sha256": "7a7cbbaa1a2a8e9f5739a512df7e5c43b4bbc3fc672546648290914d3c9c0760",
+      "source_count": 1055,
+      "source_sha256": "4a3435663b6466de65f80bca830352d03e5188fc0d7648c22c7263f8b98d45a0",
+      "backend_tests": 6068,
+      "frontend_tests": 1684,
+      "frontend_gate": "384 source paths byte-identical to J167; inherited 79 suites and optimized 54 assets"
+    }
+  ],
+  "verification": "Exact immutable readback; independently replayed complete tested source. Real PG/live runtime/physical browser render/deployment unverified."
+}
