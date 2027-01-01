@@ -1,0 +1,16 @@
+# J168 — bounded database-status and outage notification diagnostics (REVIEW ONLY)
+
+Base: exact J167 source c9f58343d89e3f9768da7dca3942955bce8864b57bffa961688d8195d8e12557. Result: 1,055 source files, manifest SHA-256 4a3435663b6466de65f80bca830352d03e5188fc0d7648c22c7263f8b98d45a0. This is a review patch, not a VPS release.
+
+## Defects and repair
+* Public /api/status previously allowed five sequential DB reads to wait without one shared deadline. Its failure-only singleflight could retain a pending read for all concurrent callers. A cooperative five-second total async budget now covers the existing reads. Return the existing degraded envelope, exact last attempted stage, database_timeout, unknown counts and UNVERIFIED protection on expiry; no new requests or retries. Healthy observations still use identical reads; successful responses are not cached. The existing three-second desktop wrapper remains unchanged.
+* The fixed critical notification previously bounded each HTTP operation, not the entire HTTP attempt. Five-second total async budget now surrounds the existing attempt. A timed-out delivery is unverified and consumes the existing per-outage process-local attempt; no new delivery or retry policy. External cancellation remains cancellation. The DB watchdog already has its own five-second cooperative read budget.
+* OS ENOSPC/EDQUOT were incorrectly classified as generic connection failure; PostgreSQL 57P01/02/03 were generic read failures. Use existing capacity/unavailable safe categories. This does not establish the actual current VPS cause or prove recovery.
+
+## Gates
+Exact J167 baseline: 11 intended failures, 2 passes. Patched: 13 passed, 70 related tests; full 6,068 backend tests, 16 skipped, 158 deselected, 128 subtests passed in 195.37s. All 384 frontend source paths unchanged, inherits J167's 1,684 passing frontend tests/79 suites and optimized 54-asset build; not newly rendered/rebuilt. No real PG, browser or live scan-to-fill verification. No code, settings, orders or deployment on main/VPS. 
+
+## Controlled actual ASGI timing
+Sequential 21 samples per arm/scenario after four warmups. 150ms cooperative simulated delay, reduced test deadline 25ms (production budget 5s). Healthy median 1.567→0.891ms, both five DB calls; this run is not a demonstrated healthy speedup. Scan stall median 156.405→29.355ms; p95 172.943→37.927ms, calls 5→3. Alerts stall 155.201→30.410ms; p95 170.796→41.526ms, calls 5→5. Baseline completed slow reads; candidate deliberately returns unavailable after budget, not faster successful DB work. Tests also exercised all five stages with five concurrent HTTP requests, one canceled read, then fresh successful recovery. Trickle HTTP mock returns ambiguous timeout, one post/one close, never duplicate. No external traffic. Cooperative cancellation/cleanup can exceed the configured budget under pathological runtime/driver conditions; no hard real-world latency guarantee.
+
+Patch immutable 9c87d18ef831138002de05960ab0a248fde314f8, blob 41845332bf1989b08a115897c09656387f48ca76, SHA-256 7a7cbbaa1a2a8e9f5739a512df7e5c43b4bbc3fc672546648290914d3c9c0760. Exact bytes independently replayed from J167 recovery. Review and real-system verification required before promotion.
