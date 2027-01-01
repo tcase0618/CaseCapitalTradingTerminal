@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J158",
+    "source_sha256": "3608853884efa28d401dc1b7d9ac09adbb285f63a33661c9b96de061d880d3eb",
+    "manifest_path": "docs/patches/review-candidates/J157-J158-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "36da382e3960f93708b0e6857605a37156217d29"
+  },
+  "ordered_patches": [
+    {
+      "id": "J159",
+      "path": "docs/patches/review-candidates/CCTT_J159_Equity_Return_Quality_REVIEW_ONLY.patch",
+      "commit": "c8a1ed30bb050ba9364d872f43910546d3d1ec55",
+      "blob": "f5ba25853b0f5bde266684290c94b64a8db925b2",
+      "sha256": "ae576b79a3433325ddda26898c36bda4f69820840d54e6b8cff3ff3649e8c4c8",
+      "source_count": 1040,
+      "source_sha256": "0dbce8019a83d78600444515601b479985a4e9972745daa52a9fbe79ccd82991",
+      "backend_tests": 5957,
+      "frontend_tests": 1669
+    },
+    {
+      "id": "J160",
+      "path": "docs/patches/review-candidates/CCTT_J160_Replay_Arithmetic_Integrity_REVIEW_ONLY.patch",
+      "commit": "d86869043d7ebbc7d67422cd3583e5a509b67aa1",
+      "blob": "83cb96bd3cd9becdaaba6a42ed111da2d53751b0",
+      "sha256": "5b8f8ca87d00867f505c6b32832897de41bed0bab06c02a722936080b565e7ac",
+      "source_count": 1043,
+      "source_sha256": "b36fe0ec05c15cd2d2cf9212693cb5deab47a98a31fbcf71ac30626d74b7a685",
+      "backend_tests": 5961,
+      "frontend_tests": 1672
+    }
+  ],
+  "verification": "Independent exact immutable readback, changed-path replay, complete source manifests equal each tested source. No real PG, physical browser, live runtime or deployment verification."
+}
