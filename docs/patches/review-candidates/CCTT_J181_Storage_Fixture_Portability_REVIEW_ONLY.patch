@@ -1,0 +1,155 @@
+--- a/backend/tests/test_storage_float_j179.py
++++ b/backend/tests/test_storage_float_j179.py
+@@ -99,6 +99,7 @@
+     critical=t.observe(receipt(1,free=1))
+     assert critical["status"]=="CRITICAL" and critical["execution_effect"]=="NONE"
+ 
++@pytest.mark.skipif(os.name!="posix",reason="POSIX private state and flock only")
+ def test_real_private_state_survives_restart_and_only_daily_write(tmp_path):
+     p=tmp_path/"private";p.mkdir(mode=0o700)
+     for i in range(8):
+@@ -118,6 +119,7 @@
+     loaded=json.loads(state.read_text())
+     assert set(loaded)=={"version","groups"}
+ 
++@pytest.mark.skipif(os.name!="posix",reason="POSIX private state and flock only")
+ def test_invalid_or_symlink_state_never_replaced(tmp_path):
+     p=tmp_path/"private";p.mkdir(mode=0o700)
+     target=p/"target";target.write_text("preserve")
+@@ -129,6 +131,7 @@
+     assert sf.FloatTracker(sf.StateStore(p)).observe(receipt(0))["history_scope"]=="PRIVATE_STATE_UNAVAILABLE_PROCESS_ONLY"
+     assert state.read_text()=="invalid"
+ 
++@pytest.mark.skipif(os.name!="posix",reason="POSIX private state and flock only")
+ def test_state_directory_not_private_or_low_space_no_write(tmp_path):
+     p=tmp_path/"loose";p.mkdir(mode=0o755)
+     out=sf.FloatTracker(sf.StateStore(p)).observe(receipt(0))
+@@ -145,6 +148,7 @@
+     assert r["history_scope"]=="UNCONFIGURED_PROCESS_ONLY"
+     assert list(tmp_path.iterdir())==[]
+ 
++@pytest.mark.skipif(os.name!="posix",reason="POSIX private state and flock only")
+ def test_unknown_old_mount_never_persists_duplicate_path_after_device_change(tmp_path):
+     p=tmp_path/"private";p.mkdir(mode=0o700)
+     t=sf.FloatTracker(sf.StateStore(p))
+@@ -156,6 +160,7 @@
+     state=json.loads((p/sf.STATE_FILE).read_text())
+     assert list(state["groups"])==["3"] and state["groups"]["3"]["paths"]==["postgres","root"]
+ 
++@pytest.mark.skipif(os.name!="posix",reason="POSIX private state and flock only")
+ def test_malformed_state_extra_fields_preserved_not_replaced(tmp_path):
+     p=tmp_path/"private";p.mkdir(mode=0o700)
+     state=p/sf.STATE_FILE
+@@ -207,7 +212,7 @@
+     from unittest.mock import Mock
+     from services import backup_health
+     monkeypatch.setattr(sw,"_float_tracker",SimpleNamespace(observe=Mock(side_effect=RuntimeError("fixture failure"))))
+-    monkeypatch.setattr(sw.os,"statvfs",lambda p:SimpleNamespace(f_frsize=GB,f_blocks=100,f_bfree=1,f_bavail=1,f_files=100,f_ffree=80,f_favail=80))
++    monkeypatch.setattr(sw.os,"statvfs",lambda p:SimpleNamespace(f_frsize=GB,f_blocks=100,f_bfree=1,f_bavail=1,f_files=100,f_ffree=80,f_favail=80),raising=False)
+     monkeypatch.setattr(backup_health,"status",lambda **kw:{"ok":True,"status":"RECENT"})
+     out=sw.snapshot(root=tmp_path,backup=tmp_path,postgres=tmp_path)
+     assert out["status"]=="CRITICAL" and out["paths"]["root"]["available_bytes"]==GB
+--- a/backend/tests/test_storage_watchdog_j177.py
++++ b/backend/tests/test_storage_watchdog_j177.py
+@@ -1,9 +1,10 @@
+ """No live database, broker, Telegram or destructive filesystem calls."""
+ import asyncio
++import os
+ from types import SimpleNamespace
+ from unittest.mock import AsyncMock, Mock
+ import pytest
+-from services import storage_watchdog as sw, scheduler, backup_health, integration_status
++from services import storage_watchdog as sw, storage_float as sf, scheduler, backup_health, integration_status
+ from test_scheduler_overlap_guard import _FakeScheduler
+ 
+ def stats(free,blocks=100,frsize=1024**3,ffree=100):
+@@ -13,7 +14,7 @@
+ @pytest.mark.parametrize("free,ffree,status",[(30,80,"OBSERVED"),(20,80,"WARNING"),(10,80,"CRITICAL"),
+     (30,5,"CRITICAL"),(1,80,"CRITICAL"),(25,0,"CRITICAL"),(101,80,"UNKNOWN")])
+ def test_capacity_counts_and_pressure(monkeypatch,tmp_path,free,ffree,status):
+-    monkeypatch.setattr(sw.os,"statvfs",lambda p:stats(free,ffree=ffree))
++    monkeypatch.setattr(sw.os,"statvfs",lambda p:stats(free,ffree=ffree),raising=False)
+     assert sw._capacity(tmp_path)["status"]==status
+ 
+ def test_headroom_exact_and_shared_devices(monkeypatch,tmp_path):
+@@ -21,7 +22,7 @@
+         file=tmp_path/f"case-capital-test{i}.dump"
+         file.write_bytes(b"x"*n)
+         sw.os.utime(file,ns=(i+1,i+1))
+-    monkeypatch.setattr(sw.os,"statvfs",lambda p:stats(30))
++    monkeypatch.setattr(sw.os,"statvfs",lambda p:stats(30),raising=False)
+     monkeypatch.setattr(backup_health,"status",lambda **kw:{"ok":True,"status":"RECENT"})
+     r=sw.snapshot(root=tmp_path,backup=tmp_path,postgres=tmp_path)
+     assert r["status"]=="OBSERVED"
+@@ -31,20 +32,25 @@
+     assert r["execution_effect"]=="NONE"
+ 
+ def test_backup_guard_warning_before_root_full(monkeypatch,tmp_path):
+-    # Sparse fixture only, not a real backup: no allocated multi-GiB payload.
++    # Tiny real archive + scaled reserve and filesystem counters. Do not
++    # truncate multi-GiB files: Windows may allocate physical disk blocks.
+     file=tmp_path/"case-capital-test.dump"
+-    with file.open("wb") as stream: stream.truncate(30*1024**3)
+-    monkeypatch.setattr(sw.os,"statvfs",lambda p:stats(30))
++    file.write_bytes(b"test")
++    monkeypatch.setattr(sw,"RESERVE_BYTES",29)
++    monkeypatch.setattr(sf,"RESERVE_BYTES",29)
++    monkeypatch.setattr(sw.os,"statvfs",lambda p:stats(30,frsize=1),raising=False)
+     r=sw.snapshot(root=tmp_path,backup=tmp_path,postgres=tmp_path)
+     assert r["paths"]["root"]["status"]=="OBSERVED"
+     assert r["backup_estimate"]["status"]=="BELOW_BACKUP_GUARD"
+     assert r["status"]=="WARNING"
+-    assert file.exists()
++    assert file.read_bytes()==b"test" and file.stat().st_size==4
+ 
+ def test_unknown_empty_symlink_directory_cap(monkeypatch,tmp_path):
+     assert sw._backup_estimate(tmp_path,10**9)["status"]=="UNKNOWN"
+     target=tmp_path/"target";target.write_bytes(b"keep")
+-    link=tmp_path/"case-capital-test.dump";link.symlink_to(target)
++    link=tmp_path/"case-capital-test.dump"
++    try:link.symlink_to(target)
++    except (OSError,NotImplementedError):pytest.skip("Host does not permit fixture symlinks")
+     assert sw._backup_estimate(tmp_path,10**9)["status"]=="UNVERIFIED_ARCHIVE"
+     monkeypatch.setattr(sw,"MAX_BACKUP_DIRECTORY_ENTRIES",1)
+     link.unlink();(tmp_path/"extra").write_bytes(b"x")
+@@ -85,7 +91,7 @@
+ 
+ def test_missing_backup_completion_is_warning_even_with_room(monkeypatch,tmp_path):
+     file=tmp_path/"case-capital-test.dump";file.write_bytes(b"preserve")
+-    monkeypatch.setattr(sw.os,"statvfs",lambda p:stats(40))
++    monkeypatch.setattr(sw.os,"statvfs",lambda p:stats(40),raising=False)
+     r=sw.snapshot(root=tmp_path,backup=tmp_path,postgres=tmp_path)
+     assert r["status"]=="WARNING"
+     assert r["backup_completion"]["status"]=="MISSING"
+@@ -110,7 +116,7 @@
+             calls.append(json)
+             return SimpleNamespace(status_code=200,json=lambda:{"ok":True})
+     monkeypatch.setattr(sw.httpx,"AsyncClient",lambda **kw:Client())
+-    monkeypatch.setattr(sw.os,"statvfs",lambda p:stats(1))
++    monkeypatch.setattr(sw.os,"statvfs",lambda p:stats(1),raising=False)
+     receipt=sw.snapshot(root=tmp_path,backup=tmp_path,postgres=tmp_path)
+     result=await sw._send_capacity_alert(receipt)
+     assert result["attempted"]==allowed and result["sent"]==allowed
+@@ -139,6 +145,7 @@
+         if sw._snapshot_task is not None:
+             await sw._snapshot_task
+ 
++@pytest.mark.skipif(not hasattr(os,"statvfs"), reason="Requires actual POSIX filesystem counters")
+ def test_actual_filesystem_and_real_completion_metadata(tmp_path,monkeypatch):
+     import hashlib
+     archive=tmp_path/"case-capital-now.dump";archive.write_bytes(b"synthetic data")
+@@ -156,3 +163,14 @@
+     assert r["backup_completion"]["off_host_status"]=="UNVERIFIED"
+     assert r["backup_estimate"]["required_bytes"]==(5*len(b"synthetic data")+3)//4+sw.RESERVE_BYTES
+     assert r["shared_mount_groups"]==[["root","backup","postgres"]]
++
++def test_missing_platform_statvfs_is_explicitly_unknown(monkeypatch,tmp_path):
++    monkeypatch.delattr(sw.os,"statvfs",raising=False)
++    r=sw._capacity(tmp_path)
++    assert r["status"]=="UNKNOWN" and r["available_bytes"] is None
++
++def test_directory_entry_bound_with_tiny_regular_files(monkeypatch,tmp_path):
++    monkeypatch.setattr(sw,"MAX_BACKUP_DIRECTORY_ENTRIES",1)
++    for name in ("one","two"):(tmp_path/name).write_bytes(b"x")
++    assert sw._backup_estimate(tmp_path,100)["status"]=="UNVERIFIED_DIRECTORY_LIMIT"
++    assert sum(p.stat().st_size for p in tmp_path.iterdir())==2
