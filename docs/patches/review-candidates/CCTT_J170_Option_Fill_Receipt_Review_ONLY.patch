@@ -1,0 +1,159 @@
+--- a/backend/services/daily_funnel.py
++++ b/backend/services/daily_funnel.py
+@@ -127,7 +127,7 @@
+ 
+ 
+ def _option_fill(row, now):
+-    from .options_desk import _actual_option_fill
++    from .options_desk import _actual_option_fill, _contract_quantity
+     order = _mapping(row.get("order"))
+     # A raw initial broker order may already be filled. A later bound receipt
+     # is preferred, but local fill_synced/status alone supplies no quantities.
+@@ -139,11 +139,47 @@
+     if result != "ACTUAL_FILL":
+         return "UNKNOWN"
+     status = str(receipt.get("status") or "").lower()
+-    filled = _time(receipt.get("filled_at"))
+-    sent = _time(order.get("submitted_at")) or _time(order.get("created_at")) or _time(row.get("submitted_at"))
+-    if status == "filled" and sent and filled and sent <= filled <= now:
++    # The initial order is the request. A later snapshot cannot silently
++    # replace its quantity, even if its own quantity/price tuple is valid.
++    requested = _contract_quantity(order.get("qty"))
++    received_request = _contract_quantity(receipt.get("qty"))
++    if (order.get("qty") is not None and (requested is None or requested <= 0
++            or (receipt.get("qty") is not None and received_request != requested))):
++        return "UNKNOWN"
++    requested = requested if requested is not None else received_request
++    if requested is not None and (qty > requested or (status == "filled" and qty != requested)):
++        return "UNKNOWN"
++
++    # Bind native submission clocks first. The local timestamp is a legacy
++    # persistence fallback, not a substitute for a malformed broker clock.
++    clocks = {}
++    for key in ("created_at", "submitted_at"):
++        values = [packet[key] for packet in (order, receipt) if packet.get(key) is not None]
++        if values:
++            parsed = [_time(value) for value in values]
++            if any(value is None or value > now for value in parsed) or any(value != parsed[0] for value in parsed):
++                return "UNKNOWN"
++            clocks[key] = parsed[0]
++    created, submitted = clocks.get("created_at"), clocks.get("submitted_at")
++    if created and submitted and created > submitted:
++        return "UNKNOWN"
++    sent = submitted or created or _time(row.get("submitted_at"))
++    if sent is None or sent > now:
++        return "UNKNOWN"
++    filled, updated = _time(receipt.get("filled_at")), _time(receipt.get("updated_at"))
++    # A partial or terminal canceled order may have no filled_at until the
++    # entire order fills; its broker update is an as-of evidence clock, not
++    # an exact fill time. Explicit invalid or contradictory clocks never
++    # fall through to a different clock.
++    for key, stamp in (("filled_at", filled), ("updated_at", updated)):
++        if receipt.get(key) is not None and (stamp is None or not sent <= stamp <= now):
++            return "UNKNOWN"
++    if filled and updated and filled > updated:
++        return "UNKNOWN"
++    if status == "filled" and filled:
+         return "FILLED"
+-    if status in ("partially_filled", "canceled", "cancelled", "expired"):
++    if (status in ("partially_filled", "canceled", "cancelled", "expired")
++            and (filled or updated) and requested is not None and qty < requested):
+         return "PARTIAL"
+     return "UNKNOWN"
+ 
+--- /dev/null
++++ b/backend/tests/test_daily_funnel_option_receipt_j170.py
+@@ -0,0 +1,93 @@
++"""Read-side diagnostic evidence only: actual ASGI endpoint and passive adapter."""
++from copy import deepcopy
++import pytest
++from test_daily_funnel_j121 import empty, route
++from test_daily_funnel_j101 import records, T, U, NOW
++
++
++def partial(status="partially_filled", **changes):
++    row = deepcopy(records()["options_desk_orders"][0])
++    order = row["order"]
++    order.update(qty="3",status="new",filled_qty="0",filled_avg_price=None,
++                 submitted_at=T,created_at=T,filled_at=None)
++    receipt = dict(order,status=status,filled_qty="1",filled_avg_price="1.50",updated_at=U)
++    receipt.update(changes)
++    row.update(filled_order=receipt,fill_synced=True)
++    return row
++
++
++async def result(monkeypatch, row):
++    docs = empty()
++    # Every fault must leave an independent valid neighbor intact.
++    docs["tf_trades"] = [deepcopy(records()["tf_trades"][0])]
++    docs["options_desk_orders"] = [row]
++    r,w = await route(monkeypatch, docs)
++    assert len(w.calls) == 6 and r["coverage_complete"]
++    assert r["counts"]["submitted_orders"] == 2
++    assert r["counts"]["filled_orders"] == 1
++    assert r["order_by_scope"]["PUBLIC_EQUITY"]["filled_orders"] == 1
++    return r
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("status",["partially_filled","canceled","cancelled","expired"])
++async def test_valid_partial_bound_to_broker_update(monkeypatch,status):
++    r = await result(monkeypatch,partial(status))
++    assert r["counts"]["partial_fills"] == 1 and r["counts"]["fill_unknown_orders"] == 0
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("changes",[
++    {"updated_at":None},
++    {"updated_at":"2026-12-30T13:59:59Z"},
++    {"updated_at":"2026-12-30T16:00:01Z"},
++    {"updated_at":"2026-12-30T15:00:00"},
++    {"updated_at":"not-a-clock"},
++    {"filled_at":"2026-12-30T13:59:59Z"},
++    {"filled_at":"2026-12-30T16:00:01Z"},
++    {"filled_at":"2026-12-30T15:00:01Z"},
++    {"qty":"4"},
++    {"filled_qty":"3","qty":"4"},
++    {"qty":None,"filled_qty":"4"},
++    {"submitted_at":"2026-12-30T14:01:00Z"},
++    {"created_at":"2026-12-30T14:01:00Z"},
++])
++async def test_partial_bad_clocks_or_transplanted_quantity_unknown(monkeypatch,changes):
++    r = await result(monkeypatch,partial(**changes))
++    assert r["counts"]["partial_fills"] == 0 and r["counts"]["fill_unknown_orders"] == 1
++
++
++@pytest.mark.asyncio
++async def test_explicit_partial_fill_clock_can_supply_evidence_when_update_absent(monkeypatch):
++    r=await result(monkeypatch,partial(updated_at=None,filled_at=U))
++    assert r["counts"]["partial_fills"] == 1
++
++
++@pytest.mark.asyncio
++async def test_canceled_complete_quantity_is_not_partial(monkeypatch):
++    r=await result(monkeypatch,partial("canceled",filled_qty="3"))
++    assert r["counts"]["partial_fills"] == 0 and r["counts"]["fill_unknown_orders"] == 1
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("changes",[
++    {"updated_at":"2026-12-30T16:00:01Z"},
++    {"updated_at":"2026-12-30T14:59:59Z"},
++    {"qty":"4","filled_qty":"4"},
++])
++async def test_completed_receipt_cannot_be_future_or_override_request(monkeypatch,changes):
++    docs=empty()
++    row=partial("filled",filled_at=U,filled_qty="3")
++    row["filled_order"].update(changes)
++    docs["options_desk_orders"]=[row]
++    r,w=await route(monkeypatch,docs)
++    assert len(w.calls)==6 and r["counts"]["submitted_orders"]==1
++    assert r["counts"]["filled_orders"]==0 and r["counts"]["fill_unknown_orders"]==1
++
++
++@pytest.mark.asyncio
++async def test_full_fill_valid_preserved(monkeypatch):
++    docs=empty()
++    docs["options_desk_orders"]=[partial("filled",filled_at=U,filled_qty="3")]
++    r,w=await route(monkeypatch,docs)
++    assert len(w.calls)==6 and r["counts"]["filled_orders"]==1
