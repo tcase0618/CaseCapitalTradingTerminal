@@ -1,0 +1,869 @@
+--- a/backend/services/trade_journal.py
++++ b/backend/services/trade_journal.py
+@@ -240,22 +240,65 @@
+         "avg_return":round(bucket["sum"]/n,2) if n else None,"pnl":None,"outcome_kind":kind}
+ 
+ 
++_SOURCE_READ_TIMEOUT=2
++_SOURCE_READ_BUDGET=6
++
++
+ async def overview(limit_scans: int = 120, limit_trades: int = 200) -> dict[str, Any]:
+     db=get_db()
+     now=_stamp(_now()) or datetime.now(timezone.utc)
+-    pm_history=_records(await db.portfolio_manager_history.find({},{"_id":0}).sort("generated_at",-1).to_list(limit_scans))
+-    latest_scan=await db.scan_results.find_one({},{"_id":0},sort=[("finished_at",-1)]) or {}
+-    trades=_records(await db.tf_trades.find({},{"_id":0}).sort("submitted_at",-1).to_list(limit_trades))
+-    phase_outcomes=_records(await db.tf_phase_outcomes.find({},{"_id":0}).sort("closed_at",-1).to_list(limit_trades))
+-    ratchets=_records(await db.pm_ratchet_events.find({},{"_id":0}).sort("created_at",-1).to_list(limit_trades))
+-    signal_perf_count=await _optional_count(db.signal_performance)
++    # Keep independent sources separate and bound the total read time. In
++    # particular, an optional scan/ruleset outage must not erase saved trades.
++    # Sequential acquires preserve the constrained PostgreSQL pool.
++    receipts={}
++    primary_deadline=asyncio.get_running_loop().time()+_SOURCE_READ_BUDGET
++    async def read(name, loader, shape, fallback):
++        remaining=primary_deadline-asyncio.get_running_loop().time()
++        if remaining<=0:
++            receipts[name]="NOT_ATTEMPTED"
++            return fallback
++        try:
++            async with asyncio.timeout(min(remaining,_SOURCE_READ_TIMEOUT)):
++                value=await loader()
++        except TimeoutError:
++            receipts[name]="TIMED_OUT"
++            return fallback
++        except Exception:
++            receipts[name]="FAILED"
++            return fallback
++        if not shape(value):
++            receipts[name]="MALFORMED"
++            return fallback
++        receipts[name]="OBSERVED"
++        return value
++    def rows_shape(value):
++        return isinstance(value,list) and all(isinstance(row,dict) for row in value)
++    def single_shape(value):
++        return value is None or isinstance(value,dict)
++    def saved_rows(name, clock, limit):
++        return read(name,lambda:getattr(db,name).find({},{"_id":0}).sort(clock,-1).to_list(limit),rows_shape,[])
++    # Trades and original PM history have priority over ancillary metadata.
++    trades=await saved_rows("tf_trades","submitted_at",limit_trades)
++    pm_history=await saved_rows("portfolio_manager_history","generated_at",limit_scans)
++    latest_scan=await read("scan_results",lambda:db.scan_results.find_one({},{"_id":0},sort=[("finished_at",-1)]),single_shape,None) or {}
++    phase_outcomes=await saved_rows("tf_phase_outcomes","closed_at",limit_trades)
++    ratchets=await saved_rows("pm_ratchet_events","created_at",limit_trades)
+     # Do not call get_ruleset/profile_override_for: they initialize/write defaults.
+-    state=await db.pm_rulesets_state.find_one({"_id":"active"},{"_id":0,"ruleset_id":1}) or {}
++    state=await read("pm_rulesets_state",lambda:db.pm_rulesets_state.find_one({"_id":"active"},{"_id":0,"ruleset_id":1}),single_shape,None) or {}
+     active_id=_text(state.get("ruleset_id"))
+-    active=await db.pm_rulesets.find_one({"ruleset_id":active_id},{"_id":0,"ruleset_id":1,"name":1}) if active_id else None
++    if active_id:
++        active=await read("pm_rulesets",lambda:db.pm_rulesets.find_one({"ruleset_id":active_id},{"_id":0,"ruleset_id":1,"name":1}),single_shape,None)
++    else:
++        receipts["pm_rulesets"]="NOT_APPLICABLE" if receipts["pm_rulesets_state"]=="OBSERVED" else "NOT_ATTEMPTED"
++        active=None
+     active=_mapping(active) if _mapping(active).get("ruleset_id")==active_id else {}
++    def count_if_observed(name, value):
++        return value if receipts.get(name)=="OBSERVED" else None
++    pm_observed=receipts["portfolio_manager_history"]=="OBSERVED"
++    trades_observed=receipts["tf_trades"]=="OBSERVED"
+     latest=pm_history[0] if pm_history else {}
+-    recomputed=not pm_history
++    recomputed=pm_observed and not pm_history and receipts["scan_results"]=="OBSERVED"
++    decision_source="SAVED_PM_SNAPSHOT" if pm_history else "RECOMPUTED_RESEARCH" if recomputed else "UNAVAILABLE"
+     if recomputed:
+         # Preserve useful discovery context, explicitly not historical PM authority.
+         latest_rows=portfolio_manager.evaluate_rows(_records(latest_scan.get("results")),equity=portfolio_manager.DEFAULT_EQUITY,mode="BALANCED")
+@@ -272,7 +315,10 @@
+             contexts[id(row)]=context
+             if context is not None:
+                 identities[context[0]]=None
+-    windows,outcome_read=await _observation_windows(db,identities)
++    if pm_observed:
++        windows,outcome_read=await _observation_windows(db,identities)
++    else:
++        windows,outcome_read={},{"status":"UNAVAILABLE","eligible_keys":None,"checked_keys":0}
+     complete=outcome_read["status"]=="COMPLETE"
+     capsules=[]
+     for row in latest_rows[:60]:
+@@ -362,12 +408,16 @@
+     dna_rows=sorted([_final_bucket(k,v,"SCAN_MARK_PROXY") for k,v in dna.items()],key=lambda r:r["samples"],reverse=True)
+     pain_rows=sorted([_final_bucket(k,v,"SCAN_MARK_PROXY") for k,v in pain.items()]+[_final_bucket(k,v,"PHASE_REPORTED_UNVERIFIED") for k,v in phase.items()],key=lambda r:r["samples"],reverse=True)
+     counts=Counter(_broker(r) for r in trades)
++    signal_perf_count=await _optional_count(db.signal_performance)
++    journal_count=await _optional_count(db.tf_journal)
++    receipts["signal_performance"]="OBSERVED" if signal_perf_count is not None else "UNAVAILABLE"
++    receipts["tf_journal"]="OBSERVED" if journal_count is not None else "UNAVAILABLE"
+     return {"ok":True,"generated_at":now.isoformat(),
+-        "source_receipt":{"version":1,"account_continuity":"NOT_VERIFIED","trade_scope":"BOUNDED_MIXED_BROKER_SAVED_RECORDS","proxy_basis":"EXACT_SCAN_MARK_7_SESSION","decision_source":"RECOMPUTED_RESEARCH" if recomputed else "SAVED_PM_SNAPSHOT","limit_scans":limit_scans,"limit_trades":limit_trades,"outcome_read":outcome_read},
+-        "source_counts":{"pm_history_snapshots":len(pm_history),"signal_performance":signal_perf_count,"tf_trades":len(trades),"tf_journal":await _optional_count(db.tf_journal),"tf_phase_outcomes":len(phase_outcomes),"pm_ratchet_events":len(ratchets)},
+-        "summary":{"decision_count":decisions,"accepted_count":accepted,"rejected_or_watch":watch,"matured_outcomes":matured if complete else None,"pending_outcomes":pending if complete else None,"observed_matured_outcomes":matured,
+-            "actual_trades":len(trades),"open_trades":sum(r.get("status")=="OPEN" for r in trades),"closed_trades":sum(r.get("status")=="CLOSED" for r in trades),
+-            "public_records":counts["PUBLIC"],"public_posted_closed":public_posted,"legacy_alpaca_records":counts["LEGACY_ALPACA"],"unknown_broker_records":counts["UNKNOWN"],
++        "source_receipt":{"version":1,"account_continuity":"NOT_VERIFIED","trade_scope":"BOUNDED_MIXED_BROKER_SAVED_RECORDS","proxy_basis":"EXACT_SCAN_MARK_7_SESSION","decision_source":decision_source,"limit_scans":limit_scans,"limit_trades":limit_trades,"outcome_read":outcome_read,"source_reads":receipts},
++        "source_counts":{"pm_history_snapshots":count_if_observed("portfolio_manager_history",len(pm_history)),"signal_performance":signal_perf_count,"tf_trades":count_if_observed("tf_trades",len(trades)),"tf_journal":journal_count,"tf_phase_outcomes":count_if_observed("tf_phase_outcomes",len(phase_outcomes)),"pm_ratchet_events":count_if_observed("pm_ratchet_events",len(ratchets))},
++        "summary":{"decision_count":decisions if pm_observed else None,"accepted_count":accepted if pm_observed else None,"rejected_or_watch":watch if pm_observed else None,"matured_outcomes":matured if complete else None,"pending_outcomes":pending if complete else None,"observed_matured_outcomes":matured if pm_observed else None,
++            "actual_trades":len(trades) if trades_observed else None,"open_trades":sum(r.get("status")=="OPEN" for r in trades) if trades_observed else None,"closed_trades":sum(r.get("status")=="CLOSED" for r in trades) if trades_observed else None,
++            "public_records":counts["PUBLIC"] if trades_observed else None,"public_posted_closed":public_posted if trades_observed else None,"legacy_alpaca_records":counts["LEGACY_ALPACA"] if trades_observed else None,"unknown_broker_records":counts["UNKNOWN"] if trades_observed else None,
+             "missed_winners":missed if complete else None,"avoided_losers":avoided if complete else None,"system_obedience":None,"active_ruleset_id":_text(active.get("ruleset_id")),"active_ruleset_name":_text(active.get("name"))},
+         "decision_time_capsules":capsules[:24],"rejected_graveyard":rejected[:24],"alternate_universe":universe,"evidence_locker":evidence[:80],
+         "trade_dna":dna_rows[:24],"pain_map":pain_rows[:24],
+--- /dev/null
++++ b/backend/tests/test_postgres_journal_source_isolation_j175.py
+@@ -0,0 +1,48 @@
++"""Actual local PG/ASGI route: one denied read must not hide neighboring records."""
++import os,json
++from pathlib import Path
++from types import SimpleNamespace
++import httpx,pytest
++import server
++from services import postgres_store as pg, trade_journal as journal
++from test_postgres_retained_review_j151 import isolated_table
++from test_trade_journal_receipts import SCAN, DECISION, NOW, pm_row, obs, posted
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++@pytest.mark.parametrize("failed",["portfolio_manager_history","tf_trades","pm_ratchet_events"])
++async def test_actual_pg_journal_partial_source(monkeypatch,failed):
++    rows=[("strategy_observations",obs()),("portfolio_manager_history",{"scan_finished_at":SCAN,"generated_at":DECISION,"recommendations":[pm_row()]}),("tf_trades",posted())]
++    async with isolated_table(monkeypatch,rows) as pool:
++        class Denied(pg.PostgresCollection):
++            async def _read(self,*args,**kwargs):
++                # A real SQL statement error in the isolated loopback connection.
++                async with pool.acquire() as conn:
++                    await conn.fetch("select cast('fixture denied' as integer)")
++        names=("portfolio_manager_history","scan_results","tf_trades","tf_phase_outcomes","pm_ratchet_events","signal_performance","strategy_observations","tf_journal","pm_rulesets","pm_rulesets_state")
++        db=SimpleNamespace(**{c:(Denied if c==failed else pg.PostgresCollection)(c) for c in names})
++        monkeypatch.setattr(journal,"get_db",lambda:db)
++        monkeypatch.setattr(journal,"_now",lambda:NOW)
++        monkeypatch.setattr(server,"_auth_required",lambda:False)
++        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://fixture.invalid") as client:
++            response=await client.get("/api/trade_journal/overview")
++        assert response.status_code==200,response.text
++        result=response.json()
++        assert result["source_receipt"]["source_reads"][failed]=="FAILED"
++        assert not pool.held
++        assert pool.acquisitions<=10
++        if failed=="portfolio_manager_history":
++            assert result["summary"]["decision_count"] is None
++            assert result["summary"]["public_posted_closed"]==1
++            assert result["evidence_locker"][0]["realized_pct"]==10
++        elif failed=="tf_trades":
++            assert result["summary"]["actual_trades"] is None
++            assert result["summary"]["decision_count"]==1
++            assert result["decision_time_capsules"][0]["outcome_return"]==10
++        else:
++            assert result["source_counts"]["pm_ratchet_events"] is None
++            assert result["summary"]["public_posted_closed"]==1
++            assert result["summary"]["decision_count"]==1
++        dest=os.getenv("CCTT_J175_SYNTHETIC_DIR")
++        if dest:
++            Path(dest,f"TradeJournalJ175_{failed}.json").write_text(json.dumps(result,indent=2)+"\n")
+--- /dev/null
++++ b/backend/tests/test_trade_journal_source_isolation_j175.py
+@@ -0,0 +1,114 @@
++import asyncio
++import pytest
++from services import trade_journal as journal
++from test_trade_journal_receipts import db, posted, pm_row
++
++class FailedCollection:
++    def find(self,*args,**kwargs):
++        raise RuntimeError("isolated source failure")
++    async def find_one(self,*args,**kwargs):
++        raise RuntimeError("isolated source failure")
++    async def count_documents(self,*args,**kwargs):
++        raise RuntimeError("isolated source failure")
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("source", ["portfolio_manager_history","scan_results","tf_phase_outcomes","pm_ratchet_events","pm_rulesets_state","pm_rulesets"])
++async def test_unrelated_source_failure_keeps_trade_evidence(db, source):
++    db.tf_trades.rows=[posted()]
++    setattr(db,source,FailedCollection())
++    r=await journal.overview()
++    assert r["source_receipt"]["source_reads"][source] == "FAILED"
++    assert r["summary"]["public_posted_closed"]==1
++    assert r["evidence_locker"][0]["realized_pct"]==10
++    if source=="portfolio_manager_history":
++        assert r["source_receipt"]["decision_source"]=="UNAVAILABLE"
++        assert r["summary"]["decision_count"] is None
++        assert r["summary"]["matured_outcomes"] is None
++        assert r["decision_time_capsules"]==[]
++        assert r["source_counts"]["pm_history_snapshots"] is None
++    else:
++        assert r["summary"]["decision_count"]==1
++        assert r["summary"]["matured_outcomes"]==1
++
++@pytest.mark.asyncio
++async def test_trade_source_failure_keeps_saved_decision_evidence_not_fake_zero(db):
++    db.tf_trades=FailedCollection()
++    r=await journal.overview()
++    assert r["source_receipt"]["source_reads"]["tf_trades"]=="FAILED"
++    assert r["summary"]["decision_count"]==1
++    assert r["decision_time_capsules"][0]["outcome_return"]==10
++    for key in ("actual_trades","open_trades","closed_trades","public_records","public_posted_closed","legacy_alpaca_records","unknown_broker_records"):
++        assert r["summary"][key] is None
++    assert r["source_counts"]["tf_trades"] is None
++    assert all(row["type"]!="TRADE" for row in r["evidence_locker"])
++
++@pytest.mark.asyncio
++async def test_empty_pm_only_allows_recompute_if_scan_observed(db, monkeypatch):
++    db.portfolio_manager_history.rows=[]
++    db.scan_results=FailedCollection()
++    monkeypatch.setattr(journal.portfolio_manager,"evaluate_rows",lambda *a,**k:pytest.fail("unknown scan cannot replay"))
++    r=await journal.overview()
++    assert r["source_receipt"]["decision_source"]=="UNAVAILABLE"
++    assert r["summary"]["decision_count"]==0
++    assert r["alternate_universe"]==[]
++
++@pytest.mark.asyncio
++async def test_slow_source_is_bounded_and_later_trades_still_populate(db,monkeypatch):
++    db.tf_trades.rows=[posted()]
++    class Slow:
++        def find(self,*args,**kwargs): return self
++        def sort(self,*args,**kwargs): return self
++        async def to_list(self,*args,**kwargs): await asyncio.sleep(10)
++    db.portfolio_manager_history=Slow()
++    monkeypatch.setattr(journal,"_SOURCE_READ_TIMEOUT",0.03,raising=False)
++    r=await asyncio.wait_for(journal.overview(),0.5)
++    assert r["source_receipt"]["source_reads"]["portfolio_manager_history"]=="TIMED_OUT"
++    assert r["summary"]["public_posted_closed"]==1
++
++@pytest.mark.asyncio
++async def test_observed_empty_is_distinct_from_unavailable(db):
++    db.tf_trades.rows=[]
++    r=await journal.overview()
++    assert r["source_receipt"]["source_reads"]["tf_trades"]=="OBSERVED"
++    assert r["source_counts"]["tf_trades"]==0
++    assert r["summary"]["actual_trades"]==0
++    assert r["summary"]["public_posted_closed"]==0
++
++@pytest.mark.asyncio
++async def test_malformed_source_is_not_observed_empty(db):
++    class Bad:
++        def find(self,*args,**kwargs): return self
++        def sort(self,*args,**kwargs): return self
++        async def to_list(self,*args,**kwargs): return {"not": "rows"}
++    db.tf_trades=Bad()
++    r=await journal.overview()
++    assert r["source_receipt"]["source_reads"]["tf_trades"]=="MALFORMED"
++    assert r["summary"]["actual_trades"] is None
++
++@pytest.mark.asyncio
++async def test_total_read_budget_does_not_start_later_sources(db,monkeypatch):
++    db.tf_trades.rows=[posted()]
++    class Slow:
++        def find(self,*args,**kwargs): return self
++        def sort(self,*args,**kwargs): return self
++        async def to_list(self,*args,**kwargs): await asyncio.sleep(10)
++    db.portfolio_manager_history=Slow()
++    monkeypatch.setattr(journal,"_SOURCE_READ_TIMEOUT",1,raising=False)
++    monkeypatch.setattr(journal,"_SOURCE_READ_BUDGET",0.03,raising=False)
++    r=await asyncio.wait_for(journal.overview(),0.5)
++    assert r["source_receipt"]["source_reads"]["portfolio_manager_history"]=="TIMED_OUT"
++    assert r["source_receipt"]["source_reads"]["scan_results"]=="NOT_ATTEMPTED"
++    assert not db.scan_results.reads
++    assert r["summary"]["public_posted_closed"]==1
++    assert r["summary"]["decision_count"] is None
++
++@pytest.mark.asyncio
++async def test_complete_outage_does_not_create_zero_records(db):
++    for name in vars(db): setattr(db,name,FailedCollection())
++    r=await journal.overview()
++    assert r["source_receipt"]["decision_source"]=="UNAVAILABLE"
++    assert r["source_receipt"]["outcome_read"]["eligible_keys"] is None
++    assert all(value is None for value in r["source_counts"].values())
++    assert r["summary"]["actual_trades"] is None
++    assert r["summary"]["decision_count"] is None
++    assert r["evidence_locker"]==[]
+--- a/frontend/src/components/TradeJournalDisplay.test.jsx
++++ b/frontend/src/components/TradeJournalDisplay.test.jsx
+@@ -260,3 +260,33 @@
+   expect(container.textContent).toContain("PUBLIC POSTED SAVED +10.00%");
+   expect(axios.get).toHaveBeenCalledTimes(3);
+ });
++
++const pgPmUnavailable=require("./TradeJournalJ175_portfolio_manager_history.json");
++const pgTradesUnavailable=require("./TradeJournalJ175_tf_trades.json");
++const pgRatchetUnavailable=require("./TradeJournalJ175_pm_ratchet_events.json");
++test.each([
++  [pgPmUnavailable,"PORTFOLIO_MANAGER_HISTORY: FAILED","PM Decisions: --","PUBLIC POSTED CLOSED1"],
++  [pgTradesUnavailable,"TF_TRADES: FAILED","PM Decisions: 1","SAVED TRADE RECORDS--"],
++  [pgRatchetUnavailable,"PM_RATCHET_EVENTS: FAILED","PM Decisions: 1","PUBLIC POSTED CLOSED1"],
++])("actual PostgreSQL partial receipt shows verified neighbors and unknown source %#",async(packet,notice,decision,trade)=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("trade_journal")?packet:url.endsWith("/orders")?optionOrders:optionCandidates}));
++  await act(async()=>{root.render(<TradeJournalView/>);await flush()});
++  expect(container.textContent).toContain("PARTIAL SAVED RECORDS");
++  expect(container.textContent).toContain(notice);
++  expect(container.textContent).toContain(decision);
++  expect(container.textContent).toContain(trade);
++  if (packet===pgPmUnavailable){
++    expect(container.textContent).toContain("DECISION CAPSULE SOURCE UNAVAILABLE");
++    expect(container.textContent).toContain("PUBLIC POSTED SAVED +10.00%");
++    await click("CAPSULES");
++    expect(container.textContent).toContain("PM decision source unavailable.");
++    expect(container.textContent).not.toContain("No PM decisions recorded yet.");
++  }
++  if (packet===pgTradesUnavailable){
++    expect(container.textContent).toContain("SAVED TRADE SOURCE UNAVAILABLE");
++    expect(container.textContent).toContain("SCAN-MARK PROXY +10.00%");
++    await click("EVIDENCE");
++    expect(container.textContent).not.toContain("PUBLIC POSTED SAVED");
++  }
++  expect(axios.get).toHaveBeenCalledTimes(3);
++});
+--- /dev/null
++++ b/frontend/src/components/TradeJournalJ175_pm_ratchet_events.json
+@@ -0,0 +1,154 @@
++{
++  "ok": true,
++  "generated_at": "2026-12-26T12:00:00+00:00",
++  "source_receipt": {
++    "version": 1,
++    "account_continuity": "NOT_VERIFIED",
++    "trade_scope": "BOUNDED_MIXED_BROKER_SAVED_RECORDS",
++    "proxy_basis": "EXACT_SCAN_MARK_7_SESSION",
++    "decision_source": "SAVED_PM_SNAPSHOT",
++    "limit_scans": 120,
++    "limit_trades": 200,
++    "outcome_read": {
++      "status": "COMPLETE",
++      "eligible_keys": 1,
++      "checked_keys": 1
++    },
++    "source_reads": {
++      "tf_trades": "OBSERVED",
++      "portfolio_manager_history": "OBSERVED",
++      "scan_results": "OBSERVED",
++      "tf_phase_outcomes": "OBSERVED",
++      "pm_ratchet_events": "FAILED",
++      "pm_rulesets_state": "OBSERVED",
++      "pm_rulesets": "NOT_APPLICABLE",
++      "signal_performance": "OBSERVED",
++      "tf_journal": "OBSERVED"
++    }
++  },
++  "source_counts": {
++    "pm_history_snapshots": 1,
++    "signal_performance": 0,
++    "tf_trades": 1,
++    "tf_journal": 0,
++    "tf_phase_outcomes": 0,
++    "pm_ratchet_events": null
++  },
++  "summary": {
++    "decision_count": 1,
++    "accepted_count": 1,
++    "rejected_or_watch": 0,
++    "matured_outcomes": 1,
++    "pending_outcomes": 0,
++    "observed_matured_outcomes": 1,
++    "actual_trades": 1,
++    "open_trades": 0,
++    "closed_trades": 1,
++    "public_records": 1,
++    "public_posted_closed": 1,
++    "legacy_alpaca_records": 0,
++    "unknown_broker_records": 0,
++    "missed_winners": 0,
++    "avoided_losers": 0,
++    "system_obedience": null,
++    "active_ruleset_id": null,
++    "active_ruleset_name": null
++  },
++  "decision_time_capsules": [
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "AAA",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    }
++  ],
++  "rejected_graveyard": [],
++  "alternate_universe": [],
++  "evidence_locker": [
++    {
++      "type": "TRADE",
++      "ticker": "AAA",
++      "date": null,
++      "status": "CLOSED",
++      "broker_source": "PUBLIC",
++      "pm_action": null,
++      "pm_score": null,
++      "entry": null,
++      "exit": null,
++      "posted_cost": 10.0,
++      "posted_proceeds": 11.0,
++      "realized_pct": 10.0,
++      "realized_pnl": 1.0,
++      "outcome_return": null,
++      "outcome_kind": "PUBLIC_POSTED_SAVED",
++      "ratchet_profile": null,
++      "lesson": "Saved posted cash result; not a current account statement or exit-cause proof."
++    }
++  ],
++  "trade_dna": [
++    {
++      "key": "Unknown|STARTER|UNKNOWN",
++      "samples": 1,
++      "win_rate": 1.0,
++      "avg_return": 10.0,
++      "pnl": null,
++      "outcome_kind": "SCAN_MARK_PROXY"
++    }
++  ],
++  "pain_map": [
++    {
++      "key": "NO_REPORTED_SIGNAL",
++      "samples": 1,
++      "win_rate": 1.0,
++      "avg_return": 10.0,
++      "pnl": null,
++      "outcome_kind": "SCAN_MARK_PROXY"
++    }
++  ],
++  "rule_feedback": [
++    "Fixed seven-session scan-mark returns are research proxies, not fills or realized P&L.",
++    "Historical ruleset is unknown unless saved with the decision; current rules cannot be backfilled.",
++    "Saved Public posted rows are a bounded historical subset; account continuity and exit causality are not verified."
++  ],
++  "credible_data_sources": [
++    {
++      "name": "Saved PM snapshots",
++      "use": "Reported decisions; not broker orders.",
++      "cost": "owned data"
++    },
++    {
++      "name": "Strategy observations",
++      "use": "Exact scan time, lane, entry mark and seven-session close proxy.",
++      "cost": "owned data"
++    },
++    {
++      "name": "Public posted accounting",
++      "use": "Saved matched cash receipts; current account not verified here.",
++      "cost": "broker history"
++    },
++    {
++      "name": "Legacy Alpaca/phase records",
++      "use": "Historical reports; not current Public execution.",
++      "cost": "owned data"
++    }
++  ],
++  "ratchet_events": [],
++  "phase_outcomes": []
++}
+--- /dev/null
++++ b/frontend/src/components/TradeJournalJ175_portfolio_manager_history.json
+@@ -0,0 +1,112 @@
++{
++  "ok": true,
++  "generated_at": "2026-12-26T12:00:00+00:00",
++  "source_receipt": {
++    "version": 1,
++    "account_continuity": "NOT_VERIFIED",
++    "trade_scope": "BOUNDED_MIXED_BROKER_SAVED_RECORDS",
++    "proxy_basis": "EXACT_SCAN_MARK_7_SESSION",
++    "decision_source": "UNAVAILABLE",
++    "limit_scans": 120,
++    "limit_trades": 200,
++    "outcome_read": {
++      "status": "UNAVAILABLE",
++      "eligible_keys": null,
++      "checked_keys": 0
++    },
++    "source_reads": {
++      "tf_trades": "OBSERVED",
++      "portfolio_manager_history": "FAILED",
++      "scan_results": "OBSERVED",
++      "tf_phase_outcomes": "OBSERVED",
++      "pm_ratchet_events": "OBSERVED",
++      "pm_rulesets_state": "OBSERVED",
++      "pm_rulesets": "NOT_APPLICABLE",
++      "signal_performance": "OBSERVED",
++      "tf_journal": "OBSERVED"
++    }
++  },
++  "source_counts": {
++    "pm_history_snapshots": null,
++    "signal_performance": 0,
++    "tf_trades": 1,
++    "tf_journal": 0,
++    "tf_phase_outcomes": 0,
++    "pm_ratchet_events": 0
++  },
++  "summary": {
++    "decision_count": null,
++    "accepted_count": null,
++    "rejected_or_watch": null,
++    "matured_outcomes": null,
++    "pending_outcomes": null,
++    "observed_matured_outcomes": null,
++    "actual_trades": 1,
++    "open_trades": 0,
++    "closed_trades": 1,
++    "public_records": 1,
++    "public_posted_closed": 1,
++    "legacy_alpaca_records": 0,
++    "unknown_broker_records": 0,
++    "missed_winners": null,
++    "avoided_losers": null,
++    "system_obedience": null,
++    "active_ruleset_id": null,
++    "active_ruleset_name": null
++  },
++  "decision_time_capsules": [],
++  "rejected_graveyard": [],
++  "alternate_universe": [],
++  "evidence_locker": [
++    {
++      "type": "TRADE",
++      "ticker": "AAA",
++      "date": null,
++      "status": "CLOSED",
++      "broker_source": "PUBLIC",
++      "pm_action": null,
++      "pm_score": null,
++      "entry": null,
++      "exit": null,
++      "posted_cost": 10.0,
++      "posted_proceeds": 11.0,
++      "realized_pct": 10.0,
++      "realized_pnl": 1.0,
++      "outcome_return": null,
++      "outcome_kind": "PUBLIC_POSTED_SAVED",
++      "ratchet_profile": null,
++      "lesson": "Saved posted cash result; not a current account statement or exit-cause proof."
++    }
++  ],
++  "trade_dna": [],
++  "pain_map": [],
++  "rule_feedback": [
++    "Fixed seven-session scan-mark returns are research proxies, not fills or realized P&L.",
++    "Historical ruleset is unknown unless saved with the decision; current rules cannot be backfilled.",
++    "Saved Public posted rows are a bounded historical subset; account continuity and exit causality are not verified."
++  ],
++  "credible_data_sources": [
++    {
++      "name": "Saved PM snapshots",
++      "use": "Reported decisions; not broker orders.",
++      "cost": "owned data"
++    },
++    {
++      "name": "Strategy observations",
++      "use": "Exact scan time, lane, entry mark and seven-session close proxy.",
++      "cost": "owned data"
++    },
++    {
++      "name": "Public posted accounting",
++      "use": "Saved matched cash receipts; current account not verified here.",
++      "cost": "broker history"
++    },
++    {
++      "name": "Legacy Alpaca/phase records",
++      "use": "Historical reports; not current Public execution.",
++      "cost": "owned data"
++    }
++  ],
++  "ratchet_events": [],
++  "phase_outcomes": []
++}
+--- /dev/null
++++ b/frontend/src/components/TradeJournalJ175_tf_trades.json
+@@ -0,0 +1,152 @@
++{
++  "ok": true,
++  "generated_at": "2026-12-26T12:00:00+00:00",
++  "source_receipt": {
++    "version": 1,
++    "account_continuity": "NOT_VERIFIED",
++    "trade_scope": "BOUNDED_MIXED_BROKER_SAVED_RECORDS",
++    "proxy_basis": "EXACT_SCAN_MARK_7_SESSION",
++    "decision_source": "SAVED_PM_SNAPSHOT",
++    "limit_scans": 120,
++    "limit_trades": 200,
++    "outcome_read": {
++      "status": "COMPLETE",
++      "eligible_keys": 1,
++      "checked_keys": 1
++    },
++    "source_reads": {
++      "tf_trades": "FAILED",
++      "portfolio_manager_history": "OBSERVED",
++      "scan_results": "OBSERVED",
++      "tf_phase_outcomes": "OBSERVED",
++      "pm_ratchet_events": "OBSERVED",
++      "pm_rulesets_state": "OBSERVED",
++      "pm_rulesets": "NOT_APPLICABLE",
++      "signal_performance": "OBSERVED",
++      "tf_journal": "OBSERVED"
++    }
++  },
++  "source_counts": {
++    "pm_history_snapshots": 1,
++    "signal_performance": 0,
++    "tf_trades": null,
++    "tf_journal": 0,
++    "tf_phase_outcomes": 0,
++    "pm_ratchet_events": 0
++  },
++  "summary": {
++    "decision_count": 1,
++    "accepted_count": 1,
++    "rejected_or_watch": 0,
++    "matured_outcomes": 1,
++    "pending_outcomes": 0,
++    "observed_matured_outcomes": 1,
++    "actual_trades": null,
++    "open_trades": null,
++    "closed_trades": null,
++    "public_records": null,
++    "public_posted_closed": null,
++    "legacy_alpaca_records": null,
++    "unknown_broker_records": null,
++    "missed_winners": 0,
++    "avoided_losers": 0,
++    "system_obedience": null,
++    "active_ruleset_id": null,
++    "active_ruleset_name": null
++  },
++  "decision_time_capsules": [
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "AAA",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    }
++  ],
++  "rejected_graveyard": [],
++  "alternate_universe": [],
++  "evidence_locker": [
++    {
++      "type": "PM_DECISION",
++      "ticker": "AAA",
++      "date": "2026-12-01",
++      "status": "SAVED_PM_SNAPSHOT",
++      "broker_source": "NONE",
++      "pm_action": "STARTER",
++      "pm_score": 70.0,
++      "entry": null,
++      "exit": null,
++      "realized_pct": null,
++      "realized_pnl": null,
++      "outcome_return": 10.0,
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "ratchet_profile": null,
++      "lesson": "Scan-mark research return, not realized broker performance."
++    }
++  ],
++  "trade_dna": [
++    {
++      "key": "Unknown|STARTER|UNKNOWN",
++      "samples": 1,
++      "win_rate": 1.0,
++      "avg_return": 10.0,
++      "pnl": null,
++      "outcome_kind": "SCAN_MARK_PROXY"
++    }
++  ],
++  "pain_map": [
++    {
++      "key": "NO_REPORTED_SIGNAL",
++      "samples": 1,
++      "win_rate": 1.0,
++      "avg_return": 10.0,
++      "pnl": null,
++      "outcome_kind": "SCAN_MARK_PROXY"
++    }
++  ],
++  "rule_feedback": [
++    "Fixed seven-session scan-mark returns are research proxies, not fills or realized P&L.",
++    "Historical ruleset is unknown unless saved with the decision; current rules cannot be backfilled.",
++    "Saved Public posted rows are a bounded historical subset; account continuity and exit causality are not verified."
++  ],
++  "credible_data_sources": [
++    {
++      "name": "Saved PM snapshots",
++      "use": "Reported decisions; not broker orders.",
++      "cost": "owned data"
++    },
++    {
++      "name": "Strategy observations",
++      "use": "Exact scan time, lane, entry mark and seven-session close proxy.",
++      "cost": "owned data"
++    },
++    {
++      "name": "Public posted accounting",
++      "use": "Saved matched cash receipts; current account not verified here.",
++      "cost": "broker history"
++    },
++    {
++      "name": "Legacy Alpaca/phase records",
++      "use": "Historical reports; not current Public execution.",
++      "cost": "owned data"
++    }
++  ],
++  "ratchet_events": [],
++  "phase_outcomes": []
++}
+--- a/frontend/src/components/TradeJournalPage.jsx
++++ b/frontend/src/components/TradeJournalPage.jsx
+@@ -119,6 +119,11 @@
+   const tradeOnly = journal && !journal.decision_time_capsules.length && journal.evidence_locker.some(row => row.type === "TRADE");
+   const activeTab = tab ?? (tradeOnly ? "EVIDENCE" : "CAPSULES");
+   const outcomeRead = journal?.source_receipt?.outcome_read;
++  const sourceReads = journal?.source_receipt?.source_reads;
++  const sourceUnavailable = key => record(sourceReads) && sourceReads[key] !== "OBSERVED";
++  const degradedSources = record(sourceReads) ? Object.entries(sourceReads).filter(([,value]) => !["OBSERVED","NOT_APPLICABLE"].includes(value)) : [];
++  const noDecisionSource = sourceUnavailable("portfolio_manager_history") || journal?.source_receipt?.decision_source === "UNAVAILABLE";
++  const noTradeSource = sourceUnavailable("tf_trades");
+ 
+   return (
+     <>
+@@ -167,8 +172,8 @@
+           { label: "PM Decisions", value: summary.decision_count ?? "--", color: accent },
+           { label: "Matured", value: summary.matured_outcomes ?? "--", color: accent2 },
+           { label: "Pending", value: summary.pending_outcomes ?? "--", color: "#fbbf24" },
+-          { label: "Evidence Rows", value: journal?.evidence_locker?.length ?? "--" },
+-          { label: "Receipt", value: receiptStatus(status.journal, journal != null, "SAVED RECORDS"), color: muted },
++          { label: "Evidence Rows", value: noTradeSource && !journal?.evidence_locker?.length ? "--" : journal?.evidence_locker?.length ?? "--" },
++          { label: "Receipt", value: receiptStatus(status.journal, journal != null, degradedSources.length ? "PARTIAL SAVED RECORDS" : "SAVED RECORDS"), color: muted },
+         ]}
+       />
+ 
+@@ -187,7 +192,9 @@
+       <div role="status" style={{color:muted,marginBottom:10}}>ACCOUNT CONTINUITY NOT VERIFIED · bounded mixed-broker saved records, not current Public account totals. Seven-session scan-mark proxies are not realized trades.</div>
+       {sourceNotice(status.journal, journal != null, "Journal") && journal && <div role="status" style={{color:muted}}>{sourceNotice(status.journal, true, "Journal")}</div>}
+       {outcomeRead && outcomeRead.status !== "COMPLETE" && <div role="status" style={{color:"#fbbf24",marginBottom:10}}>SCAN OUTCOME READ INCOMPLETE · {cell(outcomeRead.checked_keys)} of {cell(outcomeRead.eligible_keys)} eligible identities checked. Aggregate outcome totals are unknown; saved trade evidence remains separate.</div>}
+-      {tradeOnly && <div role="status" style={{color:muted,marginBottom:10}}>NO DECISION CAPSULES · saved trade evidence is available below.</div>}
++      {degradedSources.length > 0 && <div role="status" style={{color:"#fbbf24",marginBottom:10}}>JOURNAL SOURCES INCOMPLETE · {degradedSources.map(([key,value]) => `${key.toUpperCase()}: ${cell(value)}`).join(" · ")}. Unknown sources are not empty records.</div>}
++      {noTradeSource && <div role="status" style={{color:"#fbbf24",marginBottom:10}}>SAVED TRADE SOURCE UNAVAILABLE · any decision evidence shown is not proof of broker fills.</div>}
++      {tradeOnly && <div role="status" style={{color:muted,marginBottom:10}}>{noDecisionSource ? "DECISION CAPSULE SOURCE UNAVAILABLE" : "NO DECISION CAPSULES"} · saved trade evidence is available below.</div>}
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label="PM DECISIONS" value={summary.decision_count ?? "--"} sub={`${summary.accepted_count ?? "--"} ACCEPTED`} color={accent} accentBar />
+         <Stat label="REJECT/WATCH" value={summary.rejected_or_watch ?? "--"} sub="FALSE-NEGATIVE WATCH" color="#fbbf24" />
+@@ -228,11 +235,11 @@
+         <Card title={status.journal === "UNAVAILABLE" ? "UNAVAILABLE" : "LOADING"}><div style={{ color: muted, padding: 20 }}>{status.journal === "UNAVAILABLE" ? "Journal source unavailable." : "Loading journal..."}</div></Card>
+       ) : (
+         <>
+-          {activeTab === "CAPSULES" && <Capsules rows={journal.decision_time_capsules || []} />}
+-          {activeTab === "GRAVEYARD" && <Graveyard rows={journal.rejected_graveyard || []} />}
+-          {activeTab === "ALT UNIVERSE" && <AltUniverse rows={journal.alternate_universe || []} />}
+-          {activeTab === "EVIDENCE" && <Evidence rows={journal.evidence_locker || []} sources={journal.credible_data_sources || []} feedback={journal.rule_feedback || []} />}
+-          {activeTab === "DNA" && <Dna dna={journal.trade_dna || []} pain={journal.pain_map || []} />}
++          {activeTab === "CAPSULES" && <Capsules rows={journal.decision_time_capsules || []} unavailable={noDecisionSource} />}
++          {activeTab === "GRAVEYARD" && <Graveyard rows={journal.rejected_graveyard || []} unavailable={noDecisionSource} />}
++          {activeTab === "ALT UNIVERSE" && <AltUniverse rows={journal.alternate_universe || []} unavailable={sourceUnavailable("scan_results")} />}
++          {activeTab === "EVIDENCE" && <Evidence rows={journal.evidence_locker || []} unavailable={noTradeSource || noDecisionSource} sources={journal.credible_data_sources || []} feedback={journal.rule_feedback || []} />}
++          {activeTab === "DNA" && <Dna dna={journal.trade_dna || []} pain={journal.pain_map || []} unavailable={noDecisionSource || (outcomeRead && outcomeRead.status !== "COMPLETE")} phaseUnavailable={sourceUnavailable("tf_phase_outcomes")} />}
+         </>
+       )}
+         </>
+@@ -249,10 +256,10 @@
+   );
+ }
+ 
+-function Capsules({ rows }) {
++function Capsules({ rows, unavailable }) {
+   return (
+     <Card title="DECISION TIME CAPSULES">
+-      {!rows.length ? <Empty text="No PM decisions recorded yet." /> : (
++      {!rows.length ? <Empty text={unavailable ? "PM decision source unavailable." : "No PM decisions recorded yet."} /> : (
+         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(310px, 1fr))", gap: 12 }}>
+           {rows.map(r => <Capsule key={`${r.date}-${r.ticker}`} row={r} />)}
+         </div>
+@@ -289,13 +296,13 @@
+   );
+ }
+ 
+-function Graveyard({ rows }) {
++function Graveyard({ rows, unavailable }) {
+   const sorted = useMemo(() => {
+     return [...rows].sort((a, b) => (reportedNumber(b.outcome_return) ?? -Infinity) - (reportedNumber(a.outcome_return) ?? -Infinity));
+   }, [rows]);
+   return (
+     <Card title="REJECTED TRADE GRAVEYARD">
+-      {!sorted.length ? <Empty text="No rejected/watch PM decisions yet." /> : (
++      {!sorted.length ? <Empty text={unavailable ? "PM decision source unavailable." : "No rejected/watch PM decisions yet."} /> : (
+         <DataTable minWidth={920}
+           head={["DATE", "TICKER", "ACTION", "SCORE", "R/R", "OUTCOME", "LESSON"]}
+           rows={sorted.map(r => [
+@@ -313,10 +320,10 @@
+   );
+ }
+ 
+-function AltUniverse({ rows }) {
++function AltUniverse({ rows, unavailable }) {
+   return (
+     <Card title="ALTERNATE UNIVERSE REPLAY · RECOMPUTED RESEARCH">
+-      {!rows.length ? <Empty text="No replay rows available." /> : (
++      {!rows.length ? <Empty text={unavailable ? "Scanner replay source unavailable." : "No replay rows available."} /> : (
+         <div style={{ overflowX: "auto" }}>
+           <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 1040 }}>
+             <thead>
+@@ -349,11 +356,11 @@
+   );
+ }
+ 
+-function Evidence({ rows, sources, feedback }) {
++function Evidence({ rows, sources, feedback, unavailable }) {
+   return (
+     <>
+       <Card title="EVIDENCE LOCKER">
+-        {!rows.length ? <Empty text="No evidence rows yet." /> : (
++        {!rows.length ? <Empty text={unavailable ? "Evidence source unavailable." : "No evidence rows yet."} /> : (
+           <DataTable minWidth={980}
+             head={["TYPE", "BROKER", "DATE", "TICKER", "STATUS", "PM", "POSTED COST", "POSTED PROCEEDS", "VERIFIED EXIT PRICE", "RESULT BASIS", "POSTED NET P/L", "LESSON"]}
+             rows={rows.map(r => [
+@@ -390,14 +397,14 @@
+   );
+ }
+ 
+-function Dna({ dna, pain }) {
++function Dna({ dna, pain, unavailable, phaseUnavailable }) {
+   return (
+     <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(360px, 1fr))", gap: 18 }}>
+       <Card title="TRADE DNA">
+-        <MetricRows rows={dna} empty="No matured trade DNA yet." />
++        <MetricRows rows={dna} empty={unavailable ? "Matured trade DNA source incomplete." : "No matured trade DNA yet."} />
+       </Card>
+       <Card title="HEAT MAP OF PAIN">
+-        <MetricRows rows={pain} empty="No pain-map samples yet." />
++        <MetricRows rows={pain} empty={unavailable || phaseUnavailable ? "Pain-map sources incomplete." : "No pain-map samples yet."} />
+       </Card>
+     </div>
+   );
