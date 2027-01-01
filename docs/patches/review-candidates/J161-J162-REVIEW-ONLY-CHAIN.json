@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J160",
+    "source_sha256": "b36fe0ec05c15cd2d2cf9212693cb5deab47a98a31fbcf71ac30626d74b7a685",
+    "manifest_path": "docs/patches/review-candidates/J159-J160-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "822441ff9bac196969e06dbbd8f52ea5a423dec4"
+  },
+  "ordered_patches": [
+    {
+      "id": "J161",
+      "path": "docs/patches/review-candidates/CCTT_J161_Earnings_Cache_Clock_REVIEW_ONLY.patch",
+      "commit": "a0448a0fcdec5178db30070fed18bc71ae31e8f2",
+      "blob": "2ddf3afbb39ff67e9eea8b01d8c8f18e22bfba93",
+      "sha256": "c6679edeae71da3ae3455268b13c77a6b35e276bbaf2da98afa6e26d8d5dffa6",
+      "source_count": 1045,
+      "source_sha256": "eb73daa5ff59d8359078dd270127915ac3714b82315eb7d66fa1746f10eefc2c",
+      "backend_tests": 5969,
+      "frontend_tests": 1678
+    },
+    {
+      "id": "J162",
+      "path": "docs/patches/review-candidates/CCTT_J162_Earnings_Week_Scope_REVIEW_ONLY.patch",
+      "commit": "b788cfb77e3f57fd49d7bc84bcc2dfe0c93935c2",
+      "blob": "b2fd1da373931c5acba1b7fa8ca083ffed57d9bb",
+      "sha256": "4a251bf6d44f381c8cdb9c77f60e57d42162a48d67808e8cd0551f69f9e2f002",
+      "source_count": 1047,
+      "source_sha256": "9f770e3897dcd404d7278f806aac407b690a30a4a1c5549f5062e72a7a9460a2",
+      "backend_tests": 5972,
+      "frontend_tests": 1681
+    }
+  ],
+  "verification": "Independent exact immutable readback, changed-path replay, complete source manifests equal each tested source. No real PG, physical browser, live runtime or deployment verification."
+}
