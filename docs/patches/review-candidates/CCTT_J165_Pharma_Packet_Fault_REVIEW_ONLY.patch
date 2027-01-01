@@ -1,0 +1,311 @@
+--- a/backend/services/candidate_ledger.py
++++ b/backend/services/candidate_ledger.py
+@@ -197,6 +197,7 @@
+         if ticker:
+             _merge_source(ensure(ticker), "dark_horse", row, ["DARK_HORSE"])
+ 
++    pharma_status = "NOT_ATTEMPTED"
+     if include_external:
+         try:
+             if strategy_payload is None:
+@@ -241,12 +242,14 @@
+                 pdufa = await pharma.get_pdufa_within_days(days=90)
+             else:
+                 pdufa = pharma_payload
+-            for row in _rows(pdufa, "results"):
++            from .pharma_packet import packet_view
++            pharma_status, pharma_rows = packet_view(pdufa, allow_list=pharma_payload is None)
++            for row in pharma_rows:
+                 ticker = _ticker(row.get("ticker"))
+                 if ticker:
+                     _merge_source(ensure(ticker), "pharma", row, ["PHARMA", "FDA_CALENDAR", str(row.get("tier") or "")])
+         except Exception:
+-            pass
++            pharma_status = "FAILED"
+ 
+         if include_earnings:
+             try:
+@@ -311,7 +314,8 @@
+         "total": len(candidates),
+         "core": sum(1 for c in candidates if "core_scan" in c.get("sources", [])),
+         "options": sum(1 for c in candidates if "options" in c.get("sources", [])),
+-        "pharma": sum(1 for c in candidates if "pharma" in c.get("sources", [])),
++        "pharma": sum(1 for c in candidates if "pharma" in c.get("sources", [])) if pharma_status == "OK" else None,
++        "pharma_source_status": pharma_status,
+         "lottery": sum(1 for c in candidates if "lottery" in c.get("sources", [])),
+         "earnings": sum(1 for c in candidates if "earnings" in c.get("sources", [])),
+         "strategy_screeners": sum(1 for c in candidates if any(str(s).startswith(("lottery_", "pharma_", "earnings_", "options_", "sec_")) for s in c.get("sources", []))),
+--- /dev/null
++++ b/backend/services/pharma_packet.py
+@@ -0,0 +1,37 @@
++"""Validate calendar/shock transport envelopes before downstream consumption."""
++class CalendarPacketError(ValueError):
++    def __init__(self, status):
++        super().__init__(f"Calendar packet {status.lower()}")
++        self.status = status
++
++
++def calendar_rows(payload, *, allow_list=True):
++    if isinstance(payload, dict):
++        if payload.get("ok") is False:
++            raise CalendarPacketError("FAILED")
++        if "ok" in payload and payload["ok"] is not True:
++            raise CalendarPacketError("MALFORMED")
++        rows = payload.get("results")
++    elif allow_list:
++        rows = payload
++    else:
++        raise CalendarPacketError("MALFORMED")
++    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
++        raise CalendarPacketError("MALFORMED")
++    return rows
++
++
++def packet_view(payload, *, allow_list=False):
++    try:
++        return "OK", calendar_rows(payload, allow_list=allow_list)
++    except CalendarPacketError as exc:
++        return exc.status, []
++
++
++def shock_counts(payload, rows):
++    # The producer retains only the first 50 rows but reports the full count.
++    total = payload.get("candidate_count")
++    if type(total) is not int or total < 0 or min(total, 50) != len(rows):
++        return None, None
++    hot = payload.get("hot_count")
++    return total, hot if type(hot) is int and 0 <= hot <= total else None
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -15,6 +15,7 @@
+ 
+ from .db import get_db, stamped
+ from .finviz_discovery import merge_observations
++from .pharma_packet import CalendarPacketError as _CalendarPacketError, calendar_rows as _calendar_packet_rows
+ from . import qualification_source_health as source_health
+ from . import strategy_ideology, signal_labels, lottery_risk_evidence, pm_numeric_evidence as pne
+ 
+@@ -474,31 +475,6 @@
+     return out
+ 
+ 
+-class _CalendarPacketError(ValueError):
+-    def __init__(self, status):
+-        super().__init__(f"Calendar packet {status.lower()}")
+-        self.status = status
+-
+-
+-def _calendar_packet_rows(payload):
+-    """Validate the envelope before any enrichment or candidate construction.
+-
+-    A partial malformed packet cannot establish event uniqueness. Quarantine
+-    that source, not unrelated lanes; never treat a failed packet as empty.
+-    """
+-    if isinstance(payload, dict):
+-        if payload.get("ok") is False:
+-            raise _CalendarPacketError("FAILED")
+-        if "ok" in payload and payload["ok"] is not True:
+-            raise _CalendarPacketError("MALFORMED")
+-        rows = payload.get("results")
+-    else:
+-        rows = payload
+-    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+-        raise _CalendarPacketError("MALFORMED")
+-    return rows
+-
+-
+ class _CalendarRead:
+     """One exact retained 90-day calendar read for this qualification pass.
+ 
+--- a/backend/services/telegram_events.py
++++ b/backend/services/telegram_events.py
+@@ -326,8 +326,14 @@
+                      (lottery_scan.get("source_counts") if isinstance(lottery_scan, dict) else None)) if isinstance(lottery, dict) else None
+     lottery_sources = len(source_counts) if not lottery_fault and isinstance(source_counts, dict) else "UNKNOWN"
+     lottery_count = len(lottery_rows) if not lottery_fault else "UNKNOWN"
+-    pharma_rows = pharma.get("results") or []
+-    shock_rows = shocks.get("results") or []
++    from .pharma_packet import packet_view, shock_counts
++    calendar_status, pharma_rows = packet_view(pharma)
++    shock_status, shock_rows = packet_view(shocks)
++    _, hot_count = shock_counts(shocks, shock_rows) if shock_status == "OK" else (None, None)
++    calendar_count = len(pharma_rows) if calendar_status == "OK" else "UNKNOWN"
++    shock_count = len(shock_rows) if shock_status == "OK" else "UNKNOWN"
++    hot_count = hot_count if hot_count is not None else "UNKNOWN"
++    partial = lottery_fault or calendar_status != "OK" or shock_status != "OK"
+     core_tickers = {str(row.get("ticker") or "").upper() for row in results if row.get("ticker")}
+     all_tickers = core_tickers | {
+         str(row.get("ticker") or "").upper()
+@@ -368,10 +374,10 @@
+         *( ["Top: " + " | ".join(top_lottery)] if top_lottery else ["Top: unavailable" if lottery_fault else "Top: none"] ),
+         "",
+         "<b>PHARMA SCAN</b>",
+-        f"Calendar: <b>{len(pharma_rows)}</b> · Catalyst shocks: <b>{len(shock_rows)}</b> · Hot shocks: <b>{shocks.get('hot_count', 0)}</b>",
+-        f"Calendar status: <b>{'OK' if pharma.get('results') is not None else 'FAILED'}</b> · Shock status: <b>{'OK' if shocks.get('ok', True) else 'FAILED'}</b>",
+-        *( ["Calendar top: " + " | ".join(top_pharma)] if top_pharma else ["Calendar top: none"] ),
+-        *( ["Shock top: " + " | ".join(top_shocks)] if top_shocks else [] ),
++        f"Calendar: <b>{calendar_count}</b> · Catalyst shocks: <b>{shock_count}</b> · Hot shocks: <b>{hot_count}</b>",
++        f"Calendar status: <b>{calendar_status}</b> · Shock status: <b>{shock_status}</b>",
++        *( ["Calendar top: " + " | ".join(top_pharma)] if top_pharma else ["Calendar top: none" if calendar_status == "OK" else "Calendar top: unavailable"] ),
++        *( ["Shock top: " + " | ".join(top_shocks)] if top_shocks else ["Shock top: unavailable"] if shock_status != "OK" else [] ),
+         "",
+         "<b>BUY ORDERS SENT</b>",
+         f"Equities: <b>{len(equity_orders)}</b> · by strategy: <b>{equity_codes}</b>",
+@@ -379,7 +385,7 @@
+         "Code = first letter of the originating strategy.",
+         "",
+         "<b>TOTAL SUMMARY</b>",
+-        f"Scan observations{' (partial)' if lottery_fault else ''}: <b>{len(results) + len(lottery_rows) + len(pharma_rows) + len(shock_rows)}</b> · Unique tickers{' (partial)' if lottery_fault else ''}: <b>{len(all_tickers)}</b>",
++        f"Scan observations{' (partial)' if partial else ''}: <b>{len(results) + len(lottery_rows) + len(pharma_rows) + len(shock_rows)}</b> · Unique tickers{' (partial)' if partial else ''}: <b>{len(all_tickers)}</b>",
+         f"Strategy scanners: <b>{family_pm}</b> transport candidates / <b>{family_total}</b> total",
+         _strategy_admission_text(screener_summary),
+         f"PM routes: Equity <b>{routes['EQUITY']}</b> · Options <b>{routes['OPTION']}</b> · Both <b>{routes['BOTH']}</b> · Watch <b>{routes['WATCH']}</b> · Reject <b>{routes['REJECT']}</b>",
+@@ -743,8 +749,8 @@
+             scan,
+             results=results,
+             lottery=scan.get("lottery_result", {}),
+-            pharma=scan.get("pharma_result") if isinstance(scan.get("pharma_result"), dict) else {},
+-            shocks=scan.get("pharma_shock_result") if isinstance(scan.get("pharma_shock_result"), dict) else {},
++            pharma=scan.get("pharma_result"),
++            shocks=scan.get("pharma_shock_result"),
+             screener_summary=screener_summary,
+             new_scan=new_scan,
+             pm=pm,
+--- a/backend/services/terminal_cycle.py
++++ b/backend/services/terminal_cycle.py
+@@ -350,9 +350,17 @@
+     pharma_result = family_results[1] if not isinstance(family_results[1], Exception) else {"ok": False, "error": str(family_results[1])}
+     pharma_shock_result = family_results[2] if not isinstance(family_results[2], Exception) else {"ok": False, "error": str(family_results[2])}
+ 
++    from .pharma_packet import packet_view, shock_counts
++    calendar_status, calendar_rows = packet_view(pharma_result)
++    shock_status, shock_rows = packet_view(pharma_shock_result)
++    shock_total, _ = shock_counts(pharma_shock_result, shock_rows) if shock_status == "OK" else (None, None)
++    # Preserve the original packet in the saved scan; never let a null or
++    # non-envelope attached cycle be mistaken for a request to fetch anew.
++    attached_calendar = pharma_result if isinstance(pharma_result, dict) else {"results": None}
++
+     strategy_payload = await timed(
+         "strategy_screeners",
+-        strategy_screeners.run_all(scan=scan, persist=True, lottery_result=lottery_result, pharma_result=pharma_result),
++        strategy_screeners.run_all(scan=scan, persist=True, lottery_result=lottery_result, pharma_result=attached_calendar),
+     )
+     # THE ACCOUNTANT is a separately hosted SEC/XBRL research system.  Attach
+     # only its compact, read-only evidence snapshot to this frozen scan packet.
+@@ -482,7 +490,7 @@
+             persist=True,
+             strategy_payload=strategy_payload,
+             options_payload=options_payload,
+-            pharma_payload=pharma_result,
++            pharma_payload=attached_calendar,
+             pm_payload=pm_payload,
+             include_earnings=False,
+         ),
+@@ -735,8 +743,10 @@
+         "options_submitted": _row_count(options_execution.get("submitted")),
+         "execution_funnel": execution_funnel_payload.get("summary") or {},
+         "options_skipped": _row_count(options_execution.get("skipped")),
+-        "pharma_rows": len(pharma_result.get("results") or []) if isinstance(pharma_result, dict) else None,
+-        "pharma_shocks": pharma_shock_result.get("candidate_count") if isinstance(pharma_shock_result, dict) else None,
++        "pharma_rows": len(calendar_rows) if calendar_status == "OK" else None,
++        "pharma_calendar_status": calendar_status,
++        "pharma_shocks": shock_total,
++        "pharma_shock_status": shock_status,
+     }
+     await log_activity("Full terminal scan degraded" if lock_lost or not persisted else "Full terminal scan completed",
+                        "warning" if lock_lost or not persisted else "info", {"duration_sec": duration, "stage_times": stage_times, "summary": summary, "lock_lost": lock_lost})
+--- /dev/null
++++ b/backend/tests/test_pharma_packet_fault_j165.py
+@@ -0,0 +1,92 @@
++"""Actual full cycle, ledger and consolidated report fault regressions."""
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import pytest
++from services import terminal_cycle, pharma, candidate_ledger, telegram_events
++from test_claude_audit_lock_reporting import cycle_case
++
++FAULTS = [
++    ({"ok":False,"results":[{"ticker":"BAD","score":99}],"candidate_count":1,"hot_count":1},"FAILED"),
++    ({"results":9},"MALFORMED"),
++    ({"results":[{"ticker":"BAD","score":99},None]},"MALFORMED"),
++    ({"results":{}},"MALFORMED"),
++    ({"ok":True},"MALFORMED"),
++    (None,"MALFORMED"),
++]
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("packet,status",FAULTS)
++async def test_full_cycle_calendar_failure_keeps_independent_shock(monkeypatch,cycle_case,packet,status):
++    db,_,_,_,_,report=cycle_case
++    pharma.run_pharma_scan.return_value=packet
++    pharma.run_catalyst_shock_scan.return_value={"ok":True,"results":[{"ticker":"GOOD"}],"candidate_count":1,"hot_count":0}
++    result=await terminal_cycle._run_full_terminal_scan("offline-pharma-fault",cycle_lease=SimpleNamespace(healthy=AsyncMock(return_value=True)))
++    assert result["ok"]
++    assert result["summary"]["pharma_rows"] is None
++    assert result["summary"]["pharma_shocks"] == 1
++    assert result["summary"]["pharma_calendar_status"] == status
++    assert report.call_args.args[0]["pharma_result"] == packet
++    assert candidate_ledger.build_from_scan.call_args.kwargs["pharma_payload"] is not None
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("packet,status",FAULTS[:-1])
++async def test_ledger_does_not_admit_failed_or_partial_calendar(monkeypatch,packet,status):
++    monkeypatch.setattr(candidate_ledger,"get_db",lambda:SimpleNamespace())
++    result=await candidate_ledger.build_from_scan({"finished_at":"2026-12-30T12:00:00Z","results":[{"ticker":"CORE"}]},strategy_payload={"candidates":[]},options_payload={"candidates":[]},pm_payload={"recommendations":[]},pharma_payload=packet,include_earnings=False)
++    assert [r["ticker"] for r in result["candidates"]] == ["CORE"]
++    assert result["summary"]["pharma"] is None
++    assert result["summary"]["pharma_source_status"] == status
++
++def report(calendar,shocks):
++    return telegram_events._consolidated_scan_report_text({},results=[{"ticker":"CORE"}],lottery={"candidates":[]},pharma=calendar,shocks=shocks,screener_summary={},new_scan={},pm={},pm_rows=[],routes={"EQUITY":0,"OPTION":0,"BOTH":0,"WATCH":0,"REJECT":0},pm_actions={"ACCUMULATE":0,"STARTER":0,"WATCH":0,"REJECT":0},opt_summary={},gate={},qc={},edge={},blockers=0,execution_summary={})
++
++@pytest.mark.parametrize("packet,status",FAULTS)
++def test_report_calendar_fault(packet,status):
++    text=report(packet,{"results":[{"ticker":"GOOD","shock_score":80}],"candidate_count":1,"hot_count":0})
++    assert "Calendar: <b>UNKNOWN</b>" in text
++    assert f"Calendar status: <b>{status}</b>" in text
++    assert "$BAD" not in text and "$GOOD" in text
++    assert "Scan observations (partial): <b>2</b>" in text
++
++@pytest.mark.parametrize("packet,status",FAULTS)
++def test_report_shock_fault(packet,status):
++    text=report({"results":[{"ticker":"GOOD","binary_event_score":80}]},packet)
++    assert "Catalyst shocks: <b>UNKNOWN</b> · Hot shocks: <b>UNKNOWN</b>" in text
++    assert f"Shock status: <b>{status}</b>" in text
++    assert "$BAD" not in text and "$GOOD" in text
++    assert "Scan observations (partial): <b>2</b>" in text
++
++def test_valid_legacy_empty_and_capped_shock_counts():
++    rows=[{"ticker":f"X{i}","shock_score":70} for i in range(50)]
++    text=report({"results":[]},{"ok":True,"results":rows,"candidate_count":84,"hot_count":61})
++    assert "Calendar: <b>0</b> · Catalyst shocks: <b>50</b> · Hot shocks: <b>61</b>" in text
++    assert "Scan observations: <b>51</b>" in text
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("packet,status",FAULTS)
++async def test_full_cycle_shock_failure_preserves_calendar(cycle_case,packet,status):
++    db,_,_,_,_,report_mock=cycle_case
++    pharma.run_pharma_scan.return_value={"results":[{"ticker":"GOOD"}]}
++    pharma.run_catalyst_shock_scan.return_value=packet
++    result=await terminal_cycle._run_full_terminal_scan("offline-shock-fault",cycle_lease=SimpleNamespace(healthy=AsyncMock(return_value=True)))
++    assert result["ok"] and result["summary"]["pharma_rows"] == 1
++    assert result["summary"]["pharma_shocks"] is None
++    assert result["summary"]["pharma_shock_status"] == status
++    assert report_mock.call_args.args[0]["pharma_shock_result"] == packet
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("packet",[{"results":[{"ticker":"GOOD","score":80}]},[{"ticker":"GOOD","score":80}]])
++async def test_valid_ledger_calendar_unchanged(monkeypatch,packet):
++    monkeypatch.setattr(candidate_ledger,"get_db",lambda:SimpleNamespace())
++    monkeypatch.setattr(pharma,"get_pdufa_within_days",AsyncMock(return_value=packet))
++    kw={"pharma_payload":packet} if isinstance(packet,dict) else {}
++    result=await candidate_ledger.build_from_scan({"finished_at":"2026-12-30T12:00:00Z","results":[{"ticker":"CORE"}]},strategy_payload={"candidates":[]},options_payload={"candidates":[]},pm_payload={"recommendations":[]},include_earnings=False,**kw)
++    assert [r["ticker"] for r in result["candidates"]] == ["CORE","GOOD"]
++    assert result["summary"]["pharma"] == 1
++    assert result["summary"]["pharma_source_status"] == "OK"
++
++@pytest.mark.parametrize("count,hot",[(True,1),(0,1),(1,2),(1,-1),(1,"1"),(84,0),(None,None)])
++def test_invalid_shock_count_never_fabricates_hot_count(count,hot):
++    text=report({"results":[]},{"ok":True,"results":[{"ticker":"GOOD","shock_score":80}],"candidate_count":count,"hot_count":hot})
++    assert "Catalyst shocks: <b>1</b> · Hot shocks: <b>UNKNOWN</b>" in text
++    assert "$GOOD" in text
