@@ -1,0 +1,266 @@
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -888,14 +888,33 @@
+         if not exact:
+             raise RuntimeError("Daily funnel prefix not SQL exact")
+         params.extend([clock, 4 * limit + 1])
++        sort_param, limit_param = len(params) - 1, len(params)
++        # Standard funnel callers need only top-level keys. Project these on
++        # the database side to avoid transferring/decoding unrelated retained
++        # evidence. jsonb_each + filtered object aggregation preserves
++        # explicitly null values and absent keys (unlike strip_nulls or
++        # jsonb_build_object). Keep generic dotted projection compatibility.
++        sql_projection = all(isinstance(field, str) and field and "." not in field and field != "_id"
++                             for field in fields)
++        selected = "payload"
++        if sql_projection:
++            params.append(list(dict.fromkeys(fields)))
++            selected = (
++                "case when jsonb_typeof(payload) = 'object' then "
++                "(select coalesce(jsonb_object_agg(e.key, e.value), '{}'::jsonb) "
++                "from jsonb_each(payload) as e(key, value) "
++                f"where e.key = any(${len(params)}::text[])) else payload end"
++            )
+         _read_stats["reads"] += 1
+         async with pool.acquire() as conn:
+             rows = await conn.fetch(
+-                f"select payload from cc_collection_snapshots where collection=$1 and ({predicate}) "
+-                f"order by (payload #>> string_to_array(${len(params)-1}, '.')) collate \"C\" ASC, doc_key ASC "
+-                f"limit ${len(params)}", *params)
++                f"select {selected} as payload from cc_collection_snapshots where collection=$1 and ({predicate}) "
++                f"order by (payload #>> string_to_array(${sort_param}, '.')) collate \"C\" ASC, doc_key ASC "
++                f"limit ${limit_param}", *params)
+         if len(rows) > 4 * limit + 1:
+             raise ValueError("Daily funnel prefix exceeded")
++        if sql_projection:
++            return [_decode_payload(row) for row in rows]
+         projection = {"_id": 0, **{field: 1 for field in fields}}
+         return [_project(payload, projection) if isinstance(payload := _decode_payload(row), dict)
+                 else payload for row in rows]
+--- a/backend/tests/test_daily_funnel_j121.py
++++ b/backend/tests/test_daily_funnel_j121.py
+@@ -16,14 +16,18 @@
+         self.docs = docs
+         self.calls = []
+         self.fail = fail
++        self.payload_bytes = 0
+         m.setattr(store, "_pool", self)
+ 
+     @asynccontextmanager
+     async def acquire(self):
+         yield self
+ 
+-    async def fetch(self, sql, name, path, lo, hi, sort_clock, limit):
+-        assert sql.startswith("select payload from cc_collection_snapshots")
++    async def fetch(self, sql, name, path, lo, hi, sort_clock, limit, fields=None):
++        assert sql.startswith("select ") and "from cc_collection_snapshots" in sql
++        if fields is not None:
++            assert "jsonb_each(payload)" in sql and "jsonb_object_agg" in sql
++            assert sort_clock in fields
+         assert "collate" in sql and "doc_key ASC" in sql and "limit" in sql
+         assert path == [sort_clock]
+         self.calls.append((name, path, lo, hi, limit))
+@@ -34,7 +38,10 @@
+         rows = [(i, row) for i, row in enumerate(self.docs.get(name, []))
+                 if isinstance(row, dict) and store._matches(row, query)]
+         rows.sort(key=lambda pair: (pair[1][sort_clock], str(pair[0])))
+-        return [{"payload": json.dumps(row)} for _, row in rows[:limit]]
++        payloads = [json.dumps({k: v for k, v in row.items() if k in fields} if fields is not None else row)
++                    for _, row in rows[:limit]]
++        self.payload_bytes += sum(len(p.encode()) for p in payloads)
++        return [{"payload": payload} for payload in payloads]
+ 
+ 
+ async def route(m, docs=None, *, now=NOW, ready=True, fail=None):
+--- /dev/null
++++ b/backend/tests/test_daily_funnel_projection_j171.py
+@@ -0,0 +1,173 @@
++"""Read-only projection parity, transfer size and optional actual PG/ASGI gate."""
++import asyncio
++from contextlib import asynccontextmanager
++from datetime import date, datetime
++import json
++from unittest.mock import AsyncMock
++
++import httpx
++import pytest
++import server
++from services import daily_funnel as funnel, postgres_store as pg
++from test_daily_funnel_j101 import records, NOW, T
++from test_daily_funnel_j121 import route
++from test_postgres_retained_review_j151 import isolated_table
++
++
++def fixture(n=8, padding=16000):
++    data = records()
++    # Payload fields intentionally not consumed by the daily diagnostic.
++    unused = "retained evidence " * (padding // 18)
++    for docs in data.values():
++        for row in docs:
++            row["unrelated_retained_data"] = {"text": unused, "null": None}
++            row["_id"] = "not selected"
++    data["scan_results"].extend(
++        {"finished_at": T, "results": [{"ticker": f"ADD{i}", "native": {"null": None}}],
++         "cycle_id": None, "unrelated_retained_data": unused} for i in range(n)
++    )
++    # Equal-clock conflicting records exercise both order and absent/null.
++    data["strategy_screeners_history"][0]["ok"] = None
++    data["strategy_screeners_history"][0]["cycle_id"] = None
++    data["execution_gate_checks"][0]["reason"] = None
++    return data
++
++
++def projected_bytes(data):
++    fields = {spec[0]: set(spec[3]) for spec in funnel._SOURCES.values()}
++    return sum(len(json.dumps({k: v for k, v in row.items() if k in fields[name]}).encode())
++               for name, rows in data.items() for row in rows)
++
++
++@pytest.mark.asyncio
++async def test_mock_wire_projection_sends_only_required_keys_and_preserves_counts(monkeypatch):
++    data = fixture()
++    response, wire = await route(monkeypatch, data)
++    assert len(wire.calls) == 6
++    assert wire.payload_bytes == projected_bytes(data)
++    assert wire.payload_bytes < sum(len(json.dumps(r).encode()) for rows in data.values() for r in rows) / 10
++    assert response["observed_counts"]["filled_orders"] == 2
++
++
++class ActualWire:
++    """One real connection, serialized acquisitions, counts JSONB payload bytes."""
++    def __init__(self, conn):
++        self.conn = conn
++        self.lock = asyncio.Lock()
++        self.calls = 0
++        self.payload_bytes = 0
++
++    @asynccontextmanager
++    async def acquire(self):
++        async with self.lock:
++            yield self
++
++    async def fetch(self, sql, *params):
++        self.calls += 1
++        rows = await self.conn.fetch(sql, *params)
++        self.payload_bytes += sum(len(r["payload"].encode()) for r in rows)
++        return rows
++
++
++async def actual_route(monkeypatch, data):
++    pairs = [(name, r) for name, rows in data.items() for r in rows]
++    async with isolated_table(monkeypatch, pairs) as local:
++        wire = ActualWire(local.conn)
++        monkeypatch.setattr(pg, "_pool", wire)
++        monkeypatch.setattr(server, "get_db", pg.get_database)
++        monkeypatch.setattr(server, "_auth_required", lambda: False)
++        init = AsyncMock(side_effect=AssertionError("must not initialize schema"))
++        monkeypatch.setattr(pg, "init_schema", init)
++
++        class Fixed(datetime):
++            @classmethod
++            def now(cls, tz=None):
++                return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
++
++        monkeypatch.setattr(server, "datetime", Fixed)
++        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app, raise_app_exceptions=False),
++                                     base_url="http://test.invalid") as client:
++            r = await client.get("/api/scan/funnel/today")
++        assert r.status_code == 200, r.text
++        assert wire.calls == 6 and not init.await_count
++        return r.json(), wire.payload_bytes
++
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_actual_pg_full_route_projection_has_exact_response_and_small_wire(monkeypatch):
++    data = fixture()
++    with pytest.MonkeyPatch.context() as mocked:
++        oracle, _ = await route(mocked, data)
++    actual, payload_bytes = await actual_route(monkeypatch, data)
++    assert actual == oracle
++    assert payload_bytes < sum(len(json.dumps(r).encode()) for rows in data.values() for r in rows) / 10
++
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_actual_pg_null_missing_nested_legacy_and_prefix_order(monkeypatch):
++    fields = ("finished_at", "cycle_id", "results", "started_at")
++    source = [
++        {"finished_at": T, "cycle_id": None, "results": [{"ticker": "A", "nested": {"null": None}}], "_id": "D1"},
++        {"finished_at": T, "results": None, "other": [1, 2], "_id": "D2"},
++        {"finished_at": "2026-12-30T13:00:00Z", "started_at": None, "results": [], "other": True},
++        {"finished_at": "2026-12-28T13:00:00Z", "results": [{"ticker": "OUTSIDE"}]},
++        {"finished_at": ["2026-12-30"], "results": [{"ticker": "NOT_A_CLOCK"}]},
++        {"results": [{"ticker": "MISSING_CLOCK"}]},
++    ]
++    async with isolated_table(monkeypatch, [("scan_results", r) for r in source]) as local:
++        c = pg.PostgresCollection("scan_results")
++        args = dict(prefix_start=date(2026,12,29), prefix_end=date(2027,1,2), clock="finished_at", limit=100)
++        got = await c.daily_funnel_window(**args, fields=fields)
++        expected = [pg._project(r, {"_id":0, **{f:1 for f in fields}}) for r in (source[2], source[0], source[1])]
++        assert got == expected
++        assert got[1]["cycle_id"] is None and "cycle_id" not in got[2]
++        assert got[1]["results"][0]["nested"] == {"null": None}
++        assert got[2]["results"] is None and "_id" not in got[1]
++        # Existing generic dotted projection interface stays compatible.
++        legacy_fields = ("finished_at", "other.missing")
++        assert await c.daily_funnel_window(**args, fields=legacy_fields) == [
++            pg._project(r, {"_id":0, **{f:1 for f in legacy_fields}}) for r in (source[2],source[0],source[1])]
++        assert local.acquisitions == 2
++
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++@pytest.mark.parametrize("kind", ["offset_and_invalid", "day_cap", "prefix_cap"])
++async def test_actual_pg_temporal_scope_and_truncation_retain_exact_wire_parity(monkeypatch, kind):
++    from datetime import timedelta
++    from test_daily_funnel_j121 import empty
++    data=empty()
++    rows=data["scan_results"]
++    if kind == "offset_and_invalid":
++        rows.extend([
++            {"finished_at":"2026-12-29T23:30:00-06:00","results":[{"ticker":"A"}]},
++            {"finished_at":"2026-12-30T05:00:00Z","results":[{"ticker":"MIDNIGHT"}]},
++            {"finished_at":"2026-12-30T04:59:59Z","results":[{"ticker":"YESTERDAY"}]},
++            {"finished_at":"2026-12-30T13:00:00","results":[{"ticker":"NAIVE"}]},
++            {"finished_at":"2026-12-30T20:00:00Z","results":[{"ticker":"FUTURE"}]},
++            {"finished_at":"2026-12-30Tgarbage","results":[{"ticker":"BAD"}]},
++            {"results":[{"ticker":"UNDATED"}]},
++        ])
++    elif kind == "day_cap":
++        for i in range(101):
++            rows.append({"finished_at":(NOW-timedelta(minutes=105-i)).isoformat(),
++                         "results":[{"ticker":f"T{i}"}]})
++    else:
++        rows.extend({"finished_at":"2026-12-29T12:00:00Z","results":[{"ticker":"OUTSIDE"}]} for _ in range(401))
++        rows.append({"finished_at":T,"results":[{"ticker":"CURRENT"}]})
++    with pytest.MonkeyPatch.context() as mocked:
++        oracle,_=await route(mocked,data)
++    actual,_=await actual_route(monkeypatch,data)
++    assert actual==oracle
++    if kind=="offset_and_invalid":
++        assert actual["coverage"]["core"]["invalid_rows"]==3
++        assert actual["observed_counts"]["core_scanned"]==2
++    elif kind=="day_cap":
++        assert actual["coverage"]["core"]["day_truncated"]
++        assert actual["observed_counts"]["core_scanned"]==100
++    else:
++        assert actual["coverage"]["core"]["prefix_truncated"]
++        assert actual["observed_counts"]["core_scanned"]==0
++    assert actual["counts"]["core_scanned"] is None
+--- a/backend/tests/test_postgres_exit_intent_cas.py
++++ b/backend/tests/test_postgres_exit_intent_cas.py
+@@ -81,6 +81,13 @@
+         pool=await asyncpg.create_pool(dsn,min_size=2,max_size=4,server_settings={"search_path":schema})
+         monkeypatch.setattr(pg,"_pool",pool)
+         monkeypatch.setattr(pg,"_schema_ready",True)
++        # The offline conftest disables app-level Postgres initialization.
++        # This test already owns an isolated real pool; do not initialize an
++        # application DSN or weaken the offline guard to exercise the CAS.
++        async def isolated_ready():
++            assert pg._pool is pool and pg._schema_ready is True
++            return True
++        monkeypatch.setattr(pg,"init_schema",isolated_ready)
+         c=pg.PostgresCollection("execution_intents")
+         monkeypatch.setattr(guard,"get_db",lambda: type("DB",(),{"execution_intents":c})())
+         gate=asyncio.Barrier(2)
