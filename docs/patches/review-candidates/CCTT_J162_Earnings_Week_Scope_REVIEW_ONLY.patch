@@ -1,0 +1,425 @@
+--- a/backend/services/earnings_engine.py
++++ b/backend/services/earnings_engine.py
+@@ -868,6 +868,7 @@
+     monday = base_monday + timedelta(days=7 * int(week_offset or 0))
+     friday = monday + timedelta(days=4)
+     calendar = await _earnings_calendar_for_week(monday, friday)
++    requested_week_of = monday.isoformat()
+     requested_coverage = getattr(calendar, "coverage", None)
+     if not calendar and int(week_offset or 0) == 0:
+         monday = monday + timedelta(days=7)
+@@ -901,6 +902,7 @@
+         "enriched_total": 0,
+         "calendar_limited": raw_calendar_total > len(rows),
+         "calendar_coverage": getattr(calendar, "coverage", None),
++        "requested_week_of": requested_week_of,
+         "requested_week_coverage": requested_coverage,
+         "calendar_source_counts": source_counts,
+         "calendar_sources": [k for k, v in source_counts.items() if v],
+@@ -926,6 +928,7 @@
+     friday = monday + timedelta(days=4)
+ 
+     calendar = await _earnings_calendar_for_week(monday, friday)
++    requested_week_of = monday.isoformat()
+     requested_coverage = getattr(calendar, "coverage", None)
+     if not calendar:
+         monday = monday + timedelta(days=7)
+@@ -943,6 +946,7 @@
+             "enriched_total": 0,
+             "calendar_limited": False,
+             "calendar_coverage": getattr(calendar, "coverage", None),
++            "requested_week_of": requested_week_of,
+             "requested_week_coverage": requested_coverage,
+             "calendar_source_counts": source_counts,
+             "calendar_sources": [k for k, v in source_counts.items() if v],
+@@ -1063,6 +1067,7 @@
+         "enriched_total": len(rows),
+         "calendar_limited": raw_calendar_total > len(rows),
+         "calendar_coverage": getattr(calendar, "coverage", None),
++        "requested_week_of": requested_week_of,
+         "requested_week_coverage": requested_coverage,
+         "calendar_source_counts": source_counts,
+         "calendar_sources": [k for k, v in source_counts.items() if v],
+@@ -1211,6 +1216,7 @@
+             "earnings_divergences": [],
+             "earnings_divergence_count": 0,
+             "feature_version": EARNINGS_FEATURE_VERSION,
++            "requested_week_of": monday.isoformat(),
+             "cache_status": "EMPTY_TIMEOUT",
+             "cache_age_minutes": None,
+             "refresh_error": f"Live earnings refresh timed out or failed: {type(e).__name__}",
+--- a/backend/services/qualification_source_health.py
++++ b/backend/services/qualification_source_health.py
+@@ -1,6 +1,6 @@
+ """Local observations, not provider health probes or execution qualification."""
+ from contextvars import ContextVar
+-from datetime import datetime, timezone
++from datetime import date, datetime, timedelta, timezone
+ from functools import wraps
+ 
+ _RECEIPTS = ContextVar("qualification_source_receipts", default=None)
+@@ -39,6 +39,40 @@
+               else "PARTIAL" if observed else "UNAVAILABLE")
+     observe(name, status, observed, expected_rows=expected, **details)
+ 
++_EARNINGS_PROVIDERS = ("Nasdaq", "FMP", "Alpha Vantage")
++_EARNINGS_DAY_FIELDS = ("observed_provider_days", "failed_provider_days", "expected_provider_days")
++
++
++def _week_monday(raw):
++    if not isinstance(raw, str):
++        return None
++    try:
++        day = date.fromisoformat(raw)
++        return day if day.isoformat() == raw and day.weekday() == 0 else None
++    except (ValueError, OverflowError):
++        return None
++
++
++def _week_counts(coverage, monday):
++    if monday is None or not isinstance(coverage, dict):
++        return None
++    providers = coverage.get("providers")
++    if not isinstance(providers, dict):
++        return None
++    try:
++        dates = {(monday + timedelta(days=n)).isoformat() for n in range(5)}
++    except OverflowError:
++        return None
++    slots = []
++    for provider in _EARNINGS_PROVIDERS:
++        days = providers.get(provider)
++        if not isinstance(days, dict) or set(days) != dates or any(
++                v not in ("observed", "missing", "failed") for v in days.values()):
++            return None
++        slots.extend(days.values())
++    return dict(zip(_EARNINGS_DAY_FIELDS, (slots.count("observed"), slots.count("failed"), 15)))
++
++
+ def earnings(payload):
+     groups = payload.get("by_day") if isinstance(payload, dict) else None
+     if not isinstance(groups, dict) or any(not isinstance(rows, list) or any(
+@@ -47,29 +81,37 @@
+         return
+     count = sum(len(rows) for rows in groups.values())
+     cache = payload.get("cache_status")
+-    coverage = payload.get("requested_week_coverage")
+-    providers = coverage.get("providers") if isinstance(coverage, dict) else None
+-    # Fixed allowlist and bounded weekly slots; missing/failed are not empty.
+-    slots = []
+-    if isinstance(providers, dict):
+-        for provider in ("Nasdaq", "FMP", "Alpha Vantage"):
+-            days = providers.get(provider)
+-            if isinstance(days, dict):
+-                slots.extend(list(days.values())[:5])
+-    observed = sum(value == "observed" for value in slots)
+-    failed = sum(value == "failed" for value in slots)
++    returned = _week_monday(payload.get("week_of"))
++    requested = _week_monday(payload.get("requested_week_of"))
++    if returned is not None and payload.get("week_end") != (returned + timedelta(days=4)).isoformat():
++        returned = None
++    returned_dates = tuple((returned + timedelta(days=n)).isoformat() for n in range(5)) if returned else ()
++    if returned is not None and any(row.get("earnings_date") not in returned_dates
++            for rows in groups.values() for row in rows):
++        # The raw board count survives, but its returned-week coverage cannot be bound.
++        returned = None
++    returned_counts = _week_counts(payload.get("calendar_coverage"), returned)
++    requested_counts = _week_counts(payload.get("requested_week_coverage"), requested)
++    scope = ("REQUESTED_WEEK" if returned == requested else
++             "FALLBACK_WEEK" if (returned - requested).days == 7 else "UNVERIFIED") if returned and requested else "UNVERIFIED"
++    if scope == "REQUESTED_WEEK" and returned_counts != requested_counts:
++        returned_counts = requested_counts = None
+     stale = cache in ("STALE", "STALE_REFRESHING", "LEGACY_CALENDAR_ONLY_REFRESHING", "CLOCK_UNVERIFIED_REFRESHING")
+     if cache == "EMPTY_TIMEOUT":
+         status = "UNAVAILABLE"
+-    elif stale or payload.get("refresh_error") or payload.get("calendar_limited"):
++    elif (stale or payload.get("refresh_error") or payload.get("calendar_limited")
++          or scope != "REQUESTED_WEEK" or returned_counts is None):
+         status = "PARTIAL" if count else "EMPTY_UNVERIFIED"
+-    elif observed == 15 and count:
++    elif returned_counts["observed_provider_days"] == 15 and count:
+         status = "OBSERVED"
+     else:
+         status = "PARTIAL" if count else "EMPTY_UNVERIFIED"
+-    observe("earnings_calendar", status, count, basis="REQUESTED_WEEK_CALENDAR",
+-            observed_provider_days=observed, failed_provider_days=failed,
+-            expected_provider_days=15, stale_retained=stale)
++    observe("earnings_calendar", status, count, basis="RETURNED_WEEK_CALENDAR",
++            **(returned_counts or dict.fromkeys(_EARNINGS_DAY_FIELDS)),
++            stale_retained=stale, week_scope=scope,
++            returned_week_of=returned.isoformat() if returned else None,
++            requested_week_of=requested.isoformat() if requested else None,
++            requested_window_counts=requested_counts)
+ 
+ def snapshot(option_screens, enabled):
+     receipts = _RECEIPTS.get() or {}
+--- a/backend/services/source_coverage_worklist.py
++++ b/backend/services/source_coverage_worklist.py
+@@ -1,6 +1,7 @@
+ """Pure display projection of one already-loaded retained scan. No I/O."""
+ from collections import Counter
+ from datetime import datetime, timezone
++from .qualification_source_health import _week_monday, _EARNINGS_DAY_FIELDS
+ from functools import lru_cache
+ import math
+ import re
+@@ -160,7 +161,7 @@
+         "options_yahoo_trending":("YAHOO_RETURNED_SET",),
+         "options_pharma_calendar":("RETAINED_90_DAY_CALENDAR",),
+         "pharma_calendar":("ATTACHED_CYCLE","RETAINED_90_DAY_CALENDAR"),
+-        "earnings_calendar":("REQUESTED_WEEK_CALENDAR",),
++        "earnings_calendar":("REQUESTED_WEEK_CALENDAR","RETURNED_WEEK_CALENDAR"),
+         "sec_filings":("LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS",),
+     }
+     if name.endswith("finviz") or name=="options_finviz_high_short":
+@@ -212,6 +213,29 @@
+                    freshness_evidence="STALE_ROWS_REPORTED" if counts["feed_stale_rows"] else
+                    "FUTURE_OR_UNKNOWN_ROWS_REPORTED" if counts["feed_future_rows"] or counts["feed_unknown_rows"] else
+                    "LOCAL_WINDOW_ONLY")
++    elif basis=="RETURNED_WEEK_CALENDAR":
++        def valid_counts(value):
++            if not isinstance(value,dict) or set(value)!=set(_EARNINGS_DAY_FIELDS):
++                return False
++            obs,failed,n=(_count(value[k]) for k in _EARNINGS_DAY_FIELDS)
++            return n==15 and obs is not None and failed is not None and obs+failed<=n
++        raw_week=raw.get("returned_week_of"); raw_requested=raw.get("requested_week_of")
++        week=_week_monday(raw_week); requested=_week_monday(raw_requested)
++        scope=("REQUESTED_WEEK" if week==requested else "FALLBACK_WEEK" if (week-requested).days==7 else "UNVERIFIED") if week and requested else "UNVERIFIED"
++        counts={k:raw.get(k) for k in _EARNINGS_DAY_FIELDS}
++        counts=None if all(v is None for v in counts.values()) else counts
++        requested_counts=raw.get("requested_window_counts")
++        if (raw_week is not None and not week or raw_requested is not None and not requested
++                or scope!=raw.get("week_scope") or type(raw.get("stale_retained")) is not bool
++                or counts is not None and (not week or not valid_counts(counts))
++                or requested_counts is not None and (not requested or not valid_counts(requested_counts))
++                or scope=="REQUESTED_WEEK" and counts!=requested_counts
++                or raw_status=="OBSERVED" and (scope!="REQUESTED_WEEK" or counts is None
++                    or counts["observed_provider_days"]!=15 or raw["stale_retained"])):
++            return _unknown_source(name,"MALFORMED_RECEIPT")
++        ret.update(window_counts=counts,requested_window_counts=requested_counts,week_scope=scope,
++                   returned_week_of=raw_week,requested_week_of=raw_requested,
++                   freshness_evidence="STALE_RETAINED_REPORTED" if raw["stale_retained"] else "NOT_REPORTED")
+     elif basis=="REQUESTED_WEEK_CALENDAR":
+         counts={k:_count(raw.get(k)) for k in ("observed_provider_days","failed_provider_days","expected_provider_days")}
+         n=counts["expected_provider_days"]
+@@ -219,6 +243,9 @@
+                 counts["observed_provider_days"]+counts["failed_provider_days"]>n or type(raw.get("stale_retained")) is not bool):
+             return _unknown_source(name,"MALFORMED_RECEIPT")
+         ret.update(window_counts=counts,freshness_evidence="STALE_RETAINED_REPORTED" if raw["stale_retained"] else "NOT_REPORTED")
++        if raw_status=="OBSERVED":
++            # Old receipts measured requested provider days without binding the returned rows.
++            ret["status"]="OBSERVED_COVERAGE_UNKNOWN"
+     # Local retained calendars and returned-set zero are only local emptiness.
+     return ret
+ 
+--- a/backend/tests/test_earnings_cache_clock_j161.py
++++ b/backend/tests/test_earnings_cache_clock_j161.py
+@@ -23,8 +23,9 @@
+ async def test_retained_cache_clock_actual_route(monkeypatch,stamp,expected,age):
+     days={f"2026-12-{day}":"observed" for day in range(21,26)}
+     snapshot={"week_of":"2026-12-21","week_end":"2026-12-25","week_offset":0,
+-        "created_at":stamp,"feature_version":engine.EARNINGS_FEATURE_VERSION,
++        "requested_week_of":"2026-12-21","created_at":stamp,"feature_version":engine.EARNINGS_FEATURE_VERSION,
+         "by_day":{"WEDNESDAY":[{"ticker":"VALID","earnings_date":"2026-12-23"}]},"total":1,
++        "calendar_coverage":{"providers":{k:days for k in ("Nasdaq","FMP","Alpha Vantage")}},
+         "requested_week_coverage":{"providers":{k:days for k in ("Nasdaq","FMP","Alpha Vantage")}}}
+     find=AsyncMock(return_value=snapshot.copy())
+     db=SimpleNamespace(scan_results=SimpleNamespace(find_one=AsyncMock(return_value=None)),
+--- /dev/null
++++ b/backend/tests/test_earnings_week_scope_j162.py
+@@ -0,0 +1,63 @@
++"""Synthetic actual earnings and scan routes. Provider calls are mocked."""
++from datetime import datetime
++import httpx
++import pytest
++import server
++from services import qualification_source_health as health
++from test_calendar_evidence import weekly, ROW
++from test_source_coverage_worklist_j119 import fixture, route, QUAL
++
++@pytest.mark.asyncio
++async def test_fallback_week_keeps_requested_and_returned_evidence_separate(weekly,monkeypatch):
++    weekly.nasdaq.side_effect=[[],[dict(ROW,earnings_date="2026-12-30")]]
++    weekly.fmp.return_value=[]
++    monkeypatch.setattr(server,"_auth_required",lambda:False)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://fixture.invalid") as c:
++        response=await c.get("/api/v32/earnings_week")
++    assert response.status_code==200,response.text
++    data=response.json()
++    assert data["requested_week_of"]=="2026-12-21" and data["week_of"]=="2026-12-28"
++    assert data["total"]==1 and weekly.nasdaq.await_count==2
++    class Clock(datetime):
++        @classmethod
++        def now(cls,tz=None):return datetime.fromisoformat(QUAL)
++    monkeypatch.setattr(health,"datetime",Clock)
++    @health.scoped
++    async def collect():
++        health.earnings(data)
++        return health.snapshot([],False)
++    source=(await collect())["sources"]["earnings_calendar"]
++    assert source["status"]=="PARTIAL" and source["rows"]==1
++    assert source["observed_provider_days"]==1 and source["failed_provider_days"]==5
++    assert source["requested_window_counts"]=={"observed_provider_days":0,"failed_provider_days":5,"expected_provider_days":15}
++    assert source["returned_week_of"]=="2026-12-28"
++    doc=fixture();doc["strategy_payload"]["qualification_timing"]["source_health"]["sources"]["earnings_calendar"]=source
++    result=await route(monkeypatch,doc,raw_response=True)
++    r=next(x for x in result["coverage_worklist"]["specialist_sources"]["source_rows"] if x["key"]=="earnings_calendar")
++    assert r["returned_rows"]==1 and r["week_scope"]=="FALLBACK_WEEK"
++    assert r["window_counts"]["observed_provider_days"]==1 and r["requested_window_counts"]["observed_provider_days"]==0
++    assert r["returned_week_of"]=="2026-12-28" and r["requested_week_of"]=="2026-12-21"
++
++@pytest.mark.asyncio
++async def test_wrong_dates_do_not_become_fifteen_observed_slots():
++    providers={k:{f"2026-12-{d}":"observed" for d in range(21,26)} for k in ("Nasdaq","FMP","Alpha Vantage")}
++    data={"week_of":"2026-12-28","week_end":"2027-01-01","requested_week_of":"2026-12-21",
++          "by_day":{"WEDNESDAY":[{"ticker":"A","earnings_date":"2026-12-30"}]},
++          "calendar_coverage":{"providers":providers},"requested_week_coverage":{"providers":providers}}
++    @health.scoped
++    async def collect():
++        health.earnings(data);return health.snapshot([],False)["sources"]["earnings_calendar"]
++    r=await collect()
++    assert r["status"]=="PARTIAL" and r["rows"]==1
++    assert r["observed_provider_days"] is None and r["failed_provider_days"] is None
++    assert r["requested_window_counts"]["observed_provider_days"]==15
++
++@pytest.mark.asyncio
++async def test_old_earnings_receipt_preserves_reported_counts_without_claiming_bound_scope(monkeypatch):
++    doc=fixture()
++    raw=doc["strategy_payload"]["qualification_timing"]["source_health"]["sources"]["earnings_calendar"]
++    raw.update(status="OBSERVED",observed_provider_days=15,failed_provider_days=0,stale_retained=False)
++    r=await route(monkeypatch,doc)
++    e=next(x for x in r["specialist_sources"]["source_rows"] if x["key"]=="earnings_calendar")
++    assert e["status"]=="OBSERVED_COVERAGE_UNKNOWN" and e["reported_status"]=="OBSERVED"
++    assert e["returned_rows"]==2 and e["window_counts"]["observed_provider_days"]==15
+--- a/backend/tests/test_strategy_source_health_j88.py
++++ b/backend/tests/test_strategy_source_health_j88.py
+@@ -79,4 +79,4 @@
+         return h.snapshot([], False)
+     r = asyncio.run(run())["sources"]["earnings_calendar"]
+     assert r["status"] == "PARTIAL" and r["stale_retained"] and r["rows"] == 1
+-    assert r["observed_provider_days"] == 0
++    assert r["observed_provider_days"] is None  # Legacy board has no verified returned-week coverage.
+--- /dev/null
++++ b/frontend/src/components/EarningsWeekScopeFixture.json
+@@ -0,0 +1 @@
++{"coverage_worklist":{"additional_db_reads":0,"core_prices":{"affected_examples":[{"premarket_confirmed":null,"provider_quote_at":"2026-12-01T14:00:00+00:00","reported_age_seconds":100,"source":"Public","status":"NOT_FRESH_REPORTED_AT_SCAN","ticker":"DEF"},{"premarket_confirmed":null,"provider_quote_at":null,"reported_age_seconds":null,"source":null,"status":"UNVERIFIED_MARK","ticker":"GHI"}],"affected_examples_capped":false,"basis":"RETAINED_CORE_PRICE_FLAGS_AT_SCAN_NOT_CURRENT_PROVIDER_HEALTH","capped":false,"examined_rows":3,"observed_at":"2026-12-01T14:00:00+00:00","returned_rows":3,"signature_status":"DUPLICATE_SIGNATURE","status":"PARTIAL","status_counts":{"FRESH_REPORTED_AT_SCAN":1,"NOT_FRESH_REPORTED_AT_SCAN":1,"UNVERIFIED_MARK":1}},"cycle_id":"synthetic-cycle","display_only":true,"example_limit":25,"execution_effect":"none","limitations":["LOCAL_RETURNED_SCOPE_ONLY_NOT_ALL_MARKET_COVERAGE","NO_CURRENT_PROVIDER_HEALTH_OR_TRADE_AUTHORITY","SOURCE_OBSERVATION_CLOCKS_NOT_FRESHNESS_RENEWAL","QUOTE_BATCH_NOT_FINAL_DISPATCH_QUOTE"],"observed_at":"2027-01-01T08:58:48.665030+00:00","population_complete":false,"provider_calls":0,"public_quote_batch":{"affected_examples":[{"attempt":1,"local_response_received_at":"2026-12-01T14:00:12+00:00","monitor_window_open":true,"provider_quote_at":"2026-12-01T14:00:00+00:00","reported_age_seconds":12,"status":"PROVIDER_STALE_BID_ASK","ticker":"DEF"},{"attempt":1,"local_response_received_at":"2026-12-01T14:00:12+00:00","monitor_window_open":true,"provider_quote_at":null,"reported_age_seconds":null,"status":"PROVIDER_REQUEST_FAILED","ticker":"GHI"}],"affected_examples_capped":false,"approved_rows":4,"attempts":1,"basis":"PUBLIC_EXECUTION_QUOTE_BATCH_NOT_FINAL_DISPATCH_OR_LIVE_HEALTH","capped":false,"checked_at":"2026-12-01T14:00:13+00:00","examined_rows":3,"queried_symbols":3,"returned_rows":3,"status":"PARTIAL","status_counts":{"EXECUTABLE":1,"PROVIDER_REQUEST_FAILED":1,"PROVIDER_STALE_BID_ASK":1}},"qualification_handoff":{"basis":"QUALIFICATION_HANDOFF_NOT_PM_APPROVAL","excluded_rows":0,"handed_off_rows":4,"pm_generated_at":"2026-12-01T14:00:11+00:00","provided_rows":4,"qualification_generated_at":"2026-12-01T14:00:10+00:00","reported_state":"MATCHED_SOURCE_SCAN","status":"OBSERVED_RETAINED_HANDOFF"},"read_only":true,"row_limit":1000,"scan_clock_basis":"RECORDED_CORE_SCAN_INSTANT_NOT_BROKER_SESSION_OR_PROVIDER_CLOCK","scan_clock_et":"2026-12-01T09:00:00-05:00","scan_finished_at":"2026-12-01T14:00:00+00:00","scope":"ONE_RETAINED_SCAN_LOCAL_SOURCE_OBSERVATIONS","specialist_sources":{"basis":"LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY","generated_at":"2026-12-01T14:00:10+00:00","reported_status":"PARTIAL","source_rows":[{"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","coverage_end":"REQUESTED_LIMIT","expected_rows":null,"freshness_evidence":"NOT_REPORTED","key":"options_momentum_underlying_finviz","local_observed_at":"2026-12-01T14:00:10+00:00","local_window_asof":null,"page_counts":{"attempted":1,"failure_reported":false,"matched":1,"requested_limit":20,"returned":1},"provider_clock_basis":null,"reported_rows":20,"reported_status":"OBSERVED","returned_rows":20,"scope_capped":true,"status":"OBSERVED","upstream_coverage":"UNKNOWN","window_counts":null,"window_days":null},{"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","coverage_end":"EXPLICIT_TERMINAL","expected_rows":null,"freshness_evidence":"NOT_REPORTED","key":"options_breakout_underlying_finviz","local_observed_at":"2026-12-01T14:00:10+00:00","local_window_asof":null,"page_counts":{"attempted":1,"failure_reported":false,"matched":1,"requested_limit":20,"returned":1},"provider_clock_basis":null,"reported_rows":0,"reported_status":"VERIFIED_EMPTY","returned_rows":0,"scope_capped":false,"status":"VERIFIED_EMPTY","upstream_coverage":"UNKNOWN","window_counts":null,"window_days":null},{"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","coverage_end":null,"expected_rows":null,"freshness_evidence":"NOT_REPORTED","key":"options_liquid_largecap_leaps_finviz","local_observed_at":"2026-12-01T14:00:10+00:00","local_window_asof":null,"page_counts":{"attempted":1,"failure_reported":false,"matched":0,"requested_limit":20,"returned":1},"provider_clock_basis":null,"reported_rows":0,"reported_status":"EMPTY_UNVERIFIED","returned_rows":null,"scope_capped":null,"status":"EMPTY_UNVERIFIED","upstream_coverage":"UNKNOWN","window_counts":null,"window_days":null},{"basis":null,"coverage_end":null,"expected_rows":null,"freshness_evidence":"UNVERIFIED","key":"options_finviz_high_short","local_observed_at":null,"local_window_asof":null,"page_counts":null,"provider_clock_basis":null,"reported_rows":null,"reported_status":"NOT_ATTEMPTED","returned_rows":null,"scope_capped":null,"status":"NOT_ATTEMPTED","upstream_coverage":"UNKNOWN","window_counts":null,"window_days":null},{"basis":"YAHOO_RETURNED_SET","coverage_end":null,"expected_rows":null,"freshness_evidence":"NOT_REPORTED","key":"options_yahoo_trending","local_observed_at":"2026-12-01T14:00:10+00:00","local_window_asof":null,"page_counts":null,"provider_clock_basis":null,"reported_rows":null,"reported_status":"UNAVAILABLE","returned_rows":null,"scope_capped":null,"status":"UNAVAILABLE","upstream_coverage":"UNKNOWN","window_counts":null,"window_days":null},{"basis":null,"coverage_end":null,"expected_rows":null,"freshness_evidence":"UNVERIFIED","key":"options_pharma_calendar","local_observed_at":null,"local_window_asof":null,"page_counts":null,"provider_clock_basis":null,"reported_rows":null,"reported_status":"NOT_ATTEMPTED","returned_rows":null,"scope_capped":null,"status":"NOT_ATTEMPTED","upstream_coverage":"UNKNOWN","window_counts":null,"window_days":null},{"basis":null,"coverage_end":null,"expected_rows":null,"freshness_evidence":"UNVERIFIED","key":"options_underlying_marks","local_observed_at":null,"local_window_asof":null,"page_counts":null,"provider_clock_basis":null,"reported_rows":null,"reported_status":"NOT_ATTEMPTED","returned_rows":null,"scope_capped":null,"status":"NOT_ATTEMPTED","upstream_coverage":"UNKNOWN","window_counts":null,"window_days":null},{"basis":null,"coverage_end":null,"expected_rows":null,"freshness_evidence":"UNVERIFIED","key":"options_contracts","local_observed_at":null,"local_window_asof":null,"page_counts":null,"provider_clock_basis":null,"reported_rows":null,"reported_status":"NOT_ATTEMPTED","returned_rows":null,"scope_capped":null,"status":"NOT_ATTEMPTED","upstream_coverage":"UNKNOWN","window_counts":null,"window_days":null},{"basis":"RETAINED_90_DAY_CALENDAR","coverage_end":null,"expected_rows":null,"freshness_evidence":"NOT_REPORTED","key":"pharma_calendar","local_observed_at":"2026-12-01T14:00:10+00:00","local_window_asof":null,"page_counts":null,"provider_clock_basis":null,"reported_rows":0,"reported_status":"VERIFIED_EMPTY","returned_rows":0,"scope_capped":null,"status":"VERIFIED_EMPTY","upstream_coverage":"UNKNOWN","window_counts":null,"window_days":null},{"basis":null,"coverage_end":null,"expected_rows":null,"freshness_evidence":"UNVERIFIED","key":"pharma_marks","local_observed_at":null,"local_window_asof":null,"page_counts":null,"provider_clock_basis":null,"reported_rows":null,"reported_status":"NOT_ATTEMPTED","returned_rows":null,"scope_capped":null,"status":"NOT_ATTEMPTED","upstream_coverage":"UNKNOWN","window_counts":null,"window_days":null},{"basis":"RETURNED_WEEK_CALENDAR","coverage_end":null,"expected_rows":null,"freshness_evidence":"NOT_REPORTED","key":"earnings_calendar","local_observed_at":"2026-12-01T14:00:10+00:00","local_window_asof":null,"page_counts":null,"provider_clock_basis":null,"reported_rows":1,"reported_status":"PARTIAL","requested_week_of":"2026-12-21","requested_window_counts":{"expected_provider_days":15,"failed_provider_days":5,"observed_provider_days":0},"returned_rows":1,"returned_week_of":"2026-12-28","scope_capped":null,"status":"PARTIAL","upstream_coverage":"UNKNOWN","week_scope":"FALLBACK_WEEK","window_counts":{"expected_provider_days":15,"failed_provider_days":5,"observed_provider_days":1},"window_days":null},{"basis":"LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS","coverage_end":null,"expected_rows":null,"freshness_evidence":"STALE_ROWS_REPORTED","key":"sec_filings","local_observed_at":"2026-12-01T14:00:10+00:00","local_window_asof":"2026-12-01T14:00:10+00:00","page_counts":null,"provider_clock_basis":"ATOM_UPDATED_NOT_PRIMARY_ACCEPTANCE","reported_rows":3,"reported_status":"PARTIAL","returned_rows":3,"scope_capped":false,"status":"PARTIAL","upstream_coverage":"UNKNOWN","window_counts":{"feed_future_rows":0,"feed_stale_rows":1,"feed_unknown_rows":1,"local_window_unverified_rows":1,"malformed_rows":1,"returned_rows":4,"verified_primary_within_window":1,"within_local_and_feed_window":1},"window_days":7}],"status":"PARTIAL","status_counts":{"EMPTY_UNVERIFIED":1,"NOT_ATTEMPTED":5,"OBSERVED":1,"PARTIAL":2,"UNAVAILABLE":1,"VERIFIED_EMPTY":2},"unexpected_source_count":0},"status":"RETAINED_SCAN_PROJECTED","version":"SOURCE_COVERAGE_WORKLIST_V1"},"cycle_id":"synthetic-cycle","execution_summary":{"equity_freshness":{"approved_row_count":4,"attempts":1,"checked_at":"2026-12-01T14:00:13+00:00","fresh":1,"queried_symbol_count":3,"rows":[{"age_seconds":12,"attempt":1,"fresh":true,"monitor_window_open":true,"provider_data_state":"EXECUTABLE","quote_time":"2026-12-01T14:00:00+00:00","receipt_time_used_for_execution":false,"response_received_at":"2026-12-01T14:00:12+00:00","source":"public","ticker":"ABC"},{"age_seconds":12,"attempt":1,"fresh":false,"monitor_window_open":true,"provider_data_state":"PROVIDER_STALE_BID_ASK","quote_time":"2026-12-01T14:00:00+00:00","receipt_time_used_for_execution":false,"response_received_at":"2026-12-01T14:00:12+00:00","source":"public","ticker":"DEF"},{"age_seconds":null,"attempt":1,"fresh":false,"monitor_window_open":true,"provider_data_state":"PROVIDER_REQUEST_FAILED","quote_time":null,"receipt_time_used_for_execution":false,"response_received_at":"2026-12-01T14:00:12+00:00","source":"public","ticker":"GHI"}],"scope":"PUBLIC_EXECUTION_QUOTE_BATCH","stale":2}},"finished_at":"2026-12-01T14:00:00+00:00","freshness":{"status":"DUPLICATE_SIGNATURE"},"full_cycle_finished_at":"2026-12-01T14:00:15+00:00","pm_payload":{"generated_at":"2026-12-01T14:00:11+00:00","qualification_handoff":{"core_cycle_id":"synthetic-cycle","core_scan_finished_at":"2026-12-01T14:00:00+00:00","excluded_rows":0,"handed_off_rows":4,"provided_rows":4,"qualification_generated_at":"2026-12-01T14:00:10+00:00","scope":"QUALIFICATION_HANDOFF_NOT_PM_APPROVAL","state":"MATCHED_SOURCE_SCAN","strategy_cycle_id":null,"strategy_scan_finished_at":"2026-12-01T14:00:00+00:00"},"scan_finished_at":"2026-12-01T14:00:00+00:00"},"pre_filter_passed":3,"raw_counts":{"legacy":12},"results":[{"price":10,"price_age_seconds":0,"price_fresh":true,"price_source":"Public","price_timestamp":"2026-12-01T14:00:00+00:00","ticker":"ABC"},{"price":2,"price_age_seconds":100,"price_fresh":false,"price_source":"Public","price_timestamp":"2026-12-01T14:00:00+00:00","ticker":"DEF"},{"price":3,"price_fresh":false,"price_source":"Public","price_timestamp":null,"ticker":"GHI"}],"strategy_payload":{"generated_at":"2026-12-01T14:00:10+00:00","ok":true,"qualification_timing":{"source_health":{"scope":"LOCAL_SOURCE_READS_NOT_UPSTREAM_COMPLETENESS_OR_PM_AUTHORITY","sources":{"earnings_calendar":{"basis":"RETURNED_WEEK_CALENDAR","expected_provider_days":15,"failed_provider_days":5,"observed_at":"2026-12-01T14:00:10+00:00","observed_provider_days":1,"requested_week_of":"2026-12-21","requested_window_counts":{"expected_provider_days":15,"failed_provider_days":5,"observed_provider_days":0},"returned_week_of":"2026-12-28","rows":1,"stale_retained":false,"status":"PARTIAL","week_scope":"FALLBACK_WEEK"},"options_breakout_underlying_finviz":{"attempted_pages":1,"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","coverage_end":"EXPLICIT_TERMINAL","matched_pages":1,"observed_at":"2026-12-01T14:00:10+00:00","page_failure":null,"requested_limit":20,"returned_pages":1,"rows":0,"status":"VERIFIED_EMPTY"},"options_contracts":{"observed_at":null,"rows":null,"status":"NOT_ATTEMPTED"},"options_finviz_high_short":{"observed_at":null,"rows":null,"status":"NOT_ATTEMPTED"},"options_liquid_largecap_leaps_finviz":{"attempted_pages":1,"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","coverage_end":null,"matched_pages":0,"observed_at":"2026-12-01T14:00:10+00:00","page_failure":null,"requested_limit":20,"returned_pages":1,"rows":0,"status":"EMPTY_UNVERIFIED"},"options_momentum_underlying_finviz":{"attempted_pages":1,"basis":"FINVIZ_BOUNDED_LOCAL_PAGES","coverage_end":"REQUESTED_LIMIT","matched_pages":1,"observed_at":"2026-12-01T14:00:10+00:00","page_failure":null,"requested_limit":20,"returned_pages":1,"rows":20,"status":"OBSERVED"},"options_pharma_calendar":{"observed_at":null,"rows":null,"status":"NOT_ATTEMPTED"},"options_underlying_marks":{"observed_at":null,"rows":null,"status":"NOT_ATTEMPTED"},"options_yahoo_trending":{"basis":"YAHOO_RETURNED_SET","observed_at":"2026-12-01T14:00:10+00:00","rows":null,"status":"UNAVAILABLE"},"pharma_calendar":{"basis":"RETAINED_90_DAY_CALENDAR","observed_at":"2026-12-01T14:00:10+00:00","rows":0,"status":"VERIFIED_EMPTY"},"pharma_marks":{"observed_at":null,"rows":null,"status":"NOT_ATTEMPTED"},"sec_filings":{"basis":"LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS","feed_clock":"ATOM_UPDATED_NOT_PRIMARY_ACCEPTANCE","feed_future_rows":0,"feed_stale_rows":1,"feed_unknown_rows":1,"local_query_clock":"CREATED_AT","local_window_unverified_rows":1,"malformed_rows":1,"observed_at":"2026-12-01T14:00:10+00:00","qualifier_limit_reached":false,"returned_rows":4,"rows":3,"status":"PARTIAL","storage_limit_reached":false,"upstream_coverage":"UNKNOWN","verified_primary_within_window":1,"window_asof":"2026-12-01T14:00:10+00:00","window_days":7,"within_local_and_feed_window":1}},"status":"PARTIAL"}},"scan_finished_at":"2026-12-01T14:00:00+00:00"}}
+--- a/frontend/src/components/ScannerDisplay.test.jsx
++++ b/frontend/src/components/ScannerDisplay.test.jsx
+@@ -857,3 +857,41 @@
+  expect(container.querySelector('[data-testid="scanner-persisted-timing"]').textContent).toContain("ELAPSED 3.00 s");
+  expect(container.querySelector('[data-testid="scanner-persisted-cache-rate"]').textContent).toBe("PERSISTED CACHE UNKNOWN");
+ });
++
++test("actual rollover source receipt separates requested week from displayed fallback and keeps scanner rows",async()=>{
++ const packet=require("./EarningsWeekScopeFixture.json");
++ jest.setSystemTime(Date.parse(packet.coverage_worklist.observed_at)+1000);
++ fixtures["/scan/latest"]=packet;
++ await act(async()=>{root.render(<Dashboard/>);await flush();});
++ const reads=displayResource.mock.calls.length;await openCoverage();
++ const s=coveragePane().textContent;
++ expect(s).toContain("Returned earnings week: 2026-12-28");
++ expect(s).toContain("Requested earnings week: 2026-12-21");
++ expect(s).toContain("FALLBACK WEEK");
++ expect(s).toContain("Returned provider days observed / failed / expected: 1 / 5 / 15");
++ expect(s).toContain("Requested provider days observed / failed / expected: 0 / 5 / 15");
++ expect(container.querySelector('[data-testid="result-row-ABC"]')).not.toBeNull();
++ expect(displayResource.mock.calls.length).toBe(reads);expect(axios.get).not.toHaveBeenCalled();
++});
++test("contradictory returned week projection withheld while neighboring source evidence remains",()=>{
++ const scan=require("./EarningsWeekScopeFixture.json"),now=Date.parse(scan.coverage_worklist.observed_at)+1000;
++ const r=scan.coverage_worklist,s=r.specialist_sources,index=s.source_rows.findIndex(x=>x.key==="earnings_calendar");
++ for(const changes of [{returned_week_of:"2026-12-21"},{requested_window_counts:{observed_provider_days:1,failed_provider_days:5,expected_provider_days:15}},{window_counts:{observed_provider_days:0,failed_provider_days:5,expected_provider_days:15}}]){
++  const rows=[...s.source_rows];rows[index]={...rows[index],...changes};
++  const view=projectSourceCoverage({...scan,coverage_worklist:{...r,specialist_sources:{...s,source_rows:rows}}},now);
++  expect(view.partial).toBe(true);expect(view.specialist.rows[index].status).toBe("UNVERIFIED");
++  expect(view.specialist.rows.find(x=>x.key==="options_breakout_underlying_finviz").returned).toBe(0);
++ }
++});
++
++test("legacy observed earnings receipt is an explicitly unbound local count",()=>{
++ const scan=JSON.parse(JSON.stringify(coverageFixtures.mixed_retained)),c=scan.coverage_worklist.specialist_sources;
++ const raw=scan.strategy_payload.qualification_timing.source_health.sources.earnings_calendar;
++ Object.assign(raw,{status:"OBSERVED",observed_provider_days:15,failed_provider_days:0,stale_retained:false});
++ const e=c.source_rows.find(x=>x.key==="earnings_calendar");
++ Object.assign(e,{status:"OBSERVED_COVERAGE_UNKNOWN",reported_status:"OBSERVED",window_counts:{observed_provider_days:15,failed_provider_days:0,expected_provider_days:15},freshness_evidence:"NOT_REPORTED"});
++ c.status_counts.PARTIAL--;c.status_counts.OBSERVED_COVERAGE_UNKNOWN=(c.status_counts.OBSERVED_COVERAGE_UNKNOWN||0)+1;
++ const view=projectSourceCoverage(scan,sourceNow);
++ const row=view.specialist.rows.find(x=>x.key==="earnings_calendar");
++ expect(row.status).toBe("OBSERVED_COVERAGE_UNKNOWN");expect(row.reported).toBe("OBSERVED");expect(row.legacyWeekScope).toBe(true);
++});
+--- a/frontend/src/components/SourceCoverageReceipt.js
++++ b/frontend/src/components/SourceCoverageReceipt.js
+@@ -119,7 +119,8 @@
+    if(!e||![...sourceStates,...unknownSourceStates].includes(e.status)||e.upstream_coverage!=="UNKNOWN")return bad();
+    if(unknownSourceStates.includes(e.status))return {...unknownRow(key),status:e.status};
+    const sourceRaw=scan.strategy_payload?.qualification_timing?.source_health?.sources?.[key];
+-   if(e.reported_status!==e.status||!object(sourceRaw)||sourceRaw.status!==e.status||clock(sourceRaw.observed_at)!==clock(e.local_observed_at)||
++   const legacyWeekDowngrade=key==="earnings_calendar"&&e.basis==="REQUESTED_WEEK_CALENDAR"&&sourceRaw?.basis==="REQUESTED_WEEK_CALENDAR"&&sourceRaw?.status==="OBSERVED"&&e.reported_status==="OBSERVED"&&e.status==="OBSERVED_COVERAGE_UNKNOWN";
++   if((!legacyWeekDowngrade&&e.reported_status!==e.status)||!object(sourceRaw)||sourceRaw.status!==e.reported_status||clock(sourceRaw.observed_at)!==clock(e.local_observed_at)||
+     (sourceRaw.rows??null)!==e.reported_rows||(sourceRaw.expected_rows??null)!==e.expected_rows)return bad();
+    if(["DISABLED","NOT_ATTEMPTED"].includes(e.status)){
+     if(e.local_observed_at!==null||e.returned_rows!==null||e.reported_rows!==null)return bad();
+@@ -133,7 +134,7 @@
+    const b=e.basis;
+    const finviz=key.endsWith("finviz")||key==="options_finviz_high_short";
+    const countOnly=["options_underlying_marks","options_contracts","pharma_marks"].includes(key);
+-   const allowed=finviz?["FINVIZ_BOUNDED_LOCAL_PAGES","FINVIZ_SCREEN"]:key==="options_yahoo_trending"?["YAHOO_RETURNED_SET"]:key==="options_pharma_calendar"?["RETAINED_90_DAY_CALENDAR"]:key==="pharma_calendar"?["RETAINED_90_DAY_CALENDAR","ATTACHED_CYCLE"]:key==="earnings_calendar"?["REQUESTED_WEEK_CALENDAR"]:key==="sec_filings"?["LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS"]:[];
++   const allowed=finviz?["FINVIZ_BOUNDED_LOCAL_PAGES","FINVIZ_SCREEN"]:key==="options_yahoo_trending"?["YAHOO_RETURNED_SET"]:key==="options_pharma_calendar"?["RETAINED_90_DAY_CALENDAR"]:key==="pharma_calendar"?["RETAINED_90_DAY_CALENDAR","ATTACHED_CYCLE"]:key==="earnings_calendar"?["REQUESTED_WEEK_CALENDAR","RETURNED_WEEK_CALENDAR"]:key==="sec_filings"?["LOCAL_INSERTION_WINDOW_NOT_FILING_CENSUS"]:[];
+    if(!["FAILED","UNAVAILABLE","MALFORMED"].includes(e.status)&&(countOnly?(expected==null||reported==null):!allowed.includes(b))||
+     e.status==="VERIFIED_EMPTY"&&!["FINVIZ_BOUNDED_LOCAL_PAGES","RETAINED_90_DAY_CALENDAR","YAHOO_RETURNED_SET"].includes(b))return bad();
+    const row={key,status:e.status,reported:e.reported_status,basis:b,local,returned:n,reportedRows:reported,expected,freshness:"NOT_REPORTED",upstream:"UNKNOWN",capped:null};
+@@ -149,10 +150,35 @@
+     const window=clock(e.local_window_asof),days=count(e.window_days),wc=fieldsCount(e.window_counts,secFields);
+     if(!window||window<at||window>local||!(days>0)||!wc||Object.values(wc).some(v=>v>wc.returned_rows)||reported==null||reported+wc.malformed_rows!==wc.returned_rows||e.provider_clock_basis!=="ATOM_UPDATED_NOT_PRIMARY_ACCEPTANCE"||typeof e.scope_capped!=="boolean")return bad();
+     Object.assign(row,{window,days,capped:e.scope_capped,clockBasis:e.provider_clock_basis,windowCounts:wc,freshness:wc.feed_stale_rows?"STALE_ROWS_REPORTED":wc.feed_future_rows||wc.feed_unknown_rows?"FUTURE_OR_UNKNOWN_ROWS_REPORTED":"LOCAL_WINDOW_ONLY"});
++   }else if(b==="RETURNED_WEEK_CALENDAR"){
++    const monday=value=>{
++     if(typeof value!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(value))return null;
++     const date=new Date(value+"T00:00:00Z");
++     return Number.isFinite(date.getTime())&&date.toISOString().slice(0,10)===value&&date.getUTCDay()===1?date.getTime():null;
++    };
++    const week=monday(e.returned_week_of),requested=monday(e.requested_week_of);
++    const scope=week!=null&&requested!=null?(week===requested?"REQUESTED_WEEK":week-requested===604800000?"FALLBACK_WEEK":"UNVERIFIED"):"UNVERIFIED";
++    const validCounts=value=>{const c=fieldsCount(value,dayFields);return c&&c.expected_provider_days===15&&c.observed_provider_days+c.failed_provider_days<=15?c:null;};
++    const wc=validCounts(e.window_counts),rc=validCounts(e.requested_window_counts);
++    const rawCounts=Object.fromEntries(dayFields.map(k=>[k,sourceRaw[k]]));
++    const rawMissing=dayFields.every(k=>rawCounts[k]===null);
++    const rawRequested=sourceRaw.requested_window_counts;
++    if(sourceRaw.basis!==b||e.returned_week_of!==sourceRaw.returned_week_of||e.requested_week_of!==sourceRaw.requested_week_of||
++      (e.returned_week_of!==null&&week==null)||(e.requested_week_of!==null&&requested==null)||
++      scope!==e.week_scope||scope!==sourceRaw.week_scope||typeof sourceRaw.stale_retained!=="boolean"||
++      e.freshness_evidence!==(sourceRaw.stale_retained?"STALE_RETAINED_REPORTED":"NOT_REPORTED")||
++      (e.window_counts===null?!rawMissing:!wc||week==null||!sameCounts(wc,rawCounts))||
++      (e.requested_window_counts===null?rawRequested!==null:!rc||requested==null||!sameCounts(rc,rawRequested))||
++      (scope==="REQUESTED_WEEK"&&!(wc===null&&rc===null||sameCounts(wc,rc)))||
++      (e.status==="OBSERVED"&&(scope!=="REQUESTED_WEEK"||wc?.observed_provider_days!==15||sourceRaw.stale_retained)))return bad();
++    Object.assign(row,{weekScope:scope,returnedWeek:e.returned_week_of,requestedWeek:e.requested_week_of,
++     windowCounts:wc,requestedWindowCounts:rc,freshness:e.freshness_evidence});
+    }else if(b==="REQUESTED_WEEK_CALENDAR"){
+     const wc=fieldsCount(e.window_counts,dayFields);
+-    if(!wc||wc.observed_provider_days+wc.failed_provider_days>wc.expected_provider_days||!["STALE_RETAINED_REPORTED","NOT_REPORTED"].includes(e.freshness_evidence))return bad();
+-    Object.assign(row,{windowCounts:wc,freshness:e.freshness_evidence});
++    if(sourceRaw.basis!==b||!wc||wc.observed_provider_days+wc.failed_provider_days>wc.expected_provider_days||
++     !dayFields.every(k=>wc[k]===sourceRaw[k])||typeof sourceRaw.stale_retained!=="boolean"||
++     e.freshness_evidence!==(sourceRaw.stale_retained?"STALE_RETAINED_REPORTED":"NOT_REPORTED"))return bad();
++    Object.assign(row,{windowCounts:wc,freshness:e.freshness_evidence,legacyWeekScope:true});
+    }
+    return row;
+   });
+--- a/frontend/src/components/SourceCoverageWorklist.jsx
++++ b/frontend/src/components/SourceCoverageWorklist.jsx
+@@ -33,7 +33,13 @@
+    <div>Freshness evidence: {human(row.freshness)} · Upstream coverage: {human(row.upstream)}</div>
+    {row.pages&&<div>Page terminal/cap: {human(row.end)} · Scope capped: {human(row.capped)} · Requested limit: {row.pages.limit}<br/>Pages attempted / returned / matched: {row.pages.attempted} / {row.pages.returned} / {row.pages.matched} · Failure reported: {human(row.pages.failure)}</div>}
+    {row.window&&<div>Local insertion window: {row.days} days · {row.window} · Scope capped: {human(row.capped)} · Provider clock basis: {human(row.clockBasis)}</div>}
+-   {row.windowCounts&&<div>{Object.entries(row.windowCounts).map(([k,v])=>field(k,v))}</div>}
++   {row.weekScope&&<div>
++    Returned earnings week: {human(row.returnedWeek)} · Requested earnings week: {human(row.requestedWeek)} · {human(row.weekScope)}
++    <div>Returned provider days observed / failed / expected: {human(row.windowCounts?.observed_provider_days)} / {human(row.windowCounts?.failed_provider_days)} / {human(row.windowCounts?.expected_provider_days)}</div>
++    <div>Requested provider days observed / failed / expected: {human(row.requestedWindowCounts?.observed_provider_days)} / {human(row.requestedWindowCounts?.failed_provider_days)} / {human(row.requestedWindowCounts?.expected_provider_days)}</div>
++   </div>}
++   {row.legacyWeekScope&&<div>Legacy requested-week counts; relation to returned rows unverified.</div>}
++   {!row.weekScope&&row.windowCounts&&<div>{Object.entries(row.windowCounts).map(([k,v])=>field(k,v))}</div>}
+   </div>)}</div>
+  </section>;
+ }
