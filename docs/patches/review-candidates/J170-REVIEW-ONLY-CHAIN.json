@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J169",
+    "source_sha256": "11855ec43361278612500933beca295c33bb1ad23f029e05d1f1186b43b635f9",
+    "manifest_path": "docs/patches/review-candidates/J169-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "5d58ba11487f9e99134919b98f155fc998f41902"
+  },
+  "ordered_patches": [
+    {
+      "id": "J170",
+      "path": "docs/patches/review-candidates/CCTT_J170_Option_Fill_Receipt_Review_ONLY.patch",
+      "commit": "bafd08f3ae28b66478df463b5313f963f35f4252",
+      "blob": "f37b07a14eba64f7c11236fe50cb3cdfde1c6245",
+      "sha256": "40946cb5757a578e48d35a4c7aad05d6404ff9f5813a34c7ceb52b7aee426ccb",
+      "source_count": 1057,
+      "source_sha256": "e457cacb5c303e56054c3511f765f27b302406bfcb8d78debc6383532ceb4800",
+      "backend_tests": 6111,
+      "frontend_tests": 1684,
+      "frontend_gate": "384 paths identical; inherited verified J167 FE/build, 11 mounted tests with actual producer"
+    }
+  ],
+  "verification": "Exact immutable readback; independently replayed source. Real PG/browser/live deployment unverified."
+}
