@@ -1,0 +1,703 @@
+--- /dev/null
++++ b/backend/services/storage_float.py
+@@ -0,0 +1,295 @@
++"""Adaptive filesystem reserve, explicitly advisory.
++
++No database access, broker access, automatic deletion, backup admission or
++execution policy. One bounded optional private state file, written only when
++a daily observation changes. All growth is net filesystem depletion, not
++database-only growth. Unknown evidence remains unknown.
++"""
++from __future__ import annotations
++
++from contextlib import contextmanager
++from datetime import datetime, timezone
++import json
++import os
++from pathlib import Path
++import stat
++import tempfile
++from threading import Lock
++
++RESERVE_BYTES=2*1024**3
++TARGET_FREE_FRACTION=(1,4)  # 25% of total filesystem bytes available to service
++DAY_SECONDS=86400
++MIN_SPACING_SECONDS=23*3600
++MAX_SPACING_SECONDS=25*3600
++SAMPLES_REQUIRED=8
++MAX_STATE_BYTES=16384
++STATE_FILE="storage-float-v1.json"
++LOCK_FILE="storage-float-v1.lock"
++GROUP_NAMES=frozenset({"root","backup","postgres"})
++
++
++def _count(v): return type(v) is int and v>=0
++
++
++def _clock(v):
++    try:
++        if not isinstance(v,str): return None
++        at=datetime.fromisoformat(v.replace("Z","+00:00"))
++        return at.astimezone(timezone.utc) if at.tzinfo and at.utcoffset() is not None else None
++    except (ValueError,TypeError,OverflowError):
++        return None
++
++
++def _empty():
++    return {"version":1,"groups":{}}
++
++
++def _validated_state(value):
++    if not isinstance(value,dict) or set(value)!={"version","groups"} or type(value.get("version")) is not int or value["version"]!=1 or not isinstance(value.get("groups"),dict) or len(value["groups"])>3:
++        raise ValueError("invalid float state")
++    seen_paths=set()
++    for key,group in value["groups"].items():
++        if (not isinstance(key,str) or not key.isascii() or not key.isdecimal() or len(key)>24 or str(int(key))!=key
++                or not isinstance(group,dict) or set(group)!={"paths","total_bytes","samples"} or not _count(group.get("total_bytes")) or group["total_bytes"]<=0):
++            raise ValueError("invalid mount group")
++        names=group.get("paths")
++        if (not isinstance(names,list) or not names or
++                any(not isinstance(n,str) or n not in GROUP_NAMES for n in names) or names!=sorted(set(names))):
++            raise ValueError("invalid group paths")
++        samples=group.get("samples")
++        if not isinstance(samples,list) or not 1<=len(samples)<=SAMPLES_REQUIRED:
++            raise ValueError("invalid history length")
++        prev=None
++        for row in samples:
++            if not isinstance(row,dict) or set(row)!={"available_bytes","observed_at"} or not _count(row.get("available_bytes")) or row["available_bytes"]>group["total_bytes"]:
++                raise ValueError("invalid available bytes")
++            at=_clock(row.get("observed_at"))
++            if at is None or prev is not None and not MIN_SPACING_SECONDS<=(at-prev).total_seconds()<=MAX_SPACING_SECONDS:
++                raise ValueError("invalid observation clocks")
++            prev=at
++    return value
++
++
++def _private_regular(fd):
++    s=os.fstat(fd)
++    return stat.S_ISREG(s.st_mode) and s.st_uid==os.geteuid() and not (s.st_mode & 0o077)
++
++
++class StateStore:
++    """Operator-configured private state directory only; never touches backups.
++
++    Restricted Linux local directory; no default file path or directory
++    creation. Atomic replacement of known-valid state, flock for concurrent
++    scheduler processes, explicit unknown on any invalid/unsafe input.
++    """
++    def __init__(self,directory):
++        self.directory=Path(directory)
++
++    @contextmanager
++    def locked(self):
++        import fcntl
++        p=self.directory
++        if not p.is_absolute() or p!=p.resolve(strict=True):
++            raise ValueError("float state path must be an existing absolute non-symlink path")
++        st=p.stat()
++        if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.geteuid() or st.st_mode & 0o077:
++            raise ValueError("float state directory is not private")
++        flags=os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW
++        fd=os.open(p/LOCK_FILE,flags,0o600)
++        try:
++            if not _private_regular(fd):
++                raise ValueError("invalid float lock")
++            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
++            yield self
++        finally:
++            os.close(fd)
++
++    def load(self):
++        try:
++            fd=os.open(self.directory/STATE_FILE,os.O_RDONLY|os.O_NOFOLLOW)
++        except FileNotFoundError:
++            return _empty()
++        try:
++            if not _private_regular(fd) or os.fstat(fd).st_size>MAX_STATE_BYTES:
++                raise ValueError("invalid float state permissions or size")
++            with os.fdopen(fd,"rb",closefd=False) as stream:
++                raw=stream.read(MAX_STATE_BYTES+1)
++            if len(raw)>MAX_STATE_BYTES:
++                raise ValueError("float state exceeds bound")
++            return _validated_state(json.loads(raw))
++        finally:
++            os.close(fd)
++
++    def save(self,state):
++        # State is validated at load and validated again before replacing it.
++        data=json.dumps(_validated_state(state),separators=(",",":"),sort_keys=True).encode()
++        if len(data)>MAX_STATE_BYTES:
++            raise ValueError("float state exceeds bound")
++        tmp=None
++        try:
++            with tempfile.NamedTemporaryFile(mode="wb",dir=self.directory,prefix=".float-",delete=False) as stream:
++                tmp=Path(stream.name)
++                os.fchmod(stream.fileno(),0o600)
++                stream.write(data);stream.flush();os.fsync(stream.fileno())
++            os.replace(tmp,self.directory/STATE_FILE)
++            fd=os.open(self.directory,os.O_RDONLY|os.O_DIRECTORY)
++            try:os.fsync(fd)
++            finally:os.close(fd)
++        finally:
++            if tmp is not None:tmp.unlink(missing_ok=True)
++
++
++def _mount_groups(receipt):
++    paths=receipt.get("paths")
++    if not isinstance(paths,dict):return {},sorted(GROUP_NAMES)
++    groups={};unknown=[]
++    for name in sorted(GROUP_NAMES):
++        row=paths.get(name)
++        if not isinstance(row,dict) or row.get("status") not in {"OBSERVED","PARTIAL","WARNING","CRITICAL"} or not all(_count(row.get(k)) for k in ("device","total_bytes","available_bytes")) or not 0<row["total_bytes"] or row["available_bytes"]>row["total_bytes"]:
++            unknown.append(name);continue
++        g=groups.setdefault(str(row["device"]),{"paths":[],"totals":set(),"free":[]})
++        g["paths"].append(name);g["totals"].add(row["total_bytes"]);g["free"].append(row["available_bytes"])
++    output={}
++    for key,g in groups.items():
++        if len(g["totals"])!=1:
++            unknown.extend(g["paths"]);continue
++        # Sequential reads on one filesystem can differ. Never sum; use
++        # the minimum availability measured for that shared volume.
++        output[key]={"paths":g["paths"],"total_bytes":next(iter(g["totals"])),
++                     "available_bytes":min(g["free"])}
++    return output,sorted(set(unknown))
++
++
++def _history(previous,current,at):
++    """Keep eight sufficiently spaced daily observations on the same mount."""
++    sample={"observed_at":at.isoformat(),"available_bytes":current["available_bytes"]}
++    reset={"paths":current["paths"],"total_bytes":current["total_bytes"],"samples":[sample]}
++    if not previous or previous["paths"]!=current["paths"] or previous["total_bytes"]!=current["total_bytes"]:
++        return reset,"NEW_OR_CHANGED_MOUNT",True
++    samples=previous["samples"]
++    last=samples[-1];delta=(at-_clock(last["observed_at"])).total_seconds()
++    if delta<0:
++        # No forecast or persistence on reversed clock; caller keeps prior.
++        return previous,"CLOCK_UNVERIFIED",False
++    if delta>MAX_SPACING_SECONDS:
++        return reset,"OBSERVATION_GAP_RESET",True
++    # A substantial free-space increase may be relocation, cleanup, storage
++    # resize, or another shift. Discard the prior growth trend, not records.
++    if current["available_bytes"]-last["available_bytes"]>=max(1024**3,current["total_bytes"]//50):
++        return reset,"FREE_SPACE_JUMP_RESET",True
++    if delta<MIN_SPACING_SECONDS:
++        return previous,"HISTORY_RETAINED",False
++    return {**previous,"samples":[*samples,sample][-SAMPLES_REQUIRED:]},"DAILY_SAMPLE",True
++
++
++def _growth(group,history_status):
++    samples=group["samples"]
++    if history_status=="CLOCK_UNVERIFIED" or len(samples)<SAMPLES_REQUIRED:
++        return None
++    rates=[]
++    for before,after in zip(samples,samples[1:]):
++        seconds=int((_clock(after["observed_at"])-_clock(before["observed_at"])).total_seconds())
++        if not MIN_SPACING_SECONDS<=seconds<=MAX_SPACING_SECONDS:return None
++        depletion=max(0,before["available_bytes"]-after["available_bytes"])
++        rates.append((depletion*DAY_SECONDS+seconds-1)//seconds)
++    # Worst observed daily net depletion, not a probabilistic prediction.
++    return max(rates)
++
++
++def _runway(available,threshold,rate):
++    if available<=threshold:return 0.0
++    if not rate:return None
++    return round((available-threshold)/rate,2)
++
++
++class FloatTracker:
++    def __init__(self,store=None):
++        self._lock=Lock();self.state=_empty();self.store=store
++
++    def _compute(self,receipt,state):
++        groups,unknown=_mount_groups(receipt)
++        at=_clock(receipt.get("observed_at"))
++        if at is None:
++            return {"status":"UNVERIFIED","groups":[],"unknown_paths":sorted(GROUP_NAMES),
++                    "history_scope":"UNKNOWN","execution_effect":"NONE"},state,False
++        result=[];new_state={"version":1,"groups":{}};changed=False
++        estimate=receipt.get("backup_estimate")
++        estimate=estimate if isinstance(estimate,dict) else {}
++        for key,current in groups.items():
++            previous=state["groups"].get(key)
++            history,history_status,updated=_history(previous,current,at)
++            new_state["groups"][key]=history;changed=changed or updated
++            rate=_growth(history,history_status)
++            growth_buffer=7*rate if rate is not None else None
++            total=current["total_bytes"];available=current["available_bytes"]
++            base_target=max((total+3)//4,RESERVE_BYTES)+(growth_buffer or 0)
++            has_backup="backup" in current["paths"]
++            required=estimate.get("required_bytes")
++            backup_guard=required if has_backup and _count(required) and required>=RESERVE_BYTES else None
++            planned_dump=backup_guard-RESERVE_BYTES if backup_guard is not None else None
++            target=base_target+(planned_dump or 0)
++            hard_floor=max(RESERVE_BYTES,backup_guard or 0)
++            level=("BELOW_RECOVERY_RESERVE" if available<RESERVE_BYTES else
++                   "BELOW_BACKUP_GUARD" if backup_guard is not None and available<backup_guard else
++                   "TARGET_EXCEEDS_VOLUME" if target>total else
++                   "BELOW_ADVISORY_TARGET" if available<target else
++                   "TARGET_MET_GROWTH_UNVERIFIED" if rate is None or has_backup and planned_dump is None else "TARGET_MET")
++            result.append({"paths":current["paths"],"status":level,"available_bytes":available,
++                           "total_bytes":total,"advisory_base_float_bytes":base_target,
++                           "advisory_before_next_backup_bytes":target,
++                           "target_is_lower_bound":rate is None or "backup" in unknown or has_backup and planned_dump is None,
++                           "growth_buffer_bytes":growth_buffer,"observed_worst_daily_net_depletion_bytes":rate,
++                           "history_sample_count":len(history["samples"]),"history_status":history_status,
++                           "projected_backup_bytes":planned_dump,"backup_guard_required_bytes":backup_guard,
++                           "projected_post_dump_free_bytes":available-planned_dump if planned_dump is not None else None,
++                           "hard_recovery_or_backup_guard_bytes":hard_floor,
++                           "bytes_needed_to_reach_advisory_target":max(0,target-available),
++                           "scenario_days_to_advisory_target":_runway(available,target,rate),
++                           "scenario_days_to_existing_guard":_runway(available,hard_floor,rate),
++                           "action":"VERIFY_OFFHOST_OR_ADD_CAPACITY" if available<target else "MONITOR"})
++        # A missing path/invalid device does not erase otherwise durable history.
++        if unknown:
++            for key,g in state["groups"].items():
++                if key not in new_state["groups"] and set(g["paths"])<=set(unknown) and len(new_state["groups"])<3:
++                    new_state["groups"][key]=g
++        changed=changed or state["groups"].keys()!=new_state["groups"].keys()
++        statuses={r["status"] for r in result}
++        severity=("CRITICAL" if "BELOW_RECOVERY_RESERVE" in statuses else
++                  "WARNING" if statuses & {"BELOW_BACKUP_GUARD","TARGET_EXCEEDS_VOLUME","BELOW_ADVISORY_TARGET"} else
++                  "UNVERIFIED" if unknown or not result else "OBSERVED")
++        return {"status":severity,"groups":result,"unknown_paths":unknown,"postgres_scope":receipt.get("postgres_scope"),
++                "forecast_basis":"WORST_OF_SEVEN_DAILY_NET_FILESYSTEM_DEPLETION_INTERVALS_NOT_GUARANTEE",
++                "execution_effect":"NONE","automatic_reclaim":"NOT_AUTHORIZED"},new_state,changed
++
++    def observe(self,receipt):
++        with self._lock:
++            configured=self.store
++            if not isinstance(receipt,dict):
++                return {"status":"UNVERIFIED","groups":[],"unknown_paths":sorted(GROUP_NAMES),
++                        "history_scope":"UNKNOWN","state_operation":"NOT_WRITTEN","execution_effect":"NONE"}
++            paths=receipt.get("paths") or {}
++            if not isinstance(paths,dict):paths={}
++            low=any(isinstance(p,dict) and _count(p.get("available_bytes")) and p["available_bytes"]<RESERVE_BYTES for p in paths.values())
++            if configured and not low:
++                try:
++                    with configured.locked() as store:
++                        prior=store.load()
++                        result,state,changed=self._compute(receipt,prior)
++                        saved=changed and bool(result["groups"]) and not any(g["history_status"]=="CLOCK_UNVERIFIED" for g in result["groups"])
++                        if saved:store.save(state)
++                        self.state=state
++                        result["history_scope"]="PRIVATE_DURABLE_STATE" if state["groups"] else "PRIVATE_STATE_NO_VALID_OBSERVATIONS"
++                        result["state_operation"]="SAVED_DAILY_SAMPLE" if saved else "READ_ONLY_OR_LOCK_FILE"
++                        return result
++                except (OSError,ValueError,TypeError,AttributeError,ImportError):
++                    scope="PRIVATE_STATE_UNAVAILABLE_PROCESS_ONLY"
++            else:
++                scope="LOW_SPACE_STATE_WRITE_SKIPPED_PROCESS_ONLY" if configured and low else "UNCONFIGURED_PROCESS_ONLY"
++            result,self.state,_=self._compute(receipt,self.state)
++            result["history_scope"]=scope
++            result["state_operation"]="UNVERIFIED" if configured and not low else "NOT_WRITTEN"
++            return result
++
++def configured_tracker():
++    directory=os.environ.get("CASE_CAPITAL_STORAGE_FLOAT_STATE_DIR")
++    return FloatTracker(StateStore(directory) if directory else None)
+--- a/backend/services/storage_watchdog.py
++++ b/backend/services/storage_watchdog.py
+@@ -16,7 +16,11 @@
+ 
+ import httpx
+ 
++from . import storage_float
++
+ logger = logging.getLogger(__name__)
++_float_tracker=storage_float.configured_tracker()
++_last_float_log_hour=None
+ RESERVE_BYTES = 2 * 1024**3
+ MAX_BACKUP_DIRECTORY_ENTRIES = 512
+ METADATA_TIMEOUT_SECONDS = 2
+@@ -50,10 +54,10 @@
+                     (inode_pct is not None and inode_pct >= 90) else
+                     "WARNING" if pct >= 80 or (inode_pct is not None and inode_pct >= 80) else
+                     "PARTIAL" if inode_pct is None else "OBSERVED")
+-        return {"status": severity, "available_bytes": available, "used_pct": round(pct,2),
++        return {"status": severity, "available_bytes": available, "total_bytes":v.f_blocks*v.f_frsize, "used_pct": round(pct,2),
+                 "inode_used_pct": round(inode_pct,2) if inode_pct is not None else None, "device": device}
+     except (OSError, ValueError, AttributeError, OverflowError):
+-        return {"status": "UNKNOWN", "available_bytes": None, "used_pct": None,
++        return {"status": "UNKNOWN", "available_bytes": None, "total_bytes":None, "used_pct": None,
+                 "inode_used_pct": None, "device": None}
+ 
+ 
+@@ -110,10 +114,27 @@
+     for name,row in paths.items():
+         if row["device"] is not None:
+             groups.setdefault(row["device"],[]).append(name)
+-    return {"status":severity,"observed_at":datetime.now(timezone.utc).isoformat(),
++    receipt={"status":severity,"observed_at":datetime.now(timezone.utc).isoformat(),
+             "paths":paths,"shared_mount_groups":list(groups.values()),
+             "postgres_scope":"OPERATOR_SPECIFIED_PATH" if pg_explicit else "DEFAULT_PARENT_NOT_CONFIRMED_DATADIR",
+             "backup_estimate":backup_estimate,"backup_completion":backup_completion,"read_only":True,"execution_effect":"NONE"}
++    receipt["storage_base_status"]=severity
++    try:
++        receipt["storage_float"]=_float_tracker.observe(receipt)
++    except Exception:
++        # Optional forecasting/state failure must not hide measured capacity
++        # or backup pressure. Treat only the float calculation as unknown.
++        receipt["storage_float"]={"status":"UNVERIFIED","groups":[],"history_scope":"UNAVAILABLE",
++                                  "state_operation":"UNVERIFIED","execution_effect":"NONE"}
++    receipt["database_read_only"]=True
++    # Optional operator-configured durable metadata can create a lock or
++    # small state file; never describe that as strictly read-only.
++    receipt["read_only"]=receipt["storage_float"]["state_operation"]=="NOT_WRITTEN"
++    if receipt["storage_float"]["status"]=="CRITICAL":
++        receipt["status"]="CRITICAL"
++    elif receipt["storage_float"]["status"]=="WARNING" and receipt["status"]!="CRITICAL":
++        receipt["status"]="WARNING"
++    return receipt
+ 
+ 
+ async def _send_capacity_alert(receipt):
+@@ -134,6 +155,10 @@
+     lines.append(f"Local backup completion: {receipt['backup_completion']['status']}; off-host restore not assessed.")
+     if estimate["headroom_bytes"] is not None:
+         lines.append(f"Available minus estimated guard: {estimate['headroom_bytes']/1e9:.2f} GB")
++    for group in receipt.get("storage_float",{}).get("groups",[]):
++        target=group["advisory_before_next_backup_bytes"]/1e9
++        deficit=group["bytes_needed_to_reach_advisory_target"]/1e9
++        lines.append(f"{'/'.join(group['paths'])}: advisory float {target:.2f} GB, deficit {deficit:.2f} GB")
+     lines.append("Check capacity and backup health before outage. No database or order change; no prune authorized.")
+     try:
+         async with asyncio.timeout(5):
+@@ -168,14 +193,24 @@
+             self._healthy_since=None
+             if severity not in {"WARNING","CRITICAL"}:
+                 return {"attempted":False,"sent":False,"reason":"capacity_unverified"}
+-            if severity in self._attempted or ("CRITICAL" in self._attempted and severity=="WARNING"):
++            if severity=="CRITICAL":
++                triggers={"CRITICAL"}
++            else:
++                triggers=set()
++                if receipt.get("storage_base_status",severity)=="WARNING":
++                    triggers.add("WARNING_BASE")
++                if receipt.get("storage_float",{}).get("status")=="WARNING":
++                    triggers.add("WARNING_FLOAT")
++                if not triggers:triggers.add("WARNING_BASE")
++            if (triggers<=self._attempted or ("CRITICAL" in self._attempted and severity=="WARNING")):
+                 return {"attempted":False,"sent":False,"reason":"episode_already_attempted"}
+-            self._attempted.add(severity)
++            pending=triggers-self._attempted
++            self._attempted.update(pending)
+             result=await _send_capacity_alert(receipt)
+             if not result["attempted"]:
+-                self._attempted.discard(severity)
+-            if severity not in self._logged or result["attempted"]:
+-                self._logged.add(severity)
++                self._attempted.difference_update(pending)
++            if not pending<=self._logged or result["attempted"]:
++                self._logged.update(pending)
+                 logger.log(logging.CRITICAL if severity=="CRITICAL" else logging.WARNING,
+                            "Storage pressure %s; notification=%s",severity,result["reason"])
+             return result
+@@ -197,7 +232,7 @@
+ async def check():
+     # One outstanding metadata read per process. A timed-out OS call cannot
+     # be cancelled reliably; do not stack new worker threads behind it.
+-    global _snapshot_task
++    global _snapshot_task,_last_float_log_hour
+     if _snapshot_task is None or _snapshot_task.done():
+         _snapshot_task=asyncio.create_task(asyncio.to_thread(_safe_snapshot))
+     try:
+@@ -206,5 +241,13 @@
+         receipt={"status":"UNKNOWN","reason":"capacity_read_unavailable","execution_effect":"NONE"}
+         receipt["notification"]=await _notifier.observe(receipt)
+         return receipt
++    if "storage_float" in receipt:
++        hour=receipt.get("observed_at","")[:13]
++        if hour and hour!=_last_float_log_hour:
++            _last_float_log_hour=hour
++            try:
++                import json
++                logger.info("STORAGE_FLOAT %s",json.dumps({"observed_at":receipt["observed_at"],**receipt["storage_float"]},separators=(",",":")))
++            except Exception:pass
+     receipt["notification"]=await _notifier.observe(receipt)
+     return receipt
+--- /dev/null
++++ b/backend/tests/test_storage_float_j179.py
+@@ -0,0 +1,214 @@
++"""Synthetic capacity paths/history and real tiny private filesystem state.
++No VPS, DB, broker, deletion or order activity.
++"""
++from datetime import datetime,timedelta,timezone
++from pathlib import Path
++from services import storage_float as sf,storage_watchdog as sw
++import json
++import os
++import pytest
++
++GB=1024**3
++BASE=datetime(2026,12,1,tzinfo=timezone.utc)
++
++def receipt(day,free=40,total=100,*,separate=False,backup_free=60,required=5,unknown=None):
++    d=2 if separate else 1
++    def row(device,free,total):
++        return {"device":device,"available_bytes":free*GB,"total_bytes":total*GB,"status":"OBSERVED"}
++    paths={"root":row(1,free,total),"postgres":row(1,free,total),"backup":row(d,backup_free if separate else free,total)}
++    if unknown:paths[unknown]={"status":"UNKNOWN"}
++    return {"paths":paths,"observed_at":(BASE+timedelta(days=day)).isoformat(),
++            "backup_estimate":{"required_bytes":required*GB},"postgres_scope":"DEFAULT_PARENT_NOT_CONFIRMED_DATADIR"}
++
++def by_path(packet,name):
++    return next(g for g in packet["groups"] if name in g["paths"])
++
++def test_shared_mount_float_is_not_summed_and_includes_next_dump():
++    r=sf.FloatTracker().observe(receipt(0,free=27,required=5))
++    g=by_path(r,"root")
++    assert r["status"]=="WARNING"
++    assert g["paths"]==["backup","postgres","root"] and len(r["groups"])==1
++    assert g["advisory_base_float_bytes"]==25*GB
++    # 5GiB guard = 2GiB recovery + 3GiB planned dump
++    assert g["advisory_before_next_backup_bytes"]==28*GB
++    assert g["bytes_needed_to_reach_advisory_target"]==GB
++    assert g["projected_post_dump_free_bytes"]==24*GB
++    assert g["target_is_lower_bound"] and g["scenario_days_to_existing_guard"] is None
++    assert r["automatic_reclaim"]=="NOT_AUTHORIZED"
++
++def test_separate_backup_mount_independent_target_and_min_read():
++    r=receipt(0,free=26,separate=True,backup_free=26)
++    r["paths"]["postgres"]["available_bytes"]-=GB
++    out=sf.FloatTracker().observe(r);root=by_path(out,"root");backup=by_path(out,"backup")
++    assert len(out["groups"])==2
++    assert root["available_bytes"]==25*GB
++    assert root["advisory_before_next_backup_bytes"]==25*GB and root["projected_backup_bytes"] is None
++    assert backup["advisory_before_next_backup_bytes"]==28*GB
++
++def test_seven_valid_daily_depletion_intervals_raise_target_and_estimate_runway():
++    t=sf.FloatTracker()
++    for i in range(8):r=t.observe(receipt(i,free=50-i))
++    g=by_path(r,"root")
++    assert g["history_sample_count"]==8
++    assert g["observed_worst_daily_net_depletion_bytes"]==GB
++    assert g["growth_buffer_bytes"]==7*GB
++    assert g["advisory_base_float_bytes"]==32*GB and g["advisory_before_next_backup_bytes"]==35*GB
++    assert g["scenario_days_to_advisory_target"]==8.0
++    assert g["scenario_days_to_existing_guard"]==38.0
++    assert not g["target_is_lower_bound"]
++
++@pytest.mark.parametrize("day,free,total,status",[
++    (10,40,100,"OBSERVATION_GAP_RESET"),(8,60,100,"FREE_SPACE_JUMP_RESET"),
++    (6,40,100,"CLOCK_UNVERIFIED"),(8,40,120,"NEW_OR_CHANGED_MOUNT"),
++])
++def test_gaps_cleanup_reversal_resize_withhold_growth(day,free,total,status):
++    t=sf.FloatTracker()
++    for i in range(8):t.observe(receipt(i,free=50-i))
++    r=t.observe(receipt(day,free=free,total=total));g=by_path(r,"root")
++    assert g["history_status"]==status
++    assert g["observed_worst_daily_net_depletion_bytes"] is None
++    assert g["target_is_lower_bound"]
++
++def test_zero_measured_depletion_not_infinite_runway():
++    t=sf.FloatTracker()
++    for i in range(8):r=t.observe(receipt(i,free=45))
++    g=by_path(r,"root")
++    assert g["observed_worst_daily_net_depletion_bytes"]==0
++    assert g["scenario_days_to_existing_guard"] is None
++    assert not g["target_is_lower_bound"]
++
++def test_malformed_same_device_totals_unknown():
++    r=receipt(0)
++    r["paths"]["postgres"]["total_bytes"]=101*GB
++    out=sf.FloatTracker().observe(r)
++    assert out["status"]=="UNVERIFIED" and not out["groups"]
++    assert out["unknown_paths"]==["backup","postgres","root"]
++
++def test_unknown_backup_does_not_make_root_unknown():
++    out=sf.FloatTracker().observe(receipt(0,unknown="backup"))
++    assert out["unknown_paths"]==["backup"]
++    assert by_path(out,"root")["advisory_base_float_bytes"]==25*GB
++    assert out["status"]=="UNVERIFIED"
++
++def test_hard_floor_kept_separate_from_advisory():
++    t=sf.FloatTracker()
++    low=by_path(t.observe(receipt(0,free=4)),"root")
++    assert low["status"]=="BELOW_BACKUP_GUARD"
++    assert low["hard_recovery_or_backup_guard_bytes"]==5*GB
++    assert low["advisory_before_next_backup_bytes"]==28*GB
++    critical=t.observe(receipt(1,free=1))
++    assert critical["status"]=="CRITICAL" and critical["execution_effect"]=="NONE"
++
++def test_real_private_state_survives_restart_and_only_daily_write(tmp_path):
++    p=tmp_path/"private";p.mkdir(mode=0o700)
++    for i in range(8):
++        t=sf.FloatTracker(sf.StateStore(p))
++        packet=t.observe(receipt(i,free=50-i))
++        assert packet["history_scope"]=="PRIVATE_DURABLE_STATE"
++        assert packet["state_operation"]=="SAVED_DAILY_SAMPLE"
++    state=p/sf.STATE_FILE
++    before=state.stat().st_mtime_ns
++    assert state.stat().st_mode & 0o077==0 and state.stat().st_size<=sf.MAX_STATE_BYTES
++    t=sf.FloatTracker(sf.StateStore(p))
++    result=t.observe(receipt(7+1/24,free=43))
++    g=by_path(result,"root")
++    assert g["history_sample_count"]==8 and g["observed_worst_daily_net_depletion_bytes"]==GB
++    assert result["state_operation"]=="READ_ONLY_OR_LOCK_FILE"
++    assert state.stat().st_mtime_ns==before
++    loaded=json.loads(state.read_text())
++    assert set(loaded)=={"version","groups"}
++
++def test_invalid_or_symlink_state_never_replaced(tmp_path):
++    p=tmp_path/"private";p.mkdir(mode=0o700)
++    target=p/"target";target.write_text("preserve")
++    state=p/sf.STATE_FILE;state.symlink_to(target)
++    result=sf.FloatTracker(sf.StateStore(p)).observe(receipt(0))
++    assert result["history_scope"]=="PRIVATE_STATE_UNAVAILABLE_PROCESS_ONLY"
++    assert target.read_text()=="preserve" and state.is_symlink()
++    state.unlink();state.write_text("invalid");state.chmod(0o600)
++    assert sf.FloatTracker(sf.StateStore(p)).observe(receipt(0))["history_scope"]=="PRIVATE_STATE_UNAVAILABLE_PROCESS_ONLY"
++    assert state.read_text()=="invalid"
++
++def test_state_directory_not_private_or_low_space_no_write(tmp_path):
++    p=tmp_path/"loose";p.mkdir(mode=0o755)
++    out=sf.FloatTracker(sf.StateStore(p)).observe(receipt(0))
++    assert out["history_scope"]=="PRIVATE_STATE_UNAVAILABLE_PROCESS_ONLY"
++    assert list(p.iterdir())==[]
++    p.chmod(0o700)
++    out=sf.FloatTracker(sf.StateStore(p)).observe(receipt(0,free=1))
++    assert out["history_scope"]=="LOW_SPACE_STATE_WRITE_SKIPPED_PROCESS_ONLY"
++    assert list(p.iterdir())==[]
++
++def test_no_configured_state_never_writes(tmp_path):
++    t=sf.FloatTracker()
++    r=t.observe(receipt(0))
++    assert r["history_scope"]=="UNCONFIGURED_PROCESS_ONLY"
++    assert list(tmp_path.iterdir())==[]
++
++def test_unknown_old_mount_never_persists_duplicate_path_after_device_change(tmp_path):
++    p=tmp_path/"private";p.mkdir(mode=0o700)
++    t=sf.FloatTracker(sf.StateStore(p))
++    t.observe(receipt(0))
++    r=receipt(1,unknown="backup")
++    r["paths"]["root"]["device"]=3;r["paths"]["postgres"]["device"]=3
++    outcome=t.observe(r)
++    assert outcome["history_scope"]=="PRIVATE_DURABLE_STATE"
++    state=json.loads((p/sf.STATE_FILE).read_text())
++    assert list(state["groups"])==["3"] and state["groups"]["3"]["paths"]==["postgres","root"]
++
++def test_malformed_state_extra_fields_preserved_not_replaced(tmp_path):
++    p=tmp_path/"private";p.mkdir(mode=0o700)
++    state=p/sf.STATE_FILE
++    raw=json.dumps({"version":1,"groups":{},"unknown_fixture_value":"PRESERVE"})
++    state.write_text(raw);state.chmod(0o600)
++    result=sf.FloatTracker(sf.StateStore(p)).observe(receipt(0))
++    assert result["history_scope"]=="PRIVATE_STATE_UNAVAILABLE_PROCESS_ONLY"
++    assert state.read_text()==raw
++
++def test_malformed_receipt_and_unknown_status_unverified():
++    assert sf.FloatTracker().observe([])["status"]=="UNVERIFIED"
++    r=receipt(0);r["paths"]["root"]["status"]="UNKNOWN"
++    result=sf.FloatTracker().observe(r)
++    assert "root" in result["unknown_paths"] and result["status"]=="UNVERIFIED"
++
++def test_current_path_backup_guard_unknown_never_optimistic_after_complete_history():
++    t=sf.FloatTracker()
++    for i in range(8):
++        r=receipt(i,free=60-i,unknown="backup")
++        v=t.observe(r)
++    g=by_path(v,"root")
++    assert g["observed_worst_daily_net_depletion_bytes"]==GB and g["target_is_lower_bound"]
++    assert g["projected_backup_bytes"] is None
++
++def test_headroom_target_exceeds_volume_is_capacity_problem_not_permission():
++    t=sf.FloatTracker()
++    out=t.observe(receipt(0,free=20,total=50,required=45))
++    g=by_path(out,"root")
++    assert g["status"]=="BELOW_BACKUP_GUARD" # existing guard has priority
++    assert g["advisory_before_next_backup_bytes"]>g["total_bytes"]
++    assert out["automatic_reclaim"]=="NOT_AUTHORIZED" and out["execution_effect"]=="NONE"
++
++@pytest.mark.asyncio
++async def test_new_float_breach_alerts_even_when_backup_warning_already_sent(monkeypatch):
++    from unittest.mock import AsyncMock
++    n=sw.CapacityNotifier()
++    sender=AsyncMock(return_value={"attempted":True,"sent":True,"reason":"sent"})
++    monkeypatch.setattr(sw,"_send_capacity_alert",sender)
++    base={"status":"WARNING","storage_base_status":"WARNING","storage_float":{"status":"OBSERVED"}}
++    await n.observe(base);await n.observe(base)
++    breach={**base,"storage_float":{"status":"WARNING"}}
++    await n.observe(breach);await n.observe(breach);await n.observe(base)
++    assert sender.await_count==2
++    await n.observe({"status":"CRITICAL","storage_base_status":"CRITICAL","storage_float":{"status":"WARNING"}})
++    assert sender.await_count==3
++
++def test_float_optional_fault_does_not_erase_critical_capacity(monkeypatch,tmp_path):
++    from types import SimpleNamespace
++    from unittest.mock import Mock
++    from services import backup_health
++    monkeypatch.setattr(sw,"_float_tracker",SimpleNamespace(observe=Mock(side_effect=RuntimeError("fixture failure"))))
++    monkeypatch.setattr(sw.os,"statvfs",lambda p:SimpleNamespace(f_frsize=GB,f_blocks=100,f_bfree=1,f_bavail=1,f_files=100,f_ffree=80,f_favail=80))
++    monkeypatch.setattr(backup_health,"status",lambda **kw:{"ok":True,"status":"RECENT"})
++    out=sw.snapshot(root=tmp_path,backup=tmp_path,postgres=tmp_path)
++    assert out["status"]=="CRITICAL" and out["paths"]["root"]["available_bytes"]==GB
++    assert out["storage_float"]["status"]=="UNVERIFIED" and out["backup_completion"]["status"]=="RECENT"
+--- a/deploy/vps/README.md
++++ b/deploy/vps/README.md
+@@ -108,6 +108,51 @@
+ memory or service telemetry is unavailable. Do not enable services or modify
+ retention from this read-only check.
+ 
++## Adaptive storage float (review candidate)
++
++The minute-level capacity watchdog's advisory float is calculated separately
++for each measured device, never by adding paths on one mount. The base
++target is the larger of 25% of total filesystem bytes or the existing 2 GiB
++recovery reserve, plus seven days of the highest observed daily **net
++filesystem depletion** when eight continuous daily samples are present.
++The backup destination additionally includes the estimated next dump
++(1.25x the newest-three maximum); the existing hard backup guard is unchanged.
++A missing forecast or backup estimate makes the displayed target a lower
++bound. The pre-dump target is deliberately conservative and can exceed
++capacity; it is an advisory capacity planning signal, **not a new gate**.
++
++The forecast excludes clock reversals and resets after a device/capacity
++change, a daily gap, or a substantial increase in free space. It is not
++database-only growth or a guarantee. Zero measured depletion is not infinite
++runway. A partially observed path is not healthy simply because another
++volume has available blocks. The watchdog logs one hourly capacity float
++receipt and alerts through the existing ops-alert policy on a target deficit.
++It cannot maintain physical free space by itself; no active data/WAL,
++backups, logs, or trade controls are touched.
++
++By default the daily observation ring is process-local. To survive app
++restart, an operator may explicitly provision an **existing private**
++absolute directory with mode 0700 owned by the service user and set
++`CASE_CAPITAL_STORAGE_FLOAT_STATE_DIR` for the application. The state and
++lock files contain no payloads, paths, credentials, or account information.
++The file is bounded to 16 KiB, locked, validated and atomically replaced
++only when a daily observation changes. Invalid state and symlinks are
++preserved rather than overwritten. Low-space conditions skip persistence;
++unknown or unavailable durable state is reported as process-only. No
++directory is created automatically. If the app itself is down, external host
++monitoring is still required. Configure `CASE_CAPITAL_POSTGRES_DATA_DIR`
++only when the actual local data directory has been confirmed.
++
++A verified private independent backup destination and isolated restore
++test remain prerequisites to automated relocation, and a separate
++operator-approved retention policy is needed before disposing of any source
++dump. Never prune unknown history, delete PostgreSQL files, run large
++maintenance rewrites without headroom, or suppress critical position
++protection to meet the float target. When the advisory target cannot be met,
++verify off-host copies or increase capacity rather than inventing a safe
++deletion. The existing backup guard, not this advisory target, decides
++whether the current backup job has sufficient recovery reserve.
++
+ ## One-shot update deploy
+ 
+ Use this when the code has already been pushed and you want one clean VPS
+--- a/deploy/vps/cloud.env.example
++++ b/deploy/vps/cloud.env.example
+@@ -3,6 +3,11 @@
+ POSTGRES_ENABLED=true
+ POSTGRES_DSN=postgresql://casecapital:CHANGE_ME@127.0.0.1:5432/casecapital
+ POSTGRES_POOL_MAX=5
++# Optional, only after operator verifies the actual local data path:
++# CASE_CAPITAL_POSTGRES_DATA_DIR=/operator/verified/postgres-data
++# Optional existing absolute directory owned by the application service user,
++# mode 0700, for tiny durable capacity observations (not backups or credentials).
++# CASE_CAPITAL_STORAGE_FLOAT_STATE_DIR=/operator/private/storage-float-state
+ EXECUTION_GATE_TRUTH_TIMEOUT_SECONDS=18
+ EXECUTION_GATE_REFRESH_FALLBACK_SECONDS=1800
+ CORS_ORIGINS=http://YOUR_SERVER_IP,https://YOUR_DOMAIN
