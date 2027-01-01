@@ -1,0 +1,18 @@
+# J159 — retained equity price-return quality and deterministic test gate (review only)
+
+Extends exact J158 (1038 paths, source SHA-256 3608853884efa28d401dc1b7d9ac09adbb285f63a33661c9b96de061d880d3eb). Apply in ordered review chain. No deployment or changes to live strategy/PM learning/order logic.
+
+## Proven defects and scope
+Actual retained ledger producer computes (positive stock close / positive entry - 1) * 100. A price return below −100% is impossible for this series. It is not a leveraged or actual account P/L metric. J158 accepted impossible finite losses as measured; actual offline ASGI mixed nine-decision case went from 7 to 4 valid measured display outcomes, with all nine decisions retained. Independent 7-day research retained four valid results; different horizons do not silently substitute for each other. The fixture includes −100% full-loss, measured 0%, +450% uncapped upside, missing and malformed data; valid cases preserved. The original preferred non-null 30/7/90 horizon order stays the same. Invalid preferred horizon is withheld instead of falling back to another horizon. Each return quality status and per-horizon count is explicit. No arbitrary upper return cap. Shared learning/producer unchanged; no extra join/provider reads. 
+Mounted PM sandbox reconciles return quality counts, joins and sample status; invalid or mismatched receipt cannot certify aggregate stock/exit/capital results, and even legacy impossible sample returns are not displayed as numeric outcomes. Corrected stock outcomes differ from hypothetical close-only model and actual fills.
+
+## Regression-gate issue independently reproduced
+At January rollover, the existing Pharma stale-response test selected January even though already selected, giving one calendar GET instead of the two expected by the test. Exact untouched J158 baseline reproduces 24 passed/1 failed. Test-only correction selects two different months relative to mounted selection, asserts both exact month requests, only calendar route, abort and last response. No Pharma runtime change. Generic extreme numeric research arithmetic test unchanged; actual equity endpoint regression expectation changed only for physically impossible negative price return, preserving valid extreme positive research result.
+
+## Verification
+- Actual ASGI baseline 2 expected failures; focused 67/67 passed. Full offline backend 5957 passed,16 skipped,157 deselected,128 subtests. Full BE tested exact pre-gate source; independently verified only subsequent changed byte path is frontend Pharma test, backend source identical. Python compile passed.
+- Final 1669/1669 mounted frontend assertions,79 suites,16 shards, optimized build54 assets. Node24.24.0/Router7.18.5. First gate's unrelated failure and J158 baseline retained in evidence; final full suite rerun.
+- 1040 source files SHA-256 0dbce8019a83d78600444515601b479985a4e9972745daa52a9fbe79ccd82991, independent changed-path apply against exact J157+immutable J158 overlay equals complete candidate manifest.
+- Immutable patch c8a1ed30bb050ba9364d872f43910546d3d1ec55, blob f5ba25853b0f5bde266684290c94b64a8db925b2, SHA-256 ae576b79a3433325ddda26898c36bda4f69820840d54e6b8cff3ff3649e8c4c8. Actual synthetic ASGI fixture SHA d611213f0fb1875aebfbce8a99a75dc76a983a33b19e5e99b7aaf7cc2ca854d5.
+- Evidence archive SHA fbb81eb03ac76bb752ec21d72f0e90565193c69c24fd48e7cc5e64d5725d47c9; BE log 8cee3516675dcc989a2074535889fa55ca1eeb439ef1500a7b60d4c5a5d172c0, FE archive 6074227aa68825989ede1ec51dd7531787e83db47a6783aa8ca29913a812e9c5, build log f1581a7dce30db86e712d96e1af408e836a5bd8338cd6b45182f608dbd2f4d23.
+- No new speed or profitability claim; no physical browser, isolated actual PostgreSQL, or live deployment verification.
