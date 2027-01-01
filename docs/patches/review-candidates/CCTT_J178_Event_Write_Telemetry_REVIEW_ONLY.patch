@@ -1,0 +1,750 @@
+--- /dev/null
++++ b/backend/services/event_write_metrics.py
+@@ -0,0 +1,250 @@
++"""Process-local bounded aggregate telemetry for the existing PostgreSQL journal.
++
++Observe the UTF-8 length of the *already serialized* parameter, not physical
++PostgreSQL storage. No payload, natural key, ticker, or value is retained; no
++SQL, file or provider write. An event is counted committed only after both
++statement acknowledgement and the containing context's successful exit.
++"""
++from __future__ import annotations
++from collections import Counter
++from datetime import datetime, timezone
++import json
++import logging
++import os
++import re
++from threading import Lock
++import uuid
++
++logger=logging.getLogger(__name__)
++KNOWN_COLLECTIONS=frozenset({
++    "tf_trades","execution_intents","scan_results","data_truth_snapshots","strategy_screeners_attempts",
++    "strategy_screeners","strategy_screeners_history","telegram_outbound_guard","execution_funnel_cycles",
++    "execution_funnel_events","activity_log","bot_state","options_desk_candidates","options_desk_candidate_history",
++    "options_desk_trades","options_desk_orders","pm_decisions","portfolio_manager_history","pm_ratchet_events",
++    "tf_journal","tf_phase_outcomes","tf_queued_orders","strategy_observations","signal_performance",
++    "options_desk_risk_checks","options_mark_audits","ll_tickets","qc_events","schedule_control_runs",
++    "pharma_pdufa","pharma_pm_decisions","pharma_active_plays","pharma_track_record","kronos_forecasts",
++    "kronos_prediction_audits","telegram_reports","price_cache","public_trade_learning",
++})
++NOISE=frozenset({"pm_last_ratchet_check","last_checked_at","last_quote_at","last_reconciled_at","updated_at"})
++SYNC=frozenset({"last_synced_at"})
++VERIFY=frozenset({"protective_order_checked_at","protective_order_verified_at"})
++MARK=frozenset({"pm_last_ratchet_reference","pm_last_ratchet_mark","pm_last_ratchet_price_basis","pm_last_ratchet_source",
++                "pm_ratchet_reference","pm_ratchet_mark","pm_ratchet_reference_price","pm_ratchet_mark_price",
++                "pm_ratchet_quote_source","quote_source","current_price","last_price","mark_price"})
++BUSINESS=frozenset({"current_stop","pm_active_stop","peak_price_since_entry","pm_ratchet_level",
++    "status","qty","quantity","qty_remaining","remaining_qty","filled_qty","fill_price","client_order_id","order_id",
++    "protective_order_id","protective_order_status","protective_order_error","protective_order_qty",
++    "protective_order_missing","protective_order_fill","protective_poll_unverified","protective_order_terms",
++    "exit_order_id","broker_base","entry_price","exit_price",
++    "realized_pnl","realized_pct","exit_reason","position_absent","error","failure_reason",
++})
++FIELDS=NOISE|SYNC|VERIFY|MARK|BUSINESS
++CLASSES=frozenset({"IDENTICAL","EXISTING_NOISE_ONLY","SYNC_ONLY","VERIFICATION_TIMESTAMP_ONLY",
++                   "MARK_REFERENCE_ONLY","BUSINESS_OR_UNKNOWN","UNCLASSIFIED"})
++_MISSING=object()
++
++
++def _clock():
++    return datetime.now(timezone.utc).isoformat()
++
++
++def _collection(value):
++    return value if isinstance(value,str) and value in KNOWN_COLLECTIONS else "OTHER"
++
++
++def _size(raw):
++    if not isinstance(raw,str):
++        raise ValueError("serialized journal parameter unavailable")
++    return len(raw) if raw.isascii() else len(raw.encode("utf-8"))
++
++
++def classify_trade(before,after):
++    """Diagnostic label only; does not replace the existing history predicate."""
++    try:
++        if not isinstance(before,dict) or not isinstance(after,dict):
++            raise ValueError
++        changed={k for k in before.keys()|after.keys() if before.get(k,_MISSING)!=after.get(k,_MISSING)}
++        counts=Counter(k if isinstance(k,str) and k in FIELDS else "OTHER" for k in changed)
++        if not changed: kind="IDENTICAL"
++        elif changed<=NOISE: kind="EXISTING_NOISE_ONLY"
++        elif changed<=NOISE|SYNC: kind="SYNC_ONLY"
++        elif changed<=NOISE|SYNC|VERIFY: kind="VERIFICATION_TIMESTAMP_ONLY"
++        elif changed<=NOISE|SYNC|VERIFY|MARK: kind="MARK_REFERENCE_ONLY"
++        else: kind="BUSINESS_OR_UNKNOWN"
++        return kind,counts
++    except Exception:
++        return "UNCLASSIFIED",Counter()
++
++
++class Meter:
++    def __init__(self):
++        self._lock=Lock()
++        self.process_start_id=uuid.uuid4().hex
++        self.started_at=_clock()
++        self.interval_started_at=self.started_at
++        self.sequence=0
++        self.dropped_intervals=0
++        self.events={}
++        self.trade=Counter()
++        self.fields=Counter()
++        self.classes={}
++        self.metric_errors=0
++
++    def merge(self,attempts,acknowledged,no_events,trade,fields,classes,failed,gaps):
++        """Pure in-memory accumulation. Call only from scope exit."""
++        with self._lock:
++            self.metric_errors += gaps
++            for (collection,kind),(attempt_count,_) in attempts.items():
++                ack_count,ack_bytes=acknowledged.get((collection,kind),(0,0))
++                bucket=self.events.setdefault(collection,Counter())
++                bucket["attempts"]+=attempt_count
++                if failed:
++                    bucket["failed_or_commit_unverified"]+=attempt_count
++                else:
++                    bucket["committed"]+=ack_count
++                    bucket["serialized_utf8_bytes"]+=ack_bytes
++                    bucket["confirmed_no_event"]+=no_events.get((collection,kind),0)
++                    bucket["ack_unverified"]+=attempt_count-ack_count-no_events.get((collection,kind),0)
++                    if collection=="tf_trades":
++                        lane=self.classes.setdefault(kind,Counter())
++                        lane["committed_events"]+=ack_count
++                        lane["serialized_utf8_bytes"]+=ack_bytes
++            self.trade["attempts"]+=trade.get("attempts",0)
++            if failed:
++                self.trade["failed_or_commit_unverified"]+=trade.get("attempts",0)
++            else:
++                self.trade.update({k:v for k,v in trade.items() if k!="attempts"})
++                self.fields.update(fields)
++                for kind,count in classes.items():
++                    self.classes.setdefault(kind,Counter())["snapshot_updates"]+=count
++
++    def flush(self):
++        """One aggregate receipt, never a per-event message or DB write."""
++        with self._lock:
++            self.sequence+=1
++            now=_clock()
++            release=os.environ.get("CASE_CAPITAL_RELEASE_SHA","")
++            if not re.fullmatch(r"[0-9a-fA-F]{7,64}",release): release=None
++            receipt={"version":1,"process_start_id":self.process_start_id,"process_started_at":self.started_at,
++                     "interval_start":self.interval_started_at,"interval_end":now,"sequence":self.sequence,
++                     "release":release,"dropped_intervals":self.dropped_intervals,
++                     "basis":"ACKNOWLEDGED_COMMITTED_RUNTIME_EVENT_SERIALIZED_JSON_UTF8_NOT_DISK_BYTES",
++                     "scope":"CURRENT_PROCESS_ONLY; maintenance and other processes not included",
++                     "trade_snapshot_scope":"LOCKED_AND_GENERIC_TF_TRADE_WRITE_PATHS_ENTERED",
++                     "events":{k:dict(v) for k,v in self.events.items()},"trade_snapshots":dict(self.trade),
++                     "trade_change_classes":{k:dict(v) for k,v in self.classes.items()},
++                     "trade_changed_field_counts":dict(self.fields),"metric_errors":self.metric_errors}
++            self.events={};self.trade=Counter();self.fields=Counter();self.classes={};self.metric_errors=0
++            self.interval_started_at=now
++            return receipt
++
++
++_meter=Meter()
++
++
++def _reset_child_meter():
++    global _meter
++    _meter=Meter()
++
++
++# Preloaded worker processes must not share an inherited interval identity.
++if hasattr(os,"register_at_fork"):
++    os.register_at_fork(after_in_child=_reset_child_meter)
++
++
++class Scope:
++    """Transaction-local counters; place FIRST in async with so it exits LAST."""
++    def __init__(self):
++        self.attempts={};self.acknowledged={};self.trade=Counter();self.fields=Counter();self.no_events=Counter()
++        self.classes=Counter();self.gaps=0;self.sequence=0;self.completed=set()
++
++    async def __aenter__(self):
++        return self
++
++    def attempt(self,collection,raw,kind="UNCLASSIFIED"):
++        try:
++            identity=(_collection(collection),kind if kind in CLASSES else "UNCLASSIFIED")
++            size=_size(raw)
++            count,total=self.attempts.get(identity,(0,0))
++            self.attempts[identity]=(count+1,total+size)
++            self.sequence+=1
++            return self.sequence,identity,size
++        except Exception:
++            self.gaps+=1
++            return None
++
++    def no_event(self,token):
++        try:
++            if token is None:return
++            serial,key,_=token
++            if serial in self.completed:
++                self.gaps+=1;return
++            self.completed.add(serial)
++            self.no_events[key]+=1
++        except Exception:self.gaps+=1
++
++    def acknowledged_event(self,token,status):
++        try:
++            if token is None or not (status is True or status=="INSERT 0 1"):
++                return
++            serial,key,size=token
++            # Refuse double acknowledgement rather than invent extra events.
++            if serial in self.completed:
++                self.gaps+=1
++                return
++            self.completed.add(serial)
++            count,total=self.acknowledged.get(key,(0,0))
++            self.acknowledged[key]=(count+1,total+size)
++        except Exception:
++            self.gaps+=1
++
++    def trade_attempt(self,collection):
++        if collection=="tf_trades":
++            self.trade["attempts"]+=1
++
++    def trade_observed(self,collection,kind,fields=None,*,outcome,suppressed=False):
++        if collection!="tf_trades":
++            return
++        try:
++            if outcome not in {"acknowledged","no_change","no_match","ack_unverified","duplicate"}:
++                raise ValueError
++            self.trade[outcome]+=1
++            if outcome=="acknowledged":
++                self.classes[kind if kind in CLASSES else "UNCLASSIFIED"]+=1
++                self.fields.update({k:v for k,v in (fields or {}).items() if k in FIELDS or k=="OTHER"})
++                if suppressed:self.trade["history_suppressed"]+=1
++        except Exception:
++            self.gaps+=1
++
++    async def __aexit__(self,exc_type,exc,tb):
++        if not self.attempts and not self.trade and not self.gaps:
++            return False
++        try:
++            _meter.merge(self.attempts,self.acknowledged,self.no_events,self.trade,self.fields,self.classes,exc_type is not None,self.gaps)
++        except Exception:
++            # Observability must not affect a committed business operation.
++            try:
++                with _meter._lock:_meter.metric_errors+=1
++            except Exception: pass
++        return False
++
++
++def scope():
++    return Scope()
++
++
++async def publish_interval():
++    receipt=_meter.flush()
++    try:
++        if not logger.isEnabledFor(logging.INFO):
++            with _meter._lock:_meter.dropped_intervals+=1
++            receipt["log_status"]="INFO_LEVEL_DISABLED"
++            return receipt
++        # A handler can silently drop logs: only the attempt is observed.
++        receipt["log_status"]="ATTEMPTED_NOT_INDEPENDENTLY_VERIFIED"
++        logger.info("PG_EVENT_WRITE_METRICS %s",json.dumps(receipt,separators=(",",":"),sort_keys=True))
++    except Exception:
++        with _meter._lock:_meter.dropped_intervals+=1
++        receipt["log_status"]="LOG_ATTEMPT_FAILED"
++    return receipt
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -15,6 +15,8 @@
+ from datetime import date, datetime, timezone
+ from decimal import Decimal
+ from typing import Any, Iterable
++
++from . import event_write_metrics as event_metrics
+ 
+ try:
+     import asyncpg
+@@ -806,7 +808,7 @@
+         pool = _pool
+         created = _telegram_guard_clock(clean["created_at"])
+         raw = json.dumps(clean, default=_json_default)
+-        async with pool.acquire() as conn, conn.transaction():
++        async with event_metrics.scope() as meter, pool.acquire() as conn, conn.transaction():
+             await conn.execute("select pg_advisory_xact_lock($1::bigint)", _telegram_guard_lock(key))
+             row = await conn.fetchrow(
+                 "select payload from cc_collection_snapshots where collection=$1 and doc_key=$2 for update",
+@@ -833,9 +835,11 @@
+                     self.name, key, raw)
+                 if status != "INSERT 0 1":
+                     return "CONFLICT"
++            token = meter.attempt(self.name,raw)
+             event = await conn.execute(
+                 "insert into cc_events(collection, natural_key, event_type, source, occurred_at, payload) "
+                 "values($1,$2,$3,$4,$5,$6::jsonb)", self.name, key, "upsert", "case-capital", occurred_at(clean), raw)
++            meter.acknowledged_event(token,event)
+             if event != "INSERT 0 1":
+                 raise RuntimeError("Telegram guard event unacknowledged")
+         return "CLAIMED"
+@@ -850,7 +854,7 @@
+         if not await init_schema() or _pool is None:
+             raise RuntimeError("Telegram guard storage unavailable")
+         pool = _pool
+-        async with pool.acquire() as conn, conn.transaction():
++        async with event_metrics.scope() as meter, pool.acquire() as conn, conn.transaction():
+             await conn.execute("select pg_advisory_xact_lock($1::bigint)", _telegram_guard_lock(key))
+             row = await conn.fetchrow(
+                 "select payload from cc_collection_snapshots where collection=$1 and doc_key=$2 for update",
+@@ -875,9 +879,11 @@
+                 self.name, key, raw)
+             if status != "UPDATE 1":
+                 raise RuntimeError("Telegram guard finalization unacknowledged")
++            token = meter.attempt(self.name,raw)
+             event = await conn.execute(
+                 "insert into cc_events(collection, natural_key, event_type, source, occurred_at, payload) "
+                 "values($1,$2,$3,$4,$5,$6::jsonb)", self.name, key, "upsert", "case-capital", occurred_at(clean), raw)
++            meter.acknowledged_event(token,event)
+             if event != "INSERT 0 1":
+                 raise RuntimeError("Telegram guard event unacknowledged")
+         return "FINALIZED"
+@@ -1323,7 +1329,8 @@
+         if self.name in {"scan_results", "data_truth_snapshots"}:
+             try:
+                 raw = json.dumps(clean, default=_json_default)
+-                async with _pool.acquire() as conn:
++                async with event_metrics.scope() as meter, _pool.acquire() as conn:
++                    token = meter.attempt(self.name,raw)
+                     result = await conn.execute(
+                         """
+                         with inserted as (
+@@ -1337,6 +1344,10 @@
+                         """,
+                         self.name, key, raw, occurred_at(clean),
+                     )
++                    if result == "INSERT 0 0":
++                        meter.no_event(token)
++                    else:
++                        meter.acknowledged_event(token,result)
+                 if result == "INSERT 0 0":
+                     return PostgresResult(inserted_id=None, duplicate=True)
+                 if result != "INSERT 0 1":
+@@ -1348,7 +1359,8 @@
+                 _last_error = database_failure_reason(exc)
+                 raise RuntimeError(_last_error) from exc
+         try:
+-            async with _pool.acquire() as conn:
++            async with event_metrics.scope() as meter, _pool.acquire() as conn:
++                meter.trade_attempt(self.name)
+                 result = await conn.execute(
+                     """
+                     insert into cc_collection_snapshots(collection, doc_key, payload, updated_at)
+@@ -1357,6 +1369,7 @@
+                     """,
+                     self.name, key, json.dumps(clean, default=_json_default),
+                 )
++                meter.trade_observed(self.name,"UNCLASSIFIED",outcome="acknowledged" if result=="INSERT 0 1" else "duplicate" if result=="INSERT 0 0" else "ack_unverified")
+             if not result.endswith("1"):
+                 return PostgresResult(inserted_id=None, duplicate=True)
+             await write_event(self.name, clean, natural_key=key, event_type="insert")
+@@ -1399,7 +1412,7 @@
+         source_at = _strategy_source_clock(packet)
+         packet["qualification_scan_scope"] = "OBSERVED" if source_at else "UNVERIFIED"
+         history_key = f"strategy:{source_at.isoformat() if source_at else 'unknown:'+str(generation)}"
+-        async with _pool.acquire() as conn, conn.transaction():
++        async with event_metrics.scope() as meter, _pool.acquire() as conn, conn.transaction():
+             # The counter row exists before qualification; locking it serializes
+             # concurrent publishing even when the latest/history row is absent.
+             counter = await conn.fetchval("""
+@@ -1465,12 +1478,15 @@
+             event.update(history_key=history_key, retained_latest=latest, retained_history=history,
+                          candidate_count=len(packet.get("candidates") or []),
+                          payload_sha256=hashlib.sha256(canonical.encode("utf-8")).hexdigest())
+-            await conn.execute("""
++            raw_event=json.dumps(normalize_json(event), default=_json_default)
++            token=meter.attempt("strategy_screeners_attempts",raw_event)
++            status=await conn.execute("""
+                 insert into cc_events(collection,natural_key,event_type,source,occurred_at,payload)
+                 values($1,$2,$3,$4,$5,$6::jsonb)
+                 """, "strategy_screeners_attempts", f"{history_key}:attempt:{generation}",
+                 "qualification_attempt", "case-capital", occurred_at(event),
+-                json.dumps(normalize_json(event), default=_json_default))
++                raw_event)
++            meter.acknowledged_event(token,status)
+         return {"latest": latest, "history": history}
+ 
+     async def begin_combo_generation(self, packet: dict[str, Any]) -> None:
+@@ -1547,17 +1563,20 @@
+             raise RuntimeError(_last_error or "Postgres trade update failed")
+         key = doc_key(self.name, existing)
+         try:
+-            async with _pool.acquire() as conn, conn.transaction():
++            async with event_metrics.scope() as meter, _pool.acquire() as conn, conn.transaction():
++                meter.trade_attempt(self.name)
+                 row = await conn.fetchrow(
+                     "select payload from cc_collection_snapshots where collection=$1 and doc_key=$2 for update",
+                     self.name, key,
+                 )
+                 if row is None:
++                    meter.trade_observed(self.name,"UNCLASSIFIED",outcome="no_match")
+                     return PostgresResult(matched_count=0, modified_count=0, upserted_id=None)
+                 latest = row["payload"]
+                 if isinstance(latest, str):
+                     latest = json.loads(latest)
+                 if not isinstance(latest, dict) or not _matches(latest, query):
++                    meter.trade_observed(self.name,"UNCLASSIFIED",outcome="no_match")
+                     return PostgresResult(matched_count=0, modified_count=0, upserted_id=None)
+                 if doc_key(self.name, latest) != key:
+                     raise RuntimeError("Trade row identity changed")
+@@ -1583,6 +1602,7 @@
+                 if doc_key(self.name, updated) != key:
+                     raise RuntimeError("Locked row natural key changed")
+                 if latest == updated:
++                    meter.trade_observed(self.name,"IDENTICAL",outcome="no_change")
+                     return PostgresResult(matched_count=1, modified_count=0, upserted_id=None)
+                 clean = normalize_json(updated)
+                 raw = json.dumps(clean, default=_json_default)
+@@ -1592,11 +1612,16 @@
+                 )
+                 if status != "UPDATE 1":
+                     raise RuntimeError("Trade row update was not acknowledged")
+-                if _record_update_event(self.name, latest, updated):
+-                    await conn.execute(
++                event_needed=_record_update_event(self.name, latest, updated)
++                kind,fields=event_metrics.classify_trade(latest,updated) if self.name=="tf_trades" else ("UNCLASSIFIED",None)
++                meter.trade_observed(self.name,kind,fields,outcome="acknowledged",suppressed=not event_needed)
++                if event_needed:
++                    token=meter.attempt(self.name,raw,kind)
++                    event_status=await conn.execute(
+                         "insert into cc_events(collection, natural_key, event_type, source, occurred_at, payload) values($1,$2,$3,$4,$5,$6::jsonb)",
+                         self.name, key, "upsert", "case-capital", occurred_at(updated), raw,
+                     )
++                    meter.acknowledged_event(token,event_status)
+             _last_error = None
+             return PostgresResult(matched_count=1, modified_count=1, upserted_id=None)
+         except Exception as exc:
+@@ -1617,7 +1642,7 @@
+         try:
+             if not await init_schema() or _pool is None:
+                 return _manual_settlement_rejected(ticket_id, "settlement_storage_unavailable")
+-            async with _pool.acquire() as conn, conn.transaction():
++            async with event_metrics.scope() as meter, _pool.acquire() as conn, conn.transaction():
+                 row = await conn.fetchrow("select payload from cc_collection_snapshots where collection=$1 and doc_key=$2 for update",
+                                           self.name, ticket_id)
+                 if row is None:
+@@ -1636,8 +1661,10 @@
+                 if status != "UPDATE 1":
+                     raise RuntimeError("Manual paper settlement did not acknowledge exact row")
+                 if _record_update_event(self.name, latest, updated):
++                    token=meter.attempt(self.name,raw)
+                     event_status = await conn.execute("insert into cc_events(collection, natural_key, event_type, source, occurred_at, payload) values($1,$2,$3,$4,$5,$6::jsonb)",
+                                                       self.name, ticket_id, "upsert", "case-capital", occurred_at(updated), raw)
++                    meter.acknowledged_event(token,event_status)
+                     if event_status != "INSERT 0 1":
+                         raise RuntimeError("Manual paper settlement event was not acknowledged")
+             return {"ok": True, "ticket_id": ticket_id, **update}
+@@ -1890,7 +1917,7 @@
+             raise RuntimeError("execution_funnel_storage_unavailable")
+         lock_key = int.from_bytes(hashlib.sha256(("execution-funnel:" + cycle_id).encode()).digest()[:8],
+                                   "big", signed=True)
+-        async with _pool.acquire() as conn, conn.transaction():
++        async with event_metrics.scope() as meter, _pool.acquire() as conn, conn.transaction():
+             # Same logical cycle is serialized even before a row exists.
+             await conn.execute("select pg_advisory_xact_lock($1::bigint)", lock_key)
+             retained = await conn.fetch("""
+@@ -1953,6 +1980,8 @@
+             for start in range(0, len(records), _FUNNEL_WRITE_BATCH):
+                 batch = records[start:start + _FUNNEL_WRITE_BATCH]
+                 expected = {(collection, key) for collection, key, _ in batch}
++                raw_batch=[json.dumps(r[2], default=_json_default) for r in batch]
++                tokens=[meter.attempt(row[0],raw) for row,raw in zip(batch,raw_batch)]
+                 inserted = await conn.fetch("""
+                     with incoming as (
+                         select * from unnest($1::text[], $2::text[], $3::text[], $4::timestamptz[])
+@@ -1969,11 +1998,13 @@
+                     from snapshots s join incoming i using(collection, doc_key)
+                     returning collection, natural_key
+                     """, [r[0] for r in batch], [r[1] for r in batch],
+-                    [json.dumps(r[2], default=_json_default) for r in batch],
++                    raw_batch,
+                     [occurred_at(r[2]) for r in batch])
+                 acknowledged = {(row["collection"], row["natural_key"]) for row in inserted}
+                 if len(inserted) != len(batch) or acknowledged != expected:
+                     raise RuntimeError("execution_funnel_cycle_write_conflict")
++                for token in tokens:
++                    meter.acknowledged_event(token,True)
+         return {"status": "COMMITTED", "cycle_id": cycle_id, "event_count": len(events),
+                 "writes": len(records), "basis": "atomic_snapshot_and_audit_event"}
+ 
+@@ -2320,8 +2351,10 @@
+     assert _pool is not None
+     clean = normalize_json(payload)
+     try:
+-        async with _pool.acquire() as conn:
+-            await conn.execute(
++        async with event_metrics.scope() as meter, _pool.acquire() as conn:
++            raw=json.dumps(clean, default=_json_default)
++            token=meter.attempt(collection,raw)
++            status=await conn.execute(
+                 """
+                 insert into cc_events(collection, natural_key, event_type, source, occurred_at, payload)
+                 values($1, $2, $3, $4, $5, $6::jsonb)
+@@ -2331,8 +2364,9 @@
+                 event_type,
+                 source,
+                 at or occurred_at(payload),
+-                json.dumps(clean, default=_json_default),
++                raw,
+             )
++            meter.acknowledged_event(token,status)
+         _last_error = None
+         return True
+     except Exception as exc:
+@@ -2356,8 +2390,9 @@
+     clean = normalize_json(payload)
+     raw = json.dumps(clean, default=_json_default)
+     try:
+-        async with _pool.acquire() as conn:
+-            await conn.execute(
++        async with event_metrics.scope() as meter, _pool.acquire() as conn:
++            meter.trade_attempt(collection)
++            status=await conn.execute(
+                 """
+                 insert into cc_collection_snapshots(collection, doc_key, payload, updated_at)
+                 values($1, $2, $3::jsonb, now())
+@@ -2368,6 +2403,7 @@
+                 key,
+                 raw,
+             )
++            meter.trade_observed(collection,"UNCLASSIFIED",outcome="acknowledged" if status=="INSERT 0 1" else "ack_unverified",suppressed=not record_event)
+         if record_event:
+             await write_event(collection, clean, natural_key=key, event_type=event_type, source=source)
+         _last_error = None
+--- a/backend/services/scheduler.py
++++ b/backend/services/scheduler.py
+@@ -551,6 +551,11 @@
+         storage_watchdog.check, IntervalTrigger(minutes=1),
+         id="storage_capacity_watchdog_1m", replace_existing=True,
+     )
++    from . import event_write_metrics
++    _scheduler.add_job(
++        event_write_metrics.publish_interval, IntervalTrigger(minutes=1),
++        id="postgres_event_write_metrics_1m", replace_existing=True,
++    )
+     # Coordinated stock-scan cadence, restricted to market-session days by the
+     # runtime guard in _daily_scan_job. The job runs the core scanner and
+     # specialist scan families together before PM/Telegram publication.
+--- /dev/null
++++ b/backend/tests/test_event_write_metrics_j178.py
+@@ -0,0 +1,215 @@
++"""Transaction-scoped counts and byte accounting; no private data, live DB or broker."""
++from copy import deepcopy
++import json
++from unittest.mock import Mock
++import pytest
++from services import event_write_metrics as ew,postgres_store as pg,scheduler
++from test_postgres_duplicate_observation_j173 import isolated_storage
++from test_scheduler_overlap_guard import _FakeScheduler
++
++@pytest.fixture
++def meter(monkeypatch):
++    m=ew.Meter();monkeypatch.setattr(ew,"_meter",m);return m
++
++@pytest.mark.asyncio
++async def test_scope_failed_or_ambiguous_ack_never_committed(meter):
++    async with ew.scope() as s:
++        a=s.attempt("tf_trades","aé","SYNC_ONLY")
++        b=s.attempt("tf_trades","abc","SYNC_ONLY")
++        s.acknowledged_event(a,"INSERT 0 1")
++        s.acknowledged_event(a,"INSERT 0 1") # duplicate ack must be counted only once
++        s.acknowledged_event(b,"UNKNOWN")
++    with pytest.raises(RuntimeError):
++        async with ew.scope() as s:
++            t=s.attempt("tf_trades","prior-ack")
++            s.acknowledged_event(t,True)
++            raise RuntimeError("simulated rollback")
++    async with ew.scope() as s:
++        t=s.attempt("scan_results","duplicate")
++        s.no_event(t)
++    r=meter.flush()
++    assert r["events"]["tf_trades"]=={"attempts":3,"committed":1,"serialized_utf8_bytes":3,"confirmed_no_event":0,"ack_unverified":1,"failed_or_commit_unverified":1}
++    assert r["events"]["scan_results"]["confirmed_no_event"]==1
++    assert r["metric_errors"]==1
++    assert r["trade_change_classes"]["SYNC_ONLY"]["serialized_utf8_bytes"]==3
++    assert meter.flush()["events"]=={}
++    assert meter.flush()["sequence"]==3
++
++@pytest.mark.parametrize("patch,kind",[
++    ({},"IDENTICAL"),({"pm_last_ratchet_check":"new"},"EXISTING_NOISE_ONLY"),
++    ({"last_synced_at":"new"},"SYNC_ONLY"),
++    ({"last_synced_at":"new","protective_order_verified_at":None},"VERIFICATION_TIMESTAMP_ONLY"),
++    ({"pm_last_ratchet_mark":5,"pm_last_ratchet_reference":{"v":1}},"MARK_REFERENCE_ONLY"),
++    ({"current_stop":5,"last_synced_at":"new"},"BUSINESS_OR_UNKNOWN"),
++    ({"private_dynamic_label":123},"BUSINESS_OR_UNKNOWN"),
++])
++def test_change_classification_missing_is_not_null(patch,kind):
++    before={"ticker":"SECRET_FIXTURE","current_stop":2}
++    after={**before,**patch}
++    got,changed=ew.classify_trade(before,after)
++    assert got==kind
++    assert "private_dynamic_label" not in changed and "ticker" not in changed
++    if "private_dynamic_label" in patch:assert changed["OTHER"]==1
++
++@pytest.mark.asyncio
++async def test_log_interval_one_record_no_raw_labels_or_payload(meter,monkeypatch):
++    log=Mock();monkeypatch.setattr(ew.logger,"info",log)
++    monkeypatch.setattr(ew.logger,"isEnabledFor",lambda level:True)
++    monkeypatch.setenv("CASE_CAPITAL_RELEASE_SHA","untrusted-release-secret")
++    async with ew.scope() as s:
++        token=s.attempt("private_dynamic_collection","secret-value")
++        s.acknowledged_event(token,True)
++    result=await ew.publish_interval();log.assert_called_once()
++    serialized=json.dumps(result)
++    assert result["events"]["OTHER"]["committed"]==1 and result["release"] is None
++    assert "secret-value" not in serialized and "private_dynamic_collection" not in serialized and "untrusted-release-secret" not in serialized
++    assert result["process_start_id"]==meter.process_start_id
++    assert (await ew.publish_interval())["events"]=={}
++    assert log.call_count==2
++
++def test_scheduler_registers_only_minute_aggregate(monkeypatch):
++    monkeypatch.setattr(scheduler,"_scheduler",None)
++    monkeypatch.setattr(scheduler,"AsyncIOScheduler",_FakeScheduler)
++    scheduler.start_scheduler()
++    try:
++        jobs={r["id"]:r for r in scheduler._scheduler.jobs}
++        job=jobs["postgres_event_write_metrics_1m"]
++        assert job["func"] is ew.publish_interval
++        assert str(job["trigger"])=="interval[0:01:00]"
++    finally:scheduler.shutdown_scheduler()
++
++def trade():
++    return {"client_order_id":"fixture-trade","broker_base":"public","ticker":"TEST",
++            "status":"OPEN","qty_remaining":4,"current_stop":2,"pm_active_stop":2,"peak_price_since_entry":3,
++            "pm_ratchet_level":0,"opaque":"SYNTHETIC_PRIVATE_VALUE_é"}
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_actual_locked_trade_classified_without_suppressing_new_history(monkeypatch,meter):
++    async with isolated_storage(monkeypatch) as (conn,db,pool):
++        c=db.tf_trades
++        original=trade();await c.insert_one(original)
++        before=meter.flush();assert before["events"]["tf_trades"]["committed"]==1
++        for patch in [
++            {"pm_last_ratchet_check":"clock1"},{"last_synced_at":"clock2"},
++            {"protective_order_verified_at":"clock3"},{"pm_last_ratchet_mark":6},
++            {"qty_remaining":3,"current_stop":2.5},{"opaque_new_fixture_label":"SYNTHETIC_VALUE"},
++            {"opaque_new_fixture_label":"SYNTHETIC_VALUE"},
++        ]:
++            await c.update_one({"client_order_id":original["client_order_id"]},{"$set":patch})
++        r=meter.flush()
++        actual=await conn.fetch("select payload from cc_events where collection='tf_trades' order by id")
++        raw_after=[json.loads(row["payload"]) for row in actual][1:]
++        assert len(raw_after)==5
++        assert r["events"]["tf_trades"]["committed"]==5
++        assert r["events"]["tf_trades"]["serialized_utf8_bytes"]==sum(len(json.dumps(row).encode()) for row in raw_after)
++        assert r["trade_snapshots"]["attempts"]==7
++        assert r["trade_snapshots"]["acknowledged"]==6
++        assert r["trade_snapshots"]["history_suppressed"]==1
++        assert r["trade_snapshots"]["no_change"]==1
++        for kind in ["SYNC_ONLY","VERIFICATION_TIMESTAMP_ONLY","MARK_REFERENCE_ONLY"]:
++            assert r["trade_change_classes"][kind]["committed_events"]==1
++        assert r["trade_change_classes"]["BUSINESS_OR_UNKNOWN"]["committed_events"]==2
++        assert r["trade_change_classes"]["EXISTING_NOISE_ONLY"]["snapshot_updates"]==1
++        assert r["trade_changed_field_counts"]["OTHER"]==1
++        assert "SYNTHETIC_PRIVATE_VALUE" not in json.dumps(r) and "opaque_new_fixture_label" not in json.dumps(r)
++        kept=await c.find_one({"client_order_id":original["client_order_id"]})
++        assert kept["current_stop"]==2.5 and kept["qty_remaining"]==3 and kept["last_synced_at"]=="clock2"
++        assert kept["protective_order_verified_at"]=="clock3"
++        assert not pool.held
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_actual_deferred_commit_failure_never_counts_ack_as_commit(monkeypatch,meter):
++    async with isolated_storage(monkeypatch) as (conn,db,pool):
++        c=db.tf_trades
++        original=trade();await c.insert_one(original);meter.flush()
++        await conn.execute("""create function fail_event_commit() returns trigger language plpgsql as $$
++            begin raise exception 'fixture deferred failure'; end $$""")
++        await conn.execute("""create constraint trigger fail_commit after insert on cc_events
++            deferrable initially deferred for each row execute function fail_event_commit()""")
++        with pytest.raises(RuntimeError):
++            await c.update_one({"client_order_id":original["client_order_id"]},{"$set":{"last_synced_at":"clock"}})
++        r=meter.flush()
++        assert r["events"]["tf_trades"]["failed_or_commit_unverified"]==1
++        assert r["events"]["tf_trades"].get("committed",0)==0
++        assert r["trade_snapshots"]["failed_or_commit_unverified"]==1
++        assert r["trade_snapshots"].get("acknowledged",0)==0
++        assert await conn.fetchval("select count(*) from cc_events")==1
++        assert (await c.find_one({"client_order_id":original["client_order_id"]}))==original
++        assert not pool.held
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_actual_atomic_duplicate_and_generic_event_counts(monkeypatch,meter):
++    async with isolated_storage(monkeypatch) as (conn,db,pool):
++        card={"finished_at":"2026-12-30T16:00:00Z","payload":"fixture"}
++        await db.scan_results.insert_one(card);await db.scan_results.insert_one(card)
++        assert await pg.write_event("private_dynamic_collection",{"x":"SYNTHETIC_VALUE"})
++        r=meter.flush()
++        assert r["events"]["scan_results"]["attempts"]==2
++        assert r["events"]["scan_results"]["committed"]==1
++        assert r["events"]["scan_results"]["confirmed_no_event"]==1
++        assert r["events"]["scan_results"]["ack_unverified"]==0
++        assert r["events"]["OTHER"]["committed"]==1 and "private_dynamic_collection" not in json.dumps(r)
++        assert await conn.fetchval("select count(*) from cc_events")==2
++
++@pytest.mark.asyncio
++async def test_log_disabled_or_exception_counts_dropped_interval(meter,monkeypatch):
++    monkeypatch.setattr(ew.logger,"isEnabledFor",lambda level:False)
++    assert (await ew.publish_interval())["log_status"]=="INFO_LEVEL_DISABLED"
++    monkeypatch.setattr(ew.logger,"isEnabledFor",lambda level:True)
++    monkeypatch.setattr(ew.logger,"info",Mock(side_effect=RuntimeError("fixture-log-failure")))
++    receipt=await ew.publish_interval()
++    assert receipt["dropped_intervals"]==1 and receipt["log_status"]=="LOG_ATTEMPT_FAILED"
++    assert meter.flush()["dropped_intervals"]==2
++
++def funnel_packet(n,cycle_id="fixture-cycle"):
++    stamp="2026-12-30T16:00:00Z"
++    events=[{"event_id":f"fixture-e{i}","cycle_id":cycle_id,"version":"execution-funnel-v2",
++        "observed_at":stamp,"terminal_state":"WATCH","strategy_id":"TEST","pm_action":"WATCH",
++        "broker_state":"NOT_SUBMITTED","route_outcomes":{desk:{"intended":False,
++        "submission_receipt_observed":False,"terminal_state":"NOT_INTENDED"} for desk in ("EQUITY","OPTION")}}
++        for i in range(n)]
++    cycle={"cycle_id":cycle_id,"version":"execution-funnel-v2","observed_at":stamp,
++        "summary":{"pm_docket":n,"pm_approved":0,"state_counts":{"WATCH":n},"reason_counts":{},
++        "submitted_pm_decisions":0,"route_submission_counts":{"EQUITY":0,"OPTION":0},
++        "route_state_counts":{"EQUITY":{},"OPTION":{}},
++        "by_strategy":{"TEST":{"pm_decisions":n,"pm_approved":0,"submitted":0,"blockers":{}}}}}
++    return cycle,events
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_actual_multiple_funnel_batches_and_replay_no_double_counts(monkeypatch,meter):
++    async with isolated_storage(monkeypatch) as (conn,db,pool):
++        cycle,events=funnel_packet(101)
++        result=await db.persist_execution_funnel_cycle(cycle,events)
++        assert result["status"]=="COMMITTED" and result["writes"]==102
++        r=meter.flush()
++        assert r["events"]["execution_funnel_events"]["committed"]==101
++        assert r["events"]["execution_funnel_cycles"]["committed"]==1
++        again=await db.persist_execution_funnel_cycle(cycle,events)
++        assert again["status"]=="REPLAY_MATCHED"
++        assert not meter.flush()["events"]
++        assert await conn.fetchval("select count(*) from cc_events")==102
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_actual_multi_site_strategy_and_telegram_no_provider(monkeypatch,meter):
++    async with isolated_storage(monkeypatch) as (conn,db,pool):
++        c=db.strategy_screeners
++        gen=await c.begin_strategy_generation()
++        r=await c.finish_strategy_generation({"scan_finished_at":"2026-12-30T15:00:00Z",
++            "generated_at":"2026-12-30T15:01:00Z","summary":{},"candidates":[]},gen)
++        assert r=={"latest":True,"history":True}
++        key="telegram_outbound:ops_alert:"+"a"*24;attempt="b"*32
++        guard={"_id":key,"kind":"ops_alert","digest":"a"*24,"attempt_id":attempt,"sent":False,
++               "cooldown_seconds":60,"created_at":"2026-12-30T15:00:00Z",
++               "expires_at":"2026-12-30T15:01:00Z"}
++        assert await db.telegram_outbound_guard.claim_telegram_outbound(guard)=="CLAIMED"
++        assert await db.telegram_outbound_guard.finalize_telegram_outbound(key,attempt,sent=True,sent_at="2026-12-30T15:00:01Z")=="FINALIZED"
++        r=meter.flush()
++        assert r["events"]["strategy_screeners_attempts"]["committed"]==1
++        assert r["events"]["telegram_outbound_guard"]["committed"]==2
++        assert await conn.fetchval("select count(*) from cc_events")==3
++        assert key not in json.dumps(r) and attempt not in json.dumps(r)
