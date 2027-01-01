@@ -1,0 +1,57 @@
+--- a/backend/tests/test_macro_evidence.py
++++ b/backend/tests/test_macro_evidence.py
+@@ -5,7 +5,22 @@
+ import pytest
+ from services import macro_intel as macro
+ 
+-YEAR=datetime.now(timezone.utc).year
++# Capture both fixture dates and the service's test-only clock from the
++# same fixed UTC instant. Collection and execution may span New Year's Eve.
++FIXTURE_NOW=datetime(2026,12,31,23,59,59,tzinfo=timezone.utc)
++YEAR=FIXTURE_NOW.year
++
++def freeze_macro_clock(monkeypatch, instant):
++    class FrozenDatetime(datetime):
++        @classmethod
++        def now(cls, tz=None):
++            return instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
++    monkeypatch.setattr(macro, "datetime", FrozenDatetime)
++
++@pytest.fixture(autouse=True)
++def fixed_macro_clock(monkeypatch):
++    freeze_macro_clock(monkeypatch, FIXTURE_NOW)
++
+ RECENT=str(YEAR-1)
+ WATCH=str(YEAR-2)
+ STALE=str(YEAR-4)
+@@ -115,3 +130,30 @@
+ def test_missing_source_cannot_create_signal():
+     p=macro._indicator_row("gdp_growth",{"value":5,"date":RECENT})
+     assert p["bias"]=="missing" and p["freshness"]=="missing" and p["value"] is None
++
++@pytest.mark.parametrize("instant,expected_fresh,jan1_available", [
++    (datetime(2026,12,31,23,59,59,tzinfo=timezone.utc), "fresh", False),
++    (datetime(2027,1,1,0,0,1,tzinfo=timezone.utc), "watch", True),
++])
++async def test_utc_new_year_boundary(monkeypatch, instant, expected_fresh, jan1_available):
++    freeze_macro_clock(monkeypatch, instant)
++    historical=row(day="2025",value=0)
++    assert historical["value"]==0 and historical["freshness"]==expected_fresh
++    january=row(day="2027-01-01",value=3)
++    assert january["value"]==(3 if jan1_available else None)
++    assert january["freshness"]==("fresh" if jan1_available else "missing")
++    assert row(day="2027-01-02",value=999)["value"] is None
++    monkeypatch.setenv("FRED_API_KEY","fake")
++    dates=["2027-01-02","2027-01-01","2026-12-31"]
++    monkeypatch.setattr(macro,"_get_json",AsyncMock(return_value={
++        "observations":[{"date":d,"value":"3"} for d in dates]
++    }))
++    observations=await macro._fred_observations("FIXTURE")
++    assert [x["date"] for x in observations]==(dates[1:] if jan1_available else dates[2:])
++    monkeypatch.setattr(macro,"_get_json",AsyncMock(return_value=[{},[
++        {"date":"2028","value":999},{"date":"2027","value":3},{"date":"2026","value":0}
++    ]]))
++    annual=await macro._world_bank_latest("XXX","FIXTURE")
++    assert annual["date"]==("2027" if jan1_available else "2026")
++    assert annual["value"]==(3 if jan1_available else 0)
++    assert annual["previous_date"]==("2026" if jan1_available else None)
