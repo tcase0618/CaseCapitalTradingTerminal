@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J173",
+    "source_sha256": "b372ff378d93e33219540dd9a8b29ced5afd75813bfc9c3f93430bd87bc9f8b4",
+    "manifest_path": "docs/patches/review-candidates/J173-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "9394249eb65408b834935f5a01548ef57813049e"
+  },
+  "ordered_patches": [
+    {
+      "id": "J174",
+      "path": "docs/patches/review-candidates/CCTT_J174_Trade_Journal_Postgres_Population_REVIEW_ONLY.patch",
+      "commit": "2fbe582e59e3f71ffe4cdeb812fb1a25f2a4cb12",
+      "blob": "e5612787165d6309941148e46d4434b2f5b61ef4",
+      "sha256": "9ab1d25bcd9fa554e38c63ea9cc040cc473d17e3e84890ddd9587b8bf4979e90",
+      "source_count": 1062,
+      "source_sha256": "b70e335173f6d7e6cae0f4a99d481127f29d5ca87f536e367d3c9fc3b71ef546",
+      "backend_tests": 6125,
+      "additional_focused_test_after_full_suite": 1,
+      "actual_local_postgres_tests": 2,
+      "frontend_tests": 1687,
+      "frontend_gate": "79 suites; optimized production build, actual isolated PostgreSQL / ASGI fixture mounted in TradeJournalDisplay"
+    }
+  ],
+  "verification": "Exact immutable readback/replay. Physical browser login expired; actual live page population not verified. Codex preparing server-enforced read-only access separately."
+}
