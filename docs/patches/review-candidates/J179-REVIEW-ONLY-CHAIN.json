@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J178",
+    "source_sha256": "8ecdf047dfe9fa858bb847e1f4b4dba36dca073090123ebde2d04911425a410a",
+    "manifest_path": "docs/patches/review-candidates/J178-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "57645efa33908673fed2ff003e02b0635d1a9bb5"
+  },
+  "ordered_patches": [
+    {
+      "id": "J179",
+      "path": "docs/patches/review-candidates/CCTT_J179_Adaptive_Storage_Float_REVIEW_ONLY.patch",
+      "commit": "4263175e6067ef283eff91e92bb7758a93dcaac8",
+      "blob": "5992125b0ef4f17ee406946edd1f672fa3fb279a",
+      "sha256": "947c340d457462656726764c05006d0e2c2c3ad8671443c89ff1f6bcc55f3a1c",
+      "source_count": 1076,
+      "source_sha256": "a4af4c53bf06ae63edf27b8ca35094560dce18b7ee2b609048eeb4d6ae128808",
+      "backend_tests": 6189,
+      "frontend_tests": 1694,
+      "frontend_gate": "Byte-identical frontend inherited J176, 79 suites and optimized 54-file build."
+    }
+  ],
+  "verification": "Offline actual tiny private state and filesystem metadata checks; no live data, operations, deletion, or deployment."
+}
