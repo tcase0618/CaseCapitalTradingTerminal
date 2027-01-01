@@ -1,0 +1,852 @@
+--- a/backend/services/pm_backtest.py
++++ b/backend/services/pm_backtest.py
+@@ -7,12 +7,14 @@
+ 
+ from collections import Counter, defaultdict
+ from datetime import datetime, timezone
++from zoneinfo import ZoneInfo
++from math import isfinite
+ from typing import Any
+ 
+ from . import portfolio_manager, pricer, research_replay
+ from .db import get_db
+ from .market_dates import add_trading_days
+-from .pm_learning import _date_key, _ret_basis, _return_identity, _scan_returns
++from .pm_learning import _ret_basis, _return_identity, _scan_returns
+ 
+ 
+ ALLOWED_OVERRIDES = {
+@@ -25,6 +27,76 @@
+     "starter_rr",
+     "watch_score",
+ }
++
++
++def _scan_date(scan: dict[str, Any]) -> str | None:
++    # The saved scanner emits an offset-aware finished_at. A date prefix or
++    # a different clock is not evidence of when this decision was observed.
++    raw = scan.get("finished_at")
++    if not isinstance(raw, str) or "T" not in raw:
++        return None
++    try:
++        stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
++        if stamp.tzinfo is None:
++            return None
++        return stamp.astimezone(ZoneInfo("America/New_York")).date().isoformat()
++    except (ValueError, OverflowError):
++        return None
++
++
++def _finite(value: Any) -> float | None:
++    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
++        return None
++    try:
++        n = float(value)
++        return n if isfinite(n) else None
++    except (ValueError, TypeError, OverflowError):
++        return None
++
++
++def _decision_fault(row: Any) -> str | None:
++    # Validate the exact fields consumed by this display replay before
++    # the bounded return join. Preserve numeric-string legacy receipts,
++    # genuine zero, and missing optional research evidence.
++    if not isinstance(row, dict):
++        return "MALFORMED_ROW"
++    for key in ("source_scan", "screener_id", "scanner_family"):
++        raw = row.get(key)
++        if raw is not None and not isinstance(raw, str):
++            return "INVALID_IDENTITY"
++    identity = _return_identity(row)
++    if identity is None or any(not text.strip() or text != text.strip() for text in identity):
++        return "INVALID_IDENTITY"
++    if row.get("action") not in ("ACCUMULATE", "STARTER", "WATCH", "REJECT"):
++        return "INVALID_ACTION"
++    for key in ("pm_score", "allocation_usd", "risk_usd"):
++        n = _finite(row.get(key))
++        if n is None or n < 0 or (key == "pm_score" and n > 100):
++            return "INVALID_REQUIRED_NUMERIC"
++    for key in ("sector",):
++        if row.get(key) is not None and not isinstance(row[key], str):
++            return "INVALID_GROUP"
++    for key in ("risk_reward", "price", "entry_price", "target", "stop",
++                "stop_loss", "downside_pct", "upside_pct"):
++        if row.get(key) is not None and _finite(row[key]) is None:
++            return "INVALID_OPTIONAL_NUMERIC"
++    for key, inner in (("targets", "target_blended"), ("risk", "stop_loss")):
++        group = row.get(key)
++        if isinstance(group, dict) and group.get(inner) is not None and _finite(group[inner]) is None:
++            return "INVALID_OPTIONAL_NUMERIC"
++    plan = row.get("ratchet_plan")
++    if plan is not None:
++        if not isinstance(plan, dict) or ("enabled" in plan and not isinstance(plan["enabled"], bool)):
++            return "INVALID_RATCHET_PLAN"
++        if plan.get("profile") is not None and not isinstance(plan["profile"], str):
++            return "INVALID_RATCHET_PLAN"
++        for key in ("initial_stop_pct", "initial_target_pct", "trigger_step_pct",
++                    "max_ratchets", "stop_raise_pct", "target_raise_pct"):
++            if plan.get(key) is not None:
++                n = _finite(plan[key])
++                if n is None or n < 0 or (key == "max_ratchets" and not n.is_integer()):
++                    return "INVALID_RATCHET_PLAN"
++    return None
+ 
+ 
+ def _bucket() -> dict[str, Any]:
+@@ -291,10 +363,21 @@
+     basis_counts: dict[str, int] = defaultdict(int)
+     outcome_join_counts: Counter[str] = Counter()
+ 
++    empty_scans = invalid_scan_scopes = input_decisions = 0
++    withhold_reasons: Counter[str] = Counter()
++    if not isinstance(scans, list):
++        raise ValueError("Invalid replay scan receipt")
+     for scan in scans:
+-        date = _date_key(scan)
+-        rows = scan.get("results") or []
+-        if not date or not rows:
++        if not isinstance(scan, dict):
++            invalid_scan_scopes += 1
++            continue
++        date = _scan_date(scan)
++        rows = scan.get("results")
++        if not date or not isinstance(rows, list):
++            invalid_scan_scopes += 1
++            continue
++        if not rows:
++            empty_scans += 1
+             continue
+         scan_count += 1
+         # Only absent packets are legacy reconstruction candidates. A saved
+@@ -302,7 +385,7 @@
+         # run today's evaluator. Malformed or explicitly mismatched packets
+         # are withheld rather than relabelled as historical decisions.
+         if "pm_payload" not in scan:
+-            if ruleset is None:
++            if ruleset is None or any(not isinstance(row, dict) for row in rows):
+                 origin_scans["WITHHELD"] += 1
+                 continue
+             pm_rows = portfolio_manager.evaluate_rows(
+@@ -317,7 +400,19 @@
+                 origin_scans["WITHHELD"] += 1
+                 continue
+             origin = "RETAINED"
++        if not isinstance(pm_rows, list):
++            origin_scans["WITHHELD"] += 1
++            continue
+         origin_scans[origin] += 1
++        input_decisions += len(pm_rows)
++        valid_rows = []
++        for row in pm_rows:
++            fault = _decision_fault(row)
++            if fault:
++                withhold_reasons[fault] += 1
++            else:
++                valid_rows.append(row)
++        pm_rows = valid_rows
+         origin_decisions[origin] += len(pm_rows)
+         # Use the existing bounded exact-strategy join from PM learning.
+         # One read per group/chunk, not one (or two identical CORE reads)
+@@ -408,6 +503,16 @@
+             "retained_decisions": origin_decisions["RETAINED"],
+             "reconstructed_decisions": origin_decisions["RECONSTRUCTED"],
+         },
++        "replay_integrity": {
++            "version": "PM_REPLAY_INTEGRITY_V1",
++            "scans_read": len(scans),
++            "empty_scans": empty_scans,
++            "invalid_scan_scopes": invalid_scan_scopes,
++            "input_decisions": input_decisions,
++            "accepted_decisions": total["decisions"],
++            "withheld_decisions": sum(withhold_reasons.values()),
++            "row_reasons": dict(withhold_reasons),
++        },
+         "profile_overrides": clean_override,
+         "basis_counts": dict(basis_counts),
+         "outcome_join_counts": dict(outcome_join_counts),
+--- /dev/null
++++ b/backend/tests/test_pm_replay_integrity_j156.py
+@@ -0,0 +1,115 @@
++"""Actual offline ASGI replay retains valid neighbors and reports withheld input."""
++from datetime import datetime, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import json
++import httpx
++import pytest
++import server
++from services import pm_backtest as pm
++from test_pm_replay_origin_j153 import Collection,decision,rule,scan
++from test_pm_research_return_evidence_j126 import Scans
++
++async def run(monkeypatch, scans, outcomes, *, evaluate=None):
++    db=SimpleNamespace(pm_rulesets_state=Collection([{"_id":"active","ruleset_id":"fixture"}]),
++        pm_rulesets=Collection([rule()]),scan_results=Scans(scans),signal_performance=Collection(outcomes))
++    monkeypatch.setattr(pm,"get_db",lambda:db)
++    monkeypatch.setattr(server,"_auth_required",lambda:False)
++    monkeypatch.setattr(pm.portfolio_manager,"evaluate_rows",evaluate or (lambda *a,**k:pytest.fail("saved row reconstructed")))
++    closes=AsyncMock(side_effect=AssertionError("display cannot read provider"))
++    monkeypatch.setattr(pm.pricer,"get_close_on_date",closes)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://test.invalid") as c:
++        response=await c.get("/api/portfolio_manager/backtest",params={"include_benchmark":"false"})
++    assert response.status_code==200,response.text
++    assert closes.await_count==0
++    return response.json(),db.signal_performance.reads
++
++def outcome(ticker, ret=2, day="2026-12-01"):
++    return {"ticker":ticker,"date":day,"screener_id":"CORE","return_7d":ret}
++
++@pytest.mark.asyncio
++async def test_mixed_saved_rows_are_quarantined_before_join(monkeypatch):
++    good=decision("GOOD")
++    zero=dict(decision("ZERO"),allocation_usd=0,risk_usd=0,action="WATCH",pm_score=0)
++    bad=[None,{"ticker":"SHORT"},dict(decision("BOOL"),allocation_usd=True),
++         dict(decision("NAN"),pm_score=float("nan")),dict(decision("NEG"),risk_usd=-1),
++         dict(decision("SECTOR"),sector=[]),dict(decision("PLAN"),ratchet_plan=["bad"]),
++         dict(decision("BADID"),source_scan={"foreign":"CORE"}),dict(decision("BADID2"),source_scan=[]),
++         dict(decision("ACTION"),action="HOLD"),dict(decision("OVERFLOW"),price=10**400)]
++    r,reads=await run(monkeypatch,[scan("GOOD",pm_payload={"recommendations":[good,*bad,zero]})],
++        [outcome("GOOD"),outcome("ZERO",0),outcome("BOOL",99)])
++    assert r["summary"]["decisions"]==r["summary"]["matured"]==2
++    assert r["summary"]["allocated"]==1 and r["summary"]["avg_return"]==1
++    assert r["summary"]["pnl_usd"]==.12
++    assert [x["ticker"] for x in r["sample_decisions"]]==["GOOD","ZERO"]
++    assert len(reads)==1 and reads[0]["ticker"]["$in"]==["GOOD","ZERO"]
++    assert r["replay_integrity"]=={"version":"PM_REPLAY_INTEGRITY_V1","scans_read":1,
++        "empty_scans":0,"invalid_scan_scopes":0,"input_decisions":13,
++        "accepted_decisions":2,"withheld_decisions":11,"row_reasons":{
++        "MALFORMED_ROW":1,"INVALID_REQUIRED_NUMERIC":3,"INVALID_IDENTITY":2,
++        "INVALID_ACTION":2,"INVALID_GROUP":1,"INVALID_RATCHET_PLAN":1,"INVALID_OPTIONAL_NUMERIC":1}}
++    assert r["replay_origin"]["retained_decisions"]==2
++    json.dumps(r,allow_nan=False)
++    import os
++    from pathlib import Path
++    if os.environ.get("CCTT_J156_FIXTURE"):
++        Path(os.environ["CCTT_J156_FIXTURE"]).write_text(json.dumps(r,indent=2,allow_nan=False)+"\n")
++
++@pytest.mark.asyncio
++async def test_invalid_scan_clock_never_joins_valid_looking_date_prefix(monkeypatch):
++    rows=[scan("GOOD",pm_payload={"recommendations":[decision("GOOD")]}),
++          dict(scan("FAKE",pm_payload={"recommendations":[decision("FAKE")]}),finished_at="2026-12-01garbage"),
++          dict(scan("NAIVE",pm_payload={"recommendations":[decision("NAIVE")]}),finished_at="2026-12-01T20:00:00"),
++          dict(scan("DATE",pm_payload={"recommendations":[decision("DATE")]}),finished_at="2026-12-01"),
++          dict(scan("EMPTY"),results=[]), None]
++    r,reads=await run(monkeypatch,rows,[outcome("GOOD"),outcome("FAKE",80),outcome("NAIVE",90),outcome("DATE",100)])
++    assert r["summary"]["scans"]==r["summary"]["decisions"]==1
++    assert r["replay_integrity"]["scans_read"]==6
++    assert r["replay_integrity"]["empty_scans"]==1 and r["replay_integrity"]["invalid_scan_scopes"]==4
++    assert reads[0]["ticker"]["$in"]==["GOOD"]
++
++@pytest.mark.asyncio
++async def test_empty_saved_packet_and_malformed_legacy_scan_are_distinct(monkeypatch):
++    rows=[scan("EMPTY",pm_payload={"recommendations":[]}),
++          scan("BAD",results=[None,decision("BAD")]),scan("VALID")]
++    called=[]
++    def evaluate(rows,**kwargs):
++        called.append(rows);return [*rows,{"ticker":"BADOUT","action":"STARTER"}]
++    r,reads=await run(monkeypatch,rows,[outcome("VALID")],evaluate=evaluate)
++    assert len(called)==1 and called[0][0]["ticker"]=="VALID"
++    assert r["summary"]["decisions"]==1 and r["replay_origin"]["withheld_scans"]==1
++    assert r["replay_integrity"]["input_decisions"]==2
++    assert r["replay_integrity"]["withheld_decisions"]==1
++
++@pytest.mark.asyncio
++async def test_et_midnight_and_valid_legacy_numeric_strings(monkeypatch):
++    row=dict(decision("VALID"),allocation_usd="6",risk_usd="1",pm_score="70")
++    r,reads=await run(monkeypatch,[dict(scan("VALID",pm_payload={"recommendations":[row]}),finished_at="2026-12-02T01:00:00Z")],[outcome("VALID")])
++    assert r["summary"]["decisions"]==1 and r["summary"]["matured"]==1
++    assert r["replay_integrity"]["withheld_decisions"]==0
++    assert reads[0]["date"]=="2026-12-01"
++
++@pytest.mark.asyncio
++async def test_real_pm_producer_rows_preserved_with_nonzero_and_zero_allocation(monkeypatch):
++    from test_equity_sizing_policy import strong
++    raw=[strong("STRONG"),{"ticker":"WEAK","price":10,"scanner_family":"CORE"}]
++    actual=pm.portfolio_manager.evaluate_rows(raw,equity=1000,regime={"status":"green"})
++    assert len(actual)==2 and {r["allocation_usd"]>0 for r in actual}=={True,False}
++    r,reads=await run(monkeypatch,[dict(scan("STRONG",pm_payload={"recommendations":actual}),results=raw)],
++                     [outcome("STRONG"),outcome("WEAK",0)])
++    assert r["summary"]["decisions"]==2 and r["summary"]["allocated"]==1
++    assert r["replay_integrity"]["withheld_decisions"]==0
++    assert r["replay_integrity"]["row_reasons"]=={}
++    assert {x["ticker"]:x["pm_score"] for x in r["sample_decisions"]}=={x["ticker"]:x["pm_score"] for x in actual}
++
++@pytest.mark.asyncio
++async def test_all_withheld_is_not_an_observed_empty_packet(monkeypatch):
++    r,reads=await run(monkeypatch,[scan("BAD",pm_payload={"recommendations":[None]})],[])
++    assert r["replay_integrity"]["input_decisions"]==r["replay_integrity"]["withheld_decisions"]==1
++    assert r["summary"]["decisions"]==0 and not reads
++    assert r["sample_decisions"]==[]
++    import os
++    from pathlib import Path
++    if os.environ.get("CCTT_J156_FIXTURE"):
++        p=Path(os.environ["CCTT_J156_FIXTURE"])
++        p.with_name("PMReplayIntegrityAllWithheldSynthetic.json").write_text(json.dumps(r,indent=2,allow_nan=False)+"\n")
+--- /dev/null
++++ b/frontend/src/components/PMReplayIntegrityAllWithheldSynthetic.json
+@@ -0,0 +1,132 @@
++{
++  "generated_at": "2027-01-01T03:03:04.094819+00:00",
++  "summary": {
++    "key": "TOTAL",
++    "decisions": 0,
++    "allocated": 0,
++    "matured": 0,
++    "pending": 0,
++    "win_rate": null,
++    "avg_return": 0.0,
++    "deployed_usd": 0.0,
++    "pnl_usd": 0.0,
++    "return_on_deployed_pct": null,
++    "scans": 1,
++    "sandbox": true,
++    "equity": 1000.0,
++    "mode": "BALANCED",
++    "exit_simulation": {
++      "key": "TOTAL",
++      "simulated": 0,
++      "target_hits": 0,
++      "stop_hits": 0,
++      "hold_exits": 0,
++      "target_rate": null,
++      "stop_rate": null,
++      "avg_sim_return": 0.0,
++      "sim_pnl_usd": 0.0
++    },
++    "exit_simulation_note": "Close-only simulation uses matured 7/30/90d terminal returns. It does not yet know intraperiod high/low path."
++  },
++  "profile_used": {
++    "max_position_pct": 0.08,
++    "max_single_name_risk_pct": 0.0125,
++    "max_gross_deployment_pct": 0.35,
++    "max_sector_deployment_pct": 0.25,
++    "accumulate_score": 70,
++    "accumulate_rr": 1.8,
++    "starter_score": 77,
++    "starter_rr": 1.3,
++    "watch_score": 45
++  },
++  "ruleset": {
++    "ruleset_id": "fixture",
++    "name": "fixture",
++    "active": true
++  },
++  "replay_origin": {
++    "version": "PM_REPLAY_ORIGIN_V1",
++    "ruleset_status": "RETAINED_DEFINITION",
++    "retained_scans": 1,
++    "reconstructed_scans": 0,
++    "withheld_scans": 0,
++    "retained_decisions": 0,
++    "reconstructed_decisions": 0
++  },
++  "replay_integrity": {
++    "version": "PM_REPLAY_INTEGRITY_V1",
++    "scans_read": 1,
++    "empty_scans": 0,
++    "invalid_scan_scopes": 0,
++    "input_decisions": 1,
++    "accepted_decisions": 0,
++    "withheld_decisions": 1,
++    "row_reasons": {
++      "MALFORMED_ROW": 1
++    }
++  },
++  "profile_overrides": {
++    "starter_score": 77
++  },
++  "basis_counts": {},
++  "outcome_join_counts": {},
++  "action_stats": [],
++  "sector_stats": [],
++  "ratchet_stats": [],
++  "exit_simulation_by_ratchet": [],
++  "sample_decisions": [],
++  "benchmark_receipt": {
++    "version": "PM_REPLAY_BENCHMARK_V1",
++    "requested": false,
++    "status": "NOT_REQUESTED",
++    "eligible_decisions": 0,
++    "measured_decisions": 0,
++    "date_basis": "EXACT_7_TRADING_SESSION_CLOSE_TO_CLOSE"
++  },
++  "research_replay": {
++    "method": "frozen PM decisions joined to a single explicit 7-trading-session outcome; repeated ticker/strategy sightings collapsed by inactivity gap",
++    "outcome_horizon": "7_trading_sessions",
++    "limitations": [
++      "seven sessions is a standardized diagnostic, not a substitute for each strategy's intended lifecycle horizon",
++      "close-to-close returns do not establish intraday stop, target, ratchet, or limit-order fill order",
++      "options strategy results are underlying returns until contract-level outcomes exist",
++      "episode reset is a conservative inactivity approximation until explicit lifecycle exits are persisted"
++    ],
++    "episode_gap_calendar_days": 5,
++    "overall_raw_sightings": {
++      "observations": 0,
++      "matured": 0,
++      "excluded": {},
++      "mean_return_pct": null,
++      "median_return_pct": null,
++      "win_rate": null,
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null,
++      "ci95_mean_return_pct": null
++    },
++    "overall_episode_deduped": {
++      "observations": 0,
++      "matured": 0,
++      "excluded": {},
++      "mean_return_pct": null,
++      "median_return_pct": null,
++      "win_rate": null,
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null,
++      "ci95_mean_return_pct": null
++    },
++    "overall_quality_qualified": {
++      "observations": 0,
++      "matured": 0,
++      "excluded": {},
++      "mean_return_pct": null,
++      "median_return_pct": null,
++      "win_rate": null,
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null,
++      "ci95_mean_return_pct": null
++    },
++    "quality_exclusion_counts": {},
++    "by_strategy": []
++  }
++}
+--- /dev/null
++++ b/frontend/src/components/PMReplayIntegrityExactSynthetic.json
+@@ -0,0 +1,332 @@
++{
++  "generated_at": "2027-01-01T03:03:03.708983+00:00",
++  "summary": {
++    "key": "TOTAL",
++    "decisions": 2,
++    "allocated": 1,
++    "matured": 2,
++    "pending": 0,
++    "win_rate": 0.5,
++    "avg_return": 1.0,
++    "deployed_usd": 6.0,
++    "pnl_usd": 0.12,
++    "return_on_deployed_pct": 2.0,
++    "scans": 1,
++    "sandbox": true,
++    "equity": 1000.0,
++    "mode": "BALANCED",
++    "exit_simulation": {
++      "key": "TOTAL",
++      "simulated": 1,
++      "target_hits": 0,
++      "stop_hits": 0,
++      "hold_exits": 1,
++      "target_rate": 0.0,
++      "stop_rate": 0.0,
++      "avg_sim_return": 2.0,
++      "sim_pnl_usd": 0.12
++    },
++    "exit_simulation_note": "Close-only simulation uses matured 7/30/90d terminal returns. It does not yet know intraperiod high/low path."
++  },
++  "profile_used": {
++    "max_position_pct": 0.08,
++    "max_single_name_risk_pct": 0.0125,
++    "max_gross_deployment_pct": 0.35,
++    "max_sector_deployment_pct": 0.25,
++    "accumulate_score": 70,
++    "accumulate_rr": 1.8,
++    "starter_score": 77,
++    "starter_rr": 1.3,
++    "watch_score": 45
++  },
++  "ruleset": {
++    "ruleset_id": "fixture",
++    "name": "fixture",
++    "active": true
++  },
++  "replay_origin": {
++    "version": "PM_REPLAY_ORIGIN_V1",
++    "ruleset_status": "RETAINED_DEFINITION",
++    "retained_scans": 1,
++    "reconstructed_scans": 0,
++    "withheld_scans": 0,
++    "retained_decisions": 2,
++    "reconstructed_decisions": 0
++  },
++  "replay_integrity": {
++    "version": "PM_REPLAY_INTEGRITY_V1",
++    "scans_read": 1,
++    "empty_scans": 0,
++    "invalid_scan_scopes": 0,
++    "input_decisions": 13,
++    "accepted_decisions": 2,
++    "withheld_decisions": 11,
++    "row_reasons": {
++      "MALFORMED_ROW": 1,
++      "INVALID_ACTION": 2,
++      "INVALID_REQUIRED_NUMERIC": 3,
++      "INVALID_GROUP": 1,
++      "INVALID_RATCHET_PLAN": 1,
++      "INVALID_IDENTITY": 2,
++      "INVALID_OPTIONAL_NUMERIC": 1
++    }
++  },
++  "profile_overrides": {
++    "starter_score": 77
++  },
++  "basis_counts": {
++    "7d": 2
++  },
++  "outcome_join_counts": {
++    "EXACT_STRATEGY_RETURN": 2
++  },
++  "action_stats": [
++    {
++      "key": "STARTER",
++      "decisions": 1,
++      "allocated": 1,
++      "matured": 1,
++      "pending": 0,
++      "win_rate": 1.0,
++      "avg_return": 2.0,
++      "deployed_usd": 6.0,
++      "pnl_usd": 0.12,
++      "return_on_deployed_pct": 2.0
++    },
++    {
++      "key": "WATCH",
++      "decisions": 1,
++      "allocated": 0,
++      "matured": 1,
++      "pending": 0,
++      "win_rate": 0.0,
++      "avg_return": 0.0,
++      "deployed_usd": 0.0,
++      "pnl_usd": 0.0,
++      "return_on_deployed_pct": null
++    }
++  ],
++  "sector_stats": [
++    {
++      "key": "TECH",
++      "decisions": 2,
++      "allocated": 1,
++      "matured": 2,
++      "pending": 0,
++      "win_rate": 0.5,
++      "avg_return": 1.0,
++      "deployed_usd": 6.0,
++      "pnl_usd": 0.12,
++      "return_on_deployed_pct": 2.0
++    }
++  ],
++  "ratchet_stats": [
++    {
++      "key": "OFF",
++      "decisions": 2,
++      "allocated": 1,
++      "matured": 2,
++      "pending": 0,
++      "win_rate": 0.5,
++      "avg_return": 1.0,
++      "deployed_usd": 6.0,
++      "pnl_usd": 0.12,
++      "return_on_deployed_pct": 2.0
++    }
++  ],
++  "exit_simulation_by_ratchet": [
++    {
++      "key": "OFF",
++      "simulated": 1,
++      "target_hits": 0,
++      "stop_hits": 0,
++      "hold_exits": 1,
++      "target_rate": 0.0,
++      "stop_rate": 0.0,
++      "avg_sim_return": 2.0,
++      "sim_pnl_usd": 0.12
++    }
++  ],
++  "sample_decisions": [
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "GOOD",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": 2.0,
++      "outcome_basis": "7d",
++      "outcome_join_status": "EXACT_STRATEGY_RETURN",
++      "sim_exit": {
++        "exit_reason": "HOLD_TO_BASIS",
++        "sim_return_pct": 2.0,
++        "terminal_return_pct": 2.0,
++        "basis": "7d",
++        "ratchet_level": 0,
++        "active_stop_pct": -10.0,
++        "active_target_pct": 20.0,
++        "method": "close_only_terminal_return"
++      }
++    },
++    {
++      "scan_date": "2026-12-01",
++      "ticker": "ZERO",
++      "action": "WATCH",
++      "pm_score": 0,
++      "risk_reward": 2,
++      "allocation_usd": 0,
++      "risk_usd": 0,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": 0.0,
++      "outcome_basis": "7d",
++      "outcome_join_status": "EXACT_STRATEGY_RETURN",
++      "sim_exit": null
++    }
++  ],
++  "benchmark_receipt": {
++    "version": "PM_REPLAY_BENCHMARK_V1",
++    "requested": false,
++    "status": "NOT_REQUESTED",
++    "eligible_decisions": 2,
++    "measured_decisions": 0,
++    "date_basis": "EXACT_7_TRADING_SESSION_CLOSE_TO_CLOSE"
++  },
++  "research_replay": {
++    "method": "frozen PM decisions joined to a single explicit 7-trading-session outcome; repeated ticker/strategy sightings collapsed by inactivity gap",
++    "outcome_horizon": "7_trading_sessions",
++    "limitations": [
++      "seven sessions is a standardized diagnostic, not a substitute for each strategy's intended lifecycle horizon",
++      "close-to-close returns do not establish intraday stop, target, ratchet, or limit-order fill order",
++      "options strategy results are underlying returns until contract-level outcomes exist",
++      "episode reset is a conservative inactivity approximation until explicit lifecycle exits are persisted"
++    ],
++    "episode_gap_calendar_days": 5,
++    "overall_raw_sightings": {
++      "observations": 2,
++      "matured": 2,
++      "excluded": {
++        "missing_benchmark": 2
++      },
++      "mean_return_pct": 1.0,
++      "median_return_pct": 1.0,
++      "win_rate": 0.5,
++      "p10_return_pct": 0.2,
++      "p90_return_pct": 1.8,
++      "stdev_return_pct": 1.41,
++      "ci95_mean_return_pct": [
++        -0.96,
++        2.96
++      ],
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "overall_episode_deduped": {
++      "observations": 2,
++      "matured": 2,
++      "excluded": {
++        "missing_benchmark": 2
++      },
++      "mean_return_pct": 1.0,
++      "median_return_pct": 1.0,
++      "win_rate": 0.5,
++      "p10_return_pct": 0.2,
++      "p90_return_pct": 1.8,
++      "stdev_return_pct": 1.41,
++      "ci95_mean_return_pct": [
++        -0.96,
++        2.96
++      ],
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "overall_quality_qualified": {
++      "observations": 2,
++      "matured": 2,
++      "excluded": {
++        "missing_benchmark": 2
++      },
++      "mean_return_pct": 1.0,
++      "median_return_pct": 1.0,
++      "win_rate": 0.5,
++      "p10_return_pct": 0.2,
++      "p90_return_pct": 1.8,
++      "stdev_return_pct": 1.41,
++      "ci95_mean_return_pct": [
++        -0.96,
++        2.96
++      ],
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "quality_exclusion_counts": {},
++    "by_strategy": [
++      {
++        "strategy_id": "CORE",
++        "raw_sightings": {
++          "observations": 2,
++          "matured": 2,
++          "excluded": {
++            "missing_benchmark": 2
++          },
++          "mean_return_pct": 1.0,
++          "median_return_pct": 1.0,
++          "win_rate": 0.5,
++          "p10_return_pct": 0.2,
++          "p90_return_pct": 1.8,
++          "stdev_return_pct": 1.41,
++          "ci95_mean_return_pct": [
++            -0.96,
++            2.96
++          ],
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_deduped": {
++          "observations": 2,
++          "matured": 2,
++          "excluded": {
++            "missing_benchmark": 2
++          },
++          "mean_return_pct": 1.0,
++          "median_return_pct": 1.0,
++          "win_rate": 0.5,
++          "p10_return_pct": 0.2,
++          "p90_return_pct": 1.8,
++          "stdev_return_pct": 1.41,
++          "ci95_mean_return_pct": [
++            -0.96,
++            2.96
++          ],
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_quality_qualified": {
++          "observations": 2,
++          "matured": 2,
++          "excluded": {
++            "missing_benchmark": 2
++          },
++          "mean_return_pct": 1.0,
++          "median_return_pct": 1.0,
++          "win_rate": 0.5,
++          "p10_return_pct": 0.2,
++          "p90_return_pct": 1.8,
++          "stdev_return_pct": 1.41,
++          "ci95_mean_return_pct": [
++            -0.96,
++            2.96
++          ],
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_count": 2,
++        "replayable_episode_count": 2
++      }
++    ]
++  }
++}
+--- a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
++++ b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+@@ -838,3 +838,36 @@
+  expect(backtestSection("SANDBOX RULE TESTER").textContent).toContain("BENCHMARK REQUEST RECEIPT UNVERIFIED");
+  expect(container.textContent).not.toContain("SPY / ALPHA NOT REQUESTED");
+ });
++
++test("equity replay integrity exposes excluded malformed rows using actual offline ASGI receipt",async()=>{
++ const r=require("./PMReplayIntegrityExactSynthetic.json");
++ await showJoinedBacktest(r);
++ const panel=backtestSection("SANDBOX RULE TESTER").textContent;
++ expect(panel).toContain("DECISION INPUT: 13 · ACCEPTED: 2 · WITHHELD: 11");
++ expect(panel).toContain("SCAN RECORDS: 1 · EMPTY: 0 · INVALID: 0");
++ expect(panel).toContain("PARTIAL INPUT · METRICS COVER ACCEPTED DECISIONS ONLY");
++ expect(container.textContent).toContain("MATURED: 2");
++ expect(container.textContent).toContain("AVG RETURN: +1.00%");
++ expect(container.textContent).not.toContain("$BOOL");
++ expect(axios.post).not.toHaveBeenCalled();
++});
++test("equity replay integrity does not certify contradictory withheld totals",async()=>{
++ const valid=require("./PMReplayIntegrityExactSynthetic.json");
++ await showJoinedBacktest({...valid,replay_integrity:{...valid.replay_integrity,withheld_decisions:0}});
++ const panel=backtestSection("SANDBOX RULE TESTER").textContent;
++ expect(panel).toContain("INPUT INTEGRITY UNVERIFIED");
++ expect(panel).not.toContain("DECISION INPUT: 13");
++});
++test("legacy equity replay lacks verified input exclusions",async()=>{
++ const r=joinedBacktest();
++ await showJoinedBacktest(r);
++ expect(backtestSection("SANDBOX RULE TESTER").textContent).toContain("INPUT INTEGRITY UNVERIFIED");
++});
++
++test("all malformed input does not display a zero P/L as a measured result",async()=>{
++ const r=require("./PMReplayIntegrityAllWithheldSynthetic.json");
++ await showJoinedBacktest(r);
++ expect(backtestSection("SANDBOX RULE TESTER").textContent).toContain("DECISION INPUT: 1 · ACCEPTED: 0 · WITHHELD: 1");
++ expect(container.textContent).toContain("P/L TEST: UNKNOWN");
++ expect(container.textContent).not.toContain("P/L TEST: +$0.00");
++});
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -1622,6 +1622,25 @@
+   return r;
+ }
+ 
++const PM_REPLAY_WITHHOLD_REASONS = new Set(["MALFORMED_ROW","INVALID_IDENTITY","INVALID_ACTION",
++  "INVALID_REQUIRED_NUMERIC","INVALID_GROUP","INVALID_OPTIONAL_NUMERIC","INVALID_RATCHET_PLAN"]);
++function pmReplayIntegrity(report) {
++  const r=report?.replay_integrity, origin=pmReplayOrigin(report);
++  if (r?.version !== "PM_REPLAY_INTEGRITY_V1" || !origin) return null;
++  const keys=["scans_read","empty_scans","invalid_scan_scopes","input_decisions","accepted_decisions","withheld_decisions"];
++  if (keys.some(key=>!Number.isSafeInteger(r[key]) || r[key]<0)) return null;
++  const reasons=r.row_reasons;
++  if (!reasons || typeof reasons!=="object" || Array.isArray(reasons)) return null;
++  const entries=Object.entries(reasons);
++  if (entries.some(([key,value])=>!PM_REPLAY_WITHHOLD_REASONS.has(key) || !Number.isSafeInteger(value) || value<=0)) return null;
++  if (entries.reduce((n,[,v])=>n+v,0)!==r.withheld_decisions ||
++      r.accepted_decisions+r.withheld_decisions!==r.input_decisions ||
++      r.accepted_decisions!==report?.summary?.decisions ||
++      r.empty_scans+r.invalid_scan_scopes+report?.summary?.scans!==r.scans_read) return null;
++  return r;
++}
++
++
+ function pmDisplayBenchmarkReceipt(report) {
+   const receipt=report?.benchmark_receipt;
+   const overall=report?.research_replay?.overall_raw_sightings;
+@@ -1641,12 +1660,14 @@
+   const summary = backtest?.summary || {};
+   const joinReceipt = useMemo(()=>pmJoinReceipt(backtest),[backtest]);
+   const originReceipt = useMemo(()=>pmReplayOrigin(backtest),[backtest]);
++  const integrityReceipt = useMemo(()=>pmReplayIntegrity(backtest),[backtest]);
++  const partialInput = integrityReceipt && (integrityReceipt.withheld_decisions>0 || integrityReceipt.invalid_scan_scopes>0 || originReceipt.withheld_scans>0);
+   const matured = pmOptionCount(summary.matured);
+   const observed = typeof matured === "number" && matured > 0;
+   const rawWin = pmOptionNumber(summary.win_rate);
+   const win = observed && rawWin !== null && rawWin >= 0 && rawWin <= 1 ? rawWin : null;
+   const avg = observed ? pmOptionNumber(summary.avg_return) : null;
+-  const pnl = pmOptionNumber(summary.pnl_usd);
++  const pnl = partialInput && integrityReceipt.accepted_decisions===0 ? null : pmOptionNumber(summary.pnl_usd);
+   const resultLabel = backtestStatus === "PENDING" ? (backtest ? "LAST RETURNED · REFRESHING" : "SANDBOX PENDING") :
+     backtestStatus === "FAILED" ? (backtest ? "LAST RETURNED · REFRESH FAILED" : "SANDBOX UNAVAILABLE") :
+     backtest ? "RETURNED REPLAY · SELECTED REQUEST SCOPE" : "RUN SANDBOX FOR SELECTED SETTINGS";
+@@ -1671,6 +1692,14 @@
+             <br/>RULESET: {originReceipt.ruleset_status.replaceAll("_"," ")} · SETTINGS APPLY ONLY TO RECONSTRUCTED DECISIONS.
+           </> : backtest ? "DECISION ORIGIN UNVERIFIED · Selected settings are not proven to have been applied." : "NO REPLAY ORIGIN RECEIPT"}
+         </div>
++        {backtest && <div role="status" style={{color:partialInput?"#fbbf24":muted,fontSize:11,lineHeight:1.6,marginBottom:8}}>
++          {integrityReceipt ? <>
++            SCAN RECORDS: {integrityReceipt.scans_read} · EMPTY: {integrityReceipt.empty_scans} · INVALID: {integrityReceipt.invalid_scan_scopes}
++            <br/>DECISION INPUT: {integrityReceipt.input_decisions} · ACCEPTED: {integrityReceipt.accepted_decisions} · WITHHELD: {integrityReceipt.withheld_decisions}
++            {partialInput && <><br/>PARTIAL INPUT · METRICS COVER ACCEPTED DECISIONS ONLY</>}
++            {integrityReceipt.withheld_decisions>0 && <><br/>{Object.entries(integrityReceipt.row_reasons).map(([reason,count])=>`${reason.replaceAll("_"," ")}: ${count}`).join(" · ")}</>}
++          </> : "INPUT INTEGRITY UNVERIFIED · Excluded records cannot be counted from this receipt."}
++        </div>}
+         {backtest && <div role="status" style={{color:muted,fontSize:11,marginBottom:8}}>
+           {pmDisplayBenchmarkReceipt(backtest) ? "SPY / ALPHA NOT REQUESTED FOR THIS DISPLAY" : "BENCHMARK REQUEST RECEIPT UNVERIFIED"}
+         </div>}
