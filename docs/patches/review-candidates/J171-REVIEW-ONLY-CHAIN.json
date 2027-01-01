@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J170",
+    "source_sha256": "e457cacb5c303e56054c3511f765f27b302406bfcb8d78debc6383532ceb4800",
+    "manifest_path": "docs/patches/review-candidates/J170-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "4afc5588bc546172377e346400d34aa3d1977c15"
+  },
+  "ordered_patches": [
+    {
+      "id": "J171",
+      "path": "docs/patches/review-candidates/CCTT_J171_Real_Postgres_Funnel_Projection_REVIEW_ONLY.patch",
+      "commit": "4ad82ceec9a0b4ed9aab87cecf44761a4245a12c",
+      "blob": "cab9e470cd07d172c99516e563d8b8591eb102b4",
+      "sha256": "d46325745f516a87faf5ff26823a571f61f4b6a869e6255791560d313763b53c",
+      "source_count": 1058,
+      "source_sha256": "52b41c67d4194e50a667d816bae7840de7dab1e27d2a45bb387b2b0c91db1f31",
+      "backend_tests": 6112,
+      "actual_local_postgres_tests": 10,
+      "frontend_tests": 1684,
+      "frontend_gate": "384 paths identical; inherited verified J167 FE/build, 11 mounted tests with actual local PG producer"
+    }
+  ],
+  "verification": "Exact immutable readback; independently replayed source. Actual isolated PG16.11 selected tests passed. Physical browser/live VPS deployment unverified."
+}
