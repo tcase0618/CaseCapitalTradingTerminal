@@ -1,0 +1,207 @@
+--- a/backend/services/daily_funnel.py
++++ b/backend/services/daily_funnel.py
+@@ -264,11 +264,43 @@
+     strategy_names, strategy_keys = set(), set()
+     families = Counter()
+     unbound_strategy_rows = 0
++    # Preserve every discovery, but bind specialist qualification to the
++    # generation that actually existed before a PM decision. Current receipts
++    # name that exact generation; legacy PM rows can only use earlier evidence.
++    generations = {}
++    conflicting_generations = set()
++    for snapshot in rows["strategy"]:
++        source = _time(snapshot.get("scan_finished_at"))
++        generated = _time(snapshot["generated_at"])
++        core_cycle, strategy_cycle = core_cycles.get(source), snapshot.get("cycle_id")
++        if (source not in routable_by_scan or source > generated
++                or (core_cycle and strategy_cycle and core_cycle != strategy_cycle)):
++            continue
++        key = (source, generated)
++        # bool and int compare equal in Python; keep malformed explicit
++        # statuses distinct from an actual successful source receipt.
++        ok = snapshot.get("ok")
++        if ok is not None and type(ok) is not bool:
++            if coverage["strategy"]["state"] == "RETAINED_READ":
++                coverage["strategy"]["state"] = "PARTIAL_INVALID"
++        signature = (strategy_cycle, type(ok), ok, snapshot.get("candidates"))
++        if key in generations and generations[key] != signature:
++            conflicting_generations.add(key)
++        generations[key] = signature
++    if conflicting_generations:
++        coverage["strategy"]["conflicting_generation_count"] = len(conflicting_generations)
++        if coverage["strategy"]["state"] == "RETAINED_READ":
++            coverage["strategy"]["state"] = "PARTIAL_INVALID"
++    qualified_by_generation = defaultdict(set)
++    earliest_qualification = {}
+     for snapshot in rows["strategy"]:
+         source = _time(snapshot.get("scan_finished_at"))
+         core_cycle, strategy_cycle = core_cycles.get(source), snapshot.get("cycle_id")
+-        bound = (source in routable_by_scan and source <= _time(snapshot["generated_at"])
+-                 and snapshot.get("ok") is not False
++        generated = _time(snapshot["generated_at"])
++        generation = (source, generated)
++        bound = (source in routable_by_scan and source <= generated
++                 and generation not in conflicting_generations
++                 and (snapshot.get("ok") is True or "ok" not in snapshot or snapshot.get("ok") is None)
+                  and not (core_cycle and strategy_cycle and core_cycle != strategy_cycle))
+         for candidate in snapshot.get("candidates") if isinstance(snapshot.get("candidates"), list) else []:
+             ticker = _ticker(candidate)
+@@ -285,6 +317,10 @@
+             strategy_names.add(ticker)
+             if bound and candidate.get("pm_routable") is True and not candidate.get("read_only"):
+                 routable_by_scan[source].add(ticker)
++                qualified_by_generation[generation].add(ticker)
++                identity = (source, ticker)
++                if identity not in earliest_qualification or generated < earliest_qualification[identity]:
++                    earliest_qualification[identity] = generated
+             elif not bound:
+                 unbound_strategy_rows += 1
+     routable = set().union(*routable_by_scan.values()) if routable_by_scan else set()
+@@ -298,13 +334,39 @@
+         core_cycle = core_cycles.get(source)
+         mismatch = ((source_receipt is not None and _time(source_receipt) != source)
+                     or (core_cycle and cycle_receipt and core_cycle != cycle_receipt))
++        qualification_at = _time(handoff.get("qualification_generated_at"))
++        specialist_source = handoff.get("strategy_scan_finished_at")
++        specialist_cycle = handoff.get("strategy_cycle_id")
++        specialist_state = handoff.get("state")
++        specialist_mismatch = (
++            (specialist_source is not None and _time(specialist_source) != source)
++            or (core_cycle and specialist_cycle and core_cycle != specialist_cycle)
++            or (specialist_state is not None and specialist_state not in
++                ("MATCHED_SOURCE_SCAN", "UNVERIFIED_LEGACY_SCOPE"))
++        )
+         for rec in snapshot.get("recommendations") if isinstance(snapshot.get("recommendations"), list) else []:
+             ticker = _ticker(rec)
+             if not ticker:
+                 continue
+-            if mismatch or source not in routable_by_scan or source > generated or ticker not in routable_by_scan[source]:
++            if mismatch or source not in routable_by_scan or source > generated:
+                 unbound_pm_rows += 1
+                 continue
++            # Core membership is available at its own scan completion and
++            # must not disappear when an independent specialist packet fails.
++            if ticker not in core_by_scan[source]:
++                if "qualification_generated_at" in handoff:
++                    generation_key = (source, qualification_at)
++                    generation_receipt = generations.get(generation_key)
++                    qualified = (qualification_at is not None and source <= qualification_at <= generated
++                                 and generation_receipt is not None
++                                 and (specialist_cycle is None or specialist_cycle == generation_receipt[0])
++                                 and ticker in qualified_by_generation.get(generation_key, ()))
++                else:
++                    earliest = earliest_qualification.get((source, ticker))
++                    qualified = earliest is not None and earliest <= generated
++                if specialist_mismatch or not qualified:
++                    unbound_pm_rows += 1
++                    continue
+             action = _mapping(rec).get("action")
+             if action in ("STARTER", "ACCUMULATE", "WATCH", "REJECT"):
+                 _latest(decisions, ticker, generated, action)
+--- /dev/null
++++ b/backend/tests/test_daily_funnel_causal_binding_j169.py
+@@ -0,0 +1,104 @@
++"""Actual ASGI/PG adapter fixture: retained PM cannot borrow later qualification."""
++from datetime import datetime,timezone
++from copy import deepcopy
++import pytest
++from test_daily_funnel_j121 import route,empty
++
++S="2026-12-30T13:00:00Z"
++Q1="2026-12-30T13:05:00Z"
++PM="2026-12-30T13:10:00Z"
++Q2="2026-12-30T13:15:00Z"
++LATER="2026-12-30T13:20:00Z"
++
++def snapshot(at, tickers, **extra):
++    return {"scan_finished_at": S, "generated_at": at, "cycle_id": "cycle",
++            "ok": True, "candidates":[{"ticker": t,"pm_routable":True} for t in tickers], **extra}
++
++def fixture(handoff=None, generated=PM):
++    d=empty()
++    d["scan_results"]=[{"finished_at": S, "cycle_id":"cycle","results":[{"ticker":"CORE"}]}]
++    d["strategy_screeners_history"]=[snapshot(Q1,["EARLY"]),snapshot(Q2,["LATE"])]
++    pm={"scan_finished_at":S,"generated_at":generated,"recommendations":[{"ticker":t,"action":"STARTER"} for t in ["CORE","EARLY","LATE"]]}
++    if handoff is not None: pm["summary"]={"qualification_handoff":handoff}
++    d["portfolio_manager_history"]=[pm]
++    return d
++
++def receipt(at=Q1, **extra):
++    return {"scope":"QUALIFICATION_HANDOFF_NOT_PM_APPROVAL","state":"MATCHED_SOURCE_SCAN",
++            "core_scan_finished_at":S,"strategy_scan_finished_at":S,
++            "core_cycle_id":"cycle","strategy_cycle_id":"cycle","qualification_generated_at":at,**extra}
++
++@pytest.mark.asyncio
++async def test_later_qualification_cannot_backfill_earlier_legacy_pm(monkeypatch):
++    r,w=await route(monkeypatch,fixture())
++    assert len(w.calls)==6 and r["counts"]["routable_candidates"]==3
++    assert r["counts"]["pm_reviewed"]==r["counts"]["pm_approved"]==2
++    assert r["counts"]["unbound_pm_rows"]==1 and r["counts"]["unclassified"]==1
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("at,extra,expected",[
++    (Q1,{},2), (Q2,{},2), ("2026-12-30T13:07:00Z",{},1),
++    (None,{},1), ("bad",{},1), (Q1,{"state":"SOURCE_UNAVAILABLE"},1),
++    (Q1,{"strategy_cycle_id":"other"},1),
++    (Q1,{"strategy_scan_finished_at":"2026-12-30T12:00:00Z"},1),
++    ("2026-12-30T08:05:00-05:00",{},2),
++])
++async def test_explicit_qualification_generation_binds_exact_membership(monkeypatch,at,extra,expected):
++    r,w=await route(monkeypatch,fixture(receipt(at,**extra),generated=LATER))
++    assert len(w.calls)==6 and r["counts"]["routable_candidates"]==3
++    assert r["counts"]["pm_reviewed"]==r["counts"]["pm_approved"]==expected
++    assert r["counts"]["unbound_pm_rows"]==3-expected
++
++@pytest.mark.asyncio
++async def test_explicit_future_generation_cannot_backfill_pm(monkeypatch):
++    r,_=await route(monkeypatch,fixture(receipt(Q2)))
++    assert r["counts"]["pm_approved"]==1 and r["counts"]["unbound_pm_rows"]==2
++
++@pytest.mark.asyncio
++async def test_conflicting_same_generation_is_not_a_qualifying_union(monkeypatch):
++    data=fixture(receipt(Q1),generated=LATER)
++    data["strategy_screeners_history"].append(snapshot(Q1,["CONFLICT"]))
++    r,_=await route(monkeypatch,data)
++    assert r["coverage"]["strategy"]["state"]=="PARTIAL_INVALID"
++    assert r["counts"]["pm_approved"] is None
++    assert r["observed_counts"]["pm_approved"]==1
++    assert r["observed_counts"]["routable_candidates"]==2 # CORE and independent LATE
++    assert r["observed_counts"]["discovered"]==4
++
++@pytest.mark.asyncio
++async def test_identical_duplicate_and_same_instant_offset_keep_early_membership(monkeypatch):
++    data=fixture(receipt(Q1),generated=LATER)
++    data["strategy_screeners_history"].append(snapshot("2026-12-30T08:05:00-05:00",["EARLY"]))
++    r,_=await route(monkeypatch,data)
++    assert r["coverage_complete"] and r["counts"]["pm_approved"]==2
++
++@pytest.mark.asyncio
++async def test_explicit_failed_packet_preserves_discovery_not_routable(monkeypatch):
++    data=fixture(receipt(Q1),generated=LATER)
++    data["strategy_screeners_history"][0]["ok"]=False
++    r,_=await route(monkeypatch,data)
++    assert r["counts"]["discovered"]==3 and r["counts"]["routable_candidates"]==2
++    assert r["counts"]["pm_approved"]==1
++
++@pytest.mark.asyncio
++async def test_legacy_pm_after_both_valid_generations_retains_existing_scope(monkeypatch):
++    r,_=await route(monkeypatch,fixture(generated=LATER))
++    assert r["counts"]["pm_approved"]==3 and r["counts"]["unbound_pm_rows"]==0
++
++@pytest.mark.asyncio
++async def test_explicit_specialist_cycle_needs_same_generation_cycle_even_without_core_cycle(monkeypatch):
++    data=fixture(receipt(Q1,core_cycle_id=None,strategy_cycle_id="unrelated"),generated=LATER)
++    data["scan_results"][0].pop("cycle_id")
++    r,_=await route(monkeypatch,data)
++    assert r["counts"]["pm_approved"]==1
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad_ok",[1,"false",{},[]])
++async def test_malformed_status_cannot_provide_qualified_membership(monkeypatch,bad_ok):
++    data=fixture(receipt(Q1),generated=LATER)
++    data["strategy_screeners_history"][0]["ok"]=bad_ok
++    r,_=await route(monkeypatch,data)
++    assert r["coverage"]["strategy"]["state"]=="PARTIAL_INVALID"
++    assert r["observed_counts"]["pm_approved"]==1
++    assert r["observed_counts"]["routable_candidates"]==2
++    assert r["counts"]["pm_approved"] is None
