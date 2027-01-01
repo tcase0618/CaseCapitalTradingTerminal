@@ -1,0 +1,226 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -360,6 +360,9 @@
+     }
+ 
+ 
++STATUS_DB_READ_TIMEOUT_SEC = 5.0
++
++
+ @api.get("/status")
+ @failed_status_guard(lambda packet: packet.get("bot", {}).get("db_available") is not True)
+ async def status():
+@@ -372,34 +375,36 @@
+     watchlist_count = 0
+     alerts_count = 0
+     try:
+-        db = get_db()
+-        today_iso_prefix = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+-        failed_read = "bot_state"
+-        state = await db.bot_state.find_one({"_id": "state"}, {"_id": 0}) or {}
+-        failed_read = "claude_cache"
+-        cache_today = await db.claude_cache.count_documents({"date_key": today_iso_prefix})
+-        failed_read = "scan_results"
+-        from services.postgres_store import PostgresCollection
+-        scan_collection = db.scan_results
+-        if isinstance(scan_collection, PostgresCollection):
+-            last_scan = await scan_collection.latest_scan_status_fields()
+-        else:
+-            last_scan = await scan_collection.find_one(
+-                {}, {"_id": 0, "pre_filter_passed": 1, "claude_calls_made": 1, "claude_cache_hits": 1,
+-                     "started_at": 1, "finished_at": 1, "duration_sec": 1, "results": 1},
+-                sort=[("finished_at", -1)],
+-            )
+-            if isinstance(last_scan, dict):
+-                last_scan = {**last_scan,
+-                    "raw_pre_filter_passed": last_scan.get("pre_filter_passed"),
+-                    "raw_claude_calls_made": last_scan.get("claude_calls_made"),
+-                    "raw_claude_cache_hits": last_scan.get("claude_cache_hits"),
+-                    "results_count": len(last_scan["results"]) if isinstance(last_scan.get("results"), list) else None,
+-                }
+-        failed_read = "watchlist"
+-        watchlist_count = await db.watchlist.count_documents({})
+-        failed_read = "alerts"
+-        alerts_count = await db.alerts.count_documents({"triggered": False})
++        # One total budget for this passive status read, not one per collection.
++        async with asyncio.timeout(STATUS_DB_READ_TIMEOUT_SEC):
++            db = get_db()
++            today_iso_prefix = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
++            failed_read = "bot_state"
++            state = await db.bot_state.find_one({"_id": "state"}, {"_id": 0}) or {}
++            failed_read = "claude_cache"
++            cache_today = await db.claude_cache.count_documents({"date_key": today_iso_prefix})
++            failed_read = "scan_results"
++            from services.postgres_store import PostgresCollection
++            scan_collection = db.scan_results
++            if isinstance(scan_collection, PostgresCollection):
++                last_scan = await scan_collection.latest_scan_status_fields()
++            else:
++                last_scan = await scan_collection.find_one(
++                    {}, {"_id": 0, "pre_filter_passed": 1, "claude_calls_made": 1, "claude_cache_hits": 1,
++                         "started_at": 1, "finished_at": 1, "duration_sec": 1, "results": 1},
++                    sort=[("finished_at", -1)],
++                )
++                if isinstance(last_scan, dict):
++                    last_scan = {**last_scan,
++                        "raw_pre_filter_passed": last_scan.get("pre_filter_passed"),
++                        "raw_claude_calls_made": last_scan.get("claude_calls_made"),
++                        "raw_claude_cache_hits": last_scan.get("claude_cache_hits"),
++                        "results_count": len(last_scan["results"]) if isinstance(last_scan.get("results"), list) else None,
++                    }
++            failed_read = "watchlist"
++            watchlist_count = await db.watchlist.count_documents({})
++            failed_read = "alerts"
++            alerts_count = await db.alerts.count_documents({"triggered": False})
+     except Exception as e:
+         db_available = False
+         db_reason = database_failure_reason(e)
+--- a/backend/services/database_watchdog.py
++++ b/backend/services/database_watchdog.py
+@@ -17,6 +17,7 @@
+ from .db import database_failure_reason, get_db
+ 
+ logger = logging.getLogger(__name__)
++ALERT_TOTAL_TIMEOUT_SEC = 5.0
+ _probe_details: ContextVar[dict | None] = ContextVar("database_probe_details", default=None)
+ 
+ 
+@@ -39,8 +40,11 @@
+             "and broker-side protection; no database crash or recovery is implied.")
+     payload = {"chat_id": telegram_service._default_chat_id(), "text": text, "disable_web_page_preview": True}
+     try:
+-        async with httpx.AsyncClient(timeout=5.0) as client:
+-            response = await client.post(telegram_service._api_url("sendMessage"), json=payload)
++        # HTTPX timeouts apply to individual network operations. Bound the
++        # entire attempt as well; an interrupted delivery is ambiguous.
++        async with asyncio.timeout(ALERT_TOTAL_TIMEOUT_SEC):
++            async with httpx.AsyncClient(timeout=5.0) as client:
++                response = await client.post(telegram_service._api_url("sendMessage"), json=payload)
+         sent = response.status_code == 200 and response.json().get("ok") is True
+         return {"attempted": True, "sent": sent, "reason": "sent" if sent else "delivery_unverified"}
+     except Exception:
+--- a/backend/services/db.py
++++ b/backend/services/db.py
+@@ -1,5 +1,6 @@
+ """Database access for the terminal's PostgreSQL runtime."""
+ import os
++import errno
+ from datetime import datetime, timezone
+ from typing import Any
+ 
+@@ -23,10 +24,12 @@
+     sqlstate = str(getattr(exc, "sqlstate", "") or "")
+     if sqlstate.startswith("28"):
+         return "database_authentication_failed"
++    if sqlstate.startswith("53") or (isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EDQUOT}):
++        return "database_capacity_unavailable"
++    if sqlstate in {"57P01", "57P02", "57P03"}:
++        return "database_unavailable"
+     if sqlstate.startswith("08") or isinstance(exc, OSError):
+         return "database_connection_failed"
+-    if sqlstate.startswith("53"):
+-        return "database_capacity_unavailable"
+     if sqlstate.startswith("42"):
+         return "database_schema_unavailable"
+     return "database_read_failed"
+--- /dev/null
++++ b/backend/tests/test_db_outage_deadlines_j168.py
+@@ -0,0 +1,98 @@
++"""Offline actual public status and watchdog deadline/reason regressions."""
++import asyncio
++import errno
++import time
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++
++import httpx
++import pytest
++import server
++from services import database_watchdog as watchdog, db, telegram_service, passive_db_status
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("stage", ["bot_state", "claude_cache", "scan_results", "watchlist", "alerts"])
++async def test_status_deadline_records_failed_stage_and_recovers(monkeypatch, stage):
++    monkeypatch.setattr(server, "STATUS_DB_READ_TIMEOUT_SEC", .025, raising=False)
++    monkeypatch.setattr(passive_db_status, "RETRY_SECONDS", .01)
++    cancelled = []
++    async def stalled(*a, **kw):
++        try:
++            await asyncio.sleep(.15)
++            return {} if stage in {"bot_state", "scan_results"} else 7
++        except asyncio.CancelledError:
++            cancelled.append(stage)
++            raise
++    collections = {name: SimpleNamespace(find_one=AsyncMock(return_value=None),
++                   count_documents=AsyncMock(return_value=7)) for name in
++                   ["bot_state", "claude_cache", "scan_results", "watchlist", "alerts"]}
++    method = getattr(collections[stage], "find_one" if stage in {"bot_state", "scan_results"} else "count_documents")
++    method.side_effect = stalled
++    monkeypatch.setattr(server, "get_db", lambda: SimpleNamespace(**collections))
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),base_url="http://fixture.invalid") as client:
++        results = await asyncio.gather(*(client.get("/api/status") for _ in range(5)))
++        for response in results:
++            assert response.status_code == 200
++            result = response.json()
++            assert result["bot"]["db_available"] is False
++            assert result["bot"]["db_reason"] == "database_timeout"
++            assert result["bot"]["db_failed_read"] == stage
++            assert result["bot"]["protection_status"] == "UNVERIFIED"
++            assert result["scan_status_receipt"]["status"] == "UNAVAILABLE"
++            assert all(x is None for x in result["stats"].values())
++        assert cancelled == [stage]
++        assert method.await_count == 1
++        await asyncio.sleep(.02)
++        method.side_effect = None
++        ready = (await client.get("/api/status")).json()
++        assert ready["bot"]["db_available"] is True
++        assert ready["stats"]["watchlist_count"] == 7
++        assert ready["db_read_receipt"]["state"] == "OBSERVED"
++
++
++@pytest.mark.asyncio
++async def test_watchdog_total_notification_deadline_and_no_duplicate(monkeypatch):
++    monkeypatch.setattr(watchdog, "ALERT_TOTAL_TIMEOUT_SEC", .025, raising=False)
++    monkeypatch.setenv("TELEGRAM_EVENTS_ENABLED", "true")
++    monkeypatch.setattr(telegram_service, "_standalone_delivery_allowed", lambda *a: True)
++    monkeypatch.setattr(telegram_service, "_has_token", lambda: True)
++    monkeypatch.setattr(telegram_service, "_default_chat_id", lambda: "offline")
++    monkeypatch.setattr(telegram_service, "_api_url", lambda _: "https://fixture.invalid")
++    posts, closed = [], []
++    class TrickleClient:
++        async def __aenter__(self): return self
++        async def __aexit__(self, *args): closed.append(True)
++        async def post(self, *a, **kw):
++            posts.append(True)
++            # Each chunk is quicker than a per-operation timeout; total exceeds budget.
++            for _ in range(6): await asyncio.sleep(.015)
++            return SimpleNamespace(status_code=200, json=lambda: {"ok": True})
++    monkeypatch.setattr(watchdog.httpx, "AsyncClient", lambda **kw: TrickleClient())
++    monkeypatch.setattr(watchdog, "_notifier", watchdog.OutageNotifier())
++    monkeypatch.setattr(watchdog, "get_db", lambda: SimpleNamespace(bot_state=SimpleNamespace(
++        find_one=AsyncMock(side_effect=OSError(errno.ENOSPC, "fixture-secret"))),
++        tf_trades=SimpleNamespace(find_one=AsyncMock())))
++    results = await asyncio.gather(*(watchdog.check() for _ in range(5)))
++    assert all(r["db_available"] is False and r["protection_status"]=="UNVERIFIED" for r in results)
++    attempted = [r["notification"] for r in results if r["notification"]["attempted"]]
++    assert attempted == [{"attempted": True, "sent": False, "reason": "delivery_unverified"}]
++    assert posts == closed == [True]
++    assert all(r["db_reason"] == "database_capacity_unavailable" for r in results)
++    assert "fixture-secret" not in str(results)
++
++
++@pytest.mark.parametrize("error,expected", [
++    (OSError(errno.ENOSPC, "fixture-secret"), "database_capacity_unavailable"),
++    (OSError(errno.EDQUOT, "fixture-secret"), "database_capacity_unavailable"),
++    (OSError(errno.ECONNREFUSED, "fixture-secret"), "database_connection_failed"),
++    (OSError("fixture-secret"), "database_connection_failed"),
++])
++def test_capacity_errno_is_not_a_network_error(error, expected):
++    assert db.database_failure_reason(error) == expected
++
++@pytest.mark.parametrize("state", ["57P01","57P02","57P03"])
++def test_server_shutdown_or_startup_unavailable(state):
++    error = RuntimeError("fixture-secret")
++    error.sqlstate = state
++    assert db.database_failure_reason(error) == "database_unavailable"
