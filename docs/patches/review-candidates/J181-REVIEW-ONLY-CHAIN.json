@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J180",
+    "source_sha256": "328269b4414dd5eb4b96e12a975cb3f1a9dd69399251471f2837738f55308b49",
+    "manifest_path": "docs/patches/review-candidates/J180-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "20379797dff0ceafac27f89d812976ff8877a3c7"
+  },
+  "ordered_patches": [
+    {
+      "id": "J181",
+      "path": "docs/patches/review-candidates/CCTT_J181_Storage_Fixture_Portability_REVIEW_ONLY.patch",
+      "commit": "e6b72eb34eeb4cd645162d33e74dac10bf5cbda9",
+      "blob": "69850b282b47ea4a4b7a12dd9b7aab1b085b17c0",
+      "sha256": "bfe2c0654e700f4c3f7c0b54f53bbebb755618fa58db19601ea9eab1e42b158d",
+      "source_count": 1079,
+      "source_sha256": "a6fcdc4a6ab2efff095805bf54394511dba19f45028ee0ade868c63f265e5974",
+      "backend_tests": 6193,
+      "frontend_tests": 1694,
+      "frontend_gate": "All runtime and frontend source byte-identical to J180, prior optimized build inherited."
+    }
+  ],
+  "verification": "Linux fixture safety, independent exact replay; Windows run pending, no production change."
+}
