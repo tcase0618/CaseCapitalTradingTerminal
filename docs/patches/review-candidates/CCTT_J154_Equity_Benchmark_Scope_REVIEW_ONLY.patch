@@ -1,0 +1,554 @@
+diff --git a/backend/server.py b/backend/server.py
+index 1e9a053..51ab28b 100644
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -2873,6 +2873,7 @@ async def portfolio_manager_backtest(
+     starter_rr: float | None = None,
+     watch_score: float | None = None,
+     ruleset_id: str | None = None,
++    include_benchmark: bool = True,
+ ):
+     from services import pm_backtest
+     overrides = {
+@@ -2891,6 +2892,7 @@ async def portfolio_manager_backtest(
+         mode=mode,
+         profile_override=overrides,
+         ruleset_id=ruleset_id,
++        include_benchmark=include_benchmark,
+     )
+ 
+ 
+diff --git a/backend/services/pm_backtest.py b/backend/services/pm_backtest.py
+index 80f90df..a47ecbe 100644
+--- a/backend/services/pm_backtest.py
++++ b/backend/services/pm_backtest.py
+@@ -262,6 +262,7 @@ async def run(
+     mode: str = "BALANCED",
+     profile_override: dict[str, Any] | None = None,
+     ruleset_id: str | None = None,
++    include_benchmark: bool = True,
+ ) -> dict[str, Any]:
+     db = get_db()
+     active_mode = (mode or "BALANCED").upper()
+@@ -337,7 +338,7 @@ async def run(
+                 "strategy_id": strategy,
+                 "observed_at": scan.get("finished_at"),
+                 "return_pct": research_ret,
+-                "benchmark_return_pct": await _spy_return(date, research_basis, spy_cache) if research_ret is not None else None,
++                "benchmark_return_pct": await _spy_return(date, research_basis, spy_cache) if include_benchmark and research_ret is not None else None,
+                 "return_basis": research_basis,
+                 "replayable": replayable,
+                 "quality_reasons": quality_reasons,
+@@ -369,6 +370,17 @@ async def run(
+                     "sim_exit": sim,
+                 })
+ 
++    # Report availability separately from the stock outcome. The display
++    # requests no benchmark because it does not render benchmark/alpha;
++    # explicit research clients retain the existing default enrichment.
++    eligible_benchmarks = sum(record["return_pct"] is not None for record in research_records)
++    measured_benchmarks = sum(record["benchmark_return_pct"] is not None for record in research_records)
++    benchmark_status = (
++        "NOT_REQUESTED" if not include_benchmark else
++        "NO_ELIGIBLE_OUTCOMES" if not eligible_benchmarks else
++        "COMPLETE" if measured_benchmarks == eligible_benchmarks else
++        "PARTIAL" if measured_benchmarks else "UNAVAILABLE"
++    )
+     summary = _finalize_bucket("TOTAL", total)
+     summary.update({
+         "scans": scan_count,
+@@ -404,5 +416,13 @@ async def run(
+         "ratchet_stats": _ranked(ratchet_stats),
+         "exit_simulation_by_ratchet": [_finalize_sim(k, v) for k, v in sorted(sim_stats.items())],
+         "sample_decisions": sample_rows,
++        "benchmark_receipt": {
++            "version": "PM_REPLAY_BENCHMARK_V1",
++            "requested": include_benchmark,
++            "status": benchmark_status,
++            "eligible_decisions": eligible_benchmarks,
++            "measured_decisions": measured_benchmarks,
++            "date_basis": "EXACT_7_TRADING_SESSION_CLOSE_TO_CLOSE",
++        },
+         "research_replay": _research_report(research_records),
+     }
+diff --git a/backend/tests/test_pm_benchmark_scope_j154.py b/backend/tests/test_pm_benchmark_scope_j154.py
+new file mode 100644
+index 0000000..0f604d0
+--- /dev/null
++++ b/backend/tests/test_pm_benchmark_scope_j154.py
+@@ -0,0 +1,78 @@
++"""No provider reads for the mounted equity sandbox's unused benchmark."""
++import asyncio
++from datetime import date,timedelta
++from types import SimpleNamespace
++import httpx
++import pytest
++import server
++from services import pm_backtest as pm
++from test_pm_replay_origin_j153 import Collection,decision,rule
++
++def fixture(n_scans=12,n_per_scan=7,return_value=2):
++    scans=[];outcomes=[]
++    for idx in range(n_scans):
++        day=(date(2026,10,1)+timedelta(days=idx)).isoformat()
++        rows=[decision(f"FIX{j:02d}") for j in range(n_per_scan)]
++        scans.append({"finished_at":day+"T20:00:00Z","results":rows,"pm_payload":{"recommendations":rows}})
++        for row in rows:
++            outcomes.append({"ticker":row["ticker"],"date":day,"screener_id":"CORE","return_7d":return_value})
++    return SimpleNamespace(pm_rulesets_state=Collection([{"_id":"active","ruleset_id":"fixture"}]),
++                           pm_rulesets=Collection([rule()]),scan_results=Collection(scans),
++                           signal_performance=Collection(outcomes))
++
++async def run_fixture(monkeypatch, db, *, include=None, missing=False, delay=0):
++    calls=[]
++    async def close(ticker,day,*,exact):
++        calls.append((ticker,day,exact))
++        if delay: await asyncio.sleep(delay)
++        return None if missing is True or (missing == "second" and len(calls)>2) else 10
++    monkeypatch.setattr(pm,"get_db",lambda:db)
++    monkeypatch.setattr(pm.pricer,"get_close_on_date",close)
++    monkeypatch.setattr(pm,"add_trading_days",lambda day,n:day+timedelta(days=n))
++    monkeypatch.setattr(server,"_auth_required",lambda:False)
++    params={} if include is None else {"include_benchmark":str(include).lower()}
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://test.invalid") as c:
++        response=await c.get("/api/portfolio_manager/backtest",params=params)
++    assert response.status_code==200,response.text
++    return response.json(),calls
++
++@pytest.mark.asyncio
++async def test_actual_display_route_avoids_all_benchmark_calls_but_retains_stock_outcomes(monkeypatch):
++    old,requested_calls=await run_fixture(monkeypatch,fixture())
++    new,display_calls=await run_fixture(monkeypatch,fixture(),include=False)
++    assert len(requested_calls)==24 and all(c[0]=="SPY" and c[2] is True for c in requested_calls)
++    assert display_calls==[]
++    assert old["summary"]==new["summary"] and new["summary"]["decisions"]==84
++    for k in ("action_stats","sector_stats","ratchet_stats","sample_decisions","outcome_join_counts","replay_origin"):
++        assert old[k]==new[k]
++    assert new["benchmark_receipt"]=={"version":"PM_REPLAY_BENCHMARK_V1","requested":False,
++        "status":"NOT_REQUESTED","eligible_decisions":84,"measured_decisions":0,
++        "date_basis":"EXACT_7_TRADING_SESSION_CLOSE_TO_CLOSE"}
++    assert old["benchmark_receipt"]["requested"] is True and old["benchmark_receipt"]["status"]=="COMPLETE"
++    a=old["research_replay"]["overall_raw_sightings"];b=new["research_replay"]["overall_raw_sightings"]
++    assert a["matured"]==b["matured"]==84 and a["mean_return_pct"]==b["mean_return_pct"]==2
++    assert a["mean_benchmark_return_pct"]==0 and a["mean_alpha_pct"]==2
++    assert b["mean_benchmark_return_pct"] is None and b["mean_alpha_pct"] is None
++
++@pytest.mark.asyncio
++async def test_explicit_research_client_retains_benchmark_and_unavailable_truth(monkeypatch):
++    ok,calls=await run_fixture(monkeypatch,fixture(1,2),include=True)
++    assert len(calls)==2 and ok["benchmark_receipt"]["status"]=="COMPLETE"
++    assert ok["benchmark_receipt"]["eligible_decisions"]==ok["benchmark_receipt"]["measured_decisions"]==2
++    bad,calls=await run_fixture(monkeypatch,fixture(1,2),include=True,missing=True)
++    assert len(calls)==2 and bad["benchmark_receipt"]["status"]=="UNAVAILABLE"
++    assert bad["benchmark_receipt"]["eligible_decisions"]==2 and bad["benchmark_receipt"]["measured_decisions"]==0
++    assert bad["research_replay"]["overall_raw_sightings"]["mean_return_pct"]==2
++
++@pytest.mark.asyncio
++async def test_no_eligible_outcomes_does_not_request_spy(monkeypatch):
++    r,calls=await run_fixture(monkeypatch,fixture(1,2,None))
++    assert calls==[] and r["benchmark_receipt"]["status"]=="NO_ELIGIBLE_OUTCOMES"
++    assert r["benchmark_receipt"]["measured_decisions"]==r["benchmark_receipt"]["eligible_decisions"]==0
++
++@pytest.mark.asyncio
++async def test_partial_scope_distinguishes_missing_benchmark_from_stock_result(monkeypatch):
++    r,calls=await run_fixture(monkeypatch,fixture(2,1),include=True,missing="second")
++    assert len(calls)==4 and r["benchmark_receipt"]["status"]=="PARTIAL"
++    assert r["benchmark_receipt"]["eligible_decisions"]==2 and r["benchmark_receipt"]["measured_decisions"]==1
++    assert r["research_replay"]["overall_raw_sightings"]["mean_return_pct"]==2
+diff --git a/frontend/src/components/PMBenchmarkScopeExactSynthetic.json b/frontend/src/components/PMBenchmarkScopeExactSynthetic.json
+new file mode 100644
+index 0000000..2aef10d
+--- /dev/null
++++ b/frontend/src/components/PMBenchmarkScopeExactSynthetic.json
+@@ -0,0 +1,311 @@
++{
++  "generated_at": "2027-01-01T00:58:45.642430+00:00",
++  "summary": {
++    "key": "TOTAL",
++    "decisions": 2,
++    "allocated": 2,
++    "matured": 2,
++    "pending": 0,
++    "win_rate": 1.0,
++    "avg_return": 2.0,
++    "deployed_usd": 12.0,
++    "pnl_usd": 0.24,
++    "return_on_deployed_pct": 2.0,
++    "scans": 1,
++    "sandbox": true,
++    "equity": 1000.0,
++    "mode": "BALANCED",
++    "exit_simulation": {
++      "key": "TOTAL",
++      "simulated": 2,
++      "target_hits": 0,
++      "stop_hits": 0,
++      "hold_exits": 2,
++      "target_rate": 0.0,
++      "stop_rate": 0.0,
++      "avg_sim_return": 2.0,
++      "sim_pnl_usd": 0.24
++    },
++    "exit_simulation_note": "Close-only simulation uses matured 7/30/90d terminal returns. It does not yet know intraperiod high/low path."
++  },
++  "profile_used": {
++    "max_position_pct": 0.08,
++    "max_single_name_risk_pct": 0.0125,
++    "max_gross_deployment_pct": 0.35,
++    "max_sector_deployment_pct": 0.25,
++    "accumulate_score": 70,
++    "accumulate_rr": 1.8,
++    "starter_score": 77,
++    "starter_rr": 1.3,
++    "watch_score": 45
++  },
++  "ruleset": {
++    "ruleset_id": "fixture",
++    "name": "fixture",
++    "active": true
++  },
++  "replay_origin": {
++    "version": "PM_REPLAY_ORIGIN_V1",
++    "ruleset_status": "RETAINED_DEFINITION",
++    "retained_scans": 1,
++    "reconstructed_scans": 0,
++    "withheld_scans": 0,
++    "retained_decisions": 2,
++    "reconstructed_decisions": 0
++  },
++  "profile_overrides": {
++    "starter_score": 77
++  },
++  "basis_counts": {
++    "7d": 2
++  },
++  "outcome_join_counts": {
++    "EXACT_STRATEGY_RETURN": 2
++  },
++  "action_stats": [
++    {
++      "key": "STARTER",
++      "decisions": 2,
++      "allocated": 2,
++      "matured": 2,
++      "pending": 0,
++      "win_rate": 1.0,
++      "avg_return": 2.0,
++      "deployed_usd": 12.0,
++      "pnl_usd": 0.24,
++      "return_on_deployed_pct": 2.0
++    }
++  ],
++  "sector_stats": [
++    {
++      "key": "TECH",
++      "decisions": 2,
++      "allocated": 2,
++      "matured": 2,
++      "pending": 0,
++      "win_rate": 1.0,
++      "avg_return": 2.0,
++      "deployed_usd": 12.0,
++      "pnl_usd": 0.24,
++      "return_on_deployed_pct": 2.0
++    }
++  ],
++  "ratchet_stats": [
++    {
++      "key": "OFF",
++      "decisions": 2,
++      "allocated": 2,
++      "matured": 2,
++      "pending": 0,
++      "win_rate": 1.0,
++      "avg_return": 2.0,
++      "deployed_usd": 12.0,
++      "pnl_usd": 0.24,
++      "return_on_deployed_pct": 2.0
++    }
++  ],
++  "exit_simulation_by_ratchet": [
++    {
++      "key": "OFF",
++      "simulated": 2,
++      "target_hits": 0,
++      "stop_hits": 0,
++      "hold_exits": 2,
++      "target_rate": 0.0,
++      "stop_rate": 0.0,
++      "avg_sim_return": 2.0,
++      "sim_pnl_usd": 0.24
++    }
++  ],
++  "sample_decisions": [
++    {
++      "scan_date": "2026-10-01",
++      "ticker": "FIX00",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": 2.0,
++      "outcome_basis": "7d",
++      "outcome_join_status": "EXACT_STRATEGY_RETURN",
++      "sim_exit": {
++        "exit_reason": "HOLD_TO_BASIS",
++        "sim_return_pct": 2.0,
++        "terminal_return_pct": 2.0,
++        "basis": "7d",
++        "ratchet_level": 0,
++        "active_stop_pct": -10.0,
++        "active_target_pct": 20.0,
++        "method": "close_only_terminal_return"
++      }
++    },
++    {
++      "scan_date": "2026-10-01",
++      "ticker": "FIX01",
++      "action": "STARTER",
++      "pm_score": 70,
++      "risk_reward": 2,
++      "allocation_usd": 6,
++      "risk_usd": 1,
++      "ratchet_profile": "OFF",
++      "sector": "TECH",
++      "outcome_return": 2.0,
++      "outcome_basis": "7d",
++      "outcome_join_status": "EXACT_STRATEGY_RETURN",
++      "sim_exit": {
++        "exit_reason": "HOLD_TO_BASIS",
++        "sim_return_pct": 2.0,
++        "terminal_return_pct": 2.0,
++        "basis": "7d",
++        "ratchet_level": 0,
++        "active_stop_pct": -10.0,
++        "active_target_pct": 20.0,
++        "method": "close_only_terminal_return"
++      }
++    }
++  ],
++  "benchmark_receipt": {
++    "version": "PM_REPLAY_BENCHMARK_V1",
++    "requested": false,
++    "status": "NOT_REQUESTED",
++    "eligible_decisions": 2,
++    "measured_decisions": 0,
++    "date_basis": "EXACT_7_TRADING_SESSION_CLOSE_TO_CLOSE"
++  },
++  "research_replay": {
++    "method": "frozen PM decisions joined to a single explicit 7-trading-session outcome; repeated ticker/strategy sightings collapsed by inactivity gap",
++    "outcome_horizon": "7_trading_sessions",
++    "limitations": [
++      "seven sessions is a standardized diagnostic, not a substitute for each strategy's intended lifecycle horizon",
++      "close-to-close returns do not establish intraday stop, target, ratchet, or limit-order fill order",
++      "options strategy results are underlying returns until contract-level outcomes exist",
++      "episode reset is a conservative inactivity approximation until explicit lifecycle exits are persisted"
++    ],
++    "episode_gap_calendar_days": 5,
++    "overall_raw_sightings": {
++      "observations": 2,
++      "matured": 2,
++      "excluded": {
++        "missing_benchmark": 2
++      },
++      "mean_return_pct": 2.0,
++      "median_return_pct": 2.0,
++      "win_rate": 1.0,
++      "p10_return_pct": 2.0,
++      "p90_return_pct": 2.0,
++      "stdev_return_pct": 0.0,
++      "ci95_mean_return_pct": [
++        2.0,
++        2.0
++      ],
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "overall_episode_deduped": {
++      "observations": 2,
++      "matured": 2,
++      "excluded": {
++        "missing_benchmark": 2
++      },
++      "mean_return_pct": 2.0,
++      "median_return_pct": 2.0,
++      "win_rate": 1.0,
++      "p10_return_pct": 2.0,
++      "p90_return_pct": 2.0,
++      "stdev_return_pct": 0.0,
++      "ci95_mean_return_pct": [
++        2.0,
++        2.0
++      ],
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "overall_quality_qualified": {
++      "observations": 2,
++      "matured": 2,
++      "excluded": {
++        "missing_benchmark": 2
++      },
++      "mean_return_pct": 2.0,
++      "median_return_pct": 2.0,
++      "win_rate": 1.0,
++      "p10_return_pct": 2.0,
++      "p90_return_pct": 2.0,
++      "stdev_return_pct": 0.0,
++      "ci95_mean_return_pct": [
++        2.0,
++        2.0
++      ],
++      "mean_benchmark_return_pct": null,
++      "mean_alpha_pct": null
++    },
++    "quality_exclusion_counts": {},
++    "by_strategy": [
++      {
++        "strategy_id": "CORE",
++        "raw_sightings": {
++          "observations": 2,
++          "matured": 2,
++          "excluded": {
++            "missing_benchmark": 2
++          },
++          "mean_return_pct": 2.0,
++          "median_return_pct": 2.0,
++          "win_rate": 1.0,
++          "p10_return_pct": 2.0,
++          "p90_return_pct": 2.0,
++          "stdev_return_pct": 0.0,
++          "ci95_mean_return_pct": [
++            2.0,
++            2.0
++          ],
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_deduped": {
++          "observations": 2,
++          "matured": 2,
++          "excluded": {
++            "missing_benchmark": 2
++          },
++          "mean_return_pct": 2.0,
++          "median_return_pct": 2.0,
++          "win_rate": 1.0,
++          "p10_return_pct": 2.0,
++          "p90_return_pct": 2.0,
++          "stdev_return_pct": 0.0,
++          "ci95_mean_return_pct": [
++            2.0,
++            2.0
++          ],
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_quality_qualified": {
++          "observations": 2,
++          "matured": 2,
++          "excluded": {
++            "missing_benchmark": 2
++          },
++          "mean_return_pct": 2.0,
++          "median_return_pct": 2.0,
++          "win_rate": 1.0,
++          "p10_return_pct": 2.0,
++          "p90_return_pct": 2.0,
++          "stdev_return_pct": 0.0,
++          "ci95_mean_return_pct": [
++            2.0,
++            2.0
++          ],
++          "mean_benchmark_return_pct": null,
++          "mean_alpha_pct": null
++        },
++        "episode_count": 2,
++        "replayable_episode_count": 2
++      }
++    ]
++  }
++}
+diff --git a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+index 119c5a8..5d04493 100644
+--- a/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
++++ b/frontend/src/components/PortfolioManagerOwnedAudit.test.jsx
+@@ -163,7 +163,7 @@ test("manual sandbox uses original numeric override params and no POST", async (
+   await click("RUN SANDBOX");
+   const [url, options] = axios.get.mock.calls[0];
+   expect(url).toBe("/api/portfolio_manager/backtest");
+-  expect(options.params).toEqual({ limit_scans: 120, mode: "BALANCED", equity: 1000, max_position_pct: 0.08, max_single_name_risk_pct: 0.0125, max_gross_deployment_pct: 0.35, accumulate_score: 70, accumulate_rr: 1.8, starter_score: 58, starter_rr: 1.3, watch_score: 45 });
++  expect(options.params).toEqual({ limit_scans: 120, mode: "BALANCED", include_benchmark: false, equity: 1000, max_position_pct: 0.08, max_single_name_risk_pct: 0.0125, max_gross_deployment_pct: 0.35, accumulate_score: 70, accumulate_rr: 1.8, starter_score: 58, starter_rr: 1.3, watch_score: 45 });
+   expect(axios.post).not.toHaveBeenCalled();
+ });
+ 
+@@ -820,3 +820,21 @@ test("equity sandbox with contradictory origin counts will not claim settings af
+  expect(panel).toContain("DECISION ORIGIN UNVERIFIED");
+  expect(panel).not.toContain("RECONSTRUCTED: 1 SCANS");
+ });
++
++test("equity display omits unused benchmark on automatic and explicit replay",async()=>{
++ const r=require("./PMBenchmarkScopeExactSynthetic.json");
++ await showJoinedBacktest(r);
++ expect(sandboxReads()[0][1].params.include_benchmark).toBe(false);
++ expect(backtestSection("SANDBOX RULE TESTER").textContent).toContain("SPY / ALPHA NOT REQUESTED FOR THIS DISPLAY");
++ expect(container.textContent).toContain("MATURED: 2");
++ expect(container.textContent).toContain("AVG RETURN: +2.00%");
++ await click("RUN SANDBOX");expect(sandboxReads()[1][1].params.include_benchmark).toBe(false);
++ expect(axios.post).not.toHaveBeenCalled();
++});
++test("contradictory benchmark receipt is not presented as a verified omission",async()=>{
++ const valid=require("./PMBenchmarkScopeExactSynthetic.json");
++ const r={...valid,research_replay:{...valid.research_replay,overall_raw_sightings:{...valid.research_replay.overall_raw_sightings,mean_benchmark_return_pct:0,mean_alpha_pct:0}}};
++ await showJoinedBacktest(r);
++ expect(backtestSection("SANDBOX RULE TESTER").textContent).toContain("BENCHMARK REQUEST RECEIPT UNVERIFIED");
++ expect(container.textContent).not.toContain("SPY / ALPHA NOT REQUESTED");
++});
+diff --git a/frontend/src/components/PortfolioManagerPage.jsx b/frontend/src/components/PortfolioManagerPage.jsx
+index 2848888..4978c09 100644
+--- a/frontend/src/components/PortfolioManagerPage.jsx
++++ b/frontend/src/components/PortfolioManagerPage.jsx
+@@ -105,7 +105,7 @@ export default function PortfolioManagerPage() {
+   // Bind displayed sandbox results to the exact normalized GET parameters and
+   // current session, without changing replay rules or automatic cadence.
+   const backtestParams = useMemo(() => {
+-    const params = { limit_scans: 120, mode: sandbox.mode };
++    const params = { limit_scans: 120, mode: sandbox.mode, include_benchmark: false };
+     Object.entries(sandbox).forEach(([k, v]) => {
+       if (k !== "mode" && v !== "" && Number.isFinite(Number(v))) params[k] = Number(v);
+     });
+@@ -1622,6 +1622,21 @@ function pmReplayOrigin(report) {
+   return r;
+ }
+ 
++function pmDisplayBenchmarkReceipt(report) {
++  const receipt=report?.benchmark_receipt;
++  const overall=report?.research_replay?.overall_raw_sightings;
++  if (receipt?.version !== "PM_REPLAY_BENCHMARK_V1" ||
++      receipt.requested !== false || receipt.status !== "NOT_REQUESTED" ||
++      receipt.date_basis !== "EXACT_7_TRADING_SESSION_CLOSE_TO_CLOSE" ||
++      !Number.isSafeInteger(receipt.eligible_decisions) || receipt.eligible_decisions<0 ||
++      receipt.measured_decisions !== 0 || overall?.matured !== receipt.eligible_decisions ||
++      !Number.isSafeInteger(report?.summary?.decisions) || report.summary.decisions<receipt.eligible_decisions ||
++      overall?.observations !== report.summary.decisions ||
++      (overall?.excluded?.missing_benchmark ?? 0) !== receipt.eligible_decisions ||
++      overall.mean_benchmark_return_pct !== null || overall.mean_alpha_pct !== null) return false;
++  return true;
++}
++
+ function PMBacktestView({ backtest, sandbox, setSandbox, loadBacktest, loading, backtestStatus }) {
+   const summary = backtest?.summary || {};
+   const joinReceipt = useMemo(()=>pmJoinReceipt(backtest),[backtest]);
+@@ -1656,6 +1671,9 @@ function PMBacktestView({ backtest, sandbox, setSandbox, loadBacktest, loading,
+             <br/>RULESET: {originReceipt.ruleset_status.replaceAll("_"," ")} · SETTINGS APPLY ONLY TO RECONSTRUCTED DECISIONS.
+           </> : backtest ? "DECISION ORIGIN UNVERIFIED · Selected settings are not proven to have been applied." : "NO REPLAY ORIGIN RECEIPT"}
+         </div>
++        {backtest && <div role="status" style={{color:muted,fontSize:11,marginBottom:8}}>
++          {pmDisplayBenchmarkReceipt(backtest) ? "SPY / ALPHA NOT REQUESTED FOR THIS DISPLAY" : "BENCHMARK REQUEST RECEIPT UNVERIFIED"}
++        </div>}
+         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 150px), 1fr))", gap: 10 }}>
+           <SandboxSelect label="MODE" value={sandbox.mode} onChange={v => setField("mode", v)} />
+           <SandboxInput label="EQUITY" value={sandbox.equity} onChange={v => setField("equity", v)} />
