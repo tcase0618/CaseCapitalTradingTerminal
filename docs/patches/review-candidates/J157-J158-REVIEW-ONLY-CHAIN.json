@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J156",
+    "source_sha256": "01f7a17a5179bd000c9151369d7410d36278dacc1aac064c748e8612d9f4a46f",
+    "manifest_path": "docs/patches/review-candidates/J155-J156-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "c342d643704b7b3b46bd145014405273cec3be27"
+  },
+  "ordered_patches": [
+    {
+      "id": "J157",
+      "path": "docs/patches/review-candidates/CCTT_J157_Close_Only_Exit_Review_REVIEW_ONLY.patch",
+      "commit": "47811b0d7b35e67e13d9304dbcc021a18d6d1ca1",
+      "blob": "1d2b68489da3cfdf91051a38eb5928a43e40ba5e",
+      "sha256": "513754f0400d6817a5179c124cfffd402f4625eef5dd3782124661c72303566c",
+      "source_count": 1034,
+      "source_sha256": "2191c533e4d9c01d60580984622387c38ef22d442d0dc08578d0ab91952546aa",
+      "backend_tests": 5951,
+      "frontend_tests": 1661
+    },
+    {
+      "id": "J158",
+      "path": "docs/patches/review-candidates/CCTT_J158_Matured_Allocation_Review_REVIEW_ONLY.patch",
+      "commit": "fe512980c37b9412b2605924edc04edc56f3a537",
+      "blob": "a74d4ebba6d50899f059e3a8dbee60abba24aeb2",
+      "sha256": "548d54ffb4540141ae995a40c286fe11235dce08b588891135a6197655bfbea2",
+      "source_count": 1038,
+      "source_sha256": "3608853884efa28d401dc1b7d9ac09adbb285f63a33661c9b96de061d880d3eb",
+      "backend_tests": 5955,
+      "frontend_tests": 1666
+    }
+  ],
+  "verification": "Independent immutable readback, exact changed-path apply, original plus overlay complete manifest equals each verified source. No real PG, physical browser or live runtime verification. No deployment."
+}
