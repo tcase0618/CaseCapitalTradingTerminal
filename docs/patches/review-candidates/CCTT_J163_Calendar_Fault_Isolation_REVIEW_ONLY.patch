@@ -1,0 +1,157 @@
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -474,6 +474,31 @@
+     return out
+ 
+ 
++class _CalendarPacketError(ValueError):
++    def __init__(self, status):
++        super().__init__(f"Calendar packet {status.lower()}")
++        self.status = status
++
++
++def _calendar_packet_rows(payload):
++    """Validate the envelope before any enrichment or candidate construction.
++
++    A partial malformed packet cannot establish event uniqueness. Quarantine
++    that source, not unrelated lanes; never treat a failed packet as empty.
++    """
++    if isinstance(payload, dict):
++        if payload.get("ok") is False:
++            raise _CalendarPacketError("FAILED")
++        if "ok" in payload and payload["ok"] is not True:
++            raise _CalendarPacketError("MALFORMED")
++        rows = payload.get("results")
++    else:
++        rows = payload
++    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
++        raise _CalendarPacketError("MALFORMED")
++    return rows
++
++
+ class _CalendarRead:
+     """One exact retained 90-day calendar read for this qualification pass.
+ 
+@@ -488,11 +513,7 @@
+         from . import pharma
+         if self.rows is None:
+             payload = await pharma.get_pdufa_within_days(days=90)
+-            rows = payload if isinstance(payload, list) else (
+-                payload.get("results") if isinstance(payload, dict) else None
+-            )
+-            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+-                raise ValueError("Invalid retained calendar payload")
++            rows = _calendar_packet_rows(payload)
+             self.rows = copy.deepcopy(rows)
+         return copy.deepcopy(self.rows)
+ 
+@@ -643,8 +664,8 @@
+         from . import pharma
+ 
+         payload = await calendar_read.get() if calendar_read is not None else await pharma.get_pdufa_within_days(days=90)
+-        rows = payload if isinstance(payload, list) else payload.get("results") or []
+-        source_health.list_result("options_pharma_calendar", payload if isinstance(payload, list) else payload.get("results"), basis="RETAINED_90_DAY_CALENDAR")
++        rows = _calendar_packet_rows(payload)
++        source_health.list_result("options_pharma_calendar", rows, basis="RETAINED_90_DAY_CALENDAR")
+         # The discovery cap remains 25 source rows. Check for other events
+         # anywhere in this already-retained calendar before routing a ticker.
+         for event in rows:
+@@ -660,6 +681,8 @@
+                 row=row,
+                 screener_id="options_event_defined_risk",
+             )
++    except _CalendarPacketError as exc:
++        source_health.observe("options_pharma_calendar", exc.status, basis="RETAINED_90_DAY_CALENDAR")
+     except Exception:
+         source_health.fail("options_pharma_calendar")
+ 
+@@ -860,9 +883,11 @@
+         from . import pharma
+ 
+         payload = pharma_result if pharma_result is not None else (await calendar_read.get() if calendar_read is not None else await pharma.get_pdufa_within_days(days=90))
+-        rows = payload if isinstance(payload, list) else payload.get("results") or []
+-        received = payload if isinstance(payload, list) else payload.get("results")
+-        source_health.list_result("pharma_calendar", received, basis="ATTACHED_CYCLE" if pharma_result is not None else "RETAINED_90_DAY_CALENDAR", ambiguous=pharma_result is not None)
++        rows = _calendar_packet_rows(payload)
++        source_health.list_result("pharma_calendar", rows, basis="ATTACHED_CYCLE" if pharma_result is not None else "RETAINED_90_DAY_CALENDAR", ambiguous=pharma_result is not None)
++    except _CalendarPacketError as exc:
++        source_health.observe("pharma_calendar", exc.status, basis="ATTACHED_CYCLE" if pharma_result is not None else "RETAINED_90_DAY_CALENDAR")
++        rows = []
+     except Exception:
+         source_health.fail("pharma_calendar")
+         rows = []
+--- /dev/null
++++ b/backend/tests/test_strategy_calendar_fault_j163.py
+@@ -0,0 +1,72 @@
++"""Malformed source packets must not abort the entire specialist cycle."""
++from unittest.mock import AsyncMock
++
++import pytest
++from services import strategy_screeners as ss, discovery_evidence
++from test_strategy_calendar_cycle_read import install, calendar
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad,status", [
++    ({"results": [*calendar("BAD"), None]}, "MALFORMED"),
++    ({"results": {"ticker": "BAD"}}, "MALFORMED"),
++    ({"results": 7}, "MALFORMED"),
++    ({"ok": False, "error": "timeout"}, "FAILED"),
++    ({"ok": False, "results": calendar("BAD")}, "FAILED"),
++])
++async def test_attached_calendar_fault_keeps_other_lanes(monkeypatch, bad, status):
++    read = AsyncMock(return_value=calendar("INDEPENDENT"))
++    args = install(monkeypatch, read)
++    args["scan"]["results"] = [{"ticker": "CORE", "pharma": True}]
++    payload = await ss.run_all(**args, pharma_result=bad)
++    sources = payload["qualification_timing"]["source_health"]["sources"]
++    assert sources["pharma_calendar"]["status"] == status
++    assert sources["pharma_calendar"]["rows"] is None
++    assert {(row["ticker"], row["source_scan"]) for row in payload["candidates"]} == {
++        ("CORE", "pharma_core_overlap"), ("INDEPENDENT", "options_event_defined_risk")}
++    discovery_evidence.refresh_marks.assert_awaited_once_with([])
++    read.assert_awaited_once_with(days=90)
++    assert payload["summary"]["pm_routable"] == 0
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad,status", [
++    ([*calendar("BAD"), None], "MALFORMED"),
++    ({"results": [*calendar("BAD"), None]}, "MALFORMED"),
++    ({"ok": False, "results": calendar("BAD")}, "FAILED"),
++])
++async def test_independent_options_calendar_fault_keeps_attached_lane(monkeypatch, bad, status):
++    read = AsyncMock(return_value=bad)
++    args = install(monkeypatch, read)
++    payload = await ss.run_all(**args, pharma_result={"results": calendar("ATTACHED")})
++    sources = payload["qualification_timing"]["source_health"]["sources"]
++    assert sources["options_pharma_calendar"]["status"] == status
++    assert sources["options_pharma_calendar"]["rows"] is None
++    assert [(row["ticker"], row["source_scan"]) for row in payload["candidates"]] == [
++        ("ATTACHED", "pharma_calendar")]
++    read.assert_awaited_once_with(days=90)
++
++
++@pytest.mark.asyncio
++async def test_retained_calendar_fault_without_options_keeps_core(monkeypatch):
++    read = AsyncMock(return_value=[*calendar("BAD"), None])
++    args = install(monkeypatch, read)
++    args["scan"]["results"] = [{"ticker": "CORE", "pharma": True}]
++    payload = await ss.run_all(**args, include_options_native=False)
++    assert [(row["ticker"], row["source_scan"]) for row in payload["candidates"]] == [
++        ("CORE", "pharma_core_overlap")]
++    assert payload["qualification_timing"]["source_health"]["sources"]["pharma_calendar"]["status"] == "MALFORMED"
++    read.assert_awaited_once_with(days=90)
++
++
++@pytest.mark.asyncio
++async def test_valid_attached_and_independent_calendar_rows_unchanged(monkeypatch):
++    read = AsyncMock(return_value=calendar("INDEPENDENT"))
++    args = install(monkeypatch, read)
++    payload = await ss.run_all(**args, pharma_result={"ok": True, "results": calendar("ATTACHED")})
++    sources = payload["qualification_timing"]["source_health"]["sources"]
++    assert sources["options_pharma_calendar"]["status"] == "OBSERVED"
++    assert sources["pharma_calendar"]["status"] == "OBSERVED_COVERAGE_UNKNOWN"
++    assert {(row["ticker"], row["source_scan"]) for row in payload["candidates"]} == {
++        ("ATTACHED", "pharma_calendar"), ("INDEPENDENT", "options_event_defined_risk")}
++    read.assert_awaited_once_with(days=90)
