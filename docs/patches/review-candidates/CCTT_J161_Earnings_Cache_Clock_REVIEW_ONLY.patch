@@ -1,0 +1,174 @@
+--- a/backend/services/earnings_engine.py
++++ b/backend/services/earnings_engine.py
+@@ -1096,6 +1096,20 @@
+         _BACKGROUND_REFRESH_KEYS.discard(refresh_key)
+ 
+ 
++def _retained_snapshot_age_minutes(raw: Any) -> float | None:
++    """A retained snapshot cannot renew its own clock or come from the future."""
++    if not isinstance(raw, str) or "T" not in raw:
++        return None
++    try:
++        created = datetime.fromisoformat(raw.replace("Z", "+00:00"))
++        if created.tzinfo is None or created.utcoffset() is None:
++            return None
++        age = (_now() - created).total_seconds() / 60.0
++        return age if math.isfinite(age) and age >= 0 else None
++    except (TypeError, ValueError, OverflowError):
++        return None
++
++
+ async def current_week_cached(scan_tickers: set[str] | None = None,
+                               max_age_minutes: int = 30,
+                               week_offset: int = 0) -> dict[str, Any]:
+@@ -1129,15 +1143,16 @@
+             return _json_safe(latest)
+         if latest:
+             latest = _project_retained_reactions(latest)
+-        if latest and latest.get("created_at") and latest.get("week_of") == target_week:
+-            created = datetime.fromisoformat(str(latest["created_at"]).replace("Z", "+00:00"))
+-            age = (_now() - created).total_seconds() / 60.0
+-            if age <= max_age_minutes:
++        if latest and latest.get("week_of") == target_week:
++            age = _retained_snapshot_age_minutes(latest.get("created_at"))
++            if age is not None and age <= max_age_minutes:
+                 latest["cache_status"] = "HIT"
+                 latest["cache_age_minutes"] = round(age, 1)
+                 return _json_safe(latest)
+-            latest["cache_status"] = "STALE_REFRESHING"
+-            latest["cache_age_minutes"] = round(age, 1)
++            latest["cache_status"] = "STALE_REFRESHING" if age is not None else "CLOCK_UNVERIFIED_REFRESHING"
++            latest["cache_age_minutes"] = round(age, 1) if age is not None else None
++            if age is None:
++                latest["refresh_error"] = "Retained earnings snapshot clock unverified; refresh pending."
+             refresh_key = f"{target_week}:{int(week_offset or 0)}"
+             if refresh_key not in _BACKGROUND_REFRESH_KEYS:
+                 _BACKGROUND_REFRESH_KEYS.add(refresh_key)
+@@ -1153,11 +1168,8 @@
+         )
+     except Exception as e:
+         if latest:
+-            try:
+-                created = datetime.fromisoformat(str(latest.get("created_at", "")).replace("Z", "+00:00"))
+-                latest["cache_age_minutes"] = round((_now() - created).total_seconds() / 60.0, 1)
+-            except Exception:
+-                latest["cache_age_minutes"] = None
++            age = _retained_snapshot_age_minutes(latest.get("created_at"))
++            latest["cache_age_minutes"] = round(age, 1) if age is not None else None
+             latest["cache_status"] = "STALE"
+             latest["refresh_error"] = f"Live earnings refresh timed out or failed: {type(e).__name__}"
+             return _json_safe(latest)
+--- a/backend/services/qualification_source_health.py
++++ b/backend/services/qualification_source_health.py
+@@ -58,7 +58,7 @@
+                 slots.extend(list(days.values())[:5])
+     observed = sum(value == "observed" for value in slots)
+     failed = sum(value == "failed" for value in slots)
+-    stale = cache in ("STALE", "STALE_REFRESHING", "LEGACY_CALENDAR_ONLY_REFRESHING")
++    stale = cache in ("STALE", "STALE_REFRESHING", "LEGACY_CALENDAR_ONLY_REFRESHING", "CLOCK_UNVERIFIED_REFRESHING")
+     if cache == "EMPTY_TIMEOUT":
+         status = "UNAVAILABLE"
+     elif stale or payload.get("refresh_error") or payload.get("calendar_limited"):
+--- /dev/null
++++ b/backend/tests/test_earnings_cache_clock_j161.py
+@@ -0,0 +1,59 @@
++"""Offline actual read handler: a future/malformed retained clock is never fresh."""
++from datetime import date, datetime, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import httpx
++import pytest
++import server
++from services import earnings_engine as engine, qualification_source_health as health
++
++NOW = datetime(2026,12,23,12,tzinfo=timezone.utc)
++
++@pytest.mark.parametrize("stamp,expected,age",[
++    ("2026-12-23T11:50:00Z","HIT",10.0),
++    ("2026-12-23T12:00:00Z","HIT",0.0),
++    ("2026-12-23T11:00:00Z","STALE_REFRESHING",60.0),
++    ("2026-12-23T12:00:01Z","CLOCK_UNVERIFIED_REFRESHING",None),
++    ("2026-12-23T12:00:00.000001Z","CLOCK_UNVERIFIED_REFRESHING",None),
++    ("2026-12-23T11:50:00","CLOCK_UNVERIFIED_REFRESHING",None),
++    ("invalid","CLOCK_UNVERIFIED_REFRESHING",None),
++    (None,"CLOCK_UNVERIFIED_REFRESHING",None),
++])
++@pytest.mark.asyncio
++async def test_retained_cache_clock_actual_route(monkeypatch,stamp,expected,age):
++    days={f"2026-12-{day}":"observed" for day in range(21,26)}
++    snapshot={"week_of":"2026-12-21","week_end":"2026-12-25","week_offset":0,
++        "created_at":stamp,"feature_version":engine.EARNINGS_FEATURE_VERSION,
++        "by_day":{"WEDNESDAY":[{"ticker":"VALID","earnings_date":"2026-12-23"}]},"total":1,
++        "requested_week_coverage":{"providers":{k:days for k in ("Nasdaq","FMP","Alpha Vantage")}}}
++    find=AsyncMock(return_value=snapshot.copy())
++    db=SimpleNamespace(scan_results=SimpleNamespace(find_one=AsyncMock(return_value=None)),
++                       earnings_snapshots=SimpleNamespace(find_one=find))
++    monkeypatch.setattr(server,"get_db",lambda:db)
++    monkeypatch.setattr(engine,"get_db",lambda:db)
++    monkeypatch.setattr(server,"_auth_required",lambda:False)
++    monkeypatch.setattr(engine,"_now",lambda:NOW)
++    monkeypatch.setattr(engine,"_target_week_window",lambda:(date(2026,12,21),date(2026,12,25)))
++    # Already scheduled refresh; no actual external reads.
++    monkeypatch.setattr(engine,"_BACKGROUND_REFRESH_KEYS",{"2026-12-21:0"})
++    forbidden=AsyncMock(side_effect=AssertionError("no synchronous provider read"))
++    monkeypatch.setattr(engine,"current_week_with_probability",forbidden)
++    monkeypatch.setattr(engine,"calendar_only_week",forbidden)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://fixture.invalid") as c:
++        response=await c.get("/api/v32/earnings_week")
++    assert response.status_code==200,response.text
++    data=response.json()
++    assert data["cache_status"]==expected
++    assert data["cache_age_minutes"]==age
++    assert data["by_day"]["WEDNESDAY"][0]["ticker"]=="VALID"
++    assert find.await_count==1 and forbidden.await_count==0
++    @health.scoped
++    async def source():
++        health.earnings(data)
++        return health.snapshot([],False)["sources"]["earnings_calendar"]
++    source_row=await source()
++    assert source_row["stale_retained"] is (expected!="HIT")
++    assert source_row["status"]==("OBSERVED" if expected=="HIT" else "PARTIAL")
++    if expected=="CLOCK_UNVERIFIED_REFRESHING":
++        assert data["refresh_error"]=="Retained earnings snapshot clock unverified; refresh pending."
++        assert engine._review_snapshot_status(data,0)=="SNAPSHOT_UNVERIFIED_OR_STALE"
+--- /dev/null
++++ b/frontend/src/components/EarningsClockProducerFixture.json
+@@ -0,0 +1 @@
++{"by_day":{"WEDNESDAY":[{"earnings_date":"2026-12-23","earnings_divergence":{"active":false,"label":"Unverified or pending post-print reaction","severity":"LOW","type":"PENDING"},"pead":{"active":false,"direction":"NONE","reaction_pct":null,"reason":"post_print_reaction_not_verified","source":"earnings_engine","watch_direction":"UNKNOWN"},"post_earnings_reaction":{"reaction_label":"UNKNOWN","reaction_pct":null,"reason":"reaction_incomplete","status":"unknown"},"ticker":"VALID"}]},"cache_age_minutes":null,"cache_status":"CLOCK_UNVERIFIED_REFRESHING","created_at":"2026-12-23T12:00:01Z","earnings_divergence_count":0,"earnings_divergences":[],"feature_version":"3.3","refresh_error":"Retained earnings snapshot clock unverified; refresh pending.","requested_week_coverage":{"providers":{"Alpha Vantage":{"2026-12-21":"observed","2026-12-22":"observed","2026-12-23":"observed","2026-12-24":"observed","2026-12-25":"observed"},"FMP":{"2026-12-21":"observed","2026-12-22":"observed","2026-12-23":"observed","2026-12-24":"observed","2026-12-25":"observed"},"Nasdaq":{"2026-12-21":"observed","2026-12-22":"observed","2026-12-23":"observed","2026-12-24":"observed","2026-12-25":"observed"}}},"total":1,"week_end":"2026-12-25","week_of":"2026-12-21","week_offset":0}
+--- a/frontend/src/components/EarningsPage.jsx
++++ b/frontend/src/components/EarningsPage.jsx
+@@ -189,7 +189,7 @@
+       <WeekCoverage data={data}/>
+       <div style={sourceStrip}>
+         <span>SOURCES: {sourceSummaryWithLse || "NO LIVE SOURCE ROWS"}</span>
+-        <span>CACHE: {safeText(data?.cache_status,data?"UNKNOWN":"PENDING")}{reportedNumber(data?.cache_age_minutes)!==null && reportedNumber(data.cache_age_minutes)>=0 ? ` | ${reportedNumber(data.cache_age_minutes)}M OLD` : ""}</span>
++        <span>CACHE: {data?.cache_status==="CLOCK_UNVERIFIED_REFRESHING" ? "CLOCK UNVERIFIED · REFRESH PENDING" : data?.cache_status==="HIT" && !(typeof data.cache_age_minutes==="number" && Number.isFinite(data.cache_age_minutes) && data.cache_age_minutes>=0) ? "CLOCK UNVERIFIED" : safeText(data?.cache_status,data?"UNKNOWN":"PENDING")}{data?.cache_status!=="CLOCK_UNVERIFIED_REFRESHING" && typeof data?.cache_age_minutes==="number" && Number.isFinite(data.cache_age_minutes) && data.cache_age_minutes>=0 ? ` | ${data.cache_age_minutes}M OLD` : ""}</span>
+         <span>PM: {routeStatus || "NOT ROUTED"}</span>
+       </div>
+ 
+--- a/frontend/src/components/EarningsStress.test.jsx
++++ b/frontend/src/components/EarningsStress.test.jsx
+@@ -103,3 +103,23 @@
+   expect(duplicateKeys(spy)).toHaveLength(0);
+  }finally{spy.mockRestore()}
+ });
++
++test("actual future-clock earnings receipt keeps research rows but marks freshness unverified",async()=>{
++ const packet=require("./EarningsClockProducerFixture.json");
++ await render(packet);
++ expect(host.textContent).toContain("CACHE: CLOCK UNVERIFIED · REFRESH PENDING");
++ expect(host.textContent).toContain("Retained earnings snapshot clock unverified; refresh pending.");
++ expect(host.textContent).not.toContain("M OLD");
++ expect(host.querySelector('[data-testid="earnings-VALID"]')).not.toBeNull();
++ expect(axios.post).not.toHaveBeenCalled();
++});
++test.each([-0.1,null,true,"0"] )("contradictory retained HIT with age %p cannot appear fresh",async(age)=>{
++ await render(board([okRow],{cache_status:"HIT",cache_age_minutes:age}));
++ expect(host.textContent).toContain("CACHE: CLOCK UNVERIFIED");
++ expect(host.textContent).not.toContain("CACHE: HIT");
++ expect(host.querySelector('[data-testid="earnings-VALID"]')).not.toBeNull();
++});
++test("valid measured zero retained age stays visible",async()=>{
++ await render(board([okRow],{cache_status:"HIT",cache_age_minutes:0}));
++ expect(host.textContent).toContain("CACHE: HIT | 0M OLD");
++});
