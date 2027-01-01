@@ -1,0 +1,1182 @@
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -881,6 +881,80 @@
+             if event != "INSERT 0 1":
+                 raise RuntimeError("Telegram guard event unacknowledged")
+         return "FINALIZED"
++
++    async def journal_observation_windows(self, identities):
++        """One bounded read for exact raw ticker/lane/scan keys.
++
++        The legacy matcher also considers direct array membership. Malformed
++        array identities therefore must participate in ambiguity, not vanish
++        and accidentally validate an otherwise unique scalar row.
++        """
++        if (self.name != "strategy_observations" or not isinstance(identities, list)
++                or not 1 <= len(identities) <= 512
++                or any(not isinstance(key, tuple) or len(key) != 3
++                       or any(not isinstance(v, str) or not v for v in key) for key in identities)
++                or len(set(identities)) != len(identities)):
++            raise ValueError("Invalid journal observation window")
++        if not schema_ready() or _pool is None:
++            raise RuntimeError("Journal observation storage unavailable")
++        fields = ("ticker", "screener_id", "observed_at", "observation_id", "cycle_id",
++                  "entry_price", "return_7d", "return_7d_close", "return_7d_date", "return_status")
++        pool = _pool
++        _read_stats["reads"] += 1
++        async with pool.acquire() as conn:
++            rows = await conn.fetch("""
++                with requested as (
++                    select ticker, lane, clock, ord
++                    from unnest($2::text[], $3::text[], $4::text[]) with ordinality
++                         as r(ticker,lane,clock,ord)
++                ), matched as (
++                    select r.ord, s.payload
++                    from cc_collection_snapshots s join requested r
++                    on (s.payload->>'ticker') collate "C" = r.ticker collate "C"
++                    and (s.payload->>'screener_id') collate "C" = r.lane collate "C"
++                    and (s.payload->>'observed_at') collate "C" = r.clock collate "C"
++                    where s.collection=$1 and jsonb_typeof(s.payload->'ticker')='string'
++                      and jsonb_typeof(s.payload->'screener_id')='string'
++                      and jsonb_typeof(s.payload->'observed_at')='string'
++                    union all
++                    select r.ord, s.payload
++                    from cc_collection_snapshots s join requested r
++                    on (s.payload->'ticker'=to_jsonb(r.ticker) or
++                        (jsonb_typeof(s.payload->'ticker')='array' and s.payload->'ticker' @> jsonb_build_array(r.ticker)))
++                    and (s.payload->'screener_id'=to_jsonb(r.lane) or
++                        (jsonb_typeof(s.payload->'screener_id')='array' and s.payload->'screener_id' @> jsonb_build_array(r.lane)))
++                    and (s.payload->'observed_at'=to_jsonb(r.clock) or
++                        (jsonb_typeof(s.payload->'observed_at')='array' and s.payload->'observed_at' @> jsonb_build_array(r.clock)))
++                    where s.collection=$1 and (
++                        jsonb_typeof(s.payload->'ticker')='array'
++                        or jsonb_typeof(s.payload->'screener_id')='array'
++                        or jsonb_typeof(s.payload->'observed_at')='array')
++                ), ranked as (
++                    select ord,payload,row_number() over(partition by ord) as rn from matched
++                )
++                select ord,(select coalesce(jsonb_object_agg(e.key,e.value),'{}'::jsonb)
++                    from jsonb_each(payload) as e(key,value)
++                    where e.key=any($5::text[])) as payload
++                from ranked where rn<=2
++                """, self.name, [k[0] for k in identities], [k[1] for k in identities],
++                [k[2] for k in identities], list(fields))
++        result = {key: [] for key in identities}
++        if len(rows) > 2*len(identities):
++            raise ValueError("Journal observation window exceeded")
++        for row in rows:
++            index = row["ord"]
++            if type(index) is not int or not 1 <= index <= len(identities):
++                raise ValueError("Journal observation window identity invalid")
++            key = identities[index-1]
++            payload = _decode_payload(row)
++            if not isinstance(payload, dict) or not _matches(payload, dict(zip(fields[:3],key))):
++                # The SQL/Python scope is contradictory. Never make another
++                # row in this batch look unique through silently dropping it.
++                raise ValueError("Journal observation window scope invalid")
++            result[key].append(payload)
++            if len(result[key]) > 2:
++                raise ValueError("Journal observation window identity exceeded")
++        return result
+ 
+     async def daily_funnel_window(self, *, prefix_start, prefix_end, clock, limit, fields):
+         """Bounded retained ISO extended-date envelope, never initialize storage.
+--- a/backend/services/trade_journal.py
++++ b/backend/services/trade_journal.py
+@@ -4,6 +4,7 @@
+ """
+ from __future__ import annotations
+ 
++import asyncio
+ from collections import Counter, defaultdict
+ from datetime import datetime, timezone
+ from math import isfinite, isclose
+@@ -47,13 +48,16 @@
+     try:
+         dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+         return dt if dt.tzinfo is not None else None
+-    except (ValueError, TypeError):
++    except (ValueError, TypeError, OverflowError):
+         return None
+ 
+ 
+ def _date_key(value):
+     dt = _stamp(value)
+-    return dt.astimezone(ET).date() if dt else None
++    try:
++        return dt.astimezone(ET).date() if dt else None
++    except (ValueError, OverflowError):
++        return None
+ 
+ 
+ def _records(value):
+@@ -86,30 +90,43 @@
+     return next(iter(ids)) if len(ids) == 1 else None
+ 
+ 
+-async def _perf_for(db, row, plan, now, cache):
+-    """Only a uniquely matching immutable scan observation, fixed seven-session horizon.
+-
+-    The daily signal ledger is keyed by ticker/date/screener, and may represent
+-    another scan or mark. Never borrow it for an individual PM snapshot.
+-    """
++_OBS_FIELDS = {"_id":0,"ticker":1,"screener_id":1,"observed_at":1,
++    "observation_id":1,"cycle_id":1,"entry_price":1,"return_7d":1,"return_7d_close":1,
++    "return_7d_date":1,"return_status":1}
++
++
++def _perf_context(row, plan, now, targets):
++    """Bind the exact original scan, decision, lane, mark and mature horizon."""
+     ticker, lane = _text(row.get("ticker")), _lane(row)
+     scan = plan.get("scan_finished_at")
+     scan_dt, decision_dt = _stamp(scan), _stamp(plan.get("generated_at"))
+     mark = _positive(row.get("price"))
+-    if not ticker or not lane or not scan_dt or not decision_dt or not scan_dt <= decision_dt <= now or mark is None:
+-        return None
+-    key = (ticker, lane, scan, mark)
+-    if key in cache:
+-        return cache[key]
+-    target = add_trading_days(scan_dt.astimezone(ET).date(), HORIZON)
+-    if target >= now.astimezone(ET).date():
+-        cache[key] = None
+-        return None
+-    query = {"ticker": ticker, "screener_id": lane, "observed_at": scan}
+-    rows = await db.strategy_observations.find(query, {"_id":0,"ticker":1,"screener_id":1,"observed_at":1,
+-        "observation_id":1,"cycle_id":1,"entry_price":1,"return_7d":1,"return_7d_close":1,"return_7d_date":1,"return_status":1}).to_list(2)
+-    answer = None
+-    if len(rows) == 1:
++    if not ticker or not lane or not scan_dt or not decision_dt or mark is None:
++        return None
++    try:
++        if not scan_dt <= decision_dt <= now:
++            return None
++        date = scan_dt.astimezone(ET).date()
++        if date not in targets:
++            try:
++                targets[date] = add_trading_days(date, HORIZON)
++            except (ValueError, OverflowError):
++                targets[date] = None
++        target = targets[date]
++        if target is None or target >= now.astimezone(ET).date():
++            return None
++    except (ValueError, OverflowError):
++        return None
++    return (ticker, lane, scan), mark, target
++
++
++def _grade(context, windows):
++    if context is None:
++        return None
++    identity, mark, target = context
++    query = dict(zip(("ticker","screener_id","observed_at"), identity))
++    rows = windows.get(identity, ())
++    if len(rows) == 1 and isinstance(rows[0], dict):
+         obs = rows[0]
+         ret, close = _num(obs.get("return_7d")), _positive(obs.get("return_7d_close"))
+         if (all(obs.get(k)==v for k,v in query.items()) and _text(obs.get("observation_id")) and _text(obs.get("cycle_id"))
+@@ -117,9 +134,52 @@
+                 and obs.get("return_status") in (None,"GRADED_AVAILABLE_HORIZONS")
+                 and ret is not None and close is not None and .25 <= close/mark <= 4
+                 and isclose(ret, (close/mark-1)*100, abs_tol=.005+(.00005/mark)*100, rel_tol=0)):
+-            answer = ret
+-    cache[key] = answer
+-    return answer
++            return ret
++    return None
++
++
++async def _observation_windows(db, identities):
++    """Read only eligible scan identities, bounded by key count and time.
++    An unavailable batch is not evidence that its observations were absent.
++    """
++    keys = list(identities)
++    results = {}
++    store = db.strategy_observations
++    reader = getattr(store, "journal_observation_windows", None)
++    loop = asyncio.get_running_loop()
++    deadline = loop.time() + 8
++    for start in range(0, len(keys), 512):
++        group = keys[start:start+512]
++        remaining = deadline - loop.time()
++        if remaining <= 0:
++            break
++        try:
++            async with asyncio.timeout(remaining):
++                if callable(reader):
++                    found = await reader(group)
++                    if not isinstance(found, dict) or set(found) != set(group) or any(
++                            not isinstance(v, list) or len(v)>2 for v in found.values()):
++                        raise ValueError("Invalid observation receipt")
++                    results.update(found)
++                else:
++                    # Non-Postgres adapters retain the exact scalar matcher.
++                    for key in group:
++                        query = dict(zip(("ticker","screener_id","observed_at"),key))
++                        found = await store.find(query, _OBS_FIELDS).to_list(2)
++                        results[key] = found
++        except Exception:
++            # Preserve independently verified neighboring groups and saved trades.
++            continue
++    checked = len(results)
++    return results, {"status":"COMPLETE" if checked==len(keys) else "PARTIAL" if checked else "UNAVAILABLE",
++                     "eligible_keys":len(keys),"checked_keys":checked}
++
++
++async def _optional_count(collection):
++    try:
++        return await asyncio.wait_for(collection.count_documents({}), timeout=2)
++    except Exception:
++        return None
+ 
+ 
+ def _lesson(row, ret, recomputed=False):
+@@ -188,7 +248,7 @@
+     trades=_records(await db.tf_trades.find({},{"_id":0}).sort("submitted_at",-1).to_list(limit_trades))
+     phase_outcomes=_records(await db.tf_phase_outcomes.find({},{"_id":0}).sort("closed_at",-1).to_list(limit_trades))
+     ratchets=_records(await db.pm_ratchet_events.find({},{"_id":0}).sort("created_at",-1).to_list(limit_trades))
+-    signal_perf_count=await db.signal_performance.count_documents({})
++    signal_perf_count=await _optional_count(db.signal_performance)
+     # Do not call get_ruleset/profile_override_for: they initialize/write defaults.
+     state=await db.pm_rulesets_state.find_one({"_id":"active"},{"_id":0,"ruleset_id":1}) or {}
+     active_id=_text(state.get("ruleset_id"))
+@@ -203,12 +263,22 @@
+         latest_rows=_records(latest.get("recommendations"))
+     scan_stamp=latest_scan.get("finished_at") if recomputed else latest.get("scan_finished_at")
+     date=_date_key(scan_stamp)
+-    cache={}
++    targets={}
++    contexts={}
++    identities={}
++    for plan in pm_history:
++        for row in _records(plan.get("recommendations")):
++            context=_perf_context(row,plan,now,targets)
++            contexts[id(row)]=context
++            if context is not None:
++                identities[context[0]]=None
++    windows,outcome_read=await _observation_windows(db,identities)
++    complete=outcome_read["status"]=="COMPLETE"
+     capsules=[]
+     for row in latest_rows[:60]:
+         if not _text(row.get("ticker")):
+             continue
+-        ret=None if recomputed else await _perf_for(db,row,latest,now,cache)
++        ret=None if recomputed else _grade(contexts.get(id(row)),windows)
+         # Only historical ruleset metadata if actually saved, not today's active version.
+         saved_rules=_mapping(latest.get("ruleset"))
+         item={"date":date.isoformat() if date else None,"scan_finished_at":scan_stamp if _stamp(scan_stamp) else None,
+@@ -276,7 +346,7 @@
+             watch+=int(is_watch)
+             approved=action in {"ACCUMULATE","STARTER"} and _positive(row.get("allocation_usd")) is not None
+             accepted+=int(approved)
+-            ret=await _perf_for(db,row,plan,now,cache)
++            ret=_grade(contexts.get(id(row)),windows)
+             if ret is None:
+                 pending+=1
+                 continue
+@@ -293,12 +363,12 @@
+     pain_rows=sorted([_final_bucket(k,v,"SCAN_MARK_PROXY") for k,v in pain.items()]+[_final_bucket(k,v,"PHASE_REPORTED_UNVERIFIED") for k,v in phase.items()],key=lambda r:r["samples"],reverse=True)
+     counts=Counter(_broker(r) for r in trades)
+     return {"ok":True,"generated_at":now.isoformat(),
+-        "source_receipt":{"version":1,"account_continuity":"NOT_VERIFIED","trade_scope":"BOUNDED_MIXED_BROKER_SAVED_RECORDS","proxy_basis":"EXACT_SCAN_MARK_7_SESSION","decision_source":"RECOMPUTED_RESEARCH" if recomputed else "SAVED_PM_SNAPSHOT","limit_scans":limit_scans,"limit_trades":limit_trades},
+-        "source_counts":{"pm_history_snapshots":len(pm_history),"signal_performance":signal_perf_count,"tf_trades":len(trades),"tf_journal":await db.tf_journal.count_documents({}),"tf_phase_outcomes":len(phase_outcomes),"pm_ratchet_events":len(ratchets)},
+-        "summary":{"decision_count":decisions,"accepted_count":accepted,"rejected_or_watch":watch,"matured_outcomes":matured,"pending_outcomes":pending,
++        "source_receipt":{"version":1,"account_continuity":"NOT_VERIFIED","trade_scope":"BOUNDED_MIXED_BROKER_SAVED_RECORDS","proxy_basis":"EXACT_SCAN_MARK_7_SESSION","decision_source":"RECOMPUTED_RESEARCH" if recomputed else "SAVED_PM_SNAPSHOT","limit_scans":limit_scans,"limit_trades":limit_trades,"outcome_read":outcome_read},
++        "source_counts":{"pm_history_snapshots":len(pm_history),"signal_performance":signal_perf_count,"tf_trades":len(trades),"tf_journal":await _optional_count(db.tf_journal),"tf_phase_outcomes":len(phase_outcomes),"pm_ratchet_events":len(ratchets)},
++        "summary":{"decision_count":decisions,"accepted_count":accepted,"rejected_or_watch":watch,"matured_outcomes":matured if complete else None,"pending_outcomes":pending if complete else None,"observed_matured_outcomes":matured,
+             "actual_trades":len(trades),"open_trades":sum(r.get("status")=="OPEN" for r in trades),"closed_trades":sum(r.get("status")=="CLOSED" for r in trades),
+             "public_records":counts["PUBLIC"],"public_posted_closed":public_posted,"legacy_alpaca_records":counts["LEGACY_ALPACA"],"unknown_broker_records":counts["UNKNOWN"],
+-            "missed_winners":missed,"avoided_losers":avoided,"system_obedience":None,"active_ruleset_id":_text(active.get("ruleset_id")),"active_ruleset_name":_text(active.get("name"))},
++            "missed_winners":missed if complete else None,"avoided_losers":avoided if complete else None,"system_obedience":None,"active_ruleset_id":_text(active.get("ruleset_id")),"active_ruleset_name":_text(active.get("name"))},
+         "decision_time_capsules":capsules[:24],"rejected_graveyard":rejected[:24],"alternate_universe":universe,"evidence_locker":evidence[:80],
+         "trade_dna":dna_rows[:24],"pain_map":pain_rows[:24],
+         "rule_feedback":["Fixed seven-session scan-mark returns are research proxies, not fills or realized P&L.","Historical ruleset is unknown unless saved with the decision; current rules cannot be backfilled.","Saved Public posted rows are a bounded historical subset; account continuity and exit causality are not verified."],
+--- /dev/null
++++ b/backend/tests/test_postgres_journal_j174.py
+@@ -0,0 +1,57 @@
++"""Actual isolated PostgreSQL verification of bounded journal observation reads."""
++import pytest
++import httpx
++import json
++import os
++from pathlib import Path
++import server
++from types import SimpleNamespace
++from services import postgres_store as pg, trade_journal as journal
++from test_postgres_retained_review_j151 import isolated_table
++from test_trade_journal_receipts import SCAN, DECISION, NOW, pm_row, obs, posted
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_j174_actual_pg_windows_preserve_ambiguity_and_exact_identity(monkeypatch):
++    keys=[(f"T{i:04}", "CORE", SCAN) for i in range(84)]
++    rows=[("strategy_observations",obs(ticker=t,observation_id=t)) for t,_,_ in keys[:-1]]
++    rows += [("strategy_observations",obs(ticker=[keys[0][0]],observation_id="array")),
++             ("strategy_observations",obs(ticker=keys[1][0],screener_id="OTHER",observation_id="foreign")),
++             ("strategy_observations",obs(ticker=keys[2][0],observation_id="duplicate"))]
++    async with isolated_table(monkeypatch, rows) as pool:
++        coll=pg.PostgresCollection("strategy_observations")
++        result=await coll.journal_observation_windows(keys)
++        assert pool.acquisitions == 1
++        assert len(result[keys[0]])==2 and len(result[keys[2]])==2
++        assert len(result[keys[1]])==1 and result[keys[-1]]==[]
++        for key in keys:
++            query=dict(zip(("ticker","screener_id","observed_at"),key))
++            legacy=await coll.find(query,journal._OBS_FIELDS).to_list(2)
++            assert sorted(x["observation_id"] for x in result[key])==sorted(x["observation_id"] for x in legacy)
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_j174_actual_pg_journal_840_keys(monkeypatch):
++    keys=[f"T{i:04}" for i in range(840)]
++    decisions=[pm_row(ticker=t) for t in keys]
++    rows=[("strategy_observations",obs(ticker=t,observation_id=t)) for t in keys]
++    rows += [("portfolio_manager_history",{"scan_finished_at":SCAN,"generated_at":DECISION,"recommendations":decisions}),
++             ("tf_trades",posted())]
++    async with isolated_table(monkeypatch,rows) as pool:
++        db=SimpleNamespace(**{c:pg.PostgresCollection(c) for c in ("portfolio_manager_history","scan_results","tf_trades","tf_phase_outcomes","pm_ratchet_events","signal_performance","strategy_observations","tf_journal","pm_rulesets","pm_rulesets_state")})
++        monkeypatch.setattr(journal,"get_db",lambda:db)
++        monkeypatch.setattr(journal,"_now",lambda:NOW)
++        monkeypatch.setattr(server, "_auth_required", lambda: False)
++        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://fixture.invalid") as client:
++            response=await client.get("/api/trade_journal/overview")
++        assert response.status_code==200,response.text
++        result=response.json()
++        assert result["source_receipt"]["outcome_read"]=={"status":"COMPLETE","eligible_keys":840,"checked_keys":840}
++        assert result["summary"]["matured_outcomes"]==840
++        assert result["summary"]["public_posted_closed"]==1
++        assert pool.acquisitions<=12
++        # Export only the explicitly synthetic fixture on request, for mounted UI replay.
++        export=os.getenv("CCTT_J174_SYNTHETIC_EXPORT")
++        if export:
++            Path(export).write_text(json.dumps(result,indent=2)+"\n")
++
+--- a/backend/tests/test_trade_journal_receipts.py
++++ b/backend/tests/test_trade_journal_receipts.py
+@@ -155,3 +155,51 @@
+     db.tf_trades.rows=[posted(exit_price=123,broker_exit_price=11,broker_exit_price_verified=True,broker_exit_price_basis="POSTED_GROSS_PRINCIPAL_FIFO")]
+     e=(await journal.overview())["evidence_locker"][0]
+     assert e["exit"]==11 and e["entry"] is None
++
++@pytest.mark.asyncio
++async def test_j174_unavailable_outcomes_keep_trade_records_and_unknown_aggregate(db):
++    db.tf_trades.rows=[posted()]
++    async def unavailable(keys):
++        raise RuntimeError("fixture outage")
++    db.strategy_observations.journal_observation_windows=unavailable
++    result=await journal.overview()
++    assert result["source_receipt"]["outcome_read"]=={"status":"UNAVAILABLE","eligible_keys":1,"checked_keys":0}
++    assert result["summary"]["matured_outcomes"] is None
++    assert result["summary"]["pending_outcomes"] is None
++    assert result["summary"]["public_posted_closed"]==1
++    assert result["evidence_locker"][0]["realized_pct"]==10
++
++@pytest.mark.asyncio
++async def test_j174_timestamp_overflow_does_not_erase_trade_records(db):
++    db.portfolio_manager_history.rows[0]["scan_finished_at"]="0001-01-01T00:00:00+23:59"
++    db.tf_trades.rows=[posted()]
++    result=await journal.overview()
++    assert result["decision_time_capsules"][0]["outcome_return"] is None
++    assert result["summary"]["public_posted_closed"]==1
++
++@pytest.mark.asyncio
++async def test_j174_optional_count_failure_preserves_journal(db):
++    async def unavailable(query):
++        raise RuntimeError("fixture outage")
++    db.signal_performance.count_documents=unavailable
++    db.tf_journal.count_documents=unavailable
++    result=await journal.overview()
++    assert result["source_counts"]["signal_performance"] is None
++    assert result["source_counts"]["tf_journal"] is None
++    assert result["summary"]["matured_outcomes"]==1
++
++@pytest.mark.asyncio
++async def test_j174_partial_batch_keeps_verified_neighbors_without_complete_totals(db):
++    db.portfolio_manager_history.rows[0]["recommendations"]=[pm_row(ticker=f"T{i:04}") for i in range(513)]
++    db.tf_trades.rows=[posted()]
++    async def reader(keys):
++        if len(keys)==1:
++            raise RuntimeError("second group unavailable")
++        return {key:[obs(ticker=key[0],observation_id=key[0])] for key in keys}
++    db.strategy_observations.journal_observation_windows=reader
++    r=await journal.overview()
++    assert r["source_receipt"]["outcome_read"]=={"status":"PARTIAL","eligible_keys":513,"checked_keys":512}
++    assert r["summary"]["observed_matured_outcomes"]==512 and r["summary"]["matured_outcomes"] is None
++    assert r["summary"]["missed_winners"] is None and r["summary"]["avoided_losers"] is None
++    assert r["decision_time_capsules"][0]["outcome_return"]==10
++    assert r["summary"]["public_posted_closed"]==1
+--- a/frontend/src/components/TradeJournalDisplay.test.jsx
++++ b/frontend/src/components/TradeJournalDisplay.test.jsx
+@@ -2,6 +2,7 @@
+ import { createRoot } from "react-dom/client";
+ import axios from "axios";
+ import { TradeJournalView } from "./TradeJournalPage";
++import actualPgPacket from "./TradeJournalJ174Synthetic.json";
+ 
+ jest.mock("../config", () => ({ API: "/api" }));
+ jest.mock("axios", () => ({ get: jest.fn() }));
+@@ -230,3 +231,32 @@
+     expect(axios.get).toHaveBeenCalledTimes(3);
+   }finally{jest.useRealTimers()}
+ });
++
++test("J174 opens saved trade evidence when no decision capsules exist",async()=>{
++  const packet=savedJournal();packet.decision_time_capsules=[];
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("trade_journal")?packet:url.endsWith("/orders")?optionOrders:optionCandidates}));
++  await act(async()=>{root.render(<TradeJournalView/>);await flush()});
++  expect(container.textContent).toContain("NO DECISION CAPSULES");
++  expect(container.textContent).toContain("PUBLIC POSTED SAVED");
++  await click("CAPSULES");
++  expect(container.textContent).not.toContain("PUBLIC POSTED SAVED +10.00%");
++});
++test("J174 incomplete outcome reads are explicit without erasing posted trades",async()=>{
++  const packet=savedJournal();packet.source_receipt.outcome_read={status:"PARTIAL",eligible_keys:840,checked_keys:512};packet.summary.matured_outcomes=null;
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("trade_journal")?packet:url.endsWith("/orders")?optionOrders:optionCandidates}));
++  await act(async()=>{root.render(<TradeJournalView/>);await flush()});
++  expect(container.textContent).toContain("512 of 840 eligible identities checked");
++  await click("EVIDENCE");expect(container.textContent).toContain("PUBLIC POSTED SAVED");
++});
++
++test("J174 actual PostgreSQL route fixture displays all bounded outcomes and posted receipt",async()=>{
++  axios.get.mockImplementation(url=>Promise.resolve({data:url.includes("trade_journal")?actualPgPacket:url.endsWith("/orders")?optionOrders:optionCandidates}));
++  await act(async()=>{root.render(<TradeJournalView/>);await flush()});
++  expect(container.textContent).toContain("Matured: 840");
++  expect(container.textContent).toContain("PUBLIC POSTED CLOSED1");
++  expect(container.textContent).toContain("SCAN-MARK PROXY +10.00%");
++  expect(container.textContent).not.toContain("SCAN OUTCOME READ INCOMPLETE");
++  await click("EVIDENCE");
++  expect(container.textContent).toContain("PUBLIC POSTED SAVED +10.00%");
++  expect(axios.get).toHaveBeenCalledTimes(3);
++});
+--- /dev/null
++++ b/frontend/src/components/TradeJournalJ174Synthetic.json
+@@ -0,0 +1,672 @@
++{
++  "ok": true,
++  "generated_at": "2026-12-26T12:00:00+00:00",
++  "source_receipt": {
++    "version": 1,
++    "account_continuity": "NOT_VERIFIED",
++    "trade_scope": "BOUNDED_MIXED_BROKER_SAVED_RECORDS",
++    "proxy_basis": "EXACT_SCAN_MARK_7_SESSION",
++    "decision_source": "SAVED_PM_SNAPSHOT",
++    "limit_scans": 120,
++    "limit_trades": 200,
++    "outcome_read": {
++      "status": "COMPLETE",
++      "eligible_keys": 840,
++      "checked_keys": 840
++    }
++  },
++  "source_counts": {
++    "pm_history_snapshots": 1,
++    "signal_performance": 0,
++    "tf_trades": 1,
++    "tf_journal": 0,
++    "tf_phase_outcomes": 0,
++    "pm_ratchet_events": 0
++  },
++  "summary": {
++    "decision_count": 840,
++    "accepted_count": 840,
++    "rejected_or_watch": 0,
++    "matured_outcomes": 840,
++    "pending_outcomes": 0,
++    "observed_matured_outcomes": 840,
++    "actual_trades": 1,
++    "open_trades": 0,
++    "closed_trades": 1,
++    "public_records": 1,
++    "public_posted_closed": 1,
++    "legacy_alpaca_records": 0,
++    "unknown_broker_records": 0,
++    "missed_winners": 0,
++    "avoided_losers": 0,
++    "system_obedience": null,
++    "active_ruleset_id": null,
++    "active_ruleset_name": null
++  },
++  "decision_time_capsules": [
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0000",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0001",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0002",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0003",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0004",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0005",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0006",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0007",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0008",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0009",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0010",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0011",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0012",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0013",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0014",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0015",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0016",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0017",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0018",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0019",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0020",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0021",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0022",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    },
++    {
++      "date": "2026-12-01",
++      "scan_finished_at": "2026-12-01T15:00:00Z",
++      "decision_at": "2026-12-01T15:02:00Z",
++      "decision_source": "SAVED_PM_SNAPSHOT",
++      "ticker": "T0023",
++      "action": "STARTER",
++      "pm_score": 70.0,
++      "risk_reward": null,
++      "allocation_usd": 6.0,
++      "risk_usd": null,
++      "sector": "Unknown",
++      "ratchet_profile": null,
++      "ruleset_id": null,
++      "ruleset_name": null,
++      "signals": [],
++      "reasons": [],
++      "cautions": [],
++      "outcome_return": 10.0,
++      "outcome_basis": "7d",
++      "outcome_kind": "SCAN_MARK_PROXY",
++      "lesson": "Scan-mark research return, not realized broker performance."
++    }
++  ],
++  "rejected_graveyard": [],
++  "alternate_universe": [],
++  "evidence_locker": [
++    {
++      "type": "TRADE",
++      "ticker": "AAA",
++      "date": null,
++      "status": "CLOSED",
++      "broker_source": "PUBLIC",
++      "pm_action": null,
++      "pm_score": null,
++      "entry": null,
++      "exit": null,
++      "posted_cost": 10.0,
++      "posted_proceeds": 11.0,
++      "realized_pct": 10.0,
++      "realized_pnl": 1.0,
++      "outcome_return": null,
++      "outcome_kind": "PUBLIC_POSTED_SAVED",
++      "ratchet_profile": null,
++      "lesson": "Saved posted cash result; not a current account statement or exit-cause proof."
++    }
++  ],
++  "trade_dna": [
++    {
++      "key": "Unknown|STARTER|UNKNOWN",
++      "samples": 840,
++      "win_rate": 1.0,
++      "avg_return": 10.0,
++      "pnl": null,
++      "outcome_kind": "SCAN_MARK_PROXY"
++    }
++  ],
++  "pain_map": [
++    {
++      "key": "NO_REPORTED_SIGNAL",
++      "samples": 840,
++      "win_rate": 1.0,
++      "avg_return": 10.0,
++      "pnl": null,
++      "outcome_kind": "SCAN_MARK_PROXY"
++    }
++  ],
++  "rule_feedback": [
++    "Fixed seven-session scan-mark returns are research proxies, not fills or realized P&L.",
++    "Historical ruleset is unknown unless saved with the decision; current rules cannot be backfilled.",
++    "Saved Public posted rows are a bounded historical subset; account continuity and exit causality are not verified."
++  ],
++  "credible_data_sources": [
++    {
++      "name": "Saved PM snapshots",
++      "use": "Reported decisions; not broker orders.",
++      "cost": "owned data"
++    },
++    {
++      "name": "Strategy observations",
++      "use": "Exact scan time, lane, entry mark and seven-session close proxy.",
++      "cost": "owned data"
++    },
++    {
++      "name": "Public posted accounting",
++      "use": "Saved matched cash receipts; current account not verified here.",
++      "cost": "broker history"
++    },
++    {
++      "name": "Legacy Alpaca/phase records",
++      "use": "Historical reports; not current Public execution.",
++      "cost": "owned data"
++    }
++  ],
++  "ratchet_events": [],
++  "phase_outcomes": []
++}
+--- a/frontend/src/components/TradeJournalPage.jsx
++++ b/frontend/src/components/TradeJournalPage.jsx
+@@ -64,7 +64,7 @@
+   const session = displaySessionIdentity();
+   const [receipt, setReceipt] = useState(() => emptyScope(session));
+   const [instrument, setInstrument] = useState("EQUITIES");
+-  const [tab, setTab] = useState("CAPSULES");
++  const [tab, setTab] = useState(null);
+   const controllerRef = useRef(null);
+ 
+   // A rendered scope change immediately hides the preceding account's
+@@ -116,6 +116,9 @@
+ 
+   const summary = journal?.summary || {};
+   const counts = journal?.source_counts || {};
++  const tradeOnly = journal && !journal.decision_time_capsules.length && journal.evidence_locker.some(row => row.type === "TRADE");
++  const activeTab = tab ?? (tradeOnly ? "EVIDENCE" : "CAPSULES");
++  const outcomeRead = journal?.source_receipt?.outcome_read;
+ 
+   return (
+     <>
+@@ -183,6 +186,8 @@
+         <>
+       <div role="status" style={{color:muted,marginBottom:10}}>ACCOUNT CONTINUITY NOT VERIFIED · bounded mixed-broker saved records, not current Public account totals. Seven-session scan-mark proxies are not realized trades.</div>
+       {sourceNotice(status.journal, journal != null, "Journal") && journal && <div role="status" style={{color:muted}}>{sourceNotice(status.journal, true, "Journal")}</div>}
++      {outcomeRead && outcomeRead.status !== "COMPLETE" && <div role="status" style={{color:"#fbbf24",marginBottom:10}}>SCAN OUTCOME READ INCOMPLETE · {cell(outcomeRead.checked_keys)} of {cell(outcomeRead.eligible_keys)} eligible identities checked. Aggregate outcome totals are unknown; saved trade evidence remains separate.</div>}
++      {tradeOnly && <div role="status" style={{color:muted,marginBottom:10}}>NO DECISION CAPSULES · saved trade evidence is available below.</div>}
+       <div style={{ display: "flex", background: cardBg, border: hairline, marginBottom: 22, flexWrap: "wrap" }}>
+         <Stat label="PM DECISIONS" value={summary.decision_count ?? "--"} sub={`${summary.accepted_count ?? "--"} ACCEPTED`} color={accent} accentBar />
+         <Stat label="REJECT/WATCH" value={summary.rejected_or_watch ?? "--"} sub="FALSE-NEGATIVE WATCH" color="#fbbf24" />
+@@ -210,8 +215,8 @@
+           <button key={k} onClick={() => setTab(k)}
+             style={{
+               background: "transparent", border: "none", padding: "10px 18px",
+-              color: tab === k ? accent : muted, cursor: "pointer",
+-              borderBottom: tab === k ? `2px solid ${accent}` : "2px solid transparent",
++              color: activeTab === k ? accent : muted, cursor: "pointer",
++              borderBottom: activeTab === k ? `2px solid ${accent}` : "2px solid transparent",
+               fontSize: 11, letterSpacing: "0.14em", fontFamily: "JetBrains Mono", fontWeight: 700,
+             }}>
+             {k}
+@@ -223,11 +228,11 @@
+         <Card title={status.journal === "UNAVAILABLE" ? "UNAVAILABLE" : "LOADING"}><div style={{ color: muted, padding: 20 }}>{status.journal === "UNAVAILABLE" ? "Journal source unavailable." : "Loading journal..."}</div></Card>
+       ) : (
+         <>
+-          {tab === "CAPSULES" && <Capsules rows={journal.decision_time_capsules || []} />}
+-          {tab === "GRAVEYARD" && <Graveyard rows={journal.rejected_graveyard || []} />}
+-          {tab === "ALT UNIVERSE" && <AltUniverse rows={journal.alternate_universe || []} />}
+-          {tab === "EVIDENCE" && <Evidence rows={journal.evidence_locker || []} sources={journal.credible_data_sources || []} feedback={journal.rule_feedback || []} />}
+-          {tab === "DNA" && <Dna dna={journal.trade_dna || []} pain={journal.pain_map || []} />}
++          {activeTab === "CAPSULES" && <Capsules rows={journal.decision_time_capsules || []} />}
++          {activeTab === "GRAVEYARD" && <Graveyard rows={journal.rejected_graveyard || []} />}
++          {activeTab === "ALT UNIVERSE" && <AltUniverse rows={journal.alternate_universe || []} />}
++          {activeTab === "EVIDENCE" && <Evidence rows={journal.evidence_locker || []} sources={journal.credible_data_sources || []} feedback={journal.rule_feedback || []} />}
++          {activeTab === "DNA" && <Dna dna={journal.trade_dna || []} pain={journal.pain_map || []} />}
+         </>
+       )}
+         </>
