@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J175",
+    "source_sha256": "4017df761130502ea438b8aeab7313ac6d6f2c101ebb1ee2a86e9636148b4f21",
+    "manifest_path": "docs/patches/review-candidates/J175-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "a00fcff9cba647fa16c751407e7bbfcc69e41af4"
+  },
+  "ordered_patches": [
+    {
+      "id": "J176",
+      "path": "docs/patches/review-candidates/CCTT_J176_Retained_Options_Queue_Isolation_REVIEW_ONLY.patch",
+      "commit": "7ca3364bc5b9358f5f033c5a7b55ed5272c10d04",
+      "blob": "fbb386533ad018140f016089e6897dc0ccf9679f",
+      "sha256": "2fa4c032d9fb98a90f652c6e27ce4a720861e305e1c968379e5751ef29ab42de",
+      "source_count": 1070,
+      "source_sha256": "56b1282dfcf25d2856a60de8e2eea6106669f961b729f3a2d182aa7d62a65d49",
+      "backend_tests": 6139,
+      "actual_local_postgres_tests": 8,
+      "frontend_tests": 1694,
+      "frontend_gate": "79 suites and optimized 54-file build; two actual isolated PostgreSQL/ASGI packets mounted in both Journal and Options Desk"
+    }
+  ],
+  "verification": "No J176 deployment or production execution change; physical and live browser timings unverified. PostgreSQL recovery handled separately by authorized native Codex."
+}
