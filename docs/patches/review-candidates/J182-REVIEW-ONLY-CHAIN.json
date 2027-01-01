@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J181",
+    "source_sha256": "a6fcdc4a6ab2efff095805bf54394511dba19f45028ee0ade868c63f265e5974",
+    "manifest_path": "docs/patches/review-candidates/J181-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "789c44b3607aa162f175c5ce3dfd3f0fb04d9569"
+  },
+  "ordered_patches": [
+    {
+      "id": "J182",
+      "path": "docs/patches/review-candidates/CCTT_J182_Infrastructure_Receipt_Settings_REVIEW_ONLY.patch",
+      "commit": "33705662dba6baf5426eaf37eb11fb68aa44574d",
+      "blob": "ae2b6730cf3f5100729575b873c4acb9bc1c658c",
+      "sha256": "3210b2ea49d79e2275c03f5afe61220f937629f6ce577de5a73f589a3623b78c",
+      "source_count": 1082,
+      "source_sha256": "204e7e8d54f8f53b97213d8366627f95762e5c9302ca45cb3fe146a49a869cdf",
+      "backend_tests": 6200,
+      "frontend_tests": 1696,
+      "frontend_gate": "79 mounted suites and optimized build passed."
+    }
+  ],
+  "verification": "Scheduled in-memory compact receipt, strict scope, no extra requests or live changes; exact independent overlay and offline ASGI. Physical browser and live deployment not verified."
+}
