@@ -1,0 +1,339 @@
+--- a/backend/services/lottery.py
++++ b/backend/services/lottery.py
+@@ -1021,6 +1021,22 @@
+     return {"ok": True, "count": len(candidates), "candidates": candidates, "scan": {k: v for k, v in doc.items() if k != "_id"}}
+ 
+ 
++def candidate_packet_fault(packet):
++    """Local transport integrity only; never freshness or qualification."""
++    if not isinstance(packet, dict):
++        return "MALFORMED"
++    if packet.get("ok") is False:
++        return "FAILED"
++    if "ok" in packet and packet["ok"] is not True:
++        return "MALFORMED"
++    if "candidates" not in packet:
++        return "UNVERIFIED"
++    rows = packet["candidates"]
++    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
++        return "MALFORMED"
++    return None
++
++
+ async def latest_dedicated_lottery(*, with_receipt: bool = False):
+     """Preserve the existing list API; optionally retain the exact read clock."""
+     db = get_db()
+@@ -1029,16 +1045,23 @@
+     if not doc:
+         doc = await db.lottery_dedicated_scan.find_one({"_id": "current"}, {"_id": 0})
+         basis = "RETAINED_LEGACY"
+-    raw = (doc or {}).get("candidates")
+-    rows = [annotate_lottery_candidate(row) for row in (raw or [])]
++    raw = doc.get("candidates") if isinstance(doc, dict) else None
++    fault = candidate_packet_fault(doc) if doc is not None else None
++    # The existing list API is separate. Qualification receipts must not
++    # annotate a malformed or explicitly failed retained generation.
++    if with_receipt and fault:
++        rows = []
++    else:
++        rows = [annotate_lottery_candidate(row) for row in (raw or [])]
+     if not with_receipt:
+         return rows
+     return rows, {
+         "basis": basis,
+         "retained_available": bool(doc),
+-        "scan_id": (doc or {}).get("scan_id"),
+-        "scanned_at": (doc or {}).get("scanned_at"),
+-        "returned_count": len(raw) if isinstance(raw, list) else None,
++        "scan_id": doc.get("scan_id") if isinstance(doc, dict) else None,
++        "scanned_at": doc.get("scanned_at") if isinstance(doc, dict) else None,
++        "returned_count": len(raw) if isinstance(raw, list) and not fault else None,
++        "packet_fault": fault,
+     }
+ 
+ 
+--- a/backend/services/strategy_screeners.py
++++ b/backend/services/strategy_screeners.py
+@@ -1185,7 +1185,7 @@
+         return None
+ 
+ 
+-def _core_lottery_receipt(scan, basis, packet, rows, now):
++def _core_lottery_receipt(scan, basis, packet, rows, now, *, fault=None):
+     core_at = _qualification_clock(scan.get("finished_at"), now)
+     core_rows = scan.get("results")
+     core_valid = isinstance(core_rows, list) and all(isinstance(row, dict) for row in core_rows)
+@@ -1193,11 +1193,13 @@
+     lottery_at = _qualification_clock(info.get("scanned_at"), now)
+     count = packet.get("count", info.get("returned_count"))
+     row_count = len(rows)
+-    count_matches = type(count) is int and count == row_count
++    count_matches = type(count) is int and count == row_count and not fault
+     raw = packet.get("candidates")
+     valid = isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
+     if basis == "RETAINED_READ_FAILED":
+         state = "FAILED"
++    elif fault:
++        state = fault
+     elif basis.startswith("RETAINED"):
+         if not packet.get("retained_available"):
+             state = "UNAVAILABLE"
+@@ -1224,8 +1226,8 @@
+             "scanned_at": lottery_at.isoformat() if lottery_at else None,
+             "age_seconds": round(max(0, (now-lottery_at).total_seconds()), 3) if lottery_at else None,
+             "relative_to_core_seconds": round((lottery_at-core_at).total_seconds(), 3) if core_at and lottery_at else None,
+-            "returned_rows": row_count if valid and state not in {"FAILED", "UNAVAILABLE"} else None,
+-            "declared_count_matches": count_matches if type(count) is int else None,
++            "returned_rows": row_count if valid and not fault and state not in {"FAILED", "UNAVAILABLE"} else None,
++            "declared_count_matches": count_matches if type(count) is int and not fault else None,
+         },
+     }
+ 
+@@ -1262,29 +1264,39 @@
+     # Prefer the result produced by this cycle. Re-reading the mutable
+     # `current` document here allowed a concurrent scheduler run to replace a
+     # fresh Lottery result before PM routing consumed it.
++    from . import lottery
+     attached_lottery = lottery_result
+     basis = "EXPLICIT_ARGUMENT"
+-    if attached_lottery is None and isinstance(scan.get("lottery_result"), dict):
++    if attached_lottery is None and "lottery_result" in scan:
+         attached_lottery = scan["lottery_result"]
+         basis = "ATTACHED_SCAN"
+     receipt_packet = {}
+-    if isinstance(attached_lottery, dict):
+-        lottery_rows = attached_lottery.get("candidates") or []
+-        receipt_packet = attached_lottery
++    fault = None
++    if attached_lottery is not None or basis == "ATTACHED_SCAN":
++        fault = lottery.candidate_packet_fault(attached_lottery)
++        if isinstance(attached_lottery, dict):
++            receipt_packet = attached_lottery
++        if not fault:
++            lottery_rows = attached_lottery["candidates"]
+     else:
+         try:
+-            from . import lottery
+-
+             lottery_rows, receipt_packet = await lottery.latest_dedicated_lottery(with_receipt=True)
+             basis = receipt_packet["basis"]
++            fault = receipt_packet.get("packet_fault")
++            if not isinstance(lottery_rows, list) or any(not isinstance(row, dict) for row in lottery_rows):
++                fault = "MALFORMED"
++            if fault:
++                lottery_rows = []
+         except Exception:
+             lottery_rows = []
+             receipt_packet = {"ok": False}
+             basis = "RETAINED_READ_FAILED"
+-
+-    measured("scan_and_lottery_source", len(lottery_rows))
++            fault = "FAILED"
++
++    measured("scan_and_lottery_source", len(lottery_rows) if not fault and
++             (not basis.startswith("RETAINED") or receipt_packet.get("retained_available")) else None)
+     stage_timings["scan_and_lottery_source"]["source_receipt"] = _core_lottery_receipt(
+-        scan, basis, receipt_packet, lottery_rows, _now(),
++        scan, basis, receipt_packet, lottery_rows, _now(), fault=fault,
+     )
+     rows: list[dict[str, Any]] = []
+     learned_config = await _lottery_learned_config()
+--- a/backend/services/telegram_events.py
++++ b/backend/services/telegram_events.py
+@@ -318,7 +318,14 @@
+     execution_summary: dict[str, Any],
+ ) -> str:
+     """Build exactly one scheduled digest from the same-cycle payloads."""
+-    lottery_rows = lottery.get("candidates") or []
++    from .lottery import candidate_packet_fault
++    lottery_fault = candidate_packet_fault(lottery)
++    lottery_rows = lottery["candidates"] if not lottery_fault else []
++    lottery_scan = lottery.get("scan") if isinstance(lottery, dict) else None
++    source_counts = (lottery.get("source_counts") or
++                     (lottery_scan.get("source_counts") if isinstance(lottery_scan, dict) else None)) if isinstance(lottery, dict) else None
++    lottery_sources = len(source_counts) if not lottery_fault and isinstance(source_counts, dict) else "UNKNOWN"
++    lottery_count = len(lottery_rows) if not lottery_fault else "UNKNOWN"
+     pharma_rows = pharma.get("results") or []
+     shock_rows = shocks.get("results") or []
+     core_tickers = {str(row.get("ticker") or "").upper() for row in results if row.get("ticker")}
+@@ -357,8 +364,8 @@
+         *( ["Top: " + " | ".join(top_core)] if top_core else ["Top: none"] ),
+         "",
+         "<b>LOTTERY SCAN</b>",
+-        f"Status: <b>{'OK' if lottery.get('ok', True) else 'FAILED'}</b> · Candidates: <b>{len(lottery_rows)}</b> · Sources: <b>{len(lottery.get('source_counts') or (lottery.get('scan') or {}).get('source_counts') or {})}</b>",
+-        *( ["Top: " + " | ".join(top_lottery)] if top_lottery else ["Top: none"] ),
++        f"Status: <b>{lottery_fault or 'OK'}</b> · Candidates: <b>{lottery_count}</b> · Sources: <b>{lottery_sources}</b>",
++        *( ["Top: " + " | ".join(top_lottery)] if top_lottery else ["Top: unavailable" if lottery_fault else "Top: none"] ),
+         "",
+         "<b>PHARMA SCAN</b>",
+         f"Calendar: <b>{len(pharma_rows)}</b> · Catalyst shocks: <b>{len(shock_rows)}</b> · Hot shocks: <b>{shocks.get('hot_count', 0)}</b>",
+@@ -372,7 +379,7 @@
+         "Code = first letter of the originating strategy.",
+         "",
+         "<b>TOTAL SUMMARY</b>",
+-        f"Scan observations: <b>{len(results) + len(lottery_rows) + len(pharma_rows) + len(shock_rows)}</b> · Unique tickers: <b>{len(all_tickers)}</b>",
++        f"Scan observations{' (partial)' if lottery_fault else ''}: <b>{len(results) + len(lottery_rows) + len(pharma_rows) + len(shock_rows)}</b> · Unique tickers{' (partial)' if lottery_fault else ''}: <b>{len(all_tickers)}</b>",
+         f"Strategy scanners: <b>{family_pm}</b> transport candidates / <b>{family_total}</b> total",
+         _strategy_admission_text(screener_summary),
+         f"PM routes: Equity <b>{routes['EQUITY']}</b> · Options <b>{routes['OPTION']}</b> · Both <b>{routes['BOTH']}</b> · Watch <b>{routes['WATCH']}</b> · Reject <b>{routes['REJECT']}</b>",
+@@ -735,7 +742,7 @@
+         text = _consolidated_scan_report_text(
+             scan,
+             results=results,
+-            lottery=scan.get("lottery_result") if isinstance(scan.get("lottery_result"), dict) else {},
++            lottery=scan.get("lottery_result", {}),
+             pharma=scan.get("pharma_result") if isinstance(scan.get("pharma_result"), dict) else {},
+             shocks=scan.get("pharma_shock_result") if isinstance(scan.get("pharma_shock_result"), dict) else {},
+             screener_summary=screener_summary,
+--- a/backend/services/terminal_cycle.py
++++ b/backend/services/terminal_cycle.py
+@@ -344,6 +344,9 @@
+     scan["cycle_id"] = scan.get("cycle_id") or f"{triggered_by}:{scan.get('finished_at') or started.isoformat()}"
+     family_results = await asyncio.gather(lottery_task, pharma_task, shock_task, return_exceptions=True)
+     lottery_result = family_results[0] if not isinstance(family_results[0], Exception) else {"ok": False, "error": str(family_results[0])}
++    if lottery_result is None:
++        lottery_result = {"candidates": None}
++    lottery_fault = lottery.candidate_packet_fault(lottery_result)
+     pharma_result = family_results[1] if not isinstance(family_results[1], Exception) else {"ok": False, "error": str(family_results[1])}
+     pharma_shock_result = family_results[2] if not isinstance(family_results[2], Exception) else {"ok": False, "error": str(family_results[2])}
+ 
+@@ -393,7 +396,8 @@
+         if row.get("ticker")
+     }
+     lottery_summary = {
+-        "raw_candidates": len(lottery_result.get("candidates") or []),
++        "raw_candidates": len(lottery_result["candidates"]) if not lottery_fault else None,
++        "source_packet_status": lottery_fault or "OBSERVED_LOCAL_SCOPE",
+         "qualified_rows": len(lottery_strategy_rows),
+         "qualified_tickers": len(lottery_tickers),
+         "pm_actions": {},
+@@ -713,7 +717,9 @@
+     duration = round((finished - started).total_seconds(), 2)
+     summary = {
+         "core_results": len(scan.get("results") or []),
+-        "lottery_candidates": lottery_result.get("count") if isinstance(lottery_result, dict) else None,
++        "lottery_candidates": (lottery_result.get("count") if not lottery_fault and
++                               type(lottery_result.get("count")) is int and
++                               lottery_result["count"] == lottery_summary["raw_candidates"] else None),
+         "strategy_candidates": (strategy_payload.get("summary") or {}).get("total"),
+         "pm_routable": (strategy_payload.get("summary") or {}).get("pm_routable"),
+         "strategy_admission_counts": (strategy_payload.get("summary") or {}).get("admission_counts"),
+--- /dev/null
++++ b/backend/tests/test_lottery_packet_fault_j164.py
+@@ -0,0 +1,116 @@
++"""Fault isolation from the actual qualification and full-cycle entry points."""
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++
++import pytest
++from services import lottery, strategy_screeners as ss, terminal_cycle
++from test_core_lottery_receipt_j90 import install, STAMP
++from test_claude_audit_lock_reporting import cycle_case
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("packet,status", [
++    ({"ok": True, "candidates": 9}, "MALFORMED"),
++    ({"ok": True, "candidates": {}}, "MALFORMED"),
++    ({"ok": True, "candidates": [{"ticker":"BAD"}, None]}, "MALFORMED"),
++    ({"ok": False, "candidates": [{"ticker":"BAD"}]}, "FAILED"),
++    ({"ok": True}, "UNVERIFIED"),
++    (["bad"], "MALFORMED"),
++])
++async def test_attached_fault_never_requalifies_or_fetches_new_scope(monkeypatch,packet,status):
++    scan=install(monkeypatch)
++    seen=[]
++    def rows(raw, **kw):
++        seen.extend(raw)
++        return []
++    monkeypatch.setattr(ss,"_lottery_family_rows",rows)
++    read=AsyncMock(side_effect=AssertionError("must not fetch a different Lottery generation"))
++    monkeypatch.setattr(lottery,"latest_dedicated_lottery",read)
++    other=ss._pharma_rows
++    result=await ss.run_all(scan=scan,lottery_result=packet)
++    receipt=result["qualification_timing"]["stages"]["scan_and_lottery_source"]["source_receipt"]["lottery"]
++    assert receipt["status"] == status
++    assert receipt["returned_rows"] is None
++    assert receipt["declared_count_matches"] is None
++    assert result["qualification_timing"]["stages"]["scan_and_lottery_source"].get("rows") is None
++    assert seen == []
++    read.assert_not_awaited()
++    other.assert_awaited_once()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("doc,status", [
++    ({"scan_id":"S", "candidates":[{"ticker":"BAD"},None]}, "MALFORMED"),
++    ({"scan_id":"S", "candidates":{}}, "MALFORMED"),
++    ({"scan_id":"S", "ok":False,"candidates":[{"ticker":"BAD"}]}, "FAILED"),
++    ({"scan_id":"S"}, "UNVERIFIED"),
++])
++async def test_retained_fault_has_explicit_status_and_no_legacy_refetch(monkeypatch,doc,status):
++    scan=install(monkeypatch)
++    current=AsyncMock(return_value=doc)
++    legacy=AsyncMock(side_effect=AssertionError("must not replace malformed current scope"))
++    annotate=Mock(side_effect=AssertionError("must not annotate a broken envelope"))
++    monkeypatch.setattr(lottery,"get_db",lambda:SimpleNamespace(ll_scans=SimpleNamespace(find_one=current),
++                                    lottery_dedicated_scan=SimpleNamespace(find_one=legacy)))
++    monkeypatch.setattr(lottery,"annotate_lottery_candidate",annotate)
++    result=await ss.run_all(scan=scan)
++    receipt=result["qualification_timing"]["stages"]["scan_and_lottery_source"]["source_receipt"]["lottery"]
++    assert receipt["status"] == status
++    assert receipt["returned_rows"] is None
++    assert receipt["basis"] == "RETAINED_CURRENT"
++    current.assert_awaited_once()
++    legacy.assert_not_awaited()
++    annotate.assert_not_called()
++    ss._pharma_rows.assert_awaited_once()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("packet,status", [
++    ({"ok":True,"candidates":7,"count":7},"MALFORMED"),
++    ({"ok":False,"candidates":[{"ticker":"BAD"}],"count":1},"FAILED"),
++    (["bad"],"MALFORMED"),
++    (None,"MALFORMED"),
++])
++async def test_full_cycle_diagnostics_do_not_abort_or_count_bad_lottery(monkeypatch,cycle_case,packet,status):
++    db,equity,options,funnel,retry,report=cycle_case
++    lottery.run_dedicated_lottery_scan.return_value=packet
++    result=await terminal_cycle._run_full_terminal_scan("offline-lottery-fault",cycle_lease=SimpleNamespace(healthy=AsyncMock(return_value=True)))
++    assert result["ok"]
++    assert result["summary"]["lottery_candidates"] is None
++    saved=db.scan_results.rows[0]["lottery_summary"]
++    assert saved["raw_candidates"] is None
++    assert saved["source_packet_status"] == status
++    assert saved["qualified_rows"] == 0
++    assert report.call_args.args[0]["lottery_summary"] == saved
++
++
++@pytest.mark.asyncio
++async def test_valid_attached_scope_retains_exact_count_and_candidates(monkeypatch):
++    scan=install(monkeypatch)
++    seen=[]
++    monkeypatch.setattr(ss,"_lottery_family_rows",lambda rows,**kw: seen.extend(rows) or [])
++    pack={"ok":True,"candidates":[{"ticker":"A"}],"count":1,"scan":{"scanned_at":STAMP}}
++    result=await ss.run_all(scan=scan,lottery_result=pack)
++    receipt=result["qualification_timing"]["stages"]["scan_and_lottery_source"]["source_receipt"]["lottery"]
++    assert receipt["status"]=="OBSERVED_ATTACHED_SCOPE"
++    assert receipt["returned_rows"]==1 and receipt["declared_count_matches"] is True
++    assert seen==pack["candidates"]
++
++
++@pytest.mark.parametrize("packet,status", [
++    ({"ok":False,"candidates":[{"ticker":"BAD","score":99}]},"FAILED"),
++    ({"ok":True,"candidates":7},"MALFORMED"),
++    ({"ok":True,"candidates":[{"ticker":"BAD","score":99},None]},"MALFORMED"),
++    ({},"UNVERIFIED"),
++])
++def test_report_labels_fault_and_partial_totals(packet,status):
++    from services import telegram_events
++    text=telegram_events._consolidated_scan_report_text(
++        {}, results=[{"ticker":"CORE","score":77}], lottery=packet, pharma={}, shocks={},
++        screener_summary={}, new_scan={}, pm={}, pm_rows=[],
++        routes={"EQUITY":0,"OPTION":0,"BOTH":0,"WATCH":0,"REJECT":0},
++        pm_actions={"ACCUMULATE":0,"STARTER":0,"WATCH":0,"REJECT":0},
++        opt_summary={}, gate={}, qc={}, edge={}, blockers=0, execution_summary={})
++    assert f"Status: <b>{status}</b> · Candidates: <b>UNKNOWN</b>" in text
++    assert "Top: unavailable" in text and "$BAD" not in text
++    assert "Scan observations (partial): <b>1</b>" in text
