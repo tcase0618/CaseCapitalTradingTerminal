@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J179",
+    "source_sha256": "a4af4c53bf06ae63edf27b8ca35094560dce18b7ee2b609048eeb4d6ae128808",
+    "manifest_path": "docs/patches/review-candidates/J179-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "76ccd3e79dd4a69d46efa29efb35c05579fd4494"
+  },
+  "ordered_patches": [
+    {
+      "id": "J180",
+      "path": "docs/patches/review-candidates/CCTT_J180_Isolated_Recovery_Rehearsal_REVIEW_ONLY.patch",
+      "commit": "d29b1cc9d92e1e3f505269ab2036d5df8de8ec7e",
+      "blob": "a53159351caa89eb76797acba792bfdfdf89be3b",
+      "sha256": "fe15e00f904409d60a9bab158b8cb72804cf1208ae136a85c6ffac5f9123bb03",
+      "source_count": 1079,
+      "source_sha256": "328269b4414dd5eb4b96e12a975cb3f1a9dd69399251471f2837738f55308b49",
+      "backend_tests": 6191,
+      "actual_local_postgres_tests": 1,
+      "frontend_tests": 1694,
+      "frontend_gate": "Runtime application backend and frontend unchanged; frontend inherited J176, 79 suites and optimized 54-file build."
+    }
+  ],
+  "verification": "Actual synthetic isolated native PostgreSQL logical/PITR recovery and tamper/missing WAL refusal; not pgBackRest or any remote repository. No live data, account, transfer, setup or deployment."
+}
