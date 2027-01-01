@@ -1,0 +1,298 @@
+--- /dev/null
++++ b/backend/tests/test_isolated_recovery_rehearsal_j180.py
+@@ -0,0 +1,41 @@
++"""Offline rehearsal safety guards; actual lab only when explicitly enabled."""
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import Mock
++import importlib.util
++import os
++import pytest
++
++spec=importlib.util.spec_from_file_location("recovery_rehearsal",Path(__file__).parents[2]/"deploy/vps/isolated-recovery-rehearsal.py")
++labmod=importlib.util.module_from_spec(spec);spec.loader.exec_module(labmod)
++
++def test_digest_and_nonlab_path_refusal(tmp_path):
++    a=tmp_path/"fixture";a.write_bytes(b"abc")
++    assert labmod.digest(a)=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
++    lab=object.__new__(labmod.Lab);lab.root=tmp_path/"private";lab.root.mkdir()
++    lab.run=Mock(side_effect=AssertionError("non-lab path must never reach pg_ctl"))
++    with pytest.raises(RuntimeError,match="non-lab cluster"):
++        lab.start(tmp_path/"existing-other-cluster",12345)
++    lab.run.assert_not_called()
++    assert a.read_bytes()==b"abc"
++
++def test_shutdown_checks_each_owned_cluster(tmp_path):
++    lab=object.__new__(labmod.Lab)
++    lab.running=[tmp_path/"a",tmp_path/"b"]
++    lab.run=Mock(side_effect=[SimpleNamespace(returncode=3),SimpleNamespace(returncode=0),SimpleNamespace(returncode=0)])
++    out=lab.stop_all()
++    assert out==[{"cluster":"b","stopped":True},{"cluster":"a","stopped":True}]
++    assert not lab.running
++    assert all(call.args[0]=="pg_ctl" for call in lab.run.call_args_list)
++
++@pytest.mark.postgres_integration
++def test_real_synthetic_logical_encrypted_and_pitr_rehearsal():
++    toolchain=os.environ.get("CCTT_RECOVERY_LAB_PG_BIN")
++    if not toolchain:pytest.skip("Explicit isolated PG toolchain not provided")
++    result=labmod.rehearsal(toolchain)
++    assert result["status"]=="PASS"
++    assert result["scope"]=="SYNTHETIC_LOCAL_POSTGRESQL_ONLY_NOT_PGBACKREST_OR_REMOTE_REPO"
++    assert result["logical_restore_fixture"]=="1:8:2.10" and result["pitr_fixture"]=="2:11:2.10"
++    assert result["after_target_rows"]==0 and result["missing_target_wal_restore_refused"]
++    assert result["tampered_ciphertext_refused"] and result["plaintext_hash_matched"]
++    assert all(x["stopped"] for x in result["clusters_stopped"])
+--- /dev/null
++++ b/deploy/vps/OFFHOST_RECOVERY_PLAN.md
+@@ -0,0 +1,30 @@
++# Independent encrypted PostgreSQL recovery — staging and release gates
++
++**Review only. This document is not permission to create a subscription, upload a backup, enable WAL archiving, prune data, change configuration or restart a production service.**
++
++## Why
++A local backup on the database's root volume is not a separate failure domain. The dynamic storage float is a warning/admission planning tool, not proof of recovery or capacity. We need encrypted independent storage, tested recovery, observed archive health and an explicit retention policy to maintain the float physically. No existing database or WAL file is disposable based on age, size or a successful archive listing.
++
++## Staged path
++1. **Safety now:** preserve existing local backups. The actual scheduled logical dump remains under the existing capacity guard; do not start another one merely because the advisory float warns. Confirm actual latest completion, checksum, free space and backup age separately. A successful dump listing alone is not a restore test.
++2. **Separate private repository:** operator chooses an independent storage provider/account and scope. Backblaze B2 S3-compatible storage is a candidate; existing private storage is acceptable if the server can reach it reliably without the laptop and access is restricted. Keep bucket private, use TLS validation, least privilege credentials limited to the exact backup repository, encryption before storage, and recoverable encryption key outside both the VPS and repository. Never put actual keys, bucket names, certificates, addresses, passwords or database contents in this repository or logs. Verify a synthetic upload/download and tamper/checksum failure before touching any real dump. No lifecycle deletion or unapproved spend.
++3. **Proof before relocation:** independently checksum each intended backup and ciphertext, download/decrypt into isolated scratch with adequate storage; restore the logical archive in a disposable PostgreSQL instance with no broker/application credentials or network access. Validate schema, counts, representative immutable identities and finance/protection records within authorized scope, check errors and timestamps. Record exact hash, restore version/scope, time and verification result without raw account values. Preserve source until a separate approved precise relocation/retention policy identifies verified copies and required recovery points. The existing deployment-target restore helper is not an isolated rehearsal.
++4. **Efficient long-term repository:** after verification, evaluate pinned pgBackRest on an isolated PostgreSQL version-matched test environment and approved S3-compatible bucket. Test full, differential/incremental, archive push/get, repository encryption, and actual point-in-time recovery. Use operator-supplied repository parameters/credential storage outside version control; verify TLS and repository identity. Keep local logical backups during migration. Stage a weekly full plus daily differential/incremental policy as a proposal, not an enabled retention rule; all dependency and WAL chains must be retained until full restore evidence and explicit approval. Disable automatic expiration during staging; do not use object-store lifecycle expiration that can truncate required chains.
++5. **Archive risk:** PostgreSQL WAL archiving backlog can fill pg_wal if the archive destination fails. Before enabling any production archive mode, verify destination, bounded backlog/lag alarms, archive success and failure detection, disk growth trend and independent operational heartbeat. No asynchronous spool on the constrained data/root volume without a measured budget and failure plan. Do not delete WAL to reclaim float. A planned archive configuration change/restart requires separate approval, readiness and rollback. Restore exact point in time in an isolated cluster; prove a missing required WAL refuses to claim target restored.
++6. **Continuous float operation:** per-device advisory reserve and next-backup margin, seven valid daily depletion intervals and persistent history, early warning and exact verified-copy capacity inventory. If the float is below target, redirect future backups to independent storage after verification and reclaim only explicitly allowed source copies; otherwise request capacity. Never inhibit critical position protection or order exits to preserve reserve. Maintain monitoring after the terminal process exits via separate host/system service.
++7. **Acceptance:** fresh local backup/verified remote copy and full restore age, recovery point/time objective and restore drill, actual per-volume available bytes and WAL archive backlog, controlled failure/retry, measured resource loads and alert delivery. Do not imply that application DB-read readiness confirms broker protection.
++
++## Offline rehearsal
++The native PostgreSQL-only synthetic rehearsal is deliberately independent of production and accepts only an explicit local PostgreSQL binary directory. It creates fresh private loopback clusters and generated ledger rows, strips inherited environment, validates cluster directory identity before querying, and stops only its own clusters in a finally block.
++
++```bash
++python deploy/vps/isolated-recovery-rehearsal.py --pg-bin /path/to/isolated/postgres/bin
++```
++
++This proves native logical dump/restore, authenticated-encryption tamper rejection, base-backup manifest verification, WAL recovery to a named restore point and refusal when required WAL is absent. It is **not** a pgBackRest or actual B2 test, does not use live data, and does not measure production restore time. The synthetic lab files remain in a private new temporary directory for inspection; remove only those generated fixtures after inspection. Production key management, real remote test, actual restore, and configuration changes are separate gates.
++
++## Primary technical references
++- [pgBackRest capabilities](https://pgbackrest.org/)
++- [pgBackRest configuration](https://pgbackrest.org/configuration.html)
++- [PostgreSQL 16 continuous archiving and PITR](https://www.postgresql.org/docs/16/continuous-archiving.html)
++- [Backblaze B2 S3 integration](https://www.backblaze.com/docs/cloud-storage-get-started-with-a-backblaze-integration)
+--- /dev/null
++++ b/deploy/vps/isolated-recovery-rehearsal.py
+@@ -0,0 +1,218 @@
++#!/usr/bin/env python3
++"""Synthetic PostgreSQL-only recovery rehearsal; never accepts a DSN or data path.
++
++Creates disposable loopback clusters and synthetic ledger rows under a new
++private temporary directory. The source, logical restore and point-in-time
++restore use explicitly bound fresh ports and are stopped in finally. No
++production backup, key, credential, provider or network repository involved.
++This exercises native PostgreSQL recovery semantics, NOT pgBackRest/S3.
++"""
++from __future__ import annotations
++import argparse
++from datetime import datetime, timezone
++import hashlib
++import json
++import os
++from pathlib import Path
++import shutil
++import socket
++import subprocess
++import tempfile
++import time
++
++NAMES=("initdb","pg_ctl","psql","pg_dump","pg_restore","pg_basebackup","pg_verifybackup")
++
++
++def available_port():
++    with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as sock:
++        sock.bind(("127.0.0.1",0))
++        return sock.getsockname()[1]
++
++
++def digest(path):
++    with path.open("rb") as stream:
++        return hashlib.file_digest(stream,"sha256").hexdigest()
++
++
++class Lab:
++    def __init__(self,bin_dir):
++        if os.name!="posix" or os.geteuid()==0:
++            raise RuntimeError("Use an unprivileged POSIX disposable lab")
++        self.bin=Path(bin_dir).resolve(strict=True)
++        if not all((self.bin/name).is_file() and os.access(self.bin/name,os.X_OK) for name in NAMES):
++            raise ValueError("Explicit complete PostgreSQL toolchain required")
++        self.root=Path(tempfile.mkdtemp(prefix="cctt-recovery-lab-",dir="/tmp")).resolve()
++        if self.root.parent!=Path("/tmp").resolve() or not self.root.name.startswith("cctt-recovery-lab-"):
++            raise RuntimeError("Unsafe lab location")
++        self.env={"PATH":str(self.bin)+":"+os.defpath,"HOME":str(self.root),"LC_ALL":"C",
++                  "PGCONNECT_TIMEOUT":"3","PGOPTIONS":"-c statement_timeout=5000"}
++        self.running=[]
++        self.ports=set()
++
++    def run(self,name,*args,timeout=30,check=True):
++        if name not in NAMES: raise ValueError("unknown PostgreSQL tool")
++        return subprocess.run([str(self.bin/name),*map(str,args)],env=self.env,capture_output=True,text=True,timeout=timeout,check=check)
++
++    def port(self):
++        for _ in range(20):
++            p=available_port()
++            if p not in self.ports:
++                self.ports.add(p);return p
++        raise RuntimeError("Could not reserve distinct lab port")
++
++    def init(self,name):
++        path=self.root/name
++        if path.exists() or path.parent!=self.root:
++            raise RuntimeError("Unsafe lab cluster name")
++        self.run("initdb","-D",path,"-A","trust","-U","fixture","--no-locale","-E","UTF8")
++        return path
++
++    def sql(self,port,statement):
++        return self.run("psql","-X","-A","-t","-v","ON_ERROR_STOP=1","-h","127.0.0.1","-p",port,
++                        "-U","fixture","-d","postgres","-c",statement).stdout.strip()
++
++    def start(self,path,port,extra=""):
++        if path.parent!=self.root or not (path/"PG_VERSION").is_file():
++            raise RuntimeError("Refusing non-lab cluster")
++        options=f"-h 127.0.0.1 -p {port} -c unix_socket_directories='' {extra}"
++        log=self.root/(path.name+".log")
++        # Register before start so a pg_ctl timeout cannot leave an
++        # untracked synthetic cluster daemon running.
++        self.running.append(path)
++        self.run("pg_ctl","-D",path,"-l",log,"-o",options,"-t","15","-w","start",timeout=20)
++        if Path(self.sql(port,"show data_directory")).resolve()!=path.resolve():
++            raise RuntimeError("Lab port identity mismatch")
++
++    def stop_all(self):
++        results=[]
++        for path in reversed(self.running):
++            try:
++                status=self.run("pg_ctl","-D",path,"status",timeout=5,check=False)
++                if status.returncode==3:
++                    stopped=True
++                elif status.returncode==0:
++                    r=self.run("pg_ctl","-D",path,"-m","fast","-t","15","-w","stop",timeout=20,check=False)
++                    stopped=r.returncode==0
++                else:stopped=False
++            except (OSError,subprocess.TimeoutExpired):
++                stopped=False
++            results.append({"cluster":path.name,"stopped":stopped})
++        self.running=[]
++        return results
++
++
++def rehearsal(bin_dir):
++    lab=Lab(bin_dir)
++    source=lab.init("source")
++    primary=lab.port()
++    archive=lab.root/"archive";archive.mkdir(mode=0o700)
++    repo=lab.root/"repository";repo.mkdir(mode=0o700)
++    # The archive path is generated by mkdtemp on /tmp, never an operator path.
++    # Archiver retry succeeds only for identical existing object content.
++    archive_command=f"if test -f {archive}/%f; then cmp -s %p {archive}/%f; else cp %p {archive}/%f.partial && mv {archive}/%f.partial {archive}/%f; fi"
++    with (source/"postgresql.conf").open("a") as f:
++        f.write(f"\nwal_level=replica\narchive_mode=on\narchive_command='{archive_command}'\nmax_wal_senders=2\n")
++    result=None
++    try:
++        lab.start(source,primary)
++        lab.sql(primary,"create table fixture_ledger(id integer primary key, qty integer not null, floor numeric(10,2), evidence text); insert into fixture_ledger values(1,8,2.10,'synthetic-before');")
++        # Separate local repository simulates a backup destination, not an actual off-host service.
++        logical=repo/"fixture.dump"
++        t=time.perf_counter()
++        lab.run("pg_dump","-h","127.0.0.1","-p",primary,"-U","fixture","-d","postgres","-Fc","-f",logical)
++        dump_seconds=time.perf_counter()-t
++        expected=digest(logical)
++        lab.run("pg_restore","--list",logical)
++        # Verify authenticated ciphertext and matching plaintext SHA before restore.
++        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
++        from cryptography.exceptions import InvalidTag
++        key=AESGCM.generate_key(bit_length=256);nonce=os.urandom(12)
++        aad=b"CCTT-synthetic-rehearsal"
++        encrypted=repo/"fixture.dump.aesgcm"
++        encrypted.write_bytes(nonce+AESGCM(key).encrypt(nonce,logical.read_bytes(),aad))
++        ciphertext=encrypted.read_bytes()
++        recovered=AESGCM(key).decrypt(ciphertext[:12],ciphertext[12:],aad)
++        if hashlib.sha256(recovered).hexdigest()!=expected:raise RuntimeError("plaintext checksum mismatch")
++        tamper=bytearray(ciphertext);tamper[-1]^=1
++        try:AESGCM(key).decrypt(bytes(tamper[:12]),bytes(tamper[12:]),aad)
++        except InvalidTag:tamper_refused=True
++        else:raise RuntimeError("tampered encrypted archive accepted")
++        verified_dump=repo/"verified-restored.dump";verified_dump.write_bytes(recovered)
++        logical_cluster=lab.init("logical");logical_port=lab.port();lab.start(logical_cluster,logical_port)
++        t=time.perf_counter()
++        lab.run("pg_restore","--exit-on-error","--no-owner","-h","127.0.0.1","-p",logical_port,"-U","fixture","-d","postgres",verified_dump)
++        restore_seconds=time.perf_counter()-t
++        logical_rows=lab.sql(logical_port,"select count(*)||':'||sum(qty)||':'||min(floor) from fixture_ledger")
++        if logical_rows!="1:8:2.10":raise RuntimeError("logical restore validation failed")
++        # Physical base backup and WAL replay to a named restore point.
++        base=repo/"base"
++        t=time.perf_counter()
++        lab.run("pg_basebackup","-h","127.0.0.1","-p",primary,"-U","fixture","-D",base,"-X","stream","-c","fast",timeout=45)
++        base_seconds=time.perf_counter()-t
++        lab.run("pg_verifybackup",base,timeout=45)
++        # Force a new WAL segment after the base so recovery needs archive WAL.
++        lab.sql(primary,"select pg_switch_wal()")
++        lab.sql(primary,"insert into fixture_ledger values(2,3,2.20,'synthetic-at-target')")
++        target_lsn=lab.sql(primary,"select pg_create_restore_point('cctt_fixture_target')")
++        target_wal=lab.sql(primary,f"select pg_walfile_name('{target_lsn}'::pg_lsn)")
++        lab.sql(primary,"insert into fixture_ledger values(3,99,1.00,'synthetic-after-target')")
++        lab.sql(primary,"select pg_switch_wal()")
++        for _ in range(150):
++            if (archive/target_wal).is_file() and (archive/target_wal).stat().st_size==16*1024**2:break
++            time.sleep(.1)
++        else:raise RuntimeError("named restore point WAL not archived")
++        physical=lab.root/"physical";shutil.copytree(base,physical)
++        lab.run("pg_verifybackup",physical,timeout=45)
++        with (physical/"postgresql.auto.conf").open("a") as f:
++            f.write(f"\nrestore_command='cp {archive}/%f %p'\nrecovery_target_name='cctt_fixture_target'\nrecovery_target_action='promote'\narchive_mode=off\n")
++        (physical/"recovery.signal").touch()
++        recovery_port=lab.port();t=time.perf_counter();lab.start(physical,recovery_port)
++        for _ in range(100):
++            if lab.sql(recovery_port,"select pg_is_in_recovery()")=="f":break
++            time.sleep(.1)
++        else:raise RuntimeError("recovery did not reach restore point")
++        pitr_seconds=time.perf_counter()-t
++        pitr_rows=lab.sql(recovery_port,"select count(*)||':'||sum(qty)||':'||min(floor) from fixture_ledger")
++        if pitr_rows!="2:11:2.10" or lab.sql(recovery_port,"select count(*) from fixture_ledger where id=3")!="0":
++            raise RuntimeError("PITR target mismatch")
++        # A missing segment must not be accepted as recovery to the named
++        # point. Build an independent synthetic archive missing ONLY that WAL.
++        missing=lab.root/"missing";missing.mkdir(mode=0o700)
++        for wal in archive.iterdir():
++            if wal.is_file() and wal.name!=target_wal:
++                shutil.copy2(wal,missing/wal.name)
++        bad=lab.root/"missing-wal";shutil.copytree(base,bad)
++        if (bad/"pg_wal"/target_wal).exists():
++            raise RuntimeError("negative fixture target WAL is present in the base")
++        with (bad/"postgresql.auto.conf").open("a") as f:
++            f.write(f"\nrestore_command='cp {missing}/%f %p'\nrecovery_target_name='cctt_fixture_target'\nrecovery_target_action='promote'\narchive_mode=off\n")
++        (bad/"recovery.signal").touch()
++        missing_port=lab.port()
++        refused=False
++        try:
++            lab.start(bad,missing_port)
++        except (subprocess.CalledProcessError,subprocess.TimeoutExpired):
++            log=(lab.root/"missing-wal.log").read_text(errors="replace")
++            refused=("recovery ended before configured recovery target was reached" in log)
++        if not refused:
++            raise RuntimeError("missing WAL refusal not proven")
++        result={"status":"PASS","scope":"SYNTHETIC_LOCAL_POSTGRESQL_ONLY_NOT_PGBACKREST_OR_REMOTE_REPO",
++                "observed_at":datetime.now(timezone.utc).isoformat(),
++                "logical_archive_bytes":logical.stat().st_size,"encrypted_object_bytes":encrypted.stat().st_size,
++                "plaintext_hash_matched":True,"tampered_ciphertext_refused":tamper_refused,
++                "logical_restore_fixture":logical_rows,"pitr_fixture":pitr_rows,"after_target_rows":0,
++                "base_backup_manifest_verified":True,"target_wal_archived":True,"missing_target_wal_restore_refused":True,
++                "elapsed_seconds":{"logical_dump":round(dump_seconds,3),"logical_restore":round(restore_seconds,3),
++                "physical_base_backup":round(base_seconds,3),"pitr_restore_to_named_point":round(pitr_seconds,3)}}
++    finally:
++        stopped=lab.stop_all()
++        if result is not None:result["clusters_stopped"]=stopped
++    if not all(r["stopped"] for r in stopped):raise RuntimeError("lab shutdown unverified")
++    return result
++
++
++if __name__=="__main__":
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--pg-bin",required=True)
++    args=parser.parse_args()
++    print(json.dumps(rehearsal(args.pg_bin),sort_keys=True,indent=2))
