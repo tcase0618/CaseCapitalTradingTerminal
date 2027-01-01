@@ -1,0 +1,427 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -1853,7 +1853,7 @@
+ 
+ 
+ @api.get("/scan/tabs")
+-async def scan_tabs():
++async def scan_tabs(compact: bool = False):
+     from services import candidate_ledger, lottery, options_desk, scanner_novelty
+     db = get_db()
+     # Read the current and comparison window together, rather than fetch
+@@ -2013,7 +2013,7 @@
+         }
+         for key, tickers in tab_sets.items()
+     }
+-    return {
++    response = {
+         "ok": True,
+         "scan": scan or {"results": [], "pre_filter_passed": 0, "raw_counts": {}},
+         "ledger": ledger,
+@@ -2038,6 +2038,14 @@
+             "pharma": None if available["pharma"] else (pharma_error or "Pharma source coverage unavailable"),
+         },
+     }
++    if compact:
++        # Dashboard reads Core from /scan/latest. Keep all comparison, source
++        # scope and error receipts, but don't encode duplicated unused rows.
++        # Default full response remains unchanged for existing API clients.
++        response.pop("scan")
++        tab_rows.pop("core")
++        tab_rows.pop("strategy_screeners")
++    return response
+ 
+ 
+ @api.get("/kronos/forecast")
+--- /dev/null
++++ b/backend/tests/test_scan_tabs_projection_j167.py
+@@ -0,0 +1,91 @@
++"""Scanner's opt-in read projection, exercised through the actual HTTP route."""
++from datetime import datetime, timezone
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import httpx
++import pytest
++import server
++from services import postgres_store as pg, scanner, candidate_ledger, strategy_screeners, lottery
++from test_scan_tabs_window_j166 import Wire, EmptyCursor, payloads, CURRENT, PRIOR
++
++class Cursor(EmptyCursor):
++    def __init__(self, rows): self.rows = rows
++    async def to_list(self, limit): return self.rows[:limit]
++
++def fixture(n=84, state="populated"):
++    docs=payloads(n)
++    def specialist(at):
++        return {"scan_finished_at":at,"generated_at":at,"candidates":[
++            {"ticker":f"S{i:04d}","scanner_family":("OPTIONS","PHARMA","CORE")[i%3],"thesis":"e"*400}
++            for i in range(n)]}
++    def ledger(at):
++        return {"ok":True,"scan_finished_at":at,"summary":{"total":1},"candidates":[{"ticker":"DOCKET","rows":{}}]}
++    lot={"scanned_at":CURRENT,"candidates":[{"ticker":"LOT"}]}
++    for row,at in zip(docs,(CURRENT,PRIOR)):
++        row.update(strategy_payload=specialist(at),candidate_ledger=ledger(at),
++                   earnings_week={"by_day":{"2026-12-30":[{"ticker":"EARN"}]}},
++                   lottery_result={"scan":{"scanned_at":at},"candidates":[{"ticker":"LOT"}]})
++    sp=specialist(CURRENT); ld=ledger(CURRENT); opts=[{"ticker":"OPT","created_at":CURRENT}]
++    if state=="stale":
++        sp=specialist(PRIOR); ld=ledger(PRIOR)
++    if state=="independent":
++        sp=None
++    if state=="empty":
++        docs=[]; sp=None; ld=None; lot=None; opts=[]
++    if state=="malformed_scan":
++        docs[0]=[]
++    if state=="single":
++        docs=docs[:1]
++    return docs,sp,ld,lot,opts
++
++def configure(m, data, delay=0):
++    docs,sp,ld,lot,opts=data
++    m.setattr(lottery,"_now",lambda:datetime(2026,12,30,15,0,tzinfo=timezone.utc))
++    w=Wire(docs,delay)
++    m.setattr(pg,"_pool",w)
++    m.setattr(pg,"init_schema",AsyncMock(return_value=True))
++    db=SimpleNamespace(scan_results=pg.PostgresCollection("scan_results"),
++        candidate_ledgers=SimpleNamespace(find_one=AsyncMock(return_value=ld)),
++        ll_scans=SimpleNamespace(find_one=AsyncMock(return_value=lot)),
++        options_desk_candidates=SimpleNamespace(find=lambda *a,**k:Cursor(opts)),
++        strategy_screeners=SimpleNamespace(find_one=AsyncMock(return_value=sp)))
++    for mod in (server,scanner,candidate_ledger):m.setattr(mod,"get_db",lambda:db)
++    m.setattr(server,"_auth_required",lambda:False)
++    forbidden=AsyncMock(side_effect=AssertionError("no provider rebuild"))
++    m.setattr(strategy_screeners,"run_all",forbidden)
++    m.setattr(candidate_ledger,"build_from_scan",forbidden)
++    return w,db,forbidden
++
++def projection(x):
++    return {k:({t:v for t,v in value.items() if t not in {"core","strategy_screeners"}} if k=="tabs" else value)
++            for k,value in x.items() if k!="scan"}
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("state",["populated","stale","independent","empty","malformed_scan","single"])
++async def test_actual_compact_projection_exact_retained_scope(monkeypatch,state):
++    data=fixture(84,state)
++    wire,db,forbidden=configure(monkeypatch,data)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://fixture.invalid") as c:
++        full=await c.get("/api/scan/tabs")
++        compact=await c.get("/api/scan/tabs?compact=true")
++        explicit_full=await c.get("/api/scan/tabs?compact=false")
++    assert full.status_code==compact.status_code==explicit_full.status_code==200
++    f=full.json(); p=compact.json()
++    assert explicit_full.json()==f
++    assert "scan" in f and "core" in f["tabs"] and "strategy_screeners" in f["tabs"]
++    assert p==projection(f)
++    assert len(compact.content)<len(full.content)
++    assert wire.calls==[2,2,2]
++    assert not wire.held
++    forbidden.assert_not_awaited()
++    for c in (db.candidate_ledgers,db.ll_scans,db.strategy_screeners):
++        assert c.find_one.await_count==3
++
++@pytest.mark.asyncio
++async def test_invalid_projection_parameter_is_not_silent(monkeypatch):
++    w,_,forbidden=configure(monkeypatch,fixture())
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://fixture.invalid") as c:
++        r=await c.get("/api/scan/tabs?compact=garbage")
++    assert r.status_code==422
++    assert not w.calls
++    forbidden.assert_not_awaited()
+--- a/frontend/src/components/Dashboard.jsx
++++ b/frontend/src/components/Dashboard.jsx
+@@ -31,6 +31,8 @@
+   </>;
+ }
+ 
++const SCAN_TABS_DISPLAY_PATH = "/scan/tabs?compact=true";
++
+ const cls = (...x) => x.filter(Boolean).join(" ");
+ 
+ const fmtPrice = v=>reportedNumber(v)==null ? "—" : `$${reportedNumber(v).toLocaleString(undefined,{maximumFractionDigits:2})}`;
+@@ -230,7 +232,7 @@
+       ["/activity?limit=20", data => setActivity(Array.isArray(data) ? data : []), 15000],
+       ["/contracts?days=90&min_amount=1000000", data => setContractFeed(scannerContractFeed(data)), 300000, {pureProjection:true}],
+       ["/congress/recent?days=30", data => setCongress(Array.isArray(data) ? data.filter(row => row?.primary_receipt && row?.disclosed_at && row?.coverage_status === "VERIFIED_PRIMARY" && row?.research_only === false) : []), 300000], ["/squeeze/leaderboard/top?limit=10", data => setSqueezeLb(rankSavedSqueezeRows(data)), 60000, {pureProjection:true}],
+-      ["/fy/status", setFyStatus, 300000], ["/scan/preview", setPreview, 60000], ["/scan/tabs", setScanTabs, 15000],
++      ["/fy/status", setFyStatus, 300000], ["/scan/preview", setPreview, 60000], [SCAN_TABS_DISPLAY_PATH, setScanTabs, 15000],
+       ["/scan/replay_calendar?days=90", setReplayCalendar, 60000],
+       ["/scheduler/overview", setScheduler, 15000],
+     ], []);
+@@ -307,7 +309,7 @@
+   const results=scannerTabViews.core.rows;
+   const scannerTabRows=Object.fromEntries(Object.entries(scannerTabViews).map(([key,view])=>[key,view.rows]));
+   const scannerTabCounts=Object.fromEntries(Object.entries(scannerTabViews).map(([key,view])=>[
+-    key,displayStates[key==="core"?"/scan/latest":"/scan/tabs"]?.error || scanTabs?.errors?.[key==="court"?"case_court":key] ? null : view.count
++    key,displayStates[key==="core"?"/scan/latest":SCAN_TABS_DISPLAY_PATH]?.error || scanTabs?.errors?.[key==="court"?"case_court":key] ? null : view.count
+   ]));
+   useEffect(()=>{
+     if(selected && !(scannerTabViews[scannerView]?.rows || []).some(row=>{
+@@ -497,7 +499,7 @@
+               view={scannerView}
+               loaded={scannerTabViews[scannerView]?.available}
+               partial={scannerTabViews[scannerView]?.partial}
+-              stale={Boolean(displayStates["/scan/tabs"]?.error)}
++              stale={Boolean(displayStates[SCAN_TABS_DISPLAY_PATH]?.error)}
+               rows={scannerTabRows[scannerView] || []}
+               errors={scanTabs?.errors || {}}
+               sourceScope={scanTabs?.cache?.source_scopes?.[scannerView]}
+--- /dev/null
++++ b/frontend/src/components/ScannerCompactProducerFixture.json
+@@ -0,0 +1,154 @@
++{
++  "basis": "SYNTHETIC_ACTUAL_ASGI_ROUTE_NO_PROVIDER_CALLS",
++  "response": {
++    "ok": true,
++    "ledger": {
++      "ok": true,
++      "scan_finished_at": "2026-12-30T13:00:00Z",
++      "summary": {
++        "total": 1
++      },
++      "candidates": [
++        {
++          "ticker": "DOCKET",
++          "rows": {}
++        }
++      ]
++    },
++    "tabs": {
++      "lottery": [
++        {
++          "ticker": "LOT",
++          "signal_groups": [],
++          "independent_signal_count": 0,
++          "signal_band": "0 SIGNALS",
++          "signal_gate": "WATCH_1_SIGNAL",
++          "strategy_fits": [],
++          "serial_runner_evidence": {
++            "version": "serial-runner-evidence-v1",
++            "qualified": false,
++            "status": "NO_RUNNER_HINT",
++            "basis": "no_runner_hint",
++            "discovery_candidate": false,
++            "prior_runner_events": [],
++            "observed_at": "2026-12-30T15:00:00+00:00",
++            "history_observed_at": null,
++            "history_asof_session": null,
++            "wave_observed_at": null,
++            "reason": "no_serial_discovery_hint"
++          }
++        }
++      ],
++      "options": [
++        {
++          "ticker": "S0000",
++          "scanner_family": "OPTIONS",
++          "thesis": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
++        }
++      ],
++      "pharma": [
++        {
++          "ticker": "S0001",
++          "scanner_family": "PHARMA",
++          "thesis": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
++        }
++      ],
++      "earnings": {
++        "by_day": {
++          "2026-12-30": [
++            {
++              "ticker": "EARN"
++            }
++          ]
++        }
++      },
++      "case_court": []
++    },
++    "new_since_previous": {
++      "core": {
++        "count": 1,
++        "tickers": [
++          "T0002"
++        ],
++        "total": 3,
++        "previous_scan_at": "2026-12-30T13:00:00Z",
++        "scope": "COMPARABLE_RETAINED_ROWS"
++      },
++      "docket": {
++        "count": null,
++        "tickers": [],
++        "total": 1,
++        "previous_scan_at": "2026-12-30T13:00:00Z",
++        "scope": "UNVERIFIED_COMPARISON"
++      },
++      "lottery": {
++        "count": null,
++        "tickers": [],
++        "total": 1,
++        "previous_scan_at": "2026-12-30T13:00:00Z",
++        "scope": "UNVERIFIED_COMPARISON"
++      },
++      "options": {
++        "count": null,
++        "tickers": [],
++        "total": 1,
++        "previous_scan_at": "2026-12-30T13:00:00Z",
++        "scope": "UNVERIFIED_COMPARISON"
++      },
++      "pharma": {
++        "count": null,
++        "tickers": [],
++        "total": 1,
++        "previous_scan_at": "2026-12-30T13:00:00Z",
++        "scope": "UNVERIFIED_COMPARISON"
++      },
++      "earnings": {
++        "count": 0,
++        "tickers": [],
++        "total": 1,
++        "previous_scan_at": "2026-12-30T13:00:00Z",
++        "scope": "COMPARABLE_RETAINED_ROWS"
++      },
++      "strategy_screeners": {
++        "count": null,
++        "tickers": [],
++        "total": 3,
++        "previous_scan_at": "2026-12-30T13:00:00Z",
++        "scope": "UNVERIFIED_COMPARISON"
++      },
++      "court": {
++        "count": null,
++        "tickers": [],
++        "total": null,
++        "previous_scan_at": "2026-12-30T13:00:00Z",
++        "scope": "UNVERIFIED_COMPARISON"
++      }
++    },
++    "cache": {
++      "states": {
++        "lottery": "CACHED",
++        "options": "CACHED",
++        "strategy_screeners": "CACHED",
++        "ledger": "CACHED"
++      },
++      "scan_finished_at": "2026-12-30T15:00:00Z",
++      "lottery_scan_at": "2026-12-30T15:00:00Z",
++      "strategy_scan_at": "2026-12-30T13:00:00Z",
++      "source_scopes": {
++        "docket": "EARLIER",
++        "pharma": "EARLIER",
++        "options": "EARLIER",
++        "lottery": "INDEPENDENT_UNBOUND",
++        "strategy_screeners": "EARLIER"
++      }
++    },
++    "errors": {
++      "docket": null,
++      "lottery": null,
++      "options": null,
++      "strategy_screeners": null,
++      "case_court": null,
++      "pharma": null
++    }
++  }
++}
+--- a/frontend/src/components/ScannerDisplay.test.jsx
++++ b/frontend/src/components/ScannerDisplay.test.jsx
+@@ -1,3 +1,4 @@
++import compactProducer from "./ScannerCompactProducerFixture.json";
+ import { battleReceipt } from "./KronosBattleReceiptFixture";
+ import React, { act } from "react";
+ import { createRoot } from "react-dom/client";
+@@ -40,7 +41,7 @@
+     "/activity?limit=20": [], "/watchlist": [], "/alerts": [],
+     "/contracts?days=90&min_amount=1000000": { contracts: [] },
+     "/congress/recent?days=30": [], "/squeeze/leaderboard/top?limit=10": [],
+-    "/fy/status": {}, "/scan/preview": {}, "/scan/tabs": { tabs: {}, errors: {} },
++    "/fy/status": {}, "/scan/preview": {}, "/scan/tabs?compact=true": { tabs: {}, errors: {} },
+     "/scan/replay_calendar?days=90": {},
+     "/scheduler/overview": { jobs: [{ id: "ten_am_scan", next_run_time: "2026-10-08T10:00:00-04:00", pending: false }] },
+   };
+@@ -470,7 +471,7 @@
+ });
+ 
+ test("cold retained specialist snapshot does not present unavailable as zero discovery", async () => {
+-  fixtures["/scan/tabs"]={tabs:{},ledger:{status:"RETAINED_LEDGER_UNAVAILABLE",summary:null,candidates:[]},
++  fixtures["/scan/tabs?compact=true"]={tabs:{},ledger:{status:"RETAINED_LEDGER_UNAVAILABLE",summary:null,candidates:[]},
+     errors:{docket:"Retained candidate ledger unavailable"},
+     new_since_previous:{docket:{count:null,total:null,tickers:[]}}};
+   await act(async()=>{root.render(<Dashboard/>);await flush();});
+@@ -528,7 +529,7 @@
+   expect(container.textContent).toContain("CORE SCAN SNAPSHOT INCOMPLETE");
+ });
+ test("J105 actual Scanner malformed specialist list is unavailable, mixed neighbor survives",async()=>{
+-  fixtures["/scan/tabs"]={tabs:{lottery:[null,row("KEEP")],options:{bad:"shape"}},errors:{}};
++  fixtures["/scan/tabs?compact=true"]={tabs:{lottery:[null,row("KEEP")],options:{bad:"shape"}},errors:{}};
+   await act(async()=>{root.render(<Dashboard/>);await flush()});
+   const tab=name=>[...container.querySelectorAll("button")].find(b=>b.textContent.includes(name));
+   await act(async()=>{tab("Lottery").click();await flush()});
+@@ -551,7 +552,7 @@
+ });
+ 
+ test("J105 all eight actual Scanner tabs render their own rows and keyboard detail toggle",async()=>{
+-  fixtures["/scan/tabs"]={tabs:{lottery:[row("LOT")],options:[row("OPT")],pharma:[row("PHA")],earnings:{by_day:{"2026-10-08":[row("EARN")]}},case_court:[row("CRT")]},ledger:{candidates:[row("DOC")],summary:{}},errors:{}};
++  fixtures["/scan/tabs?compact=true"]={tabs:{lottery:[row("LOT")],options:[row("OPT")],pharma:[row("PHA")],earnings:{by_day:{"2026-10-08":[row("EARN")]}},case_court:[row("CRT")]},ledger:{candidates:[row("DOC")],summary:{}},errors:{}};
+   fixtures["/scan/replay_calendar?days=90"]={date_start:"2026-09-01",date_end:"2026-10-08",calendar:[{date:"2026-10-08",new_tickers:4,universe_size:84,scan_count:1}]};
+   axios.get.mockResolvedValue({data:{}});
+   await act(async()=>{root.render(<Dashboard/>);await flush()});
+@@ -895,3 +896,59 @@
+  const row=view.specialist.rows.find(x=>x.key==="earnings_calendar");
+  expect(row.status).toBe("OBSERVED_COVERAGE_UNKNOWN");expect(row.reported).toBe("OBSERVED");expect(row.legacyWeekScope).toBe(true);
+ });
++
++test("J167 actual Scanner requests compact specialist view once, keeps Core independent and reports retained error",async()=>{
++  const actual=jest.requireActual("../hooks/useDisplayResource").displayResource;
++  displayResource.mockImplementation((url,interval)=>actual(url,interval));
++  const compact={ok:true,tabs:{lottery:[row("LOT")],options:[row("OPT")],pharma:[row("PHA")],earnings:{by_day:{"2026-10-08":[row("EARN")]}},case_court:[]},ledger:{candidates:[row("DOC")],summary:{}},errors:{case_court:"Retained source unavailable"},cache:{source_scopes:{pharma:"EARLIER"}},new_since_previous:{pharma:{count:null,total:1,tickers:[],scope:"UNVERIFIED_COMPARISON"}}};
++  fixtures["/scan/tabs?compact=true"]=compact;
++  axios.get.mockImplementation(async url=>({data:fixtures[url.slice(4)]}));
++  await act(async()=>{root.render(<Dashboard/>);await flush()});
++  const urls=axios.get.mock.calls.map(([url])=>url);
++  expect(urls.filter(url=>url.startsWith("/api/scan/tabs"))).toEqual(["/api/scan/tabs?compact=true"]);
++  expect(urls).toHaveLength(11);
++  expect(container.querySelector('[data-testid="result-row-AAA"]')).not.toBeNull();
++  for(const [tab,ticker] of [["docket","DOC"],["lottery","LOT"],["options","OPT"],["pharma","PHA"],["earnings","EARN"]]){
++    await click('[data-testid="scanner-tab-'+tab+'"]');
++    expect(container.querySelector('[data-testid="scanner-family-row-'+tab+'-'+ticker+'"]')).not.toBeNull();
++  }
++  await click('[data-testid="scanner-tab-pharma"]');
++  expect(container.textContent).toContain("EARLIER RETAINED SNAPSHOT");
++  await click('[data-testid="scanner-tab-court"]');
++  expect(container.textContent).toContain("DEGRADED: Retained source unavailable");
++});
++
++test("J167 same compact path retains legacy server responses without using duplicate Core rows",async()=>{
++  const packet={scan:{results:[row("WRONG")]},tabs:{core:[row("WRONG")],strategy_screeners:[row("UNUSED")],pharma:[row("PHA")]},errors:{}};
++  fixtures["/scan/tabs"]=packet;
++  fixtures["/scan/tabs?compact=true"]=packet;
++  await act(async()=>{root.render(<Dashboard/>);await flush()});
++  expect(resources.has("/api/scan/tabs?compact=true")).toBe(true);
++  expect(container.querySelector('[data-testid="result-row-AAA"]')).not.toBeNull();
++  expect(container.textContent).not.toContain("WRONG");
++  await click('[data-testid="scanner-tab-pharma"]');
++  expect(container.querySelector('[data-testid="scanner-family-row-pharma-PHA"]')).not.toBeNull();
++  const r=resources.get("/api/scan/tabs?compact=true");
++  r.state.error=new Error("retained snapshot unavailable");
++  await act(async()=>{jest.advanceTimersByTime(15000);await flush()});
++  expect(container.textContent).toContain("Some scanner data could not refresh");
++  expect(container.querySelector('[data-testid="scanner-family-row-pharma-PHA"]')).not.toBeNull();
++});
++
++test("J167 actual producer response populates mounted Scanner without duplicate Core or specialist rows",async()=>{
++  expect(compactProducer.basis).toBe("SYNTHETIC_ACTUAL_ASGI_ROUTE_NO_PROVIDER_CALLS");
++  const packet=compactProducer.response;
++  expect(packet).not.toHaveProperty("scan");
++  expect(packet.tabs).not.toHaveProperty("core");
++  expect(packet.tabs).not.toHaveProperty("strategy_screeners");
++  fixtures["/scan/tabs?compact=true"]=packet;
++  await act(async()=>{root.render(<Dashboard/>);await flush()});
++  expect(container.querySelector('[data-testid="result-row-AAA"]')).not.toBeNull();
++  for(const [tab,ticker] of [["docket","DOCKET"],["lottery","LOT"],["options","S0000"],["pharma","S0001"],["earnings","EARN"]]){
++    await click('[data-testid="scanner-tab-'+tab+'"]');
++    expect(container.querySelector('[data-testid="scanner-family-row-'+tab+'-'+ticker+'"]')).not.toBeNull();
++  }
++  await click('[data-testid="scanner-tab-pharma"]');
++  expect(container.textContent).toContain("EARLIER RETAINED SNAPSHOT");
++  expect(resources.size).toBe(11);
++});
