@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J154",
+    "source_sha256": "1d659024820d8132b9e22c936b73efad31c8d12ddbc171dfc1478f61710e866f",
+    "manifest_path": "docs/patches/review-candidates/J153-J154-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "ea09c64273f0aa75e53235806656d49d40f8ae1e"
+  },
+  "ordered_patches": [
+    {
+      "id": "J155",
+      "path": "docs/patches/review-candidates/CCTT_J155_Macro_Clock_Test_Gate_REVIEW_ONLY.patch",
+      "commit": "51b27547557e2a26e609502c0c9ad41601d02b55",
+      "blob": "d89bbeb1b5944e854d45d577a47bdb52d53f49bc",
+      "sha256": "b51032c072e0445afba8e11b193425798d869e7a4bfdb60c174f3bdc55e267eb",
+      "source_sha256": "c3a1c968b6141be447e0dca014703ba012584aff154f08cc54226b47fbcdf761",
+      "source_count": 1028,
+      "backend_tests": 5937,
+      "frontend_tests": 1654,
+      "test_only": true
+    },
+    {
+      "id": "J156",
+      "path": "docs/patches/review-candidates/CCTT_J156_Equity_Replay_Integrity_REVIEW_ONLY.patch",
+      "commit": "bf4e25008074779c9c604bb7fb1ae0d84b744363",
+      "blob": "8c3f11183a01889b8131230bcebb80f1b60c656a",
+      "sha256": "0bb68fbddd9715332783f7dbce1418107a8100414f790c3abace4c3b58892fb6",
+      "source_sha256": "01f7a17a5179bd000c9151369d7410d36278dacc1aac064c748e8612d9f4a46f",
+      "source_count": 1031,
+      "backend_tests": 5943,
+      "frontend_tests": 1658
+    }
+  ],
+  "verification": "Exact immutable patch bytes fetched from GitHub and applied independently from J154. Each canonical source digest and path count matched. PostgreSQL, physical browser and live release gates remain unverified. No production changes."
+}
