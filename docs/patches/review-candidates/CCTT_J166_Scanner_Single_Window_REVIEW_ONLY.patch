@@ -1,0 +1,234 @@
+--- a/backend/server.py
++++ b/backend/server.py
+@@ -1855,8 +1855,10 @@
+ @api.get("/scan/tabs")
+ async def scan_tabs():
+     from services import candidate_ledger, lottery, options_desk, scanner_novelty
+-    scan = await scanner.latest_scan()
+     db = get_db()
++    # Read the current and comparison window together, rather than fetch
++    # the current scan twice in two separate database snapshots.
++    scan, recent_scans = await db.scan_results.scan_tabs_window()
+     # Scanner tabs are read views of persisted scan artifacts. Rebuilding the
+     # ledger, options candidates, and strategy fan-out on every browser poll
+     # made a simple tab load wait on network/API work. The scheduler owns
+@@ -1921,10 +1923,6 @@
+             or ""
+         ).upper()
+ 
+-    # Fetch two snapshots through PostgreSQL's bounded temporal cursor. The
+-    # former `$lt` compatibility query forced deserialization of every scan
+-    # snapshot just to identify the immediately preceding cycle.
+-    recent_scans = await db.scan_results.find({}, {"_id": 0}).sort("finished_at", -1).to_list(2)
+     # All date comparisons share this one passive request's raw clock cache.
+     # No cross-request memo, write, or provider refresh is introduced.
+     read_clock = scanner_novelty.memoized_clock()
+--- a/backend/services/postgres_store.py
++++ b/backend/services/postgres_store.py
+@@ -636,6 +636,36 @@
+             cursor.sort(sort)
+         rows = await cursor.to_list(1)
+         return rows[0] if rows else None
++
++    async def scan_tabs_window(self):
++        """Load current and comparison rows in one bounded SQL snapshot.
++
++        Match the generic temporal window exactly, including its raw timestamp
++        ordering and first-row selection. Decode the current row only once.
++        A malformed first row is not replaced with an older valid scan.
++        """
++        if self.name != "scan_results":
++            raise ValueError("Invalid Scanner tab collection")
++        if not await init_schema() or _pool is None:
++            raise RuntimeError(_last_error or "Postgres is unavailable")
++        _read_stats["reads"] += 1
++        async with _pool.acquire() as conn:
++            raw = await conn.fetch(
++                "select payload from cc_collection_snapshots where collection=$1 and (true)"
++                " order by payload #>> string_to_array($2, '.') DESC nulls last"
++                " offset $3 limit $4",
++                self.name, "finished_at", 0, 2,
++            )
++        latest = None
++        retained = []
++        for index, row in enumerate(raw):
++            payload = _decode_payload(row)
++            if isinstance(payload, dict):
++                doc = _project(payload, {"_id": 0})
++                if index == 0:
++                    latest = doc
++                retained.append(doc)
++        return latest, retained
+ 
+     async def lottery_dilution_windows(
+         self, requests: list[tuple[str, str]], forms: list[str], projection: dict[str, Any],
+--- a/backend/tests/test_scan_novelty_clock_j98.py
++++ b/backend/tests/test_scan_novelty_clock_j98.py
+@@ -110,7 +110,7 @@
+         ll_scans=SimpleNamespace(find_one=AsyncMock(return_value=current_ll)),
+         options_desk_candidates=SimpleNamespace(find=lambda *a, **k:Cursor([])),
+         strategy_screeners=SimpleNamespace(find_one=AsyncMock(return_value=current_pkt)),
+-        scan_results=SimpleNamespace(find=lambda *a,**k:Cursor([scan,previous])),
++        scan_results=SimpleNamespace(scan_tabs_window=AsyncMock(return_value=(scan,[scan,previous]))),
+     )
+     monkeypatch.setattr(server,"get_db",lambda:db)
+     monkeypatch.setattr(scanner,"latest_scan",AsyncMock(return_value=scan))
+--- a/backend/tests/test_scan_novelty_j91.py
++++ b/backend/tests/test_scan_novelty_j91.py
+@@ -35,7 +35,7 @@
+         ll_scans=SimpleNamespace(find_one=AsyncMock(return_value=None)),
+         options_desk_candidates=SimpleNamespace(find=lambda *a,**k:Cursor([])),
+         strategy_screeners=SimpleNamespace(find_one=AsyncMock(return_value=current)),
+-        scan_results=SimpleNamespace(find=lambda *a,**k:Cursor(scans)))
++        scan_results=SimpleNamespace(scan_tabs_window=AsyncMock(return_value=(scans[0],scans))))
+     monkeypatch.setattr(server,"get_db",lambda:db)
+     monkeypatch.setattr(candidate_ledger,"get_db",lambda:db)
+     monkeypatch.setattr(scanner,"latest_scan",AsyncMock(return_value=scan))
+@@ -55,7 +55,9 @@
+     if outcome=="earlier":
+         assert result["cache"]["source_scopes"]["pharma"]=="EARLIER"
+     if outcome=="newer_race":
+-        assert result["new_since_previous"]["core"]["count"] is None
++        assert result["scan"] == scans[0]
++        assert result["new_since_previous"]["core"]["count"] == 0
++        assert result["cache"]["source_scopes"]["pharma"] == "EARLIER"
+     assert db.strategy_screeners.find_one.await_count==1
+     forbidden.assert_not_awaited()
+ 
+--- a/backend/tests/test_scan_retained_reads_j90.py
++++ b/backend/tests/test_scan_retained_reads_j90.py
+@@ -15,7 +15,7 @@
+        ll_scans=SimpleNamespace(find_one=AsyncMock(return_value=None)),
+        options_desk_candidates=SimpleNamespace(find=lambda *a,**k:Cursor()),
+        strategy_screeners=SimpleNamespace(find_one=AsyncMock(return_value=None)),
+-       scan_results=SimpleNamespace(find=lambda *a,**k:Cursor()))
++       scan_results=SimpleNamespace(scan_tabs_window=AsyncMock(return_value=(saved,[saved]))))
+     monkeypatch.setattr(candidate_ledger,"get_db",lambda:db)
+     monkeypatch.setattr(server,"get_db",lambda:db)
+     monkeypatch.setattr(scanner,"latest_scan",AsyncMock(return_value=saved))
+--- /dev/null
++++ b/backend/tests/test_scan_tabs_window_j166.py
+@@ -0,0 +1,123 @@
++"""Actual Scan Tabs route on bounded mocked SQL, no provider calls."""
++import asyncio
++from contextlib import asynccontextmanager
++import hashlib
++import json
++from types import SimpleNamespace
++from unittest.mock import AsyncMock
++import httpx
++import pytest
++import server
++from services import postgres_store as pg, scanner, candidate_ledger, strategy_screeners
++
++CURRENT="2026-12-30T15:00:00Z"
++PRIOR="2026-12-30T13:00:00Z"
++
++class EmptyCursor:
++    def sort(self,*args): return self
++    async def to_list(self,limit): return []
++
++class Wire:
++    def __init__(self,docs,delay=0):
++        self.docs=docs; self.calls=[]; self.bytes=0; self.delay=delay; self.held=False
++    @asynccontextmanager
++    async def acquire(self):
++        assert not self.held
++        self.held=True
++        try: yield self
++        finally: self.held=False
++    async def fetch(self,sql,*params):
++        assert self.held
++        assert params[:2]==("scan_results","finished_at")
++        assert params[-2]==0 and params[-1] in (1,2)
++        assert "order by payload #>> string_to_array($2, '.') DESC nulls last" in sql
++        assert "offset $3 limit $4" in sql
++        limit=params[-1]
++        self.calls.append(limit)
++        await asyncio.sleep(self.delay)
++        rows=[json.dumps(r,separators=(",",":")) for r in self.docs[:limit]]
++        self.bytes+=sum(len(r.encode()) for r in rows)
++        return [{"payload":r} for r in rows]
++
++def payloads(n=84):
++    def packet(at,tag):
++        return {"_id":"ignore","cycle_id":tag,"finished_at":at,
++                "results":[{"ticker":f"T{i:04d}","evidence":"q"*400,"price":i+1} for i in range(n)],
++                "strategy_payload":{"candidates":[]},"execution_summary":{"unused":"z"*20000}}
++    now=packet(CURRENT,"new");old=packet(PRIOR,"prior")
++    old["results"]=old["results"][:-1]
++    return [now,old]
++
++async def mounted(monkeypatch,docs,delay=0):
++    w=Wire(docs,delay)
++    monkeypatch.setattr(pg,"_pool",w)
++    monkeypatch.setattr(pg,"init_schema",AsyncMock(return_value=True))
++    db=SimpleNamespace(scan_results=pg.PostgresCollection("scan_results"),
++        candidate_ledgers=SimpleNamespace(find_one=AsyncMock(return_value=None)),
++        ll_scans=SimpleNamespace(find_one=AsyncMock(return_value=None)),
++        options_desk_candidates=SimpleNamespace(find=lambda *a,**k:EmptyCursor()),
++        strategy_screeners=SimpleNamespace(find_one=AsyncMock(return_value=None)))
++    for m in (server,scanner,candidate_ledger):monkeypatch.setattr(m,"get_db",lambda:db)
++    monkeypatch.setattr(server,"_auth_required",lambda:False)
++    forbidden=AsyncMock(side_effect=AssertionError("no provider rebuild"))
++    monkeypatch.setattr(strategy_screeners,"run_all",forbidden)
++    monkeypatch.setattr(candidate_ledger,"build_from_scan",forbidden)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app,raise_app_exceptions=False),base_url="http://fixture.invalid") as c:
++        response=await c.get("/api/scan/tabs")
++    assert response.status_code==200,response.text
++    forbidden.assert_not_awaited()
++    assert not w.held
++    return response,w
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("kind",["two","single","empty","bad_first","bad_second","equal_clock","malformed_clock"])
++async def test_mounted_scope_and_single_scan_read(monkeypatch,kind):
++    docs=payloads()
++    if kind=="single": docs=docs[:1]
++    if kind=="empty": docs=[]
++    if kind=="bad_first": docs=[[],docs[1]]
++    if kind=="bad_second": docs=[docs[0],[]]
++    if kind=="equal_clock": docs[1]["finished_at"]=CURRENT
++    if kind=="malformed_clock": docs[0]["finished_at"]="bad"
++    r,w=await mounted(monkeypatch,docs)
++    x=r.json()
++    if kind in ("empty","bad_first"):
++        assert x["tabs"]["core"]==[]
++        assert x["new_since_previous"]["core"]["total"] is None
++    else:
++        assert x["scan"]=={k:v for k,v in docs[0].items() if k!="_id"}
++        stat=x["new_since_previous"]["core"]
++        assert stat["total"]==84
++        assert stat["count"]==(1 if kind=="two" else None)
++    assert w.calls==[2]
++    assert w.bytes==sum(len(json.dumps(r,separators=(",",":")).encode()) for r in docs[:2])
++
++@pytest.mark.asyncio
++async def test_window_is_bound_to_one_generation(monkeypatch):
++    docs=payloads()
++    new=dict(docs[0],finished_at="2026-12-30T16:00:00Z",cycle_id="even-newer",results=[{"ticker":"LATER"}])
++    original=Wire.fetch
++    async def read_then_advance(self,sql,*params):
++        rows=await original(self,sql,*params)
++        self.docs=[new,docs[0]]
++        return rows
++    monkeypatch.setattr(Wire,"fetch",read_then_advance)
++    response,w=await mounted(monkeypatch,docs)
++    x=response.json()
++    assert x["scan"]["cycle_id"]=="new"
++    assert x["new_since_previous"]["core"]["count"]==1
++    assert x["new_since_previous"]["core"]["previous_scan_at"]==PRIOR
++    assert w.calls==[2]
++
++@pytest.mark.asyncio
++@pytest.mark.postgres_integration
++async def test_isolated_pg_window_matches_generic_temporal_reads(monkeypatch):
++    from test_postgres_retained_review_j151 import isolated_table
++    docs=payloads(3)
++    async with isolated_table(monkeypatch,[("scan_results",r) for r in docs]) as pool:
++        collection=pg.PostgresCollection("scan_results")
++        latest,window=await collection.scan_tabs_window()
++        assert pool.acquisitions==1
++        assert latest==await collection.find_one({},{"_id":0},sort=[("finished_at",-1)])
++        assert window==await collection.find({},{"_id":0}).sort("finished_at",-1).to_list(2)
++        assert pool.acquisitions==3
