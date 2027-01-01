@@ -1,0 +1,431 @@
+--- a/backend/services/integration_status.py
++++ b/backend/services/integration_status.py
+@@ -521,7 +521,7 @@
+          "cron": "Weekly Sunday 04:00 ET"},
+         {"id": "tf_engine_recal", "name": "Trade Floor Engine Recalibration",
+          "cron": "Weekly Sunday 03:00 ET"},
+-        {"id": "db_backup", "name": "Daily DB Backup",
++        {"id": "db_backup", "name": "Daily local backup receipt check (not backup creation)",
+          "cron": "Daily 02:00 ET"},
+     ]
+ 
+--- a/backend/services/scheduler.py
++++ b/backend/services/scheduler.py
+@@ -546,6 +546,11 @@
+         database_watchdog.check, IntervalTrigger(minutes=1),
+         id="database_health_watchdog_1m", replace_existing=True,
+     )
++    from . import storage_watchdog
++    _scheduler.add_job(
++        storage_watchdog.check, IntervalTrigger(minutes=1),
++        id="storage_capacity_watchdog_1m", replace_existing=True,
++    )
+     # Coordinated stock-scan cadence, restricted to market-session days by the
+     # runtime guard in _daily_scan_job. The job runs the core scanner and
+     # specialist scan families together before PM/Telegram publication.
+@@ -1206,22 +1211,16 @@
+         replace_existing=True,
+     )
+ 
+-    # v5.0 - daily database backup at 2am ET
++    # Actual backups are created by the VPS systemd timer. This historical
++    # job ID is retained for scheduler compatibility, but checks only the
++    # local completion receipt; never call the retired Mongo dbStats API.
+     async def _db_backup():
+-        try:
+-            from .db import get_db
+-            db = get_db()
+-            stats = await db.command("dbStats")
+-            await db.bot_state.update_one(
+-                {"_id": "last_backup"},
+-                {"$set": {"timestamp": _now_iso(),
+-                            "collections": stats.get("collections"),
+-                            "data_size": stats.get("dataSize")}},
+-                upsert=True,
+-            )
+-            await log_activity("Daily DB stats checkpoint stored", "info")
+-        except Exception as e:
+-            logger.warning("db backup: %s", e)
++        from . import backup_health
++        receipt = await asyncio.to_thread(backup_health.status)
++        logger.log(logging.INFO if receipt.get("ok") else logging.WARNING,
++                   "Daily local backup completion receipt: %s; restore verification=%s",
++                   receipt.get("status"),receipt.get("restore_status"))
++        return receipt
+     _scheduler.add_job(
+         _db_backup,
+         CronTrigger(hour=2, minute=0, timezone=ET),
+--- /dev/null
++++ b/backend/services/storage_watchdog.py
+@@ -0,0 +1,210 @@
++"""DB-independent disk/backup headroom observation, not an execution gate.
++
++No database, broker, directory recursion, deletion, or maintenance. The
++nightly backup guard still owns the actual backup admission decision.
++"""
++from __future__ import annotations
++
++import asyncio
++from datetime import datetime, timezone
++import logging
++import os
++from pathlib import Path
++import re
++import stat
++import time
++
++import httpx
++
++logger = logging.getLogger(__name__)
++RESERVE_BYTES = 2 * 1024**3
++MAX_BACKUP_DIRECTORY_ENTRIES = 512
++METADATA_TIMEOUT_SECONDS = 2
++DEFAULT_BACKUP = "/opt/case-capital/backups/postgres"
++DEFAULT_PG_PARENT = "/var/lib/postgresql"
++_ARCHIVE = re.compile(r"case-capital-[A-Za-z0-9T_-]+\.dump")
++
++
++def _capacity(path):
++    """Available bytes exclude reserved blocks; never sum shared mounts."""
++    try:
++        device = os.stat(path).st_dev
++        v = os.statvfs(path)
++        values = (v.f_frsize, v.f_blocks, v.f_bfree, v.f_bavail)
++        if not all(type(n) is int and n >= 0 for n in values) or not (
++                v.f_frsize > 0 and v.f_blocks > 0 and v.f_bavail <= v.f_bfree <= v.f_blocks):
++            raise ValueError
++        used = v.f_blocks - v.f_bfree
++        denominator = used + v.f_bavail
++        if not denominator:
++            raise ValueError
++        available = v.f_bavail * v.f_frsize
++        inode_pct = None
++        if (all(type(n) is int and n >= 0 for n in (v.f_files, v.f_ffree, v.f_favail))
++                and v.f_files > 0 and v.f_favail <= v.f_ffree <= v.f_files):
++            inode_used = v.f_files - v.f_ffree
++            if inode_used + v.f_favail:
++                inode_pct = 100 * inode_used / (inode_used + v.f_favail)
++        pct = 100 * used / denominator
++        severity = ("CRITICAL" if available < RESERVE_BYTES or pct >= 90 or
++                    (inode_pct is not None and inode_pct >= 90) else
++                    "WARNING" if pct >= 80 or (inode_pct is not None and inode_pct >= 80) else
++                    "PARTIAL" if inode_pct is None else "OBSERVED")
++        return {"status": severity, "available_bytes": available, "used_pct": round(pct,2),
++                "inode_used_pct": round(inode_pct,2) if inode_pct is not None else None, "device": device}
++    except (OSError, ValueError, AttributeError, OverflowError):
++        return {"status": "UNKNOWN", "available_bytes": None, "used_pct": None,
++                "inode_used_pct": None, "device": None}
++
++
++def _backup_estimate(directory, available_bytes):
++    """Match the existing 1.25x last-three plus 2GiB reserve when visible.
++
++    Bounded metadata only; no hash, restore or guarantee that a new dump fits.
++    Nonregular archive paths or excess entries invalidate the estimate.
++    """
++    out = {"status": "UNKNOWN", "archive_count": None, "required_bytes": None,
++           "headroom_bytes": None, "basis": "LAST_THREE_REGULAR_DUMP_METADATA_ONLY"}
++    try:
++        archives = []
++        with os.scandir(directory) as entries:
++            for index, entry in enumerate(entries):
++                if index >= MAX_BACKUP_DIRECTORY_ENTRIES:
++                    return {**out,"status":"UNVERIFIED_DIRECTORY_LIMIT"}
++                if not _ARCHIVE.fullmatch(entry.name):
++                    continue
++                st = entry.stat(follow_symlinks=False)
++                if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
++                    return {**out,"status":"UNVERIFIED_ARCHIVE"}
++                archives.append((st.st_mtime_ns,entry.name,st.st_size))
++        out["archive_count"] = len(archives)
++        if not archives or available_bytes is None:
++            return out
++        # Exact integer ceil(1.25 * bytes), avoiding float precision.
++        newest = sorted(archives)[-3:]
++        # If three newest cannot be uniquely chosen by mtime, use the
++        # maximum of all tied archives, not an optimistic arbitrary one.
++        required = (5 * max(row[2] for row in archives if row[0]>=newest[0][0]) + 3) // 4 + RESERVE_BYTES
++        headroom = available_bytes - required
++        out.update(required_bytes=required,headroom_bytes=headroom,
++                   status="BELOW_BACKUP_GUARD" if headroom < 0 else "OBSERVED_HEADROOM")
++    except (ValueError,OSError,AttributeError):
++        pass
++    return out
++
++
++def snapshot(*, root="/", backup=None, postgres=None):
++    backup = backup if backup is not None else (os.environ.get("CASE_CAPITAL_BACKUP_DIR") or DEFAULT_BACKUP)
++    pg_explicit = postgres if postgres is not None else os.environ.get("CASE_CAPITAL_POSTGRES_DATA_DIR")
++    pg_path = pg_explicit or DEFAULT_PG_PARENT
++    paths = {"root": _capacity(root), "backup": _capacity(backup), "postgres": _capacity(pg_path)}
++    backup_estimate = _backup_estimate(backup,paths["backup"]["available_bytes"])
++    from . import backup_health
++    completion=backup_health.status(directory=Path(backup))
++    backup_completion={k:completion.get(k) for k in ("status","last_success_at","age_hours","restore_status","off_host_status")}
++    statuses = {x["status"] for x in paths.values()}
++    severity = ("CRITICAL" if "CRITICAL" in statuses else
++                "WARNING" if "WARNING" in statuses or backup_estimate["status"]=="BELOW_BACKUP_GUARD" or completion.get("ok") is not True else
++                "PARTIAL" if statuses & {"PARTIAL","UNKNOWN"} or backup_estimate["status"]!="OBSERVED_HEADROOM" else "OBSERVED")
++    groups = {}
++    for name,row in paths.items():
++        if row["device"] is not None:
++            groups.setdefault(row["device"],[]).append(name)
++    return {"status":severity,"observed_at":datetime.now(timezone.utc).isoformat(),
++            "paths":paths,"shared_mount_groups":list(groups.values()),
++            "postgres_scope":"OPERATOR_SPECIFIED_PATH" if pg_explicit else "DEFAULT_PARENT_NOT_CONFIRMED_DATADIR",
++            "backup_estimate":backup_estimate,"backup_completion":backup_completion,"read_only":True,"execution_effect":"NONE"}
++
++
++async def _send_capacity_alert(receipt):
++    from . import telegram_service
++    enabled = os.environ.get("TELEGRAM_EVENTS_ENABLED", "true").strip().lower() in {"1","true","yes","on"}
++    if not enabled or not telegram_service._standalone_delivery_allowed("ops_alert"):
++        return {"attempted":False,"sent":False,"reason":"disabled"}
++    if not telegram_service._has_token() or not telegram_service._default_chat_id():
++        return {"attempted":False,"sent":False,"reason":"not_configured"}
++    lines = [f"CASE CAPITAL | STORAGE/BACKUP HEALTH - {receipt['status']}"]
++    for key,row in receipt["paths"].items():
++        available = row["available_bytes"]
++        lines.append(f"{key}: {row['status']}; free {available / 1e9:.2f} GB" if available is not None else f"{key}: UNKNOWN")
++    if receipt["postgres_scope"]=="DEFAULT_PARENT_NOT_CONFIRMED_DATADIR":
++        lines.append("PostgreSQL path is the default parent, not a verified data directory.")
++    estimate=receipt["backup_estimate"]
++    lines.append(f"Next-backup headroom estimate: {estimate['status']}")
++    lines.append(f"Local backup completion: {receipt['backup_completion']['status']}; off-host restore not assessed.")
++    if estimate["headroom_bytes"] is not None:
++        lines.append(f"Available minus estimated guard: {estimate['headroom_bytes']/1e9:.2f} GB")
++    lines.append("Check capacity and backup health before outage. No database or order change; no prune authorized.")
++    try:
++        async with asyncio.timeout(5):
++            async with httpx.AsyncClient(timeout=5) as client:
++                response=await client.post(telegram_service._api_url("sendMessage"),json={
++                    "chat_id":telegram_service._default_chat_id(),"text":"\n".join(lines),"disable_web_page_preview":True})
++        sent=response.status_code==200 and response.json().get("ok") is True
++        return {"attempted":True,"sent":sent,"reason":"sent" if sent else "delivery_unverified"}
++    except Exception:
++        return {"attempted":True,"sent":False,"reason":"delivery_unverified"}
++
++
++class CapacityNotifier:
++    """One attempt per severity episode/process; never rearm on unknown."""
++    def __init__(self):
++        self._attempted=set()
++        self._logged=set()
++        self._healthy_since=None
++        self._lock=asyncio.Lock()
++
++    async def observe(self,receipt):
++        async with self._lock:
++            severity=receipt["status"]
++            if severity=="OBSERVED":
++                now=time.monotonic()
++                if self._healthy_since is None:
++                    self._healthy_since=now
++                elif now-self._healthy_since>=60:
++                    self._attempted.clear()
++                    self._logged.clear()
++                return {"attempted":False,"sent":False,"reason":"healthy_observation"}
++            self._healthy_since=None
++            if severity not in {"WARNING","CRITICAL"}:
++                return {"attempted":False,"sent":False,"reason":"capacity_unverified"}
++            if severity in self._attempted or ("CRITICAL" in self._attempted and severity=="WARNING"):
++                return {"attempted":False,"sent":False,"reason":"episode_already_attempted"}
++            self._attempted.add(severity)
++            result=await _send_capacity_alert(receipt)
++            if not result["attempted"]:
++                self._attempted.discard(severity)
++            if severity not in self._logged or result["attempted"]:
++                self._logged.add(severity)
++                logger.log(logging.CRITICAL if severity=="CRITICAL" else logging.WARNING,
++                           "Storage pressure %s; notification=%s",severity,result["reason"])
++            return result
++
++
++_notifier=CapacityNotifier()
++_snapshot_task=None
++
++
++def _safe_snapshot():
++    try:
++        return snapshot()
++    except Exception:
++        # A late metadata fault must not leave a background Task with an
++        # unobserved exception, or leak host/credential details.
++        return {"status":"UNKNOWN","reason":"capacity_read_unavailable","execution_effect":"NONE"}
++
++
++async def check():
++    # One outstanding metadata read per process. A timed-out OS call cannot
++    # be cancelled reliably; do not stack new worker threads behind it.
++    global _snapshot_task
++    if _snapshot_task is None or _snapshot_task.done():
++        _snapshot_task=asyncio.create_task(asyncio.to_thread(_safe_snapshot))
++    try:
++        receipt=await asyncio.wait_for(asyncio.shield(_snapshot_task),timeout=METADATA_TIMEOUT_SECONDS)
++    except Exception:
++        receipt={"status":"UNKNOWN","reason":"capacity_read_unavailable","execution_effect":"NONE"}
++        receipt["notification"]=await _notifier.observe(receipt)
++        return receipt
++    receipt["notification"]=await _notifier.observe(receipt)
++    return receipt
+--- /dev/null
++++ b/backend/tests/test_storage_watchdog_j177.py
+@@ -0,0 +1,158 @@
++"""No live database, broker, Telegram or destructive filesystem calls."""
++import asyncio
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++import pytest
++from services import storage_watchdog as sw, scheduler, backup_health, integration_status
++from test_scheduler_overlap_guard import _FakeScheduler
++
++def stats(free,blocks=100,frsize=1024**3,ffree=100):
++    return SimpleNamespace(f_frsize=frsize,f_blocks=blocks,f_bfree=free,f_bavail=free,
++        f_files=100,f_ffree=ffree,f_favail=ffree)
++
++@pytest.mark.parametrize("free,ffree,status",[(30,80,"OBSERVED"),(20,80,"WARNING"),(10,80,"CRITICAL"),
++    (30,5,"CRITICAL"),(1,80,"CRITICAL"),(25,0,"CRITICAL"),(101,80,"UNKNOWN")])
++def test_capacity_counts_and_pressure(monkeypatch,tmp_path,free,ffree,status):
++    monkeypatch.setattr(sw.os,"statvfs",lambda p:stats(free,ffree=ffree))
++    assert sw._capacity(tmp_path)["status"]==status
++
++def test_headroom_exact_and_shared_devices(monkeypatch,tmp_path):
++    for i,n in enumerate([100,200,300,400]):
++        file=tmp_path/f"case-capital-test{i}.dump"
++        file.write_bytes(b"x"*n)
++        sw.os.utime(file,ns=(i+1,i+1))
++    monkeypatch.setattr(sw.os,"statvfs",lambda p:stats(30))
++    monkeypatch.setattr(backup_health,"status",lambda **kw:{"ok":True,"status":"RECENT"})
++    r=sw.snapshot(root=tmp_path,backup=tmp_path,postgres=tmp_path)
++    assert r["status"]=="OBSERVED"
++    assert r["backup_estimate"]["required_bytes"]==500+sw.RESERVE_BYTES
++    assert r["shared_mount_groups"]==[["root","backup","postgres"]]
++    assert r["postgres_scope"]=="OPERATOR_SPECIFIED_PATH"
++    assert r["execution_effect"]=="NONE"
++
++def test_backup_guard_warning_before_root_full(monkeypatch,tmp_path):
++    # Sparse fixture only, not a real backup: no allocated multi-GiB payload.
++    file=tmp_path/"case-capital-test.dump"
++    with file.open("wb") as stream: stream.truncate(30*1024**3)
++    monkeypatch.setattr(sw.os,"statvfs",lambda p:stats(30))
++    r=sw.snapshot(root=tmp_path,backup=tmp_path,postgres=tmp_path)
++    assert r["paths"]["root"]["status"]=="OBSERVED"
++    assert r["backup_estimate"]["status"]=="BELOW_BACKUP_GUARD"
++    assert r["status"]=="WARNING"
++    assert file.exists()
++
++def test_unknown_empty_symlink_directory_cap(monkeypatch,tmp_path):
++    assert sw._backup_estimate(tmp_path,10**9)["status"]=="UNKNOWN"
++    target=tmp_path/"target";target.write_bytes(b"keep")
++    link=tmp_path/"case-capital-test.dump";link.symlink_to(target)
++    assert sw._backup_estimate(tmp_path,10**9)["status"]=="UNVERIFIED_ARCHIVE"
++    monkeypatch.setattr(sw,"MAX_BACKUP_DIRECTORY_ENTRIES",1)
++    link.unlink();(tmp_path/"extra").write_bytes(b"x")
++    assert sw._backup_estimate(tmp_path,10**9)["status"]=="UNVERIFIED_DIRECTORY_LIMIT"
++    assert target.read_bytes()==b"keep"
++
++@pytest.mark.asyncio
++async def test_alert_escalation_and_rearm_only_after_healthy_span(monkeypatch):
++    n=sw.CapacityNotifier()
++    sender=AsyncMock(return_value={"attempted":True,"sent":False,"reason":"delivery_unverified"})
++    monkeypatch.setattr(sw,"_send_capacity_alert",sender)
++    clock=[0]
++    monkeypatch.setattr(sw.time,"monotonic",lambda:clock[0])
++    async def obs(s): return await n.observe({"status":s})
++    await obs("WARNING");await obs("WARNING");await obs("CRITICAL");await obs("WARNING")
++    assert sender.await_count==2
++    await obs("OBSERVED");clock[0]=90;await obs("PARTIAL");await obs("CRITICAL")
++    assert sender.await_count==2
++    await obs("OBSERVED");clock[0]=150;await obs("OBSERVED")
++    await obs("WARNING");assert sender.await_count==3
++
++@pytest.mark.asyncio
++async def test_scheduler_backup_is_read_only_and_distinct_from_real_dump(monkeypatch):
++    monkeypatch.setattr(scheduler,"_scheduler",None)
++    monkeypatch.setattr(scheduler,"AsyncIOScheduler",_FakeScheduler)
++    receipt={"ok":False,"status":"STALE","restore_status":"UNVERIFIED"}
++    check=Mock(return_value=receipt);monkeypatch.setattr(backup_health,"status",check)
++    scheduler.start_scheduler()
++    try:
++        jobs={r["id"]:r for r in scheduler._scheduler.jobs}
++        assert jobs["storage_capacity_watchdog_1m"]["func"] is sw.check
++        assert str(jobs["storage_capacity_watchdog_1m"]["trigger"])=="interval[0:01:00]"
++        assert await jobs["db_backup"]["func"]()==receipt
++        check.assert_called_once_with()
++        assert "not backup creation" in next(j["name"] for j in integration_status.scheduled_jobs() if j["id"]=="db_backup")
++    finally:
++        scheduler.shutdown_scheduler()
++
++def test_missing_backup_completion_is_warning_even_with_room(monkeypatch,tmp_path):
++    file=tmp_path/"case-capital-test.dump";file.write_bytes(b"preserve")
++    monkeypatch.setattr(sw.os,"statvfs",lambda p:stats(40))
++    r=sw.snapshot(root=tmp_path,backup=tmp_path,postgres=tmp_path)
++    assert r["status"]=="WARNING"
++    assert r["backup_completion"]["status"]=="MISSING"
++    assert r["backup_estimate"]["status"]=="OBSERVED_HEADROOM"
++    assert file.read_bytes()==b"preserve"
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("allowed", [True,False])
++async def test_sender_respects_ops_policy_and_never_accesses_db(monkeypatch,allowed,tmp_path):
++    from services import telegram_service
++    monkeypatch.setenv("TELEGRAM_EVENTS_ENABLED","true")
++    monkeypatch.setattr(telegram_service,"_standalone_delivery_allowed",lambda purpose:allowed and purpose=="ops_alert")
++    monkeypatch.setattr(telegram_service,"_has_token",lambda:True)
++    monkeypatch.setattr(telegram_service,"_default_chat_id",lambda:"test-only")
++    monkeypatch.setattr(telegram_service,"_api_url",lambda route:"https://fixture.invalid")
++    monkeypatch.setattr(telegram_service,"get_db",Mock(side_effect=AssertionError("DB not allowed")))
++    calls=[]
++    class Client:
++        async def __aenter__(self): return self
++        async def __aexit__(self,*a): pass
++        async def post(self,url,json):
++            calls.append(json)
++            return SimpleNamespace(status_code=200,json=lambda:{"ok":True})
++    monkeypatch.setattr(sw.httpx,"AsyncClient",lambda **kw:Client())
++    monkeypatch.setattr(sw.os,"statvfs",lambda p:stats(1))
++    receipt=sw.snapshot(root=tmp_path,backup=tmp_path,postgres=tmp_path)
++    result=await sw._send_capacity_alert(receipt)
++    assert result["attempted"]==allowed and result["sent"]==allowed
++    assert len(calls)==int(allowed)
++    if allowed: assert "CRITICAL" in calls[0]["text"] and "No database or order change" in calls[0]["text"]
++
++@pytest.mark.asyncio
++async def test_timed_out_metadata_single_flight_does_not_stack_threads(monkeypatch):
++    import threading
++    entered=threading.Event();release=threading.Event()
++    calls=[]
++    def blocked():
++        calls.append(1);entered.set();release.wait(2)
++        return {"status":"OBSERVED","execution_effect":"NONE"}
++    monkeypatch.setattr(sw,"_snapshot_task",None)
++    monkeypatch.setattr(sw,"_notifier",sw.CapacityNotifier())
++    monkeypatch.setattr(sw,"snapshot",blocked)
++    monkeypatch.setattr(sw,"METADATA_TIMEOUT_SECONDS",0.03)
++    try:
++        first=await sw.check()
++        assert entered.is_set() and first["status"]=="UNKNOWN"
++        second=await sw.check()
++        assert second["status"]=="UNKNOWN" and len(calls)==1
++    finally:
++        release.set()
++        if sw._snapshot_task is not None:
++            await sw._snapshot_task
++
++def test_actual_filesystem_and_real_completion_metadata(tmp_path,monkeypatch):
++    import hashlib
++    archive=tmp_path/"case-capital-now.dump";archive.write_bytes(b"synthetic data")
++    digest=hashlib.sha256(archive.read_bytes()).hexdigest()
++    (tmp_path/(archive.name+".sha256")).write_text(f"{digest}  {archive.name}\n")
++    backup_health.record_success(archive)
++    real=sw.os.statvfs; measured=[]
++    def capture(path):
++        value=real(path);measured.append(value);return value
++    monkeypatch.setattr(sw.os,"statvfs",capture)
++    r=sw.snapshot(root=tmp_path,backup=tmp_path,postgres=tmp_path)
++    actual=measured[0]
++    assert r["paths"]["root"]["available_bytes"]==actual.f_frsize*actual.f_bavail
++    assert r["backup_completion"]["status"]=="RECENT"
++    assert r["backup_completion"]["off_host_status"]=="UNVERIFIED"
++    assert r["backup_estimate"]["required_bytes"]==(5*len(b"synthetic data")+3)//4+sw.RESERVE_BYTES
++    assert r["shared_mount_groups"]==[["root","backup","postgres"]]
