@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "review_only": true,
+  "deployable": false,
+  "base": {
+    "id": "J166",
+    "source_sha256": "1a8a75d2e7d8340b4201d4c1fae692d890179cb1553ed0de82706495e2f562c9",
+    "manifest_path": "docs/patches/review-candidates/J165-J166-REVIEW-ONLY-CHAIN.json",
+    "manifest_commit": "a2b238b28642db43ca34688f666f2275da7c6a97"
+  },
+  "ordered_patches": [
+    {
+      "id": "J167",
+      "path": "docs/patches/review-candidates/CCTT_J167_Scanner_Compact_Display_REVIEW_ONLY.patch",
+      "commit": "babd3c490382ec9bab5737e58d593be4bdf4f11d",
+      "blob": "da51f0c86b0b332f052429eb5d6127d919ab4338",
+      "sha256": "518b6675286c018427c0111699457f3974fa4684de5eebd385c43029bd6949c8",
+      "source_count": 1054,
+      "source_sha256": "c9f58343d89e3f9768da7dca3942955bce8864b57bffa961688d8195d8e12557",
+      "backend_tests": 6055,
+      "frontend_tests": 1684,
+      "frontend_gate": "79 suites, optimized 54 assets; Chrome loopback refused"
+    }
+  ],
+  "verification": "Exact immutable readback; independently replayed complete tested source. Real PG/live runtime/physical browser render/deployment unverified."
+}
