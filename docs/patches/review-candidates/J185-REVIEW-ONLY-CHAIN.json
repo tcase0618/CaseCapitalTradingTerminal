@@ -1,0 +1,30 @@
+{
+  "status": "REVIEW_ONLY_NOT_DEPLOYED",
+  "id": "J185",
+  "base": "J184",
+  "base_manifest_sha256": "2e3a432e0febbe7e3ddf1525fe2f0b19e9ee02d07faad9a206ce5a1338e6f08e",
+  "result_manifest_sha256": "755e6683a78c9365fcef68c0653d19e21e8648a28685bc3219f16a53aaee2734",
+  "source_paths": 1087,
+  "patch": {
+    "path": "docs/patches/review-candidates/CCTT_J185_Bounded_Backup_Dump_REVIEW_ONLY.patch",
+    "commit": "e0b89be6eee0970f5d10e4080e6822eafe93e9fe",
+    "blob": "ced147c35137fa8b383b5ad5b285938033f2afa2",
+    "sha256": "d001a8f29c440a5ea65901b09a6352cef017b6275659de04d4e93089213e6be6",
+    "bytes": 11324
+  },
+  "handoff": {
+    "path": "docs/patches/review-candidates/CCTT_J185_Bounded_Backup_Dump_Review_Handoff.md",
+    "commit": "d73f8fdff3f4bcf5472c486db6abbe0035de2a51",
+    "blob": "48ee4ff1676625a919fd6b36f5187117fab4e7ed"
+  },
+  "tests": {
+    "backend_pass": 6266,
+    "focused_pass": 41,
+    "frontend_inherited": 1696,
+    "actual_pg_backup_runs": 6,
+    "actual_restores": 2,
+    "actual_pg_cap_failure_verified": true
+  },
+  "main_unchanged": "e1912bf355d35ea90cb60c1aa492509fa64229f4",
+  "production_changes": false
+}
