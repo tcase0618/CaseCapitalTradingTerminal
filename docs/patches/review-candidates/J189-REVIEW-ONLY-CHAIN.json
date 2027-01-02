@@ -1,0 +1,53 @@
+{
+  "status": "REVIEW_ONLY_NOT_DEPLOYED",
+  "id": "J189",
+  "base": "J188",
+  "base_manifest_sha256": "5aba77f4444a06e139d1f27adc14512ff277256c955a47b52bb7cff66f18489c",
+  "result_manifest_sha256": "84fceefb8c1319bef657d4b29401724a0adacb3759e1380fdcac7892602f1bc2",
+  "source_paths": 1093,
+  "patch": {
+    "path": "docs/patches/review-candidates/CCTT_J189_SQL_Object_Path_REVIEW_ONLY.patch",
+    "commit": "94432476579c5292d1dbb815fa8c94b6f28fa950",
+    "blob": "ad16e8f4421146629d603eef1975590167db9710",
+    "exact": true,
+    "sha256": "6eedb95a56bb3efcf88cba4e3482ee66bb5af4d3ff31019dc9b7e58c09483d79",
+    "bytes": 2241
+  },
+  "handoff": {
+    "path": "docs/patches/review-candidates/CCTT_J189_SQL_Object_Path_Review_Handoff.md",
+    "commit": "327373c397e2efb29d2e7ef8847fdb2d124c8000",
+    "blob": "45cc333cd5467d17b525533f50db0086a214ff9b",
+    "exact": true
+  },
+  "fixture": {
+    "path": "docs/patches/review-candidates/J189-SQL-PARITY-FIXTURE.py",
+    "commit": "92c649c75c285c2e1d4d596b3e7c93282a49265d",
+    "blob": "e195bac39b4d67c3d7f7816bb0687f97cc47971e",
+    "exact": true
+  },
+  "tests": {
+    "canonical_focused": 46,
+    "native_focused": 26,
+    "native_related": 50,
+    "j188_integration_focused": 22,
+    "actual_pg": "16.11",
+    "rows": 88,
+    "queries": 172,
+    "exact_sql_queries": 152,
+    "sql_exact_mismatches_before": 72,
+    "sql_exact_mismatches_after": 0,
+    "matching_row_false_negative_occurrences_before": 216,
+    "matching_row_false_negative_occurrences_after": 0,
+    "actual_id_mismatch_queries_before": 23,
+    "actual_id_mismatch_queries_after": 0,
+    "count_mismatch_before": 72,
+    "count_mismatch_after": 0,
+    "window_mismatch_before": 63,
+    "window_mismatch_after": 0,
+    "full_suite_inherited_j188": 6351,
+    "full_suite_newly_run": false,
+    "synthetic_clusters_stopped": 5
+  },
+  "main_unchanged": "e1912bf355d35ea90cb60c1aa492509fa64229f4",
+  "production_changes": false
+}
