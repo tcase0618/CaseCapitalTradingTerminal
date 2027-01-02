@@ -1,0 +1,28 @@
+{
+  "status": "REVIEW_ONLY_NOT_DEPLOYED",
+  "id": "J183",
+  "base": "J182",
+  "base_manifest_sha256": "204e7e8d54f8f53b97213d8366627f95762e5c9302ca45cb3fe146a49a869cdf",
+  "result_manifest_sha256": "322baaffbb34dcc72a74bfec01ab93021cc0b7e10456601b7f52041194ba25a2",
+  "source_paths": 1085,
+  "patch": {
+    "path": "docs/patches/review-candidates/CCTT_J183_PgBackRest_Recovery_Verify_Gate_REVIEW_ONLY.patch",
+    "commit": "b959526779a8e0865f6ca212cd70eaf59453bf81",
+    "blob": "efb6c43d5370b3910ec99afd5d191ad8de547a33",
+    "sha256": "20adb579aab7199025877c304978e711da77a8daaf199305c61476a87e99589f",
+    "bytes": 21859
+  },
+  "handoff": {
+    "path": "docs/patches/review-candidates/CCTT_J183_PgBackRest_Recovery_Verify_Gate_Review_Handoff.md",
+    "commit": "9328354894d625ccb17deeabf3ac92476eb6394d",
+    "blob": "e123cd047cf04fa4c4a93b9a8e95f7ef2d5e7413"
+  },
+  "tests": {
+    "backend_pass": 6232,
+    "frontend_inherited": 1696,
+    "actual_pgbackrest_restores": 4,
+    "exact_report_gate": true
+  },
+  "main_unchanged": "e1912bf355d35ea90cb60c1aa492509fa64229f4",
+  "production_changes": false
+}
