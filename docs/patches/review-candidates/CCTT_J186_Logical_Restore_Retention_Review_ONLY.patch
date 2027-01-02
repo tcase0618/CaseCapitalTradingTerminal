@@ -1,0 +1,759 @@
+--- /dev/null
++++ b/backend/tests/test_backup_retention_review_j186.py
+@@ -0,0 +1,221 @@
++"""Read-only synthetic archive inventory; real Ed25519 verification."""
++from datetime import datetime, timedelta, timezone
++import hashlib
++import importlib.util
++import json
++import os
++from pathlib import Path
++import subprocess
++import sys
++
++import pytest
++from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
++
++ROOT = Path(__file__).resolve().parents[2]
++S = importlib.util.spec_from_file_location("retention", ROOT/"deploy/vps/backup-retention-review.py")
++M = importlib.util.module_from_spec(S)
++S.loader.exec_module(M)
++NOW = datetime(2027, 1, 2, 12, tzinfo=timezone.utc)
++pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX local backup evidence")
++
++
++def stamp(dt):
++    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
++
++
++def make_backup(directory, n, data):
++    p = directory / f"case-capital-202612{n:02d}T031000Z.dump"
++    p.write_bytes(data)
++    digest = hashlib.sha256(data).hexdigest()
++    Path(str(p)+".sha256").write_text(f"{digest}  {p.name}\n")
++    return p
++
++
++def sign(key, r):
++    return {"receipt": r, "signature": key.sign(M.canonical(r)).hex()}
++
++
++@pytest.fixture
++def context(tmp_path):
++    directory = tmp_path/"archives";directory.mkdir(mode=0o700)
++    files = [make_backup(directory, n, bytes([n])*128) for n in (20,21,22,23)]
++    newest = files[-1]
++    (directory/"last-success.json").write_text(json.dumps({
++        "archive":newest.name,"size_bytes":newest.stat().st_size,
++        "sha256":hashlib.sha256(newest.read_bytes()).hexdigest(),"completed_at":"2026-12-23T03:15:00Z",
++    }))
++    private = Ed25519PrivateKey.generate()
++    public = private.public_key().public_bytes_raw()
++    policy = {"source_id":"synthetic-vps","source_failure_domain":"synthetic-root",
++              "remote_repository":"synthetic-independent-repo","remote_failure_domain":"synthetic-other-domain",
++              "verifier_key_sha256":hashlib.sha256(public).hexdigest(),"keep_latest":2,
++              "min_age_seconds":4*86400,"max_receipt_age_seconds":86400,
++              "max_verify_bytes":4096,"max_verify_seconds":10}
++    rows=[]
++    for i,p in enumerate(files):
++        dg=hashlib.sha256(p.read_bytes()).hexdigest()
++        r={"schema_version":1,"scope":"logical_full","archive":p.name,
++           **{k:policy[k] for k in ("source_id","source_failure_domain","remote_repository","remote_failure_domain")},
++           "object_version":f"fixture-version-{i}", "archive_sha256":dg,"archive_bytes":p.stat().st_size,
++           "ciphertext_sha256":hashlib.sha256(bytes([i])).hexdigest(),"restored_sha256":dg,
++           "copied_at":stamp(NOW-timedelta(hours=4)), "restored_at":stamp(NOW-timedelta(hours=3)),
++           "checked_at":stamp(NOW-timedelta(hours=2)), "restore_exit_code":0,
++           "checks":{"schema":True,"row_counts":True,"representative_invariants":True},
++           "dependencies":[],"object_version_verified":True,"authenticated_decryption":True}
++        rows.append(sign(private,r))
++    return directory,files,private,public,policy,rows
++
++
++def evaluate(c, receipts=None, policy=None):
++    directory,_,_,pub,p,r=c
++    return M.plan(directory, r if receipts is None else receipts, p if policy is None else policy, pub, NOW)
++
++
++def row(result, name):
++    return next(r["status"] for r in result["rows"] if r["archive"]==name)
++
++
++def snapshot(directory):
++    return {p.name:(p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns) for p in directory.iterdir() if p.is_file() and not p.is_symlink()}
++
++
++def test_signed_logical_copies_only_reviewed_and_files_unchanged(context):
++    d,files,*_=context
++    before=snapshot(d)
++    result=evaluate(context)
++    assert result["review_candidate_count"]==2 and result["review_candidate_logical_bytes"]==256
++    assert result["physical_wal_scope"]=="UNSUPPORTED_RETAIN" and result["live_remote_verified_by_this_tool"] is False
++    assert row(result,files[-1].name)=="RETAIN_LAST_COMPLETED"
++    assert row(result,files[-2].name)=="RETAIN_NEWEST"
++    assert snapshot(d)==before
++
++
++@pytest.mark.parametrize("change", [
++    {"remote_repository":"foreign"}, {"source_id":"foreign"}, {"remote_failure_domain":"synthetic-root"},
++    {"object_version_verified":False}, {"authenticated_decryption":False}, {"restore_exit_code":1},
++    {"restore_exit_code":False}, {"checks":{"schema":True,"row_counts":True,"representative_invariants":False}},
++    {"restored_sha256":"a"*64}, {"ciphertext_sha256":"bad"}, {"archive_bytes":True},
++    {"scope":"physical_full"}, {"scope":"incremental"}, {"dependencies":["required-wal"]},
++    {"schema_version":True}, {"restored_at":"2027-01-01T00:00:00Z"},
++    {"checked_at":"2027-01-03T12:00:00Z"}, {"restored_at":"2027-01-02T11:00:00Z"},
++])
++def test_bad_signed_receipt_retained_and_neighbor_still_valid(context,change):
++    d,files,private,_,_,receipts=context
++    receipts[0]=sign(private,{**receipts[0]["receipt"],**change})
++    before=snapshot(d);r=evaluate(context)
++    assert row(r,files[0].name)=="RETAIN_INVALID_RECEIPT"
++    assert row(r,files[1].name)=="REVIEW_VERIFIED_LOGICAL_COPY"
++    assert r["review_candidate_count"]==1 and snapshot(d)==before
++
++
++def test_tampering_and_forged_key_refused(context):
++    _,files,_,_,policy,receipts=context
++    receipts[0]["receipt"]["object_version"]="changed-after-sign"
++    assert row(evaluate(context),files[0].name)=="RETAIN_INVALID_RECEIPT"
++    with pytest.raises(ValueError,match="untrusted"):
++        evaluate(context,policy={**policy,"verifier_key_sha256":"0"*64})
++
++
++def test_no_legacy_receipt_is_enough(context):
++    assert evaluate(context, receipts=[])["review_candidate_count"]==0
++
++
++def test_duplicate_receipt_and_remote_version_refused(context):
++    _,_,key,_,_,receipts=context
++    with pytest.raises(ValueError,match="duplicate"):
++        evaluate(context,receipts=receipts+[receipts[0]])
++    receipts[1]=sign(key,{**receipts[1]["receipt"],"object_version":receipts[0]["receipt"]["object_version"]})
++    with pytest.raises(ValueError,match="reused"):
++        evaluate(context)
++
++
++def test_last_completed_generation_protected_even_if_older(context):
++    d,files,*_=context
++    record=json.loads((d/"last-success.json").read_text());record.update(
++        archive=files[0].name,sha256=hashlib.sha256(files[0].read_bytes()).hexdigest(),completed_at="2026-12-20T03:15:00Z")
++    (d/"last-success.json").write_text(json.dumps(record))
++    result=evaluate(context)
++    assert row(result,files[0].name)=="RETAIN_LAST_COMPLETED" and result["review_candidate_count"]==1
++
++
++@pytest.mark.parametrize("mode",["size","same_size","checksum","foreign_sidecar","symlink_sidecar"])
++def test_current_source_bytes_and_sidecar_bound(context,mode):
++    _,files,*_=context
++    p=files[0];side=Path(str(p)+".sha256")
++    if mode=="size":p.write_bytes(b"short")
++    elif mode=="same_size":p.write_bytes(b"z"*128)
++    elif mode=="checksum":side.write_text("0"*64+"  "+p.name)
++    elif mode=="foreign_sidecar":side.write_text(hashlib.sha256(p.read_bytes()).hexdigest()+"  wrong.dump")
++    else:
++        side.unlink();side.symlink_to(Path(str(files[1])+".sha256"))
++    r=evaluate(context)
++    assert row(r,p.name).startswith("RETAIN_SOURCE")
++    assert r["review_candidate_count"]==1
++
++
++def test_budget_and_minimum_age_preserve_inventory(context):
++    _,_,_,_,policy,_=context
++    assert evaluate(context,policy={**policy,"max_verify_bytes":128})["review_candidate_count"]==1
++    assert evaluate(context,policy={**policy,"min_age_seconds":60*86400})["review_candidate_count"]==0
++
++
++@pytest.mark.parametrize("mode",["future","unknown_name","symlink","hardlink","fifo","missing_completion","malformed_completion","bad_completion_checksum","same_domain"])
++def test_global_ambiguous_inventory_refuses_all(context,mode):
++    d,files,_,_,policy,_=context
++    if mode=="future":(d/"case-capital-20270103T000000Z.dump").write_bytes(b"x")
++    elif mode=="unknown_name":(d/"unrecognized.dump").write_bytes(b"x")
++    elif mode=="symlink":(d/"case-capital-20261219T031000Z.dump").symlink_to(files[0])
++    elif mode=="hardlink":os.link(files[0],d/"case-capital-20261219T031000Z.dump")
++    elif mode=="fifo":os.mkfifo(d/"case-capital-20261219T031000Z.dump")
++    elif mode=="missing_completion":(d/"last-success.json").unlink()
++    elif mode=="malformed_completion":(d/"last-success.json").write_text('{"archive":"missing"}')
++    elif mode=="bad_completion_checksum":Path(str(files[-1])+".sha256").write_text("0"*64+"  "+files[-1].name)
++    else:policy["remote_failure_domain"]=policy["source_failure_domain"]
++    with pytest.raises((ValueError,OSError)):
++        evaluate(context)
++
++
++def test_concurrent_archive_or_completion_change_invalidates_whole_review(context,monkeypatch):
++    d,_,_,_,_,_=context
++    old=M.local_hash
++    def mutate(*args):
++        old(*args)
++        (d/"last-success.json").write_text("{}")
++    monkeypatch.setattr(M,"local_hash",mutate)
++    with pytest.raises(ValueError,match="changed"):
++        evaluate(context)
++
++
++def test_strict_json_cli_rejects_duplicate_without_paths_or_receipts(context,tmp_path):
++    d,_,_,pub,policy,receipts=context
++    pp=tmp_path/"policy.json";pp.write_text(json.dumps(policy))
++    kp=tmp_path/"key";kp.write_bytes(pub)
++    rp=tmp_path/"receipts.json";rp.write_text('[{"receipt":{},"receipt":{}}]')
++    cmd=[sys.executable,str(ROOT/"deploy/vps/backup-retention-review.py"),"--directory",str(d),
++         "--trusted-policy",str(pp),"--verifier-public-key",str(kp),"--receipts",str(rp)]
++    r=subprocess.run(cmd, capture_output=True,text=True,timeout=5)
++    assert r.returncode==2
++    assert json.loads(r.stdout)=={"status":"RETAIN_ALL_INVALID_OR_CHANGED_INPUT","review_candidate_count":0}
++    assert not r.stderr
++
++
++def test_untrusted_signer_cannot_authorize_receipt(context):
++    _,files,_,_,_,receipts=context
++    other=Ed25519PrivateKey.generate()
++    receipts[0]=sign(other,receipts[0]["receipt"])
++    assert row(evaluate(context),files[0].name)=="RETAIN_INVALID_RECEIPT"
++
++
++def test_post_read_deadline_expiration_retains_files(context,monkeypatch):
++    # Leave any later candidates unverified once the cooperative deadline passes.
++    ticks=iter([1.0,1.0,1.0,20.0,20.0,20.0,20.0])
++    monkeypatch.setattr(M.time,"monotonic",lambda:next(ticks,20.0))
++    assert evaluate(context)["review_candidate_count"]==0
++
++
++def test_refuse_nonempty_dependency_list_even_if_signed(context):
++    _,files,key,_,_,receipts=context
++    receipts[0]=sign(key,{**receipts[0]["receipt"],"dependencies":["synthetic-full","synthetic-wal"]})
++    result=evaluate(context)
++    assert result["physical_wal_scope"]=="UNSUPPORTED_RETAIN"
++    assert row(result,files[0].name)=="RETAIN_INVALID_RECEIPT"
+--- a/deploy/vps/OFFHOST_RECOVERY_PLAN.md
++++ b/deploy/vps/OFFHOST_RECOVERY_PLAN.md
+@@ -46,3 +46,74 @@
+ ## Local backup writer prerequisites (J184 review)
+ 
+ The nightly writer now proposes one per-directory nonblocking `flock`, explicit DSN parse failure before any PostgreSQL client, removal of inherited libpq host/service routing overrides, unique private staging names, and no-clobber same-directory publication of synced dump/checksum before advancing the latest atomic receipt. No retention or automatic deletion has been introduced. A process interruption can leave an unreceipted final archive/checksum; preserve and independently inspect those files. Never remove the lock inode while a writer may hold it. Require a Linux local filesystem supporting regular file hard links and directory `fsync`, existing util-linux `flock`, and an explicit simple PostgreSQL URI (unsupported query/fragment fails closed; configured SSL policy remains separate). The new v2 receipt binds local file device/inode/mtime/ctime and size; legacy receipts continue to report legacy metadata with no claim of content or restore verification. A copied, changed, or replaced file requires newly established evidence, not an edited old receipt. A metadata status does not rehash a multi-GB dump on every minute check and cannot detect arbitrary bit rot when file metadata is unchanged; use independent content checksum and isolated restoration before any off-host/retention decision. Do not deploy over a running backup; reconcile the exact VPS source, backup window, independent recovery, storage reserve, and existing service/protection conditions first.
++
++## Logical-copy retention review (J186, offline only)
++
++The review planner accepts a bounded local logical-dump inventory, an explicit
++operator-controlled trust policy and a separately pinned Ed25519 verifier public
++key, and signed durable copy/restore receipts from that independent verifier.
++It never deletes, moves, uploads, modifies or opens a network connection. A
++review hint is not permission to remove a source, not a live remote existence
++check, and not a storage allocation measurement. The operator must establish
++the actual separate failure domain and key custody; different labels alone
++prove nothing. Never accept a policy or verifier key from a receipt or the
++untrusted repository. No production signer or key has been installed.
++
++The signed scope is a dependency-free full logical dump only. The signed
++receipt binds the exact archive name, source, independently identified remote
++repository and failure domain, immutable verified object version, source and
++restored plaintext SHA-256 and bytes, ciphertext SHA-256, authenticated
++decryption, copy/restore/remote-observation clocks, zero full restore exit
++status and explicit schema, row count and representative invariant checks.
++A successful listing, metadata or legacy unsigned copy receipt alone is
++insufficient. Both restore and remote observation must be fresh under the
++explicit operator policy. A signature authenticates the verifier's statement,
++not a guarantee that the object is still reachable or undamaged after its
++observation. Recheck independently before any separately approved action.
++
++The planner additionally streams the current local file digest, checks its
++exact sidecar and before/after file identity, and retains at least the newest
++two generations plus the last recorded completed generation (even if older
++than newest-N). It refuses incomplete/ambiguous/colliding inventories,
++physical backup receipts or nonempty dependencies, malformed or foreign
++signatures, duplicate object versions, stale clocks, changes during review,
++and budget overrun. Unknown archives and failed evidence remain retained.
++Logical byte estimates are not physical free-space savings. Read limits are
++explicit: 2 MiB JSON per input, 256 archives and 4,096 directory entries, a
++caller-supplied aggregate hash-byte budget, and a cooperative elapsed-time
++budget between bounded 1 MiB reads (not a kernel I/O timeout). This runs only
++on an explicitly selected local POSIX review directory, not in the minute job.
++
++```bash
++python deploy/vps/backup-retention-review.py \
++  --directory /operator/verified/local-logical-archives \
++  --trusted-policy /operator/private/pinned-policy.json \
++  --verifier-public-key /operator/private/verifier-ed25519-public.raw \
++  --receipts /operator/private/independently-signed-receipts.json
++```
++
++The policy schema is documented by `POLICY_FIELDS` in the script; caller must
++supply explicit source and remote domain identities, verifier raw-key SHA-256,
++retention newest-N (at least two), minimum archive age, maximum evidence age,
++and byte/time budgets. Receipts are a list of exact `receipt` dictionaries
++matching `RECEIPT_FIELDS` with lowercase 64-byte Ed25519 signatures encoded in
++hex over canonical sorted ASCII JSON. Review candidates never constitute a
++deletion instruction. Physical/differential/incremental and WAL expiration
++remain unsupported and must independently prove a complete dependency and WAL
++chain and an actual restored recovery target, including all required retained
++points, before any separate retention policy is reviewed. Do not route raw
++WAL, real backups or actual account values through this synthetic reviewer.
++
++Reproduce the synthetic signed receipt path (no actual remote provider or
++production key; two ephemeral loopback clusters):
++
++```bash
++python deploy/vps/isolated-logical-retention-rehearsal.py --pg-bin /verified/postgres/bin
++```
++
++The rehearsal generates three real PostgreSQL logical dumps, encrypts one into
++a separate local repository simulation, authenticates/decrypts it, restores it
++to the second cluster and checks data and schema. It signs a synthetic receipt
++with an ephemeral key and runs the same planner and CLI, then demonstrates
++refusal of ciphertext tampering, signed metadata tampering and a same-size
++source change. Only its own generated lab data is removed at cleanup.
+--- /dev/null
++++ b/deploy/vps/backup-retention-review.py
+@@ -0,0 +1,349 @@
++#!/usr/bin/env python3
++"""Read-only logical backup retention rehearsal, never deletes/transfers files.
++
++Trust policy and verifier key pin MUST be supplied by the operator separately
++from the signed receipts. A valid signature authenticates a verifier's claim,
++not the live remote service. This tool issues review hints, not authorization.
++Physical/differential/incremental/WAL chains are deliberately unsupported.
++"""
++from __future__ import annotations
++
++import argparse
++from datetime import datetime, timezone
++import hashlib
++import json
++import os
++from pathlib import Path
++import re
++import stat
++import time
++
++from cryptography.exceptions import InvalidSignature
++from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
++
++MAX_JSON = 2 * 1024**2
++MAX_ENTRIES = 4096
++MAX_ARCHIVES = 256
++CHUNK = 1024**2
++NAME = re.compile(r"case-capital-(\d{8}T\d{6}Z)\.dump\Z")
++SHA = re.compile(r"[0-9a-f]{64}\Z")
++TOKEN = re.compile(r"[A-Za-z0-9_.:/-]{1,256}\Z")
++POLICY_FIELDS = {
++    "source_id", "source_failure_domain", "remote_repository", "remote_failure_domain",
++    "verifier_key_sha256", "keep_latest", "min_age_seconds", "max_receipt_age_seconds",
++    "max_verify_bytes", "max_verify_seconds",
++}
++RECEIPT_FIELDS = {
++    "schema_version", "scope", "archive", "source_id", "source_failure_domain",
++    "remote_repository", "remote_failure_domain", "object_version", "archive_sha256",
++    "archive_bytes", "ciphertext_sha256", "restored_sha256", "copied_at",
++    "restored_at", "checked_at", "restore_exit_code", "checks", "dependencies",
++    "object_version_verified", "authenticated_decryption",
++}
++REQUIRED_CHECKS = {"schema", "row_counts", "representative_invariants"}
++
++
++def canonical(value):
++    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode()
++
++
++def pairs(items):
++    result = {}
++    for k, v in items:
++        if k in result:
++            raise ValueError("duplicate JSON field")
++        result[k] = v
++    return result
++
++
++def reject_constant(_):
++    raise ValueError("nonfinite JSON number")
++
++
++def identity(info):
++    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
++
++
++def open_regular(path):
++    # Never follow a symlink or block opening a FIFO. This is a local POSIX review tool.
++    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
++    try:
++        s = os.fstat(fd)
++        if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
++            raise ValueError("not a single-linked regular file")
++        return os.fdopen(fd, "rb"), s
++    except Exception:
++        os.close(fd)
++        raise
++
++
++def stable_read(path, limit):
++    stream, s = open_regular(path)
++    with stream:
++        data = stream.read(limit + 1)
++        if len(data) > limit or identity(s) != identity(os.fstat(stream.fileno())):
++            raise ValueError("oversized or changed file")
++    if identity(path.lstat()) != identity(s):
++        raise ValueError("file replaced")
++    return data
++
++
++def read_json(path):
++    return json.loads(stable_read(path, MAX_JSON), object_pairs_hook=pairs, parse_constant=reject_constant)
++
++
++def valid_token(v):
++    return isinstance(v, str) and TOKEN.fullmatch(v) is not None
++
++
++def digest_valid(v):
++    return isinstance(v, str) and SHA.fullmatch(v) is not None
++
++
++def integer(v, low, high):
++    return type(v) is int and low <= v <= high
++
++
++def utc(value):
++    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value):
++        raise ValueError("invalid UTC clock")
++    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
++
++
++def archive_clock(name):
++    if not isinstance(name, str) or not NAME.fullmatch(name):
++        raise ValueError("unknown backup archive name")
++    return datetime.strptime(NAME.fullmatch(name).group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
++
++
++def validate_policy(p, key):
++    if not isinstance(p, dict) or set(p) != POLICY_FIELDS:
++        raise ValueError("explicit trusted operator policy required")
++    if not all(valid_token(p[k]) for k in ("source_id", "source_failure_domain", "remote_repository", "remote_failure_domain")):
++        raise ValueError("invalid trust identity")
++    if p["source_failure_domain"] == p["remote_failure_domain"] or p["source_id"] == p["remote_repository"]:
++        raise ValueError("independent failure domains required")
++    if len(key) != 32 or hashlib.sha256(key).hexdigest() != p["verifier_key_sha256"]:
++        raise ValueError("untrusted verifier key")
++    if not (integer(p["keep_latest"], 2, MAX_ARCHIVES) and integer(p["min_age_seconds"], 0, 10*365*86400)
++            and integer(p["max_receipt_age_seconds"], 1, 365*86400)
++            and integer(p["max_verify_bytes"], 1, 1024**5)
++            and integer(p["max_verify_seconds"], 1, 3600)):
++        raise ValueError("invalid explicit retention/read budget")
++    return Ed25519PublicKey.from_public_bytes(key)
++
++
++def verify_receipt(envelope, verifier, policy, now):
++    if not isinstance(envelope, dict) or set(envelope) != {"receipt", "signature"}:
++        raise ValueError("invalid receipt envelope")
++    r, signature = envelope["receipt"], envelope["signature"]
++    if not isinstance(r, dict) or set(r) != RECEIPT_FIELDS or not isinstance(signature, str) or not re.fullmatch(r"[0-9a-f]{128}", signature):
++        raise ValueError("unknown receipt fields or signature")
++    try:
++        verifier.verify(bytes.fromhex(signature), canonical(r))
++    except (InvalidSignature, ValueError):
++        raise ValueError("receipt signature invalid") from None
++    if type(r["schema_version"]) is not int or r["schema_version"] != 1 or r["scope"] != "logical_full" or r["dependencies"] != []:
++        raise ValueError("physical/WAL/dependent backups require a separate complete-chain review")
++    if any(r[k] != policy[k] for k in ("source_id", "source_failure_domain", "remote_repository", "remote_failure_domain")):
++        raise ValueError("receipt belongs to another repository or failure domain")
++    if (not valid_token(r["object_version"]) or not digest_valid(r["archive_sha256"])
++            or not digest_valid(r["ciphertext_sha256"]) or r["restored_sha256"] != r["archive_sha256"]
++            or not integer(r["archive_bytes"], 1, 1024**5) or r["object_version_verified"] is not True
++            or r["authenticated_decryption"] is not True or type(r["restore_exit_code"]) is not int or r["restore_exit_code"] != 0
++            or not isinstance(r["checks"], dict) or set(r["checks"]) != REQUIRED_CHECKS
++            or any(r["checks"][k] is not True for k in REQUIRED_CHECKS)):
++        raise ValueError("incomplete copy/decryption/full-restore evidence")
++    created = archive_clock(r["archive"])
++    copied, restored, checked = (utc(r[k]) for k in ("copied_at", "restored_at", "checked_at"))
++    if not created <= copied <= restored <= checked <= now:
++        raise ValueError("receipt clocks out of order or future")
++    if any((now - t).total_seconds() > policy["max_receipt_age_seconds"] for t in (restored, checked)):
++        raise ValueError("restore or copy observation stale")
++    return r
++
++
++def inventory(directory):
++    if directory.is_symlink() or not directory.is_dir():
++        raise ValueError("explicit real backup directory required")
++    archives = {}
++    with os.scandir(directory) as entries:
++        for count, entry in enumerate(entries, 1):
++            if count > MAX_ENTRIES:
++                raise ValueError("directory inventory exceeds bound")
++            if not entry.name.endswith(".dump"):
++                continue
++            when = archive_clock(entry.name)
++            data = entry.stat(follow_symlinks=False)
++            if not stat.S_ISREG(data.st_mode) or data.st_nlink != 1 or data.st_size <= 0:
++                raise ValueError("unknown archive identity")
++            archives[entry.name] = (when, identity(data))
++            if len(archives) > MAX_ARCHIVES:
++                raise ValueError("archive inventory exceeds bound")
++    return archives
++
++
++def local_checksum(path, expected_digest):
++    marker = Path(str(path) + ".sha256")
++    marker_before = identity(marker.lstat())
++    marker_bytes = stable_read(marker, 1024)
++    sidecar = marker_bytes.decode("ascii").splitlines()
++    if len(sidecar) != 1:
++        raise ValueError("invalid local checksum sidecar")
++    parts = sidecar[0].split(maxsplit=1)
++    if len(parts) != 2 or parts[0] != expected_digest or parts[1] not in (path.name, str(path)):
++        raise ValueError("local checksum sidecar does not identify archive")
++    return marker, marker_before, marker_bytes
++
++
++def local_hash(path, record, expected, deadline):
++    # Independently verify the saved local checksum and full current plaintext.
++    marker, marker_before, marker_bytes = local_checksum(path, record["archive_sha256"])
++    stream, s = open_regular(path)
++    with stream:
++        if identity(s) != expected or s.st_size != record["archive_bytes"]:
++            raise ValueError("local archive changed")
++        digest = hashlib.sha256()
++        remaining = s.st_size
++        while remaining:
++            if time.monotonic() >= deadline:
++                raise TimeoutError("verification time budget exhausted")
++            data = stream.read(min(CHUNK, remaining))
++            if not data:
++                raise ValueError("truncated archive")
++            remaining -= len(data)
++            digest.update(data)
++            if time.monotonic() >= deadline:
++                raise TimeoutError("verification time budget exhausted")
++        if stream.read(1) or identity(os.fstat(stream.fileno())) != expected:
++            raise ValueError("archive changed during verification")
++    if (identity(path.lstat()) != expected or digest.hexdigest() != record["archive_sha256"]
++            or identity(marker.lstat()) != marker_before or stable_read(marker, 1024) != marker_bytes):
++        raise ValueError("local archive identity or checksum mismatch")
++
++
++def plan(directory, envelopes, policy, key, now):
++    verifier = validate_policy(policy, key)
++    if not isinstance(now, datetime) or now.tzinfo is None:
++        raise ValueError("explicit aware clock required")
++    now = now.astimezone(timezone.utc)
++    if not isinstance(envelopes, list) or len(envelopes) > MAX_ARCHIVES:
++        raise ValueError("receipt inventory exceeds bound")
++    directory = Path(os.path.abspath(directory))
++    root_id = identity(directory.lstat())
++    before = inventory(directory)
++    if any(when > now for when, _ in before.values()):
++        raise ValueError("future archive inventory is not trustworthy")
++    # Keep the last completed generation even if more recent interrupted or
++    # unreceipted files would otherwise crowd it out of newest-N retention.
++    completion = directory / "last-success.json"
++    completion_before = identity(completion.lstat())
++    completion_bytes = stable_read(completion, 65536)
++    completed = json.loads(completion_bytes, object_pairs_hook=pairs, parse_constant=reject_constant)
++    if not isinstance(completed, dict):
++        raise ValueError("invalid local completion record")
++    last = completed.get("archive")
++    created = archive_clock(last)
++    if last not in before or type(completed.get("size_bytes")) is not int or completed["size_bytes"] != before[last][1][2] or not digest_valid(completed.get("sha256")):
++        raise ValueError("missing or changed last successful archive")
++    clock = completed.get("completed_at")
++    if not isinstance(clock, str):
++        raise ValueError("missing completion clock")
++    completed_at = datetime.fromisoformat(clock.replace("Z","+00:00"))
++    if completed_at.tzinfo is None or not created <= completed_at <= now:
++        raise ValueError("invalid local completion clock")
++    if "schema_version" in completed:
++        ident = before[last][1]
++        expected_local = {"device": ident[0], "inode": ident[1], "mtime_ns": ident[3], "ctime_ns": ident[4]}
++        if (type(completed["schema_version"]) is not int or completed["schema_version"] != 2
++                or not isinstance(completed.get("archive_identity"), dict)
++                or any(type(v) is not int for v in completed["archive_identity"].values())
++                or completed["archive_identity"] != expected_local):
++            raise ValueError("invalid bound local completion receipt")
++    elif "archive_identity" in completed:
++        raise ValueError("unversioned local completion identity")
++    last_marker, last_marker_id, last_marker_bytes = local_checksum(directory/last, completed["sha256"])
++    receipts, versions, seen = {}, set(), set()
++    invalid = {}
++    for envelope in envelopes:
++        # An unbound/malformed envelope is not safe to silently ignore.
++        raw = envelope.get("receipt") if isinstance(envelope, dict) else None
++        name = raw.get("archive") if isinstance(raw, dict) else None
++        archive_clock(name)
++        if name in seen:
++            raise ValueError("duplicate receipt for local archive")
++        seen.add(name)
++        try:
++            r = verify_receipt(envelope, verifier, policy, now)
++        except ValueError as exc:
++            invalid[name] = str(exc)
++            continue
++        if r["object_version"] in versions:
++            raise ValueError("remote object version reused in receipt inventory")
++        versions.add(r["object_version"])
++        receipts[name] = r
++    ordered = sorted(before, key=lambda n: before[n][0], reverse=True)
++    protected = set(ordered[:policy["keep_latest"]]) | {last}
++    scanned_bytes, deadline = 0, time.monotonic() + policy["max_verify_seconds"]
++    rows = []
++    for name in ordered:
++        when, ident = before[name]
++        reason = "RETAIN_NO_SIGNED_RECEIPT"
++        r = receipts.get(name)
++        if name == last:
++            reason = "RETAIN_LAST_COMPLETED"
++        elif name in protected:
++            reason = "RETAIN_NEWEST"
++        elif (now - when).total_seconds() < policy["min_age_seconds"]:
++            reason = "RETAIN_MINIMUM_AGE"
++        elif name in invalid:
++            reason = "RETAIN_INVALID_RECEIPT"
++        elif r is not None:
++            if ident[2] != r["archive_bytes"]:
++                reason = "RETAIN_SOURCE_SIZE_MISMATCH"
++            elif scanned_bytes + ident[2] > policy["max_verify_bytes"] or time.monotonic() >= deadline:
++                reason = "RETAIN_VERIFICATION_BUDGET"
++            else:
++                scanned_bytes += ident[2]
++                try:
++                    local_hash(directory/name, r, ident, deadline)
++                    reason = "REVIEW_VERIFIED_LOGICAL_COPY"
++                except TimeoutError:
++                    reason = "RETAIN_VERIFICATION_BUDGET"
++                except (ValueError, OSError):
++                    reason = "RETAIN_SOURCE_UNVERIFIED"
++        rows.append({"archive": name, "bytes": ident[2], "status": reason})
++    # A receipt is historical evidence; don't issue any hint if the local
++    # generation inventory moved during this review. No file is changed.
++    if (inventory(directory) != before or identity(directory.lstat()) != root_id
++            or identity(completion.lstat()) != completion_before
++            or stable_read(completion, 65536) != completion_bytes
++            or identity(last_marker.lstat()) != last_marker_id
++            or stable_read(last_marker, 1024) != last_marker_bytes):
++        raise ValueError("archive inventory changed during review")
++    eligible = [r for r in rows if r["status"] == "REVIEW_VERIFIED_LOGICAL_COPY"]
++    return {"status": "REVIEW_ONLY_NOT_AUTHORIZATION", "archive_count": len(rows),
++            "review_candidate_count": len(eligible), "review_candidate_logical_bytes": sum(r["bytes"] for r in eligible),
++            "verification_budget_bytes_used": scanned_bytes, "physical_wal_scope": "UNSUPPORTED_RETAIN",
++            "live_remote_verified_by_this_tool": False, "rows": rows}
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("--directory", type=Path, required=True)
++    ap.add_argument("--trusted-policy", type=Path, required=True)
++    ap.add_argument("--verifier-public-key", type=Path, required=True)
++    ap.add_argument("--receipts", type=Path, required=True)
++    args = ap.parse_args()
++    try:
++        result = plan(args.directory, read_json(args.receipts), read_json(args.trusted_policy),
++                      stable_read(args.verifier_public_key, 32), datetime.now(timezone.utc))
++    except (ValueError, OSError, OverflowError, RecursionError):
++        print(json.dumps({"status": "RETAIN_ALL_INVALID_OR_CHANGED_INPUT", "review_candidate_count": 0}))
++        return 2
++    print(json.dumps(result, indent=2))
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+--- /dev/null
++++ b/deploy/vps/isolated-logical-retention-rehearsal.py
+@@ -0,0 +1,103 @@
++#!/usr/bin/env python3
++"""Synthetic logical retention rehearsal; no remote repository or live data.
++
++Accepts only an explicitly selected PostgreSQL binary directory. Uses private
++generated loopback clusters and a separate *local* encrypted repository
++simulation. Signs evidence only with an ephemeral synthetic verifier.
++"""
++from pathlib import Path
++from datetime import datetime, timezone, timedelta
++import argparse, importlib.util, os, hashlib, json, shutil, time, sys, subprocess
++from cryptography.hazmat.primitives.ciphers.aead import AESGCM
++from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
++from cryptography.exceptions import InvalidTag
++
++def module(name,file):
++    spec=importlib.util.spec_from_file_location(name,file);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
++def main():
++    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--pg-bin',required=True);args=parser.parse_args()
++    candidate=Path(__file__).resolve().parents[2]
++    recovery=module('recovery',candidate/'deploy/vps/isolated-recovery-rehearsal.py')
++    planner=module('planner',candidate/'deploy/vps/backup-retention-review.py')
++    health=module('health',candidate/'backend/services/backup_health.py')
++    lab=recovery.Lab(args.pg_bin);result=None
++    def sha(b):return hashlib.sha256(b).hexdigest()
++    def stamp(d):return d.strftime('%Y-%m-%dT%H:%M:%SZ')
++    try:
++        d=lab.root/'archives';d.mkdir(mode=0o700)
++        repo=lab.root/'simulated-repository';repo.mkdir(mode=0o700)
++        s=lab.init('source');port=lab.port();lab.start(s,port)
++        lab.sql(port,"create table fixture_ledger(id integer primary key, qty integer, floor numeric(10,2)); insert into fixture_ledger values(1,8,2.10),(2,3,2.20); create table fixture_payload(id integer primary key,body text); insert into fixture_payload select i,md5(i::text)||md5((i*31)::text) from generate_series(1,20000)i")
++        files=[]
++        for day in (20,21,22):
++            p=d/f'case-capital-202612{day}T031000Z.dump'
++            lab.run('pg_dump','--format=custom','--no-owner','-h','127.0.0.1','-p',port,'-U','fixture','-d','postgres','-f',p,timeout=30)
++            Path(str(p)+'.sha256').write_text(sha(p.read_bytes())+'  '+p.name+'\n')
++            files.append(p)
++        health.record_success(files[-1])
++        target=files[0];plaintext=target.read_bytes();digest=sha(plaintext)
++        key=AESGCM.generate_key(bit_length=256);nonce=os.urandom(12);aad=target.name.encode()
++        obj=repo/'synthetic-immutable-version-1';obj.write_bytes(nonce+AESGCM(key).encrypt(nonce,plaintext,aad))
++        # Actual authenticated download/decrypt from a local simulation only.
++        downloaded=obj.read_bytes()
++        verified=AESGCM(key).decrypt(downloaded[:12],downloaded[12:],aad)
++        assert sha(verified)==digest and verified==plaintext
++        bad=bytearray(downloaded);bad[-1]^=1
++        try:AESGCM(key).decrypt(bytes(bad[:12]),bytes(bad[12:]),aad)
++        except InvalidTag:tamper_refused=True
++        else:raise RuntimeError('corrupt object authenticated')
++        restored=repo/'restored.dump';restored.write_bytes(verified)
++        dest=lab.init('restore');rp=lab.port();lab.start(dest,rp)
++        t=time.monotonic()
++        lab.run('pg_restore','--exit-on-error','--no-owner','-h','127.0.0.1','-p',rp,'-U','fixture','-d','postgres',restored,timeout=40)
++        restore_seconds=time.monotonic()-t
++        ledger=lab.sql(rp,"select count(*)||':'||sum(qty)||':'||min(floor) from fixture_ledger")
++        payload=lab.sql(rp,"select count(*) from fixture_payload")
++        schema=lab.sql(rp,"select count(*) from information_schema.tables where table_schema='public' and table_name in ('fixture_ledger','fixture_payload')")
++        assert (ledger,payload,schema)==('2:11:2.10','20000','2')
++        signer=Ed25519PrivateKey.generate();pub=signer.public_key().public_bytes_raw()
++        policy={'source_id':'synthetic-source','source_failure_domain':'synthetic-local-root',
++                'remote_repository':'synthetic-repo','remote_failure_domain':'simulated-other',
++                'verifier_key_sha256':sha(pub),'keep_latest':2,'min_age_seconds':3600,
++                'max_receipt_age_seconds':86400,'max_verify_bytes':len(plaintext)*2,'max_verify_seconds':10}
++        now=datetime.now(timezone.utc).replace(microsecond=0)+timedelta(seconds=1)
++        r={'schema_version':1,'scope':'logical_full','archive':target.name,**{k:policy[k] for k in ('source_id','source_failure_domain','remote_repository','remote_failure_domain')},
++           'object_version':'synthetic-immutable-version-1','archive_sha256':digest,'archive_bytes':len(plaintext),
++           'ciphertext_sha256':sha(downloaded),'restored_sha256':sha(restored.read_bytes()),'copied_at':stamp(now),'restored_at':stamp(now),'checked_at':stamp(now),
++           'restore_exit_code':0,'checks':{'schema':True,'row_counts':True,'representative_invariants':True},
++           'dependencies':[],'object_version_verified':True,'authenticated_decryption':True}
++        envelope={'receipt':r,'signature':signer.sign(planner.canonical(r)).hex()}
++        before={p.name:sha(p.read_bytes()) for p in d.iterdir()}
++        t=time.monotonic();plan=planner.plan(d,[envelope],policy,pub,now);plan_seconds=time.monotonic()-t
++        assert plan['review_candidate_count']==1 and plan['review_candidate_logical_bytes']==len(plaintext)
++        assert {p.name:sha(p.read_bytes()) for p in d.iterdir()}==before
++        # Exercise the public CLI with bounded actual signed inputs too.
++        policy_path=repo/'policy.json';policy_path.write_text(json.dumps(policy))
++        public_path=repo/'verifier.raw';public_path.write_bytes(pub)
++        receipt_path=repo/'receipts.json';receipt_path.write_text(json.dumps([envelope]))
++        time.sleep(max(0,(now-datetime.now(timezone.utc)).total_seconds())+.02)
++        cli=subprocess.run([sys.executable,str(candidate/'deploy/vps/backup-retention-review.py'),'--directory',str(d),'--trusted-policy',str(policy_path),'--verifier-public-key',str(public_path),'--receipts',str(receipt_path)],env=lab.env,capture_output=True,text=True,timeout=10)
++        assert cli.returncode==0 and json.loads(cli.stdout)['review_candidate_count']==1
++        assert {p.name:sha(p.read_bytes()) for p in d.iterdir()}==before
++        tampered=json.loads(json.dumps(envelope));tampered['receipt']['ciphertext_sha256']='0'*64
++        invalid=planner.plan(d,[tampered],policy,pub,now);assert invalid['review_candidate_count']==0
++        # Real existing local archive bytes replaced with a same-size alteration in this synthetic lab only.
++        badsource=bytearray(plaintext);badsource[-1]^=1;target.write_bytes(badsource)
++        invalid_source=planner.plan(d,[envelope],policy,pub,now);assert invalid_source['review_candidate_count']==0
++        result={'scope':'local synthetic PostgreSQL16.11; separate local simulation, NOT actual offhost storage',
++                'actual_backups':len(files),'actual_restores':1,'plaintext_bytes':len(plaintext),'encrypted_bytes':len(downloaded),
++                'restored_ledger':ledger,'restored_payload_rows':int(payload),'restored_schema_tables':int(schema),
++                'restore_seconds':round(restore_seconds,5),'plan_seconds':round(plan_seconds,5),
++                'review_candidates':plan['review_candidate_count'],'cli_review_candidates':json.loads(cli.stdout)['review_candidate_count'],'protected_newest':2,'tampered_ciphertext_refused':tamper_refused,
++                'tampered_signed_receipt_candidates':invalid['review_candidate_count'],'same_size_changed_source_candidates':invalid_source['review_candidate_count'],
++                'originals_unchanged_by_planner':True}
++    finally:
++        stopped=lab.stop_all()
++        if not all(x['stopped'] for x in stopped):raise RuntimeError('lab cleanup unverified')
++        if result:result['clusters_stopped']=len(stopped)
++        shutil.rmtree(lab.root)
++    print(json.dumps(result,indent=2))
++
++
++if __name__ == "__main__":
++    main()
