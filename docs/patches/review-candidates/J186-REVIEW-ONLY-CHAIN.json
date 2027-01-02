@@ -1,0 +1,31 @@
+{
+  "status": "REVIEW_ONLY_NOT_DEPLOYED",
+  "id": "J186",
+  "base": "J185",
+  "base_manifest_sha256": "755e6683a78c9365fcef68c0653d19e21e8648a28685bc3219f16a53aaee2734",
+  "result_manifest_sha256": "03b18b3b630870f702593ae6e1eb86aba9c8623070683f914d0e4c1064849252",
+  "source_paths": 1090,
+  "patch": {
+    "path": "docs/patches/review-candidates/CCTT_J186_Logical_Restore_Retention_Review_ONLY.patch",
+    "commit": "4601f1efa7b1996f3a88c81308054170efb1646c",
+    "blob": "ffd23c42586a1dbc35594e841a40c649fce533fa",
+    "sha256": "1aa476cfe1c3c738b69d89e52e62c67db1fa65e14e99a736828e660a4df5e2fa",
+    "bytes": 42177
+  },
+  "handoff": {
+    "path": "docs/patches/review-candidates/CCTT_J186_Logical_Restore_Retention_Review_Handoff.md",
+    "commit": "116171c330e086d19d576a8928695e8c485ca6d8",
+    "blob": "217e05195d8e364546d851c4ba82554ff8cc083d"
+  },
+  "tests": {
+    "backend_pass": 6309,
+    "focused_pass": 43,
+    "frontend_inherited": 1696,
+    "actual_pg_backup_runs": 3,
+    "actual_restores": 1,
+    "actual_signed_receipt_cli_verified": true,
+    "actual_offhost_verified": false
+  },
+  "main_unchanged": "e1912bf355d35ea90cb60c1aa492509fa64229f4",
+  "production_changes": false
+}
