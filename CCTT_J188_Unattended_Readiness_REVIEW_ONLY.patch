@@ -1,0 +1,276 @@
+--- a/backend/services/public_execution.py
++++ b/backend/services/public_execution.py
+@@ -3487,18 +3487,40 @@
+ 
+ 
+ async def reconciliation_health(max_age_seconds: int = 900) -> dict[str, Any]:
+-    state = await get_db().bot_state.find_one({"_id": "public_reconciliation"}, {"_id": 0}) or {}
+-    checked_at = state.get("last_success_at")
++    try:
++        state = await get_db().bot_state.find_one({"_id": "public_reconciliation"}, {"_id": 0})
++    except Exception:
++        return {"ok": False, "entry_ok": False, "reason": "public_reconciliation_state_unavailable"}
++    if state is not None and not isinstance(state, dict):
++        return {"ok": False, "entry_ok": False, "reason": "public_reconciliation_state_unavailable"}
++    checked_at = (state or {}).get("last_success_at")
+     if not checked_at:
+         return {"ok": False, "reason": "public_reconciliation_not_initialized"}
+     try:
+         parsed = datetime.fromisoformat(str(checked_at).replace("Z", "+00:00"))
+-        age = max(0, int((datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds()))
+-    except (TypeError, ValueError):
+-        return {"ok": False, "reason": "public_reconciliation_timestamp_invalid"}
+-    if age > max_age_seconds:
++        if parsed.tzinfo is None:
++            raise ValueError
++        elapsed = (datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds()
++        if elapsed < 0:
++            raise ValueError
++        age = int(elapsed)
++    except (TypeError, ValueError, OverflowError):
++        return {"ok": False, "entry_ok": False, "reason": "public_reconciliation_timestamp_invalid"}
++    if elapsed > max_age_seconds:
+         return {"ok": False, "reason": "public_reconciliation_stale", "age_seconds": age}
+-    coverage = await protection_coverage()
++    try:
++        coverage = await protection_coverage()
++        keys = ("filled_open", "protected_open", "unprotected_open", "monitored_exit_only_open",
++                "legacy_unmanaged_open", "managed_unresolved_unprotected_open", "unresolved_unprotected_open")
++        if (not isinstance(coverage, dict)
++                or any(type(coverage.get(k)) is not int or coverage[k] < 0 for k in keys)
++                or coverage["filled_open"] != coverage["protected_open"] + coverage["unprotected_open"]
++                or any(coverage[k] > coverage["unprotected_open"] for k in keys[3:])
++                or not isinstance(coverage.get("unprotected"), list)):
++            raise ValueError
++    except Exception:
++        return {"ok": False, "entry_ok": False, "reason": "public_protection_coverage_unverified",
++                "age_seconds": age, "last_success_at": checked_at}
+     if coverage["unprotected_open"]:
+         # Imported broker positions predate the terminal's decision ledger. They
+         # remain visibly unmanaged, but must not make unrelated new PM entries
+@@ -3567,7 +3589,9 @@
+             "protective_submission_pending": 1,
+             "protective_poll_unverified": 1,
+         },
+-    ).to_list(500)
++    ).to_list(501)
++    if not isinstance(rows, list) or len(rows) > 500:
++        raise RuntimeError("public_protection_coverage_limit_exceeded")
+     unprotected = []
+     broker_protected = 0
+     monitored_protected = 0
+--- a/backend/services/readiness.py
++++ b/backend/services/readiness.py
+@@ -39,25 +39,37 @@
+     return raw.strip().lower() in {"1", "true", "yes", "on"}
+ 
+ 
++_DECISION_CHECKS = {"data_truth", "system_gate", "equity_gate", "options_gate"}
++
++
++def _check_result(name: str, data: Any, *, blocks: bool = True) -> dict[str, Any]:
++    # Transport success is not a trading-readiness decision. Missing/malformed
++    # evidence must never default to True, and WATCH cannot become PASS.
++    detail = data if isinstance(data, dict) else {"ok": False, "reason": "invalid_check_receipt"}
++    ok = isinstance(data, dict) and data.get("ok") is True
++    decision = data.get("decision") if isinstance(data, dict) else None
++    if name in _DECISION_CHECKS:
++        ok = ok and decision in ("PASS", "WATCH")
++    warned = ok and (decision == "WATCH" or
++                    (name == "public_reconciliation" and (bool(data.get("warning")) or bool(data.get("warnings")))))
++    status = "WATCH" if warned else _status(ok) if blocks else _status(True, warning=not ok)
++    return {"name": name, "status": status, "blocks": blocks, "detail": detail}
++
++
+ async def _safe_check(name: str, coro, *, blocks: bool = True) -> dict[str, Any]:
+     try:
+         data = await asyncio.wait_for(coro, timeout=READINESS_TIMEOUT_SECONDS)
+-        ok = bool(data.get("ok", True)) if isinstance(data, dict) else bool(data)
+-        return {"name": name, "status": _status(ok) if blocks else _status(True, warning=not ok), "blocks": blocks, "detail": data}
++        return _check_result(name, data, blocks=blocks)
+     except Exception as exc:
+-        return {
+-            "name": name,
+-            "status": "BLOCK" if blocks else "WATCH",
+-            "blocks": blocks,
+-            "detail": {"ok": False, "reason": exc.__class__.__name__, "message": str(exc)[:220]},
+-        }
++        return {"name": name, "status": "BLOCK" if blocks else "WATCH", "blocks": blocks,
++                "detail": {"ok": False, "reason": exc.__class__.__name__}}
+ 
+ 
+ async def _database_check() -> dict[str, Any]:
+     from . import postgres_store
+     state = await postgres_store.status()
+-    if not state.get("ready"):
+-        return {"ok": False, "backend": "postgres", "reason": state.get("last_error") or "postgres_unavailable"}
++    if not isinstance(state, dict) or state.get("ready") is not True:
++        return {"ok": False, "backend": "postgres", "reason": (state.get("last_error") if isinstance(state, dict) else None) or "postgres_unavailable"}
+     return {"ok": True, "backend": "postgres", "schema_ready": state.get("schema_ready")}
+ 
+ 
+@@ -92,18 +104,32 @@
+ async def run(force_refresh: bool = False, persist: bool = True) -> dict[str, Any]:
+     from . import data_quality, data_truth, execution_gate
+ 
+-    truth = await data_truth.overview(force_refresh=force_refresh, persist=False)
++    truth_check = await _safe_check("data_truth", data_truth.overview(force_refresh=force_refresh, persist=False))
++    truth = truth_check["detail"]
++    truth_valid = isinstance(truth, dict) and truth.get("ok") is True and truth.get("decision") in ("PASS", "WATCH", "BLOCK")
+     checks = [
+         await _safe_check("database", _database_check()),
+         await _safe_check("data_quality", data_quality.overview(force_refresh=force_refresh, record_event=False), blocks=False),
+-        await _safe_check("data_truth", asyncio.sleep(0, result=truth)),
+-        await _safe_check("system_gate", execution_gate.check(scope="system", truth=truth, record=False)),
+-        await _safe_check("equity_gate", execution_gate.check(scope="equity", truth=truth, record=False), blocks=False),
+-        await _safe_check("options_gate", execution_gate.check(scope="options", truth=truth, record=False), blocks=False),
++        truth_check,
++    ]
++    for scope, blocks in (("system", True), ("equity", False), ("options", False)):
++        if truth_valid:
++            checks.append(await _safe_check(scope + "_gate", execution_gate.check(scope=scope, truth=truth, record=False), blocks=blocks))
++        else:
++            # Calling gate with missing truth would cause its own refresh.
++            checks.append(_check_result(scope + "_gate", {"ok": False, "reason": "data_truth_unverified"}, blocks=blocks))
++    execution = truth.get("execution") if truth_valid and isinstance(truth.get("execution"), dict) else {}
++    # Saved reconciliation coverage is a diagnostic, not an authorization or
++    # additional live broker call. Keep routing exceptions visible without
++    # modifying actual entry/exit policy.
++    if execution.get("equity_broker") == "public":
++        from . import public_execution
++        checks.append(await _safe_check("public_reconciliation", public_execution.reconciliation_health()))
++    checks.extend([
+         await _safe_check("equity_account", _equity_account_check(), blocks=False),
+         await _safe_check("options_account", _options_account_check(), blocks=False),
+         await _safe_check("options_mark_audit", _latest_options_mark_audit(), blocks=False),
+-    ]
++    ])
+     try:
+         from . import public_api
+ 
+@@ -133,7 +159,7 @@
+         "score": score,
+         "generated_at": _now_iso(),
+         "mode": os.environ.get("APP_ENV", "local"),
+-        "execution": truth.get("execution") or {},
++        "execution": execution,
+         "checks": checks,
+         "blockers": [{"name": c["name"], "detail": c.get("detail")} for c in blockers],
+         "warnings": [{"name": c["name"], "detail": c.get("detail")} for c in warnings],
+--- /dev/null
++++ b/backend/tests/test_unattended_readiness_j188.py
+@@ -0,0 +1,114 @@
++from datetime import datetime,timezone,timedelta
++from types import SimpleNamespace
++import asyncio
++import pytest
++
++from services import readiness, public_execution as pe
++
++def clock(delta=0):
++    return (datetime.now(timezone.utc)+timedelta(seconds=delta)).isoformat()
++
++class State:
++    def __init__(self,row):self.row=row
++    async def find_one(self,*args,**kwargs):return self.row
++
++def state(monkeypatch,stamp):
++    monkeypatch.setattr(pe,"get_db",lambda:SimpleNamespace(bot_state=State({"last_success_at":stamp})))
++
++def complete():
++    return {"filled_open":0,"protected_open":0,"unprotected_open":0,"monitored_exit_only_open":0,
++            "legacy_unmanaged_open":0,"managed_unresolved_unprotected_open":0,"unresolved_unprotected_open":0,"unprotected":[]}
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("stamp",[lambda:clock(600),lambda:datetime.now().isoformat(),lambda:"invalid"])
++async def test_reconciliation_rejects_untrusted_clocks_before_coverage(monkeypatch,stamp):
++    state(monkeypatch,stamp())
++    async def never():pytest.fail("unknown reconciliation must not yield protected coverage")
++    monkeypatch.setattr(pe,"protection_coverage",never)
++    result=await pe.reconciliation_health()
++    assert result["ok"] is False and result.get("entry_ok",False) is False
++    assert result["reason"]=="public_reconciliation_timestamp_invalid"
++
++@pytest.mark.asyncio
++async def test_valid_clock_and_observed_empty_is_not_a_false_block(monkeypatch):
++    state(monkeypatch,clock(-1))
++    async def coverage():return complete()
++    monkeypatch.setattr(pe,"protection_coverage",coverage)
++    result=await pe.reconciliation_health()
++    assert result["ok"] is True and result["entry_ok"] is True and result["filled_open"]==0
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("mut",[
++    lambda c:c.update(unprotected_open=None),lambda c:c.update(unprotected_open=False),
++    lambda c:c.update(filled_open=1),lambda c:c.pop("managed_unresolved_unprotected_open"),
++    lambda c:c.update(unprotected_open=-1),
++])
++async def test_incomplete_or_contradictory_coverage_does_not_clear_readiness(monkeypatch,mut):
++    state(monkeypatch,clock(-1));c=complete();mut(c)
++    async def coverage():return c
++    monkeypatch.setattr(pe,"protection_coverage",coverage)
++    r=await pe.reconciliation_health()
++    assert r["ok"] is False and not r.get("entry_ok") and r["reason"]=="public_protection_coverage_unverified"
++
++@pytest.mark.asyncio
++async def test_overflow_is_not_reported_as_complete(monkeypatch):
++    class Cursor:
++        async def to_list(self,n):return [{"ticker":"FIX","qty_remaining":1} for _ in range(min(n,501))]
++    class Trades:
++        def find(self,*a,**kw):return Cursor()
++    monkeypatch.setattr(pe,"get_db",lambda:SimpleNamespace(tf_trades=Trades()))
++    with pytest.raises(RuntimeError,match="coverage_limit"):
++        await pe.protection_coverage()
++
++@pytest.mark.asyncio
++async def test_state_or_coverage_outage_fail_closed(monkeypatch):
++    class Bad:
++        async def find_one(self,*a,**kw):raise OSError("fixture")
++    monkeypatch.setattr(pe,"get_db",lambda:SimpleNamespace(bot_state=Bad()))
++    assert (await pe.reconciliation_health())["ok"] is False
++    state(monkeypatch,clock(-1))
++    async def bad():raise OSError("fixture")
++    monkeypatch.setattr(pe,"protection_coverage",bad)
++    assert (await pe.reconciliation_health())["ok"] is False
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("data,expected",[
++    ({}, "BLOCK"),({"ok":"true"},"BLOCK"),({"ok":1},"BLOCK"),
++    ({"ok":True,"decision":"WATCH"},"WATCH"),({"ok":True,"decision":"BLOCK"},"BLOCK"),
++    ({"ok":True,"decision":"UNKNOWN"},"BLOCK"),({"ok":True,"decision":"PASS"},"PASS"),
++])
++async def test_readiness_requires_explicit_typed_success_and_decision(data,expected):
++    result=await readiness._safe_check("system_gate",asyncio.sleep(0,result=data))
++    assert result["status"]==expected
++
++@pytest.mark.asyncio
++async def test_truth_failure_returns_report_not_refreshing_gates(monkeypatch):
++    from services import data_quality,data_truth,execution_gate,public_api
++    async def truth(**kw):raise OSError("fixture")
++    async def never(**kw):pytest.fail("invalid truth must not invoke dependent gate")
++    async def good(*args,**kwargs):return {"ok":True}
++    monkeypatch.setattr(data_truth,"overview",truth);monkeypatch.setattr(execution_gate,"check",never)
++    monkeypatch.setattr(data_quality,"overview",good);monkeypatch.setattr(public_api,"status",good)
++    for name in ("_database_check","_equity_account_check","_options_account_check","_latest_options_mark_audit"):
++        monkeypatch.setattr(readiness,name,good)
++    monkeypatch.setenv("ENABLE_SCHEDULER","true")
++    r=await readiness.run(persist=False)
++    assert r["decision"]=="BLOCK" and not r["ok"]
++    assert any(x["name"]=="data_truth" for x in r["blockers"])
++
++@pytest.mark.asyncio
++async def test_public_reconciliation_visible_in_unattended_readiness(monkeypatch):
++    from services import data_quality,data_truth,execution_gate,public_api
++    async def truth(**kw):return {"ok":True,"decision":"PASS","execution":{"equity_broker":"public"}}
++    async def gate(**kw):return {"ok":True,"decision":"PASS"}
++    async def good(*args,**kw):return {"ok":True}
++    async def bad():return {"ok":False,"entry_ok":True,"reason":"public_existing_positions_monitor_stale"}
++    monkeypatch.setattr(data_truth,"overview",truth);monkeypatch.setattr(execution_gate,"check",gate)
++    monkeypatch.setattr(data_quality,"overview",good);monkeypatch.setattr(public_api,"status",good)
++    monkeypatch.setattr(pe,"reconciliation_health",bad)
++    for name in ("_database_check","_equity_account_check","_options_account_check","_latest_options_mark_audit"):
++        monkeypatch.setattr(readiness,name,good)
++    monkeypatch.setenv("ENABLE_SCHEDULER","true")
++    r=await readiness.run(persist=False)
++    assert r["decision"]!="READY" and not r["ok"]
++    assert any(c["name"]=="public_reconciliation" and c["status"]!="PASS" for c in r["checks"])
