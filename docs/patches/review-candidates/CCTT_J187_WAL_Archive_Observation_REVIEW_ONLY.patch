@@ -1,0 +1,435 @@
+--- /dev/null
++++ b/backend/tests/test_wal_archive_observation_j187.py
+@@ -0,0 +1,144 @@
++"""Bounded read-only metadata tests; no real cluster or provider consulted."""
++from datetime import datetime, timezone, timedelta
++import importlib.util
++import json
++import os
++from pathlib import Path
++import subprocess
++import sys
++
++import pytest
++
++SCRIPT=Path(__file__).parents[2]/"deploy/vps/resource-snapshot.py"
++spec=importlib.util.spec_from_file_location("resource_wal",SCRIPT)
++resource=importlib.util.module_from_spec(spec);spec.loader.exec_module(resource)
++NOW=datetime(2027,1,2,4,0,tzinfo=timezone.utc)
++W1="000000010000000000000001"
++W2="000000010000000000000002"
++pytestmark=pytest.mark.skipif(os.name!="posix",reason="POSIX WAL metadata probe")
++
++
++@pytest.fixture
++def cluster(tmp_path):
++    d=tmp_path/"pg";d.mkdir()
++    (d/"PG_VERSION").write_text("16\n")
++    status=d/"pg_wal/archive_status";status.mkdir(parents=True)
++    return d,status
++
++
++def create(cluster,name,kind="ready",size=64,age=20):
++    d,status=cluster
++    (d/"pg_wal"/name).write_bytes(b"x"*size)
++    p=status/(name+"."+kind);p.touch()
++    at=(NOW-timedelta(seconds=age)).timestamp()
++    os.utime(p,(at,at))
++    return p
++
++
++def probe(cluster,**extra):
++    return resource.wal_archive_observation(cluster[0],now=NOW,**extra)
++
++
++def test_unconfigured_and_missing_are_not_zero(tmp_path):
++    assert resource.wal_archive_observation(None)["status"]=="NOT_REQUESTED"
++    r=resource.wal_archive_observation(tmp_path/"missing")
++    assert r["status"]=="UNVERIFIED" and r["ready_count"] is None
++    assert r["archive_mode"]==r["archive_destination"]=="UNVERIFIED"
++
++
++def test_complete_empty_markers_do_not_mean_remote_health(cluster):
++    r=probe(cluster)
++    assert r["status"]=="NO_READY_MARKERS_OBSERVED" and r["ready_count"]==0 and r["ready_logical_bytes"]==0
++    assert r["archive_mode"]==r["archive_destination"]==r["offhost_recovery"]=="UNVERIFIED"
++
++
++def test_pending_and_done_counts_and_real_matched_bytes(cluster):
++    create(cluster,W1,size=64,age=350)
++    create(cluster,W2,size=32,age=10)
++    create(cluster,"000000010000000000000003",kind="done",size=512)
++    before={p.name:(p.stat().st_size,p.stat().st_mtime_ns) for p in cluster[1].iterdir()}
++    r=probe(cluster);assert r["status"]=="READY_BACKLOG" and r["ready_count"]==2 and r["done_count"]==1
++    assert r["ready_logical_bytes"]==96 and r["oldest_ready_age_seconds"]==350 and r["aged_ready_advisory"] is True
++    assert r["wal_capacity"]["path_scope"]=="EXPLICIT_PG_WAL_PATH"
++    assert before=={p.name:(p.stat().st_size,p.stat().st_mtime_ns) for p in cluster[1].iterdir()}
++
++
++@pytest.mark.parametrize("name",["00000001.history","000000010000000000000001.00000001.backup",W1+".partial"])
++def test_nonstandard_valid_archive_marker_types(cluster,name):
++    create(cluster,name,size=12);r=probe(cluster)
++    assert r["ready_count"]==1 and r["ready_logical_bytes"]==12
++
++
++@pytest.mark.parametrize("mode",["unrecognized","missing_wal","symlink_marker","symlink_wal","future","fifo_marker"])
++def test_malformed_or_raced_marker_does_not_claim_exact_zero(cluster,mode):
++    d,s=cluster
++    create(cluster,W1)
++    if mode=="unrecognized":(s/"unknown.ready").touch()
++    elif mode=="missing_wal":(s/(W2+".ready")).touch()
++    elif mode=="symlink_marker":(s/(W2+".ready")).symlink_to(s/(W1+".ready"))
++    elif mode=="symlink_wal":
++        (s/(W2+".ready")).touch();(d/"pg_wal"/W2).symlink_to(d/"pg_wal"/W1)
++    elif mode=="future":create(cluster,W2,age=-30)
++    else:os.mkfifo(s/(W2+".ready"))
++    r=probe(cluster);assert r["status"]=="PARTIAL" and r["ready_count"] is None and r["ready_logical_bytes"] is None
++    assert r["observed_ready_markers"]>=1 and r["matched_ready_logical_bytes"]>=64
++
++
++def test_global_status_directory_symlink_rejected(cluster,tmp_path):
++    d,s=cluster;s.rmdir();s.symlink_to(tmp_path,target_is_directory=True)
++    r=probe(cluster);assert r["status"]=="UNVERIFIED" and r["ready_count"] is None
++
++
++def test_explicit_pg_wal_symlink_mount_is_observed(cluster,tmp_path):
++    d,s=cluster;alternate=tmp_path/"other-wal";(d/"pg_wal").rename(alternate);(d/"pg_wal").symlink_to(alternate,target_is_directory=True)
++    create((d,alternate/"archive_status"),W1,size=10)
++    r=probe(cluster);assert r["ready_count"]==1 and r["wal_capacity"]["path"]==str(alternate)
++
++
++def test_bounded_inventory_preserves_partial_counts(cluster,monkeypatch):
++    create(cluster,W1);create(cluster,W2)
++    monkeypatch.setattr(resource,"MAX_WAL_STATUS_ENTRIES",1)
++    r=probe(cluster)
++    assert r["status"]=="PARTIAL" and r["observed_ready_markers"]==1 and r["ready_count"] is None
++    assert "WAL_STATUS_INVENTORY_BOUNDED" in r["reasons"]
++
++
++def test_time_budget_stops_before_false_zero(cluster,monkeypatch):
++    create(cluster,W1)
++    ticks=iter([0,2,2,2])
++    monkeypatch.setattr(resource.time,"monotonic",lambda:next(ticks,2))
++    r=probe(cluster)
++    assert r["status"]=="PARTIAL" and r["ready_count"] is None and "WAL_STATUS_INVENTORY_BOUNDED" in r["reasons"]
++
++
++def test_changed_directory_snapshot_is_partial(cluster,monkeypatch):
++    d,s=cluster;create(cluster,W1)
++    original=resource.capacity_path
++    def change(*args,**kw):
++        (s/(W2+".done")).touch()
++        return original(*args,**kw)
++    monkeypatch.setattr(resource,"capacity_path",change)
++    r=probe(cluster);assert r["status"]=="PARTIAL"
++    assert "WAL_STATUS_CHANGED_DURING_OBSERVATION" in r["reasons"]
++
++
++@pytest.mark.parametrize("kind",["version_symlink","version_fifo","invalid_version","bad_clock"])
++def test_false_datadir_or_clock_unknown(cluster,tmp_path,kind):
++    d,s=cluster;p=d/"PG_VERSION"
++    if kind=="version_symlink":p.unlink();p.symlink_to(tmp_path/"absent")
++    elif kind=="version_fifo":p.unlink();os.mkfifo(p)
++    elif kind=="invalid_version":p.write_text("invalid")
++    if kind=="bad_clock":r=resource.wal_archive_observation(d,now=datetime(2027,1,2))
++    else:r=probe(cluster)
++    assert r["status"]=="UNVERIFIED" and r["ready_count"] is None
++
++
++def test_explicit_cli_joins_existing_resource_receipt_without_systemctl(cluster,tmp_path):
++    marker=create(cluster,W1,age=0)
++    os.utime(marker,None)
++    stub=tmp_path/"systemctl";stub.write_text("#!/bin/sh\nexit 77\n");stub.chmod(0o700)
++    p=subprocess.run([sys.executable,str(SCRIPT),"--capacity-only","--wal-data-dir",str(cluster[0])],
++                     env={"PATH":str(tmp_path)},capture_output=True,text=True,timeout=10,check=True)
++    r=json.loads(p.stdout)
++    assert r["wal_archive"]["ready_count"]==1 and r["wal_archive"]["archive_destination"]=="UNVERIFIED"
++    assert r["terminal_service_status"]=="NOT_REQUESTED" and r["capacity"]["read_only"] is True
+--- a/deploy/vps/OFFHOST_RECOVERY_PLAN.md
++++ b/deploy/vps/OFFHOST_RECOVERY_PLAN.md
+@@ -117,3 +117,53 @@
+ with an ephemeral key and runs the same planner and CLI, then demonstrates
+ refusal of ciphertext tampering, signed metadata tampering and a same-size
+ source change. Only its own generated lab data is removed at cleanup.
++
++## Local WAL backlog visibility (J187 review only)
++
++The existing independent resource-snapshot job can optionally observe local
++PostgreSQL archive-status markers using an explicitly operator-confirmed data
++directory:
++
++```bash
++python deploy/vps/resource-snapshot.py --capacity-only --wal-data-dir /operator/verified/postgres/data
++```
++
++Without that explicit path it returns NOT_REQUESTED for WAL; it does not
++search for clusters or assume the default PostgreSQL parent is the data
++directory. An explicitly validated data directory with PostgreSQL's regular
++version marker may have a separate symlinked WAL filesystem. The monitor
++measures its actual containing device and free capacity, without summing
++shared mounts. The archive-status directory itself must be a real directory.
++
++The probe scans at most 4,096 entries within a cooperative half-second budget,
++matches known PostgreSQL WAL/history/backup/partial marker formats, and
++checks regular ready/done marker and source WAL metadata without reading WAL
++contents. It returns complete ready/done counts and matched logical bytes
++only where the observed inventory is complete; malformed, future, missing,
++racing or truncated snapshots produce PARTIAL and explicit lower-bound
++observations, never false exact zero. Aged ready markers (five-minute
++descriptive threshold) and actual WAL mount pressure are separate evidence.
++The scan is not an I/O timeout, an atomic PostgreSQL view, or a measure of
++reclaimable space.
++
++Neither an observed empty queue nor a done marker verifies archive mode,
++the current remote repository, WAL-chain completeness, or recoverability;
++these fields remain UNVERIFIED. There are no additional database connections,
++provider calls, deletion, changes to archive configuration, or automatic
++trading actions. Use independent database/archive receipts and tested
++restores to corroborate this evidence before enabling production archiving.
++The existing resource service is unchanged; enabling the explicit path on a
++real host requires source/path validation and a reviewed service release.
++
++Reproduce a real local queue failure/recovery with the isolated 1 MiB-segment
++PostgreSQL rehearsal (only synthetic data):
++
++```bash
++python deploy/vps/isolated-wal-archive-observation-rehearsal.py --pg-bin /verified/postgres/bin
++```
++
++The lab runs only a private loopback cluster, correlates its actual
++pg_stat_archiver failed/archived counters to the local marker observation,
++then restores the simulated archive command's availability and observes
++queue drainage. No real backup service is contacted and the probe never
++certifies remote health.
+--- /dev/null
++++ b/deploy/vps/isolated-wal-archive-observation-rehearsal.py
+@@ -0,0 +1,66 @@
++#!/usr/bin/env python3
++"""Rehearse one real WAL archive failure and recovery in a tiny local PG lab.
++
++Only an explicit PostgreSQL binary directory is accepted. No production DB
++credentials, live data, providers or remote repositories. Generates 1 MiB WAL
++segments and stops/removes only its own private loopback fixture.
++"""
++from pathlib import Path
++import argparse, importlib.util, sys, json, shutil, time
++from datetime import datetime, timezone
++
++def module(name,p):
++    spec=importlib.util.spec_from_file_location(name,p);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
++def main():
++    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--pg-bin',required=True);args=ap.parse_args()
++    c=Path(__file__).resolve().parents[2]
++    r=module('rehearsal',c/'deploy/vps/isolated-recovery-rehearsal.py')
++    new=module('new',c/'deploy/vps/resource-snapshot.py')
++    lab=r.Lab(args.pg_bin)
++    result=None
++    try:
++        d=lab.root/'source';lab.run('initdb','-D',d,'-A','trust','-U','fixture','--no-locale','-E','UTF8','--wal-segsize=1')
++        repo=lab.root/'archive';repo.mkdir(mode=0o700);flag=lab.root/'allow-archive'
++        cmd=f"test -f {flag} && (if test -f {repo}/%f; then cmp -s %p {repo}/%f; else cp %p {repo}/%f.tmp && mv {repo}/%f.tmp {repo}/%f; fi)"
++        with (d/'postgresql.conf').open('a') as f:
++            f.write(f"\nwal_level=replica\narchive_mode=on\narchive_command='{cmd}'\nmax_wal_size='32MB'\nmin_wal_size='8MB'\narchive_timeout=0\n")
++        port=lab.port();lab.start(d,port)
++        lab.sql(port,"create table fixture_ledger(id int primary key,qty int); insert into fixture_ledger values(1,8)")
++        lab.sql(port,'select pg_switch_wal()')
++        def stats():
++            return list(map(int,lab.sql(port,"select archived_count||':'||failed_count from pg_stat_archiver").split(':')))
++        def observe():
++            return new.wal_archive_observation(d)
++        for i in range(100):
++            a,f=stats();bad=observe()
++            if f>0 and bad['ready_count'] is not None and bad['ready_count']>0:break
++            time.sleep(.1)
++        else:raise RuntimeError('synthetic failure not observed')
++        assert bad['ready_logical_bytes']>=1024**2 and bad['archive_destination']=='UNVERIFIED'
++        before_stats=stats();start=time.monotonic()
++        flag.touch()
++        lab.sql(port,"insert into fixture_ledger values(2,3); select pg_switch_wal()")
++        for _ in range(300):
++            after_stats=stats();good=observe()
++            if after_stats[0]>before_stats[0] and good['ready_count']==0:break
++            time.sleep(.1)
++        else:raise RuntimeError('synthetic archiver recovery not observed in bounded interval')
++        assert good['status']=='NO_READY_MARKERS_OBSERVED' and good['archive_destination']=='UNVERIFIED'
++        assert lab.sql(port,'select count(*)||\':\'||sum(qty) from fixture_ledger')=='2:11'
++        sizes=[p.stat().st_size for p in (d/'pg_wal').iterdir() if p.is_file()]
++        assert sum(sizes)<64*1024**2
++        t=time.perf_counter()
++        for _ in range(100):observe()
++        elapsed=(time.perf_counter()-t)*10
++        result={'scope':'actual synthetic loopback PG16.11 with 1MiB WAL; simulated archive failure and recovery only','before':{'archived':before_stats[0],'failed':before_stats[1],'ready_count':bad['ready_count'],'ready_logical_bytes':bad['ready_logical_bytes'],'status':bad['status']},
++                'after':{'archived':after_stats[0],'failed':after_stats[1],'ready_count':good['ready_count'],'status':good['status']},
++                'local_wal_logical_bytes':sum(sizes),'recovery_seconds':round(time.monotonic()-start,4),'100_calls_avg_ms':round(elapsed,5),'remote_health_certified':False}
++    finally:
++        stopped=lab.stop_all();assert all(x['stopped'] for x in stopped)
++        if result:result['clusters_stopped']=len(stopped)
++        shutil.rmtree(lab.root)
++    print(json.dumps(result,indent=2))
++
++
++if __name__ == "__main__":
++    main()
+--- a/deploy/vps/resource-snapshot.py
++++ b/deploy/vps/resource-snapshot.py
+@@ -2,6 +2,10 @@
+ """Bounded, read-only OS telemetry. Never imports terminal/broker modules."""
+ import argparse
+ import json
++import os
++import re
++import stat
++import time
+ from os import stat as _path_stat, statvfs as _path_statvfs
+ import subprocess
+ from datetime import datetime, timezone
+@@ -108,10 +112,131 @@
+             'scope_note': 'Available bytes exclude reserved blocks; percentages use used/(used + available). Device groups identify shared filesystems, never sum their capacity. Default or supplied paths are not independently verified as current PostgreSQL data or backup destinations. No provider checks or automatic actions.'}
+ 
+ 
+-def snapshot(*, capacity_only=False, app=None, postgres=None, backup=None):
++# Bounded explicit data-directory probe; never search for clusters or read WAL.
++MAX_WAL_STATUS_ENTRIES = 4096
++WAL_OBSERVATION_SECONDS = 0.5
++WAL_READY_AGE_ADVISORY_SECONDS = 300
++WAL_MARKER = re.compile(
++    r"(?P<archive>(?:[0-9A-F]{24}(?:[.]partial|[.][0-9A-F]{8}[.]backup)?|[0-9A-F]{8}[.]history))[.](?P<state>ready|done)\Z"
++)
++
++
++def _wal_unknown(status="NOT_REQUESTED", reason=None):
++    return {"status": status, "basis": "EXPLICIT_LOCAL_ARCHIVE_STATUS_METADATA_ONLY",
++            "observed_at": datetime.now(timezone.utc).isoformat(),
++            "archive_mode": "UNVERIFIED", "archive_destination": "UNVERIFIED",
++            "offhost_recovery": "UNVERIFIED", "read_only": True, "execution_effect": "none",
++            "ready_count": None, "done_count": None, "matched_ready_logical_bytes": None,
++            "ready_logical_bytes": None, "oldest_ready_age_seconds": None,
++            "inventory_complete": False, "wal_capacity": None,
++            "reasons": [] if reason is None else [reason]}
++
++
++def wal_archive_observation(data_dir, *, now=None, deadline_seconds=WAL_OBSERVATION_SECONDS):
++    """Bounded .ready/.done counts and matched WAL size, not remote health.
++
++    An empty observation must not imply archive_mode=on or remote delivery.
++    A directory scan can race PostgreSQL; partial counts are explicitly lower
++    bound observations and do not assert a complete backlog.
++    """
++    if data_dir is None:
++        return _wal_unknown()
++    out = _wal_unknown("UNVERIFIED")
++    if not isinstance(deadline_seconds, (int,float)) or isinstance(deadline_seconds,bool) or not 0 < deadline_seconds <= 5:
++        return {**out, "reasons": ["INVALID_OBSERVATION_BUDGET"]}
++    now = datetime.now(timezone.utc) if now is None else now
++    if not isinstance(now,datetime) or now.tzinfo is None:
++        return {**out, "reasons": ["UNVERIFIED_CLOCK"]}
++    out["observed_at"] = now.isoformat()
++    deadline = time.monotonic()+deadline_seconds
++    try:
++        root = Path(data_dir).resolve(strict=True)
++        if not root.is_dir():
++            raise ValueError
++        pg_version = root/"PG_VERSION"
++        # Small local version marker only; never traverse arbitrary contents.
++        fd = os.open(pg_version, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
++        with os.fdopen(fd,"rb") as stream:
++            st = os.fstat(stream.fileno())
++            if not stat.S_ISREG(st.st_mode) or not 1 <= st.st_size <= 16:
++                raise ValueError
++            if not re.fullmatch(rb"[1-9][0-9]{0,2}\n?",stream.read(17)):
++                raise ValueError
++        wal = (root/"pg_wal").resolve(strict=True)
++        status_dir = wal/"archive_status"
++        if not wal.is_dir() or status_dir.is_symlink() or not status_dir.is_dir():
++            raise ValueError
++        directory_before = status_dir.stat()
++        out["wal_capacity"] = capacity_path(str(wal),path_scope="EXPLICIT_PG_WAL_PATH")
++    except (OSError, ValueError, AttributeError, RuntimeError):
++        return {**out,"reasons":["EXPLICIT_DATADIR_OR_WAL_STATUS_UNVERIFIED"]}
++
++    ready=done=matched=0
++    oldest=None
++    reasons=set()
++    try:
++        with os.scandir(status_dir) as entries:
++            for index,entry in enumerate(entries):
++                if index >= MAX_WAL_STATUS_ENTRIES or time.monotonic() >= deadline:
++                    reasons.add("WAL_STATUS_INVENTORY_BOUNDED")
++                    break
++                match=WAL_MARKER.fullmatch(entry.name)
++                if not match:
++                    # Ignore PG temporary files only; unknown marker types
++                    # cannot establish an exact empty/complete inventory.
++                    if entry.name.endswith((".ready",".done")):
++                        reasons.add("UNRECOGNIZED_ARCHIVE_MARKER")
++                    continue
++                try:
++                    info=entry.stat(follow_symlinks=False)
++                    if not stat.S_ISREG(info.st_mode):
++                        raise ValueError
++                except (OSError,ValueError):
++                    reasons.add("WAL_STATUS_MARKER_UNVERIFIED")
++                    continue
++                if match["state"]=="done":
++                    done+=1
++                    continue
++                ready+=1
++                age=now.timestamp()-info.st_mtime
++                if age>=0:
++                    oldest=max(age,oldest if oldest is not None else age)
++                else:
++                    reasons.add("WAL_READY_CLOCK_FUTURE")
++                try:
++                    archive=(wal/match["archive"]).lstat()
++                    if not stat.S_ISREG(archive.st_mode) or archive.st_size <= 0:
++                        raise ValueError
++                    matched+=archive.st_size
++                except (OSError,ValueError):
++                    reasons.add("READY_ARCHIVE_SIZE_UNVERIFIED")
++        directory_after=status_dir.stat()
++        if ((directory_before.st_dev,directory_before.st_ino,directory_before.st_mtime_ns,directory_before.st_ctime_ns)
++                !=(directory_after.st_dev,directory_after.st_ino,directory_after.st_mtime_ns,directory_after.st_ctime_ns)):
++            reasons.add("WAL_STATUS_CHANGED_DURING_OBSERVATION")
++        if time.monotonic()>=deadline:
++            reasons.add("WAL_STATUS_INVENTORY_BOUNDED")
++    except (OSError,ValueError):
++        reasons.add("WAL_STATUS_INVENTORY_UNAVAILABLE")
++    complete=not reasons
++    out.update(status="PARTIAL" if not complete else "READY_BACKLOG" if ready else "NO_READY_MARKERS_OBSERVED",
++               ready_count=ready if complete else None,done_count=done if complete else None,
++               observed_ready_markers=ready,observed_done_markers=done,
++               matched_ready_logical_bytes=matched,ready_logical_bytes=matched if complete else None,
++               oldest_ready_age_seconds=round(oldest,3) if complete and oldest is not None else None,
++               observed_oldest_ready_age_seconds=round(oldest,3) if oldest is not None else None,
++               inventory_complete=complete,reasons=sorted(reasons))
++    # Descriptive warning only; even no pending markers is not a verified
++    # backup/remote-archive health or permission to remove any WAL.
++    out["aged_ready_advisory"]=oldest >= WAL_READY_AGE_ADVISORY_SECONDS if oldest is not None else None
++    return out
++
++
++def snapshot(*, capacity_only=False, app=None, postgres=None, backup=None, wal_data_dir=None):
+     fields = {'capacity': capacity_snapshot('/', app, postgres, backup),
+               'memory_status': 'NOT_REQUESTED' if capacity_only else 'UNAVAILABLE',
+-              'terminal_service_status': 'NOT_REQUESTED' if capacity_only else 'UNAVAILABLE'}
++              'terminal_service_status': 'NOT_REQUESTED' if capacity_only else 'UNAVAILABLE',
++              'wal_archive': wal_archive_observation(wal_data_dir)}
+     if not capacity_only:
+         try:
+             mem = {}
+@@ -147,12 +272,13 @@
+ 
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+-    parser.add_argument('--capacity-only', action='store_true', help='Read named filesystem capacity only; no systemctl call')
++    parser.add_argument('--capacity-only', action='store_true', help='Read named filesystem capacity and optional explicit WAL markers; no systemctl call')
+     parser.add_argument('--app-path', help='Explicit application directory')
+     parser.add_argument('--postgres-path', help='Operator-confirmed local PostgreSQL data path (otherwise default parent)')
+     parser.add_argument('--backup-path', help='Operator-confirmed backup destination (otherwise default path)')
++    parser.add_argument('--wal-data-dir', help='Explicit operator-confirmed PostgreSQL data directory; bounded local archive marker observation only')
+     args = parser.parse_args()
+-    snapshot(capacity_only=args.capacity_only, app=args.app_path, postgres=args.postgres_path, backup=args.backup_path)
++    snapshot(capacity_only=args.capacity_only, app=args.app_path, postgres=args.postgres_path, backup=args.backup_path, wal_data_dir=args.wal_data_dir)
+ 
+ 
+ if __name__ == '__main__':
