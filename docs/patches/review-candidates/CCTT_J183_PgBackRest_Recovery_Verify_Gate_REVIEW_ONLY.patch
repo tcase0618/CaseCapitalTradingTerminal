@@ -1,0 +1,279 @@
+--- /dev/null
++++ b/backend/tests/test_pgbackrest_verify_gate_j183.py
+@@ -0,0 +1,27 @@
++import importlib.util
++from pathlib import Path
++import pytest
++
++PATH=Path(__file__).resolve().parents[2]/'deploy/vps/pgbackrest-verify-gate.py'
++spec=importlib.util.spec_from_file_location('pgbackrest_verify_gate',PATH)
++mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
++BACKUPS=['20270101-180159F','20270101-180159F_20270101-180201D','20270101-180159F_20270101-180202I']
++DETAIL='    missing: 0, checksum invalid: 0, size invalid: 0, other: 0'
++GOOD='\n'.join(['stanza: fixture','status: ok','  archiveId: 16-1, total WAL checked: 8, total valid WAL: 8',DETAIL]+[x for b in BACKUPS for x in [f'  backup: {b}, status: valid, total files checked: 975, total valid files: 975',DETAIL]])+'\n'
++# Captured actual CLI returned 0 for this damaged repository.
++CORRUPT=GOOD.replace('status: ok','status: error').replace('total valid WAL: 8','total valid WAL: 7').replace('other: 0','other: 1',1).replace('status: valid, total files checked: 975, total valid files: 975','status: invalid, total files checked: 975, total valid files: 974',1)
++
++def gate(report=GOOD,**kwargs):
++    return mod.verify_receipt(report,**{'returncode':0,'stanza':'fixture','expected_backups':BACKUPS,'expected_archives':['16-1'],**kwargs})
++
++def test_real_shape_and_zero_exit_corruption():
++    assert gate()=={'verified':True,'reason':'VERBOSE_COUNTS_MATCH_INVENTORY','backup_count':3,'archive_count':1}
++    assert not gate(CORRUPT)['verified']
++
++@pytest.mark.parametrize('report',[GOOD.replace('status: ok','status: unknown'),GOOD.replace('stanza: fixture','stanza: another'),GOOD.replace('status: valid','status: invalid',1),GOOD.replace('total valid WAL: 8','total valid WAL: 7'),GOOD.replace('total valid files: 975','total valid files: 974',1),GOOD.replace('checksum invalid: 0','checksum invalid: 1',1),GOOD.replace('other: 0','other: 1',1),GOOD.replace('missing: 0','missing: 1',1),GOOD.replace('size invalid: 0','size invalid: 1',1),GOOD.replace('total WAL checked: 8, total valid WAL: 8','total WAL checked: 0, total valid WAL: 0'),GOOD.replace('total files checked: 975, total valid files: 975','total files checked: 0, total valid files: 0',1),GOOD.rsplit('\n',2)[0],GOOD+'unexpected\n',GOOD+'\n',GOOD.replace(BACKUPS[1],BACKUPS[0]),GOOD.replace('16-1','17-1'),GOOD.replace(DETAIL,'    not verified',1),'',None,GOOD+'x'*(1024*1024)])
++def test_bad_report_fails_closed(report):
++    assert not gate(report)['verified']
++
++@pytest.mark.parametrize('kwargs',[{'returncode':1},{'returncode':False},{'stanza':'other'},{'expected_backups':[]},{'expected_backups':BACKUPS[:2]},{'expected_backups':[BACKUPS[0],BACKUPS[0]]},{'expected_backups':BACKUPS+['20270101-180203F']},{'expected_archives':[]},{'expected_archives':['16-1','16-1']},{'expected_archives':['17-1']},{'expected_archives':[None]}])
++def test_missing_or_wrong_inventory(kwargs):
++    assert not gate(**kwargs)['verified']
+--- a/deploy/vps/OFFHOST_RECOVERY_PLAN.md
++++ b/deploy/vps/OFFHOST_RECOVERY_PLAN.md
+@@ -28,3 +28,17 @@
+ - [pgBackRest configuration](https://pgbackrest.org/configuration.html)
+ - [PostgreSQL 16 continuous archiving and PITR](https://www.postgresql.org/docs/16/continuous-archiving.html)
+ - [Backblaze B2 S3 integration](https://www.backblaze.com/docs/cloud-storage-get-started-with-a-backblaze-integration)
++
++## Independent pgBackRest repository rehearsal (J183)
++
++A pinned **pgBackRest 2.55.1** binary was independently obtained from Debian trixie: local Debian archive keyring verified the signed InRelease, its SHA-256 and size matched the package-index download, and the index authenticated the exact 481,000-byte amd64 package (`4143a01dba71c12aab93e67b012b5cb93ec9f80e408080ddbde6261115da381d`). Extracted under a temporary directory, no package installation or service changes. PostgreSQL 16.11 synthetic loopback lab only; no real credentials, account, remote destination, or costs.
++
++```bash
++python deploy/vps/isolated-pgbackrest-rehearsal.py --pg-bin /verified/postgres/bin --pgbackrest /verified/pgbackrest
++```
++
++The lab generates a private AES-256-CBC repository, disables automatic expiration, binds fresh loopback-only clusters, executes full/differential/incremental backup and restores each independently, replays WAL to a named point excluding a later row, and damages only a separate generated copy. All generated clusters are stopped and the private temporary repository and key are removed. This is not a provider, retention, cost, production-capacity, or recovery-time claim. The observed size and time reduction depends on the changed-file mix; actual WAL and database churn may differ radically.
++
++**Important regression discovered in the actual binary:** `pgbackrest --output=text --verbose verify` returned exit code 0 even when the summary explicitly reported `status: error`, an invalid backup checksum, and 7/8 valid WAL segments. An automation that equates exit 0 with success could silently mark a damaged copy safe to prune. The strict `pgbackrest-verify-gate.py` parser therefore requires the pinned verbose report format, exact independently trusted stanza/backup/archive inventory, positive matching verified counts, all-zero fault counts, and a successful exit. Unknown, partial, duplicate, contradictory or malformed output fails closed. For a different pgBackRest version, requalify its report format before relying on this gate. Require actual restore checks and independently bound receipt freshness before considering any retention decision. No deletion authority is granted by this script.
++
++Primary sources: [Debian package index](https://packages.debian.org/trixie/pgbackrest), [pgBackRest user guide](https://pgbackrest.org/prior/2.55.1/user-guide.html). Actual external repository configuration and test remain subject to the separately approved private destination and operator release gates.
+--- /dev/null
++++ b/deploy/vps/isolated-pgbackrest-rehearsal.py
+@@ -0,0 +1,146 @@
++#!/usr/bin/env python3
++"""Ephemeral, unprivileged PostgreSQL and pgBackRest recovery lab only.
++
++No DSN, remote repository, real data, operator config or production credentials.
++Creates a private local encrypted repository; never expires its backup chain.
++"""
++from __future__ import annotations
++import argparse, importlib.util, json, os, secrets, shlex, shutil, subprocess, time
++from pathlib import Path
++
++
++def load_module(path):
++    spec=importlib.util.spec_from_file_location('native_recovery_lab',path)
++    mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
++    return mod
++
++
++def rehearsal(pg_bin, backrest):
++    here=Path(__file__).resolve().parent
++    exe=Path(backrest).resolve(strict=True)
++    if not exe.is_file() or not os.access(exe,os.X_OK):
++        raise ValueError('explicit pgBackRest executable required')
++    gate=load_module(here/'pgbackrest-verify-gate.py').verify_receipt
++    lab=load_module(here/'isolated-recovery-rehearsal.py').Lab(pg_bin)
++    root=lab.root
++    result=None
++    try:
++        for name in ('repository','socket','log','lock','spool','conf.d'):(root/name).mkdir(mode=0o700)
++        repo=root/'repository';config=root/'pgbackrest.conf'
++        source=lab.init('source');port=lab.port()
++        # The generated key is used by this disposable repository only, never supplied externally.
++        fd=os.open(config,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
++        with os.fdopen(fd,'w') as f:
++            f.write(f'''[global]\nrepo1-path={repo}\nrepo1-cipher-type=aes-256-cbc\nrepo1-cipher-pass={secrets.token_hex(32)}\nrepo1-retention-full=999\nexpire-auto=n\narchive-async=n\narchive-timeout=20\nprocess-max=1\nlog-level-console=warn\nlog-level-file=off\nlog-path={root/'log'}\nlock-path={root/'lock'}\nspool-path={root/'spool'}\n[fixture]\npg1-path={source}\npg1-port={port}\npg1-user=fixture\npg1-database=postgres\n''')
++        common=[str(exe),f'--config={config}',f'--config-include-path={root/"conf.d"}','--stanza=fixture']
++        def br(*args,check=True,timeout=90,config_override=None):
++            base=common if config_override is None else [common[0],f'--config={config_override}',*common[2:]]
++            return subprocess.run(base+list(map(str,args)),env={**lab.env,'PGOPTIONS':'-c statement_timeout=30000'},check=check,capture_output=True,text=True,errors='replace',timeout=timeout)
++        version=subprocess.run([str(exe),'version'],env=lab.env,check=True,capture_output=True,text=True).stdout.strip()
++        if version!='pgBackRest 2.55.1':raise RuntimeError('verify parser pinned to pgBackRest 2.55.1')
++        cmd=shlex.join(common+['archive-push','%p'])
++        # All interpolated paths originate from a fresh local lab or explicit executable.
++        with (source/'postgresql.conf').open('a') as f:
++            f.write(f"\nwal_level=replica\narchive_mode=on\narchive_command='{cmd.replace(chr(39),chr(39)*2)}'\nmax_wal_senders=2\n")
++        def rows(p):return lab.sql(p,"select count(*)||':'||sum(qty)||':'||min(floor) from fixture_ledger")
++        def repo_bytes():return sum(p.stat().st_size for p in repo.rglob('*') if p.is_file())
++        def restore(label,name,expected,typ='immediate',target=None,extra=()):
++            dest=root/name;dest.mkdir(mode=0o700);p=lab.port()
++            args=[f'--pg1-path={dest}',f'--set={label}',f'--type={typ}','--target-action=promote','--archive-mode=off']
++            if target:args.append(f'--target={target}')
++            t=time.monotonic();br(*args,*extra,'restore')
++            # pgBackRest restores the original config; the lab uses explicit isolated loopback and port.
++            lab.start(dest,p, '-c archive_mode=off')
++            for _ in range(100):
++                if lab.sql(p,'select pg_is_in_recovery()')=='f':break
++                time.sleep(.1)
++            else:raise RuntimeError('restore did not promote')
++            actual=rows(p)
++            if actual!=expected:raise RuntimeError(f'fixture mismatch: {name} {actual!r}')
++            if name=='pitr' and lab.sql(p,'select count(*) from fixture_ledger where id=5')!='0':raise RuntimeError('post-target row leaked')
++            return {'fixture':actual,'seconds':round(time.monotonic()-t,3)}
++        lab.env['PGHOST']='127.0.0.1'
++        lab.start(source,port)
++        br('stanza-create');br('check')
++        lab.sql(port,"create table fixture_ledger(id integer primary key, qty integer not null, floor numeric(10,2), evidence text); insert into fixture_ledger values(1,8,2.10,'synthetic-before'); create table fixture_payload(id integer primary key, body text); insert into fixture_payload select i,md5(i::text)||md5((i*31)::text)||md5((i*121)::text) from generate_series(1,20000) i;")
++        measurements=[];labels=[]
++        for kind,statement in [('full',None),('diff',"insert into fixture_ledger values(2,3,2.20,'diff'); update fixture_payload set body=md5(body) where id<=10"),('incr',"insert into fixture_ledger values(3,5,2.30,'incr'); update fixture_payload set body=md5(body) where id between 11 and 20")]:
++            if statement:lab.sql(port,statement)
++            t=time.monotonic();before=repo_bytes();br(f'--type={kind}','--no-expire-auto','--start-fast','backup')
++            info=json.loads(br('--output=json','info').stdout)[0]
++            backups=info['backup'];latest=backups[-1]
++            if latest['type']!=kind or latest.get('error') is not False:raise RuntimeError('backup type or health mismatch')
++            labels.append(latest['label']);measurements.append({'type':kind,'label':latest['label'],'seconds':round(time.monotonic()-t,3),'repo_delta_bytes':repo_bytes()-before,'backup_repo':latest['info']['repository'],'reference':latest.get('reference')})
++        if len(set(labels))!=3:raise RuntimeError('backup chain incomplete')
++        # Set target AFTER all three backups and require the later WAL and not the later row.
++        lab.sql(port,'select pg_switch_wal()')
++        lab.sql(port,"insert into fixture_ledger values(4,7,2.40,'at-target')")
++        lsn=lab.sql(port,"select pg_create_restore_point('cctt_pgbackrest_target')")
++        wal=lab.sql(port,f"select pg_walfile_name('{lsn}'::pg_lsn)")
++        lab.sql(port,"insert into fixture_ledger values(5,100,1.00,'after-target')")
++        lab.sql(port,'select pg_switch_wal()')
++        target_files=[]
++        for _ in range(150):
++            target_files=[p for p in (repo/'archive').rglob(wal+'-*') if p.is_file() and not p.name.endswith('.tmp')]
++            if len(target_files)==1:break
++            time.sleep(.1)
++        else:raise RuntimeError('restore target WAL not archived')
++        archive_ids=[p.name for p in (repo/'archive'/'fixture').iterdir() if p.is_dir()]
++        verification=br('--output=text','--verbose','verify')
++        kwargs={'stanza':'fixture','expected_backups':labels,'expected_archives':archive_ids}
++        good_gate=gate(verification.stdout,returncode=verification.returncode,**kwargs)
++        if not good_gate['verified']:raise RuntimeError('complete good verify receipt not established')
++        print('GOOD_VERIFY',verification.stdout)
++        restored={}
++        for label,name,expected in zip(labels,['full-restore','diff-restore','incr-restore'],['1:8:2.10','2:11:2.10','3:16:2.10']):restored[name]=restore(label,name,expected)
++        restored['pitr']=restore(labels[-1],'pitr','4:23:2.10','name','cctt_pgbackrest_target')
++        # Negative test only on a separate generated repository. Never mutate the good copy.
++        broken=root/'broken-repo';shutil.copytree(repo,broken)
++        bad_wal=broken/target_files[0].relative_to(repo)
++        with bad_wal.open('r+b') as f:
++            pos=bad_wal.stat().st_size//2;f.seek(pos);tail=f.read(1);f.seek(pos);f.write(bytes([tail[0]^1]));f.flush();os.fsync(f.fileno())
++        good_wal=root/'good-wal';br('archive-get',wal,good_wal)
++        if good_wal.stat().st_size!=16*1024**2:raise RuntimeError('good WAL incomplete')
++        bad_get=br(f'--repo1-path={broken}','archive-get',wal,root/'bad-wal',check=False)
++        if bad_get.returncode==0:raise RuntimeError('corrupted WAL was read successfully')
++        # Also corrupt a referenced full-backup data object (not metadata), so verify
++        # tests the backup manifest, not solely an archive beyond the latest backup.
++        full_dir=broken/'backup'/'fixture'/labels[0]/'pg_data'
++        data_files=[p for p in full_dir.rglob('*') if p.is_file()]
++        data=max(data_files,key=lambda p:p.stat().st_size)
++        with data.open('r+b') as f:
++            pos=data.stat().st_size//2;f.seek(pos);byte=f.read(1);f.seek(pos);f.write(bytes([byte[0]^1]));f.flush();os.fsync(f.fileno())
++        bad_verify=br(f'--repo1-path={broken}','--output=text','--verbose','verify',check=False)
++        if 'status: error' not in bad_verify.stdout or 'status: invalid' not in bad_verify.stdout or 'checksum invalid: 1' not in bad_verify.stdout:
++            raise RuntimeError('corrupted backup not reported invalid')
++        bad_gate=gate(bad_verify.stdout,returncode=bad_verify.returncode,**kwargs)
++        if bad_gate['verified']:raise RuntimeError('corrupted repository passed independent gate')
++        print('BAD_VERIFY',bad_verify.returncode,bad_verify.stdout)
++        # Independently prove wrong encryption key cannot read the original repository.
++        wrong=root/'wrong-key.conf';fd=os.open(wrong,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
++        with os.fdopen(fd,'w') as f:
++            f.write('\n'.join('repo1-cipher-pass='+secrets.token_hex(32) if l.startswith('repo1-cipher-pass=') else l for l in config.read_text().splitlines())+'\n')
++        wrong_key=br('archive-get',wal,root/'wrong-key-wal',check=False,config_override=wrong)
++        # Same exact archive key and command succeeded above with the correct
++        # configuration. Only the generated cipher password now differs.
++        if wrong_key.returncode==0:raise RuntimeError('wrong encryption key read archived WAL')
++        # Good original must remain recoverable after the negative checks.
++        final_verify=br('--output=text','--verbose','verify')
++        if not gate(final_verify.stdout,returncode=final_verify.returncode,**kwargs)['verified']:raise RuntimeError('good repository no longer verified')
++        result={'status':'PASS','scope':'SYNTHETIC_LOCAL_ENCRYPTED_PGBACKREST_NOT_REMOTE_OR_PRODUCTION','version':version,'backups':measurements,'restored':restored,'repository_bytes':repo_bytes(),'pitr_target_wal_archived':True,'after_target_excluded':True,'good_repository_verify':True,'corrupted_copy_verify_refused':True,'corruption_exit':bad_verify.returncode,'good_gate':good_gate,'corrupt_gate':bad_gate,'corrupt_wal_get_exit':bad_get.returncode,'wrong_key_refused':True,'wrong_key_exit':wrong_key.returncode,'auto_expire_disabled':True}
++        # Output only controlled summaries, not config, paths, key, commands or raw provider logs.
++    except Exception:
++        for f in root.glob("*.log"):
++            print(f.name, f.read_text(errors="replace")[-3000:])
++        raise
++    finally:
++        stopped=lab.stop_all()
++        if not all(x['stopped'] for x in stopped):raise RuntimeError('lab cleanup unverified')
++        if result:result['clusters_stopped']=len(stopped)
++        # Remove only generated private lab, including ephemeral encryption keys.
++        shutil.rmtree(root)
++    return result
++
++if __name__=='__main__':
++    p=argparse.ArgumentParser();p.add_argument('--pg-bin',required=True);p.add_argument('--pgbackrest',required=True);a=p.parse_args()
++    print(json.dumps(rehearsal(a.pg_bin,a.pgbackrest),indent=2))
+--- /dev/null
++++ b/deploy/vps/pgbackrest-verify-gate.py
+@@ -0,0 +1,77 @@
++#!/usr/bin/env python3
++"""Strict local parser for pinned pgBackRest 2.55.1 verify text receipts.
++
++A zero command exit is not enough. Accept only a complete verbose report
++matching an independently trusted inventory. Never connects, modifies, or
++interprets this as permission to delete data or enable production recovery.
++"""
++from __future__ import annotations
++import argparse
++import json
++import re
++import sys
++
++MAX_REPORT = 1024 * 1024
++STANZA = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z')
++LABEL = re.compile(r'[0-9]{8}-[0-9]{6}F(?:_[0-9]{8}-[0-9]{6}[DI])?\Z')
++ARCHIVE = re.compile(r'[0-9]+(?:\.[0-9]+)?-[0-9]+\Z')
++ARCHIVE_LINE = re.compile(r'  archiveId: ([0-9.-]+), total WAL checked: ([0-9]{1,15}), total valid WAL: ([0-9]{1,15})\Z')
++BACKUP_LINE = re.compile(r'  backup: (\S+), status: (\S+), total files checked: ([0-9]{1,15}), total valid files: ([0-9]{1,15})\Z')
++DETAIL = re.compile(r'    missing: ([0-9]{1,15}), checksum invalid: ([0-9]{1,15}), size invalid: ([0-9]{1,15}), other: ([0-9]{1,15})\Z')
++
++
++def verify_receipt(report, *, returncode, stanza, expected_backups, expected_archives):
++    """Return a compact, fail-closed result, not raw log text or identity values."""
++    def reject(reason):
++        return {'verified': False, 'reason': reason, 'backup_count': None, 'archive_count': None}
++    if type(returncode) is not int or returncode != 0:
++        return reject('COMMAND_FAILED')
++    if not isinstance(stanza, str) or not STANZA.fullmatch(stanza):
++        return reject('INVENTORY_INVALID')
++    def inventory(values, rule):
++        if not isinstance(values, (list, tuple)) or not 1 <= len(values) <= 10000:
++            return None
++        if any(not isinstance(x, str) or not rule.fullmatch(x) for x in values):
++            return None
++        return set(values) if len(set(values)) == len(values) else None
++    backups=inventory(expected_backups,LABEL); archives=inventory(expected_archives,ARCHIVE)
++    if backups is None or archives is None:
++        return reject('INVENTORY_INVALID')
++    if not isinstance(report,str) or len(report)>MAX_REPORT or not report.isascii():
++        return reject('REPORT_INVALID')
++    lines=report.splitlines()
++    if len(lines)<4 or lines[0]!=f'stanza: {stanza}' or lines[1]!='status: ok':
++        return reject('STANZA_NOT_OK_OR_UNBOUND')
++    seen_backups=set();seen_archives=set();i=2
++    while i<len(lines):
++        if i+1>=len(lines):return reject('REPORT_INCOMPLETE')
++        a=ARCHIVE_LINE.fullmatch(lines[i]); b=BACKUP_LINE.fullmatch(lines[i]); d=DETAIL.fullmatch(lines[i+1])
++        if d is None or any(int(x)!=0 for x in d.groups()):return reject('FAILURE_DETAIL_OR_MISSING')
++        if a is not None:
++            identity,checked,valid=a.groups();expected,seen=archives,seen_archives
++        elif b is not None:
++            identity,status,checked,valid=b.groups();expected,seen=backups,seen_backups
++            if status!='valid':return reject('BACKUP_NOT_VALID')
++        else:return reject('REPORT_INVALID')
++        if identity not in expected or identity in seen:
++            return reject('INVENTORY_MISMATCH')
++        if int(checked)<=0 or int(checked)!=int(valid):return reject('COUNT_MISMATCH')
++        seen.add(identity);i+=2
++    if seen_backups!=backups or seen_archives!=archives:return reject('INVENTORY_MISMATCH')
++    return {'verified':True,'reason':'VERBOSE_COUNTS_MATCH_INVENTORY','backup_count':len(backups),'archive_count':len(archives)}
++
++
++def main():
++    p=argparse.ArgumentParser(description=__doc__)
++    p.add_argument('--verify-exit',type=int,required=True)
++    p.add_argument('--stanza',required=True)
++    p.add_argument('--backup',action='append',required=True)
++    p.add_argument('--archive',action='append',required=True)
++    args=p.parse_args()
++    report=sys.stdin.read(MAX_REPORT+1)
++    outcome=verify_receipt(report,returncode=args.verify_exit,stanza=args.stanza,expected_backups=args.backup,expected_archives=args.archive)
++    print(json.dumps(outcome))
++    return 0 if outcome['verified'] else 1
++
++if __name__=='__main__':
++    raise SystemExit(main())
