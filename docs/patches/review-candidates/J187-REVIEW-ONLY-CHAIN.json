@@ -1,0 +1,29 @@
+{
+  "status": "REVIEW_ONLY_NOT_DEPLOYED",
+  "id": "J187",
+  "base": "J186",
+  "base_manifest_sha256": "03b18b3b630870f702593ae6e1eb86aba9c8623070683f914d0e4c1064849252",
+  "result_manifest_sha256": "df20058f3b3c0e1309d854a0631ab1300e91acf9f03f45d1e23bb415b49fbda1",
+  "source_paths": 1092,
+  "patch": {
+    "path": "docs/patches/review-candidates/CCTT_J187_WAL_Archive_Observation_REVIEW_ONLY.patch",
+    "commit": "4e5e5547a6565212af02f5d8471b36d42a680d9d",
+    "blob": "3670547a849cb90ee265eb00973074efbb8f296a",
+    "sha256": "52a6ded52757a72a50de318c8e598f308cd43d2bb6af188d95dd0d7ea59473b0",
+    "bytes": 22844
+  },
+  "handoff": {
+    "path": "docs/patches/review-candidates/CCTT_J187_WAL_Archive_Observation_Review_Handoff.md",
+    "commit": "7d26ce0cc08f88f8bca7911951c9d80e42e8af89",
+    "blob": "da68b78b6657ec8e1aaf428530508efe1c9a2574"
+  },
+  "tests": {
+    "backend_pass": 6331,
+    "focused_pass": 32,
+    "frontend_inherited": 1696,
+    "actual_pg_archiver_failure_and_recovery_verified": true,
+    "actual_remote_verified": false
+  },
+  "main_unchanged": "e1912bf355d35ea90cb60c1aa492509fa64229f4",
+  "production_changes": false
+}
