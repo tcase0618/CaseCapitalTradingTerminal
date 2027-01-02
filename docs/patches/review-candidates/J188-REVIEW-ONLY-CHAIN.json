@@ -1,0 +1,31 @@
+{
+  "status": "REVIEW_ONLY_NOT_DEPLOYED",
+  "id": "J188",
+  "base": "J187",
+  "base_manifest_sha256": "df20058f3b3c0e1309d854a0631ab1300e91acf9f03f45d1e23bb415b49fbda1",
+  "result_manifest_sha256": "5aba77f4444a06e139d1f27adc14512ff277256c955a47b52bb7cff66f18489c",
+  "source_paths": 1093,
+  "patch": {
+    "path": "CCTT_J188_Unattended_Readiness_REVIEW_ONLY.patch",
+    "commit": "0297d6fdd9a2c40b75b504187f4207f6010f34a9",
+    "blob": "5160df3d6bba69548058a07e79da236173aebdb4",
+    "sha256": "1ee69afbdeb38e28ace03a848a079e8bcf4cd544a8139ec00badda10e1fb4db4",
+    "bytes": 14985
+  },
+  "handoff": {
+    "path": "CCTT_J188_Unattended_Readiness_Review_Handoff.md",
+    "commit": "9f7b3b1c7cea8968c9c00b6b94381838985e8f9b",
+    "blob": "bbf3ea7d79ba21fe71460aa5c2b8b3c14b9661e8"
+  },
+  "tests": {
+    "backend_pass": 6351,
+    "focused_pass": 81,
+    "frontend_inherited": 1696,
+    "native_backend_pass": 1696,
+    "baseline_failed": 17,
+    "actual_pg_synthetic_501_rows": true,
+    "actual_remote_verified": false
+  },
+  "main_unchanged": "e1912bf355d35ea90cb60c1aa492509fa64229f4",
+  "production_changes": false
+}
