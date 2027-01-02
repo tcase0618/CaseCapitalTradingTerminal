@@ -1,0 +1,261 @@
+--- /dev/null
++++ b/backend/tests/test_backup_dump_ceiling_j185.py
+@@ -0,0 +1,128 @@
++"""Bounded synthetic faults against the actual shell; no real disk filling."""
++import json
++import os
++from pathlib import Path
++import shlex
++import sys
++
++import pytest
++
++from test_backup_publication_j184 import fixture, run
++
++
++@pytest.fixture
++def bounded(fixture):
++    backup, _, log, env, _ = fixture
++    binp = Path(env['PATH'].split(os.pathsep)[0])
++    py = shlex.quote(sys.executable)
++    # Only the capacity probe in the helper sees simulated availability.
++    # The original admission guard and real file writes are unchanged.
++    shim = binp / 'simulate-capacity.py'
++    shim.write_text('''import os, resource, runpy, sys
++from types import SimpleNamespace
++sys.argv.pop(0)
++if len(sys.argv) == 3 and sys.argv[1] in {'--bounded-dump','--verify-reserve'}:
++    block = 4096
++    limit = 2*1024**3 + 1024**2
++    remaining = int(os.environ['FIXTURE_BUDGET'])
++    if sys.argv[1] == '--verify-reserve':
++        remaining = int(os.environ.get('PUBLICATION_BUDGET', str(remaining)))
++    after = int(os.environ.get('AFTER_BUDGET', str(remaining)))
++    calls = 0
++    def statvfs(path):
++        global calls
++        calls += 1
++        b = remaining if calls == 1 else after
++        return SimpleNamespace(f_frsize=block, f_bavail=(limit+b)//block)
++    os.statvfs = statvfs
++    if 'INHERITED_CAP' in os.environ:
++        resource.setrlimit(resource.RLIMIT_FSIZE, (int(os.environ['INHERITED_CAP']), resource.RLIM_INFINITY))
++runpy.run_path(sys.argv[0], run_name='__main__')
++''')
++    # DSN reads stdin, not a file. Pass through all other Python calls.
++    (binp/'python3').write_text('#!/bin/sh\nif [ "$2" = --bounded-dump ] || [ "$2" = --verify-reserve ]; then exec '+py+' '+shlex.quote(str(shim))+' "$@"; fi\nexec '+py+' "$@"\n')
++    dump = binp/'pg_dump'
++    dump.write_text('#!'+sys.executable+'\n'+'''import os, resource, sys
++from pathlib import Path
++path = Path(next(a[7:] for a in sys.argv if a.startswith('--file=')))
++limit = resource.getrlimit(resource.RLIMIT_FSIZE)[0]
++failed = False
++try:
++    with path.open('wb') as f:
++        f.write(b'x' * int(os.environ['DUMP_BYTES']))
++except OSError:
++    failed = True
++with open(os.environ['CALL_LOG'],'a') as log:
++    log.write(f'dump:{limit}:{path.stat().st_size}:{failed}\\n')
++raise SystemExit(7 if failed and os.environ.get('SWALLOW_FAILURE') != 'yes' else 0)
++''')
++    return fixture
++
++
++def prior_snapshot(fixture):
++    backup, _, _, _, _ = fixture
++    return {p.name:p.read_bytes() for p in backup.glob('case-capital-*')} | {'receipt':(backup/'last-success.json').read_bytes()}
++
++
++def assert_not_published(fixture, before):
++    backup, _, _, _, _ = fixture
++    assert prior_snapshot(fixture) == before
++    assert not list(backup.glob('.case-capital-*.tmp'))
++
++
++@pytest.mark.parametrize('swallow', ['yes','no'])
++def test_growing_dump_is_capped_without_publishing(bounded, swallow):
++    before = prior_snapshot(bounded)
++    r = run(bounded, FIXTURE_BUDGET='4096', DUMP_BYTES='8192', SWALLOW_FAILURE=swallow)
++    assert r.returncode != 0
++    assert bounded[2].read_text().splitlines() == ['dump:4096:4096:True']
++    assert_not_published(bounded,before)
++
++
++def test_fresh_capacity_collapse_stops_before_dump(bounded):
++    before = prior_snapshot(bounded)
++    r = run(bounded,FIXTURE_BUDGET='0',DUMP_BYTES='1024')
++    assert r.returncode != 0
++    assert not bounded[2].exists()
++    assert_not_published(bounded,before)
++
++
++def test_capacity_collapse_after_dump_stops_before_publication(bounded):
++    before = prior_snapshot(bounded)
++    r = run(bounded,FIXTURE_BUDGET='8192', AFTER_BUDGET='-4096', DUMP_BYTES='1024')
++    assert r.returncode != 0
++    assert bounded[2].read_text().splitlines() == ['dump:8192:1024:False']
++    assert_not_published(bounded,before)
++
++
++def test_nominal_exact_success_keeps_original_guard_and_receipt(bounded):
++    r = run(bounded,FIXTURE_BUDGET='8192',DUMP_BYTES='1024')
++    assert r.returncode == 0, r.stderr
++    backup,_,log,_,_ = bounded
++    assert log.read_text().splitlines() == ['dump:8192:1024:False','restore']
++    rec = json.loads((backup/'last-success.json').read_text())
++    assert (backup/rec['archive']).read_bytes() == b'x'*1024
++
++
++def test_inherited_lower_limit_is_never_raised(bounded):
++    before = prior_snapshot(bounded)
++    r = run(bounded,FIXTURE_BUDGET='8192',DUMP_BYTES='4096',INHERITED_CAP='2048',SWALLOW_FAILURE='yes')
++    assert r.returncode != 0
++    assert bounded[2].read_text().splitlines() == ['dump:2048:2048:True']
++    assert_not_published(bounded,before)
++
++
++def test_dump_exact_cap_is_not_admitted_even_if_writer_exits_zero(bounded):
++    before = prior_snapshot(bounded)
++    r = run(bounded,FIXTURE_BUDGET='4096',DUMP_BYTES='4096')
++    assert r.returncode != 0
++    assert bounded[2].read_text().splitlines() == ['dump:4096:4096:False']
++    assert_not_published(bounded,before)
++
++
++def test_capacity_collapse_during_archive_listing_stops_publication(bounded):
++    before = prior_snapshot(bounded)
++    r = run(bounded,FIXTURE_BUDGET='8192', PUBLICATION_BUDGET='-4096', DUMP_BYTES='1024')
++    assert r.returncode != 0
++    assert bounded[2].read_text().splitlines() == ['dump:8192:1024:False','restore']
++    assert_not_published(bounded,before)
+--- a/deploy/vps/README.md
++++ b/deploy/vps/README.md
+@@ -45,7 +45,16 @@
+ ```
+ 
+ The deployment installs a nightly custom-format backup at 03:10 ET.
+-Each dump is checked with `pg_restore --list`, its SHA-256 is recorded, and
++The existing newest-three admission estimate runs first. Immediately before
++`pg_dump`, the staging filesystem is measured again and the dump child receives
++a POSIX file-size ceiling (available bytes minus the 2 GiB recovery reserve
++and a 1 MiB publication cushion, rounded down to filesystem blocks). Existing
++lower process limits are respected. The dump is discarded if it fails, reaches
++the ceiling, or the reserve and cushion are no longer available after the dump or
++archive listing.
++This limits a single growing archive, not unrelated concurrent writers,
++filesystem metadata overhead or global available space. No prior receipt is
++advanced on failure. Each dump is checked with `pg_restore --list`, its SHA-256 is recorded, and
+ it is saved privately. A listing and recorded checksum are not a tested restore
+ or independently verified off-host copy. The script does
+ not automatically remove old dumps: the declared 14-day retention value is not
+--- a/deploy/vps/backup-headroom.py
++++ b/deploy/vps/backup-headroom.py
+@@ -1,10 +1,16 @@
+ """Refuse a backup that would consume PostgreSQL's recovery headroom."""
+ import math
++import os
++import stat
+ import shutil
++import subprocess
+ import sys
+ from pathlib import Path
+ 
+ RECOVERY_RESERVE_BYTES = 2 * 1024 ** 3
++# A small additional cushion for block rounding, publication metadata, and
++# sidecar/receipt writes; not a substitute for managing concurrent disk writes.
++PUBLICATION_CUSHION_BYTES = 1024 ** 2
+ 
+ 
+ def required_free_bytes(archive_sizes: list[int]) -> int:
+@@ -23,10 +29,75 @@
+     return available, required
+ 
+ 
++def dump_limit(staged: Path) -> int:
++    """Recheck actual free bytes on the staging mount just before pg_dump."""
++    info = staged.lstat()
++    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 0:
++        raise ValueError("Backup staging file is not a private empty regular file")
++    fs = os.statvfs(staged.parent)
++    block = fs.f_frsize
++    available = fs.f_bavail * block
++    budget = available - RECOVERY_RESERVE_BYTES - PUBLICATION_CUSHION_BYTES
++    if block <= 0 or budget < block:
++        raise ValueError("Backup skipped: staging mount has no safe dump capacity")
++    return budget // block * block
++
++
++def check_remaining(staged: Path) -> None:
++    fs = os.statvfs(staged.parent)
++    if fs.f_bavail * fs.f_frsize < RECOVERY_RESERVE_BYTES + PUBLICATION_CUSHION_BYTES:
++        raise ValueError("Backup skipped: recovery headroom fell before publication")
++
++
++def run_bounded_dump(staged: Path) -> int:
++    # POSIX only, invoked from the VPS backup shell, never from the terminal.
++    # Apply the file-size ceiling only to the child and its descendants.
++    import resource
++    import signal
++
++    cap = dump_limit(staged)
++    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
++    for bound in (soft, hard):
++        if bound != resource.RLIM_INFINITY:
++            cap = min(cap, bound)
++    if cap <= 0:
++        raise ValueError("Backup skipped: inherited file-size limit leaves no dump capacity")
++
++    def limit_child():
++        resource.setrlimit(resource.RLIMIT_FSIZE, (cap, cap))
++        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
++        # EFBIG lets pg_dump report a normal I/O error, without a core dump.
++        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
++
++    # This stand-alone CLI is single-threaded; never use preexec_fn in a
++    # threaded service. Keep existing scheduling priorities and dump flags.
++    result = subprocess.run(
++        ["nice", "-n", "10", "ionice", "-c", "3", "pg_dump", "--format=custom",
++         "--no-owner", f"--file={staged}"], preexec_fn=limit_child, check=False,
++    )
++    if result.returncode:
++        print("Backup dump failed; staging will be discarded without advancing receipt", file=sys.stderr)
++        return result.returncode if result.returncode > 0 else 128 - result.returncode
++    info = staged.lstat()
++    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size < cap:
++        raise ValueError("Backup dump missing, invalid, or reached the file-size ceiling")
++    # Even a successful child cannot make a new receipt if another writer
++    # has lowered the filesystem below the recovery reserve/cushion.
++    check_remaining(staged)
++    return 0
++
++
+ if __name__ == '__main__':
+     try:
++        if len(sys.argv) == 3 and sys.argv[1] == '--bounded-dump':
++            raise SystemExit(run_bounded_dump(Path(sys.argv[2])))
++        if len(sys.argv) == 3 and sys.argv[1] == '--verify-reserve':
++            check_remaining(Path(sys.argv[2]))
++            raise SystemExit(0)
++        if len(sys.argv) != 2:
++            raise ValueError("Expected backup directory, --bounded-dump or --verify-reserve staging file")
+         free, required = check(Path(sys.argv[1]))
+-    except (ValueError, OSError, IndexError) as exc:
++    except (ValueError, OSError, IndexError, subprocess.SubprocessError) as exc:
+         print(str(exc), file=sys.stderr)
+         raise SystemExit(2)
+     print(f"Backup headroom OK: free={free} required={required}")
+--- a/deploy/vps/backup-postgres.sh
++++ b/deploy/vps/backup-postgres.sh
+@@ -93,9 +93,10 @@
+ trap 'rm -f -- "${tmp}"; unset PGPASSWORD' EXIT
+ eval "${pg_environment}"
+ unset pg_environment
+-nice -n 10 ionice -c 3 pg_dump --format=custom --no-owner --file="${tmp}"
++python3 "${APP_DIR}/deploy/vps/backup-headroom.py" --bounded-dump "${tmp}"
+ unset PGPASSWORD
+ pg_restore --list "${tmp}" >/dev/null
++python3 "${APP_DIR}/deploy/vps/backup-headroom.py" --verify-reserve "${tmp}"
+ # One streaming hash, fsync, atomic no-clobber publication, then latest local receipt.
+ python3 "${APP_DIR}/backend/services/backup_health.py" "${final}" --staged "${tmp}"
+ trap - EXIT
